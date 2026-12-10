@@ -496,7 +496,7 @@ function respond(report, input, scope, notice) {
       : `Oracle lint reports in this branch's changed files. Fix them before finishing:`
   tellAgent(
     withNotice(
-      `${header}\n${report}\nSee "How oracle work is scored" in AGENTS.md.`,
+      `${header}\n${report}\nSee "Changing behavior in an oracle-owned area" in AGENTS.md.`,
     ),
     input,
     true,

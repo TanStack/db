@@ -9,7 +9,7 @@ title: EnhancedPowerSyncCollectionConfig
 type EnhancedPowerSyncCollectionConfig<TTable, OutputType, TSchema> = CollectionConfig<OutputType, string, TSchema, PowerSyncCollectionUtils<TTable>> & object;
 ```
 
-Defined in: [definitions.ts:303](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/definitions.ts#L303)
+Defined in: [definitions.ts:305](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/definitions.ts#L305)
 
 A CollectionConfig which includes utilities for PowerSync.
 

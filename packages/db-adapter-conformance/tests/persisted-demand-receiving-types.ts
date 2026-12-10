@@ -13,6 +13,7 @@ export type DemandRow = {
 export type DemandReceivingInput = {
   id: string
   waitMs: number
+  realtime?: boolean
   persistence: PersistedCollectionPersistence
   wrapSync: (
     sync: SyncConfig<DemandRow, string>,
@@ -31,6 +32,8 @@ export type DemandReceivingSource = {
   hold?: () => Promise<void>
   /** Reject current and later acquisitions through the actual provider boundary. */
   reject: () => Promise<void>
+  /** Publish an authored change through an active provider subscription. */
+  deliverRealtime?: (event: `INSERT` | `UPDATE`, row: DemandRow) => boolean
   /** Actual SDK/HTTP/hook request count, independent of query readiness. */
   requests: () => number
   /** Drain provider consumption only; must not await Collection readiness or load success. */

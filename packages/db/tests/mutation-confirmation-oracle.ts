@@ -29,7 +29,7 @@ export type HandlerEnding =
     }
   | { outcome: `reject-before-write` | `reject-after-write`; returned: `void` }
 export type MutationConfirmationHistory = HandlerEnding & {
-  adapter: `query` | `electric` | `powersync-direct`
+  adapter: `query` | `electric` | `powersync-direct` | `supabase`
   operation: MutationOperation
   peer: boolean
   confirmation: `none` | `refetch` | `write` | `txid` | `checkpoint`
@@ -198,7 +198,7 @@ export function expectedMutationConfirmation(
     providerRequests:
       history.adapter === `powersync-direct` && requested ? 1 : 0,
     fetches:
-      history.adapter === `query`
+      history.adapter === `query` || history.adapter === `supabase`
         ? 1 +
           (requested && history.confirmation === `refetch` ? 1 : 0) +
           (late ? 1 : 0)

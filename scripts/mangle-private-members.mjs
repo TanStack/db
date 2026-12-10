@@ -465,7 +465,11 @@ for (const file of dbFiles) {
         const decls = ctxProp?.declarations ?? [node]
         checkDecls(name, decls, node)
       }
-    } else if (ts.isBindingElement(node)) {
+    } else if (
+      ts.isBindingElement(node) &&
+      // An array binding names a local, never a property.
+      ts.isObjectBindingPattern(node.parent)
+    ) {
       const key = node.propertyName ?? node.name
       if (ts.isIdentifier(key)) {
         const name = key.text

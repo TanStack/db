@@ -13,6 +13,82 @@ import type { PageRow } from './pagination-support.js'
 import type { PublicPageRow } from './pagination-fixtures.js'
 import type { LoadSubsetOptions } from '../../src/types.js'
 
+/** PostgreSQL numeric-to-bigint count conversion, independent of production.
+ * Number's decimal transport spelling becomes a rational; integer division
+ * rounds its magnitude, including ties, before the signed bigint range check.
+ */
+export function postgresWindowCount(
+  value: number,
+): { admitted: false } | { admitted: true; value: number } {
+  if (!Number.isFinite(value)) return { admitted: false }
+  const [coefficient, exponent = `0`] = Math.abs(value).toString().split(`e`)
+  const [whole, fraction = ``] = coefficient!.split(`.`)
+  let numerator = BigInt(whole! + fraction)
+  const scale = fraction.length - Number(exponent)
+  const denominator = scale > 0 ? 10n ** BigInt(scale) : 1n
+  if (scale < 0) numerator *= 10n ** BigInt(-scale)
+  const magnitude = (2n * numerator + denominator) / (2n * denominator)
+  const rounded = value < 0 ? -magnitude : magnitude
+  return rounded < 0n || rounded > 9223372036854775807n
+    ? { admitted: false }
+    : { admitted: true, value: Number(rounded) }
+}
+
+export type NumericWindowOptions = {
+  offset?: number | null
+  limit?: number | null
+}
+export type NumericUnorderedReceiver =
+  `unordered findOne` | `unordered zero findOne` | `unordered live query`
+export type NumericWindowHistory = {
+  ranks: Array<number>
+  initialOffset: number
+  initialLimit: number | null
+  bounds: NumericWindowOptions
+  imperativeReceiver?: NumericUnorderedReceiver
+  /** Ready receiver starts with an exact provider prefix instead of all rows. */
+  readyDemandReset?: boolean
+  /** Omitted keeps the earlier page-size-two receiving histories unchanged. */
+  controllerOptions?: { pageSize?: number }
+}
+export type NumericWindowReceiver =
+  | `builder`
+  | `ready`
+  | `unstarted`
+  | `scan`
+  | `authored builder`
+  | `authored findOne`
+  | `indexed`
+  | `controller`
+  | `raw IR`
+  | `findOne`
+  | NumericUnorderedReceiver
+
+/** Numeric admission changes the authored window only after both fields pass. */
+export function numericWindowExpectation(history: NumericWindowHistory): {
+  admitted: boolean
+  initial: PaginationWindow
+  window: PaginationWindow
+} {
+  const initial = {
+    offset: history.initialOffset,
+    limit: history.initialLimit ?? Infinity,
+  }
+  const window = { ...initial }
+  for (const field of [`offset`, `limit`] as const) {
+    const value = history.bounds[field]
+    if (value === undefined) continue
+    if (value === null) window[field] = field === `limit` ? Infinity : 0
+    else {
+      const judgment = postgresWindowCount(value)
+      if (!judgment.admitted)
+        return { admitted: false, initial, window: initial }
+      window[field] = judgment.value
+    }
+  }
+  return { admitted: true, initial, window }
+}
+
 export type PaginationWindow = {
   offset: number
   limit: number

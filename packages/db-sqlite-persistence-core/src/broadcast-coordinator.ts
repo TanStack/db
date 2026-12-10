@@ -14,7 +14,11 @@ import {
   toTransportedLoadSubsetOptions,
 } from './remote-subset-wire'
 import { unloadRemoteSubsetOwner } from './remote-subset-owner'
-import { eagerStorageTarget, managedStorageTarget } from './persisted'
+import {
+  eagerStorageTarget,
+  getPersistedTxRowMetadataMutations,
+  managedStorageTarget,
+} from './persisted'
 import type { LoadSubsetOptions } from '@tanstack/db'
 import type { IndeterminateCommitRequestType } from './errors'
 import type { TransportedLoadSubsetOptions } from './remote-subset-wire'
@@ -29,7 +33,6 @@ import type {
   PersistedCollectionCoordinator,
   PersistedIndexSpec,
   PersistedMutationEnvelope,
-  PersistedRowMetadataMutation,
   PersistedStorageTarget,
   PersistedTx,
   ProtocolEnvelope,
@@ -2054,22 +2057,8 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
       }
     }
 
-    // Build and apply the persisted transaction
-    const rowMetadataMutations: Array<PersistedRowMetadataMutation> = []
-    for (const mutation of request.mutations) {
-      if (!(`metadataChanged` in mutation) || !mutation.metadataChanged) {
-        continue
-      }
-      rowMetadataMutations.push(
-        mutation.metadata === undefined
-          ? { type: `delete`, key: mutation.key }
-          : {
-              type: `set`,
-              key: mutation.key,
-              value: mutation.metadata,
-            },
-      )
-    }
+    // Preserve the order of inline writes. A later row delete clears earlier
+    // inline metadata. The explicit list would apply after the delete.
     const pendingTx = {
       txId: safeRandomUUID(),
       cacheGenerationClaimId: request.cacheGenerationClaimId,
@@ -2083,7 +2072,6 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
           ? { metadata: m.metadata, metadataChanged: m.metadataChanged }
           : {}),
       })),
-      rowMetadataMutations,
     }
 
     const tx = await this.applyDurablyAtNextStreamPosition(
@@ -2123,38 +2111,7 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
     )
     this.pruneAppliedEnvelopes()
 
-    // Broadcast tx:committed to all tabs
-    const changedRows = request.mutations
-      .filter((m) => m.type !== `delete`)
-      .map((m) => ({ key: m.key, value: m.value }))
-    const deletedKeys = request.mutations
-      .filter((m) => m.type === `delete`)
-      .map((m) => m.key)
-
-    const txCommitted: ProtocolEnvelope<unknown> = {
-      v: 1,
-      dbName: this.dbName,
-      collectionId,
-      senderId: this.nodeId,
-      ts: Date.now(),
-      payload: {
-        type: `tx:committed`,
-        term: tx.term,
-        seq: tx.seq,
-        txId: tx.txId,
-        latestRowVersion: tx.rowVersion,
-        requiresFullReload: false,
-        changedRows,
-        deletedKeys,
-        rowMetadataMutations,
-      },
-    }
-    this.channel.postMessage(txCommitted)
-
-    // Deliver to local subscribers too
-    for (const subscriber of state.subscribers) {
-      subscriber(txCommitted)
-    }
+    this.publishCommittedTx(collectionId, state, tx)
 
     return response
   }
@@ -2322,7 +2279,7 @@ export class BroadcastCollectionCoordinator implements PersistedCollectionCoordi
             deletedKeys: tx.mutations
               .filter((mutation) => mutation.type === `delete`)
               .map((mutation) => mutation.key),
-            rowMetadataMutations: tx.rowMetadataMutations,
+            rowMetadataMutations: getPersistedTxRowMetadataMutations(tx),
             collectionMetadataMutations: tx.collectionMetadataMutations,
           }
     const committed: ProtocolEnvelope<TxCommitted> = {

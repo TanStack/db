@@ -14,12 +14,11 @@ export class MapOperator<T, U> extends LinearUnaryOperator<T, U> {
   #f: (data: T) => U
 
   constructor(
-    id: number,
     inputA: DifferenceStreamReader<T>,
     output: DifferenceStreamWriter<U>,
     f: (data: T) => U,
   ) {
-    super(id, inputA, output)
+    super(inputA, output)
     this.#f = f
   }
 

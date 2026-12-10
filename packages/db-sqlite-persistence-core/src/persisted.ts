@@ -113,6 +113,21 @@ export type LeaderHeartbeat = {
   latestRowVersion: number
 }
 
+type FullReloadInvalidation = {
+  requiresFullReload: true
+  reconciliationReload?: true
+}
+
+type TargetedTxInvalidation = {
+  changedRows: Array<{
+    key: string | number
+    value: Record<string, unknown>
+  }>
+  deletedKeys: Array<string | number>
+  rowMetadataMutations?: Array<PersistedRowMetadataMutation>
+  collectionMetadataMutations?: Array<PersistedCollectionMetadataMutation>
+}
+
 export type TxCommitted = {
   type: `tx:committed`
   term: number
@@ -120,22 +135,8 @@ export type TxCommitted = {
   txId: string
   latestRowVersion: number
 } & (
-  | {
-      requiresFullReload: true
-      reconciliationReload?: true
-    }
-  | {
-      requiresFullReload: false
-      changedRows: Array<{
-        key: string | number
-        value: Record<string, unknown>
-      }>
-      deletedKeys: Array<string | number>
-      rowMetadataMutations?: Array<
-        PersistedRowMetadataMutation<string | number>
-      >
-      collectionMetadataMutations?: Array<PersistedCollectionMetadataMutation>
-    }
+  | FullReloadInvalidation
+  | (TargetedTxInvalidation & { requiresFullReload: false })
 )
 
 export type EnsureRemoteSubsetRequest = {
@@ -1353,19 +1354,22 @@ function toMetadataMutations<K>(
 type BufferedSyncTransaction<T extends object, TKey extends string | number> = {
   operations: Array<NormalizedSyncOperation<T, TKey>>
   partialUpdateOperationIndexes: Set<number>
-  // Operations written as inserts. An insert names the whole row, so it
-  // replaces the row it lands on, in the Collection and in storage.
-  insertOperations: Set<NormalizedSyncOperation<T, TKey>>
   rowMetadataWrites: Map<TKey, MetadataWrite>
   collectionMetadataWrites: Map<string, MetadataWrite>
   hydrationSequence?: number
   truncate: boolean
-  internal: boolean
   /**
    * For each key whose row a DbClient seed held when the transaction reached
    * the Collection, that row. Storage lacks it (decision 17).
    */
   seedBases?: Map<TKey, T | undefined>
+  /**
+   * Cached row metadata recovered from storage beneath a buffered partial
+   * update on a failed local read. Applied as a seed rather than a source
+   * metadata write so persistence emits no rowMetadataMutations and later
+   * DbClient seeds still win (D4/D9/D18).
+   */
+  baselineMetadata?: Map<TKey, unknown>
   lifecycleGeneration: number
   admittedStorageCollectionId?: string
   expectedResumeGenerationOwner?: symbol
@@ -1376,7 +1380,7 @@ type BufferedSyncTransaction<T extends object, TKey extends string | number> = {
   ) => void
   captureSeedBases?: () => void
   applyToCollection: () => SyncAppliedReceipt
-  shouldFailStopOnAbort?: () => boolean
+  shouldFailStopOnAbort?: () => true | undefined
   resolveApplied?: () => void
   rejectApplied?: (error: unknown) => void
 }
@@ -1385,6 +1389,23 @@ type BufferedSyncTransaction<T extends object, TKey extends string | number> = {
 // partial updates to apply over the row before the transaction.
 type StagedRow<T> = { present: boolean; value?: T; partial: boolean }
 
+type StoredRow<T, TKey> = { key: TKey; value: T; metadata?: unknown }
+type StorageReadTransaction<TKey> = {
+  preserveHydrationSeedKeys: ReadonlySet<TKey>
+  preserveHydrationMetadata?: Map<TKey, boolean>
+}
+
+type ReadPeerMetadata<TKey extends string | number = string | number> =
+  PersistedRowMetadataMutation<TKey> & { confirmedByReplay?: true }
+
+type StoredRowEdit<T, TKey> = {
+  row: StoredRow<T, TKey>
+  writeRow: boolean
+  claimsSourceRow: boolean
+  preserveRow?: `seed` | `kept`
+  metadata?: `seed` | `source`
+}
+
 type OpenSyncTransaction<T extends object, TKey extends string | number> = Omit<
   BufferedSyncTransaction<T, TKey>,
   `applyToCollection` | `prependHydrationRows` | `shouldFailStopOnAbort`
@@ -1392,12 +1413,14 @@ type OpenSyncTransaction<T extends object, TKey extends string | number> = Omit<
   signal?: AbortSignal
   applicationReceipt?: SyncAppliedReceipt
   operationKeys: Set<TKey>
-  queuedBecauseHydrating: boolean
+  // An insert names the whole row even when it hands a judged update to core.
+  insertOperations: Set<NormalizedSyncOperation<T, TKey>>
+  queuedBecauseHydrating?: boolean
   // Set by `reserveCommitTurn`: every hydration waits for this commit.
   reservesCommitTurn?: boolean
   // Settles once the reservation ends; every wait shares it.
   reservationEnded?: Promise<void>
-  hasDependentSuccessor: boolean
+  hasDependentSuccessor?: true
   // Every outcome of the transaction releases its admission waiters.
   publicationAdmissionWaiters?: Set<() => void>
   terminalFailure?: { error: unknown }
@@ -1758,9 +1781,9 @@ class PersistedCollectionRuntime<
   // it finds changed as a source's write.
   private runWrittenKeys = new Set<TKey>()
   // Row metadata is a separate object (D5). Its latest writer distinguishes
-  // this tab's local metadata, which a storage read keeps (D18), from a
+  // this tab's retained metadata, which a storage read keeps (D18), from a
   // peer's named replacement that a storage read must receive (D11).
-  private runMetadataWriters = new Map<TKey, `local` | `peer`>()
+  private runMetadataWriters = new Map<TKey, `retained` | `peer`>()
   /**
    * The durable position at which this tab learned each key's latest row or
    * metadata write in this run. A named notice older than it is superseded.
@@ -1769,7 +1792,7 @@ class PersistedCollectionRuntime<
   private metadataKnownAt = new Map<TKey, number>()
   private runWritesUnknown = false
   private peerWritesUnknown = false
-  private keysKnownSincePeerWrites = new Set<TKey>()
+  private keysKnownSincePeerWrites = new Map<TKey, `metadata` | `both`>()
   // Judges the open source transactions' inserts again after an internal
   // write lands rows ahead of them, on the keys it wrote (every key after a
   // truncate, as undefined).
@@ -1840,6 +1863,7 @@ class PersistedCollectionRuntime<
   private localTerm = 1
   private localSeq = 0
   private localRowVersion = 0
+  private sourceTxIdPrefix: string | undefined
 
   constructor(
     private readonly mode: PersistedMode,
@@ -2496,10 +2520,6 @@ class PersistedCollectionRuntime<
     this.rejectQueuedHydrationTransactions(error)
     this.reportSyncError(error)
     return error
-  }
-
-  isApplyingInternally(): boolean {
-    return this.internalApplyDepth > 0
   }
 
   isScopedRecoveryPending(): boolean {
@@ -3338,34 +3358,37 @@ class PersistedCollectionRuntime<
   ): Promise<boolean> {
     const claimId = this.cacheGenerationClaim?.claimId
     const storageCollectionId = this.storageCollectionId
+    const resetSequence = this.resetSequence
+    const snapshotIsCurrent = () =>
+      lifecycleGeneration === this.lifecycleGeneration &&
+      claimId === this.cacheGenerationClaim?.claimId &&
+      storageCollectionId === this.storageCollectionId &&
+      resetSequence === this.resetSequence
     const snapshot = await adapter.loadResumeSnapshot(
       this.storageTargetFor(storageCollectionId, claimId),
-      {
-        includeRows: false,
-        cacheGenerationClaimId: claimId,
-      },
+      { includeRows: false },
     )
-    if (lifecycleGeneration !== this.lifecycleGeneration) return false
-    if (claimId !== this.cacheGenerationClaim?.claimId) return false
-    if (storageCollectionId !== this.storageCollectionId) return false
-    if (claimId && !(await this.renewCacheClaim(adapter))) return false
-    if (lifecycleGeneration !== this.lifecycleGeneration) return false
-    if (claimId !== this.cacheGenerationClaim?.claimId) return false
-    if (storageCollectionId !== this.storageCollectionId) return false
-    this.persistedResumeGeneration = this.getResumeSnapshotGeneration(snapshot)
-    this.startupRowVersion = snapshot.latestRowVersion
-    this.persistedKeySetEvidence = snapshot.keySet
-    this.sourceProgressCompatible = snapshot.sourceProgressCompatible
-    this.observeStreamPosition(
-      snapshot.latestTerm,
-      snapshot.latestSeq,
-      snapshot.latestRowVersion,
-    )
-    const applied = this.replaceCollectionMetadataSnapshot(
-      snapshot.collectionMetadata,
-    )
-    await whenSyncAccepted(applied)
-    return true
+    // Both the read and the renewal can outlive this epoch.
+    const admitted =
+      snapshotIsCurrent() &&
+      (!claimId ||
+        ((await this.renewCacheClaim(adapter)) && snapshotIsCurrent()))
+    if (admitted) {
+      this.persistedResumeGeneration =
+        this.getResumeSnapshotGeneration(snapshot)
+      this.startupRowVersion = snapshot.latestRowVersion
+      this.persistedKeySetEvidence = snapshot.keySet
+      this.sourceProgressCompatible = snapshot.sourceProgressCompatible
+      this.observeStreamPosition(
+        snapshot.latestTerm,
+        snapshot.latestSeq,
+        snapshot.latestRowVersion,
+      )
+      await whenSyncAccepted(
+        this.replaceCollectionMetadataSnapshot(snapshot.collectionMetadata),
+      )
+    }
+    return admitted
   }
 
   private replaceCollectionMetadataSnapshot(
@@ -4111,9 +4134,18 @@ class PersistedCollectionRuntime<
 
   /** Whether a source may have written this key without naming it. */
   private writesUnknown(key: TKey): boolean {
+    return this.runWritesUnknown || this.hasUnobservedPeerWrites(key)
+  }
+
+  private hasUnobservedPeerWrites(
+    key: TKey,
+    object: `row` | `metadata` = `row`,
+  ): boolean {
     return (
-      this.runWritesUnknown ||
-      (this.peerWritesUnknown && !this.keysKnownSincePeerWrites.has(key))
+      this.peerWritesUnknown &&
+      (object === `metadata`
+        ? !this.keysKnownSincePeerWrites.has(key)
+        : this.keysKnownSincePeerWrites.get(key) !== `both`)
     )
   }
 
@@ -4128,12 +4160,12 @@ class PersistedCollectionRuntime<
     const position = this.latestRowVersion + 1
     for (const key of keys) {
       this.runWrittenKeys.add(key)
-      this.keysKnownSincePeerWrites.add(key)
+      this.keysKnownSincePeerWrites.set(key, `both`)
       this.learn(this.rowKnownAt, key, position)
     }
     for (const key of metadataKeys) {
-      this.runMetadataWriters.set(key, `local`)
-      this.keysKnownSincePeerWrites.add(key)
+      this.runMetadataWriters.set(key, `retained`)
+      this.keysKnownSincePeerWrites.set(key, `both`)
       this.learn(this.metadataKnownAt, key, position)
     }
   }
@@ -4235,6 +4267,38 @@ class PersistedCollectionRuntime<
   }
 
   /**
+   * A failed read can recover metadata that this run has not observed.
+   * Stage it with the source transaction so it applies only if core accepts
+   * the row. If an unnamed peer notice left this key unresolved, newer
+   * stored metadata can supersede earlier values or clears (D15/D18).
+   */
+  seedBaselineMetadata(
+    entries: ReadonlyMap<TKey, unknown>,
+    rowMetadata: SyncMetadataApi<TKey>[`row`],
+    writeBaseline: (
+      key: TKey,
+      metadata: unknown,
+      preserveSeed: boolean,
+    ) => void,
+  ): void {
+    const collection = this.collection
+    if (!collection) return
+
+    for (const [key, metadata] of entries) {
+      const previous = rowMetadata.get(key)
+      if (
+        (!this.hasUnobservedPeerWrites(key, `metadata`) &&
+          (collection._hasBareHydratedMetadata(key) ||
+            this.runMetadataWriters.has(key) ||
+            previous !== undefined)) ||
+        equalPersistedSnapshotValues(previous, metadata)
+      )
+        continue
+      writeBaseline(key, metadata, !this.writesUnknown(key))
+    }
+  }
+
+  /**
    * Whether a DbClient seed holds this key against stored rows. A source
    * write in this run supersedes the seed (decision 11).
    */
@@ -4246,128 +4310,136 @@ class PersistedCollectionRuntime<
   }
 
   /**
-   * How a row read from storage meets this tab. A row and metadata equal to
-   * what this tab holds are no write: the row keeps its status, a seed
-   * staying a seed (decision 15). Otherwise the row is a previous run's
-   * cache, a seed older than every source write (decision 9), unless the
-   * Collection holds it as a source row, a source wrote it in this run
-   * (decision 11), or this run's writes are unknown (decisions 13 and 15).
+   * Decide row and metadata authority independently. A named row write
+   * supersedes a seed even when the values agree (D11). An unnamed read
+   * can promote changed metadata while leaving the row a seed (D15/D18).
+   * Replacement rewrites the physical rows, including rows that keep their
+   * existing authority. A reset supplies source rows after its truncate.
    */
-  private storedStatus(row: {
-    key: TKey
-    value: T
-    metadata?: unknown
-  }): `seed` | `kept` | `written` {
-    const state = this.collection?._state
-    if (!state) return `written`
+  private resolveStoredRow(
+    state: Collection<T, TKey, PersistedCollectionUtils>[`_state`],
+    row: StoredRow<T, TKey>,
+    current: T | undefined,
+    read: `subset` | `replacement` | `reset`,
+  ): StoredRowEdit<T, TKey> {
     const seeded = state.hydrationSeedKeys.has(row.key)
-    if (
-      equalPersistedSnapshotValues(
-        state.getAcceptedSyncedRow(row.key),
-        row.value,
-      ) &&
-      (this.keepsMetadata(row.key) ||
-        equalPersistedSnapshotValues(
-          this.syncControls.metadata?.row.get(row.key),
-          row.metadata,
-        ))
-    )
-      return seeded ? `seed` : `kept`
-    return !this.writesUnknown(row.key) &&
-      !this.runWrittenKeys.has(row.key) &&
-      (seeded || !state.syncedData.has(row.key))
-      ? `seed`
-      : `written`
+    const written = this.runWrittenKeys.has(row.key)
+    const peerUnknown = this.hasUnobservedPeerWrites(row.key)
+    const unknown = this.runWritesUnknown || peerUnknown
+    const reset = read === `reset`
+    const replace = read === `replacement`
+    const changed =
+      !reset &&
+      (!equalPersistedSnapshotValues(current, row.value) || (seeded && written))
+    const applied = state.syncedData.has(row.key)
+
+    let preserveRow: StoredRowEdit<T, TKey>[`preserveRow`]
+    if (!reset) {
+      if (!changed) preserveRow = seeded ? `seed` : `kept`
+      else if (!unknown && !written && (seeded || !applied))
+        preserveRow = `seed`
+    }
+    const writeRow = reset || replace || changed
+    // A local source value or replay-confirmed run-only set may be absent
+    // from storage (D16). Only an unresolved peer write can displace it.
+    const writer = this.runMetadataWriters.get(row.key)
+    const sourceMetadata =
+      writer === `retained` ? peerUnknown : writer === `peer` || unknown
+    const held = !reset && (current !== undefined || (replace && applied))
+    const metadata = sourceMetadata
+      ? `source`
+      : writeRow && !held
+        ? `seed`
+        : undefined
+    return {
+      row,
+      writeRow,
+      claimsSourceRow: changed && unknown,
+      preserveRow,
+      metadata,
+    }
   }
 
   /**
    * Opens a storage read's transaction. Core keeps the status of each key it
    * lists, a seed's included, so a later seed can still replace a seed, and
-   * records adapter authority for every other write. Without a list, the
-   * read is adapter work. A `begin` that opened no transaction, as in a
-   * retired sync run, marks nothing.
+   * records adapter authority for every other write. A `begin` that
+   * opens no transaction, as in a retired sync run, marks nothing.
    */
   private beginStorageRead(
-    statuses: ReadonlyMap<TKey, `seed` | `kept`> | undefined,
+    controls: SyncControlFns<T, TKey>,
+    statuses: ReadonlyMap<TKey, `seed` | `kept`>,
     sourceTruncate = false,
-  ): void {
+  ): StorageReadTransaction<TKey> | undefined {
     const state = this.collection?._state
-    const queued = state?.pendingSyncedTransactions.length ?? 0
-    this.syncControls.begin?.()
+    if (!state || controls !== this.syncControls) return
+    const queued = state.pendingSyncedTransactions.length
+    controls.begin?.()
+    if (controls !== this.syncControls) return
     const pending =
-      state && state.pendingSyncedTransactions.length > queued
+      state.pendingSyncedTransactions.length > queued
         ? state.pendingSyncedTransactions.at(-1)
         : undefined
-    if (!pending || !statuses) return
-    pending.preserveHydrationSeedKeys = new Set(statuses.keys())
+    if (!pending) return
     pending.sourceTruncate = sourceTruncate
     for (const [key, status] of statuses)
-      if (status === `seed`) state!.hydrationSeedKeys.add(key)
+      if (status === `seed`) state.hydrationSeedKeys.add(key)
+    return Object.assign(pending, {
+      preserveHydrationSeedKeys: new Set(statuses.keys()),
+    })
   }
 
-  /**
-   * Writes a stored row over the row this tab holds. A stored row is whole,
-   * so it replaces that row. Its metadata replaces this tab's unless this
-   * tab held the row and retains seed or local source metadata (D18).
-   */
-  private writeStoredRow(
-    row: { key: TKey; value: T; metadata?: unknown },
-    keepsMetadata: boolean,
+  private writeStorageRow(value: T, controls: SyncControlFns<T, TKey>): void {
+    controls.write?.({
+      type: `update`,
+      value,
+      [syncWriteNamesWholeRow]: true,
+    } as { type: `update`; value: T })
+  }
+
+  private applyStoredRow(
+    edit: StoredRowEdit<T, TKey>,
+    controls: SyncControlFns<T, TKey>,
+    transaction: StorageReadTransaction<TKey>,
+    unreadPeerMetadata?: Map<TKey, ReadPeerMetadata<TKey>>,
   ): void {
+    if (controls !== this.syncControls) return
+    const { row, writeRow, claimsSourceRow, metadata } = edit
+    // A covered row supplies the durable value: metadata lives with its row
+    // (decision 23), so a named set the stored row lacks revives nothing.
+    const metadataWasNamed = unreadPeerMetadata?.delete(row.key)
     // A read that finds the row this tab shows supplies no new authority.
     if (
+      writeRow &&
       !equalPersistedSnapshotValues(
         this.collection?._state.getAcceptedSyncedRow(row.key),
         row.value,
       )
     )
       this.learn(this.rowKnownAt, row.key, this.latestRowVersion)
-    this.syncControls.write?.({
-      type: `update`,
-      value: row.value,
-      [syncWriteNamesWholeRow]: true,
-    } as { type: `update`; value: T })
-    if (!keepsMetadata || !this.keepsMetadata(row.key))
-      this.writeStoredMetadata(row.key, row.metadata)
-  }
-
-  /**
-   * A known storage read keeps seed metadata and this tab's local source
-   * metadata (D18), including a value not yet durable. A named peer replacement
-   * supplies its own metadata (D11); unknown peer writes are judged by D15.
-   * A local truncate removes old seeds, but does not make later local writes
-   * unknown. Local writes after an unknown notice establish their key again.
-   */
-  private keepsMetadata(key: TKey): boolean {
-    const writer = this.runMetadataWriters.get(key)
-    if (writer === `local`)
-      return !this.peerWritesUnknown || this.keysKnownSincePeerWrites.has(key)
-    return writer === undefined && !this.writesUnknown(key)
-  }
-
-  private writeStoredMetadata(key: TKey, metadata: unknown): void {
-    const rowMetadata = this.syncControls.metadata?.row
-    if (equalPersistedSnapshotValues(rowMetadata?.get(key), metadata)) return
-    this.learn(this.metadataKnownAt, key, this.latestRowVersion)
-    if (metadata === undefined) rowMetadata?.delete(key)
-    else rowMetadata?.set(key, metadata)
-  }
-
-  /**
-   * The keys among stored rows whose status a storage read keeps. Under
-   * unknown writes every other row is a source's write (decision 15), which
-   * later reads must judge as this run's.
-   */
-  private keptStatuses(
-    rows: ReadonlyArray<{ key: TKey; value: T; metadata?: unknown }>,
-  ): Map<TKey, `seed` | `kept`> {
-    const statuses = new Map<TKey, `seed` | `kept`>()
-    for (const row of rows) {
-      const status = this.storedStatus(row)
-      if (status !== `written`) statuses.set(row.key, status)
-      else if (this.writesUnknown(row.key)) this.runWrittenKeys.add(row.key)
-    }
-    return statuses
+    if (writeRow) this.writeStorageRow(row.value, controls)
+    // getKey can synchronously reload the Collection during write().
+    if (controls !== this.syncControls) return
+    if (claimsSourceRow) this.runWrittenKeys.add(row.key)
+    if (metadata === undefined) return
+    const { key } = row
+    // A completed comparison settles the earlier unknown observation even
+    // when the metadata agrees. Compare after any truncate in this read.
+    if (this.peerWritesUnknown) this.keysKnownSincePeerWrites.set(key, `both`)
+    const rowMetadata = controls.metadata?.row
+    const value = row.metadata
+    if (
+      !rowMetadata ||
+      (!metadataWasNamed &&
+        equalPersistedSnapshotValues(rowMetadata.get(key), value))
+    )
+      return
+    if (metadata === `source` && transaction.preserveHydrationSeedKeys.has(key))
+      (transaction.preserveHydrationMetadata ??= new Map()).set(key, false)
+    if (!equalPersistedSnapshotValues(rowMetadata.get(key), value))
+      this.learn(this.metadataKnownAt, key, this.latestRowVersion)
+    if (value === undefined) rowMetadata.delete(key)
+    else rowMetadata.set(key, value)
   }
 
   private withInternalApply<TResult>(task: () => TResult): TResult {
@@ -4744,57 +4816,61 @@ class PersistedCollectionRuntime<
   }
 
   private applyRowsToCollection(
-    rows: Array<{ key: TKey; value: T; metadata?: unknown }>,
-    validationRows?: Array<{ key: TKey; value: T; metadata?: unknown }>,
+    rows: Array<StoredRow<T, TKey>>,
+    validationRows?: Array<StoredRow<T, TKey>>,
     collectionMetadata?: Array<{ key: string; value: unknown }>,
+    unreadPeerMetadata?: Map<TKey, ReadPeerMetadata<TKey>>,
   ): SyncAppliedReceipt {
-    if (
-      !this.syncControls.begin ||
-      !this.syncControls.write ||
-      !this.syncControls.commit
-    ) {
-      return true
+    const state = this.collection?._state
+    if (!state) return true
+    const controls = this.syncControls
+
+    const validation =
+      validationRows && new Map(validationRows.map((row) => [row.key, row]))
+    const edits: Array<StoredRowEdit<T, TKey> | { deleteKey: TKey }> = []
+    const statuses = new Map<TKey, `seed` | `kept`>()
+    const planRow = (row: StoredRow<T, TKey>, accepted: T | undefined) => {
+      const edit = this.resolveStoredRow(state, row, accepted, `subset`)
+      if (edit.preserveRow) statuses.set(row.key, edit.preserveRow)
+      edits.push(edit)
+    }
+    // Complete reads validate accepted keys, including held rows. A cached
+    // row keeps its seed status when a validation read supplies no source write.
+    if (validation) {
+      for (const [key, currentValue] of Array.from(
+        state.acceptedSyncedEntries(),
+      )) {
+        if (this.holdsHydrationSeed(key)) continue
+        const durable = validation.get(key)
+        if (durable) planRow(durable, currentValue)
+        else edits.push({ deleteKey: key })
+      }
+    }
+    for (const row of rows) {
+      // An accepted row a hold keeps from consumers is this tab's too.
+      const accepted = state.getAcceptedSyncedRow(row.key)
+      if (
+        (validation && accepted !== undefined) ||
+        this.holdsHydrationSeed(row.key)
+      )
+        continue
+      planRow(row, accepted)
     }
 
-    const base = this.collection?.base
-    const readRows = rows.filter(
-      (row) =>
-        !(validationRows && base?.has(row.key)) &&
-        !this.holdsHydrationSeed(row.key),
-    )
-
-    // An accepted row a hold keeps from consumers is this tab's too.
-    const held = new Set(
-      readRows
-        .filter(
-          (row) =>
-            base?.has(row.key) ||
-            this.collection?._state.getAcceptedSyncedRow(row.key) !== undefined,
-        )
-        .map((row) => row.key),
-    )
-
     return this.withInternalApply(() => {
-      // One read publishes once.
-      this.beginStorageRead(this.keptStatuses(readRows))
-      // A full durable snapshot validates already public keys. Only
-      // the requested subset may add keys to the public Collection.
-      if (validationRows) {
-        const durableRows = new Map(validationRows.map((row) => [row.key, row]))
-        for (const key of base?.keys() ?? []) {
-          if (this.holdsHydrationSeed(key)) continue
-          const durable = durableRows.get(key)
-          if (!durable) this.syncControls.write?.({ type: `delete`, key })
-          else if (!equalPersistedSnapshotValues(base?.get(key), durable.value))
-            this.writeStoredRow(durable, true)
-          else if (!this.keepsMetadata(key))
-            this.writeStoredMetadata(key, durable.metadata)
-        }
+      const transaction = this.beginStorageRead(controls, statuses)
+      if (!transaction) return true
+      for (const edit of edits) {
+        if (`deleteKey` in edit)
+          controls.write?.({ type: `delete`, key: edit.deleteKey })
+        else
+          this.applyStoredRow(edit, controls, transaction, unreadPeerMetadata)
       }
-      for (const row of readRows) this.writeStoredRow(row, held.has(row.key))
+      if (controls !== this.syncControls) return true
+      this.applyUnreadPeerMetadata(unreadPeerMetadata)
       if (collectionMetadata)
         this.applyCollectionMetadataSnapshot(collectionMetadata)
-      return this.syncControls.commit?.() ?? true
+      return controls.commit?.() ?? true
     })
   }
 
@@ -4863,23 +4939,18 @@ class PersistedCollectionRuntime<
   }
 
   private replaceCollectionSnapshot(
-    rows: Array<{ key: TKey; value: T; metadata?: unknown }>,
+    rows: Array<StoredRow<T, TKey>>,
     collectionMetadata: Array<{ key: string; value: unknown }>,
     replayDemand: boolean,
+    unreadPeerMetadata?: Map<TKey, ReadPeerMetadata<TKey>>,
   ): SyncAppliedReceipt {
-    if (
-      !this.syncControls.begin ||
-      !this.syncControls.write ||
-      !this.syncControls.commit ||
-      !this.syncControls.metadata
-    ) {
-      return true
-    }
+    const state = this.collection?._state
+    if (!state) return true
+    const controls = this.syncControls
 
-    const base = this.collection?.base
     // A seed accepted during a hold holds its row before it is public.
     const hydratedKeys = new Set(
-      Array.from(this.collection?._state.hydratedKeys ?? []).filter((key) =>
+      Array.from(state.hydratedKeys).filter((key) =>
         this.holdsHydrationSeed(key),
       ),
     )
@@ -4894,27 +4965,15 @@ class PersistedCollectionRuntime<
       !this.persistence.coordinator.isLeader(this.storageCollectionId)
     const truncate = replayDemand || (hydratedKeys.size === 0 && !followsLeader)
 
-    // An accepted row a hold keeps from consumers is this tab's too.
-    const state = this.collection?._state
-    const held = new Set(
-      rows
-        .filter(
-          (row) =>
-            base?.has(row.key) ||
-            state?.getAcceptedSyncedRow(row.key) !== undefined,
-        )
-        .map((row) => row.key),
-    )
-
     // Each accepted row that storage lacks is a source's delete, a row a
     // hold keeps from consumers included.
     const dropped = Array.from(
-      state?.acceptedSyncedEntries() ?? [],
+      state.acceptedSyncedEntries(),
       ([key]) => key,
     ).filter((key) => !hydratedKeys.has(key) && !rowKeys.has(key))
     // A reset's truncate clears a kept seed's row, which it writes back.
     const seedRows = replayDemand
-      ? Array.from(hydratedKeys, (key) => state?.getAcceptedSyncedRow(key))
+      ? Array.from(hydratedKeys, (key) => state.getAcceptedSyncedRow(key))
       : []
     // A reset truncated everything before it, so what storage holds after it
     // a source wrote in this run.
@@ -4925,36 +4984,43 @@ class PersistedCollectionRuntime<
       this.noteRunWrites(restored, restored, false)
     }
 
-    return this.withInternalApply(() => {
-      // A reload is a storage read, not a source write, so its truncate
-      // replaces rows without truncating source authority, and a row it
-      // finds unchanged keeps its status (decisions 9, 11, and 15). A reset
-      // is a source truncate of all but the seeds this tab holds.
-      // A reload's truncate keeps row metadata in core; a row that storage
-      // lacks has none, because metadata lives with its row (decision 23).
-      const statuses = replayDemand
-        ? new Map(Array.from(hydratedKeys, (key) => [key, `seed` as const]))
-        : this.keptStatuses(rows.filter((row) => !hydratedKeys.has(row.key)))
-      this.beginStorageRead(statuses, replayDemand)
-      if (truncate) this.syncControls.truncate?.()
-      for (const key of dropped)
-        this.syncControls.write?.({ type: `delete`, key })
-      for (const value of seedRows)
-        if (value !== undefined)
-          this.syncControls.write?.({
-            type: `update`,
-            value,
-            [syncWriteNamesWholeRow]: true,
-          } as { type: `update`; value: T })
+    const statuses = new Map<TKey, `seed` | `kept`>()
+    if (replayDemand) for (const key of hydratedKeys) statuses.set(key, `seed`)
+    const edits: Array<StoredRowEdit<T, TKey>> = []
+    for (const row of rows) {
+      if (hydratedKeys.has(row.key)) continue
+      const edit = this.resolveStoredRow(
+        state,
+        row,
+        state.getAcceptedSyncedRow(row.key),
+        replayDemand ? `reset` : `replacement`,
+      )
+      if (edit.preserveRow) statuses.set(row.key, edit.preserveRow)
+      edits.push(edit)
+    }
 
-      for (const row of rows) {
-        if (hydratedKeys.has(row.key)) continue
-        // A reset's truncate clears metadata; a reload's keeps it.
-        this.writeStoredRow(row, !replayDemand && held.has(row.key))
-      }
+    return this.withInternalApply(() => {
+      // A reload's truncate replaces rows and keeps source authority and the
+      // metadata of the rows it keeps (D9/D11/D15); a row that storage lacks
+      // loses its metadata with it (decision 23). A reset truncates source
+      // authority too, except for the seeds this tab holds.
+      const transaction = this.beginStorageRead(
+        controls,
+        statuses,
+        replayDemand,
+      )
+      if (!transaction) return true
+      if (truncate) controls.truncate?.()
+      for (const key of dropped) controls.write?.({ type: `delete`, key })
+      for (const value of seedRows)
+        if (value !== undefined) this.writeStorageRow(value, controls)
+      for (const edit of edits)
+        this.applyStoredRow(edit, controls, transaction, unreadPeerMetadata)
+      if (controls !== this.syncControls) return true
+      this.applyUnreadPeerMetadata(unreadPeerMetadata)
 
       this.applyCollectionMetadataSnapshot(collectionMetadata)
-      return this.syncControls.commit?.() ?? true
+      return controls.commit?.() ?? true
     })
   }
 
@@ -5019,7 +5085,7 @@ class PersistedCollectionRuntime<
   private rejectBufferedSyncTransaction(
     transaction: BufferedSyncTransaction<T, TKey>,
     recover: boolean,
-  ): false {
+  ): void {
     if (recover) {
       // Recovery needs this apply mutex. Start it after the abandoned turn;
       // the old transaction must never replay into the new cache generation.
@@ -5034,39 +5100,41 @@ class PersistedCollectionRuntime<
     const error = new SyncTransactionAbortedError()
     if (!transaction.rejectApplied) throw error
     transaction.rejectApplied(error)
-    return false
   }
 
   // Check synchronously at the application boundary: renewal may return
   // before a paused run's continuation observes expiry or scoped recovery.
   private isBufferedSyncTransactionCurrent(
     transaction: BufferedSyncTransaction<T, TKey>,
-  ): boolean {
-    this.throwIfTerminal()
+  ): true | undefined {
+    // A replacement run owns its own failure. Retired work still aborts.
     this.throwIfLifecycleReplaced(transaction.lifecycleGeneration)
-    const expired = !transaction.internal && this.hasExpiredCacheClaim()
+    this.throwIfTerminal()
+    const expired = this.hasExpiredCacheClaim()
     if (
-      (transaction.admittedStorageCollectionId !== undefined &&
-        transaction.admittedStorageCollectionId !== this.storageCollectionId) ||
-      (!transaction.internal && this.scopedRecoveryPending) ||
+      transaction.admittedStorageCollectionId !== this.storageCollectionId ||
+      this.scopedRecoveryPending ||
       expired
-    )
-      return this.rejectBufferedSyncTransaction(transaction, expired)
+    ) {
+      this.rejectBufferedSyncTransaction(transaction, expired)
+      return
+    }
     return true
   }
 
   private async admitBufferedSyncTransactionUnsafe(
     transaction: BufferedSyncTransaction<T, TKey>,
     scopedAdapter?: HydrationPersistenceAdapter,
-  ): Promise<boolean> {
-    if (!this.isBufferedSyncTransactionCurrent(transaction)) return false
+  ): Promise<true | undefined> {
+    if (!this.isBufferedSyncTransactionCurrent(transaction)) return
+    const adapter = scopedAdapter ?? this.persistence.adapter
     if (
-      !transaction.internal &&
-      this.cacheGenerationClaim &&
-      (scopedAdapter ?? this.persistence.adapter).renewCacheGenerationClaim &&
-      !(await this.renewCacheClaim(scopedAdapter ?? this.persistence.adapter))
-    )
-      return this.rejectBufferedSyncTransaction(transaction, true)
+      adapter.renewCacheGenerationClaim &&
+      !(await this.renewCacheClaim(adapter))
+    ) {
+      this.rejectBufferedSyncTransaction(transaction, true)
+      return
+    }
     return true
   }
 
@@ -5102,25 +5170,20 @@ class PersistedCollectionRuntime<
         )
         this.throwIfLifecycleReplaced(transaction.lifecycleGeneration)
       }
-      const applied = transaction.internal
-        ? this.withInternalApply(transaction.applyToCollection)
-        : transaction.applyToCollection()
+      const applied = transaction.applyToCollection()
       applicationReturned = true
       abortedDuringApplication = transaction.signal?.aborted === true
-      // Inside the apply mutex, internal work waits only for acceptance: a
-      // local mutation's handler may need this mutex, and the rows publish
-      // when that mutation settles. A source transaction is stored once it is
-      // visible, except one held by a persisting optimistic transaction,
-      // which is stored now so a handler can await its acceptance.
-      if (transaction.internal) await whenSyncAccepted(applied)
-      else if (
-        applied !== true &&
-        !this.collection?._state.hasPersistingTransaction()
-      )
-        await applied
+      // Persist once the source transaction is visible. An optimistic
+      // handler can await its acceptance before releasing its publication.
+      if (applied !== true) {
+        const receipt = this.collection?._state.hasPersistingTransaction()
+          ? whenSyncAccepted(applied)
+          : applied
+        if (receipt !== true) await receipt
+      }
       this.throwIfLifecycleReplaced(transaction.lifecycleGeneration)
 
-      if (!transaction.internal && !guarded) {
+      if (!guarded) {
         await this.persistAndBroadcastExternalSyncTransactionUnsafe(
           transaction,
           scopedAdapter,
@@ -5183,10 +5246,6 @@ class PersistedCollectionRuntime<
     transaction: BufferedSyncTransaction<T, TKey>,
     scopedAdapter?: HydrationPersistenceAdapter,
   ): Promise<void> {
-    if (transaction.internal) {
-      return
-    }
-
     this.throwIfLifecycleReplaced(transaction.lifecycleGeneration)
     if (
       !transaction.truncate &&
@@ -5366,8 +5425,11 @@ class PersistedCollectionRuntime<
             value: operation.value as Record<string, unknown>,
           }
     })
+    // A leader can forward this transaction after a gap. Its ID still
+    // identifies this source when the message sender is another node.
+    const prefix = (this.sourceTxIdPrefix ??= `${safeRandomUUID()}:`)
     return {
-      txId: safeRandomUUID(),
+      txId: `${prefix}${safeRandomUUID()}`,
       term: streamPosition.term,
       seq: streamPosition.seq,
       rowVersion: streamPosition.rowVersion,
@@ -5799,12 +5861,27 @@ class PersistedCollectionRuntime<
       this.persistence.adapter,
       this.cacheGenerationClaim?.claimId,
     )
-    this.coordinatorUnsubscribe = this.persistence.coordinator.subscribe(
-      this.storageCollectionId,
-      (message) => {
-        this.onCoordinatorMessage(message)
-      },
-    )
+    const lifecycleGeneration = this.lifecycleGeneration
+    // A synchronous provider can deliver before subscribe returns. Start
+    // processing only after successful setup, in that same delivery order.
+    const pending: Array<ProtocolEnvelope<unknown>> = []
+    let unsubscribe: (() => void) | undefined
+    let deliver = (message: ProtocolEnvelope<unknown>): void => {
+      pending.push(message)
+    }
+    try {
+      unsubscribe = this.persistence.coordinator.subscribe(
+        this.storageCollectionId,
+        (message) => deliver(message),
+      )
+    } finally {
+      deliver = (message) => {
+        if (unsubscribe && lifecycleGeneration === this.lifecycleGeneration)
+          this.onCoordinatorMessage(message)
+      }
+    }
+    this.coordinatorUnsubscribe = unsubscribe
+    pending.forEach(deliver)
   }
 
   private onCoordinatorMessage(message: ProtocolEnvelope<unknown>): void {
@@ -5950,7 +6027,7 @@ class PersistedCollectionRuntime<
         // This payload could have been committed before the schema reset.
         // The current durable snapshot is the only safe row authority.
         await this.runInHydrationScope((adapter) =>
-          this.reloadUnknownWritesUnsafe(adapter),
+          this.reloadUnknownWritesUnsafe(adapter, lifecycleGeneration),
         )
         return
       }
@@ -6013,7 +6090,10 @@ class PersistedCollectionRuntime<
       hasGapAcrossTerms
 
     if (hasGap) {
-      if (!(await this.recoverFromSeqGapUnsafe(lifecycleGeneration))) return
+      if (
+        !(await this.recoverFromSeqGapUnsafe(lifecycleGeneration, txCommitted))
+      )
+        return
       if (lifecycleGeneration !== this.lifecycleGeneration) return
       if (txCommitted.latestRowVersion <= this.publicRowVersion)
         return this.applyLateNoticeUnsafe(txCommitted)
@@ -6058,8 +6138,8 @@ class PersistedCollectionRuntime<
 
   private async recoverFromSeqGapUnsafe(
     lifecycleGeneration: number,
-  ): Promise<boolean> {
-    if (lifecycleGeneration !== this.lifecycleGeneration) return false
+    trigger: TxCommitted,
+  ): Promise<true | undefined> {
     // Gap recovery waits for a reserved commit before it asks the leader. It
     // is a hydration cycle only from the point where it will change rows
     // (maintainer decision on PR #2265): after pullSince answers, and before
@@ -6084,41 +6164,52 @@ class PersistedCollectionRuntime<
       // The replay read may have started under a live claim and returned
       // after expiry. Recovery needs the apply mutex held by this callback,
       // so schedule it after discarding the old response.
-      if (this.scopedRecoveryPending) return false
+      if (
+        lifecycleGeneration !== this.lifecycleGeneration ||
+        this.scopedRecoveryPending
+      )
+        return
       if (
         this.cacheGenerationClaim &&
         !(await this.renewCacheClaim(this.persistence.adapter))
       ) {
         this.scheduleCacheClaimRecovery(lifecycleGeneration)
-        return false
+        return
       }
 
-      if (pullResponse) {
-        if (lifecycleGeneration !== this.lifecycleGeneration) return false
-
-        if (pullResponse.ok) {
-          this.beginHydrationCycle()
-          this.observeStreamPosition(
-            pullResponse.latestTerm,
-            pullResponse.latestSeq,
-            pullResponse.latestRowVersion,
+      if (lifecycleGeneration !== this.lifecycleGeneration) return
+      if (pullResponse?.ok) {
+        this.beginHydrationCycle()
+        this.observeStreamPosition(
+          pullResponse.latestTerm,
+          pullResponse.latestSeq,
+          pullResponse.latestRowVersion,
+        )
+        const deltas = pullResponse.requiresFullReload
+          ? undefined
+          : pullResponse.deltas
+        if (!deltas) {
+          // Once the pull covers the trigger, carry its named writes into
+          // the read. Replay can distinguish later writes to those keys.
+          const isSourceEcho =
+            this.sourceTxIdPrefix !== undefined &&
+            trigger.txId.startsWith(this.sourceTxIdPrefix)
+          const namedTrigger =
+            !trigger.requiresFullReload &&
+            !isSourceEcho &&
+            trigger.latestRowVersion <= pullResponse.latestRowVersion
+              ? trigger
+              : undefined
+          await this.runInHydrationScope((adapter) =>
+            this.reloadUnknownWritesUnsafe(
+              adapter,
+              lifecycleGeneration,
+              false,
+              true,
+              namedTrigger,
+            ),
           )
-          if (pullResponse.requiresFullReload) {
-            await this.runInHydrationScope((adapter) =>
-              this.reloadUnknownWritesUnsafe(adapter, false, true),
-            )
-            this.advancePublicRowVersion(pullResponse.latestRowVersion)
-            return true
-          }
-          const deltas = pullResponse.deltas
-          if (!deltas) {
-            await this.runInHydrationScope((adapter) =>
-              this.reloadUnknownWritesUnsafe(adapter, false, true),
-            )
-            this.advancePublicRowVersion(pullResponse.latestRowVersion)
-            return true
-          }
-
+        } else {
           await this.runInHydrationScope(async (adapter) => {
             // Each journal entry is a named notice at its own position; its
             // effects this tab already learned teach nothing (D6/D11). This
@@ -6147,35 +6238,32 @@ class PersistedCollectionRuntime<
                 false,
               )
               if (unlearned)
-                await this.invalidateFromCommittedTxUnsafe(
+                await this.invalidateFromTargetedTxUnsafe(
                   unlearned,
                   adapter,
                   true,
                 )
             }
           })
-          if (lifecycleGeneration !== this.lifecycleGeneration) return false
-          this.advancePublicRowVersion(pullResponse.latestRowVersion)
-          return true
         }
+        if (lifecycleGeneration !== this.lifecycleGeneration) return
+        this.advancePublicRowVersion(pullResponse.latestRowVersion)
+        return true
       }
     }
 
-    if (lifecycleGeneration !== this.lifecycleGeneration) return false
     // A gap is not a schema reset. Replace the durable snapshot in one
     // publication so readers never see an empty intermediate Collection.
     // The missed notices named no keys, so every stored row may be this
     // run's.
     await this.runInHydrationScope((adapter) =>
-      this.reloadUnknownWritesUnsafe(adapter),
+      this.reloadUnknownWritesUnsafe(adapter, lifecycleGeneration),
     )
-    if (lifecycleGeneration !== this.lifecycleGeneration) return false
+    if (lifecycleGeneration !== this.lifecycleGeneration) return
     this.advancePublicRowVersion(this.latestRowVersion)
 
-    if (this.mode === `sync-present`) {
-      for (const options of this.activeSubsets.values()) {
-        this.queueRemoteSubsetEnsure(options)
-      }
+    for (const options of this.activeSubsets.values()) {
+      this.queueRemoteSubsetEnsure(options)
     }
     return true
   }
@@ -6289,6 +6377,7 @@ class PersistedCollectionRuntime<
     // follower requests its demand again.
     await this.reloadActiveSubsetsUnsafe(
       adapter,
+      lifecycleGeneration,
       /* skipUnchangedReplace */ false,
       /* restoreResetBaseline */ this.syncMode === `eager`,
       /* replayDemand */ true,
@@ -6296,67 +6385,89 @@ class PersistedCollectionRuntime<
     )
   }
 
-  private recordNamedPeerWrites(
-    notice: Pick<
-      Extract<TxCommitted, { requiresFullReload: false }>,
-      | `changedRows`
-      | `deletedKeys`
-      | `rowMetadataMutations`
-      | `latestRowVersion`
-    >,
+  /**
+   * Records a named notice's writes at its durable position. A peer's row
+   * names its metadata only when the notice carries no metadata list, as a
+   * legacy notice does; a delete clears metadata with its row (decision 23).
+   */
+  private noteNamedPeerWrites(
+    notice: TargetedTxInvalidation & Pick<TxCommitted, `latestRowVersion`>,
   ): void {
     const position = notice.latestRowVersion
-    // A peer's row comes with its metadata (decision 11).
-    for (const key of [
-      ...notice.changedRows.map((row) => row.key as TKey),
-      ...notice.deletedKeys.map((key) => key as TKey),
-    ]) {
-      this.runWrittenKeys.add(key)
+    const namesMetadata = (key: TKey) => {
       this.runMetadataWriters.set(key, `peer`)
-      this.learn(this.rowKnownAt, key, position)
       this.learn(this.metadataKnownAt, key, position)
     }
-    for (const { key } of notice.rowMetadataMutations ?? []) {
-      this.runMetadataWriters.set(key as TKey, `peer`)
-      this.learn(this.metadataKnownAt, key as TKey, position)
+    for (const row of notice.changedRows) {
+      const key = row.key as TKey
+      this.runWrittenKeys.add(key)
+      this.learn(this.rowKnownAt, key, position)
+      // Legacy notices omit rowMetadataMutations and name both objects.
+      if (notice.rowMetadataMutations === undefined) namesMetadata(key)
     }
+    for (const deletedKey of notice.deletedKeys) {
+      const key = deletedKey as TKey
+      this.runWrittenKeys.add(key)
+      this.learn(this.rowKnownAt, key, position)
+      namesMetadata(key)
+    }
+    for (const { key } of notice.rowMetadataMutations ?? [])
+      namesMetadata(key as TKey)
   }
-
   private async invalidateFromCommittedTxUnsafe(
     txCommitted: TxCommitted,
     adapter: HydrationPersistenceAdapter,
-    continuesHydrationCycle = false,
   ): Promise<void> {
-    if (!txCommitted.requiresFullReload) this.recordNamedPeerWrites(txCommitted)
+    if (!txCommitted.requiresFullReload) {
+      await this.invalidateFromTargetedTxUnsafe(txCommitted, adapter)
+      return
+    }
+    const lifecycleGeneration = this.lifecycleGeneration
     if (this.scopedRecovery) {
-      if (txCommitted.requiresFullReload) this.runWritesUnknown = true
       this.refreshScopedSubsets()
       return
     }
+    await this.runInHydrationScope(
+      (scopedAdapter) =>
+        this.reloadUnknownWritesUnsafe(
+          scopedAdapter,
+          lifecycleGeneration,
+          txCommitted.reconciliationReload,
+        ),
+      adapter,
+    )
+  }
+
+  private async invalidateFromTargetedTxUnsafe(
+    txCommitted: TargetedTxInvalidation & Pick<TxCommitted, `latestRowVersion`>,
+    adapter: HydrationPersistenceAdapter,
+    continuesHydrationCycle = false,
+  ): Promise<void> {
+    // The notice and each replay delta were admitted for a bound Collection.
+    const collection = this.collection!
+    const lifecycleGeneration = this.lifecycleGeneration
+    this.noteNamedPeerWrites(txCommitted)
+    if (this.scopedRecovery) {
+      this.refreshScopedSubsets()
+      return
+    }
+
     const reloadActiveSubsets = (skipUnchangedReplace = false) =>
       this.runInHydrationScope(
         (scopedAdapter) =>
           this.reloadActiveSubsetsUnsafe(
             scopedAdapter,
+            lifecycleGeneration,
             skipUnchangedReplace,
             /* restoreResetBaseline */ false,
             /* replayDemand */ false,
             continuesHydrationCycle,
+            txCommitted.rowMetadataMutations?.length
+              ? { mutations: txCommitted.rowMetadataMutations }
+              : undefined,
           ),
         adapter,
       )
-
-    if (txCommitted.requiresFullReload) {
-      await this.runInHydrationScope(
-        (scopedAdapter) =>
-          this.reloadUnknownWritesUnsafe(
-            scopedAdapter,
-            txCommitted.reconciliationReload === true,
-          ),
-        adapter,
-      )
-      return
-    }
 
     const changedKeyCount =
       txCommitted.changedRows.length + txCommitted.deletedKeys.length
@@ -6381,27 +6492,18 @@ class PersistedCollectionRuntime<
     const hasChangedAndDeletedKey = txCommitted.deletedKeys.some((key) =>
       changedKeys.has(key),
     )
-    // A row that held transactions write is ambiguous in the same way while
-    // consumers still see the earlier row, unless the notice carries exactly
-    // that row: a commit this tab already knows rereads nothing.
-    const hasChangedPublicKey = txCommitted.changedRows.some((row) => {
-      if (this.collection?.base.has(row.key as TKey)) return true
-      const held = this.collection?._state.getAcceptedSyncedRow(row.key as TKey)
-      return (
-        held !== undefined && !equalPersistedSnapshotValues(held, row.value)
-      )
-    })
-    const hasUnseenDemandedKey =
-      this.activeSubsets.size > 0 &&
-      txCommitted.changedRows.some(
-        (row) => !this.collection?.base.has(row.key as TKey),
-      )
-    if (
-      hasRepeatedChange ||
-      hasChangedAndDeletedKey ||
-      hasChangedPublicKey ||
-      (this.syncMode === `on-demand` && hasUnseenDemandedKey)
-    ) {
+    // Active on-demand queries need the durable result of every changed
+    // row. Otherwise only previously seen or differing held rows need it.
+    const needsChangedRowRead =
+      (this.syncMode === `on-demand` &&
+        this.activeSubsets.size > 0 &&
+        txCommitted.changedRows.length > 0) ||
+      txCommitted.changedRows.some(({ key, value }) => {
+        if (collection.base.has(key as TKey)) return true
+        const held = collection._state.getAcceptedSyncedRow(key as TKey)
+        return held !== undefined && !equalPersistedSnapshotValues(held, value)
+      })
+    if (hasRepeatedChange || hasChangedAndDeletedKey || needsChangedRowRead) {
       await reloadActiveSubsets()
       return
     }
@@ -6421,7 +6523,7 @@ class PersistedCollectionRuntime<
    * writes, over any seed they land on (decision 11).
    */
   private async applyTargetedInvalidationUnsafe(
-    txCommitted: TxCommitted & { requiresFullReload: false },
+    txCommitted: TargetedTxInvalidation,
   ): Promise<void> {
     const subsetEvaluators = Array.from(this.activeSubsets.values()).map(
       (opt) => (opt.where ? compileSingleRowExpression(opt.where) : null),
@@ -6459,16 +6561,8 @@ class PersistedCollectionRuntime<
       for (const deletedKey of txCommitted.deletedKeys)
         this.syncControls.write?.({ type: `delete`, key: deletedKey as TKey })
 
-      // This tab applies a peer's row metadata only to rows it holds; a row
-      // it lacks brings its metadata from storage when loaded (decision 23).
-      txCommitted.rowMetadataMutations?.forEach((mutation) => {
-        applyRowMetadataWrite(
-          this.syncControls.metadata?.row,
-          (key) => this.collection?._state.hasAcceptedSyncedRow(key) === true,
-          mutation.key as TKey,
-          mutation,
-        )
-      })
+      for (const mutation of txCommitted.rowMetadataMutations ?? [])
+        this.applyNamedPeerMetadata(mutation)
 
       txCommitted.collectionMetadataMutations?.forEach((mutation) => {
         applyMetadataWrite(
@@ -6483,6 +6577,32 @@ class PersistedCollectionRuntime<
     await this.acceptPeerNoticeReceipt(applied)
   }
 
+  private applyNamedPeerMetadata(mutation: PersistedRowMetadataMutation): void {
+    const key = mutation.key as TKey
+    // This tab applies a peer's row metadata only to rows it holds; a row
+    // it lacks brings its metadata from storage when loaded (decision 23).
+    applyRowMetadataWrite(
+      this.syncControls.metadata?.row,
+      (rowKey) => this.collection?._state.hasAcceptedSyncedRow(rowKey) === true,
+      key,
+      mutation,
+    )
+    // A named value or clear ends uncertainty about the metadata. A read of
+    // the row may still have to account for an older gap.
+    if (this.peerWritesUnknown && !this.keysKnownSincePeerWrites.has(key))
+      this.keysKnownSincePeerWrites.set(key, `metadata`)
+  }
+
+  private applyUnreadPeerMetadata(
+    mutations?: ReadonlyMap<TKey, PersistedRowMetadataMutation<TKey>>,
+  ): void {
+    // Apply names for which the row read supplied no evidence, in that
+    // read's own transaction, to the rows this tab holds (decision 23).
+    if (!mutations) return
+    for (const mutation of mutations.values())
+      this.applyNamedPeerMetadata(mutation)
+  }
+
   /**
    * Reloads storage after notices that named no keys: any stored row or
    * metadata of a key this tab has not written since may be a source's
@@ -6490,34 +6610,53 @@ class PersistedCollectionRuntime<
    */
   private async reloadUnknownWritesUnsafe(
     adapter: HydrationPersistenceAdapter,
+    lifecycleGeneration: number,
     skipUnchangedReplace = false,
     continuesHydrationCycle = false,
+    namedTrigger?: TargetedTxInvalidation &
+      Pick<TxCommitted, `latestRowVersion`>,
   ): Promise<void> {
+    if (lifecycleGeneration !== this.lifecycleGeneration) return
+    if (namedTrigger) this.noteNamedPeerWrites(namedTrigger)
     this.peerWritesUnknown = true
     this.keysKnownSincePeerWrites.clear()
     await this.reloadActiveSubsetsUnsafe(
       adapter,
+      lifecycleGeneration,
       skipUnchangedReplace,
       /* restoreResetBaseline */ false,
       /* replayDemand */ false,
       continuesHydrationCycle,
+      namedTrigger?.rowMetadataMutations?.length
+        ? {
+            mutations: namedTrigger.rowMetadataMutations,
+            throughRowVersion: namedTrigger.latestRowVersion,
+          }
+        : undefined,
     )
   }
 
   private async reloadActiveSubsetsUnsafe(
     adapter: HydrationPersistenceAdapter,
-    skipUnchangedReplace = false,
-    restoreResetBaseline = false,
-    replayDemand = false,
+    lifecycleGeneration: number,
+    skipUnchangedReplace: boolean,
+    restoreResetBaseline: boolean,
+    replayDemand: boolean,
     // A reset's reload continues the cycle its truncate began.
-    continuesHydrationCycle = false,
+    continuesHydrationCycle: boolean,
+    peerMetadata?: {
+      mutations: ReadonlyArray<PersistedRowMetadataMutation>
+      throughRowVersion?: number
+    },
   ): Promise<void> {
+    // The SQLite scope can admit this call after cleanup or a restart.
+    const collection = this.collection
+    if (!collection || lifecycleGeneration !== this.lifecycleGeneration) return
     if (this.scopedRecovery) {
       this.refreshScopedSubsets()
       return
     }
     if (!continuesHydrationCycle) this.beginHydrationCycle()
-    const lifecycleGeneration = this.lifecycleGeneration
     const truncateGeneration = this.sourceTruncateGeneration
     const activeSubsetOptions = Array.from(this.activeSubsets.values())
     if (restoreResetBaseline && activeSubsetOptions.length === 0) {
@@ -6526,23 +6665,25 @@ class PersistedCollectionRuntime<
     const evaluators = activeSubsetOptions.map((options) =>
       options.where ? compileSingleRowExpression(options.where) : null,
     )
-    // A filtered read has no authority over public rows that were already
-    // outside every active predicate. Validate those keys against the complete
-    // durable snapshot; only active demand may admit previously unseen keys.
-    const outsideDemandKeys = activeSubsetOptions.some(
-      (options) =>
-        options.limit != null ||
-        options.offset != null ||
-        options.cursor != null,
-    )
-      ? []
-      : Array.from(this.collection?.base ?? [])
-          .filter(
-            ([key, row]) =>
-              !this.holdsHydrationSeed(key) &&
-              !matchesAnySubset(row, evaluators),
-          )
-          .map(([key]) => key)
+    // A filtered read has no authority over accepted rows that were already
+    // outside every active predicate, including rows behind a core hold.
+    // Validate those keys against the complete durable snapshot; only active
+    // demand may admit previously unseen keys. Without demand, every accepted
+    // key is validated.
+    const outsideDemandKeys: Array<TKey> = []
+    const hasActiveDemand = activeSubsetOptions.length > 0
+    if (
+      !activeSubsetOptions.some(
+        (options) =>
+          options.limit != null ||
+          options.offset != null ||
+          options.cursor != null,
+      )
+    ) {
+      for (const [key, row] of collection._state.acceptedSyncedEntries())
+        if (!this.holdsHydrationSeed(key) && !matchesAnySubset(row, evaluators))
+          outsideDemandKeys.push(key)
+    }
 
     this.hydratedDemands.clear()
     const hydrationContext = {}
@@ -6554,6 +6695,8 @@ class PersistedCollectionRuntime<
         ReturnType<typeof adapter.loadResumeSnapshot>
       >
       let collectionMetadata: Array<{ key: string; value: unknown }> = []
+      let namedMetadata: ReadonlyArray<ReadPeerMetadata> | undefined =
+        peerMetadata?.mutations
       try {
         // A certificate is meaningful only within one storage target/claim.
         // Recovery cannot substitute a different generation between these reads.
@@ -6628,7 +6771,48 @@ class PersistedCollectionRuntime<
           )
             break
         }
+        if (
+          peerMetadata?.throughRowVersion !== undefined &&
+          durableSnapshot.latestRowVersion > peerMetadata.throughRowVersion
+        ) {
+          // The pull and the durable read take separate turns. Once the read
+          // can include a later write, an old set must not restore metadata
+          // after a row was deleted. A complete replay can keep unrelated
+          // named writes and settle writes to the same key through the
+          // position this read observed.
+          const position = durableSnapshot.latestRowVersion
+          const later = await adapter.pullSince?.(
+            target,
+            peerMetadata.throughRowVersion,
+          )
+          if (lifecycleGeneration !== this.lifecycleGeneration) return
+          if (
+            !later ||
+            later.requiresFullReload ||
+            !later.deltas ||
+            later.latestRowVersion < position
+          ) {
+            namedMetadata = undefined
+          } else {
+            const mutations = new Map(
+              peerMetadata.mutations.map((edit) => [edit.key, edit]),
+            )
+            for (const delta of later.deltas) {
+              if (delta.latestRowVersion > position) continue
+              for (const key of delta.deletedKeys)
+                if (mutations.has(key))
+                  mutations.set(key, deleteRowMetadataMutation(key))
+              for (const edit of delta.rowMetadataMutations)
+                if (mutations.has(edit.key)) mutations.set(edit.key, edit)
+            }
+            namedMetadata = Array.from(mutations.values(), (edit) => ({
+              ...edit,
+              confirmedByReplay: true,
+            }))
+          }
+        }
       } catch (error) {
+        if (lifecycleGeneration !== this.lifecycleGeneration) return
         // Recovery may have started while the adapter read was awaited.
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
         if (this.scopedRecovery) return
@@ -6645,7 +6829,7 @@ class PersistedCollectionRuntime<
       // A peer reload can hold its persisted read past claim expiry. Its
       // rows and metadata cannot publish under the old generation. Recovery
       // needs this apply mutex, so start it only after this callback returns.
-      if (this.isScopedRecoveryPending()) return
+      // Renewal already skips a claim when scoped recovery has started.
       if (this.cacheGenerationClaim && !(await this.renewCacheClaim(adapter))) {
         this.scheduleCacheClaimRecovery(lifecycleGeneration)
         return
@@ -6662,36 +6846,40 @@ class PersistedCollectionRuntime<
         this.latestRowVersion,
         durableSnapshot.latestRowVersion,
       )
-      if (activeSubsetOptions.length === 0) {
-        // Retired demand does not hide already public rows. Validate only
-        // those keys; do not publish unrelated durable rows without demand.
-        await this.acceptPeerNoticeReceipt(
-          this.applyRowsToCollection(
-            [],
-            durableSnapshot.rows as Array<{
-              key: TKey
-              value: T
-              metadata?: unknown
-            }>,
-            collectionMetadata,
-          ),
-        )
-      } else if (
-        // Equal public rows do not republish.
+      const unreadPeerMetadata = namedMetadata
+        ? new Map(
+            namedMetadata.map((mutation) => {
+              const typed = mutation as ReadPeerMetadata<TKey>
+              return [typed.key, typed]
+            }),
+          )
+        : undefined
+      // Equal public rows do not republish. Without demand, validate only
+      // accepted keys; do not publish unrelated durable rows without demand.
+      if (
+        !hasActiveDemand ||
         !skipUnchangedReplace ||
         !this.matchesCollectionSnapshot(mergedRows, collectionMetadata)
       ) {
-        const rows = Array.from(mergedRows, ([key, row]) => ({
-          key,
-          value: row.value,
-          metadata: row.metadata,
-        }))
-        const applied = this.replaceCollectionSnapshot(
-          rows,
-          collectionMetadata,
-          replayDemand,
+        await this.acceptPeerNoticeReceipt(
+          hasActiveDemand
+            ? this.replaceCollectionSnapshot(
+                Array.from(mergedRows, ([key, row]) => ({
+                  key,
+                  value: row.value,
+                  metadata: row.metadata,
+                })),
+                collectionMetadata,
+                replayDemand,
+                unreadPeerMetadata,
+              )
+            : this.applyRowsToCollection(
+                [],
+                durableSnapshot.rows as Array<StoredRow<T, TKey>>,
+                collectionMetadata,
+                unreadPeerMetadata,
+              ),
         )
-        await this.acceptPeerNoticeReceipt(applied)
       }
       if (lifecycleGeneration === this.lifecycleGeneration) {
         // The SQLite read establishes publication through this row version.
@@ -7002,7 +7190,7 @@ function createWrappedSyncConfig<
         transaction: OpenSyncTransaction<T, TKey>,
       ) => {
         // A transaction binds to a storage read when it commits (decision 12).
-        if (transaction.internal || !runtime.isHydratingNow()) return
+        if (!runtime.isHydratingNow()) return
         // A commit cannot replay inside a read ahead of an older source
         // commit already waiting for its ordinary mutex turn. Keep the read
         // binding so a diverted partial update still receives its baseline.
@@ -7028,7 +7216,7 @@ function createWrappedSyncConfig<
         transaction: OpenSyncTransaction<T, TKey>,
       ) => {
         const openTransaction = getOpenTransaction()
-        if (openTransaction && !openTransaction.internal) {
+        if (openTransaction) {
           transaction.hasDependentSuccessor = true
         }
       }
@@ -7364,6 +7552,10 @@ function createWrappedSyncConfig<
           assertHydrationSequenceCurrent(transaction)
 
           params.begin(transaction.beginOptions)
+          const writeBaseline =
+            transaction.baselineMetadata &&
+            params.metadata &&
+            params.collection._captureBaselineRowMetadata()
           if (transaction.truncateOptions)
             params.truncate(transaction.truncateOptions)
           captureSeedBases(transaction)
@@ -7399,6 +7591,17 @@ function createWrappedSyncConfig<
                 write,
               )
             }
+            if (
+              writeBaseline &&
+              transaction.baselineMetadata &&
+              !signal?.aborted
+            ) {
+              runtime.seedBaselineMetadata(
+                transaction.baselineMetadata,
+                params.metadata.row,
+                writeBaseline,
+              )
+            }
             for (const [key, write] of transaction.collectionMetadataWrites) {
               applyMetadataWrite(params.metadata.collection, key, write)
             }
@@ -7408,9 +7611,12 @@ function createWrappedSyncConfig<
           // aborted; only then do core's own holds cover its keys.
           transaction.handedToCollection = signal?.aborted !== true
           const applied = params.commit(signal)
-          // Only a transaction core received is a source write of this run;
-          // an abandoned one wrote nothing.
-          if (!transaction.internal && transaction.handedToCollection)
+          // A row key or publication callback can reload during application.
+          // Authority from the old transaction belongs to its original run.
+          if (
+            transaction.handedToCollection &&
+            transaction.lifecycleGeneration === runtime.getLifecycleGeneration()
+          )
             runtime.noteRunWrites(
               transaction.operationKeys,
               transaction.rowMetadataWrites.keys(),
@@ -7486,11 +7692,10 @@ function createWrappedSyncConfig<
         },
         reserveCommitTurn: () => {
           const openTransaction = getOpenTransaction()
-          // A transaction a reset abandoned cannot reserve again.
+          // An abandoned transaction or a failed run cannot reserve again.
           if (
             openTransaction &&
-            !openTransaction.internal &&
-            !openTransaction.terminalFailure
+            !(openTransaction.terminalFailure ?? getTerminalFailure())
           )
             openTransaction.reservesCommitTurn = true
         },
@@ -7633,8 +7838,6 @@ function createWrappedSyncConfig<
           // A snapshot replaces every synced row, durable ones included, as a
           // truncate at its start does.
           if (options?.snapshot) runtime.noteSourceTruncate()
-          const terminalFailure = getTerminalFailure()
-          const internal = runtime.isApplyingInternally()
           const transaction: OpenSyncTransaction<T, TKey> = {
             operations: [],
             partialUpdateOperationIndexes: new Set(),
@@ -7646,14 +7849,8 @@ function createWrappedSyncConfig<
             collectionMetadataWrites: new Map(),
             truncate: options?.snapshot === true,
             beginOptions: options,
-            internal,
             lifecycleGeneration: runtime.getLifecycleGeneration(),
             operationKeys: new Set(),
-            hasDependentSuccessor: false,
-            // A transaction binds to a storage read when it commits
-            // (decision 12), so it may stay open across one.
-            queuedBecauseHydrating: false,
-            ...(terminalFailure === undefined ? {} : { terminalFailure }),
           }
           if (options?.snapshot) endDemandCoverage(transaction)
           transactionStack.push(transaction)
@@ -7680,11 +7877,9 @@ function createWrappedSyncConfig<
             message.type === `update` &&
             sourceSyncConfig.rowUpdateMode !== `full`
           ) {
-            if (!openTransaction.internal) {
-              openTransaction.partialUpdateOperationIndexes.add(
-                openTransaction.operations.length,
-              )
-            }
+            openTransaction.partialUpdateOperationIndexes.add(
+              openTransaction.operations.length,
+            )
             for (const pending of pendingPublicationTransactions) {
               if (
                 pending.truncate ||
@@ -7702,7 +7897,7 @@ function createWrappedSyncConfig<
             openTransaction.metadataOverRowBeneath.delete(
               normalization.operation.key,
             )
-          if (message.type === `insert` && !openTransaction.internal)
+          if (message.type === `insert`)
             openTransaction.insertOperations.add(normalization.operation)
           openTransaction.operations.push(normalization.operation)
           openTransaction.operationKeys.add(normalization.operation.key)
@@ -7838,7 +8033,6 @@ function createWrappedSyncConfig<
                   )
                 },
                 list: (prefix?: string) => {
-                  if (startupState.cleanedUp) return []
                   const merged = new Map(
                     params
                       .metadata!.collection.list()
@@ -7859,16 +8053,19 @@ function createWrappedSyncConfig<
                       applyMetadataWrite(merged, key, metadataWrite)
                     }
                   }
-                  for (const owner of new Set(pendingOwners.values())) {
-                    markPendingMetadataDependency(owner)
-                  }
                   for (const transaction of transactionStack) {
                     for (const [
                       key,
                       metadataWrite,
                     ] of transaction.collectionMetadataWrites) {
+                      pendingOwners.delete(key)
                       applyMetadataWrite(merged, key, metadataWrite)
                     }
+                  }
+                  // Depend only on pending writes that still decide this
+                  // list, including deletes that keep a matching key absent.
+                  for (const owner of new Set(pendingOwners.values())) {
+                    markPendingMetadataDependency(owner)
                   }
 
                   return Array.from(merged.entries())
@@ -7924,10 +8121,8 @@ function createWrappedSyncConfig<
             throw new NoPendingSyncTransactionCommitError()
           }
 
-          if (openTransaction.internal) {
-            return applyTransactionToCollection(openTransaction, signal)
-          }
-
+          // These controls belong to the source. A source callback can run
+          // during an internal read or publication and still owes storage.
           if (signal?.aborted) {
             const error = new SyncTransactionAbortedError()
             return abortPublicationTransaction(openTransaction, error)
@@ -7941,12 +8136,10 @@ function createWrappedSyncConfig<
             operations: openTransaction.operations,
             partialUpdateOperationIndexes:
               openTransaction.partialUpdateOperationIndexes,
-            insertOperations: openTransaction.insertOperations,
             rowMetadataWrites: openTransaction.rowMetadataWrites,
             collectionMetadataWrites: openTransaction.collectionMetadataWrites,
             hydrationSequence: openTransaction.hydrationSequence,
             truncate: openTransaction.truncate,
-            internal: false,
             // The handoff fills it; the durable step reads it.
             seedBases: (openTransaction.seedBases = new Map()),
             lifecycleGeneration: openTransaction.lifecycleGeneration,
@@ -7959,15 +8152,16 @@ function createWrappedSyncConfig<
             ) => {
               const baselineOperations: Array<
                 NormalizedSyncOperation<T, TKey>
-              > = rows.map(({ key, value, metadata }) => ({
+              > = rows.map(({ key, value }) => ({
                 type: `update`,
                 key,
                 value,
-                metadata: metadata as Record<string, unknown> | undefined,
               }))
               openTransaction.operations = baselineOperations.concat(
                 openTransaction.operations,
               )
+              const baselineMetadata = (openTransaction.baselineMetadata ??=
+                new Map())
               for (const { key, value, metadata } of rows) {
                 // The baseline row comes first, under the transaction's own
                 // writes of the key.
@@ -7978,15 +8172,10 @@ function createWrappedSyncConfig<
                     value: { ...value, ...staged?.value },
                     partial: false,
                   })
-                if (
-                  metadata !== undefined &&
-                  !openTransaction.rowMetadataWrites.has(key)
-                ) {
-                  openTransaction.rowMetadataWrites.set(key, {
-                    type: `set`,
-                    value: metadata,
-                  })
-                }
+                // Keep the recovery read out of the durable source writes.
+                // Core receives its metadata with the row and judges whether
+                // the value is still a seed (D4/D9/D15/D18).
+                baselineMetadata.set(key, metadata)
               }
             },
             captureSeedBases: () => captureSeedBases(openTransaction),
@@ -8864,6 +9053,39 @@ export function encodePersistedStorageKey(key: string | number): string {
   }
 
   return `s:${key}`
+}
+
+/**
+ * Project row metadata for notices and replay. The adapter applies inline
+ * metadata in row-mutation order, then applies the explicit list.
+ */
+function deleteRowMetadataMutation(
+  key: string | number,
+): PersistedRowMetadataMutation {
+  return { type: `delete`, key }
+}
+
+export function getPersistedTxRowMetadataMutations(
+  tx: Pick<PersistedTx, `mutations` | `rowMetadataMutations`>,
+): Array<PersistedRowMetadataMutation> {
+  let inline: Map<string, PersistedRowMetadataMutation> | undefined
+  for (const mutation of tx.mutations) {
+    if (mutation.type === `delete`) {
+      inline?.delete(encodePersistedStorageKey(mutation.key))
+    } else if (mutation.metadataChanged === true) {
+      inline ??= new Map()
+      inline.set(
+        encodePersistedStorageKey(mutation.key),
+        mutation.metadata === undefined
+          ? deleteRowMetadataMutation(mutation.key)
+          : { type: `set`, key: mutation.key, value: mutation.metadata },
+      )
+    }
+  }
+  if (!inline?.size) return tx.rowMetadataMutations ?? []
+  for (const mutation of tx.rowMetadataMutations ?? [])
+    inline.set(encodePersistedStorageKey(mutation.key), mutation)
+  return Array.from(inline.values())
 }
 
 export function decodePersistedStorageKey(encoded: string): string | number {

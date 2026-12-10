@@ -43,10 +43,7 @@ import type { LiveQueryCollectionUtils } from '../query/live/collection-config-b
 import type { Deferred } from '../deferred'
 
 /**
- * Internal marker on a sync write: an update that names the whole row, as an
- * insert does. The persisted wrapper hands an insert it already judged this
- * way. It is not part of the public sync API.
- *
+ * Internal marker for a whole-row update the wrapping sync has already judged.
  * @internal
  */
 export const syncWriteNamesWholeRow: unique symbol = Symbol()
@@ -341,33 +338,29 @@ export class CollectionSyncManager<
               messageType = disposition
             }
 
-            if (
-              `value` in messageWithOptionalKey &&
-              devBuild() &&
-              process.env.NODE_ENV !== `production`
-            ) {
+            if (`value` in messageWithOptionalKey && devBuild()) {
               this.checkReusedRow(key, messageType, messageWithOptionalKey)
             }
 
             // An insert names the whole row, so it replaces the row even as
-            // an update. A wrapping sync that judged its insert already marks
-            // it as such an update: its metadata then changes only through
-            // the wrapper's own writes.
+            // an update. A wrapping sync can also name the whole row without
+            // asking core to judge it as an insert during a projection rebuild.
             const message = {
               ...messageWithOptionalKey,
               type: messageType,
               key,
               originalSyncType:
-                messageWithOptionalKey.type === `insert` ||
-                (
-                  messageWithOptionalKey as {
-                    [syncWriteNamesWholeRow]?: true
-                  }
-                )[syncWriteNamesWholeRow]
+                messageWithOptionalKey.type === `insert`
                   ? (`insert` as const)
-                  : undefined,
+                  : (
+                        messageWithOptionalKey as {
+                          [syncWriteNamesWholeRow]?: true
+                        }
+                      )[syncWriteNamesWholeRow]
+                    ? (`update` as const)
+                    : undefined,
             } as OptimisticChangeMessage<TOutput, TKey> & {
-              originalSyncType?: `insert`
+              originalSyncType?: `insert` | `update`
             }
             pendingTransaction.operations.push(message)
             this.state.stagePendingSyncOperation(
@@ -621,6 +614,28 @@ export class CollectionSyncManager<
       write,
     })
     pendingTransaction.rowMetadataWrites.set(key, write)
+  }
+
+  /** Bind recovered metadata to the transaction the persistence wrapper opened. */
+  public captureBaselineRowMetadata():
+    ((key: TKey, value: unknown, preserveSeed: boolean) => void) | undefined {
+    const transaction = this.state.pendingSyncedTransactions.at(-1)
+    if (!transaction || transaction.committed) return
+    return (key, value, preserveSeed) => {
+      if (
+        this.state.pendingSyncedTransactions.at(-1) !== transaction ||
+        transaction.committed ||
+        transaction.invalidationError !== undefined ||
+        transaction.rowMetadataWrites.has(key)
+      )
+        return
+      this.writeExplicitRowMetadata(
+        key,
+        value === undefined ? { type: `delete` } : { type: `set`, value },
+      )
+      if (preserveSeed)
+        (transaction.preserveHydrationMetadata ??= new Map()).set(key, true)
+    }
   }
 
   private createSyncMetadataApi(

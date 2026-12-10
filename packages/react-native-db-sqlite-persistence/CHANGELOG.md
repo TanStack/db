@@ -1,5 +1,19 @@
 # @tanstack/react-native-db-sqlite-persistence
 
+## 1.0.0-rc.1.8
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @tanstack/db-sqlite-persistence-core@1.0.0-rc.1.8
+
+## 1.0.0-rc.1.7
+
+### Patch Changes
+
+- Updated dependencies [[`c54b6f3`](https://github.com/TanStack/db/commit/c54b6f30ba7af9b146cdbcc7797ffc7035124629), [`bc9de77`](https://github.com/TanStack/db/commit/bc9de77d60d3602f02dc5c1ace0520ab7784cd26)]:
+  - @tanstack/db-sqlite-persistence-core@1.0.0-rc.1.7
+
 ## 1.0.0-rc.1.6
 
 ### Patch Changes

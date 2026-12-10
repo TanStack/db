@@ -35,10 +35,10 @@ export function getLazyLoadTargets(
   }
 
   if (lazyFrom.type === `queryRef` && containsUnionFrom(lazyFrom.query.from)) {
-    const targets = getTargetsFromQueryRef(
+    const targets = getTargetsFromExpression(
       lazyFrom.query,
-      lazyAlias,
       lazySourceExpr,
+      lazyAlias,
     )
     return dedupeLazyLoadTargets(targets)
   }
@@ -96,52 +96,36 @@ export function containsUnionFrom(from: From): boolean {
   return false
 }
 
-function getTargetsFromQueryRef(
+/** Resolve coalesce once; QueryRef expressions first leave their outer alias. */
+function getTargetsFromExpression(
   query: QueryIR,
-  outerAlias: string,
   expr: unknown,
+  outerAlias?: string,
 ): Array<LazyLoadTarget> {
   if (!expr || typeof expr !== `object` || !(`type` in expr)) {
     return []
   }
 
   const expression = expr as BasicExpression
+  if (outerAlias === undefined && expression.type === `ref`) {
+    return getTargetsFromPropRef(query, expression)
+  }
+
   if (expression.type === `func` && expression.name === `coalesce`) {
     return dedupeLazyLoadTargets(
       expression.args.flatMap((arg) =>
-        getTargetsFromQueryRef(query, outerAlias, arg),
+        getTargetsFromExpression(query, arg, outerAlias),
       ),
     )
   }
 
+  if (outerAlias === undefined) return []
   const ref = toPropRef(expression)
   if (!ref || ref.path[0] !== outerAlias) {
     return []
   }
 
   return getTargetsFromPropRef(query, new PropRef(ref.path.slice(1)))
-}
-
-function getTargetsFromExpression(
-  query: QueryIR,
-  expr: unknown,
-): Array<LazyLoadTarget> {
-  if (!expr || typeof expr !== `object` || !(`type` in expr)) {
-    return []
-  }
-
-  const expression = expr as BasicExpression
-  if (expression.type === `ref`) {
-    return getTargetsFromPropRef(query, expression)
-  }
-
-  if (expression.type === `func` && expression.name === `coalesce`) {
-    return dedupeLazyLoadTargets(
-      expression.args.flatMap((arg) => getTargetsFromExpression(query, arg)),
-    )
-  }
-
-  return []
 }
 
 function getTargetsFromPropRef(
@@ -188,7 +172,7 @@ function getTargetsFromPropRef(
     return []
   }
 
-  return getTargetsFromQueryRef(source.query, source.alias, ref)
+  return getTargetsFromExpression(source.query, ref, source.alias)
 }
 
 function getSourceFromAlias(

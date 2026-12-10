@@ -681,6 +681,16 @@ export class CollectionImpl<
     return this._state.hydratedKeys.has(key)
   }
 
+  /** @internal Whether a DbClient seed supplied absent row metadata. */
+  public _hasBareHydratedMetadata(key: TKey): boolean {
+    return this._state.hasBareHydratedMetadata(key)
+  }
+
+  /** @internal Target recovered metadata at the current open sync transaction. */
+  public _captureBaselineRowMetadata() {
+    return this._sync.captureBaselineRowMetadata()
+  }
+
   /** @internal */
   public _deferSyncStart(): boolean {
     return this._sync.deferStart()

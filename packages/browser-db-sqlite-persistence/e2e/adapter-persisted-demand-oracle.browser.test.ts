@@ -19,6 +19,7 @@ afterAll(async () => {
   await browser?.close()
 }, 120000)
 const profiles = {
+  'adapter.supabase.persisted-demand.chromium-opfs': `supabase`,
   'adapter.query.persisted-demand.chromium-opfs': `query`,
   'adapter.electric.persisted-demand.chromium-opfs': `electric`,
   'adapter.powersync.persisted-demand.chromium-opfs': `powersync`,
@@ -48,9 +49,11 @@ for (const [property, name] of Object.entries(profiles)) {
         `../powersync-db-collection/src/powersync.ts#powerSyncCollectionOptions`,
         `../trailbase-db-collection/src/trailbase.ts#trailBaseCollectionOptions`,
         `../convex-db-collection/src/options.ts#createConvexOptions`,
+        `../supabase-db-collection/src/db.ts#supabaseCollectionOptions`,
         `../db-sqlite-persistence-core/src/persisted.ts`,
       ],
       path: `Actual ${name} SDK in Chromium over controlled provider input and closed/reopened worker/OPFS`,
+      realtime: name === `supabase`,
     },
   )
 }

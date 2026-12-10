@@ -32,8 +32,8 @@ type PendingSyncOperation<
   T extends object,
   TKey extends string | number,
 > = OptimisticChangeMessage<T, TKey> & {
-  /** Preserve adapter intent when queue changes require reclassification. */
-  originalSyncType?: `insert`
+  /** An adapter insert or an already-judged whole-row update. */
+  originalSyncType?: `insert` | `update`
   /** A partial update admitted against a row must not become an upsert. */
 }
 
@@ -78,6 +78,8 @@ interface PendingSyncedTransaction<
    * read's seed rows.
    */
   preserveHydrationSeedKeys?: ReadonlySet<TKey>
+  /** Per-key seed preservation for metadata when its authority differs. */
+  preserveHydrationMetadata?: Map<TKey, boolean>
   /**
    * Set on a truncate that keeps `preserveHydrationSeedKeys`: a schema reset
    * on demand truncates the source's state of every other key (decision 20).
@@ -98,12 +100,18 @@ export type StagedSyncTransaction<TKey extends string | number> = {
   operations: ReadonlyArray<{ key: unknown }>
   rowMetadataWrites: ReadonlyMap<TKey, unknown>
   preserveHydrationSeedKeys?: ReadonlySet<TKey>
+  preserveHydrationMetadata?: ReadonlyMap<TKey, boolean>
   sourceTruncate?: boolean
 }
 
+export type SourceTruncate<TKey extends string | number> = Pick<
+  StagedSyncTransaction<TKey>,
+  `truncate` | `preserveHydrationSeedKeys` | `sourceTruncate`
+>
+
 /** Whether a sync transaction truncates the source's state of this key. */
 export function truncatesSourceKey<TKey extends string | number>(
-  transaction: StagedSyncTransaction<TKey>,
+  transaction: SourceTruncate<TKey>,
   key: TKey,
 ): boolean {
   const kept = transaction.preserveHydrationSeedKeys
@@ -166,6 +174,9 @@ export class CollectionStateManager<
   public syncedCollectionMetadata = new Map<string, unknown>()
   public hydrationSeedKeys = new Set<TKey>()
   public hydratedKeys = new Set<TKey>()
+  // A bare DbClient seed can supply metadata absence even when source
+  // authority prevents it from supplying the row.
+  private bareHydratedMetadataKeys?: Set<TKey>
   // DbClient may receive a stale hydration chunk after adapter work. Each key
   // whose row metadata an applied adapter write fixed maps to whether that
   // write deleted the row: row metadata is a separate object, closed to later
@@ -902,6 +913,16 @@ export class CollectionStateManager<
     return this.pendingSyncedTransactions.at(-1)?.committed === false
   }
 
+  /** Remember which accepted DbClient metadata seeds supplied absence. */
+  noteHydratedMetadata(key: TKey, bare: boolean): void {
+    if (bare) (this.bareHydratedMetadataKeys ??= new Set()).add(key)
+    else this.bareHydratedMetadataKeys?.delete(key)
+  }
+
+  hasBareHydratedMetadata(key: TKey): boolean {
+    return this.bareHydratedMetadataKeys?.has(key) === true
+  }
+
   /** Whether an accepted sync transaction is not yet visible. */
   hasHeldSyncTransaction(): boolean {
     return this.pendingSyncedTransactions.some(
@@ -952,7 +973,7 @@ export class CollectionStateManager<
   private mergesOverRow(operation: PendingSyncOperation<TOutput, TKey>) {
     return (
       operation.type === `update` &&
-      operation.originalSyncType !== `insert` &&
+      operation.originalSyncType === undefined &&
       (this.config.sync.rowUpdateMode || `partial`) === `partial`
     )
   }
@@ -1302,6 +1323,7 @@ export class CollectionStateManager<
               this.syncedMetadata,
               this.hydrationSeedKeys,
               this.hydratedKeys,
+              this.bareHydratedMetadataKeys ?? new Set<TKey>(),
               this.appliedAdapterKeys ?? new Set<TKey>(),
             ])
               for (const key of keys.keys())
@@ -1386,11 +1408,14 @@ export class CollectionStateManager<
           // row's delete never happened, so a later seed still supplies it.
           if (metadataWrite.type === `set` && !this.syncedData.has(key))
             continue
-          if (
-            !transaction.preserveHydrationSeedKeys?.has(key) &&
-            !this.appliedAdapterKeys?.has(key)
-          )
-            this.appliedAdapterKeys?.set(key, false)
+          if (!(
+            transaction.preserveHydrationMetadata?.get(key) ??
+            transaction.preserveHydrationSeedKeys?.has(key)
+          )) {
+            this.bareHydratedMetadataKeys?.delete(key)
+            if (!this.appliedAdapterKeys?.has(key))
+              this.appliedAdapterKeys?.set(key, false)
+          }
           if (metadataWrite.type === `delete`) {
             this.syncedMetadata.delete(key)
             continue
@@ -1711,6 +1736,7 @@ export class CollectionStateManager<
     this.heldOptimisticRows.clear()
     this.hydrationSeedKeys.clear()
     this.hydratedKeys.clear()
+    this.bareHydratedMetadataKeys?.clear()
     this.appliedAdapterKeys?.clear()
     this.hasAppliedAdapterTruncate = false
     this.adapterTruncateKeptKeys.clear()

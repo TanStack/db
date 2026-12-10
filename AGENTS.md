@@ -1,7 +1,5 @@
 # Agent Coding Guidelines for TanStack DB
 
-This guide provides principles and patterns for AI agents contributing to the TanStack DB codebase. These guidelines are derived from PR review patterns and reflect the quality standards expected in this project.
-
 ## Think like a scientist
 
 Treat the code as an implementation of laws about observable behavior. Before
@@ -37,13 +35,50 @@ oracle guide below and a small [instrument library](docs/contributing/instrument
 that is also available for other design work. Select instruments as needed;
 routine work does not require a full instrument sequence.
 
-## How oracle work is scored
+<!-- BEGIN @tanstack/oracles (template 4) -->
 
-Every behavior change in an area that an oracle owns has two possible paths.
-The maintainer runs hostile auditors on every pull request. The auditors look
-for the shortcuts listed below and report each one. Pick the path with this in
-mind: a shortcut does not finish the task sooner. It moves the work into
-review, where it costs more.
+### Installed oracle skills and gap checks
+
+The root workspace pins `@tanstack/oracles` and its ESLint plugin to the
+same commit. Use the skills shipped with that pin:
+
+- Before exploring an oracle or proposing laws, read
+  `node_modules/@tanstack/oracles/skills/oracles-explore/SKILL.md`.
+- Before changing an oracle or production code it owns, read
+  `node_modules/@tanstack/oracles/skills/oracles-design/SKILL.md`.
+- Before reviewing oracle work, read
+  `node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md`.
+- Before acting on review findings, read
+  `node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md`.
+- When setting up or upgrading the tools, read
+  `node_modules/@tanstack/oracles/skills/oracles-setup/SKILL.md`.
+
+Read each applicable skill in full. The checked-in pointers under
+`.agents/skills/` and `.claude/skills/` resolve to the installed version.
+The package Vitest configs discover oracle tests in
+`packages/*/tests/**/*oracle*.test.ts`. Some owners share models and drivers
+in other `*oracle*` modules.
+
+Run `pnpm gap-report --package <package-dir> --source <package-relative-source-list> --seed <seed>`
+on the owned production files. Rebuild any changed workspace dependencies
+before the SQLite gap check, for example `pnpm --filter @tanstack/db build`
+after a core edit. The gap runner bundles the dependency's built export.
+Keep the seed fixed when comparing reports and retain the final report link
+or run identifier in the evidence. A passing Vitest run supplies RED/GREEN
+evidence. Run the gap check as well before claiming mutation coverage.
+Run `pnpm lint:changed` and typecheck the affected packages.
+
+<!-- END @tanstack/oracles -->
+
+## Changing behavior in an oracle-owned area
+
+A change in an area that an oracle owns is ready when it follows the
+oracle-first path, avoids every item in
+[the not-ready list](#a-pull-request-is-not-ready-if-it-contains-any-of-these),
+and includes [the evidence block](#the-evidence-block). Every pull request is
+reviewed against these requirements. Take the oracle-first path because it is
+cheaper overall: a shortcut moves the same work into review rounds, where each
+fix tends to break a neighboring law.
 
 ### The oracle migration and gap ratchet
 
@@ -97,20 +132,18 @@ inherit a clean model of the subsystem that they can extend in place.
 Change production first, then adjust the oracle until it passes: relax a
 comparison, add an exclusion, change a model rule to match the new output, or
 add one fixed history. The tests pass, but nothing shows that the oracle can
-see the defect class. Auditors find the gap. Each finding costs a fix, a new
+see the defect class. Review finds the gap. Each finding costs a fix, a new
 witness, and another review round, and the next fix often breaks a
 neighboring law that the oracle still cannot see.
 
 In one recorded case, a production-first rewrite of reload handling needed four
 more review rounds and about ten follow-up commits. Each round found a defect
 in the previous round's fix. A grammar-first pass then found the last defect on
-its first run, and the fix that followed made the rule smaller. The result is
-usually the same code, after much more work, rework, and maintainer
-frustration.
+its first run, and the fix that followed made the rule smaller.
 
-### Extra credit
+### Reviewers also value
 
-Work earns extra credit for:
+These are not required, but they make a pull request stronger:
 
 - an oracle improvement that has proof: a declared reach, a RED result on the
   parent commit, a GREEN result, and a mutant that fails.
@@ -119,10 +152,7 @@ Work earns extra credit for:
 - a production change that is clean and light in shipped bytes, especially one
   that removes states, branches, or recovery paths.
 
-### Penalties
-
-Auditors penalize these shortcuts heavily, and a pull request that contains one
-is not ready:
+### A pull request is not ready if it contains any of these
 
 - **Production first:** a production change in an oracle-owned area without a
   RED result from the extended oracle on the code before the change.
@@ -226,236 +256,44 @@ behavior. The production driver and comparison check whether the implementation
 refines the model for the exercised histories and observations. If a change
 revises one of these contracts, update all three in the same pull request. Do not update only the assertions to match new production output.
 
-## Table of Contents
+## Project review preferences
 
-1. [Type Safety](#type-safety)
-2. [Code Organization](#code-organization)
-3. [Algorithm Efficiency](#algorithm-efficiency)
-4. [Semantic Correctness](#semantic-correctness)
-5. [Abstraction Design](#abstraction-design)
-6. [Code Clarity](#code-clarity)
-7. [Testing Requirements](#testing-requirements)
-8. [Function Design](#function-design)
-9. [Modern JavaScript Patterns](#modern-javascript-patterns)
-10. [Edge Cases and Corner Cases](#edge-cases-and-corner-cases)
-11. [Git and PR Hygiene](#git-and-pr-hygiene)
-12. [Code Weight and Fail-Fast Design](#code-weight-and-fail-fast-design)
+Reviewers here ask for these:
 
-## Type Safety
+- Use `unknown` and type guards, not `any`. Give the most precise return type.
+- Prefer positive predicates (`refs.every((r) => r.path[0] !== alias)` over
+  `!refs.some(...)`).
+- Pass dependencies as explicit parameters instead of closing over them, for
+  example in work handed to a scheduler. Use a closure when it makes the code
+  simpler, not to hide a dependency.
+- Algorithm efficiency: keep worst-case work polynomial in the input. Do not
+  re-queue blocked items in a way that makes queue processing quadratic, and
+  do not search permutations or assignments. Use a `Set` or `Map` for
+  membership checks on large collections.
+- Name values for their role, not their data structure (`viewKeys`, not
+  `viewKeysMap`). Say `dependentBuilders` for things that depend on something.
+- Hide representation behind a method on the class that owns it.
+- Question every optional field; for example, `collection` is always required
+  for query collections.
+- Extract logic you would write twice. Update or delete comments that a
+  refactor makes stale.
 
-### Avoid `any` Types
+## Query-semantics traps
 
-**❌ Bad:**
+- Subset logic: a query with no limit is never a subset of one with a limit.
+  Intersecting predicates that carry `LIMIT` does not give the intersection of
+  their results (`age >= 18 LIMIT 1` intersected with `age >= 20 LIMIT 3` is not
+  `age >= 20 LIMIT 1`). Check `IN` with 0 or 1 elements, `EQ` against `IN`, and
+  ranges against equality.
+- Limit and offset: check a limit that is `undefined`, 0, 1, or very large, and
+  an offset past the end of the data.
+- Key encoding: string keys must not collide across types (numeric `1` and the
+  string `"__number__1"` must stay distinct).
+- Async order: a snapshot can resolve after the up-to-date message; ignore the
+  stale snapshot. Test races between async operations and operations on
+  promises that have already resolved.
 
-```typescript
-function processData(data: any) {
-  return data.value
-}
-
-const result: any = someOperation()
-```
-
-**✅ Good:**
-
-```typescript
-function processData(data: unknown) {
-  if (isDataObject(data)) {
-    return data.value
-  }
-  throw new Error('Invalid data')
-}
-
-const result: TQueryData = someOperation()
-```
-
-**Key Principles:**
-
-- Use `unknown` instead of `any` when the type is truly unknown
-- Provide proper type annotations for return values
-- Use type guards to narrow `unknown` types safely
-- If you find yourself using `any`, question whether there's a better type
-
-## Code Organization
-
-### Extract Common Logic
-
-**❌ Bad:**
-
-```typescript
-// Duplicated logic in multiple places
-function processA() {
-  const key = typeof value === 'number' ? `__number__${value}` : String(value)
-  // ...
-}
-
-function processB() {
-  const key = typeof value === 'number' ? `__number__${value}` : String(value)
-  // ...
-}
-```
-
-**✅ Good:**
-
-```typescript
-function serializeKey(value: string | number): string {
-  return typeof value === 'number' ? `__number__${value}` : String(value)
-}
-
-function processA() {
-  const key = serializeKey(value)
-  // ...
-}
-
-function processB() {
-  const key = serializeKey(value)
-  // ...
-}
-```
-
-### Organize Utilities
-
-**Key Principles:**
-
-- Extract serialization/deserialization logic into utility files
-- When you see identical or near-identical code blocks, extract to a helper function
-- Prefer small, focused utility functions over large inline implementations
-- Move reusable logic into utility modules (e.g., `utils/`, `helpers/`)
-
-### Function Size and Complexity
-
-**❌ Bad:**
-
-```typescript
-function syncData() {
-  // 200+ lines of logic handling multiple concerns
-  // - snapshot phase
-  // - buffering
-  // - sync state management
-  // - error handling
-  // all inline...
-}
-```
-
-**✅ Good:**
-
-```typescript
-function syncData() {
-  handleSnapshotPhase()
-  manageBuffering()
-  updateSyncState()
-  handleErrors()
-}
-
-function handleSnapshotPhase() {
-  // Focused logic for snapshot phase
-}
-```
-
-**Key Principle:** If a function is massive, extract logical sections into separate functions. This improves readability and maintainability.
-
-## Algorithm Efficiency
-
-### Be Mindful of Time Complexity
-
-**❌ Bad: O(n²) Queue Processing:**
-
-```typescript
-// Processes elements in queue, but elements may need multiple passes
-while (queue.length > 0) {
-  const job = queue.shift()
-  if (hasUnmetDependencies(job)) {
-    queue.push(job) // Re-queue, causing O(n²) behavior
-  } else {
-    processJob(job)
-  }
-}
-```
-
-**✅ Good: Dependency-Aware Processing:**
-
-```typescript
-// Use a data structure that respects dependencies
-// Process only jobs with no unmet dependencies
-// Consider topological sort for DAG-like structures
-const readyJobs = jobs.filter((job) => !hasUnmetDependencies(job))
-readyJobs.forEach(processJob)
-```
-
-### Use Appropriate Data Structures
-
-**❌ Bad:**
-
-```typescript
-// O(n) lookup for each check
-const items = ['foo', 'bar', 'baz' /* hundreds more */]
-if (items.includes(searchValue)) {
-  // ...
-}
-```
-
-**✅ Good:**
-
-```typescript
-// O(1) lookup
-const items = new Set(['foo', 'bar', 'baz' /* hundreds more */])
-if (items.has(searchValue)) {
-  // ...
-}
-```
-
-**Key Principles:**
-
-- For membership checks on large collections, use `Set` instead of `Array.includes()`
-- Be aware of nested loops and their complexity implications
-- Consider the worst-case scenario, especially for operations that could process many items
-- Use appropriate data structures (Set for lookups, Map for key-value, etc.)
-
-## Semantic Correctness
-
-### Ensure Logic Matches Intent
-
-**❌ Bad:**
-
-```typescript
-// Intending to check if subset limit is more restrictive than superset
-function isLimitSubset(
-  subset: number | undefined,
-  superset: number | undefined,
-) {
-  return subset === undefined || superset === undefined || subset <= superset
-}
-
-// Problem: If subset has no limit but superset does, returns true (incorrect)
-```
-
-**✅ Good:**
-
-```typescript
-function isLimitSubset(
-  subset: number | undefined,
-  superset: number | undefined,
-) {
-  // Subset with no limit cannot be a subset of one with a limit
-  return superset === undefined || (subset !== undefined && subset <= superset)
-}
-```
-
-### Validate Intersections and Unions
-
-When merging predicates or combining queries, ensure the semantics are correct:
-
-**Example Problem:**
-
-```sql
--- Query 1: WHERE age >= 18 LIMIT 1
--- Query 2: WHERE age >= 20 LIMIT 3
--- Naive intersection: WHERE age >= 20 LIMIT 1
--- Problem: This may not return the actual intersection of results
-```
-
-**Key Principle:** Think carefully about what operations like intersection, union, and subset mean for your specific use case. Consider edge cases with limits, ordering, and predicates.
-
-### Reject Multiple Copies of `@tanstack/db`
+## Reject Multiple Copies of `@tanstack/db`
 
 TanStack DB does not support interoperability between multiple copies of
 `@tanstack/db` in one runtime.
@@ -466,123 +304,6 @@ Keep the existing duplicate-instance check, which throws
 replace its error with a warning. SSR and test runners may evaluate the
 package twice without exchanging values; do not reject those independent
 loads or add per-value tracking solely to detect unsupported cross-copy use.
-
-## Abstraction Design
-
-### Avoid Leaky Abstractions
-
-**❌ Bad:**
-
-```typescript
-class Collection {
-  getViewKey(key: TKey): string {
-    // Caller needs to know internal representation
-    return `${this._state.viewKeyPrefix}${key}`
-  }
-}
-
-// Usage exposes internals
-const viewKey = collection.getViewKey(key)
-if (viewKey.startsWith(PREFIX)) {
-  /* ... */
-}
-```
-
-**✅ Good:**
-
-```typescript
-class Collection {
-  getViewKey(key: TKey): string {
-    // Delegate to state manager, hiding implementation
-    return this._state.getViewKey(key)
-  }
-}
-
-class CollectionStateManager {
-  getViewKey(key: TKey): string {
-    return `${this.viewKeyPrefix}${key}`
-  }
-}
-```
-
-**Key Principles:**
-
-- Encapsulate implementation details within the responsible class
-- Don't expose internal data structures or representations
-- Use delegation to maintain clean boundaries between components
-- Keep internal properties private when possible
-
-### Proper Encapsulation
-
-**Key Principle:** If you need to access a property or method from outside a class, add a public method that delegates to the internal implementation rather than exposing the internal property directly.
-
-## Code Clarity
-
-### Prefer Positive Predicates
-
-**❌ Bad:**
-
-```typescript
-if (!refs.some((ref) => ref.path[0] === outerAlias)) {
-  // treat as safe
-}
-```
-
-**✅ Good:**
-
-```typescript
-if (refs.every((ref) => ref.path[0] !== outerAlias)) {
-  // treat as safe
-}
-```
-
-**Key Principle:** Positive conditions (every, all) are generally easier to understand than negated conditions (not some).
-
-### Simplify Complex Conditions
-
-**❌ Bad:**
-
-```typescript
-const isLoadingNow = this.pendingLoadSubsetPromises.size > 0
-if (isLoadingNow && !isLoadingNow) {
-  // Confusing logic
-}
-```
-
-**✅ Good:**
-
-```typescript
-const wasLoading = this.pendingLoadSubsetPromises.size > 0
-this.pendingLoadSubsetPromises.add(promise)
-const isLoadingNow = this.pendingLoadSubsetPromises.size === 1
-
-if (isLoadingNow) {
-  // Started loading
-}
-```
-
-### Use Descriptive Names
-
-**❌ Bad:**
-
-```typescript
-const viewKeysMap = new Map() // Type in name is redundant
-const dependencyBuilders = [] // Sounds like functions that build
-```
-
-**✅ Good:**
-
-```typescript
-const viewKeys = new Map() // Data structure not in name
-const dependentBuilders = [] // Accurately describes dependents
-```
-
-**Key Principles:**
-
-- Avoid Hungarian notation (encoding type in variable name)
-- Use names that describe the role or purpose, not the data structure
-- Choose names that make the code read like prose
-- Prefer `dependentBuilders` over `dependencyBuilders` when referring to things that depend on something
 
 ## Testing Requirements
 
@@ -630,20 +351,6 @@ The evidence must show:
 - The bug doesn't regress in the future
 - The fix is validated
 
-**Example:**
-
-```typescript
-// Found a bug with fetchSnapshot resolving after up-to-date message
-// First isolate the failure in a focused regression:
-test('ignores snapshot that resolves after up-to-date message', async () => {
-  // Reproduce the corner case
-  // Verify it's handled correctly
-})
-
-// Then extend the applicable primary oracle so the law is exercised across
-// nearby legal histories.
-```
-
 ### Treat Every Review Bug as a Test Gap
 
 When a reviewer agent confirms a bug, it must also ask why the existing tests
@@ -663,23 +370,23 @@ at specific checkpoints.
 
 Extend the primary oracle so it reaches the reported trace and nearby legal
 histories that distinguish the repair from plausible wrong designs. Use a
-separate oracle owner when another boundary needs a different model. Show that
-the check fails on the original implementation or a mutant at the
-intended checkpoint, then passes with the fix.
+separate oracle owner when another boundary needs a different model. Follow
+[the oracle-first path](#the-oracle-first-path): record RED on the unchanged
+implementation, then GREEN with the fix and a mutant that fails at the
+intended checkpoint.
 
 At closeout, state what the evidence covers. Close gaps in changed functions
 with an oracle kill or an explicit maintainer allowance for the anchored gaps.
 A coverage-map entry supplies context but does not satisfy this obligation.
 A reachable in-scope counterexample without an allowance keeps the class open.
-Passing random runs is not a universal proof. A bug-fix pull request is not ready while a known
-in-scope part of the declared bug class remains open.
+Passing random runs is not a universal proof. A bug-fix pull request is not
+ready while a known in-scope part of the declared bug class remains open.
 
-Every bug-fix pull request must show how it evaluated and closed the declared
-bug class. State the violated law and its authority. Name the legal histories,
-production paths, and public observation checkpoints that the oracle exercises.
-Include the original or mutant RED result and the repaired GREEN result.
-State any remaining limits. A passing reproduction for one trace does not
-satisfy this requirement.
+Every bug-fix pull request shows how it closed the declared bug class in
+[the evidence block](#the-evidence-block). Its Law entry states the violated
+law and its authority. Its Reach and Limits entries name the legal histories,
+production paths, and public observation checkpoints that the oracle
+exercises, and what remains outside them.
 
 ### Keep Oracles Independent
 
@@ -726,8 +433,8 @@ Add a receiving witness when a claim crosses an adapter, framework, provider, or
 other integration boundary.
 
 For a bug fix, use a focused regression to isolate and shrink the failure, then
-keep it as a fixed regression for the broader oracle. Verify that the expanded
-oracle fails without the fix and passes with it. Keep valuable unit tests as
+keep it as a fixed regression for the broader oracle, and follow the
+oracle-first path with the expanded oracle. Keep valuable unit tests as
 supplemental coverage, but do not treat them as a substitute for applicable
 oracle coverage. If no existing oracle applies, create one when the behavior
 admits a practical independent model. For a change that is not a bug fix, a
@@ -810,280 +517,28 @@ request numbers in test names; those references become stale and make the test
 suite harder to read. When an external report contains essential context that
 the test cannot express, link it in a nearby comment instead.
 
-### Test Corner Cases
-
-Common corner cases to consider:
-
-- Empty arrays or sets
-- Single-element collections
-- `undefined` vs `null` values
-- Operations on already-resolved promises
-- Race conditions between async operations
-- Limit/offset edge cases (0, 1, very large numbers)
-- IN predicates with 0 or 1 elements
-
-## Function Design
-
-### Prefer Explicit Parameters Over Closures
-
-**❌ Bad:**
-
-```typescript
-function outer() {
-  const config = getConfig()
-  const state = getState()
-
-  const updateFn = () => {
-    // Closes over config and state
-    applyUpdate(config, state)
-  }
-
-  scheduler.schedule(updateFn)
-}
-```
-
-**✅ Good:**
-
-```typescript
-function updateEntry(entry: Entry, config: Config, state: State) {
-  applyUpdate(entry, config, state)
-}
-
-function outer() {
-  const config = getConfig()
-  const state = getState()
-
-  scheduler.schedule({
-    config,
-    state,
-    update: updateEntry,
-  })
-}
-```
-
-**Key Principles:**
-
-- Functions that take dependencies as arguments are easier to test
-- Explicit parameters make data flow clearer
-- Closures can hide dependencies and make code harder to follow
-- Use closures when they genuinely simplify the code, but be intentional
-
-### Return Type Precision
-
-**❌ Bad:**
-
-```typescript
-function serializeKey(key: string | number): unknown {
-  return String(key)
-}
-```
-
-**✅ Good:**
-
-```typescript
-function serializeKey(key: string | number): string {
-  return String(key)
-}
-```
-
-**Key Principle:** Always provide the most precise return type. Avoid `unknown` or `any` return types unless truly necessary.
-
-## Modern JavaScript Patterns
-
-### Use Modern Operators
-
-**❌ Bad:**
-
-```typescript
-if (firstError === undefined) {
-  firstError = error
-}
-
-const value = cached !== null && cached !== undefined ? cached : defaultValue
-
-if (obj[key] === undefined) {
-  obj[key] = value
-}
-```
-
-**✅ Good:**
-
-```typescript
-firstError ??= error
-
-const value = cached ?? defaultValue
-
-obj[key] ??= value
-```
-
-### Use Spread Operator
-
-**❌ Bad:**
-
-```typescript
-const combined = []
-for (const item of currentItems) {
-  combined.push(item)
-}
-for (const item of newItems) {
-  combined.push(item)
-}
-```
-
-**✅ Good:**
-
-```typescript
-const combined = [...currentItems, ...newItems]
-```
-
-### Simplify Array Operations
-
-**❌ Bad:**
-
-```typescript
-const filtered = []
-for (const item of items) {
-  if (item.value > 0) {
-    filtered.push(item)
-  }
-}
-```
-
-**✅ Good:**
-
-```typescript
-const filtered = items.filter((item) => item.value > 0)
-```
-
-## Edge Cases and Corner Cases
-
-### Common Patterns to Consider
-
-1. **Key Encoding**: When converting keys to strings, ensure no collisions
-
-   ```typescript
-   // ❌ Bad: numeric 1 and string "__number__1" collide
-   const key = typeof val === 'number' ? `__number__${val}` : String(val)
-
-   // ✅ Good: proper encoding with type prefix
-   const key = `${typeof val}_${String(val)}`
-   ```
-
-2. **Subset/Superset Logic**: Consider all cases
-
-   ```typescript
-   // Consider: IN with 0, 1, or many elements
-   // Consider: EQ vs IN predicates
-   // Consider: Range predicates (>=, <=) vs equality
-   ```
-
-3. **Limit and Offset**: Handle undefined, 0, and edge values
-
-   ```typescript
-   // What happens when limit is 0?
-   // What happens when offset exceeds data length?
-   // What happens when limit is undefined?
-   ```
-
-4. **Optional vs Required**: Be explicit about optionality
-
-   ```typescript
-   // ❌ Why is this optional?
-   interface Config {
-     collection?: Collection
-   }
-
-   // ✅ Document or make required if always needed
-   interface Config {
-     collection: Collection // Always required for query collections
-   }
-   ```
-
-5. **Race Conditions**: Async operations may resolve in unexpected order
-   ```typescript
-   // Request snapshot before receiving up-to-date
-   // But snapshot resolves after up-to-date arrives
-   // Should ignore the stale snapshot
-   ```
-
 ## Git and PR Hygiene
 
 ### Never Rewrite Published Branch History
 
-**Do not amend, rebase, squash, or force-push a branch after it has been pushed or has an open PR.** This includes `git push --force` and `git push --force-with-lease`.
+Do not amend, rebase, squash, or force-push a branch after it has been pushed
+or has an open PR, unless the user explicitly asks for it in that moment. This
+includes `git push --force` and `git push --force-with-lease`, which also
+rewrites shared history.
 
-Once a branch is visible to others, treat its history as shared. If CI fails or follow-up changes are needed, add a normal follow-up commit and push normally.
+Once a branch is visible to others, treat its history as shared. If CI fails or
+follow-up changes are needed, add a normal follow-up commit and push normally.
+If a clean history is wanted, the maintainer squashes or rebases during merge.
+If you think a history rewrite is necessary, stop and ask for explicit
+confirmation before you run any command.
 
-**❌ Bad:**
+## Dependency ranges
 
-```bash
-git commit --amend --no-edit
-git push --force-with-lease
-```
-
-**✅ Good:**
-
-```bash
-git add <files>
-git commit -m "fix: address CI failure"
-git push
-```
-
-**Key Principles:**
-
-- Never force-push unless the user explicitly asks for it in that moment.
-- Do not assume `--force-with-lease` is acceptable; it still rewrites shared history.
-- Prefer small follow-up commits over rewritten history on PR branches.
-- If a clean history is desired, let the human maintainer squash or rebase during merge.
-- If you think history rewriting is necessary, stop and ask for explicit confirmation before running any command.
-
-## Package Versioning
-
-### Understand Semantic Versioning
-
-**Common Mistake:**
-
-```json
-{
-  "dependencies": {
-    "package": "^0.0.0"
-  }
-}
-```
-
-**Problem:** `^0.0.0` restricts to exactly `0.0.0`, not "latest 0.0.x" as you might expect.
-
-From [npm semver docs](https://github.com/npm/node-semver):
-
-> Caret Ranges allow changes that do not modify the left-most non-zero element. For versions `0.0.X`, this means no updates.
-
-**Solutions:**
-
-- Use `*` for any version
-- Use `latest` for the latest version
-- Use a proper range like `^0.1.0` if that's what you mean
-
-## Documentation and Comments
-
-### Keep Useful Comments
-
-**Good Comment:**
-
-```typescript
-// Returning false signals that callers should schedule another pass
-return allDone
-```
-
-**Good Comment:**
-
-```typescript
-// This step is necessary because the query function has captured
-// the old subscription instance in its closure
-```
-
-### Remove Outdated Comments
-
-**Key Principle:** When refactoring code, update or remove comments that reference old function names or outdated logic.
+A dependency or devDependency on a package in this workspace uses
+`workspace:*`. A peer dependency on one keeps a published range, such as
+`"@tanstack/db": "^1.0.0-rc.0"`, so consumers on other compatible releases do
+not get peer conflicts. For 0.x external dependencies, `^0.0.x` allows exactly
+one version; write the range you mean.
 
 ## Code Weight and Fail-Fast Design
 
@@ -1152,38 +607,3 @@ oracle law that the existing design cannot express.
 
 For reviewer-proposed defensive machinery based only on contradictory mocks,
 add an invariant witness that fails before mutation instead.
-
-## General Principles
-
-1. **Question Optionality**: If a property is optional, understand why. Often it should be required.
-
-2. **Consider Performance**: Before implementing, think about time complexity, especially for operations that might process many items.
-
-3. **Validate Semantics**: Ensure that your implementation actually does what you think it does. Consider edge cases.
-
-4. **Avoid Premature Complexity**: Don't add ternaries, special cases, or checks for things that can't happen.
-
-5. **Test First for Bugs**: Reproduce bugs in tests before fixing them.
-
-6. **Be Consistent**: Follow naming conventions and patterns used elsewhere in the codebase.
-
-7. **Simplify**: Modern JavaScript provides many concise operators and methods. Use them.
-
-8. **Encapsulate**: Hide implementation details. Use delegation and proper abstraction boundaries.
-
-9. **Type Precisely**: Use the most specific type possible. Avoid `any`.
-
-10. **Extract When Duplicating**: If you're writing the same logic twice, extract it.
-
-## When in Doubt
-
-If you're unsure about an implementation decision:
-
-1. Look for similar patterns in the existing codebase
-2. Consider the worst-case scenario for performance
-3. Think about edge cases and corner cases
-4. Ask: "Does this abstraction leak implementation details?"
-5. Ask: "Would this be easy to test?"
-6. Ask: "Is this as simple as it could be?"
-
-Remember: Simple, well-typed, well-tested code with clear abstractions is the goal. We raise the standard of code quality—not through complexity, but through clarity and correctness.

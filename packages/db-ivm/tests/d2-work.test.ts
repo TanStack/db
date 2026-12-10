@@ -30,11 +30,7 @@ class CountingOperator extends UnaryOperator<number> {
 function addBranch(graph: D2) {
   const input = graph.newInput<number>()
   const output = new DifferenceStreamWriter<number>()
-  const operator = new CountingOperator(
-    graph.getNextOperatorId(),
-    input.connectReader(),
-    output,
-  )
+  const operator = new CountingOperator(input.connectReader(), output)
   graph.addOperator(operator)
   return { input, output: output.newReader(), operator }
 }
@@ -82,18 +78,10 @@ describe(`D2 operator work oracle`, () => {
     const middle = new DifferenceStreamWriter<number>()
     const output = new DifferenceStreamWriter<number>()
     const outputReader = output.newReader()
-    const downstream = new CountingOperator(
-      graph.getNextOperatorId(),
-      middle.newReader(),
-      output,
-    )
+    const downstream = new CountingOperator(middle.newReader(), output)
     graph.addOperator(downstream)
     const input = graph.newInput<number>()
-    const upstream = new CountingOperator(
-      graph.getNextOperatorId(),
-      input.connectReader(),
-      middle,
-    )
+    const upstream = new CountingOperator(input.connectReader(), middle)
     graph.addOperator(upstream)
     graph.finalize()
 

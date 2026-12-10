@@ -1,9 +1,19 @@
 import { compareHashValues } from '../hashing/hash.js'
-import { TopKArray } from './topKArray.js'
+import { generateKeyBetween } from './fractional-index.js'
 import type { MultiSet } from '../multiset.js'
-import type { IndexedValue } from './topKArray.js'
 
-type TopKOutput<K, T> = Array<[[K, IndexedValue<T>], number]>
+export type FractionalIndex = string
+export type IndexedValue<V> = [V, FractionalIndex]
+export type TopKOutput<K, T> = Array<[[K, IndexedValue<T>], number]>
+/** One installed row: key, value, fractional index, and its sort key, extracted once. */
+export type Entry<K, T> = [K, T, FractionalIndex, unknown]
+
+/** Private group data: installed rows, signed support, and waiting admissions. */
+export type TopKGroup<K, T> = [
+  Array<Entry<K, T>>,
+  Map<K, number>,
+  Map<K, Entry<K, T>>,
+]
 
 /** Apply a keyed batch's retractions before additions. An outer join can emit
  * a replacement in the opposite order; key multiplicity alone would hide it.
@@ -14,7 +24,9 @@ type TopKOutput<K, T> = Array<[[K, IndexedValue<T>], number]>
  * 2026-11-02), so a change of only a zero's sign is a replacement.
  * No state survives the run.
  */
-export function* topKBatch<K, T>(messages: Array<MultiSet<[K, T]>>) {
+export function topKBatch<K, T>(
+  messages: Array<MultiSet<[K, T]>>,
+): Array<[[K, T], number]> {
   const keyed = new Map<K, Array<[[K, T], number]>>()
   for (const message of messages) {
     for (const [value, weight] of message.getInner()) {
@@ -32,81 +44,56 @@ export function* topKBatch<K, T>(messages: Array<MultiSet<[K, T]>>) {
       else entries.push([value, weight])
     }
   }
-  for (const entries of keyed.values())
-    for (const entry of entries) if (entry[1] < 0) yield entry
-  for (const entries of keyed.values())
-    for (const entry of entries) if (entry[1] > 0) yield entry
+  const batch: Array<[[K, T], number]> = []
+  for (const sign of [-1, 1])
+    for (const entries of keyed.values())
+      for (const entry of entries) if (entry[1] * sign > 0) batch.push(entry)
+  return batch
 }
 
-/**
- * An array window with keyed support tracking and signed output projection.
- *
- * This class is used by both TopKWithFractionalIndexOperator (single instance)
- * and GroupedTopKWithFractionalIndexOperator (one instance per group).
- */
-export class TopKState<K extends string | number, T> extends TopKArray<[K, T]> {
-  #multiplicities: Map<K, number> = new Map()
-
-  get isEmpty(): boolean {
-    // Installed rows are exactly the keys with positive support. Negative
-    // support remains recorded, so an empty map also means an empty array.
-    return this.#multiplicities.size === 0
-  }
-
-  /**
-   * Process an element update (insert or delete based on multiplicity change).
-   * Append the signed changes to the topK window to the caller's output.
-   */
-  processElement(
-    key: K,
-    value: T,
-    multiplicity: number,
-    result: TopKOutput<K, T>,
-  ): void {
-    const oldMultiplicity = this.#multiplicities.get(key) ?? 0
-    const newMultiplicity = oldMultiplicity + multiplicity
-    if (multiplicity !== 0) {
-      if (newMultiplicity === 0) this.#multiplicities.delete(key)
-      else this.#multiplicities.set(key, newMultiplicity)
-    }
-
-    // Crossing positive support inserts or removes a row. Other changes leave
-    // visibility unchanged and produce no window delta.
-    if (oldMultiplicity > 0 !== newMultiplicity > 0) {
-      const changes =
-        newMultiplicity > 0
-          ? super.insert([key, value])
-          : super.delete([key, value])
-      appendMove(changes.moveIn, result, 1)
-      appendMove(changes.moveOut, result, -1)
-    }
-  }
-
-  /**
-   * Move the array window and append its signed changes.
-   */
-  moveWindow(
-    options: { offset?: number; limit?: number },
-    result: TopKOutput<K, T>,
-  ): boolean {
-    const changes = super.move(options)
-    for (const value of changes.moveIns) appendMove(value, result, 1)
-    for (const value of changes.moveOuts) appendMove(value, result, -1)
-    return changes.changes
+// Index the rows in [from, to) between their neighbours' indices. Bisecting
+// every run keeps key length logarithmic for both open and bounded gaps.
+export function indexRows<K, T>(
+  sorted: Array<Entry<K, T>>,
+  from: number,
+  to: number,
+  lower = sorted[from - 1]?.[2] ?? null,
+  upper = sorted[to]?.[2] ?? null,
+): void {
+  while (from < to) {
+    const at = from + ((to - from) >>> 1)
+    const index = (sorted[at]![2] = generateKeyBetween(lower, upper))
+    indexRows(sorted, from, at, lower, index)
+    from = at + 1
+    lower = index
   }
 }
 
-/**
- * Both operators expose the same signed, fractionally indexed row shape.
- * Keep its projection beside the shared state transition that produces it.
- */
-function appendMove<K extends string | number, T>(
-  change: IndexedValue<[K, T]> | null,
+/** Publish this interval outside the excluded interval, jumping over overlap.
+ * The rank only moves forward: the part before the excluded interval, then
+ * the part after it. */
+export function difference<K, T>(
+  sorted: Array<Entry<K, T>>,
+  start: number,
+  stop: number,
+  skipStart: number,
+  skipEnd: number,
+  weight: number,
+  result: TopKOutput<K, T>,
+): void {
+  stop = Math.min(stop, sorted.length)
+  let rank = Math.max(0, start)
+  for (const end of [skipStart, stop]) {
+    for (; rank < Math.min(end, stop); rank++)
+      emit(sorted[rank], result, weight)
+    rank = Math.max(rank, skipEnd)
+  }
+}
+
+export function emit<K, T>(
+  entry: Entry<K, T> | undefined,
   result: TopKOutput<K, T>,
   weight: number,
 ): void {
-  if (change) {
-    const [[key, value], index] = change
-    result.push([[key, [value, index]], weight])
-  }
+  if (entry) result[result.length] = [[entry[0], [entry[1], entry[2]]], weight]
 }

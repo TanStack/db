@@ -1908,7 +1908,11 @@ export async function createMetadataReceivingDriver(
     truncate: () => sync.truncate(),
     collectionSet: (key, value) => metadata.collection.set(key, value),
     collectionDelete: (key) => metadata.collection.delete(key),
-    hold: (store, readHold, recovery, reply) => {
+    hold: (store, readHold, readFails, optimistic, recovery, reply) => {
+      if (readFails || optimistic)
+        throw new Error(
+          `the shared receiving driver has no failing or optimistic read holds`,
+        )
       if (recovery) {
         grammarRecovery = armRecovery(recovery)
         return
@@ -1962,7 +1966,7 @@ export async function createMetadataReceivingDriver(
           },
         ],
       }),
-    peer: async (key, notice, value, meta, _rewrites, gap) => {
+    peer: async (key, notice, value, meta, _rewrites, deletes, gap) => {
       await quiesce()
       const before = notices.length
       const replayBefore = replayResponses.length
@@ -2012,6 +2016,7 @@ export async function createMetadataReceivingDriver(
       } else if (
         notice === `row` ||
         notice === `partial` ||
+        notice === `rowUpdate` ||
         notice === `metadata` ||
         notice === `metadata-delete` ||
         notice === `delete`
@@ -2024,7 +2029,11 @@ export async function createMetadataReceivingDriver(
       if (notice === `metadata`) peer.metadata!.row.set(key, meta)
       else if (notice === `metadata-delete`) peer.metadata!.row.delete(key)
       else if (notice === `delete`) peer.write({ type: `delete`, key })
-      else
+      // A named row update writes no metadata (D5/D11).
+      else if (notice === `rowUpdate`)
+        peer.write({ type: `update`, value: value as Row })
+      // A deleting reload's snapshot omits the key, which deletes its row.
+      else if (notice !== `reload` || !deletes)
         peer.write({
           type: notice === `partial` ? `update` : `insert`,
           value: value as Row,

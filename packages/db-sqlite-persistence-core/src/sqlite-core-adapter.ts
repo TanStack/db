@@ -17,6 +17,7 @@ import {
   createPersistedTableName,
   decodePersistedStorageKey,
   encodePersistedStorageKey,
+  getPersistedTxRowMetadataMutations,
   resolvePersistedStorageTarget,
 } from './persisted'
 import {
@@ -899,7 +900,8 @@ function replayEffects(tx: PersistedTx) {
     deletedKeys: tx.mutations
       .filter((mutation) => mutation.type === `delete`)
       .map((mutation) => mutation.key),
-    rowMetadataMutations: tx.rowMetadataMutations ?? [],
+    // Inline metadata of the row mutations, then the explicit list.
+    rowMetadataMutations: getPersistedTxRowMetadataMutations(tx),
     collectionMetadataMutations: tx.collectionMetadataMutations ?? [],
   }
 }

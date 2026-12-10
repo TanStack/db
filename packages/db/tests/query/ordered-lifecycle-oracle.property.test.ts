@@ -25,6 +25,10 @@ import {
   acquisitionPaths,
   assertInitialSettlementObservation,
   compareNullable,
+  deferredWindowRestartConstructions,
+  deferredWindowRestartExpectation,
+  deferredWindowRestartPlan,
+  deferredWindowRestartStates,
   fullSourceSettlementCells,
   initialFallbackCells,
   initialSettlementCells,
@@ -33,6 +37,7 @@ import {
   nullableLifecycleArbitrary,
   nullableLifecycleCells,
 } from './ordered-lifecycle-model-oracle.js'
+import { observeDeferredWindowRestart } from './deferred-window-restart-driver.js'
 import {
   assertFullSourceRequest,
   finishOracleCleanup,
@@ -78,6 +83,15 @@ import type { Scenario } from './ordered-lifecycle-model-oracle.js'
  * One composed fixed regression injects sibling-source input during a
  * synchronous ordered continuation. It requires graph processing before the
  * loader decides whether another acquisition is needed.
+ * The generated lifecycle campaign additionally pairs each original history
+ * with two cleanup/restart receivers. A source truncate holds a real replay
+ * completion when the old move is deferred. The final cleaned-up callback
+ * admits a replacement move before the old move rejects. A later partial move
+ * must inherit the replacement's requested limit or offset. Full source
+ * sort/slice and the independent numeric-window model judge public rows and
+ * bounds; Promise receipts judge rejection of the retired call and fulfillment
+ * of the replacement calls. Private subscription completion diagnostics only
+ * establish that the real replay-deferred production path was exercised.
  * A separate joined history checks public rows and change events when a
  * null-boundary full-source fallback starts after first publication. It
  * crosses two marker actions with literal, Promise, and held-receipt responses;
@@ -1070,21 +1084,138 @@ describe(`ordered lifecycle product`, () => {
     law: {
       statement: `Ordered histories match the finite lifecycle reference`,
       authority: `query/live/ARCHITECTURE.md: ordered requests, continuation, and atomic window publication.`,
-      limits: `The existing bounded history grammar and controlled-provider observations; this registration preserves the existing independent judgment.`,
+      limits: `The existing bounded history grammar and controlled-provider observations, plus paired indexed on-demand cleanup/restart receivers with generated finite source values and bounded partial windows. No real provider cancellation, framework timing, or exact cleanup-error identity.`,
     },
     owns: [
       'src/collection/index.ts#createCollection',
       'src/indexes/btree-index.ts',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
     ],
-    histories: { arbitrary, runs: 20, fixedSeeds: [93471] },
+    histories: {
+      arbitrary,
+      runs: 20,
+      fixedSeeds: [93471],
+      states: deferredWindowRestartStates,
+      constructed: deferredWindowRestartConstructions,
+    },
     model: (history, observations) => recordedComparison(history, observations),
-    driver: async (history, observe) =>
-      observeComparison(history, observe, async () => {
-        const scenario = history
-
-        await assertHistory(scenario)
-      }),
+    driver: async (history, observe) => {
+      const reached: Array<string> = []
+      const reports: Array<unknown> = []
+      const comparison = { judged: false }
+      try {
+        await observeComparison(
+          history,
+          (checkpoint, value) => {
+            comparison.judged = true
+            observe(checkpoint, value)
+          },
+          async () => {
+            // Preserve the original judgment and generated inputs. Each history
+            // also receives the cleanup/restart schedule on two fresh queries.
+            // The first orientation varies without dropping either receiver.
+            await assertHistory(history)
+            const failures: Array<unknown> = []
+            const orientations =
+              history.window === `keep`
+                ? ([`limit`, `offset`] as const)
+                : ([`offset`, `limit`] as const)
+            for (const omitted of orientations) {
+              const plan = deferredWindowRestartPlan(history, omitted)
+              const expected = deferredWindowRestartExpectation(plan)
+              const actual = await observeDeferredWindowRestart(plan)
+              reports.push({ omitted, plan, actual })
+              const replacementAdmission = actual.events.findIndex(
+                ({ event }) => event === `replacement admission`,
+              )
+              const oldRejection = actual.events.findIndex(
+                ({ event, name }) =>
+                  event === `rejected` && name === `old deferred`,
+              )
+              const partialAdmission = actual.events.findIndex(
+                ({ event }) => event === `partial admission`,
+              )
+              const genuineDeferred =
+                actual.deferred.sourceRecovery &&
+                actual.deferred.actualReplayCompletions > 0 &&
+                actual.deferred.replayStatuses.every(
+                  (status) => status === `pending`,
+                ) &&
+                actual.deferred.heldReplayLoads > 0 &&
+                actual.deferred.loadsAfterAdmission === 0 &&
+                actual.deferred.receipt.kind === `promise` &&
+                actual.deferred.receipt.status === `pending`
+              const replacementHeld =
+                actual.afterOldRejection.heldReplacementLoads > 0 &&
+                actual.afterOldRejection.replacement.kind === `promise` &&
+                actual.afterOldRejection.replacement.status === `pending`
+              const orderedReceipts =
+                replacementAdmission >= 0 &&
+                oldRejection > replacementAdmission &&
+                partialAdmission > oldRejection
+              if (
+                genuineDeferred &&
+                replacementHeld &&
+                orderedReceipts &&
+                plan.replacement[omitted] !== plan.initial[omitted]
+              )
+                reached.push(
+                  deferredWindowRestartStates[omitted === `limit` ? 0 : 1],
+                )
+              try {
+                compareAt(
+                  `deferred window restart: actual replay deferral`,
+                  () => {
+                    expect(genuineDeferred).toBe(true)
+                    expect(orderedReceipts).toBe(true)
+                    expect(actual.errors).toEqual([])
+                    expect(actual.initial).toEqual({
+                      window: plan.initial,
+                      rows: expected.initialRows,
+                    })
+                    expect(actual.afterOldRejection.old.status).toBe(`rejected`)
+                  },
+                )
+                compareAt(
+                  `deferred window restart: requested ${omitted}`,
+                  () => {
+                    expect(actual.final).toEqual({
+                      window: expected.window,
+                      rows: expected.rows,
+                    })
+                    for (const name of [
+                      `replacement`,
+                      `partial`,
+                      `restart preload`,
+                      `cleanup`,
+                    ])
+                      expect(actual.receipts[name]?.status).toBe(`fulfilled`)
+                  },
+                )
+              } catch (error) {
+                // Both receiving paths run even when the first detects a fault.
+                failures.push(error)
+              }
+            }
+            if (failures.length)
+              throw new AggregateError(
+                failures,
+                `Deferred window restart violated atomic publication`,
+                { cause: failures[0] },
+              )
+          },
+        )
+      } finally {
+        // recordedComparison reads observation zero as its verdict. Reach and
+        // diagnostics follow that verdict, including when comparison rejects.
+        // An unmarked driver error must retain its empty observation prefix.
+        if (comparison.judged) {
+          for (const state of reached) observe(`reach`, state)
+          for (const report of reports)
+            observe(`deferred restart diagnostics`, report)
+        }
+      }
+    },
     check: (_history, _observations, verdict) => verdict,
     timeout: Math.max(10000, multiplier * 1500),
   })

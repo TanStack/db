@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
-import { afterAll, afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { localOnlyCollectionOptions } from '../../src/local-only.js'
 import { createDeferred } from '../../src/deferred.js'
@@ -1007,7 +1007,7 @@ async function observeFinitePrefixMutation(
 // other error as a driver error. Each history is wrapped in a plan object,
 // which keys that judgment.
 function orderedWorkJudgment<THistory>(
-  judge: (history: THistory) => Promise<void>,
+  judge: (history: THistory) => Promise<void | ReadonlyArray<string>>,
 ) {
   return {
     resolve: (history: THistory) => ({ history }),
@@ -1015,10 +1015,19 @@ function orderedWorkJudgment<THistory>(
       plan: { history: THistory },
       observations: ReadonlyArray<Observation>,
     ) => recordedComparison(plan, observations),
-    driver: (
+    driver: async (
       plan: { history: THistory },
       observe: (checkpoint: string, value: unknown) => void,
-    ) => observeComparison(plan, observe, () => judge(plan.history)),
+    ) => {
+      let reached: ReadonlyArray<string> = []
+      await observeComparison(plan, observe, async () => {
+        const states = await judge(plan.history)
+        if (Array.isArray(states)) reached = states
+      })
+      // recordedComparison reads the first observation. Keep the original
+      // judgment first, and append reach only after that judgment completes.
+      for (const state of reached) observe(`reach`, state)
+    },
   }
 }
 
@@ -2870,21 +2879,25 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   ) => {
     const joinedRows = q
       .from({ row: source })
-      .leftJoin({ marker: markers }, ({ row, marker }) =>
-        eq(row.link, marker.rowId),
+      .leftJoin({ marker: markers }, ({ row, marker: joinedMarker }) =>
+        eq(row.link, joinedMarker.rowId),
       )
     const ordered = (
       fullJoin
         ? // Same aliases as the LEFT join; only the join kind differs.
           (q
             .from({ row: source })
-            .fullJoin({ marker: markers }, ({ row, marker }) =>
-              eq(row.link, marker.rowId),
+            .fullJoin({ marker: markers }, ({ row, marker: joinedMarker }) =>
+              eq(row.link, joinedMarker.rowId),
             ) as unknown as typeof joinedRows)
         : joined
           ? admitsWhenMatched
-            ? joinedRows.where(({ marker }) => not(isUndefined(marker.rowId)))
-            : joinedRows.where(({ marker }) => isUndefined(marker.rowId))
+            ? joinedRows.where(({ marker: joinedMarker }) =>
+                not(isUndefined(joinedMarker.rowId)),
+              )
+            : joinedRows.where(({ marker: joinedMarker }) =>
+                isUndefined(joinedMarker.rowId),
+              )
           : testCase.filter === `function`
             ? q.from({ row: source }).fn.where(({ row }) => row.eligible)
             : q.from({ row: source }).where(({ row }) => eq(row.eligible, true))
@@ -5771,25 +5784,14 @@ const compilerCacheWindows = (
 const compilerWindowCuts = [`initial`, `moved`, `returned`] as const
 const compilerWindowKey = (history: (typeof compilerCacheWindows)[number]) =>
   JSON.stringify(history)
-const compilerWindowCounts = new Map<string, number>(
-  compilerCacheWindows.flatMap((history) =>
-    compilerWindowCuts.map(
-      (cut) => [`${compilerWindowKey(history)}/${cut}`, 0] as const,
-    ),
-  ),
+// Every matrix history owes all three receiver cuts. Keep each obligation
+// local to its case, then let enumerated reach check the complete matrix.
+const compilerWindowStates = compilerCacheWindows.flatMap((history) =>
+  compilerWindowCuts.map((cut) => `${compilerWindowKey(history)}/${cut}`),
 )
-let compilerWindowEntered = false
-afterAll(() => {
-  if (compilerWindowEntered)
-    expect(
-      [...compilerWindowCounts].filter(([, count]) => count < 1),
-      `compiled ordered cache windows`,
-    ).toEqual([])
-})
 async function runCompilerCacheWindow(
   history: (typeof compilerCacheWindows)[number],
-): Promise<void> {
-  compilerWindowEntered = true
+): Promise<ReadonlyArray<string>> {
   const entered = new Set<string>()
   const rows = [
     { id: 1, rank: 1 },
@@ -5826,12 +5828,9 @@ async function runCompilerCacheWindow(
       traces.push({ cut, actual, expected })
     }
     const state = `${compilerWindowKey(history)}/${cut}`
-    if (!compilerWindowCounts.has(state))
+    if (!compilerWindowStates.includes(state))
       throw new Error(`Undeclared compiled window cut: ${state}`)
-    if (!entered.has(state)) {
-      entered.add(state)
-      compilerWindowCounts.set(state, compilerWindowCounts.get(state)! + 1)
-    }
+    entered.add(state)
   })
   if (failures.length)
     throw new AggregateError(
@@ -5839,6 +5838,15 @@ async function runCompilerCacheWindow(
       `ordered compiler cache window mismatch: ${JSON.stringify(traces)}`,
       { cause: failures[0] },
     )
+  compareAt(`compiled ordered cache windows`, () =>
+    expect(
+      compilerWindowCuts
+        .map((cut) => `${compilerWindowKey(history)}/${cut}`)
+        .filter((state) => !entered.has(state)),
+      `compiled ordered cache windows`,
+    ).toEqual([]),
+  )
+  return [...entered]
 }
 oracleProperty({
   id: `ordered-work.work-compiler-cache`,
@@ -5857,7 +5865,7 @@ oracleProperty({
     'src/query/live/ordered-source-loader.ts',
     'src/query/subset-dedupe.ts',
   ],
-  histories: compilerCacheWindows,
+  histories: { enumerated: compilerCacheWindows, states: compilerWindowStates },
   label: (history) =>
     `serves every metadata-mode window of one ordered source: ${JSON.stringify(history)}`,
   ...orderedWorkJudgment(runCompilerCacheWindow),
@@ -5925,34 +5933,20 @@ function expectedJoinedPlanWindow(
     limit: history.width,
   })
 }
-const joinedPlanCounts = new Map<string, number>(
-  joinedPlanHistories.flatMap((history) =>
-    [
-      `${JSON.stringify(history)}/held`,
-      `${JSON.stringify(history)}/settled`,
-    ].map((state) => [state, 0] as const),
-  ),
-)
-let joinedPlanEntered = false
-afterAll(() => {
-  if (joinedPlanEntered)
-    expect(
-      [...joinedPlanCounts].filter(([, count]) => count < 1),
-      `ordered joined plan publication`,
-    ).toEqual([])
-})
+// The held and settled premises belong to each complete matrix history;
+// another invocation, determinism run, or filtered case cannot supply them.
+const joinedPlanStates = joinedPlanHistories.flatMap((history) => [
+  `${JSON.stringify(history)}/held`,
+  `${JSON.stringify(history)}/settled`,
+])
 async function runJoinedPlan(
   history: (typeof joinedPlanHistories)[number],
-): Promise<void> {
-  joinedPlanEntered = true
+): Promise<ReadonlyArray<string>> {
   const entered = new Set<string>()
   const reach = (state: string) => {
-    if (!joinedPlanCounts.has(state))
+    if (!joinedPlanStates.includes(state))
       throw new Error(`Undeclared joined plan cut: ${state}`)
-    if (!entered.has(state)) {
-      entered.add(state)
-      joinedPlanCounts.set(state, joinedPlanCounts.get(state)! + 1)
-    }
+    entered.add(state)
   }
   const failures: Array<unknown> = []
   const traces: Array<unknown> = []
@@ -5989,6 +5983,16 @@ async function runJoinedPlan(
       `ordered joined plan publication mismatch: ${JSON.stringify(traces)}`,
       { cause: failures[0] },
     )
+  compareAt(`ordered joined plan publication`, () =>
+    expect(
+      [
+        `${JSON.stringify(history)}/held`,
+        `${JSON.stringify(history)}/settled`,
+      ].filter((state) => !entered.has(state)),
+      `ordered joined plan publication`,
+    ).toEqual([]),
+  )
+  return [...entered]
 }
 oracleProperty({
   id: `ordered-work.work-joined-plan`,
@@ -6007,7 +6011,7 @@ oracleProperty({
     'src/query/live/ordered-source-loader.ts',
     'src/query/subset-dedupe.ts',
   ],
-  histories: joinedPlanHistories,
+  histories: { enumerated: joinedPlanHistories, states: joinedPlanStates },
   label: (history) =>
     `retains every joined dependency through ordered plans: ${JSON.stringify(history)}`,
   ...orderedWorkJudgment(runJoinedPlan),
