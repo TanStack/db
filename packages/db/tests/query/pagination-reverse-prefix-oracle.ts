@@ -438,6 +438,7 @@ export function registerReversePrefixHistories(): void {
     owns: [
       'src/query/live/ordered-source-loader.ts',
       'src/utils/index-optimization.ts#readOrderedPrefixKeys',
+      'src/utils/index-optimization.ts#countOrderedPrefixRows',
       'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
     ],
     histories: {

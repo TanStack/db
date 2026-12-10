@@ -644,5 +644,9 @@
   "hasBareHydratedMetadata": "jM",
   "noteHydratedMetadata": "jN",
   "invalidateCursor": "r",
-  "matchingNullPlacement": "aw"
+  "matchingNullPlacement": "aw",
+  "activeDemands": "aO",
+  "orderByIndex": "bZ",
+  "trackSubsetLoadOperationPromise": "e0",
+  "loadMoreIfNeeded": "gD"
 }

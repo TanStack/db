@@ -18,9 +18,9 @@ import type { CollectionLike } from '../types.js'
 import type { CollectionIndexMetadata } from '../collection/events.js'
 import type {
   OptimizationResult,
+  countOrderedPrefixRows,
   findIndexForField,
   optimizeExpressionWithIndexes,
-  readOrderedPrefixKeys,
 } from '../utils/index-optimization.js'
 import type {
   ensureIndexForExpression,
@@ -46,7 +46,7 @@ export const builtInIndexResolverNames = new WeakMap<object, string>()
 
 export interface IndexRuntime {
   findIndexForField: typeof findIndexForField
-  readOrderedPrefixKeys: typeof readOrderedPrefixKeys
+  countOrderedPrefixRows: typeof countOrderedPrefixRows
   optimizeExpressionWithIndexes: typeof optimizeExpressionWithIndexes
   ensureIndexForField: typeof ensureIndexForField
   ensureIndexForExpression: typeof ensureIndexForExpression

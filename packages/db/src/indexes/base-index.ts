@@ -12,9 +12,9 @@ import {
 } from '../utils/comparison.js'
 import { codedMessage, codedWarning, devBuild } from '../error-message.js'
 import {
+  countOrderedPrefixRows,
   findIndexForField,
   optimizeExpressionWithIndexes,
-  readOrderedPrefixKeys,
 } from '../utils/index-optimization.js'
 import { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
 import { OrderedSourceLoader } from '../query/live/ordered-source-loader.js'
@@ -69,7 +69,7 @@ export type { RangeOperation } from './index-runtime.js'
 
 const baseIndexRuntime: IndexRuntime = {
   findIndexForField,
-  readOrderedPrefixKeys,
+  countOrderedPrefixRows,
   optimizeExpressionWithIndexes,
   ensureIndexForField,
   ensureIndexForExpression,

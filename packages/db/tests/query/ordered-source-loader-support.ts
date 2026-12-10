@@ -108,13 +108,13 @@ export function fakeOrderedLoaderSubscription<
     setOrderByIndex?: (index: IndexReader) => void
   },
 >(fixture: T, sourceRows?: SourceRows): T & CollectionSubscription {
-  let orderByIndex: IndexReader | undefined
+  let boundIndex: IndexReader | undefined
   const subscription = Object.assign(
     Object.defineProperties({}, Object.getOwnPropertyDescriptors(fixture)),
     {
       readOrderedSnapshot: fixture.readOrderedSnapshot ?? (() => []),
       setOrderByIndex(index: IndexReader) {
-        orderByIndex = index
+        boundIndex = index
         const source = testIndexSources.get(index)
         if (source) source.rows = rows
         fixture.setOrderByIndex?.(index)
@@ -124,7 +124,7 @@ export function fakeOrderedLoaderSubscription<
         const source = new Map(keyedRows(rows()))
         let count = 0
         for (const key of readOrderedPrefixKeys(
-          orderByIndex!,
+          boundIndex!,
           boundaryValue,
           nullsFirst,
         ))

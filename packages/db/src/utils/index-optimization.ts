@@ -18,6 +18,7 @@
 import { DEFAULT_COMPARE_OPTIONS } from '../utils.js'
 import { ReverseIndex } from '../indexes/reverse-index.js'
 import { hasVirtualPropPath } from '../virtual-props.js'
+import { createFilterFunctionFromExpression } from '../collection/change-events.js'
 import {
   readExactBucket,
   reversedRangeOperation,
@@ -34,6 +35,7 @@ import type {
 import type { RangeQueryOptions } from '../indexes/btree-index.js'
 import type { BasicExpression } from '../query/ir.js'
 import type { CollectionLike } from '../types.js'
+import type { CollectionImpl } from '../collection/index.js'
 
 export { supportsOrderedIndexStructure, supportsOrderedRange }
 
@@ -80,6 +82,35 @@ export function readOrderedPrefixKeys<TKey extends string | number>(
   return reversed
     ? new Set([...keys, ...index.rangeQuery({ from: undefined })])
     : keys
+}
+
+/**
+ * Count source rows through a leading value in index order: visible rows that
+ * match the predicate, without an optimistic overlay. Only source rows can
+ * establish a provider offset.
+ */
+export function countOrderedPrefixRows<TKey extends string | number>(
+  index: IndexReader<TKey>,
+  value: unknown,
+  nullsFirst: boolean,
+  collection: Pick<
+    CollectionImpl<any, TKey>,
+    `get` | `_hasOptimisticOverlay`
+  >,
+  where?: BasicExpression<boolean>,
+): number {
+  const matches = where ? createFilterFunctionFromExpression(where) : undefined
+  let count = 0
+  for (const key of readOrderedPrefixKeys(index, value, nullsFirst)) {
+    const row = collection.get(key)
+    if (
+      row !== undefined &&
+      (matches?.(row) ?? true) &&
+      !collection._hasOptimisticOverlay(key)
+    )
+      count++
+  }
+  return count
 }
 
 /** Finds the first usable index matching a field path and comparison options. */

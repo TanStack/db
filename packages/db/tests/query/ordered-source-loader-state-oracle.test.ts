@@ -204,8 +204,8 @@ function tieValue(options: RequestOptions): unknown {
  *   quiet while a truncate replay waits on an acquisition the provider never
  *   answers: the replay publishes only after that acquisition settles
  *   (ARCHITECTURE.md, Replay participants), the subscriber skips ordinary
- *   passes while the replay is pending (collection-subscriber.ts,
- *   loadMoreIfNeeded), and recovery from a silent provider belongs to the
+ *   passes while the replay is pending (collection-subscriber.ts, its
+ *   load-more check), and recovery from a silent provider belongs to the
  *   adapter or the subscription lifecycle (ARCHITECTURE.md, Ordered requests,
  *   continuation, and recovery).
  *
@@ -3551,7 +3551,7 @@ async function checkAuthorityCaseBody(
         readInCall: boolean
         checked: boolean
         recovered: boolean
-        activeDemands: Set<LedgerRequest>
+        liveDemands: Set<LedgerRequest>
         retirements: NonNullable<
           AuthorityObservation[`boundaryReadRetirements`]
         >
@@ -3575,7 +3575,7 @@ async function checkAuthorityCaseBody(
           readInCall: false,
           checked: false,
           recovered: false,
-          activeDemands: new Set(),
+          liveDemands: new Set(),
           retirements: [],
           throws: [],
           reports: [],
@@ -3803,7 +3803,7 @@ async function checkAuthorityCaseBody(
     // The fake's own answer promise may reject after an abort, when the loader
     // no longer observes it; that rejection is the fake's, not the loader's.
     void request.deferred.promise.catch(() => {})
-    boundaryReadFailure?.activeDemands.add(request)
+    boundaryReadFailure?.liveDemands.add(request)
     // No cursor expresses a NaN or infinite rank, so the loader reads the
     // full source or repairs instead of reading that value's tie
     // (ARCHITECTURE.md; `canExpressCursorOrder`).
@@ -4047,7 +4047,7 @@ async function checkAuthorityCaseBody(
         // active; another invocation after retirement releases no acquisition.
         // This adjunct uses that boundary mapping. Other controlled histories
         // keep their existing strict release callback and at-most-once check.
-        const retired = boundaryReadFailure.activeDemands.delete(request)
+        const retired = boundaryReadFailure.liveDemands.delete(request)
         boundaryReadFailure.retirements.push({
           request: request.index,
           retired,
@@ -4417,8 +4417,8 @@ async function checkAuthorityCaseBody(
       )
       // The loader's pending participant is the newest request while it is in
       // flight. A driver's loadMore call with no participant leaves its caller
-      // untracked: collection-subscriber.ts passes the result to
-      // trackSubsetLoadOperationPromise (ARCHITECTURE.md, Atomic window
+      // untracked: collection-subscriber.ts passes the result to the
+      // builder's load-operation tracking (ARCHITECTURE.md, Atomic window
       // publication: a window operation waits for every participant it owns).
       // The loader's own nested loadMore calls discard their results.
       const newest = ledger.at(-1)

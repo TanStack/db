@@ -8496,6 +8496,7 @@ registerPrefixTransitionHistories({
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
     'src/utils/index-optimization.ts#readOrderedPrefixKeys',
+    'src/utils/index-optimization.ts#countOrderedPrefixRows',
   ],
 })
 
@@ -8504,6 +8505,7 @@ registerNullishStartupHistories({
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
     'src/utils/index-optimization.ts#readOrderedPrefixKeys',
+    'src/utils/index-optimization.ts#countOrderedPrefixRows',
   ],
   run: receiveNullishStartup,
 })
@@ -8514,6 +8516,7 @@ registerIndexedWindowMoveWorkHistories({
     'src/query/live/ordered-source-loader.ts',
     'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
     'src/utils/index-optimization.ts#readOrderedPrefixKeys',
+    'src/utils/index-optimization.ts#countOrderedPrefixRows',
     'src/indexes/reverse-index.ts#ReverseIndex.read',
   ],
 })
