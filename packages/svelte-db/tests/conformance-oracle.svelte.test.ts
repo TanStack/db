@@ -1,0 +1,41 @@
+/**
+ * Svelte receiving driver for the shared conformance oracles. Each oracle's
+ * law, history grammar, model, and check live in its shared module under
+ * packages/db/tests/conformance/; this file supplies Svelte's conformance
+ * driver (real runes inside `$effect.root`, read after `flushSync()`) and the
+ * hook those oracles judge. The client-backed window history runs a second
+ * time through a `DbClient`, where Svelte compares query identity.
+ */
+import { DbClient } from '@tanstack/db'
+import { afterAll } from 'vitest'
+import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
+import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
+import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
+import {
+  mountControllableWith,
+  mountKeyedControllableWith,
+  svelteDriver,
+} from './conformance-driver.svelte'
+
+const pageClient = new DbClient()
+afterAll(() => pageClient.cleanup())
+
+registerBindingRetentionOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerResultShapeOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerWindowHistoryOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerWindowHistoryOracle(
+  {
+    ...svelteDriver,
+    name: `svelte (DbClient)`,
+    comparesQueryIdentity: true,
+    mountControllable: mountControllableWith(pageClient),
+    mountKeyedControllable: mountKeyedControllableWith(pageClient),
+  },
+  { owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`] },
+)

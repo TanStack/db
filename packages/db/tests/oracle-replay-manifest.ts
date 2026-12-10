@@ -882,13 +882,13 @@ const ownerGroups: ReadonlyArray<
     `db/tests/query/limit-admission-oracle.ts`,
   ],
   ...[
-    [`react`, `react-db/tests/conformance.test.tsx`],
-    [`react-dependency-list`, `react-db/tests/conformance.test.tsx`],
-    [`preact`, `preact-db/tests/conformance.test.ts`],
-    [`vue`, `vue-db/tests/conformance.test.ts`],
-    [`solid`, `solid-db/tests/conformance.test.tsx`],
-    [`angular`, `angular-db/tests/conformance.test.ts`],
-    [`svelte`, `svelte-db/tests/conformance.svelte.test.ts`],
+    [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+    [`vue`, `vue-db/tests/conformance-oracle.test.ts`],
+    [`solid`, `solid-db/tests/conformance-oracle.test.tsx`],
+    [`angular`, `angular-db/tests/conformance-oracle.test.ts`],
+    [`svelte`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
   ].map(
     ([driver, owner]) =>
       [
@@ -899,17 +899,33 @@ const ownerGroups: ReadonlyArray<
       ] as const,
   ),
   ...[
-    [`react`, `react-db/tests/conformance.test.tsx`],
-    [`react-dependency-list`, `react-db/tests/conformance.test.tsx`],
-    [`react-DbClient`, `react-db/tests/conformance.test.tsx`],
-    [`react-Suspense`, `react-db/tests/conformance.test.tsx`],
-    [`react-Suspense-DbClient`, `react-db/tests/conformance.test.tsx`],
-    [`preact`, `preact-db/tests/conformance.test.ts`],
-    [`vue`, `vue-db/tests/conformance.test.ts`],
-    [`solid`, `solid-db/tests/conformance.test.tsx`],
-    [`angular`, `angular-db/tests/conformance.test.ts`],
-    [`svelte`, `svelte-db/tests/conformance.svelte.test.ts`],
-    [`svelte-DbClient`, `svelte-db/tests/conformance.svelte.test.ts`],
+    [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+    [`vue`, `vue-db/tests/conformance-oracle.test.ts`],
+    [`solid`, `solid-db/tests/conformance-oracle.test.tsx`],
+    [`angular`, `angular-db/tests/conformance-oracle.test.ts`],
+    [`svelte`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
+  ].map(
+    ([driver, owner]) =>
+      [
+        owner!,
+        `framework.${driver}`,
+        `binding-retention.retention-policy binding-retention.release binding-retention.retirement binding-retention.no-publication-after-unmount`,
+        `db/tests/conformance/binding-retention-oracle.ts`,
+      ] as const,
+  ),
+  ...[
+    [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-Suspense`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-Suspense-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+    [`vue`, `vue-db/tests/conformance-oracle.test.ts`],
+    [`solid`, `solid-db/tests/conformance-oracle.test.tsx`],
+    [`angular`, `angular-db/tests/conformance-oracle.test.ts`],
+    [`svelte`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
+    [`svelte-DbClient`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
   ].map(
     ([driver, owner]) =>
       [
@@ -920,11 +936,11 @@ const ownerGroups: ReadonlyArray<
       ] as const,
   ),
   ...[
-    [`react`, `react-db/tests/conformance.test.tsx`],
-    [`react-dependency-list`, `react-db/tests/conformance.test.tsx`],
-    [`react-DbClient`, `react-db/tests/conformance.test.tsx`],
-    [`preact`, `preact-db/tests/conformance.test.ts`],
-    [`svelte-DbClient`, `svelte-db/tests/conformance.svelte.test.ts`],
+    [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+    [`svelte-DbClient`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
   ].map(
     ([driver, owner]) =>
       [
@@ -935,14 +951,19 @@ const ownerGroups: ReadonlyArray<
       ] as const,
   ),
   [`react-db/tests/client-window-oracle.test.tsx`, `react`, `client-window`],
+  [
+    `angular-db/tests/inject-input-oracle.test.ts`,
+    `angular`,
+    `inject-input.injection-context inject-input.invalid-input`,
+  ],
   ...[
-    [`react`, `react-db/tests/conformance.test.tsx`],
-    [`react-dependency-list`, `react-db/tests/conformance.test.tsx`],
-    [`react-DbClient`, `react-db/tests/conformance.test.tsx`],
-    [`react-Suspense`, `react-db/tests/conformance.test.tsx`],
-    [`react-Suspense-DbClient`, `react-db/tests/conformance.test.tsx`],
-    [`preact`, `preact-db/tests/conformance.test.ts`],
-    [`svelte-DbClient`, `svelte-db/tests/conformance.svelte.test.ts`],
+    [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-Suspense`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-Suspense-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+    [`svelte-DbClient`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
   ].map(
     ([driver, owner]) =>
       [
@@ -1172,6 +1193,7 @@ const ownerGroups: ReadonlyArray<
     `oracle-replay`,
     `enumerated-calibration enumerated-calibration-neighbor`,
   ],
+  [`db/tests/oracle-replay-routes-oracle.test.ts`, `oracle-replay`, `routes`],
   [
     `db-ivm/tests/structural-identity-oracle.property.test.ts`,
     `structural-identity`,
@@ -2822,6 +2844,7 @@ const enumeratedProperties = new Set([
   `live-query.deferred-sibling`,
   `oracle-replay.enumerated-calibration`,
   `oracle-replay.enumerated-calibration-neighbor`,
+  `oracle-replay.routes`,
 ])
 
 // These converted receivers register the framework's native campaign names.
@@ -2989,6 +3012,8 @@ function directReplayTestName(property: string): string | undefined {
   )
     return `${property.replaceAll(`.`, `\\.`)} > random seed`
   if (property.startsWith(`framework.`)) {
+    if (property.includes(`.binding-retention.`))
+      return `${property.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)} > random seed`
     switch (property.split(`.`).at(-1)) {
       case `result-shape`:
         return `result-shape > random seed`

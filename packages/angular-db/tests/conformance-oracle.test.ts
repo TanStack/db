@@ -1,0 +1,22 @@
+/**
+ * Angular receiving driver for the shared conformance oracles. Each oracle's
+ * law, history grammar, model, and check live in its shared module under
+ * packages/db/tests/conformance/; this file supplies Angular's conformance
+ * driver and the hook those oracles judge.
+ */
+import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
+import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
+import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
+import { angularDriver, installAngularTestBed } from './conformance-driver'
+
+installAngularTestBed()
+
+registerBindingRetentionOracle(angularDriver, {
+  owns: [`src/index.ts#injectLiveQuery`],
+})
+registerResultShapeOracle(angularDriver, {
+  owns: [`src/index.ts#injectLiveQuery`],
+})
+registerWindowHistoryOracle(angularDriver, {
+  owns: [`src/index.ts#injectLiveQuery`],
+})

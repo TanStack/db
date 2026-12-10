@@ -101,6 +101,8 @@ export function injectLiveQuery<
   params: () => TParams
   /** Pass `pooledLiveQueries` to share one partition among equal-shape queries. */
   pool?: PooledLiveQueries
+  /** Retention after the last subscriber leaves; omitted or `undefined` uses 1 ms. */
+  gcTime?: number
   query: (args: {
     params: TParams
     q: InitialQueryBuilder
@@ -113,6 +115,8 @@ export function injectLiveQuery<
   params: () => TParams
   /** Pass `pooledLiveQueries` to share one partition among equal-shape queries. */
   pool?: PooledLiveQueries
+  /** Retention after the last subscriber leaves; omitted or `undefined` uses 1 ms. */
+  gcTime?: number
   query: (args: {
     params: TParams
     q: InitialQueryBuilder
@@ -150,9 +154,13 @@ export function injectLiveQuery(opts: any) {
 
   let pendingWindow: (() => void) | undefined
   let previousCollection: ReturnType<typeof resolveLiveQueryValue> = null
-  const resolveNext = (value: unknown, pool?: PooledLiveQueries) =>
+  const resolveNext = (
+    value: unknown,
+    pool?: PooledLiveQueries,
+    gcTime?: number,
+  ) =>
     (previousCollection = resolveLiveQueryValue(value, {
-      gcTime: DEFAULT_GC_TIME_MS,
+      gcTime: gcTime ?? DEFAULT_GC_TIME_MS,
       pool,
       previousCollection,
       windowOwner: resolveNext,
@@ -181,6 +189,7 @@ export function injectLiveQuery(opts: any) {
         return resolveNext(
           (q: InitialQueryBuilder) => opts.query({ params: opts.params(), q }),
           pool,
+          opts.gcTime,
         )
       }
       return resolveNext(opts)
