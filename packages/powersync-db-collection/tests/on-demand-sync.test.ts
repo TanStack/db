@@ -3734,6 +3734,12 @@ describe(`On-Demand Sync Mode`, () => {
         `Product C`,
         `Product A`,
       ])
+
+      // The initial load does not use the merged where; the diff trigger does.
+      await db.execute(
+        `INSERT INTO products (id, name, price, category) VALUES (uuid(), 'Product F', 1, 'x')`,
+      )
+      await vi.waitFor(() => expect(all.size).toBe(6))
     } finally {
       await all.cleanup()
       await cheapest.cleanup()
