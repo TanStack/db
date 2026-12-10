@@ -969,7 +969,9 @@ production changes for it.
   Closed on 2026-12-10; see "Second review fixes".
 - The six `BTreeIndex.remove` mutants that no gap report judges until the
   runner defects above are fixed upstream.
-- A5 (the SQLite persistence comparator) stays with #2550, as agreed.
+- A5 (the SQLite persistence comparator) is closed by the work of #2550:
+  subset reads sort with the core comparator, and
+  `sqlite-persistence.mixed-kind-order` judges them.
 
 
 ## Second review fixes (2026-12-10)
