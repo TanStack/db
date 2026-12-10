@@ -4,7 +4,19 @@ import { ESLint } from 'eslint'
 import { describe, expect, it } from 'vitest'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), `..`)
-const eslint = new ESLint({ cwd: root })
+// CI=true makes typescript-eslint infer single-run mode, which parses the
+// file on disk instead of the text this test lints.
+const eslint = new ESLint({
+  cwd: root,
+  overrideConfig: [
+    {
+      files: [`**/*.ts`, `**/*.tsx`],
+      languageOptions: {
+        parserOptions: { disallowAutomaticSingleRunInference: true },
+      },
+    },
+  ],
+})
 const message =
   `Test modules register suites when imported. ` +
   `Move shared code to a side-effect-free support module.`
