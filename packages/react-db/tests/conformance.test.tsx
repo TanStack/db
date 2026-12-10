@@ -16,13 +16,26 @@ import { useLiveQuery } from '../src/useLiveQuery'
 import { runSuite } from '../../db/tests/conformance/suite'
 import {
   makeHandle,
-  makeSource,
   reactDependencyListDriver,
   reactDriver,
 } from './conformance-driver'
 import type { ConformanceResult } from '../../db/tests/conformance/contract'
 
-let fallbackSeq = 0
+let sourceSeq = 0
+
+// The first-commit examples read their own row fields, so their source keeps
+// its row type.
+function makeSource<T extends { id: string }>(initialData: ReadonlyArray<T>) {
+  return {
+    collection: createCollection(
+      mockSyncCollectionOptions<T>({
+        id: `conformance-react-${sourceSeq++}`,
+        getKey: (r) => r.id,
+        initialData: [...initialData],
+      }),
+    ),
+  }
+}
 
 runSuite(reactDriver)
 runSuite(reactDependencyListDriver)
@@ -37,7 +50,7 @@ it(`publishes a synchronous ordered limit in the first layout commit`, async () 
     const result = useLiveQuery((q) =>
       q
         .from({ row: source.collection })
-        .orderBy(({ row }: any) => row.rank)
+        .orderBy(({ row }) => row.rank)
         .limit(2),
     )
     useLayoutEffect(() => {
@@ -75,7 +88,7 @@ it(`publishes a synchronous full-source ordered limit in the first layout commit
         q
           .from({ row: source.collection })
           .fn.where(({ row }) => row.rank > 0)
-          .orderBy(({ row }: any) => row.rank)
+          .orderBy(({ row }) => row.rank)
           .limit(2),
     })
     useLayoutEffect(() => {
@@ -103,7 +116,7 @@ it(`publishes a locale-string findOne fallback in the first layout commit`, asyn
   // initial render's layout commit.
   const source = createCollection(
     mockSyncCollectionOptions({
-      id: `conformance-react-locale-fallback-${fallbackSeq++}`,
+      id: `conformance-react-locale-fallback-${sourceSeq++}`,
       getKey: (row: { id: string; at: string }) => row.id,
       initialData: [
         { id: `1`, at: `2026-10-01` },
