@@ -32,12 +32,15 @@ const arbitrary = fc.record({
   notice: fc.constantFrom(...notices),
   rank: fc.nat(50),
 })
-type History =
-  typeof arbitrary extends fc.Arbitrary<infer Value> ? Value : never
+type History = (typeof arbitrary extends fc.Arbitrary<infer Value>
+  ? Value
+  : never) & {
+  holdPull?: true
+}
 const state = (notice: History[`notice`]) =>
   `a ${notice} peer notice reaches an active recovered demand`
 
-async function recordScopedNotice({ notice, rank }: History) {
+async function recordScopedNotice({ notice, rank, holdPull }: History) {
   const database = new DatabaseSync(`:memory:`)
   const adapter = new SQLiteCorePersistenceAdapter({
     driver: createSerializedNodeSqliteDriver(database),
@@ -60,16 +63,23 @@ async function recordScopedNotice({ notice, rank }: History) {
     if (claimId) target = { kind: `managed`, storageCollectionId, claimId }
   }
   let pulled = false
+  const pullEntered = createEventGate()
+  const releasePull = createEventGate()
+  let pullReturned = false
   coordinator.pullSince = async (_id, version) => {
     if (!target) throw new Error(`No current SQLite storage claim`)
     pulled = true
-    return {
-      type: `rpc:pullSince:res`,
+    pullEntered.resolve()
+    const response = {
+      type: `rpc:pullSince:res` as const,
       rpcId: `recovered-demand-gap`,
-      ok: true,
+      ok: true as const,
       ...position,
       ...(await adapter.pullSince(target, version)),
     }
+    if (holdPull) await releasePull.promise
+    pullReturned = true
+    return response
   }
   let position = { latestTerm: 0, latestSeq: 0 }
   let source!: Parameters<SyncConfig<Row, string>[`sync`]>[0]
@@ -103,6 +113,8 @@ async function recordScopedNotice({ notice, rank }: History) {
     }),
   )
   const query = filterQuery(collection, `a`)
+  const publications: Array<Array<{ id: string; rank: number }>> = []
+  let subscription: ReturnType<typeof query.subscribeChanges> | undefined
   return withOracleCleanup(async () => {
     collection.startSyncImmediate()
     await atPersistedOracleCheckpoint(
@@ -126,6 +138,16 @@ async function recordScopedNotice({ notice, rank }: History) {
     )
     releaseLoads.resolve()
     await atPersistedOracleCheckpoint(ready, `fresh demand settled`)
+    // The source's later answer remains held. Every query publication during
+    // this interval must therefore retain the already applied demand row.
+    subscription = query.subscribeChanges(
+      () => {
+        publications.push(
+          query.toArray.map(({ id, rank: value }) => ({ id, rank: value })),
+        )
+      },
+      { includeInitialState: false },
+    )
     const before = collection.get(fresh.id)?.rank
     if (!target) throw new Error(`No rotated SQLite storage claim`)
     const snapshot = await adapter.loadResumeSnapshot(target, {
@@ -161,8 +183,25 @@ async function recordScopedNotice({ notice, rank }: History) {
     )
     const scan = source.metadata?.persistence?.scanPersistedRows
     if (!scan) throw new Error(`The source has no persisted scan`)
+    let scanSettled = false
+    let scanSettledWhileHeld = false
+    let pullReturnedAtScanCompletion = false
+    if (holdPull)
+      await atPersistedOracleCheckpoint(pullEntered.promise, `gap pull entered`)
+    const scanning = scan().then((rows) => {
+      scanSettled = true
+      pullReturnedAtScanCompletion = pullReturned
+      return rows
+    })
+    if (holdPull) {
+      // This is a bounded diagnostic of the disputed barrier, not a latency
+      // promise. The real held pull must enter before the scan is admitted.
+      for (let turn = 0; turn < 20; turn++) await Promise.resolve()
+      scanSettledWhileHeld = scanSettled
+      releasePull.resolve()
+    }
     const durable = await atPersistedOracleCheckpoint(
-      scan(),
+      scanning,
       `peer notice turn and durable peer row`,
     )
     return {
@@ -172,10 +211,15 @@ async function recordScopedNotice({ notice, rank }: History) {
       after: collection.get(fresh.id)?.rank,
       query: query.toArray.map((row) => row.id),
       error: collection.health.error?.message,
+      publications,
+      scanSettledWhileHeld,
+      pullReturnedBeforeScanCompleted: pullReturnedAtScanCompletion,
     }
   }, [
+    releasePull.resolve,
     releaseLoads.resolve,
     releaseLaterLoad.resolve,
+    () => subscription?.unsubscribe(),
     () => query.cleanup(),
     () => collection.cleanup(),
     () => database.close(),
@@ -219,6 +263,17 @@ oracleProperty({
   check: (_history, trace, rank) => {
     const result = trace[0]?.value as Result | undefined
     if (
+      result?.publications.some(
+        (rows) =>
+          rows.length !== 1 || rows[0]?.id !== `fresh` || rows[0].rank !== rank,
+      )
+    )
+      return violation(
+        `recovered demand publication`,
+        JSON.stringify(result.publications),
+        `recovered demand stays published`,
+      )
+    if (
       result?.after !== rank ||
       result.query.length !== 1 ||
       result.query[0] !== `fresh` ||
@@ -230,5 +285,54 @@ oracleProperty({
         law,
       )
     return pass
+  },
+  // v86 showed the endpoint-only check accepting these transient losses.
+  // Retain them against the comparison at each publication.
+  calibrations: notices.map((notice) => ({
+    name: `a transient missing row is rejected after ${notice}`,
+    law: `recovered demand stays published`,
+    history: { constructed: state(notice) },
+    corrupt: (trace) =>
+      trace.map((entry) => ({
+        ...entry,
+        value: {
+          ...(entry.value as Result),
+          publications: [
+            [],
+            (entry.value as Result).publications.at(-1) ?? [
+              { id: `fresh`, rank: (entry.value as Result).after },
+            ],
+          ],
+        },
+      })),
+  })),
+})
+
+// CodeRabbit's scan-order claim is disputed by the shared apply mutex. This
+// probe holds the actual pull response and observes the scan before release.
+// It adopts no new recovery policy and adds no wait to the production path.
+oracleProperty({
+  id: `persistence.scoped-recovery-scan-barrier-probe`,
+  owns: [`src/persisted.ts#PersistedCollectionRuntime.scanPersistedRows`],
+  law: {
+    statement: `The scoped-notice fixture's scan cannot finish while its preceding gap pull response is held.`,
+    authority: `ORC-005 requires a demonstrated observation checkpoint; this is a fixture premise probe.`,
+    limits: `One actual SQLite scan, a synchronously delivered notice and twenty microtask turns while the actual pull response stays held.`,
+  },
+  histories: [{ notice: `gap`, rank: 13, holdPull: true } as History],
+  model: () => ({ held: false, returned: true }),
+  driver: async (history, observe) =>
+    observe(`scan barrier`, await recordScopedNotice(history)),
+  check: (_history, trace, expected) => {
+    const result = trace[0]?.value as Result | undefined
+    return result?.pulled &&
+      result.scanSettledWhileHeld === expected.held &&
+      result.pullReturnedBeforeScanCompleted === expected.returned
+      ? pass
+      : violation(
+          `scan barrier`,
+          JSON.stringify(result),
+          `preceding held pull fences scan`,
+        )
   },
 })

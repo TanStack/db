@@ -14,8 +14,10 @@ import {
 import { persistedCollectionOptions } from '../src'
 import { oracleAssertion } from '../../db/tests/oracle-assertion-adapter'
 import {
+  atPersistedOracleCheckpoint,
   cleanupPersistedOracle,
   createDeferred,
+  createEventGate,
   recordedStorageId,
 } from './persisted-support'
 import {
@@ -26,6 +28,7 @@ import {
   followerReacquisitionError,
   followerReacquisitionViolations,
 } from './follower-rotation-oracle'
+
 import type { LoadSubsetOptions, SyncConfig } from '@tanstack/db'
 import type {
   PersistedCollectionCoordinator,
@@ -41,6 +44,13 @@ import type {
   VersionedRow,
 } from './follower-rotation-oracle'
 
+export type FollowerReadEntry = {
+  kind:
+    `caller invoked` | `adapter entered` | `adapter returned` | `gate released`
+  group?: `a` | `b` | `c`
+  storageId?: string
+}
+
 export const assertRotatedReacquisition = async (
   history: RotatedReacquisitionHistory,
   reached?: () => void,
@@ -53,6 +63,16 @@ export const assertRotatedReacquisition = async (
   retiredHeld?: () => void,
   holdApplication?: () => void,
   failedDemandObserved?: () => void,
+  observeReadEntries?: (
+    checkpoint: `first old read held` | `history settled`,
+    entries: ReadonlyArray<FollowerReadEntry>,
+  ) => void,
+  // Calibration fault: replace only the recorded original-caller outcome.
+  // Normal production histories retain the actual continuation's observation.
+  receivedCaller?: (
+    group: `a` | `b`,
+    observation: FollowerCallerObservation,
+  ) => FollowerCallerObservation,
 ) => {
   const errors = vi.spyOn(console, `error`).mockImplementation(() => {})
   const warnings = vi.spyOn(console, `warn`).mockImplementation(() => {})
@@ -110,7 +130,15 @@ export const assertRotatedReacquisition = async (
   const heldInitialTransport = history.trigger === `initial-transport-held`
   const crossingOriginalLoads = duringReads || heldInitialTransport
   const firstReads = createDeferred()
+  const firstReadEntered = createDeferred()
+  const readEntries: Array<FollowerReadEntry> = []
   const sourceRestartEntered = createDeferred()
+  const firstRestartEntered = createDeferred()
+  const firstRestart = createEventGate()
+  // The hook promise may reject after a newer recovery already owns the same
+  // sync run. Its identity is not a coordinator RPC's result identity.
+  let restartCalls = 0
+  void firstRestart.promise.catch(() => undefined)
   const releaseSourceRestart = createDeferred()
   const releaseFreshIndex = createDeferred()
   let freshIndexReached = false
@@ -138,20 +166,33 @@ export const assertRotatedReacquisition = async (
       target: PersistedStorageTarget,
       options: LoadSubsetOptions,
     ): Promise<Array<{ key: string; value: VersionedRow }>> => {
+      const storageId = recordedStorageId(target)
+      readEntries.push({
+        kind: `adapter entered`,
+        group: groupOf(options),
+        storageId,
+      })
       if (holdRecoveryRead && groupOf(options) === `c`) {
         recoveryReadReached = true
         await releaseRecoveryRead.promise
       }
       if (duringReads && ++reads <= 2) {
+        firstReadEntered.resolve()
         await firstReads.promise
         claimLost = true
       }
-      return Array.from(
+      const rows = Array.from(
         [...durable.get(recordedStorageId(target))!.values()].filter(
           (row) => !groupOf(options) || row.group === groupOf(options),
         ),
         (value) => ({ key: value.id, value: { ...value } }),
       )
+      readEntries.push({
+        kind: `adapter returned`,
+        group: groupOf(options),
+        storageId,
+      })
+      return rows
     },
     claimCacheGeneration: async () => ({
       storageCollectionId: oldStorageId,
@@ -315,13 +356,22 @@ export const assertRotatedReacquisition = async (
         params.markReady()
         return {
           loadSubset: () => Promise.resolve(),
-          restartAfterScopedRecovery: history.demandBeforeSourceRestart
+          restartAfterScopedRecovery: history.restartFailure
             ? async (cacheRotated) => {
+                const call = ++restartCalls
                 await cacheRotated
-                sourceRestartEntered.resolve()
-                await releaseSourceRestart.promise
+                if (call === 1) {
+                  firstRestartEntered.resolve()
+                  await firstRestart.promise
+                }
               }
-            : () => {},
+            : history.demandBeforeSourceRestart
+              ? async (cacheRotated) => {
+                  await cacheRotated
+                  sourceRestartEntered.resolve()
+                  await releaseSourceRestart.promise
+                }
+              : () => {},
         }
       },
     },
@@ -392,6 +442,15 @@ export const assertRotatedReacquisition = async (
     )
   }
   const crossing = new Map<`a` | `b`, FollowerCallerObservation>()
+  const currentFailures = new Map<`a` | `b`, { error: unknown }>()
+  const recordCaller = (
+    group: `a` | `b`,
+    observation: FollowerCallerObservation,
+  ) =>
+    crossing.set(
+      group,
+      receivedCaller ? receivedCaller(group, observation) : observation,
+    )
   const recoveryStarts: Array<Promise<void>> = []
   const startRecovery = () => {
     const recovery = sourceParams!.metadata!.persistence!.startScopedRecovery!()
@@ -409,14 +468,15 @@ export const assertRotatedReacquisition = async (
         : ([`a`, `b`] as const)
       for (const group of originalGroups) {
         crossing.set(group, { outcome: `pending` })
+        readEntries.push({ kind: `caller invoked`, group })
         void Promise.resolve(load(group)).then(
           () =>
-            crossing.set(group, {
+            recordCaller(group, {
               outcome: `fulfilled`,
               visibleVersion: source.get(`${group}-row`)?.v,
             }),
           (error: unknown) =>
-            crossing.set(group, { outcome: `rejected`, error }),
+            recordCaller(group, { outcome: `rejected`, error }),
         )
       }
       if (heldInitialTransport) {
@@ -439,7 +499,18 @@ export const assertRotatedReacquisition = async (
         if (history.recoveryControl === `local-leader`) leader = true
         if (history.recoveryControl !== `current-route`) void startRecovery()
       } else {
-        await settle()
+        // Hydration owns the apply mutex through the adapter's await. This
+        // checkpoint establishes two invoked callers and the first held old
+        // read; it deliberately does not require parallel adapter calls.
+        await atPersistedOracleCheckpoint(
+          firstReadEntered.promise,
+          `the first old-generation read entered its hold`,
+        )
+        observeReadEntries?.(
+          `first old read held`,
+          readEntries.map((entry) => ({ ...entry })),
+        )
+        readEntries.push({ kind: `gate released` })
         firstReads.resolve()
       }
     } else {
@@ -447,6 +518,80 @@ export const assertRotatedReacquisition = async (
       await settle()
       expect(observe().rows).toEqual({ a: 1, b: 1 })
       void startRecovery()
+    }
+    if (history.restartFailure) {
+      // #2139's generation fence gives only the current recovery authority.
+      // We observe the runtime and the next demand; the obsolete recovery's
+      // own returned promise may fulfill or reject without selecting policy.
+      await atPersistedOracleCheckpoint(
+        firstRestartEntered.promise,
+        `the first restart hook is pending after its cache rotated`,
+      )
+      const failure = new Error(`the held source restart failed`)
+      if (history.restartFailure === `current`) {
+        firstRestart.reject(failure)
+        const [outcome] = await Promise.allSettled(recoveryStarts)
+        reached?.()
+        oracleAssertion(`a current restart failure remains terminal`, () => {
+          expect(outcome?.status).toBe(`rejected`)
+          if (outcome?.status === `rejected`)
+            expect(outcome.reason).toBe(failure)
+          expect(source.status).toBe(`crashed`)
+        })
+        await oracleAssertion(
+          `later demand receives the current restart error`,
+          () => expect(Promise.resolve(load(`c`))).rejects.toBe(failure),
+        )
+        return
+      }
+      await startRecovery()
+      await vi.waitFor(() => expect(supersedingReplies.size).toBe(2), {
+        timeout: 2_000,
+      })
+      const rejectObsolete = async () => {
+        firstRestart.reject(failure)
+        await Promise.allSettled([recoveryStarts[0]])
+        await settle()
+        reached?.()
+      }
+      if (history.restartFailure === `before-current-result`) {
+        await rejectObsolete()
+        compare(
+          `obsolete restart failure cannot terminalize pending current acquisition`,
+          expectedReacquisition(history, 0),
+        )
+      }
+      for (const group of history.order)
+        supersedingReplies.get(group)!.resolve()
+      await vi.waitFor(() => {
+        expect(source.get(`a-row`)?.v).toBe(4)
+        expect(source.get(`b-row`)?.v).toBe(4)
+      })
+      const current = expectedReacquisition(history, 2)
+      compare(
+        `current acquisition applied before obsolete hook settles`,
+        current,
+      )
+      if (history.restartFailure === `after-current-result`)
+        await rejectObsolete()
+      compare(`obsolete restart failure preserves the current runtime`, current)
+      // A healthy-looking final snapshot alone is insufficient. The current
+      // route must still admit work and apply a later source-authored result.
+      const next = Promise.resolve(load(`c`))
+      void next.catch(() => undefined)
+      await vi.waitFor(() => expect(supersedingReplies.has(`c`)).toBe(true))
+      supersedingReplies.get(`c`)!.resolve()
+      await atPersistedOracleCheckpoint(next, `a later current demand settles`)
+      oracleAssertion(
+        `a later demand still applies from the current owner`,
+        () => {
+          expect(source.get(`c-row`)?.v).toBe(4)
+          expect(source.status).toBe(`ready`)
+          expect(source.health.failureReason).toBeNull()
+          expect(source.health.error).toBeNull()
+        },
+      )
+      return
     }
     if (history.recoveryControl) {
       const group = history.order[0]
@@ -806,15 +951,14 @@ export const assertRotatedReacquisition = async (
         history.fails === group ||
         history.fails === `both` ||
         (group === `a` && history.retainedFailure === true)
-      )
-        replies
-          .get(group)!
-          .reject(
-            history.errorRepresentation === undefined
-              ? new Error(`reacquire ${group} failed`)
-              : followerReacquisitionError(history.errorRepresentation),
-          )
-      else replies.get(group)!.resolve()
+      ) {
+        const error =
+          history.errorRepresentation === undefined
+            ? new Error(`reacquire ${group} failed`)
+            : followerReacquisitionError(history.errorRepresentation)
+        currentFailures.set(group, { error })
+        replies.get(group)!.reject(error)
+      } else replies.get(group)!.resolve()
       settledGroups.push(group)
       await settle()
       if (history.fails === `released` && group === `b`) rejected?.(true)
@@ -919,6 +1063,27 @@ export const assertRotatedReacquisition = async (
           ).toEqual(before),
       )
     }
+    if (duringReads || history.oldRejectionDuringIndex) {
+      for (const [group, observation] of crossing) {
+        const failure = currentFailures.get(group)
+        if (!failure || (history.fails === `released` && group === `b`))
+          continue
+        oracleAssertion(
+          `failed original caller follows the current acquisition`,
+          () =>
+            expect(
+              followerCallerViolations(
+                observation,
+                expectedRetainedFollowerCaller(
+                  expectedReacquisition(history, 2),
+                  group,
+                  failure,
+                ),
+              ),
+            ).toEqual([]),
+        )
+      }
+    }
     if (
       (duringReads || history.oldRejectionDuringIndex) &&
       !history.retainedFailure &&
@@ -955,6 +1120,10 @@ export const assertRotatedReacquisition = async (
     oracleAssertion(`bounded reacquisition work`, () =>
       expect(ensures).toBeLessThanOrEqual(16),
     )
+    observeReadEntries?.(
+      `history settled`,
+      readEntries.map((entry) => ({ ...entry })),
+    )
   } catch (error) {
     hasPrimaryFailure = true
     throw error
@@ -963,6 +1132,7 @@ export const assertRotatedReacquisition = async (
       [
         async () => {
           releaseSourceRestart.resolve()
+          firstRestart.resolve()
           releaseFreshIndex.resolve()
           recoveryReadAbort.abort()
           releaseRecoveryRead.resolve()
@@ -976,7 +1146,10 @@ export const assertRotatedReacquisition = async (
           for (const reply of replies.values()) reply.resolve()
           for (const reply of supersedingReplies.values()) reply.resolve()
         },
-        () => Promise.all(recoveryStarts),
+        () =>
+          history.restartFailure
+            ? Promise.allSettled(recoveryStarts)
+            : Promise.all(recoveryStarts),
         () => blockingLoad?.catch(() => undefined),
         () => source.cleanup(),
         () => errors.mockRestore(),

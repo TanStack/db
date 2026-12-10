@@ -21,7 +21,7 @@ import {
   oracleRoute,
   readOracleRunConfig,
 } from './oracle-config.js'
-import { oracleProperty } from './oracle-property.js'
+import { oracleProperty, pass, violation } from './oracle-property.js'
 import { subscriptionComparison } from './collection-subscription-property-registration.js'
 import {
   forwardAssertionJudgment,
@@ -238,9 +238,11 @@ const mapsEqual = (
 
 function publicationPhase(lifecycle: LifecycleModel): PublicationPhase {
   if (!lifecycle.publicationBarrierOpen) return `public`
-  const current = lifecycle.owners.flatMap(({ aborted, attemptId }) =>
-    aborted || attemptId === undefined ? [] : [lifecycle.attempts[attemptId]!],
-  )
+  const current = lifecycle.owners.flatMap(({ attemptId }) => {
+    if (attemptId === undefined) return []
+    const attempt = lifecycle.attempts[attemptId]!
+    return attempt.endedByAbort ? [] : [attempt]
+  })
   if (current.some(({ outcome }) => outcome === `reject`))
     return `replay-failed`
   return current.some(({ outcome }) => outcome !== undefined)
@@ -2961,4 +2963,132 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     check: forwardAssertionJudgment,
     timeout: 120_000,
   })
+})
+
+/** A genuine rejection survives a later abort. Reversing those events ends
+ * the load before its outcome can decide the replay. The pending peer keeps
+ * the replay boundary open at the focal applied source write. Raw row truth
+ * still comes from runPublicationHistory's independent transaction model.
+ */
+const abortAuthorityState = `source write after abort with a pending peer`
+const abortAuthorityLaw = `replay phase preserves failures settled before abort`
+oracleProperty({
+  id: `subscription-lifecycle.publication-abort-authority`,
+  law: {
+    statement: abortAuthorityLaw,
+    authority: `Lifecycle grammar's endedByAbort contract; ARCHITECTURE Replay participants and failure.`,
+    limits: `Two retained demands and one source write after reject/abort in either order.`,
+  },
+  owns: [`src/collection/subscription.ts`],
+  histories: {
+    arbitrary: fc.record({
+      rejectFirst: fc.boolean(),
+      swap: fc.boolean(),
+      value: fc.integer(),
+    }),
+    fixedSeeds: [20261130],
+    runs: 20,
+    states: [abortAuthorityState],
+    constructed: [false, true].map((rejectFirst) => ({
+      name: `reject ${rejectFirst ? `before` : `after`} abort`,
+      enters: [abortAuthorityState],
+      build: (history: {
+        rejectFirst: boolean
+        swap: boolean
+        value: number
+      }) => ({ ...history, rejectFirst }),
+    })),
+  },
+  resolve: (history) => ({ history }),
+  model: ({ history }) =>
+    history.rejectFirst ? `replay-failed` : `replay-pending`,
+  driver: async ({ history }, observe) => {
+    const demand = history.swap ? `b` : `a`
+    const peer = history.swap ? `a` : `b`
+    const reject: LifecycleCommand = {
+      type: `settle`,
+      demand,
+      scope: `current`,
+      age: `oldest`,
+      outcome: `reject`,
+    }
+    const abort: LifecycleCommand = { type: `abort`, demand }
+    const commands: Array<PublicationCommand> = [
+      { type: `request`, demand },
+      { type: `request`, demand: peer },
+      {
+        type: `settle`,
+        demand,
+        scope: `current`,
+        age: `oldest`,
+        outcome: `resolve`,
+      },
+      {
+        type: `settle`,
+        demand: peer,
+        scope: `current`,
+        age: `oldest`,
+        outcome: `resolve`,
+      },
+      { type: `truncate` },
+      ...(history.rejectFirst ? [reject, abort] : [abort, reject]),
+      { type: `source`, key: `c`, action: `upsert`, value: history.value },
+    ]
+    const focal = (await runPublicationHistory(commands)).at(-1)!
+    if (focal.executed && focal.pendingAttemptsBefore === 1)
+      observe(abortAuthorityState, true)
+    observe(`phase at focal source write`, focal.phaseBefore)
+  },
+  check: (_plan, observations, expected) => {
+    if (
+      !observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint === abortAuthorityState && value === true,
+      )
+    )
+      return violation(
+        `abort authority reach`,
+        `focal source write with pending peer absent`,
+        abortAuthorityLaw,
+      )
+    const actual = observations.find(
+      ({ checkpoint }) => checkpoint === `phase at focal source write`,
+    )?.value
+    return actual === expected
+      ? pass
+      : violation(
+          `phase at focal source write`,
+          `${String(actual)} instead of ${expected}`,
+          abortAuthorityLaw,
+        )
+  },
+  reached: (_plan, observations) =>
+    observations
+      .filter(
+        ({ checkpoint, value }) =>
+          checkpoint === abortAuthorityState && value === true,
+      )
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: [
+    {
+      name: `an aborted late rejection cannot supply genuine failure evidence`,
+      law: abortAuthorityLaw,
+      history: { constructed: `reject after abort` },
+      corrupt: (observations) =>
+        observations.map((observation) =>
+          observation.checkpoint === `phase at focal source write`
+            ? { ...observation, value: `replay-failed` }
+            : observation,
+        ),
+    },
+    {
+      name: `missing focal abort authority cut`,
+      law: abortAuthorityLaw,
+      history: { constructed: `reject after abort` },
+      corrupt: (observations) =>
+        observations.filter(
+          ({ checkpoint }) => checkpoint !== abortAuthorityState,
+        ),
+    },
+  ],
 })

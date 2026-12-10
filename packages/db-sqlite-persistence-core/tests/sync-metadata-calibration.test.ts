@@ -25,6 +25,8 @@ it(`retains missing-row metadata boundaries in every generated batch`, () => {
     `immediate: explicit`,
     `core held: kept`,
     `core held: explicit`,
+    `committed sets dropped before recreation: immediate`,
+    `committed sets dropped before recreation: core held`,
     `after source truncate: immediate`,
     `after source truncate: core held`,
     `peer row replaces metadata`,

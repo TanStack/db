@@ -35,10 +35,36 @@ const sortedRows = (rows: ReadonlyArray<PublicSnapshotRow>) =>
     .map(({ id, value }) => ({ id, value }))
     .sort((left, right) => left.id.localeCompare(right.id))
 
-export type PublicSnapshotCommit = {
+export type AppliedSourceTransaction<TRow, TKey extends string | number> = {
   truncate?: boolean
-  rows: ReadonlyArray<PublicSnapshotRow>
-  deleted?: ReadonlyArray<PublicSnapshotRow[`id`]>
+  rows: ReadonlyArray<TRow>
+  deleted?: ReadonlyArray<TKey>
+}
+export type PublicSnapshotCommit = AppliedSourceTransaction<
+  PublicSnapshotRow,
+  PublicSnapshotRow[`id`]
+>
+
+/** The same raw law serves receiving rows with other authored fields. This
+ * reducer retains whole row values and takes only fixture-authored transactions;
+ * acquisition success and failure never choose or retract an applied prefix.
+ * Each flat record is copied so production cannot change the expected value.
+ */
+export function foldAppliedSourceTransactions<
+  TRow extends object,
+  TKey extends string | number,
+>(
+  initial: ReadonlyArray<TRow>,
+  appliedCommits: ReadonlyArray<AppliedSourceTransaction<TRow, TKey>>,
+  keyOf: (row: TRow) => TKey,
+): Array<TRow> {
+  const rows = new Map(initial.map((row) => [keyOf(row), { ...row }]))
+  for (const commit of appliedCommits) {
+    if (commit.truncate) rows.clear()
+    for (const key of commit.deleted ?? []) rows.delete(key)
+    for (const row of commit.rows) rows.set(keyOf(row), { ...row })
+  }
+  return [...rows.values()]
 }
 
 // Load success or failure is absent from this reducer: neither retracts an
@@ -47,13 +73,13 @@ export function expectedPublicSnapshot(
   history: PublicSnapshotHistory,
   appliedCommits: ReadonlyArray<PublicSnapshotCommit>,
 ): Array<PublicSnapshotRow> {
-  const rows = new Map(history.initial.map((row) => [row.id, { ...row }]))
-  for (const commit of appliedCommits) {
-    if (commit.truncate) rows.clear()
-    for (const key of commit.deleted ?? []) rows.delete(key)
-    for (const row of commit.rows) rows.set(row.id, { ...row })
-  }
-  return sortedRows([...rows.values()])
+  return sortedRows(
+    foldAppliedSourceTransactions(
+      history.initial,
+      appliedCommits,
+      (row) => row.id,
+    ),
+  )
 }
 
 export type PublicSnapshotObservation = {
@@ -206,3 +232,39 @@ export const publicSnapshotHistoryExamples: ReadonlyArray<PublicSnapshotHistory>
       },
     ]),
   ]
+
+/** A successful acquisition owes every transaction establishing its result.
+ * The driver supplies application evidence, never a promise that the checker
+ * awaits after success. Held/failed cuts still use the prefix-only judgment.
+ */
+export function checkCompletePublicSnapshotObservation(
+  history: PublicSnapshotHistory,
+  observation: PublicSnapshotObservation,
+  establishingTransactionsApplied: boolean,
+): void {
+  expect(
+    establishingTransactionsApplied,
+    `successful replay's establishing transactions already applied`,
+  ).toBe(true)
+  checkPublicSnapshotObservation(history, `complete`, observation)
+}
+
+/** Both Query scopes must have a changed result in the settlement witness.
+ * Keep generated extra rows and values; only a/b receive the required change.
+ */
+export function distinguishingQueryPublicSnapshotHistory(
+  history: PublicSnapshotHistory,
+): PublicSnapshotHistory {
+  let result = distinguishingPublicSnapshotHistory(history)
+  const id = `b`
+  const value = result.initial.find((row) => row.id === id)?.value ?? 0
+  result = {
+    ...result,
+    initial: [...result.initial.filter((row) => row.id !== id), { id, value }],
+    replacement: [
+      ...result.replacement.filter((row) => row.id !== id),
+      { id, value: value === 40 ? 39 : value + 1 },
+    ],
+  }
+  return result
+}

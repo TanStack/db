@@ -9,7 +9,10 @@ import {
 } from '../../db/tests/oracle-assertion-adapter'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { startAdapterChromium } from './adapter-chromium-host'
-import { followerRotationReceiverOptions } from './follower-rotation-receiving-oracle'
+import {
+  followerRotationReceiverOptions,
+  followerRotationSibReplayOptions,
+} from './follower-rotation-receiving-oracle'
 import { runFollowerReceiver } from './follower-rotation-receiver'
 import type {
   FollowerTab,
@@ -137,6 +140,16 @@ oracleProperty({
   owns: [`src/browser-coordinator.ts`, `src/browser-persistence.ts`],
   ...options,
   check,
+})
+
+const { check: replayCheck, ...replayOptions } =
+  followerRotationSibReplayOptions(`opfs`, withTabs)
+
+oracleProperty({
+  id: `persistence.follower-rotation-opfs.sib002`,
+  owns: [`src/browser-coordinator.ts`, `src/browser-persistence.ts`],
+  ...replayOptions,
+  check: replayCheck,
 })
 
 // Three live claims share one physical OPFS database. The fresh owner holds

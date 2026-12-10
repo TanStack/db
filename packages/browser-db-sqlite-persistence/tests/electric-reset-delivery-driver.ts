@@ -2,7 +2,10 @@
 import { IR, createCollection } from '@tanstack/db'
 import { retainOracleCleanupObservation } from '../../db/tests/oracle-cleanup'
 import { electricCollectionOptions } from '../../electric-db-collection/src/electric'
-import { atCheckpoint } from '../../electric-db-collection/tests/electric-oracle-lifecycle'
+import {
+  atCheckpoint,
+  atSetupCheckpoint,
+} from '../../electric-db-collection/tests/electric-oracle-lifecycle'
 import {
   controlledHttp,
   deferred,
@@ -13,6 +16,7 @@ import { createBrowserWASQLitePersistence } from '../src/browser-persistence'
 import { persistedCollectionOptions } from '../src/index'
 import type { Item } from '../../electric-db-collection/tests/sdk-http'
 import type { BrowserWASQLiteDatabase } from '../src/browser-persistence'
+import type { ElectricAdmissionCompletionEvent } from '../../electric-db-collection/tests/electric-guarded-admission-oracle'
 
 export type ElectricResetDelivery = {
   name: string
@@ -47,6 +51,14 @@ export async function recordElectricResetDelivery(
     const admitted = deferred<void>()
     const releaseSubset = deferred<void>()
     cleanup.unshift(() => releaseSubset.resolve())
+    const applications: Array<Promise<unknown>> = []
+    const completionEvents: Array<ElectricAdmissionCompletionEvent> = []
+    let sourceBoundary = 0
+    const sourceWaiters = new Set<() => void>()
+    const completedSourceBoundary = () => {
+      sourceBoundary++
+      for (const done of sourceWaiters) done()
+    }
     const open = (holdSubset = false) => {
       const source = electricCollectionOptions<Item>({
         id: `items`,
@@ -65,7 +77,50 @@ export async function recordElectricResetDelivery(
           sync: {
             ...source.sync,
             sync: (controls) => {
-              const result = source.sync.sync(controls)
+              let writes = 0
+              const result = source.sync.sync({
+                ...controls,
+                write: (...args) => {
+                  writes++
+                  return controls.write(...args)
+                },
+                commit: (...args) => {
+                  const committedWrites = writes
+                  writes = 0
+                  const receipt = controls.commit(...args)
+                  const applied = Promise.resolve(receipt)
+                  applications.push(applied)
+                  void applied.then(
+                    () => {
+                      completionEvents.push({
+                        event: `applied`,
+                        writes: committedWrites,
+                      })
+                      if (committedWrites > 0) completedSourceBoundary()
+                    },
+                    () => {
+                      completionEvents.push({
+                        event: `rejected`,
+                        writes: committedWrites,
+                      })
+                      if (committedWrites > 0) completedSourceBoundary()
+                    },
+                  )
+                  return receipt
+                },
+                markReady: () => {
+                  const marked = controls.markReady()
+                  completionEvents.push({ event: `mark ready` })
+                  completedSourceBoundary()
+                  return marked
+                },
+                fail: (...args) => {
+                  const failed = controls.fail(...args)
+                  completionEvents.push({ event: `source failed` })
+                  completedSourceBoundary()
+                  return failed
+                },
+              })
               if (!holdSubset) return result
               if (!result || typeof result === `function` || !result.loadSubset)
                 throw new Error(
@@ -108,7 +163,15 @@ export async function recordElectricResetDelivery(
       }
     }
     const collection = open(true)
-    const start = await atCheckpoint(http.take(), `original shape log`)
+    const start = await atSetupCheckpoint(
+      http.take(),
+      `original shape log`,
+    ).catch((error: unknown) => {
+      throw new Error(
+        `Reset SDK startup did not request its baseline: ${JSON.stringify({ status: collection.status, error: collection.health.error })}`,
+        { cause: error },
+      )
+    })
     const offset = (request: typeof start) =>
       request.url.searchParams.get(`offset`)
     const handle = (request: typeof start) =>
@@ -179,6 +242,9 @@ export async function recordElectricResetDelivery(
     const during = await read()
     const publicSubset = collection.base.get(2)
     let completed: Awaited<ReturnType<typeof read>> | undefined
+    let completedPublicRows: Array<Item> | undefined
+    let completedSourceCompletion:
+      Array<ElectricAdmissionCompletionEvent> | undefined
     let restartedAt:
       { offset: string | null; handle: string | null } | undefined
     if (plan.next === `complete`) {
@@ -186,9 +252,39 @@ export async function recordElectricResetDelivery(
         http.take(),
         `live poll resumed after subset`,
       )
+      await atCheckpoint(
+        Promise.allSettled(applications),
+        `earlier reset source receipts applied`,
+      )
+      const beforeCompletion = sourceBoundary
+      const eventStart = completionEvents.length
       live.respond(Response.json([upToDate(30)], { headers: replacement(30) }))
       await atCheckpoint(http.take(), `completed replacement resumes its log`)
+      if (sourceBoundary === beforeCompletion) {
+        const boundary = deferred<void>()
+        const done = () => boundary.resolve()
+        sourceWaiters.add(done)
+        try {
+          await atCheckpoint(
+            boundary.promise,
+            `actual completed replacement source boundary`,
+          )
+        } finally {
+          sourceWaiters.delete(done)
+        }
+      }
+      await atCheckpoint(
+        Promise.allSettled(applications),
+        `completed replacement source receipts applied`,
+      )
+      // Copy source evidence before the durable read can let unfinished work
+      // catch up, then sample public rows after the same completed read.
+      completedSourceCompletion = completionEvents.slice(eventStart)
       completed = await read()
+      completedPublicRows = Array.from(
+        collection.base.values(),
+        ({ id, name }) => ({ id, name }),
+      )
     } else {
       await collection.cleanup()
       open()
@@ -205,6 +301,9 @@ export async function recordElectricResetDelivery(
       before: before.resume?.kind,
       during: during.resume?.kind,
       completed: completed?.resume,
+      completedRows: completed?.rows,
+      completedPublicRows,
+      completedSourceCompletion,
       restartedAt,
       loadError,
       publicSubset,

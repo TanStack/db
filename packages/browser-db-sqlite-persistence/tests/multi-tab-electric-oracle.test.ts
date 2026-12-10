@@ -97,7 +97,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
-import { createCollection } from '@tanstack/db'
+import {
+  createCollection,
+  createTransaction,
+  whenSyncAccepted,
+} from '@tanstack/db'
+import { retainOracleCleanupObservation } from '../../db/tests/oracle-cleanup'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -107,18 +112,29 @@ import {
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { persistedCollectionOptions } from '../../db-sqlite-persistence-core/src'
 import { electricCollectionOptions } from '../../electric-db-collection/src/electric'
+import { registerElectricGuardedAdmission } from '../../electric-db-collection/tests/electric-guarded-admission-oracle'
+import { registerElectricCausalOutage } from '../../electric-db-collection/tests/electric-causal-outage-oracle'
+import { atCheckpoint } from '../../electric-db-collection/tests/electric-oracle-lifecycle'
+import { deferred } from '../../electric-db-collection/tests/sdk-http'
 import { BrowserCollectionCoordinator } from '../src/browser-coordinator'
 import { createBrowserWASQLitePersistence } from '../src/browser-persistence'
 import { requiredBrowserObservations } from './browser-required-observations'
 import { registerBrowserProperty } from './browser-property-registration-oracle'
 import { createWASQLiteTestDatabase } from './helpers/wa-sqlite-test-db'
 import { createHostQuiescence } from './host-quiescence'
+import { recordElectricErrorFrame } from './electric-guarded-admission-observations'
+import { createCausalOutageObservations } from './electric-causal-outage-observations'
+import {
+  causalOutageFaultHooks,
+  recordCausalOutageBody,
+} from './electric-causal-outage-recording'
 import {
   recordSourcePublications,
   sourceHeadViolation,
   sourcePublicationViolation,
   sourceSubscriberViolation,
 } from './electric-convergence-oracle'
+import type { RecordedSourceCause } from './electric-guarded-admission-observations'
 import type {
   SourcePublication,
   SourceRow,
@@ -128,6 +144,11 @@ import type {
   Row,
 } from '../../electric-db-collection/node_modules/@electric-sql/client'
 import type { ElectricCollectionUtils } from '../../electric-db-collection/src/electric'
+import type {
+  ElectricAdmissionCompletionEvent,
+  ElectricGuardedAdmissionCut,
+  ElectricGuardedAdmissionTrace,
+} from '../../electric-db-collection/tests/electric-guarded-admission-oracle'
 
 type Item = Row & { id: number; label: string; extra?: string }
 type CallerCursor = `none` | `initial-offset` | `handle` | `resume` | `now`
@@ -162,6 +183,7 @@ type ControlledStream = {
   lastOffset: string
   fetchClient?: typeof fetch
   signal?: AbortSignal
+  replica?: string
   // Set when Electric releases the stream; a stopped stream gets no messages.
   stopped: boolean
   send: (messages: Array<Message<Item>>) => void
@@ -206,6 +228,7 @@ vi.mock(electricClientModule, async (importOriginal) => {
       handle?: string
       fetchClient?: typeof fetch
       signal?: AbortSignal
+      params?: { replica?: string }
       onError?: (error: unknown) => unknown
     }) {
       const stream: ControlledStream = {
@@ -219,6 +242,7 @@ vi.mock(electricClientModule, async (importOriginal) => {
         lastOffset: options.offset ?? `-1`,
         fetchClient: options.fetchClient,
         signal: options.signal,
+        replica: options.params?.replica,
         send: () => {
           throw new Error(`stream for tab ${stream.tab} is not subscribed`)
         },
@@ -329,6 +353,16 @@ function openHost({ overrideDeprecatedSse = false } = {}) {
     callerPosition: ExplicitPosition = {},
     onError?: () => Promise<never>,
     onInsertMetadata?: (metadata: unknown) => void,
+    replica?: `full`,
+    recordSourceCompletion?: (event: ElectricAdmissionCompletionEvent) => void,
+    recordSourceCause?: (
+      kind: `report` | `fail` | `acceptance`,
+      value: unknown,
+    ) => void,
+    recordSourceReceipt?: (
+      receipt: Parameters<typeof whenSyncAccepted>[0],
+      written: ReadonlyArray<Item>,
+    ) => void,
   ) => {
     const database = createWASQLiteTestDatabase({ filename, timeout: 0 })
     const execute = database.execute.bind(database)
@@ -392,8 +426,43 @@ function openHost({ overrideDeprecatedSse = false } = {}) {
       ) =>
       (...args: TArgs) =>
         activity.track(call(...args))
+    let guardedWrite:
+      | {
+          entered: () => void
+          released: Promise<void>
+          result: (code: string) => void
+          matches?: (
+            transaction: Parameters<
+              BrowserCollectionCoordinator[`requestApplyCommittedTx`]
+            >[1],
+          ) => boolean
+        }
+      | undefined
+    const applyCommitted = coordinator.requestApplyCommittedTx.bind(coordinator)
     coordinator.requestApplyCommittedTx = trackCall(
-      coordinator.requestApplyCommittedTx.bind(coordinator),
+      (...args: Parameters<typeof applyCommitted>) => {
+        const held =
+          args[1].sourceProgress?.guard &&
+          (!guardedWrite?.matches || guardedWrite.matches(args[1]))
+            ? guardedWrite
+            : undefined
+        if (!held) return applyCommitted(...args)
+        guardedWrite = undefined
+        held.entered()
+        return (async () => {
+          await held.released
+          const result = await applyCommitted(...args)
+          held.result(
+            result.ok
+              ? `accepted`
+              : String(
+                  (`sourceCode` in result ? result.sourceCode : undefined) ??
+                    result.code,
+                ),
+          )
+          return result
+        })()
+      },
     )
     coordinator.reconcileCommittedTx = trackCall(
       coordinator.reconcileCommittedTx.bind(coordinator),
@@ -449,13 +518,27 @@ function openHost({ overrideDeprecatedSse = false } = {}) {
         ? { liveSse: false, experimentalLiveSse: true }
         : {}),
       url: `http://electric.test/v1/shape`,
-      params: { table: `items` },
+      params: { table: `items`, ...(replica ? { replica } : {}) },
       headers: { 'x-tab': tab },
       signal: external.signal,
       fetchClient: (input: RequestInfo | URL, init?: RequestInit) =>
         response ?? fetch(input, init),
       ...(onError ? { onError } : {}),
     }
+    const source = electricCollectionOptions<Item>({
+      id: `items`,
+      shapeOptions,
+      ...(onInsertMetadata
+        ? {
+            onInsert: async ({ transaction }) =>
+              onInsertMetadata(transaction.mutations.at(0)?.syncMetadata),
+          }
+        : {}),
+      syncMode,
+      getKey: (row) => row.id,
+      startSync: true,
+    })
+    let transientHealth: ((error: unknown) => void) | undefined
     const collection = createCollection(
       persistedCollectionOptions<
         Item,
@@ -463,19 +546,75 @@ function openHost({ overrideDeprecatedSse = false } = {}) {
         never,
         ElectricCollectionUtils<Item>
       >({
-        ...electricCollectionOptions<Item>({
-          id: `items`,
-          shapeOptions,
-          ...(onInsertMetadata
-            ? {
-                onInsert: async ({ transaction }) =>
-                  onInsertMetadata(transaction.mutations.at(0)?.syncMetadata),
-              }
-            : {}),
-          syncMode,
-          getKey: (row) => row.id,
-          startSync: true,
-        }),
+        ...source,
+        ...(recordSourceCompletion
+          ? {
+              sync: {
+                ...source.sync,
+                sync: (controls) => {
+                  transientHealth = (error) => {
+                    controls.reportHealthy(error)
+                    recordSourceCause?.(`report`, error)
+                    controls.reportError(error)
+                  }
+                  let writes = 0
+                  let written: Array<Item> = []
+                  return source.sync.sync({
+                    ...controls,
+                    write: (...args) => {
+                      writes++
+                      if (recordSourceReceipt && args[0].type !== `delete`)
+                        written.push(args[0].value)
+                      return controls.write(...args)
+                    },
+                    commit: (...args) => {
+                      const committedWrites = writes
+                      writes = 0
+                      const receipt = controls.commit(...args)
+                      if (recordSourceReceipt) {
+                        const committed = written
+                        written = []
+                        recordSourceReceipt(receipt, committed)
+                      }
+                      if (committedWrites > 0)
+                        void Promise.resolve(whenSyncAccepted(receipt)).catch(
+                          (error: unknown) =>
+                            recordSourceCause?.(`acceptance`, error),
+                        )
+                      void Promise.resolve(receipt).then(
+                        () =>
+                          recordSourceCompletion({
+                            event: `applied`,
+                            writes: committedWrites,
+                          }),
+                        () =>
+                          recordSourceCompletion({
+                            event: `rejected`,
+                            writes: committedWrites,
+                          }),
+                      )
+                      return receipt
+                    },
+                    markReady: () => {
+                      const result = controls.markReady()
+                      recordSourceCompletion({ event: `mark ready` })
+                      return result
+                    },
+                    fail: (...args) => {
+                      recordSourceCause?.(`fail`, args[0])
+                      const result = controls.fail(...args)
+                      recordSourceCompletion({ event: `source failed` })
+                      return result
+                    },
+                    reportError: (...args) => {
+                      recordSourceCause?.(`report`, args[0])
+                      return controls.reportError(...args)
+                    },
+                  })
+                },
+              },
+            }
+          : {}),
         persistence,
       }),
     )
@@ -499,11 +638,42 @@ function openHost({ overrideDeprecatedSse = false } = {}) {
     return {
       tab,
       collection,
+      transientHealth: (error: unknown) => {
+        if (!transientHealth)
+          throw new Error(`The actual source controls were not captured`)
+        transientHealth(error)
+      },
       close,
       hasStream: () => streams.some((candidate) => candidate.tab === tab),
       streamCount: () =>
         streams.filter((candidate) => candidate.tab === tab).length,
       streamStopped: () => stream().stopped,
+      replica: () => stream().replica,
+      // Hold before the real coordinator admits the transaction. Unlike a
+      // delayed return after SQL application, this can lose the writer guard.
+      holdNextGuardedWrite: (
+        matches?: (
+          transaction: Parameters<
+            BrowserCollectionCoordinator[`requestApplyCommittedTx`]
+          >[1],
+        ) => boolean,
+      ) => {
+        let entered!: () => void
+        let release!: () => void
+        let result!: (code: string) => void
+        const admission = {
+          entered: new Promise<void>((resolve) => (entered = resolve)),
+          result: new Promise<string>((resolve) => (result = resolve)),
+          release: () => release(),
+        }
+        guardedWrite = {
+          entered,
+          released: new Promise<void>((resolve) => (release = resolve)),
+          result,
+          matches,
+        }
+        return admission
+      },
       startErrorDecision: (error: Error) => {
         const provider = stream()
         return {
@@ -4600,16 +4770,45 @@ describe(`multi-tab Electric over one persisted database`, () => {
         await finishHistory(failure)
       }
     },
-    reached: (plan, trace) =>
-      trace.some(({ checkpoint, value }) =>
-        plan.race === sourceReadOvertaken
-          ? checkpoint === `peer deletion`
-          : checkpoint === `peer insert` &&
-            (plan.race === coveredSchema ||
-              (value as { notices: number }).notices > 0),
+    reached: (plan, trace) => {
+      if (plan.race === sourceReadOvertaken) {
+        const read = trace.findIndex(
+          ({ checkpoint }) =>
+            checkpoint === `position read before the peer delete`,
+        )
+        const deletion = trace.findIndex(
+          ({ checkpoint }) => checkpoint === `peer deletion`,
+        )
+        const settled = trace.findIndex(
+          ({ checkpoint }) => checkpoint === `settled`,
+        )
+        const prior =
+          read < 0
+            ? undefined
+            : (trace[read]!.value as Pick<
+                DurableSource,
+                `resume` | `compatible`
+              >)
+        const position = providerPosition(prior?.resume)
+        return read >= 0 &&
+          read < deletion &&
+          deletion < settled &&
+          prior?.compatible === true &&
+          position?.kind === `resume` &&
+          position.handle === deletePosition.handle &&
+          position.offset === deletePosition.offset
+          ? [plan.race]
+          : []
+      }
+      return trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `peer insert` &&
+          (plan.race === coveredSchema ||
+            (value as { notices: number }).notices > 0),
       )
         ? [plan.race]
-        : [],
+        : []
+    },
     check: (plan, observations, expected) => {
       const at = (checkpoint: string) =>
         observations.find((entry) => entry.checkpoint === checkpoint)?.value
@@ -4681,6 +4880,28 @@ describe(`multi-tab Electric over one persisted database`, () => {
             ))
       if (premise)
         return violation(`peer insert`, premise, `overlap recovery reach`)
+      const readIndex = observations.findIndex(
+        ({ checkpoint }) =>
+          checkpoint === `position read before the peer delete`,
+      )
+      const deletionIndex = observations.findIndex(
+        ({ checkpoint }) => checkpoint === `peer deletion`,
+      )
+      const settledIndex = observations.findIndex(
+        ({ checkpoint }) => checkpoint === `settled`,
+      )
+      if (
+        plan.race === sourceReadOvertaken &&
+        (!readBeforeDelete ||
+          readIndex < 0 ||
+          readIndex >= deletionIndex ||
+          deletionIndex >= settledIndex)
+      )
+        return violation(
+          `position read before the peer delete`,
+          `the actual source-position read must precede peer deletion and settlement`,
+          `overlap recovery reach`,
+        )
       const beforeDeletePosition = providerPosition(readBeforeDelete?.resume)
       if (
         readBeforeDelete &&
@@ -4706,14 +4927,7 @@ describe(`multi-tab Electric over one persisted database`, () => {
           `the exact peer callback must be delivered`,
           `covered callback reach`,
         )
-      const allowed = [
-        expected.established,
-        ...(plan.race === sourceReadOvertaken && !readBeforeDelete
-          ? [expected.updatedBeforeDelete]
-          : []),
-        expected.peer,
-        expected.final,
-      ]
+      const allowed = [expected.established, expected.peer, expected.final]
       const errors = at(`source errors`) as Array<string>
       const mutations = at(`mutation metadata`) as
         Array<{ relation?: ReadonlyArray<string> } | undefined> | undefined
@@ -4781,6 +4995,44 @@ describe(`multi-tab Electric over one persisted database`, () => {
         history: { constructed: recoveryStraddlesPeer },
         corrupt: (trace) =>
           trace.filter(({ checkpoint }) => checkpoint !== `peer insert`),
+      },
+      // Diagnostic first: the old comparison treats this read as optional.
+      // These bound corruptions must expose that false green before the
+      // comparison or the fallback receiver is repaired.
+      {
+        name: `the peer deletion has no preceding source-position read`,
+        law: `overlap recovery reach`,
+        history: { constructed: sourceReadOvertaken },
+        corrupt: (trace) =>
+          trace.filter(
+            ({ checkpoint }) =>
+              checkpoint !== `position read before the peer delete`,
+          ),
+      },
+      {
+        name: `the source-position read arrives after the peer deletion`,
+        law: `overlap recovery reach`,
+        history: { constructed: sourceReadOvertaken },
+        corrupt: (trace) => {
+          const read = trace.find(
+            ({ checkpoint }) =>
+              checkpoint === `position read before the peer delete`,
+          )
+          const withoutRead = trace.filter(
+            ({ checkpoint }) =>
+              checkpoint !== `position read before the peer delete`,
+          )
+          const deletion = withoutRead.findIndex(
+            ({ checkpoint }) => checkpoint === `peer deletion`,
+          )
+          return read
+            ? [
+                ...withoutRead.slice(0, deletion + 1),
+                read,
+                ...withoutRead.slice(deletion + 1),
+              ]
+            : withoutRead
+        },
       },
     ],
     timeout: 30_000,
@@ -5107,6 +5359,496 @@ describe(`multi-tab Electric over one persisted database`, () => {
     })),
     timeout: 30_000,
   })
+
+  registerElectricGuardedAdmission(
+    async (plan) => {
+      const trace: ElectricGuardedAdmissionTrace = []
+      let held: ReturnType<Tab[`holdNextGuardedWrite`]> | undefined
+      let subscription: { unsubscribe: () => void } | undefined
+      return retainOracleCleanupObservation(async () => {
+        host = openHost()
+        const active = host
+        const peer = active.openTab(
+          `A`,
+          `eager`,
+          {},
+          undefined,
+          undefined,
+          plan.full ? `full` : undefined,
+        )
+        await waitForStream(peer, 1)
+        await peer.elect()
+        peer.deliver([insert(plan.initial), upToDate], baselinePosition)
+        await active.quiesce(`guard oracle baseline applied`)
+        const completionEvents: Array<ElectricAdmissionCompletionEvent> = []
+        let reportedCause: RecordedSourceCause | undefined
+        let failedCause: RecordedSourceCause | undefined
+        let acceptanceFailure: RecordedSourceCause | undefined
+        let preloadRejection: RecordedSourceCause | undefined
+        let sourceCompletionStart = 0
+        const candidate = active.openTab(
+          `B`,
+          `eager`,
+          {},
+          undefined,
+          undefined,
+          plan.full ? `full` : undefined,
+          (event) => completionEvents.push(event),
+          (kind, value) => {
+            if (kind === `report`) reportedCause ??= { value }
+            if (kind === `fail`) failedCause ??= { value }
+            if (kind === `acceptance`) acceptanceFailure = { value }
+          },
+        )
+        let preload: ElectricGuardedAdmissionCut[`preload`] = `pending`
+        let preloadCode: string | undefined
+        void candidate.collection.preload().then(
+          () => {
+            preload = `fulfilled`
+          },
+          (error: unknown) => {
+            preloadRejection = { value: error }
+            preload = `rejected`
+            preloadCode =
+              typeof error === `object` && error !== null && `code` in error
+                ? String(error.code)
+                : undefined
+          },
+        )
+        await waitForStream(candidate, 1)
+        if (!plan.first) {
+          candidate.deliver([upToDate], baselinePosition)
+          await active.quiesce(
+            `candidate own source ready before live delivery`,
+          )
+        }
+        const durable = await active.watchDurableSource(true)
+        const rows = () =>
+          Array.from(candidate.collection.base.values(), (row) => ({
+            id: row.id,
+            label: row.label,
+            ...(row.extra === undefined ? {} : { extra: row.extra }),
+          })).sort((a, b) => a.id - b.id)
+        let publications: ElectricGuardedAdmissionCut[`publications`] = []
+        subscription = candidate.collection.subscribeChanges(
+          () => publications.push(rows()),
+          { includeInitialState: false },
+        )
+        let txid: ElectricGuardedAdmissionCut[`txid`] = `pending`
+        let match: ElectricGuardedAdmissionCut[`match`] = `pending`
+        let pages = 0
+        const attempts: Array<number> = []
+        const deliverPage = (
+          messages: Array<Message<Item>>,
+          position: { handle: string; offset: string },
+        ) => {
+          pages++
+          candidate.deliver(messages, position)
+        }
+        void candidate.collection.utils.awaitTxId(plan.txid, 10_000).then(
+          () => {
+            txid = `fulfilled`
+          },
+          () => {
+            txid = `rejected`
+          },
+        )
+        void candidate.collection.utils
+          .awaitMatch(
+            (message) =>
+              `value` in message &&
+              message.value.label === plan.candidate.label,
+            10_000,
+          )
+          .then(
+            () => {
+              match = `fulfilled`
+            },
+            () => {
+              match = `rejected`
+            },
+          )
+        const sample = async (
+          checkpoint: ElectricGuardedAdmissionCut[`checkpoint`],
+          guardResult?: string,
+        ) => {
+          const sourceCompletion =
+            checkpoint === `settled`
+              ? completionEvents.slice(sourceCompletionStart)
+              : []
+          const durableRows = (await durable.read()).durableRows
+          const health = candidate.collection.health
+          trace.push({
+            checkpoint,
+            rows: rows(),
+            durableRows,
+            status: candidate.collection.status,
+            preload,
+            preloadCode,
+            errorName: health.error?.name,
+            errorMessage: health.error?.message,
+            errorFrame: recordElectricErrorFrame(health.error, failedCause),
+            outageFrame: recordElectricErrorFrame(
+              health.failureReason,
+              reportedCause,
+            ),
+            preloadMatchesAcceptance:
+              acceptanceFailure !== undefined &&
+              preloadRejection !== undefined &&
+              preloadRejection.value === acceptanceFailure.value,
+            healthErrorMatchesPreload:
+              preloadRejection !== undefined &&
+              health.error != null &&
+              health.error.cause === preloadRejection.value,
+            failureStatus: (
+              health.failureReason?.cause as { status?: number } | undefined
+            )?.status,
+            replica: candidate.replica() === `full` ? `full` : `default`,
+            sourceAborted:
+              streams.filter(({ tab }) => tab === `B`).at(-1)?.signal
+                ?.aborted === true,
+            guardResult,
+            pages,
+            attempts: [...attempts],
+            txid,
+            match,
+            publications,
+            sourceCompletion,
+          })
+          publications = []
+        }
+        await sample(`initial`)
+        for (const status of plan.attemptStatuses) {
+          const response = await candidate.startFetch(
+            Promise.resolve(
+              new Response(null, {
+                status,
+                headers: {
+                  'x-oracle-attempt': `attempt:${plan.history.key}:${attempts.length + 1}`,
+                },
+              }),
+            ),
+          ).done
+          attempts.push(response.status)
+        }
+        if (plan.failures) {
+          await active.quiesce(`outage attempts reach public health`)
+          await sample(`outage`)
+        }
+        const candidateUpdate: Message<Item> = {
+          key: String(plan.candidate.id),
+          value: plan.candidate,
+          headers: { operation: `update`, txids: [plan.txid] },
+        }
+        sourceCompletionStart = completionEvents.length
+        if (plan.unseen) {
+          // Both modes have the same valid earlier write in their callback.
+          // Partial rejection must discard it as well as the unseen update.
+          if (plan.history.paged) {
+            deliverPage([update(plan.peer)], updatePosition)
+            await active.quiesce(`first page has no completing control`)
+            deliverPage([candidateUpdate, upToDate], deletePosition)
+          } else {
+            deliverPage(
+              [update(plan.peer), candidateUpdate, upToDate],
+              deletePosition,
+            )
+          }
+          await active.quiesce(`full or partial unseen delivery judged`)
+        } else {
+          held = candidate.holdNextGuardedWrite()
+          if (plan.history.paged) {
+            deliverPage([update(plan.peer)], updatePosition)
+            await active.quiesce(`candidate prefix awaits completing control`)
+            deliverPage([candidateUpdate, upToDate], deletePosition)
+          } else {
+            deliverPage(
+              [update(plan.peer), candidateUpdate, upToDate],
+              deletePosition,
+            )
+          }
+          // The premise is entry to a held coordinator call, not Collection
+          // status or the expected product result. A missing entry is setup.
+          const admission = { entered: false }
+          void held.entered.then(() => {
+            admission.entered = true
+          })
+          for (let task = 0; task < 400 && !admission.entered; task++)
+            await nextTask()
+          if (!admission.entered)
+            throw new Error(`guarded writer did not enter the held admission`)
+          await nextTask()
+          if (plan.aborted) candidate.stopStream(`signal aborted`)
+          await sample(`held`, `pending`)
+          if (plan.conflict) {
+            // This earlier provider prefix does not include candidate's new
+            // change. It wins only after candidate read the old predecessor.
+            peer.deliver([update(plan.peer), upToDate], updatePosition)
+            let peerApplied = false
+            for (let task = 0; task < 400 && !peerApplied; task++) {
+              peerApplied =
+                JSON.stringify(await active.durableRows()) ===
+                JSON.stringify([plan.peer])
+              if (!peerApplied) await nextTask()
+            }
+            if (!peerApplied)
+              throw new Error(
+                `peer prefix did not become durable while guard waited`,
+              )
+          }
+          held.release()
+          const result = await held.result
+          await active.quiesce(`actual guarded acceptance or refusal settles`)
+          await sample(`admission`, result)
+          if (plan.conflict && !plan.aborted) {
+            const requested = candidate.startedAt()
+            const suffix =
+              requested.offset === `-1`
+                ? insert(plan.candidate)
+                : candidateUpdate
+            sourceCompletionStart = completionEvents.length
+            candidate.deliver([suffix, upToDate], deletePosition)
+            await active.quiesce(
+              `replacement provider applies the missing suffix`,
+            )
+          }
+        }
+        await sample(`settled`)
+        return { trace, cleanupErrors: [] as Array<string> }
+      }, [
+        () => held?.release(),
+        () => subscription?.unsubscribe(),
+        () => finishHistory(),
+      ])
+    },
+    {
+      id: `browser.electric-guarded-admission`,
+      host: `native SQLite with real Browser coordinators and controlled ShapeStream delivery`,
+      owns: [
+        `src/browser-persistence.ts`,
+        `src/browser-coordinator.ts`,
+        `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
+      ],
+    },
+  )
+
+  registerElectricCausalOutage(
+    async (history, fault) => {
+      let held: ReturnType<Tab[`holdNextGuardedWrite`]> | undefined
+      const release = deferred<void>()
+      let restoreClock: (() => void) | undefined
+      let optimistic: ReturnType<typeof createTransaction> | undefined
+      return retainOracleCleanupObservation(async () => {
+        host = openHost()
+        const active = host
+        const observed = createCausalOutageObservations(history)
+        const candidate = active.openTab(
+          `causal`,
+          `eager`,
+          {},
+          undefined,
+          undefined,
+          undefined,
+          () => undefined,
+          (kind, value) => {
+            if (kind === `report`) observed.report(value)
+          },
+          (receipt, written) => observed.receipt(receipt, written),
+        )
+        const loading = candidate.collection.preload()
+        void loading.catch(() => undefined)
+        await waitForStream(candidate, 1)
+        await candidate.elect()
+        candidate.deliver(
+          [insert(observed.initial), upToDate],
+          baselinePosition,
+        )
+        await atCheckpoint(loading, `controlled causal outage baseline ready`)
+        await atCheckpoint(
+          observed.registered(`baseline`),
+          `controlled causal outage baseline receipt`,
+        )
+        await atCheckpoint(
+          observed.applied(`baseline`),
+          `controlled causal outage baseline applied`,
+        )
+        let holdEntered = false
+        let laterFailuresProcessed = 0
+        const faults = causalOutageFaultHooks(fault, () =>
+          candidate.transientHealth(observed.failure(`A`)),
+        )
+        restoreClock = faults.restoreClock
+        return recordCausalOutageBody(
+          {
+            publicSnapshot: () => ({
+              rows: Array.from(
+                candidate.collection.base.values(),
+                ({ id, label }) => ({ id, label }),
+              ).sort((a, b) => a.id - b.id),
+              status: candidate.collection.status,
+              terminalError: candidate.collection.health.error != null,
+              ...observed.snapshot(candidate.collection.health.failureReason),
+              laterFailuresProcessed,
+              holdEntered,
+              optimisticPersisting: optimistic?.state === `persisting`,
+            }),
+            afterRead: faults.afterRead,
+            healthSnapshot: () => observed.healthEvent(candidate.collection),
+            subscribeHealth: (record) =>
+              candidate.collection.on(`health:change`, record),
+            readDurable: async () =>
+              (await active.durableRows())
+                .map(({ id, label }) => ({ id, label }))
+                .sort((a, b) => a.id - b.id),
+          },
+          async (sample) => {
+            const failRequests = async (outage: `A` | `B`, count: number) => {
+              for (let attempt = 0; attempt < count; attempt++) {
+                let rejected = false
+                try {
+                  const reply = Promise.reject(observed.failure(outage)).catch(
+                    (error: unknown) => {
+                      observed.fetchFailure(outage, error)
+                      throw error
+                    },
+                  )
+                  await candidate.startFetch(reply).done
+                } catch {
+                  rejected = true
+                }
+                if (!rejected)
+                  throw new Error(
+                    `The authored failed fetch unexpectedly fulfilled`,
+                  )
+                if (outage === `B`) laterFailuresProcessed++
+              }
+              await nextTask()
+            }
+            const received = async (
+              messages: Array<Message<Item>>,
+              position: { handle: string; offset: string },
+              response: `U1 partial` | `U1` | `U2`,
+            ) => {
+              const accepted = await candidate.startFetch(
+                Promise.resolve(
+                  Response.json(messages, {
+                    headers:
+                      response === `U1 partial`
+                        ? {}
+                        : { 'electric-up-to-date': `true` },
+                  }),
+                ),
+              ).done
+              if (response === `U2`) observed.received(response)
+              else
+                observed.u1Response(
+                  accepted.headers.get(`electric-up-to-date`) === `true`,
+                )
+              candidate.deliver(messages, position)
+            }
+            await failRequests(`A`, 5)
+            await sample(`outage A`)
+            faults.afterOutage()
+            if (history.hold === `application`) {
+              optimistic = createTransaction({
+                mutationFn: () => release.promise,
+              })
+              optimistic.mutate(() =>
+                candidate.collection.insert({
+                  id: history.key + 1000,
+                  label: `optimistic hold`,
+                }),
+              )
+            } else {
+              // A reservation from an earlier incomplete page is not the hold.
+              // Match the actual guarded transaction establishing the U1 row.
+              held = candidate.holdNextGuardedWrite((transaction) =>
+                transaction.mutations.some(
+                  (mutation) =>
+                    mutation.type !== `delete` &&
+                    mutation.value.label === observed.older.label,
+                ),
+              )
+            }
+            if (history.paged)
+              await received(
+                [update(observed.initial)],
+                updatePosition,
+                `U1 partial`,
+              )
+            await received(
+              [update(observed.older), upToDate],
+              deletePosition,
+              `U1`,
+            )
+            await atCheckpoint(
+              observed.registered(`U1`),
+              `controlled causal outage U1 positive-write receipt`,
+            )
+            if (held)
+              await atCheckpoint(
+                held.entered,
+                `controlled causal outage real guarded hold`,
+              )
+            else
+              await atCheckpoint(
+                observed.accepted(`U1`),
+                `controlled causal outage U1 actually accepted`,
+              )
+            holdEntered = true
+            await sample(`U1 held`)
+            await failRequests(`B`, history.laterFailures)
+            await sample(`later failures`)
+            held?.release()
+            release.resolve()
+            if (optimistic)
+              await atCheckpoint(
+                optimistic.when(`settled`),
+                `controlled causal outage optimistic hold settled`,
+              )
+            await atCheckpoint(
+              observed.applied(`U1`),
+              `controlled causal outage U1 original receipt applied`,
+            )
+            await nextTask()
+            await sample(`U1 applied`)
+            await received(
+              [update(observed.recovery), upToDate],
+              resumePosition(`990_0`),
+              `U2`,
+            )
+            await atCheckpoint(
+              observed.registered(`U2`),
+              `controlled causal outage U2 positive-write receipt`,
+            )
+            await atCheckpoint(
+              observed.applied(`U2`),
+              `controlled causal outage U2 original receipt applied`,
+            )
+            await nextTask()
+            await sample(`U2 applied`)
+          },
+        )
+      }, [
+        () => restoreClock?.(),
+        () => held?.release(),
+        async () => {
+          release.resolve()
+          await optimistic?.when(`settled`)
+        },
+        () => finishHistory(),
+      ])
+    },
+    {
+      id: `browser.electric-causal-outage`,
+      host: `controlled ShapeStream with native SQLite and a real Browser coordinator`,
+      owns: [
+        `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
+        `../db-sqlite-persistence-core/src/persisted.ts#createWrappedSyncConfig`,
+        `src/browser-coordinator.ts#BrowserCollectionCoordinator.requestApplyCommittedTx`,
+      ],
+    },
+  )
 
   // Application-supplied fetch can finish after its signal aborts. Source
   // health counts the new stream's requests, even if an older promise settles

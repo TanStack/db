@@ -197,26 +197,21 @@ it(`does not request a rotated in-flight subset twice`, async () => {
 // unchanged durable snapshot into a second public change batch. This owner
 // checks the persisted wrapper and mounted dependent graph, not SQLite or a
 // browser transport. The notification's explicit flag reaches the equal-seq
-// branch that ordinary tx deduplication would skip. An orphan row-metadata
-// entry is not part of the loaded row snapshot; this tab keeps it until a
-// source deletes the row (decision 16 in docs/contributing/oracle-reviews/
-// 2026-10-22-sync-metadata-session.md; this test cleared it before). The held
-// subset read exposes the pending cut; the final comparison follows the
-// read's return and checks that neither Collection published a row event.
+// branch that ordinary tx deduplication would skip. The held subset read
+// exposes the pending cut; the final comparison follows the read's return
+// and checks that neither Collection published a row event.
 it(`does not republish unchanged rows for a repeated reconciliation notice`, async () => {
   const adapter = createRecordingAdapter([{ id: `crossing`, title: `settled` }])
   const coordinator = createCoordinatorHarness()
   const collectionId = `source-reconciliation-repeat`
   const reloadEntered = createDeferred()
   const releaseReload = createDeferred()
-  let source!: TodoSyncParams
   const collection = createCollection(
     persistedCollectionOptions<Todo, string>({
       id: collectionId,
       getKey: (row) => row.id,
       sync: {
         sync: (params) => {
-          source = params
           params.markReady()
         },
       },
@@ -228,13 +223,6 @@ it(`does not republish unchanged rows for a repeated reconciliation notice`, asy
   try {
     await atPersistedOracleCheckpoint(collection.preload(), `source ready`)
     await atPersistedOracleCheckpoint(live.preload(), `live query ready`)
-    source.begin()
-    source.metadata?.row.set(`ghost`, { stale: true })
-    await atPersistedOracleCheckpoint(
-      Promise.resolve(source.commit()),
-      `orphan row metadata applied`,
-    )
-    expect(source.metadata?.row.get(`ghost`)).toEqual({ stale: true })
     const sourceEvents: Array<string> = []
     const liveEvents: Array<string> = []
     const sourceSubscription = collection.subscribeChanges((changes) => {
@@ -271,7 +259,6 @@ it(`does not republish unchanged rows for a repeated reconciliation notice`, asy
         `reconciliation reload entered`,
       )
       await flushAsyncWork()
-      expect(source.metadata?.row.get(`ghost`)).toEqual({ stale: true })
       expect({ sourceEvents, liveEvents }).toEqual({
         sourceEvents: [],
         liveEvents: [],
@@ -287,7 +274,6 @@ it(`does not republish unchanged rows for a repeated reconciliation notice`, asy
         liveEvents,
         sourceIds: [...collection.keys()].sort(),
         liveIds: [...live.keys()].sort(),
-        orphanMetadata: source.metadata?.row.get(`ghost`),
         status: collection.status,
         liveStatus: live.status,
       }).toEqual({
@@ -295,7 +281,6 @@ it(`does not republish unchanged rows for a repeated reconciliation notice`, asy
         liveEvents: [],
         sourceIds: [`crossing`],
         liveIds: [`crossing`],
-        orphanMetadata: { stale: true },
         status: `ready`,
         liveStatus: `ready`,
       })
@@ -1123,8 +1108,9 @@ it.each([`stale-first`, `fresh-first`] as const)(
 // A metadata-only read after a reset reload cannot certify rows that were
 // committed between the two reads. The controlled adapter holds that exact
 // boundary: the public snapshot is empty, then a new term commits row 1 before
-// the position-only read returns. When row 2 is announced, recovery must load
-// both rows rather than treating the observed position as public coverage.
+// the position-only read returns. A certified reload may retry and publish row
+// 1 already, or keep the empty revision. When row 2 is announced, both rows
+// must be public rather than skipping row 1 as covered by a position-only read.
 it(`recovers a row committed between reset reload and position observation`, async () => {
   const adapter = createRecordingAdapter()
   const coordinator = createCoordinatorHarness()
@@ -1183,7 +1169,9 @@ it(`recovers a row committed between reset reload and position observation`, asy
     position = { term: 2, seq: 1, rowVersion: 1, resetEpoch: 1 }
     releasePositionRead.resolve()
     await atPersistedOracleCheckpoint(resetSettled.promise, `reset settled`)
-    expect([...collection.keys()]).toEqual([])
+    expect([[], [missed]]).toContainEqual(
+      Array.from(collection.values()).map(stripVirtualProps),
+    )
 
     const received = { id: `received`, title: `later commit` }
     adapter.rows.set(received.id, received)

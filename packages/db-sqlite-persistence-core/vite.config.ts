@@ -18,6 +18,9 @@ const config = defineConfig({
       // Vitest still type-checks them through the project's tsc run.
       exclude: [
         `tests/collection-public-snapshot-persisted-oracle.test.ts`,
+        `tests/atomic-subset-reload-node-oracle.test.ts`,
+        `tests/eager-reload-peer-publication-oracle.test.ts`,
+        `tests/scoped-recovery-peer-publication-oracle.test.ts`,
         `**/node_modules/**`,
         `tests/persisted-options.test.ts`,
         `tests/reserved-commit-sqlite-adapter-oracle.test.ts`,
@@ -27,6 +30,13 @@ const config = defineConfig({
         `tests/persisted-demand-coverage-campaign-oracle.test.ts`,
         `tests/sync-metadata-session-persisted-oracle.test.ts`,
         `tests/sync-metadata-session-sqlite-oracle.test.ts`,
+        `tests/sync-metadata-recreation-oracle.test.ts`,
+        `tests/sync-metadata-overlap-oracle.test.ts`,
+        `tests/sync-metadata-delayed-notice-oracle.test.ts`,
+        `tests/sync-metadata-guarded-cancellation-oracle.test.ts`,
+        `tests/sync-metadata-cache-lineage-oracle.test.ts`,
+        `tests/sync-metadata-cleanup-lineage-oracle.test.ts`,
+        `tests/sync-metadata-schema-factory-oracle.test.ts`,
         `tests/shared-logical-scheduling-oracle.test.ts`,
         `tests/persisted-reload-replacement-oracle.test.ts`,
         `tests/persisted-readiness-oracle.test.ts`,

@@ -21,19 +21,22 @@ import fc from 'fast-check'
 
 export const ATOMIC_RELOAD_METADATA_KEY = `oracle:atomic-subset-reload`
 export const atomicReloadRoutes = [`notice`, `gap`, `reset`] as const
-export const atomicReloadDemands = [`filtered`, `paginated`] as const
+export const atomicReloadDemands = [`filtered`, `paginated`, `cursor`] as const
 export const atomicReloadCuts = [`metadata`, `subset`] as const
 export const atomicReloadPeerChanges = [`commit`, `reset`] as const
+export const atomicReloadReadModes = [`legacy`, `atomic`] as const
 
 export type AtomicReloadHistory = {
   route: (typeof atomicReloadRoutes)[number]
   demand: (typeof atomicReloadDemands)[number]
   cut: (typeof atomicReloadCuts)[number]
   peerChange: (typeof atomicReloadPeerChanges)[number]
+  readMode: (typeof atomicReloadReadModes)[number]
   base: number
   limit: 1 | 2
   offset: 0 | 1
   descending: boolean
+  cursorRank: number
   firstGroup: `a` | `b`
   /** Cleanup starts while the legacy after-read certificate is withheld. */
   retirement?: `cleanup-after-certificate`
@@ -81,9 +84,13 @@ const atomicReloadFields = {
   limit: fc.constantFrom(1 as const, 2 as const),
   offset: fc.constantFrom(0 as const, 1 as const),
   descending: fc.boolean(),
+  cursorRank: fc.integer({ min: -1, max: 3 }),
   firstGroup: fc.constantFrom(`a` as const, `b` as const),
 }
-export const atomicReloadHistory = fc.record(atomicReloadFields)
+export const atomicReloadHistoryFor = (
+  readModes: ReadonlyArray<AtomicReloadHistory[`readMode`]>,
+) =>
+  fc.record({ ...atomicReloadFields, readMode: fc.constantFrom(...readModes) })
 
 // The excluded group makes an unconstrained-read-and-publish shortcut wrong.
 // Rank changes move window membership as well as row values at each commit.
@@ -92,10 +99,13 @@ export function atomicReloadRows(
   revision: 0 | 1 | 2,
 ): Array<AtomicReloadRow> {
   return [`a`, `b`, `excluded`].flatMap((group) =>
-    [0, 1, 2].map((index) => ({
+    (history.demand === `cursor` ? [0, 1, 2, 3] : [0, 1, 2]).map((index) => ({
       id: `${group}-${index}`,
       group,
-      rank: (index + revision) % 3,
+      rank:
+        ((history.demand === `cursor` ? [0, 1, 1, 2][index]! : index) +
+          revision) %
+        3,
       value: history.base + revision,
     })),
   )
@@ -112,9 +122,22 @@ export function atomicReloadExpected(
       .sort((left, right) =>
         history.descending ? right.rank - left.rank : left.rank - right.rank,
       )
-    return history.demand === `filtered`
-      ? matching
-      : matching.slice(history.offset, history.offset + history.limit)
+    if (history.demand === `filtered`) return matching
+    if (history.demand === `paginated`)
+      return matching.slice(history.offset, history.offset + history.limit)
+    // Cursor requests retain the complete boundary tie and add a bounded
+    // continuation. Compute the two sets from authored numbers, independently
+    // of the IR expressions and the adapter's selector.
+    return [
+      ...matching.filter((row) => row.rank === history.cursorRank),
+      ...matching
+        .filter((row) =>
+          history.descending
+            ? row.rank < history.cursorRank
+            : row.rank > history.cursorRank,
+        )
+        .slice(0, history.limit),
+    ]
   })
   return {
     rows: rows.sort((left, right) => left.id.localeCompare(right.id)),
@@ -123,26 +146,48 @@ export function atomicReloadExpected(
 }
 
 export const atomicReloadState = (
-  history: Pick<AtomicReloadHistory, `route` | `demand` | `cut` | `peerChange`>,
+  history: Pick<
+    AtomicReloadHistory,
+    `route` | `demand` | `cut` | `peerChange` | `readMode`
+  >,
 ) =>
-  `${history.route}: ${history.demand} reload crosses peer ${history.peerChange} after ${history.cut}`
+  `${history.route}: ${history.demand} reload crosses peer ${history.peerChange} after ${history.readMode === `atomic` ? `atomic` : history.cut}`
 
-export const atomicReloadConstructions = atomicReloadRoutes.flatMap((route) =>
-  atomicReloadDemands.flatMap((demand) =>
-    atomicReloadCuts.flatMap((cut) =>
-      atomicReloadPeerChanges.map((peerChange) => ({
-        name: atomicReloadState({ route, demand, cut, peerChange }),
-        enters: [atomicReloadState({ route, demand, cut, peerChange })],
-        build: (history: AtomicReloadHistory): AtomicReloadHistory => ({
-          ...history,
-          route,
-          demand,
-          cut,
-          peerChange,
-        }),
-      })),
+// Keep both real legacy seams. An atomic snapshot contributes one additional
+// post-read profile, rather than receiving credit for either internal seam.
+export const atomicReloadConstructions = atomicReloadReadModes.flatMap(
+  (readMode) =>
+    atomicReloadRoutes.flatMap((route) =>
+      atomicReloadDemands.flatMap((demand) =>
+        (readMode === `atomic`
+          ? [`metadata` as const]
+          : atomicReloadCuts
+        ).flatMap((cut) =>
+          atomicReloadPeerChanges.map((peerChange) => ({
+            readMode,
+            name: atomicReloadState({
+              route,
+              demand,
+              cut,
+              peerChange,
+              readMode,
+            }),
+            enters: [
+              atomicReloadState({ route, demand, cut, peerChange, readMode }),
+            ],
+            build: (history: AtomicReloadHistory): AtomicReloadHistory => ({
+              ...history,
+              route,
+              demand,
+              cut,
+              peerChange,
+              readMode,
+              ...(demand === `cursor` ? { cursorRank: 1 } : {}),
+            }),
+          })),
+        ),
+      ),
     ),
-  ),
 )
 
 // Cleanup invalidates the sync run synchronously (glossary, "cleanup start").
@@ -153,11 +198,13 @@ export const atomicReloadRetirementState = (history: AtomicReloadHistory) =>
 
 export const atomicReloadRetirementHistory = fc.record({
   ...atomicReloadFields,
+  readMode: fc.constant(`legacy` as const),
   retirement: fc.constant(`cleanup-after-certificate` as const),
 })
 
-export const atomicReloadRetirementConstructions =
-  atomicReloadConstructions.map((construction) => ({
+export const atomicReloadRetirementConstructions = atomicReloadConstructions
+  .filter(({ readMode }) => readMode === `legacy`)
+  .map((construction) => ({
     name: `cleanup after certificate: ${construction.name}`,
     enters: construction.enters.map(
       (state) => `cleanup retires ${state} at its changed after-certificate`,

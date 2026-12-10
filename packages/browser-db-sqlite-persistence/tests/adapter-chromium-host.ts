@@ -1,5 +1,5 @@
 /** Vitest controls a real Chromium page; no browser premise is simulated. */
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createServer } from 'vite'
@@ -41,6 +41,11 @@ export async function startAdapterChromium({
   let server: Awaited<ReturnType<typeof createServer>> | undefined
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
   try {
+    // SDK worker URLs resolve through the pnpm store. Shared installs can put
+    // that store outside this checkout, so allow its actual directory too.
+    const dependencyStore = await realpath(
+      resolve(repositoryRoot, `node_modules/.pnpm`),
+    )
     server = await createServer({
       cacheDir,
       configFile: resolve(
@@ -81,7 +86,7 @@ export async function startAdapterChromium({
         port,
         strictPort: true,
         hmr: false,
-        fs: { allow: [repositoryRoot, ...allow] },
+        fs: { allow: [repositoryRoot, dependencyStore, ...allow] },
         headers: {
           'Cross-Origin-Opener-Policy': `same-origin`,
           'Cross-Origin-Embedder-Policy': `require-corp`,

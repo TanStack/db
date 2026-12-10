@@ -41,6 +41,9 @@ export type AtomicReloadHost = {
   collectionId: string
   /** Perform a real native reset, leaving the reader's schema current. */
   reset?: (target: PersistedStorageTarget) => Promise<void>
+  /** Harness observation only; neither callback changes the scheduled work. */
+  observeHydration?: (hydration: Promise<unknown>) => void
+  observeSourceCleanup?: (cleanup: () => Promise<void>) => void
 }
 
 type Controls = Parameters<SyncConfig<AtomicReloadRow, string>[`sync`]>[0]
@@ -57,7 +60,14 @@ const sortRows = (rows: Iterable<AtomicReloadRow>): Array<AtomicReloadRow> =>
 
 export async function runAtomicSubsetReload(
   history: AtomicReloadHistory,
-  { reader, peer, collectionId, reset }: AtomicReloadHost,
+  {
+    reader,
+    peer,
+    collectionId,
+    reset,
+    observeHydration,
+    observeSourceCleanup,
+  }: AtomicReloadHost,
 ): Promise<AtomicReloadResult> {
   let receive: ((message: ProtocolEnvelope<unknown>) => void) | undefined
   const storage: { target: PersistedStorageTarget } = {
@@ -94,6 +104,12 @@ export async function runAtomicSubsetReload(
     releaseAfterCertificate = resolve
   })
   let actualHydration: Promise<unknown> | undefined
+  type HydrationOutcome =
+    { kind: `fulfilled` } | { kind: `rejected`; error: unknown }
+  let reportHydrationSettlement!: (outcome: HydrationOutcome) => void
+  const hydrationSettlement = new Promise<HydrationOutcome>((resolve) => {
+    reportHydrationSettlement = resolve
+  })
   let retiringCleanup: Promise<void> | undefined
   const readStarted = (method: string) => {
     if (retirement.cleanupStarted)
@@ -217,7 +233,7 @@ export async function runAtomicSubsetReload(
         await intervene(`subset`)
       return rows
     },
-    ...(scoped.loadSubsetsSnapshot && !retiring
+    ...(scoped.loadSubsetsSnapshot && !retiring && history.readMode === `atomic`
       ? {
           loadSubsetsSnapshot: async (
             ...args: Parameters<
@@ -241,6 +257,15 @@ export async function runAtomicSubsetReload(
       ? runInScope((scoped) => task(instrument(scoped)))
       : task(instrument(reader))
     actualHydration = hydration
+    // Only the armed reload can decide the hold. Startup scopes and unrelated
+    // prior hydrations cannot settle this recorder's retirement wait.
+    if (armed)
+      void hydration.then(
+        () => reportHydrationSettlement({ kind: `fulfilled` }),
+        (error: unknown) =>
+          reportHydrationSettlement({ kind: `rejected`, error }),
+      )
+    observeHydration?.(hydration)
     return hydration
   }
 
@@ -300,6 +325,7 @@ export async function runAtomicSubsetReload(
       },
     }),
   )
+  observeSourceCleanup?.(() => source.cleanup())
   let subscription: ReturnType<typeof source.subscribeChanges> | undefined
   const capture = (checkpoint: string) => {
     observations.push({
@@ -333,7 +359,7 @@ export async function runAtomicSubsetReload(
   }
   const demand = (group: `a` | `b`): LoadSubsetOptions => ({
     where: new IR.Func(`eq`, [new IR.PropRef([`group`]), new IR.Value(group)]),
-    ...(history.demand === `paginated`
+    ...(history.demand !== `filtered`
       ? {
           orderBy: [
             {
@@ -347,7 +373,20 @@ export async function runAtomicSubsetReload(
             },
           ],
           limit: history.limit,
-          offset: history.offset,
+          ...(history.demand === `cursor`
+            ? {
+                cursor: {
+                  whereCurrent: new IR.Func(`eq`, [
+                    new IR.PropRef([`rank`]),
+                    new IR.Value(history.cursorRank),
+                  ]),
+                  whereFrom: new IR.Func(history.descending ? `lt` : `gt`, [
+                    new IR.PropRef([`rank`]),
+                    new IR.Value(history.cursorRank),
+                  ]),
+                },
+              }
+            : { offset: history.offset }),
         }
       : {}),
   })
@@ -420,7 +459,15 @@ export async function runAtomicSubsetReload(
         requiresFullReload: true,
       })
     if (retiring) {
-      await heldCertificate
+      const hold = await Promise.race([
+        heldCertificate.then(() => ({ kind: `held` as const })),
+        hydrationSettlement,
+      ])
+      if (hold.kind === `rejected`) throw hold.error
+      if (hold.kind === `fulfilled`)
+        throw new Error(
+          `The reload settled before its required after-certificate hold`,
+        )
       const hydration = actualHydration
       if (!hydration)
         throw new Error(`The held actual hydration scope is absent`)
@@ -445,7 +492,8 @@ export async function runAtomicSubsetReload(
     }
     const reached =
       peerCommitted &&
-      intervention !== undefined &&
+      intervention ===
+        (history.readMode === `atomic` ? `atomic` : history.cut) &&
       certificates !== undefined &&
       (history.peerChange === `reset`
         ? certificates.before.rowVersion === certificates.after.rowVersion &&

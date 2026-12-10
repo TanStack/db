@@ -478,11 +478,12 @@ export function assertFollowerAppliedSettlement(
 export const assertFollowerRemoteDemandHistory = async (
   history: FollowerRemoteDemandHistory,
   reachedRotatedEnsure?: () => void,
+  targetFault?: `ensure` | `read`,
 ) => {
   const expected = expectedFollowerRemoteDemand(history)
   const errors = vi.spyOn(console, `error`).mockImplementation(() => {})
   const warnings = vi.spyOn(console, `warn`).mockImplementation(() => {})
-  const tab = createFollowerTab(history)
+  const tab = createFollowerTab(history, targetFault)
   const groupQuery = (group: string) =>
     createLiveQueryCollection((q) =>
       q.from({ row: tab.source }).where(({ row }) => eq(row.group, group)),
@@ -564,6 +565,9 @@ export const assertFollowerRemoteDemandHistory = async (
         tab.rotatedEnsureStarted,
         `claim rotates inside follower reply wait`,
       )
+      oracleAssertion(`replacement ensure names the current cache`, () =>
+        expect(tab.targetViolations()).toEqual([]),
+      )
       rotatedEnsureReached = true
       await flushAsyncWork()
       oracleAssertion(`fresh owner acquisition held during reply wait`, () =>
@@ -574,7 +578,12 @@ export const assertFollowerRemoteDemandHistory = async (
       )
       tab.releaseRotatedEnsure()
     }
-    const applyStarted = await within(tab.applyReadStarted)
+    const applyStarted = await within(
+      Promise.race([tab.applyReadStarted, tab.invalidReadTarget]),
+    )
+    oracleAssertion(`replacement read names the current cache`, () =>
+      expect(tab.targetViolations()).toEqual([]),
+    )
     await new Promise((resolve) => setTimeout(resolve, 0))
     // Checkpoint: the owner has replied, but its row has not applied here.
     oracleAssertion(`the owner's establishing read started`, () =>
@@ -680,6 +689,9 @@ export const expectedFollowerReplyRenewal = (
 export const assertFollowerReplyRenewal = async (
   history: FollowerReplyRenewalHistory,
   reached?: () => void,
+  // A checker calibration may replace only the recorded failure. The normal
+  // production driver forwards the adapter's actual outcome unchanged.
+  receivedError: (error: unknown) => unknown = (error) => error,
 ) => {
   const tab = createFollowerTab({
     placement: `direct`,
@@ -702,7 +714,10 @@ export const assertFollowerReplyRenewal = async (
       }),
     ).then(
       () => ({ outcome: `fulfilled`, error: undefined }),
-      (error: unknown) => ({ outcome: `rejected`, error }),
+      (error: unknown) => ({
+        outcome: `rejected`,
+        error: receivedError(error),
+      }),
     )
     oracleAssertion(`the reply renewal determines the current caller`, () =>
       expect({
@@ -711,6 +726,11 @@ export const assertFollowerReplyRenewal = async (
         releases: tab.releases(),
         crashed: tab.source.status === `crashed`,
       }).toEqual(expectedFollowerReplyRenewal(history, tab.renewalFailure)),
+    )
+    oracleAssertion(`the caller receives the exact reply renewal error`, () =>
+      expect(outcome.error).toBe(
+        expectedFollowerReplyRenewal(history, tab.renewalFailure).error,
+      ),
     )
     reached?.()
   } catch (error) {
@@ -746,6 +766,9 @@ export type FollowerFailedClaimExpiryHistory = {
 export const assertFollowerFailedClaimExpiry = async (
   history: FollowerFailedClaimExpiryHistory,
   reached?: () => void,
+  // Mutant drivers can substitute a retired target. The real supplied target
+  // still crosses the same coordinator/adapter boundary as ordinary histories.
+  targetFault?: `ensure` | `read`,
 ) => {
   type Row = { id: string; group: `a` | `b`; v: number }
   const otherGroup = history.failedGroup === `a` ? `b` : `a`
@@ -761,7 +784,9 @@ export const assertFollowerFailedClaimExpiry = async (
   let claimLost = false
   let sequence = 0
   const storageId = () => `failed-claim-cache-${generation}`
-  const durable = new Map<string, Row>()
+  const durable = new Map<string, Map<string, Row>>([[storageId(), new Map()]])
+  const provenance: Array<string> = []
+  const invalidReadTarget = createDeferred()
   const coordinator = createCoordinatorHarness()
   coordinator.isLeader = () => false
   const groupOf = (options: LoadSubsetOptions): `a` | `b` => {
@@ -781,7 +806,7 @@ export const assertFollowerFailedClaimExpiry = async (
       generation++
       sequence = 0
       claimLost = false
-      durable.clear()
+      durable.set(storageId(), new Map())
       return {
         storageCollectionId: storageId(),
         claimId: `failed-claim-${generation}`,
@@ -789,10 +814,16 @@ export const assertFollowerFailedClaimExpiry = async (
       }
     },
     releaseCacheGenerationClaim: async () => {},
-    loadSubset: async (_target, options) =>
-      [...durable.values()]
+    loadSubset: async (target, options) => {
+      const requestedId = recordedStorageId(target)
+      if (generation === 2 && requestedId !== storageId()) {
+        provenance.push(`read ${requestedId}, current ${storageId()}`)
+        invalidReadTarget.resolve()
+      }
+      return [...(durable.get(requestedId)?.values() ?? [])]
         .filter((row) => row.group === groupOf(options))
-        .map((value) => ({ key: value.id, value: { ...value } })),
+        .map((value) => ({ key: value.id, value: { ...value } }))
+    },
     loadResumeSnapshot: async () => ({
       rows: [],
       keySet: { status: `consistent` },
@@ -805,8 +836,18 @@ export const assertFollowerFailedClaimExpiry = async (
     applyCommittedTx: async () => {},
     ensureIndex: async () => {},
   }
-  coordinator.requestEnsureRemoteSubset = async (_storageId, options) => {
+  coordinator.requestEnsureRemoteSubset = async (requestedId, options) => {
     const group = groupOf(options)
+    if (generation === 2 && requestedId !== storageId()) {
+      provenance.push(`ensure ${requestedId}, current ${storageId()}`)
+      // Expose the received invalid route to the outer comparison before any
+      // result is credited. It writes no row into the replacement cache.
+      await new Promise<void>((resolve, reject) => {
+        currentReplies.set(group, { resolve, reject })
+        if (currentReplies.size === 2) currentEnsuresStarted.resolve()
+      })
+      return
+    }
     if (generation === 2 && currentReplies.has(group)) return
     if (generation === 1) {
       if (group === history.failedGroup) throw oldError
@@ -821,7 +862,9 @@ export const assertFollowerFailedClaimExpiry = async (
       group,
       v: generation === 0 ? 1 : 4,
     }
-    durable.set(value.id, value)
+    const requestedRows = durable.get(requestedId)
+    if (!requestedRows) throw new Error(`Unknown follower cache ${requestedId}`)
+    requestedRows.set(value.id, value)
     sequence++
     coordinator.emit(
       {
@@ -835,7 +878,7 @@ export const assertFollowerFailedClaimExpiry = async (
         deletedKeys: [],
       },
       `elected-owner`,
-      storageId(),
+      requestedId,
     )
     if (generation === 2) {
       await new Promise<void>((resolve, reject) => {
@@ -844,6 +887,23 @@ export const assertFollowerFailedClaimExpiry = async (
       })
     }
   }
+  const ensureRemote = coordinator.requestEnsureRemoteSubset.bind(coordinator)
+  coordinator.requestEnsureRemoteSubset = (target, options) =>
+    ensureRemote(
+      targetFault === `ensure` && generation === 2
+        ? `failed-claim-cache-1`
+        : target,
+      options,
+    )
+  const readSubset = adapter.loadSubset.bind(adapter)
+  adapter.loadSubset = (target, options, context) =>
+    readSubset(
+      targetFault === `read` && generation === 2 && target.kind === `managed`
+        ? { ...target, storageCollectionId: `failed-claim-cache-1` }
+        : target,
+      options,
+      context,
+    )
   let recover: (() => Promise<void>) | undefined
   const source = createCollection(
     persistedCollectionOptions<Row, string>({
@@ -931,10 +991,20 @@ export const assertFollowerFailedClaimExpiry = async (
       currentEnsuresStarted.promise,
       `both retained demands reach the current elected owner`,
     )
+    oracleAssertion(`current cache provenance before owner replies`, () =>
+      expect(provenance).toEqual([]),
+    )
     currentReplies.get(history.failedGroup)!.resolve()
     if (history.currentResult === `reject`)
       currentReplies.get(otherGroup)!.reject(currentError)
     else currentReplies.get(otherGroup)!.resolve()
+    await atPersistedOracleCheckpoint(
+      Promise.race([load, invalidReadTarget.promise]),
+      `current caller result or a captured invalid read target`,
+    )
+    oracleAssertion(`current cache provenance at the receiving read`, () =>
+      expect(provenance).toEqual([]),
+    )
     await atPersistedOracleCheckpoint(load, `current load settles`)
     await flushAsyncWork()
     const expected = expectedReacquisition(modelHistory, 2)

@@ -1,0 +1,9 @@
+{
+  "packages/electron-db-sqlite-persistence/tests/atomic-subset-reload-electron-driver.ts": "e473de4ef2cc50abaf23ea2c24ba546bb9831eebc6caabe87cc46bc3cf6d24db",
+  "packages/electron-db-sqlite-persistence/tests/atomic-subset-reload-harness.test.ts": "578b804cb3775541a249ec71c91bc05580b0a5c845f5e87251b15ae161ceac13",
+  "packages/electron-db-sqlite-persistence/tests/e2e/sync-metadata-session/main.ts": "fe3a389198ac4ac4ef1a5cd75f5cadad2b6d1a49ba9eea6443d500418b06fe87",
+  "packages/electron-db-sqlite-persistence/tests/sync-metadata-recreation-transport.electron.e2e.test.ts": "bc697c5492e939915c2d904b36e8f11f2b43ea93858d38c3c16792faaa6930cc",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-named-detail-oracle.ts": "30befbce66e802aad7a84ff0f1cec6174f8eb1c4784a866bca4b2c2dc1414b35",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-named-detail-campaign-oracle.ts": "bda04648f38dcacbf1cb6ea5e34e06812ce2ceedb5e4363083e5aa8ef5b89ba5",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-coherent-read-oracle.ts": "cb2ca5bc6778a8c007a609385a2831dc79443636a3ae367814b065a97353ceb9"
+}

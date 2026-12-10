@@ -1,8 +1,12 @@
 import { createCollection } from '@tanstack/db'
 import { expect, vi } from 'vitest'
-import { oracleProperty } from '../../db/tests/oracle-property.js'
 import {
-  forwardAssertionJudgment,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property.js'
+import { requirePublicationReach } from '../../db/tests/collection-publication-reach-oracle.js'
+import {
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
@@ -21,6 +25,7 @@ import {
   flushAsyncWork,
   observeSettlement,
 } from './persisted-support.js'
+import type { Observation } from '../../db/tests/oracle-property.js'
 import type {
   PublicSnapshotCommit,
   PublicSnapshotHistory,
@@ -68,6 +73,16 @@ const REACH_STATES = [
   `failed-public-observation`,
   `successful-publication`,
 ] as const
+const requiredPersistedStates = ([`resolve`, `reject`] as const).flatMap(
+  (outcome) =>
+    REACH_STATES.filter(
+      (state) =>
+        state !==
+        (outcome === `resolve`
+          ? `failed-public-observation`
+          : `successful-publication`),
+    ).map((state) => `${outcome}: ${state}`),
+)
 type ReachState = (typeof REACH_STATES)[number]
 type Source = Parameters<SyncConfig<PublicSnapshotRow, string>[`sync`]>[0]
 
@@ -81,6 +96,12 @@ const copyRow = ({ id, value }: PublicSnapshotRow): PublicSnapshotRow => ({
 async function runPersistedHistory(
   history: PublicSnapshotHistory,
   reached: (state: ReachState) => void,
+  fault?: {
+    kind: `semantic` | `runtime` | `none`
+    cleanup: boolean
+    cleanupError: Error
+    cleanupAt?: `unsubscribe` | `collection`
+  },
 ): Promise<void> {
   const adapter = createRecordingAdapter()
   const store = adapter.applyCommittedTx.bind(adapter)
@@ -104,6 +125,7 @@ async function runPersistedHistory(
   }> = []
   const progress: Record<string, unknown> = {}
   const failures: Array<unknown> = []
+  let primaryComparison: Error | undefined
   const appliedCommits: Array<PublicSnapshotCommit> = []
   const loadErrors: Array<unknown> = []
   let source!: Source
@@ -247,12 +269,28 @@ async function runPersistedHistory(
     }
     observations.push({ cut, phase, observation })
     try {
+      if (
+        cut === `raw-truncate-applied-before-candidate` &&
+        fault?.kind === `runtime`
+      )
+        throw new TypeError(`unmarked runtime sentinel`)
+      if (
+        cut === `raw-truncate-applied-before-candidate` &&
+        fault?.kind === `semantic`
+      )
+        observation.foldedRows = history.initial.map(copyRow)
       oracleAssertion(cut, () =>
         checkPublicSnapshotObservation(history, phase, observation),
       )
     } catch (error) {
-      // Preserve this exact law/cut while still releasing real provider work
-      // and measuring receipt/mutex progress. Cleanup cannot replace its RED.
+      // Only an authored assertion can be this receiver's semantic primary.
+      // Earlier runtime failures retain driver-error classification.
+      if (
+        failures.length === 0 &&
+        error instanceof Error &&
+        error.name === `AssertionError`
+      )
+        primaryComparison = error
       failures.push(error)
     }
   }
@@ -391,11 +429,24 @@ async function runPersistedHistory(
     releaseCandidate.resolve()
     releaseDurable.resolve()
     releaseProvider.resolve()
-    subscription?.unsubscribe()
+    try {
+      subscription?.unsubscribe()
+      if (fault?.cleanup && fault.cleanupAt === `unsubscribe`)
+        failures.push(fault.cleanupError)
+    } catch (error) {
+      failures.push(error)
+    }
     for (const [label, action] of [
       [`candidate source task`, () => candidateTask?.catch(() => undefined)],
       [`persisted scan`, () => scanTask],
-      [`Collection cleanup`, () => collection.cleanup()],
+      [
+        `Collection cleanup`,
+        async () => {
+          await collection.cleanup()
+          if (fault?.cleanup && fault.cleanupAt !== `unsubscribe`)
+            throw fault.cleanupError
+        },
+      ],
     ] as const) {
       try {
         await atPersistedOracleCheckpoint(Promise.resolve(action()), label)
@@ -411,6 +462,15 @@ async function runPersistedHistory(
       progress,
     })
   if (failures.length === 1) throw failures[0]
+  if (failures.length > 1 && primaryComparison) {
+    // An explicit primary carrier keeps the original marked cause. The generic
+    // assertion adapter still rejects arbitrary mixed AggregateErrors. The
+    // receiver's diagnostic witness requires these exact secondary identities.
+    throw Object.assign(
+      new Error(primaryComparison.message, { cause: primaryComparison }),
+      { secondaryFailures: failures.slice(1) },
+    )
+  }
   if (failures.length > 1)
     throw new AggregateError(
       failures,
@@ -434,11 +494,11 @@ oracleProperty({
     arbitrary: publicSnapshotHistoryArbitrary,
     fixedSeeds: [30102026],
     runs: 12,
-    states: REACH_STATES,
+    states: [...REACH_STATES, ...requiredPersistedStates],
     constructed: [
       {
         name: `publish while the candidate's durable receipt and replay are held`,
-        enters: REACH_STATES,
+        enters: [...REACH_STATES, ...requiredPersistedStates],
         build: distinguishingPublicSnapshotHistory,
       },
     ],
@@ -456,15 +516,224 @@ oracleProperty({
       observe,
       async () => {
         for (const outcome of [`resolve`, `reject`] as const)
-          await runPersistedHistory({ ...plan.history, outcome }, (state) =>
-            observe(state, true),
-          )
+          await runPersistedHistory({ ...plan.history, outcome }, (state) => {
+            observe(state, true)
+            observe(`${outcome}: ${state}`, true)
+          })
       },
     ),
-  check: forwardAssertionJudgment,
+  check: (_plan, observations, judgment) =>
+    requirePublicationReach(
+      observations,
+      judgment,
+      [...REACH_STATES, ...requiredPersistedStates],
+      `raw applied publication`,
+    ),
+  calibrations: [...REACH_STATES, ...requiredPersistedStates].map((state) => ({
+    name: `missing persisted receiving cut ${state}`,
+    law: `raw applied publication`,
+    history: {
+      constructed: `publish while the candidate's durable receipt and replay are held`,
+    },
+    corrupt: (
+      observations: ReadonlyArray<
+        Observation
+      >,
+    ) => observations.filter(({ checkpoint }) => checkpoint !== state),
+  })),
   reached: (_plan, observations) =>
     observations
       .filter(({ value }) => value === true)
       .map(({ checkpoint }) => checkpoint),
+  timeout: 90_000,
+})
+
+/** Classify the primary comparison independently of later cleanup. The shared
+ * assertion adapter deliberately refuses arbitrary mixed runtime aggregates;
+ * this receiver must retain its explicit semantic primary without weakening
+ * that generic contract. These finite faults expose the receiver's current
+ * mixed-aggregate defect before its reporting code changes.
+ */
+oracleProperty({
+  id: `persistence.raw-replay-diagnostic-fidelity`,
+  law: {
+    statement: `a primary raw publication mismatch stays semantic when later cleanup fails`,
+    authority: `ORC-010 failure fidelity and explicit authored comparison marking.`,
+    limits: `Real persisted receiver over recording storage, with semantic/runtime/cleanup fault injection.`,
+  },
+  owns: [`src/persisted.ts`],
+  histories: {
+    enumerated: [
+      ...([`none`, `semantic`, `runtime`] as const).flatMap((kind) =>
+        [false, true].map((cleanup) => ({
+          kind,
+          cleanup,
+          cleanupAt: `collection` as const,
+        })),
+      ),
+      ...([`none`, `semantic`, `runtime`] as const).map((kind) => ({
+        kind,
+        cleanup: true,
+        cleanupAt: `unsubscribe` as const,
+      })),
+    ],
+    states: [`persisted diagnostic receiver completed its source protocol`],
+  },
+  label: ({ kind, cleanup, cleanupAt }) =>
+    `${kind} primary, cleanup=${cleanup}${cleanupAt === `unsubscribe` ? ` at unsubscribe` : ``}`,
+  resolve: (history) => ({ history }),
+  model: ({ history }) =>
+    history.kind === `semantic`
+      ? `semantic`
+      : history.kind === `runtime` || history.cleanup
+        ? `driver`
+        : `pass`,
+  driver: async ({ history }, observe) => {
+    const inner = {}
+    let classification = `pass`
+    let checkpoint: string | undefined
+    let reported: unknown
+    const cleanupError = new Error(`cleanup sentinel`)
+    const entered = new Set<string>()
+    try {
+      await recordAssertionJudgment(
+        `raw applied publication`,
+        inner,
+        () => {},
+        () =>
+          runPersistedHistory(
+            distinguishingPublicSnapshotHistory(
+              publicSnapshotHistoryExamples[0]!,
+            ),
+            (state) => {
+              entered.add(state)
+            },
+            { ...history, cleanupError },
+          ),
+      )
+      const judgment = recordedAssertionJudgment(inner, [])
+      if (judgment.kind === `violation`) {
+        classification = `semantic`
+        checkpoint = judgment.checkpoint
+        reported = judgment.cause
+      }
+    } catch (error) {
+      classification = `driver`
+      reported = error
+    }
+    const containsCleanup = (
+      error: unknown,
+      seen = new Set<unknown>(),
+    ): boolean => {
+      if (error === cleanupError) return true
+      if (!(error instanceof Error) || seen.has(error)) return false
+      seen.add(error)
+      return (
+        (error instanceof AggregateError &&
+          error.errors.some((entry: unknown) =>
+            containsCleanup(entry, seen),
+          )) ||
+        containsCleanup(error.cause, seen) ||
+        (`secondaryFailures` in error &&
+          Array.isArray(error.secondaryFailures) &&
+          error.secondaryFailures.some((entry: unknown) =>
+            containsCleanup(entry, seen),
+          ))
+      )
+    }
+    if (
+      [
+        `raw-truncate-applied`,
+        `receipt-and-mutex-progressed`,
+        `successful-publication`,
+      ].every((state) => entered.has(state))
+    )
+      observe(
+        `persisted diagnostic receiver completed its source protocol`,
+        true,
+      )
+    observe(`failure classification`, {
+      classification,
+      checkpoint,
+      cleanupRetained: containsCleanup(reported),
+    })
+  },
+  check: (plan, observations, expected) => {
+    if (
+      !observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint ===
+            `persisted diagnostic receiver completed its source protocol` &&
+          value === true,
+      )
+    )
+      return violation(
+        `persisted diagnostic receiver reach`,
+        `the source protocol did not complete`,
+        `raw publication failure fidelity`,
+      )
+    const actual = observations.find(
+      ({ checkpoint }) => checkpoint === `failure classification`,
+    )?.value as
+      | {
+          classification?: string
+          checkpoint?: string
+          cleanupRetained?: boolean
+        }
+      | undefined
+    return actual?.classification === expected &&
+      actual.cleanupRetained === plan.history.cleanup &&
+      (expected !== `semantic` ||
+        actual.checkpoint === `raw-truncate-applied-before-candidate`)
+      ? pass
+      : violation(
+          `primary raw publication classification`,
+          JSON.stringify({ actual, expected }),
+          `raw publication failure fidelity`,
+        )
+  },
+  reached: (_plan, observations) =>
+    observations
+      .filter(
+        ({ checkpoint, value }) =>
+          checkpoint ===
+            `persisted diagnostic receiver completed its source protocol` &&
+          value === true,
+      )
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: [
+    {
+      name: `a semantic comparison without cleanup must stay semantic`,
+      law: `raw publication failure fidelity`,
+      history: { enumerated: 2 },
+      corrupt: (observations) =>
+        observations.map((observation) =>
+          observation.checkpoint === `failure classification`
+            ? {
+                ...observation,
+                value: { classification: `driver`, cleanupRetained: false },
+              }
+            : observation,
+        ),
+    },
+    {
+      name: `cleanup alone cannot become a semantic violation`,
+      law: `raw publication failure fidelity`,
+      history: { enumerated: 1 },
+      corrupt: (observations) =>
+        observations.map((observation) =>
+          observation.checkpoint === `failure classification`
+            ? {
+                ...observation,
+                value: {
+                  classification: `semantic`,
+                  checkpoint: `raw-truncate-applied-before-candidate`,
+                  cleanupRetained: true,
+                },
+              }
+            : observation,
+        ),
+    },
+  ],
   timeout: 90_000,
 })

@@ -181,8 +181,13 @@ function createHoldingAdapter(cached = false, stores = false) {
         return latest
       }
       if (notice === `delete`) stored.delete(key)
-      else if (notice === `metadata`) stored.get(key)!.metadata = metadata
-      else stored.set(key, { value: row, metadata })
+      else if (notice === `metadata` || notice === `metadata-delete`) {
+        // SQLite has no row on which to store an absent key's metadata.
+        // Its named notice still carries the explicit source write.
+        const previous = stored.get(key)
+        if (previous)
+          previous.metadata = notice === `metadata` ? metadata : undefined
+      } else stored.set(key, { value: row, metadata })
       latest = {
         term: Math.max(latest.term, 1),
         seq: latest.seq + 1,
@@ -445,12 +450,14 @@ export async function createPersistedDriver(
                 { type: `set` as const, key, value: metadata },
               ],
             }
-          : notice === `metadata`
+          : notice === `metadata` || notice === `metadata-delete`
             ? {
                 changedRows: [],
                 deletedKeys: [],
                 rowMetadataMutations: [
-                  { type: `set` as const, key, value: metadata },
+                  ...(notice === `metadata`
+                    ? [{ type: `set` as const, key, value: metadata }]
+                    : [{ type: `delete` as const, key }]),
                 ],
               }
             : { changedRows: [], deletedKeys: [key] }

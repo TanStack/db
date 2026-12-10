@@ -140,10 +140,13 @@ export function createFollowerRotationTab(options: {
       }
       return rows
     }
-  const rotation = deferred()
+  let rotation = deferred()
   let rotationReached = false
   let sourceRestartGate: ReturnType<typeof deferred> | undefined
   let sourceRestartEntered = false
+  let sourceRestartCalls = 0
+  const sourceRestartEntries: Array<number> = []
+  const sourceRestartGates = new Map<number, ReturnType<typeof deferred>>()
   let rotatedId: string | undefined
   let freshIndexGate: ReturnType<typeof deferred> | undefined
   let freshIndexReached = false
@@ -279,13 +282,16 @@ export function createFollowerRotationTab(options: {
         params = controls
         controls.markReady()
         return {
-          restartAfterScopedRecovery: (cacheRotated) =>
-            sourceRestartGate
-              ? cacheRotated.then(() => {
-                  sourceRestartEntered = true
-                  return sourceRestartGate?.promise
-                })
-              : cacheRotated,
+          restartAfterScopedRecovery: (cacheRotated) => {
+            const call = ++sourceRestartCalls
+            const gate = sourceRestartGate
+            if (gate) sourceRestartGates.set(call, gate)
+            return cacheRotated.then(async () => {
+              if (gate) sourceRestartEntered = true
+              sourceRestartEntries.push(call)
+              await gate?.promise
+            })
+          },
           loadSubset: async (subset) => {
             const where = subset.where as IR.Func
             const group = (where.args[1] as IR.Value).value as `a` | `b` | `c`
@@ -647,10 +653,22 @@ export function createFollowerRotationTab(options: {
     },
     releaseOwnerCommit: () => ownerCommitGate?.resolve(),
     releaseRotation: () => rotation.resolve(),
+    holdNextRotation: () => {
+      rotationReached = false
+      rotation = deferred()
+    },
     holdSourceRestart: () => {
       sourceRestartGate = deferred()
     },
     releaseSourceRestart: () => sourceRestartGate?.resolve(),
+    allowNextSourceRestart: () => {
+      sourceRestartGate = undefined
+    },
+    rejectSourceRestart: (call: number, message: string) => {
+      const gate = sourceRestartGates.get(call)
+      if (!gate) throw new Error(`Missing held source restart ${call}`)
+      gate.reject(new Error(message))
+    },
     holdRemoteResult: (group: `a` | `b` | `c`) => {
       remoteResultGates.set(group, deferred())
     },
@@ -687,6 +705,7 @@ export function createFollowerRotationTab(options: {
       heldGapNoticeCount: heldGapNotices?.length ?? 0,
       pulledJournal: [...pulledJournal],
       sourceRestartEntered,
+      sourceRestartEntries: [...sourceRestartEntries],
       freshIndexReached,
       originalLoad,
       loaded: [...loaded],
@@ -728,6 +747,7 @@ export function createFollowerRotationTab(options: {
       health()
       rotation.resolve()
       sourceRestartGate?.resolve()
+      for (const gate of sourceRestartGates.values()) gate.resolve()
       freshIndexGate?.resolve()
       persistedScanGate?.resolve()
       ownerCommitGate?.resolve()

@@ -22,6 +22,7 @@ const config = defineConfig({
       // oracleProperty, so the typecheck collector finds no suite in them.
       exclude: [
         `**/node_modules/**`,
+        `tests/atomic-subset-reload-oracle.electron.e2e.test.ts`,
         `tests/reload-class-oracle.test.ts`,
         `tests/reload-sql-recording-oracle.test.ts`,
         `tests/reload-class-oracle.electron.e2e.test.ts`,

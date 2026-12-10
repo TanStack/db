@@ -706,10 +706,14 @@ bounded strings, no rich-value/reload/health API coverage.
 `tests/lazy-paging-load-outcome-oracle.property.test.ts` compares the same
 generated failed-replay/ordinary-write/retry history under synchronous throw and
 Promise rejection, through direct subscriptions and live queries. It checks
-original error identity, every public value, failed-publication retention and
-successful recovery. The comparison permits their different acquisition lease
-lifetimes. Initial-load equivalence and arbitrary reentry retain the core
-lifecycle owners; this new family claims the replay boundary only.
+original error identity, every public value and successful recovery. Direct
+subscriptions expose each applied source transaction, including the replay's
+truncate and ordinary writes after a replay failure. The independent applied
+transaction fold judges those raw observations. Compiled live queries retain
+their last complete result through failure; the existing lazy-result model
+continues to judge that separate boundary. The comparison permits different
+acquisition lease lifetimes. Initial-load equivalence and arbitrary reentry
+retain the core lifecycle owners; this family claims the replay boundary only.
 
 `tests/lazy-paging-abort-replay-oracle.property.test.ts` receives preacceptance
 cancellation through both controlled native SDK shapes, followed by two real
@@ -3034,18 +3038,18 @@ The following related oracles own distinct production paths or observation cuts:
   owns exact public rows and change batches. The
   [replay oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/collection-subscription-replay-oracle.property.test.ts)
   applies that law to competing replay schedules and same-key writes. Both
-  models publish a replay's rows when its last owner is released and its
-  current attempt has not failed, and keep a failed one private; the
-  publication oracle's named histories cover a value written, rewritten or
-  deleted during the replay, a row no demand names, a failed replay, a
-  later request that updates a row still shown at an older value, and a row
-  retained by a failed replay that the source deletes before a later replay
-  retires. The replay oracle's named witnesses fail each synchronous failure
-  site (a replay load, an old lease's unload, a new request) and then release
-  the last owner; removing that site's sticky failure fails its witness.
-  Limit: the generated grammars reach a failed retirement followed by another
-  retired replay only rarely (the replay grammar releases one demand, on the
-  last attempt), so the named histories own that sequence.
+  row models follow each applied source transaction during replay. An applied
+  truncate publishes its deletes; replacement and ordinary source writes
+  publish as they apply, including while acquisitions remain held or after
+  they fail. Failure and retirement decide readiness, errors and ownership
+  without retracting applied source rows. Complete-result retention belongs
+  to compiled live queries, outside these direct-subscription row judgments.
+  Authority is the [October 30 raw Collection decision](oracle-reviews/2026-10-30-raw-collection-publication-decision.md).
+  Named histories cover same-key rewrites and deletes, rows no demand names,
+  failed replays followed by ordinary writes, consecutive failed replays,
+  and retirement followed by later replay work. The earlier description of
+  failed raw replacements remaining private described the superseded law;
+  it is not a current expectation or a reason to suppress raw callbacks.
   The cleanup/restart equality crossing (`subscription-lifecycle.restart-publication`)
   retains equal rows actually restored into a direct subscriber's private
   replacement while deleting omitted retained rows. It runs the shared model,
@@ -5407,6 +5411,16 @@ a mutant wrong-answer control, and an explicit statement of remaining limits.
       operations from the cached older adapter. Every stale operation rejects;
       the current adapter remains readable and its index registry remains intact.
       Owners: SQLite resume snapshots plus browser/electron coordinator routing.
+- [ ] **Originating schema adapter across factory resolution.** Direct cached
+      adapter guards do not establish that a retained Collection's source commit
+      still reaches its own adapter. Actual native Node and Browser factory
+      diagnostics expose old V1 writes changing current V2 durable state through
+      a later logical-ID adapter mapping. The candidate receiving companion is
+      `db-sqlite-persistence-core/tests/sync-metadata-schema-factory-oracle.ts`,
+      sharing SessionModel's values and judging complete public/durable cuts.
+      Generated native validation, actual OPFS/schema-aware Electron receiving,
+      independent review and production repair remain open. See the
+      [December 7 continuation](oracle-reviews/2026-12-07-metadata-receiving-continuation.md).
 - [x] **Explicit omission records.** Add a short `Known omissions` section to
       each primary executable owner touched above and keep this map synchronized as
       laws land. An omission record narrows evidence; it does not waive a product
@@ -5732,7 +5746,7 @@ reload after a named notice keeps a seed's metadata (decision 18).
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [sync metadata session oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/sync-metadata-session-oracle.ts) (`flat`, `nested`, `seeds`, `nested-seeds`, `seeds-full`, `nested-conflicts` grammars) | `DbClient` Collection, core hold, `DbClient.hydrate` seeds | `metadata.row.get`, `metadata.collection.get`, `list()`, `list(prefix)`, `collection.base`, each commit receipt's state, thrown errors; after every action and after settlement |
 | [persisted driver](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/sync-metadata-session-persisted-driver.ts) and its [campaigns](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/sync-metadata-session-persisted-oracle.test.ts) (`persisted-flat`, `persisted-nested`, `persisted-seeds`, `persisted-cached`, `persisted-conflicts`, `persisted-nested-seeds`, `persisted-reads`, `persisted-reads-seeds`, `persisted-peers`, `persisted-peers-full`, `persisted-peers-on-demand`) | `persistedCollectionOptions` over an in-memory adapter, store hold, core hold, and a storage read held in flight; seeds through a `DbClient`, alone and crossed with nesting and a row cached in storage at startup; a peer's notices, eager, under full row updates, and on demand | the same source reads after every action; `collection.base` and receipts after settlement; in the peer production paths, stored rows after settlement and stored row metadata at every completed durable action cut and after settlement |
-| [native SQLite/coordinator receiver](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-driver.ts) and its [campaigns](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-oracle.test.ts) | two real Collections and coordinators, node:sqlite, BroadcastChannel and Web Locks; partial/full/on-demand grammar | shared model and source reads after correlated commit/notice/recovery cuts; rows, metadata and applied receipts after settlement; direct durable metadata after each correlated action and durable rows after settlement |
+| [native SQLite/coordinator receiver](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-driver.ts) and its [campaigns](https://github.com/TanStack/db/blob/main/packages/db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-oracle.test.ts) | two real Collections and coordinators, node:sqlite, BroadcastChannel and Web Locks; partial/full/on-demand grammar | shared model and source reads after correlated commit/notice/recovery cuts; rows, metadata and applied receipts after settlement; direct durable metadata after each correlated action and durable rows after settlement; in `sqlite-peer-notices`, the other tab's rows and run-local metadata after each correlated action as well as after settlement, with required reach for D16 run-only metadata of an absent row and of a metadata-free recreated row (other properties in the file still compare the peer after settlement only) |
 | [recovery schedules](https://github.com/TanStack/db/blob/main/packages/db/tests/sync-metadata-recovery-oracle.ts) using the same session model and native receiver | response delivery, storage reading and captured-row application held separately; bare/non-bare seeds, a second tab's source write, or cleanup during one recovery on demand | source metadata before application, after the interruption and after completion; stale source reads at cleanup start and after late work; direct durable metadata after completion |
 | paired properties and boundary witnesses in the core driver file | production against itself: holds removed, row 2's actions removed, or seeds performed first; stale run; write without a transaction; cleanup with a held seed | source reads (and row 1's view) at each shared checkpoint, or every observation after settlement for seed order; thrown errors; unhandled rejections |
 | [row metadata composition oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/collection-row-metadata-composition-oracle.test.ts) held-window and nested grammar | Collection, core hold, a transaction begun inside an open one, `DbClient.hydrate` | implicit row-metadata rules during a hold, and for an outer transaction whose inserts are reclassified after an inner write applies first, with and without a hold |
@@ -9616,6 +9630,174 @@ failure's exact cause remains unconfirmed. Calling renderer preload before a
 grant does not prove that its managed claim already reached the main process;
 this follow-up establishes no stronger admission premise.
 
+### Source-prefix proof distance before journal paging
+
+The existing `sqlite-resume.source-prefix-authority` keeps its three original
+loss states/constructions, seed 50076, and sixteen-run fixed/fresh budget. Its
+optional relevant-gap and additional-missing-key dimensions add four randomized
+deep constructions: valid tracked deletion of both missing keys and refusal for
+one never-deleted key, each at actual required distances 62–66 and 126–130.
+An actual journal-row count checks reach; irrelevant older-prefix entries remain
+separate. All eight fixed/fresh deep units pass at five histories each. The full
+36-unit unchanged-production run has four expected I06 omission-authority REDs,
+one calibration blocked by that baseline, and thirty-one passes. Package types,
+the ordinary recorder calibration, and changed-file oracle lint pass. See the
+[source hashes, measurements, and limits](oracle-reviews/2026-12-01-source-prefix-read-grammar.md).
+
+The recorder measures returned payload rows, UTF-8 bytes, and query batches
+independently of projection order; none is a numerical product expectation.
+No paging code or performance improvement is claimed. A future paging cursor
+must preserve primary row-version order and every supported tie; uniqueness is
+not inferred from the schema. Smaller returned batches do not prove bounded
+SQLite scanning. New deep histories have Node receiving evidence; existing
+real OPFS/SDK receivers keep their original scope, and I06 remains open.
+
+### Certified provider materialization after a hydration seed
+
+`db-sqlite-persistence-core/tests/source-progress-seed-continuation-oracle.ts`
+owns the complete-provider-materialization judgment after a seeded source
+continuation. D13 permits a different seed at restore and D17 permits a partial
+merge; the glossary's source progress token still certifies the provider's
+complete result. The independent model folds authored provider fields rather
+than reading the Collection's merge or compatibility decisions. Its core driver,
+native installed-SDK driver, and Chromium OPFS driver share the model, grammar,
+comparison, six states, eight-run budget, and fixed/fresh campaigns.
+
+The [pre-repair receiving record](oracle-reviews/2026-12-01-seed-continuation-receiving.md)
+records six certification REDs, eight normal positive passes, and two completion
+calibration passes on each path. Completion evidence is copied before the final
+SQLite read, and an empty reservation receipt cannot establish the response
+checkpoint. A deliberately permissive matcher fails the bound calibration.
+No new public deadline or required recovery strategy follows. The
+[final seed/prefix review](oracle-reviews/2026-12-01-seed-prefix-receiving-safety.md)
+also enforces the D17 public/durable applied row, passes four new public-row
+calibrations per host and retains the certification RED through direct
+replays. Independent source/receiving review has completed. Production repair,
+production GREEN and changed-function gap closure remain open.
+Limits: one eager untagged row, two integer fields, one partial successor,
+both seed timings, and no optimism or arbitrary provider schedule.
+
+### Guarded source receipts at a malformed allocated position
+
+The `sqlite-resume.guarded-source-slot` owner is factored into
+`db-sqlite-persistence-core/tests/guarded-source-slot-oracle.ts` (authored
+materialization model and grammar), `guarded-source-slot-campaign-oracle.ts`
+(shared comparison and registration), and `guarded-source-slot-driver.ts`
+(actual persisted Collection, coordinator boundary, and SQLite observations).
+Its existing Node registration retains twelve runs, seed 50077, exact immutable
+replay, same-complete-position/different-ID acknowledgement, and all three
+original independent-coordinator profiles. Distinct successors in that original
+two-allocator probe remain diagnostic; no allocator support promise is inferred.
+
+An explicit `coordinatorFault` dimension instead starts with one Collection's
+legal provider prefix Q and forces only its next allocated slot to Q's occupied
+slot. The authored callback ends at genuinely distinct R, or redelivers complete
+Q as an idempotence control. Matching/outdated predecessor, same-key/new-key,
+and metadata-only successors have constructed reach states. The independent
+comparison accepts complete durable/public R with truthful receipt, or rejection
+before candidate acceptance with Q unchanged. It checks every publication,
+durable token and rows, retained immutable identity and version, then a lawful
+successor through a fresh source and cold restore. It pins no refusal code or
+same-run recovery. A token-only successor prevents equal rows from masquerading
+as equal provider positions. No ordering of opaque tokens is used.
+
+Authority is RFC #1659 invariant 7, the glossary's complete source-token identity,
+the November 25 source-publication contract, and AGENTS.md's rule to reject
+contradictory collaborator signals before success. The new fault is distinct
+from a supported two-owner history; same complete endpoint under another ID
+remains valid. A blanket occupied-slot or different-ID rejection is not the law.
+The [unchanged-production receiving record](oracle-reviews/2026-12-01-guarded-source-slot.md)
+accounts for all 52 units on each host: each has fourteen semantic receipt REDs,
+eight calibrations blocked by their failing clean baselines, and thirty passes.
+The passing original independent-successor profiles remain diagnostic; duplicate
+controls, six calibrations, and all fourteen determinism units pass. Production
+and instrument hashes stayed unchanged. Production GREEN, defect-mutant kills,
+the blocked calibrations, and closure remain pending. No provider SDK, Browser election collision,
+Electron source-progress bridge, transport, or arbitrary allocator recovery is
+covered by this added boundary.
+
+`browser-db-sqlite-persistence/e2e/electric-resume-authority-sdk-oracle.browser.test.ts`
+registers the same judgment as `sqlite-resume.guarded-source-slot.opfs`.
+Its page supplies an actual OPFS worker connection and `BrowserWASQLiteDriver`
+to the shared recorder. The recorder uses the real core SQLite adapter and
+persisted Collection, with the explicitly malformed coordinator allocation
+described above. It does not invoke the Electric SDK or Browser election for
+this property. The source receipt and durable/public comparison precede
+secondary Collection, database, browser-context, and browser-error diagnostics.
+The shared twelve-run budget, fixed seed 50077, constructions, model, and
+comparison are unchanged across hosts. The completed receiving record above
+includes both Node and OPFS; registration alone was not credited as evidence.
+
+### Reload reconciliation and startup observation cuts
+
+S-CI01 preserves the reload class owner's startup budget at acknowledged
+preload cuts. A reset-epoch SELECT identifies a resume snapshot, not its
+caller phase. The real Electron CI history completed takeover and its source
+commit, but counted two later recovery certificates as startup snapshots.
+The full SQL record is retained; later reads are not erased from the work law.
+
+`db-sqlite-persistence-core/tests/reload-reconciliation-campaign-oracle.ts`
+uses the existing reload driver/model and its known-commit work rule. It
+distinguishes an already public complete source result from a later same-key
+or different-key peer source write, or an earlier different-key peer write,
+whose direct notice is withheld. Exact-ID
+reconciliation proves one transaction, not the receiver's whole public prefix.
+The shared check compares authored `id`/`title` values in source, live-query,
+and durable rows, receipt outcome, and both health/status observations. The
+receiver retains raw query rows for diagnostics; virtual fields and runtime
+Collection IDs do not belong to this source-history law. With no missing peer write,
+reconciling the already public result must not reread its rows. With a peer,
+the check permits any strategy that supplies the authored result; it does not
+require a reload or remove the legacy before/after certificates.
+
+The lost-reply fixture withholds the matching actual BroadcastChannel response
+after server dispatch returns. Adapter scheduler and writer scopes have ended
+before a real later peer commits through the live leader. The leader then closes
+and the original reply is discarded; the requester uses its real RPC timeout
+and exact-ID reconciliation. The peer's direct notice remains held through
+comparison. No adapter return or reconciliation scope waits for the peer setup.
+The earlier-prefix construction completes the initial query read before its
+peer commits. It proves that peer durable before issuing the own source write
+and records the missing peer in the public source at that cut. The actual own
+transaction ID also identifies its ordinary notice, which stays held through
+comparison. After reconciliation starts, later notices may use any recovery
+strategy; the receiving fixture does not require a reload marker.
+
+The source comparison keeps its original applied observation cut. A source
+receipt and the persisted metadata scan do not finish the query's accepted
+truncate replay. Under live-query architecture law 9, that query may still
+publish its prior complete snapshot while its source subscription reports
+`loadingSubset`. The driver retains those original query rows and public
+loading statuses as raw diagnostics, then awaits only the existing query-source
+replay promises before comparing the completed query publication. It requests
+no new demand and never waits for an expected row. Scheduler-dependent original
+query diagnostics are outside the deterministic settled-result projection.
+The receiving watchdog reports missing completion as an instrument diagnostic;
+its expiration proves no query data violation. Original source/durable failures
+remain primary, and wrong settled query values still fail. Post-replay
+calibrations reject a missing peer and false loading/completion evidence.
+
+The additive four-run fixed/random campaign preserves its original three states
+and adds the earlier-prefix state. It
+checks generated reach as well as named constructions. Its receiving paths
+are native Node Browser, in-process Electron, Chromium OPFS through Vitest,
+and a real Electron app selected by a generated history. The original
+twelve-run native campaigns and every fixed host history remain. Missing
+reach, a known-row reread, loss of either peer result, and a changed authored
+query value have calibrations. The earlier-prefix control preserves apparent
+own-source success while omitting the peer row from source and query. Additional
+controls reject a missing prior durable commit, a missing held own notice, and
+an already public peer incorrectly labeled as a missing prefix.
+The [completed receiving evidence](oracle-reviews/2026-12-01-reconciliation-receiving.md)
+records all eight fixed/fresh earlier-prefix units passing across the four
+hosts, each with five reaches. Boundary calibrations reject incorrect settled
+query results or false completion evidence. The final-source native no-peer
+replay still rejects one unnecessary row reread; production repair and closure
+remain open. Earlier same-key peer writes, reset-epoch changes, optimism,
+partial peer updates, and arbitrary transport failures remain outside this
+added grammar. Its explicit host controls do not establish a new public timing
+or read-count promise.
+
 ### Native browser receiving context ownership
 
 `browser-db-sqlite-persistence/tests/native-browser-context-oracle.test.ts`
@@ -10089,3 +10271,471 @@ BasicIndex, BTreeIndex and comparator-group BTreeIndex. Missing-state
 calibrations reject omitted paths. These extend the existing owners; no new
 oracle is introduced. See the [review evidence](oracle-reviews/2026-11-30-core-index-oracle-review.md)
 for source-mutant results, finite limits and the pinned gap runner's unresolved baseline failure.
+
+## Follower composition review instruments (2026-12-01)
+
+The Convex load-outcome oracle now preserves the deciding Error by identity
+through its direct waiter, error event, direct last error, compiled waiter and
+compiled last error. Both compiled Query publication properties enforce their
+seven required observations in each generated history. Existing models,
+grammars, fixed histories, seeds and run budgets remain. Ten copied-error
+controls and fourteen missing-observation controls pass after exposing the old
+checks' false greens. The independent follow-up found no remaining comparison
+blocker within these stated boundaries.
+
+The Electron atomic-reload receiving support now retains termination ownership
+after wrapper closure. Four real resistant SQLite-owning descendant cases and
+their controlled counterparts distinguish root closure from POSIX group
+release before database removal. All sixteen final instrument controls pass;
+omitting the group-absence check fails all four real removal comparisons.
+This repairs test support, not product behavior.
+
+The [exact-source review record](oracle-reviews/2026-12-01-follower-review-instruments.md)
+contains authority, commands, reach, RED/GREEN, calibration, independent review
+and limits. Convex remains a controlled core receiving path here; Query uses
+the real QueryClient/adapter with a controlled provider. The process witness
+covers the owned POSIX group, not deliberate group escape or a Windows process
+tree. Remaining receiver instrument work, known production REDs, production
+mutants and whole-cluster readiness remain open.
+
+The frozen guarded-admission/reset repairs also have completed receiving
+evidence and two independent final rechecks. Phase-aware chronological rows,
+host-local error causes/frames, complete two-row reset results and semantic-first
+teardown diagnostics pass their controls. Native SDK and OPFS each pass eight
+receiving-fidelity and twenty reset registrations; three guard paths each pass
+nineteen controls. Seven instrument regressions produce twenty-eight intended
+rejections. The [exact-source record](oracle-reviews/2026-12-01-electric-receiving-instruments.md)
+retains the known I08/O20/O21 production REDs, four blocked O21 calibration
+baselines, source hashes and limits. It does not cover the later causal law.
+
+The guarded-admission oracle owner is
+[`electric-guarded-admission-oracle.ts`](https://github.com/TanStack/db/blob/main/packages/electric-db-collection/tests/electric-guarded-admission-oracle.ts).
+It judges complete versus partial eager deliveries, guarded admission phases,
+retry health and first-load settlement through the controlled Browser path
+and the installed-SDK native SQLite/Chromium OPFS receiving drivers. A utility
+may settle from accepted provider evidence before local application (#2265);
+its settlement does not prove application. Provider request counts and
+contract-valid error wording remain implementation choices. The reset companion is
+`packages/browser-db-sqlite-persistence/tests/electric-reset-delivery-oracle.ts`;
+it judges complete public/durable replacement and actual source completion.
+These bounded owners do not establish SSE-enabled HTTP fallback ordering or
+arbitrary SDK schedules.
+
+The maintainer's [buffered-response health decision](oracle-reviews/2026-12-01-electric-outage-response-order.md)
+adds a causal obligation to the existing Electric guarded-admission oracle
+owner: applying an older buffered response cannot clear a newer outage.
+The [completed causal oracle record](oracle-reviews/2026-12-01-electric-causal-outage-instruments.md)
+reports sixteen constructed overlaps in both campaigns on all three paths,
+57 passing full-trace repeatability units, actual receipt/event controls and
+direct one-unit replays on unchanged production. A history-wide timestamp
+renaming retains raw evidence and frame fidelity. The reused-Error production
+defect remains RED; six calibration baselines remain blocked. Production
+repair and whole-cluster closure remain open.
+
+The [follower receiving review](oracle-reviews/2026-12-01-follower-receiving-instruments.md)
+records the Node/Chromium I02 REDs, separate enumerated reach and exact source
+identities. Independent follow-up accepts the two-caller/one-held-read prose
+repair with semantic histories and budgets preserved. A fresh-only coordinator
+invocation-count idea is conditional and unexecuted; it creates no transport
+count promise or allowance. Production repair and final integration remain open.
+
+The [metadata recreation review](oracle-reviews/2026-12-01-metadata-recreation.md)
+extends the existing session model and its new recreation grammar across
+controlled, native SQLite, OPFS and real Electron receiving paths. Existing
+update-keeps, named-effect and rest-of-run decisions require a peer to retain
+run-local metadata after metadata-free recreation; durable metadata can remain
+absent and fresh runs then read absence. The old peer projection incorrectly
+collapsed that distinction. This is a model repair under existing law.
+
+The expanded histories expose S-META03/S-META04 losses at inner delete/set,
+on-demand recreation and later metadata-free updates. Native, OPFS and actual
+Electron campaigns, IPC/V8/JSON failure-fidelity controls, direct replays and
+original I03/I04 preservation have completed. The original absent-peer
+registrars also pass all 331 full-trace repeatability units after an injective
+renaming of random premise identifiers; raw evidence remains unchanged.
+The record, its twenty-file recreation manifest and separate three-file
+repeatability manifest preserve exact observations, old-model false REDs,
+baseline-blocked calibrations and receiving limits. Metadata production REDs,
+production repair and whole-cluster closure remain open.
+
+The metadata strategy review additionally calls for queued-M versus later
+same/other-key local/peer set/clear, and equal explicit set/clear versus a late
+seed. These schedules extend the same session model through
+`sync-metadata-overlap-oracle.ts` and its campaign module. Native, Chromium OPFS
+and Electron registrars use the portable receiving driver. The
+[ordering instrument record](oracle-reviews/2026-12-02-metadata-ordering-instruments.md)
+now records completed overlap and three-family delayed receiving campaigns,
+independent reviews, checker-only rejudgment and fifteen exact direct replays.
+Known metadata REDs and their blocked calibrations remain open. The separate
+`sync-metadata-peer-truncate-oracle.ts` investigation found a candidate-model
+error: authored peer intent is not a received global truncate effect. D13/D15
+and the eighth-round full-reload contract retain the information-relative rule.
+The record explicitly corrects the earlier 56-per-host candidate failures;
+they are not confirmed production defects. Corrected generated receiving
+histories distinguish a known local truncate from an unknown peer reload before
+late original metadata delivery. Corrected v10/v11 native execution and
+independent review complete: the main property passes 330 units in final v11;
+the full delayed v10 file retains 210 normal metadata REDs. Six exact v13
+native replays reproduce new current-law original-M loss across all three
+update grammars and both elected roles. Fresh final-source OPFS/Electron
+receiving results remain a separate pre-repair gate.
+
+The guarded ordering inventory identifies another observation gap in the same
+session law. Existing guarded admission checks metadata-bearing production
+paths but does not observe row-metadata order versus delayed M or metadata
+seeds. `sync-metadata-guarded-order-oracle.ts` and its campaign module reuse
+SessionModel and the full applied comparison for accepted same/other-key N,
+known local truncate, and refused work followed by a seed and original M.
+Native and OPFS registrations require actual durable admission/reply evidence;
+Electron exposes no guarded source capability. Initial v1 collection fails on
+a missing static property registration and executes zero tests, so supplies no
+product evidence. Registration, failure-fidelity, actual receipt and reach
+repairs are being verified. This gap remains open until final receiving checks
+and independent review complete. Metadata production remains unchanged.
+
+
+The final information-relative v12 receiving reviews now complete on OPFS and
+Electron. Both verify the 330-unit main property, 26 genuine no-prefix metadata
+REDs, 49 baseline-blocked calibrations, 144 full repeat pairs and actual coherent
+receiving reads. The bounded guarded owner also executes on native v9 and OPFS
+v10 with six normal REDs each, eighteen blocked calibrations and clean neighboring
+admission/seed observations; exact native replays preserve those failures.
+The ordering record retains source identities and all classifications.
+Further candidate-sensitive distinctions remain open: requested versus certified
+local position, response versus actual coherent read position, inferred dropped-row
+metadata authority, and qualification of new stamps across reset/rotation/new
+runs. These are pre-repair questions for the same session owner, not allowances
+or a new global peer-truncate guarantee. Metadata production remains unchanged.
+
+
+The extended guard's strict requested < M < certified interval now has native
+v12 and actual OPFS v15 evidence with all twenty profiles in both campaigns and
+eighteen normal metadata REDs. Dropped-row receiving runs pass on native,
+OPFS and Electron; v16 independently reviewed native strengthens comparison
+and reach to the actual uninformed row-drop premise. Its preserved campaigns
+retain every prior registered outcome. The ordering record distinguishes the
+remaining consistent early-journal calibration, exact-source host obligations,
+coherent J/M/R receiving work, same-transaction delete/metadata detail and stamp
+qualification across lifecycle boundaries. Those remain open pre-repair work;
+no production repair or cluster closure follows from the passing neighbors.
+
+
+The [final ordering continuation](oracle-reviews/2026-12-02-metadata-ordering-instruments.md#final-coherent-read-and-dropped-row-receiving-evidence-v24v25)
+records frozen-v24 native and v25 OPFS/Electron coherent-read plus dropped-row
+results. Each host selects 497 units: 417 pass, fourteen genuine equal-profile
+metadata REDs and 66 baseline-blocked calibrations. The dropped-row owner passes
+all 144 units, including twelve consistent early-journal controls; this resolves
+the earlier v16 calibration qualification. Coherent changed/clear neighbors and
+the real later probe pass. All source/host bindings, full repeat pairs, final
+35-source/338-production integrity and static checks are independently reviewed.
+Checker `N → M → N` controls are distinct from the still-unexecuted actual
+StampJ-plus-repair-read production mutant. No baseline selects the optional
+named-N journal branch.
+
+Frozen-v24 preserved native v26 retains all 1,598 old registered statuses and
+all 292 normal first-law/checkpoints from v16, with 339 complete projected repeat
+pairs. Six exact v28 native coherent replays on frozen v27 reproduce their
+captured equal-profile metadata failure and entire projected result. The
+source manifest records exact archives, reports and artifact hashes; these
+bounded completions do not claim production repair or whole-cluster closure.
+
+The same-X authority correction in that record explicitly supersedes the prior
+ND27-03/plan recommendation that any later q read clears M. Once actual ordered
+X detail and the receiver's certified metadata-free update N at `q=p+1` account
+for the source interval, a read at known q adds no metadata command: after X
+detail the result is N's row with run-local M and possibly absent durable
+metadata. A genuinely unexplained later source suffix remains a distinct D15
+neighbor. This is an existing-law composition, not a new maintainer decision,
+mandatory-read rule or universal late-journal rollback algorithm. The proposed
+known-prefix/unknown-suffix receiving histories are not yet executed.
+
+Named-detail full native v29 on frozen v27 distinguishes 33 genuine normal
+metadata REDs from 25 on-demand receiving-premise failures caused by conflating
+the fixture's setup claim with the receiver's valid claim in the same cache
+generation. Its 224 calibration baselines remain blocked. Later local binding
+repairs receive no inherited execution credit. Stronger early-X, successor,
+failure-fidelity and per-cut durable checks, the unexecuted production mutant,
+named-N branch and lifecycle qualification remain open with the sync metadata
+session owner. No allowance or metadata production change is recorded.
+
+
+The [canonical v32 named-detail native continuation](oracle-reviews/2026-12-02-metadata-ordering-instruments.md#canonical-named-detail-native-evidence-and-open-instrument-gaps-v32)
+adds exact-source bounded evidence: 1,121 selected units, 24 normal passes and
+74 genuine original-detail metadata REDs, 234 clean calibration passes, 738
+baseline-blocked calibrations and 51 entire projected repeat pairs. Its
+independent audit covers 1,387 complete raw histories, all 48 constructed
+profiles in each campaign and 8,682 direct durable cuts. Equal before/after
+manifests preserve 38 source and 338 production files. Actual X/N/current-read
+certificates, issued update intent, distinct receiver/setup claim roles and
+per-cut public/durable observations are retained. Native known-prefix and
+actual missed-clear suffix observations do not earn later-neighbor kills past
+the earlier original-detail RED. No v32 other-host, direct-replay, production
+repair or cluster-closure claim follows.
+
+Frozen-v32 source gaps ND32-01–04 remain **OPEN instrument gaps** under the sync
+metadata session owner: pre-R proof loss on later diagnostic failure,
+read-informed versus unseen suffix exclusion, raw journal/delta/interval
+binding and checkpoint attribution. The exact source reviews named in that
+record preserve the v34 structural repair account and **OPEN ND34-01** future-
+receipt masking of an earlier R mismatch. V36 source/repair verification is in
+progress; no later source receives closure or inherited v32 execution credit.
+
+The [lifecycle clarification](oracle-reviews/2026-12-02-metadata-ordering-instruments.md#lifecycle-inventory-authority-and-receiving-route-clarifications)
+also corrects two proposed inventory assumptions. Guarded abort after durable
+success but before core handoff now follows **D21 unchanged**, after the
+December 7 [backend-authority investigation](oracle-reviews/2026-12-07-guarded-cancellation-investigation.md).
+The originating delivery can be abandoned without erasing a completed cache
+write or actual peer delivery. The inventory's compulsory-fulfillment
+recommendation is retracted. Built-in schema reset providers publish
+no `collection:reset` message, so controlled reset-input coverage does not prove
+normal same-V1-runtime continuation into V2. Actual warmed stale-descriptor
+rejection without mutation of current-schema durable state, and valid newly
+resolved current-schema/new-epoch receiving, remain required on their real
+host paths. The coherent named-N branch remains unselected. The later December
+7 continuation below supplies native actual-read watermark-mutant evidence;
+other host qualification remains separate. These are evidence gaps and not
+allowances or production GREEN.
+
+The [guarded-cancellation oracle repair](oracle-reviews/2026-12-07-guarded-cancellation-oracle-repair.md)
+adds `sync-metadata-guarded-cancellation-oracle.ts`, its shared receiving
+recorder and paired native/OPFS registrations. It reuses SessionModel rather
+than adopting a guarded acceptance exception. Its 166 constructed profiles
+distinguish the local delivery, completed durable event, actual peer delivery
+and later restore, with seed/metadata/successor neighbors. Later instrument
+repairs preserve coherent asynchronous ordinary progress, bind prior receipt
+certificates to actual targets, and distinguish the public cut from its later
+diagnostic read. Two independent r13 source reviews complete without a remaining
+supported finding. Native r13 completes with 140 normal passes, 194 genuine
+REDs, 97 passing calibrations, 97 baseline-blocked calibrations and 169 complete
+repeatability passes. All 166 profiles have completed matching histories in
+both campaigns. Native and actual OPFS preflights each pass twenty checks.
+Final OPFS execution and exact replay remain in progress; these results do not
+close the metadata production gate or the cluster.
+
+The [December 7 metadata receiving continuation](oracle-reviews/2026-12-07-metadata-receiving-continuation.md)
+repairs complete-known-fact journal intervals, binds canonical facts to raw
+responses at their own cuts, and captures applied public observations before
+diagnostic I/O. Frozen named r4 has two independent source reviews, passing
+typecheck/lint, twelve-per-family checker/capture controls, and a complete
+native campaign: 24 normal passes, 74 original-detail metadata REDs, 252
+passing calibrations, 858 baseline-blocked calibrations and 51 repeatability
+passes. Both campaigns reach all 48 profiles. Actual OPFS/Electron receiving
+and final replay remain separate work.
+
+The same record establishes a native compound watermark/read mutant: all 24
+selected fixed/random units reject actual transient old metadata while their
+final original and probe cuts are correct. The unchanged and added-read-only
+variants pass; the latter skips its added original-delivery branch under the
+correct watermark. This supplies actual runtime comparison evidence, with
+full generated and other-host limits retained. A twelve-case native probe
+qualifies the proposed late-after-read journal route but does not replace its
+missing primary constructed reach. Actual schema-aware factory lifecycle
+receiving, production repair and full cluster closure remain open.
+
+December 7 receiving updates qualify the earlier entries above. Named r4 now
+completes on actual OPFS and Electron, with the same 24 normal passes, 74
+original-detail metadata REDs, 252 calibrated rejections, 858 baseline-blocked
+calibrations and 51 repeatability passes per host. Electron required a separate
+test-only result transport repair; its original decode failure supplies no
+product RED. The [transport review](oracle-reviews/2026-12-07-electron-metadata-result-transport.md)
+records the completed rerun and independent evidence audit.
+
+Guarded r13 OPFS completes with 140 normal passes, 194 semantic REDs, 97
+calibration passes, 97 blocked baselines and 169 repeatability passes. An audit
+corrected declared reach to 154/166 profiles per campaign under the original
+exact-cut predicate on both native and OPFS. The other twelve have the complete
+required deciding prefix plus a final restore triggered by wrong production
+status. The next registrar revision preserves those reached input schedules
+without weakening their semantic REDs, and enforces generated builder profiles.
+Fresh execution of that revision remains separately recorded.
+
+The coherent late-journal companion reuses SessionModel and the actual receiver.
+Its native r3 campaign passes all 185 selected units and reaches all twelve
+path/role/set-or-clear profiles in each campaign. A real production mutant that
+drops N's public metadata while completing its actual `[N,E]` receipt fails the
+final metadata comparison for both set and clear; unchanged/restored baselines
+pass. OPFS/Electron receiving and later recorder-failure corrections remain
+separate evidence until audited. Actual schema-aware Node/Browser factories
+now expose stale-schema routing and false successful receipts in generated
+histories. The shared schema oracle permits complete truthful durability or a
+named terminal refusal under the existing durability contract; it requires
+success for known-free coordinator-only requests. Host completion and corrected
+calibration labels remain pending. None of these results closes the production
+gate or the remaining claim/cleanup lineage work.
+
+The [writer-lock disposal investigation](oracle-reviews/2026-12-07-waiting-election-disposal.md)
+also exposes a missing receiving cut under reload law (e): a passive election
+disposed while waiting for its actual writer lock still reserves a durable
+term. The private native diagnostic is genuine lower-boundary RED, not generated
+primary coverage. Existing reload owner/grammar and all required host drivers
+must acquire that wait/dispose/release state before production repair.
+
+
+Later December 7 audits complete the previously pending results. Guarded r14
+native and actual OPFS each have 863 selected units, 166/166 declared profiles
+per campaign and unchanged prior statuses; the guarded review record gives the
+full sensitivity and genuine-RED breakdown. Coherent late-journal r3 passes all
+185 selected units on each of native, actual OPFS and actual Electron; r5
+closes recorder-failure findings with three ordinary controls, a complete
+native rerun and selected normal campaigns on both hosts. Its independent audit
+checks 726 raw histories. Schema r15 completes on all required current hosts;
+Electron r16 repeats its complete result through the extracted shared receiver,
+and four actual IPC r17 controls verify the unchanged conversion and preserved
+secondary diagnostics. These complete evidence entries qualify earlier pending
+language, without closing production REDs or the cluster.
+
+The primary metadata session owner still lacks composed claim/sync-run lineage
+histories: a valid retired receiver versus an expired receiver with a live peer,
+inverse setup/receiver claim authority, late old-storage results, and old work
+crossing cleanup plus same-Collection restart. Existing lower-level claim,
+follower-rotation, metadata recovery and recreation oracles cover fragments.
+Their declared exclusions grant no allowance for the missing composition.
+Actual receiver/writer/setup targets and per-sync-run views must be recorded;
+a fixed setup claim cannot authorize an expired receiver. The writer-lock
+disposal companion has since completed independent r7/r8 review on all four
+receiving routes, as recorded in
+[its versioned evidence](oracle-reviews/2026-12-07-waiting-election-disposal.md).
+Its unchanged-production REDs remain open. The metadata lineage candidate
+remains under authoring and supplies no complete receiving or closure claim.
+
+The cache lineage model/check/campaign companion is
+`sync-metadata-cache-lineage-oracle.ts`, with 152 constructed profiles
+including renewed and exact-deadline expiry and follower writes after private
+recovery or a changed-generation restart. Its
+distinct cleanup companion, `sync-metadata-cleanup-lineage-oracle.ts`, has
+twenty-four profiles for actual response/read/application holds followed by
+same-Collection restart. Both reuse SessionModel values. Each registers native
+SQLite, actual Chromium/OPFS and actual Electron receiving; these are two
+history families with six properties, not six independent value models.
+The earlier r13 and r14b campaigns completed on all three hosts, with bounded
+production comparison kills. Independent review then found a missing follower
+composition, a cleanup-token allocation assumption and an intermediate-status
+gap. The 152-profile successor passes all 1,154 selected native units. Its first
+OPFS and Electron runs exhausted their outer runner limit after normal campaign
+reach completed; those overall runs are incomplete. On December 8 both full
+receiving runs were repeated with unchanged laws, histories, budgets and runner
+inputs and a 21,600-second outer limit. Actual OPFS and actual Electron each
+passed 1,120 of 1,120 selected units, with clean normal raw records, no binding
+issue, no malformed record, and qualified reach of all 152 cache and 24 cleanup
+constructions in both campaigns. No whole-cluster closure follows. Exact-source results, ownership metadata
+and the separate gap-tool scope constraints are recorded in
+[the lineage record](oracle-reviews/2026-12-07-metadata-claim-lineage.md).
+
+The native receiver's `sqlite-peer-notices` property compares the other tab's
+rows and metadata after every action as well as after settlement. Its
+authority is decision 6, under which each accepted sync transaction applies in
+commit order, D11, and decision 23. Decision 23 retires the two D16 reach
+states it declared (run-local metadata of an absent row, and run-local
+metadata that differs from durable metadata on a present row): a metadata
+write for a missing row is refused at the call, so the peer's run-local
+metadata is its durable metadata at every cut. The histories that entered
+those states remain, and the per-action comparison still sees a lost or
+misapplied named write. The older-peer/local-keep construction places its lost
+notice after the missing-row batch's row-creating commit, because its
+`before-same-key-replacement` gap requires a later superseding write before
+recovery. All 47 selected native units pass.
+
+
+## Decision 23 migration and receiving repairs (December 9)
+
+Decision 23 (row metadata exists only with its row) retires D16 in every
+receiving owner. The owners now run on the shared session receiving grammar
+([design](designs/session-receiving-grammar/README.md)) and one host entry
+point, `sync-metadata-session-grammar-host.ts`; the three production paths are
+`sync-metadata-session-paths.ts#sessionGrammarPaths`. The retired absent-peer
+family, its runner and its module are removed; its schedules are owned by the
+missing-row batch and the shared grammar.
+
+Retargets under decision 23, with unchanged laws and the reason for each
+removed state:
+
+- Recreation (controlled, native; OPFS and Electron share the registrar):
+  the outer transaction sets metadata while its row exists, an inner delete
+  commits first, so the set lands on a missing row and is dropped; the
+  recreation must not revive it, and fresh runs restore durable metadata.
+  Both faults now revive the dropped write in the peer or in durable storage.
+- Cleanup and cache lineage: the old run's metadata write for a missing row 2
+  is removed (refused at the call). The cleanup family's exposing peer write
+  is a metadata delete of the missing row, a legal no-op that still commits
+  and exposes the gap.
+- Guarded cancellation: the `orphan-metadata` effect, a D16 state, is
+  retired with its three calibrations.
+- Coherent late-journal: the enforcement gap (no killing mutant) is closed by
+  an `equal` N and an older withheld O between M and N, delivered after the
+  journal. The journal threshold follows the gap's replay size.
+
+Production repairs, each with RED on the preceding production, GREEN after,
+and a hostile mutant of the defect that the owner rejects (native SQLite):
+
+| Owner | Defect | RED → GREEN | Mutant rejected |
+| --- | --- | --- | --- |
+| `sqlite-guarded-cancellation` | an aborted guarded delivery was handed to core once its durable write finished (D21) | 136 publication + 26 settlement → 746/746 | durable acceptance (323) |
+| `sqlite-resume.seed-continuation` | a seed-merged partial write (D17) kept a compatible source token | 8 → 521/521 | merged seed certifies (6) |
+| `node-` / `browser-schema-factory-native` | an occupied stream slot and a stale descriptor's write reported false success | 148 → 470/470 | occupied-slot success (18), no descriptor schema (10) |
+| `sqlite-reload.writer-wait.browser-node` | a disposed election reserved a durable term after its writer wait | 10 → 42/42 | no in-lock check (10) |
+| `sqlite-journal-only-n` | a journal-named metadata write did not govern a held seed's metadata | 29 → 44/44 | no named seed metadata (26) |
+| `sqlite-named-detail`, `sqlite-coherent-read` | a late named notice whose position a covering read passed was discarded | 88 → 436/436 with journal-only | discard late notice (88), response watermark (26), reads learn nothing (26), equal reads learn (14) |
+| `sqlite-coherent-late-journal` | (strengthened over correct production) | 115/115 | journal names nothing (13), journal learns no position (14) |
+
+The journal-only on-demand units also exposed a driver gap: a journal that
+crosses the cached startup was reported only as `cached-startup-journal`,
+hiding the named current-run suffix that input type preserves. The driver now
+also reports that suffix as `named-journal`.
+
+Limits and open items:
+
+- A stale schema-1 Collection's optimistic local mutation is covered by its
+  own owner (below).
+- A late named notice applies only the effects this tab has not learned at
+  or after its position; reads learn only objects they change, at the
+  snapshot's position. Reads of a key outside every active subset on the
+  on-demand path are not generated.
+- OPFS and Electron receiving for these repairs, the full integrated suites
+  and the gap check are recorded separately when they complete.
+
+Core repairs from the primary owner's random campaigns
+(`packages/db/tests/sync-metadata-session-oracle.property.test.ts`):
+
+- A committed inner transaction that applies before its enclosing open
+  insert judged its metadata set at the transaction's end; the set now
+  lands where it applies, so a set that applies before its row exists is
+  dropped (decision 23). Witness `setAppliesBeforeItsRow`.
+- A committed set that will land on a missing row fixed seed authority while
+  it waited behind a hold; it now fixes none, so a later seed supplies the
+  row's metadata. Witness `droppedSetLeavesSeedAuthority`.
+- The `nested` campaign constructs both decision-23 recreation regimes; the
+  apply-time drop and the open-transaction rebuild were each killed only by
+  witnesses before.
+
+Domain change (decision 24, maintainer decision of 2026-12-09, owner
+`sync-metadata-session.*.seed-order`): the seed-order invariance law makes no
+claim for a history where a seed's arrival changes whether a metadata set
+lands on a missing row. A seed is judged when it arrives (decision 22) and a
+set where it applies (decision 23), so arrival decides there.
+
+Reconciliation rereads (law (e), `sqlite-reload.reconciliation.*` and
+`sqlite-reload.class*`): an exact-ID reconciliation's reload notice now
+reloads only when its position is beyond what this tab has published, so an
+already-applied own result rereads nothing while a withheld peer write still
+arrives. Observation scope (maintainer approval, 2026-12-09): the zero-reread
+check applies when the reconciliation finds the commit already applied. When
+the old leader never made the commit durable, the reconciliation writes it,
+and the adapter's own row read inside that write is write work, not a reread
+that a caller can observe.
+
+The reread that #2088 added made a reconciled row show storage's shape (a
+plain object, not the class instance the source wrote). Without the reread,
+law (e) and that shape promise conflicted. Resolution (maintainer decision,
+2026-12-09): the adapter exposes `durableRowShape`, the codec round trip that
+storage applies, and an already-published reconciliation republishes its
+accepted rows in that shape without a read. The reconciliation check observes
+`sourceRowPlain` for an already-applied reconciliation; an adapter without
+`durableRowShape` keeps the reread. Limit: only the SQLite core adapter
+supplies the shape, and the observation checks the prototype of the one
+source row, not every field's codec.
+
+A stale schema-1 local-only Collection's optimistic mutation now carries its
+adapter's `schemaVersion` through `requestApplyLocalMutations`, and the writer
+refuses it against a newer schema
+(`sync-metadata-schema-local-mutation-oracle.ts`, registered for the native
+Node and Browser factories, Chromium OPFS and the Electron renderer).

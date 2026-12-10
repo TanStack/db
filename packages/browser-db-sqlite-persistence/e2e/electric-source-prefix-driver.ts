@@ -4,6 +4,7 @@
  * peer advancement and drain, durable provenance, and caller positions.
  */
 import { expect } from '@playwright/test'
+import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { makePgClient } from '../../db-collection-e2e/support/global-setup'
 import { sourceHeadViolation } from '../tests/electric-convergence-oracle'
 import { requiredBrowserObservations } from '../tests/browser-required-observations'
@@ -17,6 +18,8 @@ type SourcePrefixCell = {
   legacy: boolean
   callerCursor: `none` | `initial-offset` | `handle` | `resume` | `now`
   interrupted?: boolean
+  // Wrong-observation control: a later fallback cannot repair the first cut.
+  wrongFinalFirstRequest?: boolean
 }
 export const sourcePrefixCells: Array<SourcePrefixCell> = [true, false]
   .flatMap((present) =>
@@ -94,7 +97,11 @@ export function sourcePrefixCuts(cell: SourcePrefixCell) {
     `reopened source compared`,
     ...(cell.drain ? [] : [`cached rows visible before replacement`]),
     ...(cell.interrupted
-      ? [`interrupted recovery reset persisted`, `reset survived cleanup`]
+      ? [
+          `interrupted recovery reset persisted`,
+          `reset survived cleanup`,
+          `final recovery first request overrides the caller position`,
+        ]
       : []),
     ...(cell.callerCursor === `none`
       ? []
@@ -136,6 +143,20 @@ export async function runElectricSourcePrefix(
     { replaying: false },
   )
   reach.beginHistory()
+  let finalReopened: Page | undefined
+  const observe = async (page: Page) => {
+    const sample = await page.evaluate(() =>
+      window.__electricSourcePrefix!.observe(),
+    )
+    return cell.wrongFinalFirstRequest && page === finalReopened
+      ? {
+          ...sample,
+          requests: sample.requests.map((request, index) =>
+            index === 0 ? { ...request, offset: `now` } : request,
+          ),
+        }
+      : sample
+  }
   const token = crypto.randomUUID().replaceAll(`-`, ``).slice(0, 12)
   const table = `electric_prefix_${token}`
   const collectionId = `prefix-${token}`
@@ -148,14 +169,15 @@ export async function runElectricSourcePrefix(
   const pg = makePgClient()
   const pages: Array<Page> = []
   const diagnostics: Array<string> = []
+  const cleanupErrors: Array<unknown> = []
   const close = async (page: Page) => {
     if (page.isClosed()) return
-    diagnostics.push(
-      ...(await page.evaluate(
+    await withOracleCleanup(async () => {
+      const failures = await page.evaluate(
         () => window.__electricSourcePrefix?.cleanup() ?? [],
-      )),
-    )
-    await page.close()
+      )
+      cleanupErrors.push(...failures.map((message) => new Error(message)))
+    }, [() => page.close()])
   }
   let primary: unknown
   let connected = false
@@ -357,6 +379,7 @@ export async function runElectricSourcePrefix(
       reach.reach(`reset survived cleanup`)
     }
     const reopened = await open(callerPosition, !cell.drain)
+    finalReopened = reopened
     if (!cell.drain) {
       // No replacement response has entered the SDK. The cache can supply
       // visible rows, but the source has yet to establish Collection readiness.
@@ -365,6 +388,17 @@ export async function runElectricSourcePrefix(
           timeout: 30_000,
         })
         .toBeGreaterThan(0)
+      if (cell.interrupted) {
+        await compare(
+          `final interrupted recovery first SDK request`,
+          async () => {
+            expect((await observe(reopened)).requests[0]?.offset).toBe(`-1`)
+          },
+        )
+        reach.reach(
+          `final recovery first request overrides the caller position`,
+        )
+      }
       await compare(`cached rows before replacement`, async () => {
         expect((await observe(reopened)).status).toBe(`loading`)
         await expect
@@ -418,27 +452,31 @@ export async function runElectricSourcePrefix(
       try {
         await close(page)
       } catch (error) {
-        diagnostics.push(String(error))
+        cleanupErrors.push(error)
       }
     }
     if (connected) {
       try {
         await pg.query(`DROP TABLE IF EXISTS public.${table}`)
       } catch (error) {
-        diagnostics.push(String(error))
+        cleanupErrors.push(error)
       }
       try {
         await pg.end()
       } catch (error) {
-        diagnostics.push(String(error))
+        cleanupErrors.push(error)
       }
     }
   }
+  if (primary !== undefined && !cleanupErrors.length) throw primary
   if (primary !== undefined)
-    throw new Error(
-      `real prefix comparison failed; diagnostics=${JSON.stringify(diagnostics)}`,
+    throw new AggregateError(
+      [primary, ...cleanupErrors],
+      `Real prefix comparison failed; snapshots=${JSON.stringify(diagnostics)}`,
       { cause: primary },
     )
+  if (cleanupErrors.length)
+    throw new AggregateError(cleanupErrors, `Real prefix cleanup failed`)
   const cuts = [...reach.counts()]
     .filter(([, count]) => count > 0)
     .map(([cut]) => cut)

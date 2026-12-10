@@ -22,6 +22,15 @@ import type { InvokeFollowerTab } from './follower-rotation-receiver'
 type OpenTab = (version: number, held: boolean) => Promise<InvokeFollowerTab>
 type Observe = (state: string, value: unknown) => void
 
+const retainedCallerStates = [
+  `rotated follower received both owner notices`,
+  `native response held before wrapper delivery`,
+  `raw subscription observed a public rotation truncate`,
+  `applied revisions covered retained demand`,
+  `release leaves transport pending`,
+] as const
+const reachLaw = `native follower receiving reach`
+
 export function followerRotationReceiverOptions(
   host: `node` | `opfs`,
   withTabs: (run: (open: OpenTab) => Promise<void>) => Promise<void>,
@@ -66,121 +75,157 @@ export function followerRotationReceiverOptions(
     `a notice gap spans an update, deletion and reinsertion`,
     `a notice gap spans a deletion that remains at the source head`,
     `later source writes overtake a held SQLite journal reply`,
+    `current native source restart failure remains terminal`,
+    `obsolete native restart rejects while current acquisition is held`,
+    `obsolete native restart rejects after current rows apply`,
   ] as const
   const construction = `fresh election and both retirement mechanisms after native result receipt`
-  const reachLaw = `native follower receiving reach`
   const runInput = async (
     history: Parameters<typeof runFollowerReceiver>[1],
     observe: Observe,
   ) => {
     // Every lane gets its own database and actual transport. Preserve failed
     // comparisons from every lane, even when an earlier premise cannot finish.
-    const histories = [
-      history,
-      {
-        ...history,
-        order: [`a`, `b`] as [`a`, `b`],
-        fails: `b`,
-        newDemand: false,
-      },
-      ...([`retain`, `release`, `abort`] as const).map((failedDemand) => ({
-        ...history,
-        order: [`a`, `b`] as [`a`, `b`],
-        fails: `b` as const,
-        noticeBetween:
-          failedDemand === `release`
-            ? history.noticeBetween
-            : failedDemand === `abort` && !history.noticeBetween,
-        newDemand: false,
-        failedDemand,
-      })),
-      {
-        ...history,
-        order: [`a`, `b`] as [`a`, `b`],
-        fails: `b`,
-        noticeBetween: false,
-        newDemand: false,
-        failedDemand: `release`,
-        retainedFailure: true,
-      },
-      {
-        ...history,
-        fails: `released`,
-        retirement: `release`,
-        retiredSettlement: `resolve`,
-      },
-      {
-        ...history,
-        fails: `released`,
-        retirement: `abort`,
-        retiredSettlement: `reject`,
-      },
-      ...([`resolve`, `reject`] as const).map((retiredSettlement) => ({
-        ...history,
-        fails: `released` as const,
-        retirement: `release` as const,
-        retainedFailure: true,
-        retiredSettlement,
-        newDemand: false,
-      })),
-      {
-        ...history,
-        fails: `released`,
-        retirement: `release`,
-        retiredSettlement: `resolve`,
-        publicDemand: true,
-        newDemand: true,
-        compiledDemand: true,
-      },
-      { ...history, newDemand: true, holdApplication: true },
-      { ...history, newDemand: true, demandBeforeSourceRestart: true },
-      {
-        ...history,
-        crossingOnly: true,
-        newDemand: true,
-        publicDemand: true,
-        holdApplication: true,
-        demandBeforeSourceRestart: true,
-      },
-      {
-        ...history,
-        crossingOnly: true,
-        newDemand: true,
-        publicDemand: true,
-        demandBeforeSourceRestart: true,
-      },
-      {
-        ...history,
-        crossingOnly: true,
-        newDemand: true,
-        compiledDemand: true,
-        demandBeforeSourceRestart: true,
-      },
-      { ...history, unrotatedReceiptControl: true },
-      ...(
-        [`fresh indexing`, `rotation before binding`, `current owner`] as const
-      ).map((originalRejection) => ({
-        ...history,
-        fails: `none` as const,
-        newDemand: false,
-        noticeBetween: false,
-        originalRejection,
-      })),
-      ...([`retain`, `release`, `abort`] as const).map(
-        (crossingFailedDemand) => ({
-          ...history,
-          fails: `b` as const,
-          noticeBetween: false,
-          newDemand: true,
-          demandBeforeSourceRestart: true,
-          crossingFailedDemand,
-        }),
-      ),
-      ...([`reinsert`, `delete`, `overtaken`] as const).map((journalGap) => ({
-        ...history,
-        journalGap,
-      })),
-    ] as const
+    const histories =
+      history.receivingSchedule === `retained-a-retired-b`
+        ? [
+            {
+              ...history,
+              order: [`a`, `b`] as [`a`, `b`],
+              fails: `released` as const,
+              retirement: `release` as const,
+              retiredSettlement: `held` as const,
+              newDemand: false,
+              noticeBetween: false,
+            },
+          ]
+        : ([
+            history,
+            {
+              ...history,
+              order: [`a`, `b`] as [`a`, `b`],
+              fails: `b`,
+              newDemand: false,
+            },
+            ...([`retain`, `release`, `abort`] as const).map(
+              (failedDemand) => ({
+                ...history,
+                order: [`a`, `b`] as [`a`, `b`],
+                fails: `b` as const,
+                noticeBetween:
+                  failedDemand === `release`
+                    ? history.noticeBetween
+                    : failedDemand === `abort` && !history.noticeBetween,
+                newDemand: false,
+                failedDemand,
+              }),
+            ),
+            {
+              ...history,
+              order: [`a`, `b`] as [`a`, `b`],
+              fails: `b`,
+              noticeBetween: false,
+              newDemand: false,
+              failedDemand: `release`,
+              retainedFailure: true,
+            },
+            {
+              ...history,
+              fails: `released`,
+              retirement: `release`,
+              retiredSettlement: `resolve`,
+            },
+            {
+              ...history,
+              fails: `released`,
+              retirement: `abort`,
+              retiredSettlement: `reject`,
+            },
+            ...([`resolve`, `reject`] as const).map((retiredSettlement) => ({
+              ...history,
+              fails: `released` as const,
+              retirement: `release` as const,
+              retainedFailure: true,
+              retiredSettlement,
+              newDemand: false,
+            })),
+            {
+              ...history,
+              fails: `released`,
+              retirement: `release`,
+              retiredSettlement: `resolve`,
+              publicDemand: true,
+              newDemand: true,
+              compiledDemand: true,
+            },
+            { ...history, newDemand: true, holdApplication: true },
+            { ...history, newDemand: true, demandBeforeSourceRestart: true },
+            {
+              ...history,
+              crossingOnly: true,
+              newDemand: true,
+              publicDemand: true,
+              holdApplication: true,
+              demandBeforeSourceRestart: true,
+            },
+            {
+              ...history,
+              crossingOnly: true,
+              newDemand: true,
+              publicDemand: true,
+              demandBeforeSourceRestart: true,
+            },
+            {
+              ...history,
+              crossingOnly: true,
+              newDemand: true,
+              compiledDemand: true,
+              demandBeforeSourceRestart: true,
+            },
+            { ...history, unrotatedReceiptControl: true },
+            ...(
+              [
+                `fresh indexing`,
+                `rotation before binding`,
+                `current owner`,
+              ] as const
+            ).map((originalRejection) => ({
+              ...history,
+              fails: `none` as const,
+              newDemand: false,
+              noticeBetween: false,
+              originalRejection,
+            })),
+            ...([`retain`, `release`, `abort`] as const).map(
+              (crossingFailedDemand) => ({
+                ...history,
+                fails: `b` as const,
+                noticeBetween: false,
+                newDemand: true,
+                demandBeforeSourceRestart: true,
+                crossingFailedDemand,
+              }),
+            ),
+            ...(
+              [
+                `current`,
+                `before-current-result`,
+                `after-current-result`,
+              ] as const
+            ).map((restartFailure) => ({
+              ...history,
+              fails: `none` as const,
+              newDemand: false,
+              noticeBetween: false,
+              restartFailure,
+            })),
+            ...([`reinsert`, `delete`, `overtaken`] as const).map(
+              (journalGap) => ({
+                ...history,
+                journalGap,
+              }),
+            ),
+          ] as const)
     const failures: Array<unknown> = []
     for (const input of histories) {
       const reached = new Set<string>()
@@ -218,7 +263,7 @@ export function followerRotationReceiverOptions(
     law: {
       statement: `A fresh follower holds elected-owner notices until retained demands reacquire, applies the resulting revisions before crossing loads settle, and does not wait for retired transport. Follower notice recovery publishes source revisions in order.`,
       authority: `#2139 design items 2, 6 and 7; #2128 and the glossary's applied-settlement and abort laws; October 30 raw Collection publication decision.`,
-      limits: `Three real coordinators in one ${host} host, one SQLite database, a controlled upstream source, and immediate or optimistic-held outer Collection receipts. Callback attribution is checked for immediate receipts. No live Electric 409 emitter or arbitrary host scheduling claim.`,
+      limits: `Three real coordinators, or four for overlapping restart failure, in one ${host} host, one SQLite database, a controlled upstream source, and immediate or optimistic-held outer Collection receipts. Callback attribution is checked for immediate receipts. No live Electric 409 emitter or arbitrary host scheduling claim.`,
     },
     histories: {
       arbitrary: followerRotationReceivingHistory,
@@ -232,17 +277,6 @@ export function followerRotationReceiverOptions(
           build: (history) => ({ ...history }),
         },
       ],
-      fixed: [
-        {
-          name: `retained a after native result delivery, with retired b still pending (SIB002)`,
-          history: {
-            order: [`a`, `b`],
-            noticeBetween: false,
-            fails: `none`,
-            newDemand: false,
-          },
-        },
-      ],
     },
     resolve: (history) => ({ history }),
     model: recordedAssertionJudgment,
@@ -253,14 +287,18 @@ export function followerRotationReceiverOptions(
         observe,
         () => runInput(plan.history, observe),
       ),
-    check: (_plan, trace, judgment) => {
+    check: (plan, trace, judgment) => {
       if (judgment.kind !== `pass`) return judgment
       const seen = new Set(
         trace
           .filter(({ value }) => value === true)
           .map(({ checkpoint }) => checkpoint),
       )
-      const missing = states.filter((state) => !seen.has(state))
+      const required =
+        plan.history.receivingSchedule === `retained-a-retired-b`
+          ? retainedCallerStates
+          : states
+      const missing = required.filter((state) => !seen.has(state))
       return missing.length
         ? violation(`receiving states`, missing.join(`, `), reachLaw)
         : judgment
@@ -283,5 +321,45 @@ export function followerRotationReceiverOptions(
     // A Chromium campaign opens independent three-tab contexts for every
     // receiving history. Individual setup and apply waits retain their bounds.
     timeout: host === `opfs` ? 600_000 : 180_000,
+  }
+}
+
+// The SIB002 replay selects one receiving schedule. It is not a generated
+// full-matrix history: the strict core arbitrary has no receiving selector.
+// Keep it enumerated so all four generated histories in each campaign still
+// run the complete matrix. Both registrations use the same model, production
+// driver and check; only their history sources and required reach differ.
+// Replay the former named fixed history with the host property's `.sib002` ID.
+export function followerRotationSibReplayOptions(
+  ...args: Parameters<typeof followerRotationReceiverOptions>
+): ReturnType<typeof followerRotationReceiverOptions> {
+  return {
+    ...followerRotationReceiverOptions(...args),
+    histories: {
+      enumerated: [
+        {
+          order: [`a`, `b`],
+          noticeBetween: false,
+          fails: `none`,
+          newDemand: false,
+          receivingSchedule: `retained-a-retired-b`,
+        },
+      ],
+      states: retainedCallerStates,
+    },
+    label: () =>
+      `retained a after native result delivery, with retired b still pending (SIB002)`,
+    calibrations: [
+      {
+        name: `missing retained-caller delivery evidence`,
+        law: reachLaw,
+        history: { enumerated: 0 },
+        corrupt: (trace) =>
+          trace.filter(
+            ({ checkpoint }) =>
+              checkpoint !== `native response held before wrapper delivery`,
+          ),
+      },
+    ],
   }
 }

@@ -1,16 +1,28 @@
 import { QueryClient } from '@tanstack/query-core'
-import { IR, createCollection, createLiveQueryCollection } from '@tanstack/db'
+import {
+  IR,
+  createCollection,
+  createLiveQueryCollection,
+  createTransaction,
+} from '@tanstack/db'
 import { expect } from 'vitest'
 import { createDeferred } from '../../db/src/deferred.js'
 import {
+  checkCompletePublicSnapshotObservation,
   checkPublicSnapshotObservation,
   distinguishingPublicSnapshotHistory,
+  distinguishingQueryPublicSnapshotHistory,
+  expectedPublicSnapshot,
   publicSnapshotHistoryArbitrary,
   publicSnapshotHistoryExamples,
 } from '../../db/tests/collection-public-snapshot-oracle.js'
-import { oracleProperty } from '../../db/tests/oracle-property.js'
 import {
-  forwardAssertionJudgment,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property.js'
+import { requirePublicationReach } from '../../db/tests/collection-publication-reach-oracle.js'
+import {
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
@@ -21,6 +33,7 @@ import {
   ReplayPublicationModel,
   normalize,
 } from '../../db/tests/query/replay-publication-oracle.js'
+import type { Observation } from '../../db/tests/oracle-property.js'
 import type { PublicRow } from '../../db/tests/query/replay-publication-oracle.js'
 import type {
   PublicSnapshotCommit,
@@ -61,6 +74,8 @@ const states = [
   `held-public-snapshot-compared`,
   `successful-replay-progressed`,
   `failed-replay-progressed`,
+  `right-result-transaction-held-after-left-applied`,
+  `replay-pending-while-right-result-is-unapplied`,
 ] as const
 type ReachState = (typeof states)[number]
 type Scope = `left` | `right`
@@ -93,6 +108,11 @@ async function progress<T>(work: Promise<T>, boundary: string): Promise<T> {
 async function receiveQueryPublicSnapshot(
   history: PublicSnapshotHistory,
   record: (state: ReachState) => void = () => {},
+  options: {
+    capturedReceiptFailure?: Error
+    onCapturedReceipt?: () => void
+    holdRightApplication?: boolean
+  } = {},
 ): Promise<void> {
   const client = new QueryClient({
     defaultOptions: {
@@ -126,6 +146,12 @@ async function receiveQueryPublicSnapshot(
   const entered = new Set<Scope>()
   const bothEntered = createDeferred<void>()
   const firstCommitted = createDeferred<PublicSnapshotObservation>()
+  void firstCommitted.promise.catch(() => {})
+  const rightCommitted = createDeferred<void>()
+  const releaseMutation = createDeferred<void>()
+  let heldMutation: ReturnType<typeof createTransaction> | undefined
+  let rightResultApplied = false
+  let rightResultPending = false
   const folded = new Map<string | number, PublicSnapshotRow>()
   const errors: Array<unknown> = []
   const receipts: Array<{
@@ -133,7 +159,7 @@ async function receiveQueryPublicSnapshot(
     state: `pending` | `fulfilled` | `rejected`
   }> = []
   let replaying = false
-  let captureNextCommit = false
+  let captureNextCommit: Scope | undefined
   let operations!: Parameters<SyncConfig<PublicSnapshotRow>[`sync`]>[0]
   type AuthoredTransaction = {
     truncate?: boolean
@@ -163,7 +189,7 @@ async function receiveQueryPublicSnapshot(
       return gates[scope].promise.then((rows) => {
         // The next commit is observed only after the held provider returned.
         // Replay startup and cached-result commits cannot open this recorder.
-        if (scope === `left`) captureNextCommit = true
+        captureNextCommit = scope
         return rows
       })
     },
@@ -175,9 +201,9 @@ async function receiveQueryPublicSnapshot(
       sync: (params) => {
         const boundary: typeof params = {
           ...params,
-          begin: (options) => {
+          begin: (beginOptions) => {
             transaction = { rows: [], deleted: [] }
-            return params.begin(options)
+            return params.begin(beginOptions)
           },
           write: (message) => {
             if (transaction === undefined)
@@ -207,22 +233,41 @@ async function receiveQueryPublicSnapshot(
             committed.push(entry)
             transaction = undefined
             const capture = captureNextCommit
-            captureNextCommit = false
-            const receipt = params.commit(signal)
+            captureNextCommit = undefined
+            const originalReceipt = params.commit(signal)
+            // Diagnostic-only fault injection. The ordinary receiver forwards
+            // the exact core receipt, including its identity.
+            const receipt =
+              capture === `left` && options.capturedReceiptFailure
+                ? Promise.resolve(originalReceipt).then(() => {
+                    throw options.capturedReceiptFailure
+                  })
+                : originalReceipt
+            if (capture === `left` && options.capturedReceiptFailure)
+              options.onCapturedReceipt?.()
             const observed: (typeof receipts)[number] = {
               receipt,
               state: receipt === true ? `fulfilled` : `pending`,
             }
             receipts.push(observed)
+            if (capture === `right`) {
+              rightResultPending = receipt !== true
+              rightCommitted.resolve()
+            }
             const applied = () => {
               entry.applied = true
               observed.state = `fulfilled`
-              if (capture) firstCommitted.resolve(observe())
+              if (capture === `left`) firstCommitted.resolve(observe())
+              if (capture === `right`) {
+                rightResultApplied = true
+                rightResultPending = false
+              }
             }
             if (receipt === true) applied()
             else
-              void receipt.then(applied, () => {
+              void receipt.then(applied, (error: unknown) => {
                 observed.state = `rejected`
+                if (capture === `left`) firstCommitted.reject(error)
               })
             return receipt
           },
@@ -305,6 +350,10 @@ async function receiveQueryPublicSnapshot(
     const replayResult = Promise.resolve(replay).then(
       () => {
         completion = `fulfilled`
+        oracleAssertion(
+          `right result applied at Query replay fulfillment`,
+          () => expect(rightResultApplied).toBe(true),
+        )
       },
       (error: unknown) => {
         completion = `rejected`
@@ -336,9 +385,39 @@ async function receiveQueryPublicSnapshot(
 
     let settledRead: PublicSnapshotObservation | undefined
     const failure = new Error(`Query replacement failed`)
-    if (history.outcome === `resolve`)
+    if (options.holdRightApplication) {
+      heldMutation = createTransaction({
+        mutationFn: () => releaseMutation.promise,
+      })
+      void heldMutation.when(`settled`).catch(() => {})
+      heldMutation.mutate(() =>
+        source.update(`a`, (draft) => {
+          draft.value = 101
+        }),
+      )
+    }
+    if (history.outcome === `resolve`) {
       gates.right.resolve(selected(history.replacement, `right`))
-    else gates.right.reject(failure)
+      if (options.holdRightApplication) {
+        await progress(
+          rightCommitted.promise,
+          `right Query transaction submitted behind mutation`,
+        )
+        await flushPromises()
+        oracleAssertion(`right Query transaction is really unapplied`, () => {
+          expect(rightResultPending).toBe(true)
+          expect(rightResultApplied).toBe(false)
+        })
+        record(`right-result-transaction-held-after-left-applied`)
+        oracleAssertion(
+          `Query replay awaits the right transaction application`,
+          () => expect(completion).toBe(`unobserved`),
+        )
+        record(`replay-pending-while-right-result-is-unapplied`)
+        releaseMutation.resolve()
+        await heldMutation!.when(`settled`)
+      }
+    } else gates.right.reject(failure)
     try {
       const rejection = await progress(
         replayResult,
@@ -352,7 +431,11 @@ async function receiveQueryPublicSnapshot(
         const snapshot = observe()
         settledRead = snapshot
         oracleAssertion(`complete raw Query publication`, () =>
-          checkPublicSnapshotObservation(history, `complete`, snapshot),
+          checkCompletePublicSnapshotObservation(
+            history,
+            snapshot,
+            rightResultApplied,
+          ),
         )
       } else {
         record(`failed-replay-progressed`)
@@ -381,6 +464,7 @@ async function receiveQueryPublicSnapshot(
   } catch (error) {
     primary ??= error
   } finally {
+    releaseMutation.resolve()
     gates.left.resolve([])
     gates.right.resolve([])
     try {
@@ -432,7 +516,7 @@ oracleProperty({
       {
         name: `apply the left Query transaction with its sibling held`,
         enters: states,
-        build: distinguishingPublicSnapshotHistory,
+        build: distinguishingQueryPublicSnapshotHistory,
       },
     ],
     fixed: publicSnapshotHistoryExamples.map((history, index) => ({
@@ -453,9 +537,84 @@ oracleProperty({
             { ...plan.history, outcome },
             (state) => observe(state, true),
           )
+        await receiveQueryPublicSnapshot(
+          {
+            ...distinguishingQueryPublicSnapshotHistory(plan.history),
+            outcome: `resolve`,
+          },
+          (state) => observe(state, true),
+          { holdRightApplication: true },
+        )
       },
     ),
-  check: forwardAssertionJudgment,
+  check: (_plan, observations, judgment) =>
+    requirePublicationReach(
+      observations,
+      judgment,
+      states,
+      `raw Query applied publication`,
+    ),
+  calibrations: [
+    {
+      name: `a coherent left prefix is insufficient for successful replay`,
+      law: `raw Query applied publication`,
+      history: {
+        constructed: `apply the left Query transaction with its sibling held`,
+      },
+      driver: (
+        plan: { history: PublicSnapshotHistory },
+        observe: (checkpoint: string, value: unknown) => void,
+      ) =>
+        recordAssertionJudgment(
+          `raw Query applied publication`,
+          plan,
+          observe,
+          () => {
+            const history = distinguishingQueryPublicSnapshotHistory(
+              plan.history,
+            )
+            const commits: Array<PublicSnapshotCommit> = [
+              { truncate: true, rows: [] },
+              {
+                rows: history.replacement.filter(
+                  ({ id }) => id === `a` || id === `c`,
+                ),
+              },
+            ]
+            const rows = expectedPublicSnapshot(history, commits)
+            const observation = {
+              appliedCommits: commits,
+              reads: { toArray: rows },
+              foldedRows: rows,
+            }
+            // This is the old complete check, over the exact same corrupt trace.
+            checkPublicSnapshotObservation(history, `complete`, observation)
+            observe(
+              `old prefix-only complete check accepted a missing right receipt`,
+              true,
+            )
+            oracleAssertion(
+              `successful Query replay requires the right applied receipt`,
+              () =>
+                checkCompletePublicSnapshotObservation(
+                  history,
+                  observation,
+                  false,
+                ),
+            )
+          },
+        ),
+    },
+    ...states.map((state) => ({
+      name: `missing Query receiving cut ${state}`,
+      law: `raw Query applied publication`,
+      history: {
+        constructed: `apply the left Query transaction with its sibling held`,
+      },
+      corrupt: (observations: ReadonlyArray<Observation>) =>
+        observations.filter(({ checkpoint }) => checkpoint !== state),
+    })),
+  ],
   reached: (_plan, observations) =>
     observations
       .filter(({ value }) => value === true)
@@ -852,47 +1011,155 @@ for (const withRawSubscriber of [false, true]) {
             )
         },
       ),
-    check: forwardAssertionJudgment,
+    // ORC-015 requires these cuts on every generated output. Preserve the
+    // original semantic mismatch if it also interrupts later reach markers.
+    check: (_plan, observations, judgment) =>
+      requirePublicationReach(
+        observations,
+        judgment,
+        liveStates,
+        `compiled replay publication`,
+      ),
     reached: (_plan, observations) =>
       observations
         .filter(({ value }) => value === true)
         .map(({ checkpoint }) => checkpoint),
-    calibrations: withRawSubscriber
-      ? []
-      : [
-          {
-            name: `rejects an early compiled graph publication while the provider is held`,
-            law: `compiled replay publication`,
-            difference: `compiled Query subscriberFold`,
-            history: {
-              constructed: `apply a source replacement while the compiled replay is held`,
+    calibrations: [
+      // Every generated history owes all cuts, independently of campaign totals
+      // or the framework's separately registered constructed-history units.
+      ...liveStates.map((state) => ({
+        name: `missing compiled Query receiving cut ${state}`,
+        law: `compiled replay publication`,
+        history: {
+          constructed: `apply a source replacement while the compiled replay is held`,
+        },
+        corrupt: (observations: ReadonlyArray<Observation>) =>
+          observations.filter(({ checkpoint }) => checkpoint !== state),
+      })),
+      ...(withRawSubscriber
+        ? []
+        : [
+            {
+              name: `rejects an early compiled graph publication while the provider is held`,
+              law: `compiled replay publication`,
+              difference: `compiled Query subscriberFold`,
+              history: {
+                constructed: `apply a source replacement while the compiled replay is held`,
+              },
+              driver: (
+                plan: { history: PublicSnapshotHistory },
+                observe: (checkpoint: string, value: unknown) => void,
+              ) =>
+                recordAssertionJudgment(
+                  `compiled replay publication`,
+                  plan,
+                  observe,
+                  () => {
+                    const initial = projectPublicationRows(plan.history.initial)
+                    const changed = projectPublicationRows(
+                      plan.history.replacement,
+                    )
+                    const model = new ReplayPublicationModel(initial)
+                    model.retire(`peer`)
+                    model.start()
+                    model.accept(`applied while held`, changed)
+                    model.apply(`applied while held`)
+                    oracleAssertion(`replay held`, () =>
+                      checkQueryLiveObservation(
+                        model,
+                        { subscriberFold: changed },
+                        `replay held`,
+                      ),
+                    )
+                  },
+                ),
             },
-            driver: (plan, observe) =>
-              recordAssertionJudgment(
-                `compiled replay publication`,
-                plan,
-                observe,
-                () => {
-                  const initial = projectPublicationRows(plan.history.initial)
-                  const changed = projectPublicationRows(
-                    plan.history.replacement,
-                  )
-                  const model = new ReplayPublicationModel(initial)
-                  model.retire(`peer`)
-                  model.start()
-                  model.accept(`applied while held`, changed)
-                  model.apply(`applied while held`)
-                  oracleAssertion(`replay held`, () =>
-                    checkQueryLiveObservation(
-                      model,
-                      { subscriberFold: changed },
-                      `replay held`,
-                    ),
-                  )
-                },
-              ),
-          },
-        ],
+          ]),
+    ],
     timeout: 90_000,
   })
 }
+
+/** A rejected captured receipt must identify its own error, rather than the
+ * receiver's progress timer. This fault-injected application tests the driver
+ * diagnostics; it does not assert a provider conformance law. Leave the
+ * rejection handler unchanged until this witness records its RED.
+ */
+oracleProperty({
+  id: `query-db.collection-publication-receipt-diagnostics`,
+  law: {
+    statement: `a captured application rejection survives at the receipt checkpoint`,
+    authority: `ORC-010; the raw Query receiver's applied-receipt checkpoint.`,
+    limits: `A deliberately rejected captured left receipt with real Query startup and cleanup.`,
+  },
+  owns: [`src/query.ts`],
+  histories: {
+    enumerated: [`captured left receipt rejects`] as const,
+    states: [`captured Query receipt rejection injected`],
+  },
+  resolve: (history) => ({ history }),
+  model: () => true,
+  driver: async (_plan, observe) => {
+    const failure = new Error(`captured receipt sentinel`)
+    let reported: unknown
+    try {
+      await receiveQueryPublicSnapshot(
+        distinguishingQueryPublicSnapshotHistory(
+          publicSnapshotHistoryExamples[0]!,
+        ),
+        () => {},
+        {
+          capturedReceiptFailure: failure,
+          onCapturedReceipt: () =>
+            observe(`captured Query receipt rejection injected`, true),
+        },
+      )
+    } catch (error) {
+      reported = error
+    }
+    const contains = (error: unknown, seen = new Set<unknown>()): boolean => {
+      if (error === failure) return true
+      if (!(error instanceof Error) || seen.has(error)) return false
+      seen.add(error)
+      return (
+        (error instanceof AggregateError &&
+          error.errors.some((entry: unknown) => contains(entry, seen))) ||
+        contains(error.cause, seen)
+      )
+    }
+    observe(`captured receipt error retained`, contains(reported))
+  },
+  check: (_plan, observations, expected) =>
+    observations.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `captured receipt error retained` && value === expected,
+    )
+      ? pass
+      : violation(
+          `captured receipt rejection`,
+          `the original receipt error was replaced by progress/cleanup diagnostics`,
+          `captured receipt error fidelity`,
+        ),
+  reached: (_plan, observations) =>
+    observations
+      .filter(
+        ({ checkpoint, value }) =>
+          checkpoint === `captured Query receipt rejection injected` &&
+          value === true,
+      )
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: [
+    {
+      name: `a receipt error replaced by a timeout is rejected`,
+      law: `captured receipt error fidelity`,
+      history: { enumerated: 0 },
+      corrupt: (observations) =>
+        observations.map((observation) =>
+          observation.checkpoint === `captured receipt error retained`
+            ? { ...observation, value: false }
+            : observation,
+        ),
+    },
+  ],
+  timeout: 15_000,
+})

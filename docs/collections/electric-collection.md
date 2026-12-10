@@ -450,8 +450,9 @@ subscription can switch transports within one subscription. Its callback
 does not identify the request that supplied a delivery, so these subscriptions
 keep their existing publication behavior through fallback.
 
-A partial update to an unknown row at the established source position
-rejects the batch. The adapter stops the stream and records a reset so the
+For a resume that requires a complete baseline, or for the certified shared
+HTTP path above, a partial update to an unknown row at the established source
+position rejects the batch. The adapter stops the stream and records a reset so the
 next sync starts from a full snapshot. Before Collection readiness this
 fails the first load (`status: 'error'`). After readiness the rows stay and
 the source node shows an `error` in `collection.health` and in each live
@@ -462,8 +463,12 @@ While the Electric stream retries a failed request, the Collection stays
 health tree unchanged, so a blip does not flap it. Once five requests to the
 shape log in a row have failed, whether the client retried them or your
 `onError` returned a retry, the source node shows the outage as its
-`failureReason`, with the error of the fifth attempt; the next applied
-up-to-date clears it. Any response the client accepts, such as a
+`failureReason`, with the error of the fifth attempt. An up-to-date received
+after that report clears it when the up-to-date applies. Applying an older
+buffered up-to-date leaves any newer outage in place until a response received
+after that outage applies. This order is about receiving and applying responses,
+not their provider positions or whether the failures reuse an Error object.
+Any response the client accepts, such as a
 `must-refetch`, starts the count again. With the default backoff, five failed
 attempts take from under a second to about 15 seconds, because each retry
 waits a random part of a doubling delay. A source that keeps failing five

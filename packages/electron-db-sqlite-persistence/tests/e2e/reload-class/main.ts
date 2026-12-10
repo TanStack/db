@@ -13,55 +13,17 @@ import { BrowserWindow, app, ipcMain } from 'electron'
 import { createNodeSQLitePersistence } from '../../../../node-db-sqlite-persistence/src'
 import { exposeElectronSQLitePersistence } from '../../../src/main'
 import { inProcessSeams } from '../../../../db-sqlite-persistence-core/tests/reload-class-oracle'
+import {
+  betterSqliteSurface,
+  sqliteBinding as binding,
+} from '../better-sqlite-surface'
 import type { RecordedSql } from './sql-recording'
-import type { BetterSqlite3Database } from '../../../../node-db-sqlite-persistence/src'
 import type {
   HeldCall,
   ReloadSeams,
 } from '../../../../db-sqlite-persistence-core/tests/reload-class-oracle'
 
 export const RESULT_PREFIX = `__TANSTACK_DB_RELOAD_CLASS__:`
-
-function binding(value: unknown): string | number | bigint | null {
-  if (value == null) return null
-  if (typeof value === `boolean`) return value ? 1 : 0
-  if (
-    typeof value === `string` ||
-    typeof value === `number` ||
-    typeof value === `bigint`
-  )
-    return value
-  return String(value)
-}
-
-// The better-sqlite3 surface that BetterSqlite3SQLiteDriver uses.
-function betterSqliteSurface(
-  database: DatabaseSync,
-  record: (sql: string, params: ReadonlyArray<unknown>) => void,
-): BetterSqlite3Database {
-  return {
-    prepare: (sql: string) => {
-      const statement = database.prepare(sql)
-      return {
-        all: (...params: Array<unknown>) => {
-          record(sql, params)
-          return statement
-            .all(...params.map(binding))
-            .map((row) => ({ ...row }))
-        },
-        run: (...params: Array<unknown>) => {
-          record(sql, params)
-          return statement.run(...params.map(binding))
-        },
-      }
-    },
-    exec: (sql: string) => {
-      record(sql, [])
-      database.exec(sql)
-    },
-    close: () => database.close(),
-  } as unknown as BetterSqlite3Database
-}
 
 let window: BrowserWindow | undefined
 let recording = false
@@ -173,6 +135,11 @@ ipcMain.handle(`reload:result`, (_event, result: string) => {
   process.stdout.write(`${RESULT_PREFIX}${result}\n`)
   app.quit()
 })
+ipcMain.handle(`reload:history`, () =>
+  process.env.RELOAD_CLASS_HISTORY
+    ? (JSON.parse(process.env.RELOAD_CLASS_HISTORY) as unknown)
+    : undefined,
+)
 
 void app.whenReady().then(() => {
   window = new BrowserWindow({

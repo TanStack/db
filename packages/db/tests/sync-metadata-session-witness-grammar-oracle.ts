@@ -1,10 +1,12 @@
-// The sync metadata session's named witnesses, moved unchanged out of
+// The sync metadata session's named witnesses, moved out of
 // sync-metadata-session-oracle.property.test.ts so that its model-only witness
 // check in sync-metadata-session.test.ts can import them without importing the
 // oracle file. The oracle file replays each witness through production. It
-// registers no tests.
+// registers no tests. Row metadata needs its row (decision 23), so a witness
+// that writes metadata first writes or seeds the row it names.
 import {
   flatGrammar,
+  nestedConflictGrammar,
   nestedGrammar,
   nestedSeedGrammar,
   seedFullGrammar,
@@ -85,6 +87,9 @@ export const witnesses = {
   openOverHeld: {
     grammar: flatGrammar,
     history: [
+      a(`begin`),
+      a(`upsert`, 1, false),
+      a(`commit`),
       a(`hold`),
       a(`begin`),
       a(`rowSet`, 1),
@@ -109,6 +114,9 @@ export const witnesses = {
   commitOrderDuringHold: {
     grammar: nestedGrammar,
     history: [
+      a(`begin`),
+      a(`upsert`, 1, false),
+      a(`commit`),
       a(`hold`),
       a(`begin`),
       a(`rowSet`, 1),
@@ -124,6 +132,10 @@ export const witnesses = {
   outerContinuesAfterInnerDuringHold: {
     grammar: nestedGrammar,
     history: [
+      a(`begin`),
+      a(`upsert`, 1, false),
+      a(`upsert`, 2, false),
+      a(`commit`),
       a(`hold`),
       a(`begin`),
       a(`begin`),
@@ -162,10 +174,12 @@ export const witnesses = {
       a(`commit`),
     ] as Array<SessionAction>,
   },
-  // A seed never supersedes a source metadata write on a row the source did not write.
+  // A seed never supersedes a source metadata write on a row the source did
+  // not write. An earlier seed supplies the row the write needs.
   seedUnderMetadataOnlyWrite: {
     grammar: seedGrammar,
     history: [
+      a(`seed`, 1),
       a(`begin`),
       a(`rowSet`, 1),
       a(`commit`),
@@ -271,6 +285,9 @@ export const witnesses = {
   openTruncateHidesHeldRow: {
     grammar: flatGrammar,
     history: [
+      a(`begin`),
+      a(`upsert`, 1, false),
+      a(`commit`),
       a(`hold`),
       a(`begin`),
       a(`rowSet`, 1),
@@ -315,6 +332,105 @@ export const witnesses = {
       a(`commit`),
       a(`begin`),
       a(`reinsert`, 1, false),
+    ] as Array<SessionAction>,
+  },
+  // Row metadata needs its row (decision 23): the sync API rejects a write
+  // for a row the source never wrote, and the write records nothing.
+  missingRowMetadataRejected: {
+    grammar: flatGrammar,
+    history: [a(`begin`), a(`rowSet`, 2), a(`commit`)] as Array<SessionAction>,
+  },
+  // The enclosing write is legal at its call. The inner delete commits first,
+  // so the write lands on the missing row and writes none, and recreating the
+  // row without metadata does not revive it (decision 23).
+  metadataLandsOnMissingRow: {
+    grammar: nestedGrammar,
+    history: [
+      a(`begin`),
+      a(`upsert`, 2, false),
+      a(`commit`),
+      a(`begin`),
+      a(`rowSet`, 2),
+      a(`begin`),
+      a(`remove`, 2),
+      a(`commit`),
+      a(`commit`),
+      a(`begin`),
+      a(`upsert`, 2, false),
+      a(`commit`),
+    ] as Array<SessionAction>,
+  },
+  // The enclosing write lands on the missing row before the enclosing update
+  // recreates it in the same transaction, so it stays dropped (decision 23).
+  metadataDroppedBeforeRecreation: {
+    grammar: nestedGrammar,
+    history: [
+      a(`begin`),
+      a(`upsert`, 2, false),
+      a(`commit`),
+      a(`begin`),
+      a(`rowSet`, 2),
+      a(`upsert`, 2, false),
+      a(`begin`),
+      a(`remove`, 2),
+      a(`commit`),
+      a(`commit`),
+    ] as Array<SessionAction>,
+  },
+  // A transaction begun inside an open update writes metadata that the open
+  // update makes legal. It commits beneath that update, after the inner
+  // delete, so it lands on the missing row; the update's later commit
+  // recreates the row without reviving it (decision 23).
+  committedWriteDroppedBeforeRecreation: {
+    grammar: nestedGrammar,
+    history: [
+      a(`begin`),
+      a(`upsert`, 2, false),
+      a(`commit`),
+      a(`begin`),
+      a(`upsert`, 2, false),
+      a(`begin`),
+      a(`remove`, 2),
+      a(`commit`),
+      a(`begin`),
+      a(`rowSet`, 2),
+      a(`commit`),
+      a(`commit`),
+    ] as Array<SessionAction>,
+  },
+  // An inner transaction's set is legal at its call, through the enclosing
+  // open upsert, but the inner transaction applies first, before row 1
+  // exists; its own later upsert then creates the row. The set lands on a
+  // missing row and never happened (decision 23).
+  setAppliesBeforeItsRow: {
+    grammar: nestedConflictGrammar,
+    history: [
+      a(`begin`),
+      a(`upsert`, 1, false),
+      a(`begin`),
+      a(`rowSet`, 1),
+      a(`upsert`, 1, false),
+      a(`commit`),
+    ] as Array<SessionAction>,
+  },
+  // A committed inner set that will land on a missing row fixes no authority,
+  // so a seed that arrives while it waits behind a hold still supplies the
+  // row's metadata once the enclosing transaction aborts (decision 23).
+  droppedSetLeavesSeedAuthority: {
+    grammar: nestedSeedGrammar,
+    history: [
+      { type: `begin` },
+      { type: `insertOverSeed`, key: 1, metadata: false },
+      { type: `conflictingInsert`, key: 1, metadata: false },
+      { type: `seed`, key: 2, narrow: false, bare: true },
+      { type: `collectionDelete`, key: `cursor` },
+      { type: `upsert`, key: 1, metadata: false },
+      { type: `begin` },
+      { type: `rowSet`, key: 1 },
+      { type: `hold` },
+      { type: `commit` },
+      { type: `seed`, key: 1, narrow: false, bare: true },
+      { type: `seed`, key: 1, narrow: false, bare: false },
     ] as Array<SessionAction>,
   },
 } satisfies Record<

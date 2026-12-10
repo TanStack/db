@@ -1,0 +1,93 @@
+{
+  "reviewedHead": "6f2474d795c86ec32683cdb9e3b0bdb03d5a05cf",
+  "reviewedAtUTC": "2026-12-01T20:24:26.532123+00:00",
+  "status": "instrument-reviewed; known I02 production RED; no production GREEN or closure",
+  "sources": {
+    "packages/db-sqlite-persistence-core/tests/follower-rotation-oracle.ts": {
+      "reviewedCurrent": "49932281f6fa4067d70098a66752b3935a915b807634aeb634a8da0e2b2361d8",
+      "v111": "0ee9f799ec01e3a0596afb82ee05abc145f1eb5cbd1f7927a0e8e5ef479edd95"
+    },
+    "packages/db-sqlite-persistence-core/tests/persisted-oracle.test.ts": {
+      "reviewedCurrent": "ba1baee62471fb6cb791e8a598b9abfc2a1b886a2cccde22dabd99dd4d0f0640",
+      "v111": "56d5db1ef99a6b5287f9ecb1197e8d0f8875644338ce63bc43e618d9c8636370"
+    },
+    "packages/db-sqlite-persistence-core/tests/follower-rotation-support.ts": {
+      "reviewedCurrent": "31dee4292d549905a4e414836d90272c795524583be6efecbbaf553f56dcb03e",
+      "v111": "31dee4292d549905a4e414836d90272c795524583be6efecbbaf553f56dcb03e"
+    },
+    "packages/db-sqlite-persistence-core/tests/follower-review-calibration.test.ts": {
+      "reviewedCurrent": "68829b02afef8d85e7ca637e0b2d6b00aadd1521cfa6aef34e7dd32f7e00c0b6",
+      "v111": "68829b02afef8d85e7ca637e0b2d6b00aadd1521cfa6aef34e7dd32f7e00c0b6"
+    },
+    "packages/db-sqlite-persistence-core/tests/persisted-support.ts": {
+      "reviewedCurrent": "1dc2bc3130881657b3fa2af5b9e9ff41711b8196ea753bd68b7ea597a77ce894",
+      "v111": "1dc2bc3130881657b3fa2af5b9e9ff41711b8196ea753bd68b7ea597a77ce894"
+    },
+    "packages/browser-db-sqlite-persistence/tests/follower-rotation-receiver.ts": {
+      "reviewedCurrent": "86c9961f74a707d3584e4cd2b6b05d1509f9407dbe3f0882e51403e7dd25a2cb",
+      "v111": "86c9961f74a707d3584e4cd2b6b05d1509f9407dbe3f0882e51403e7dd25a2cb"
+    },
+    "packages/browser-db-sqlite-persistence/tests/follower-rotation-receiving-oracle.ts": {
+      "reviewedCurrent": "680198774f3fc42acafbf5dc9d44b0f634b0be8ca9a29c2744b9d6931c908ac8",
+      "v111": "680198774f3fc42acafbf5dc9d44b0f634b0be8ca9a29c2744b9d6931c908ac8"
+    },
+    "packages/browser-db-sqlite-persistence/tests/follower-rotation-support.ts": {
+      "reviewedCurrent": "8e19eeda58043352ff63d0935ea7262d5419c8b31016f2aa69a77ff079ce7ccb",
+      "v111": "8e19eeda58043352ff63d0935ea7262d5419c8b31016f2aa69a77ff079ce7ccb"
+    },
+    "packages/browser-db-sqlite-persistence/tests/follower-request-checkpoint-calibration.test.ts": {
+      "reviewedCurrent": "66bcc1dd9bb8a2469efe6e70173171c555a09ec3bc59a4eacd9749c15816ef17",
+      "v111": "66bcc1dd9bb8a2469efe6e70173171c555a09ec3bc59a4eacd9749c15816ef17"
+    },
+    "packages/browser-db-sqlite-persistence/tests/follower-rotation-node-oracle.test.ts": {
+      "reviewedCurrent": "df949bcf33ee74b74c6f5619e59822beecf2e2d1b5a0ae01a2dbb037025ebb47",
+      "v111": "df949bcf33ee74b74c6f5619e59822beecf2e2d1b5a0ae01a2dbb037025ebb47"
+    },
+    "packages/browser-db-sqlite-persistence/tests/follower-rotation-opfs-oracle.test.ts": {
+      "reviewedCurrent": "66a8b2ca2915bc727f4361a14f8104b6653c08eb67aa06c57584ccb286a8a8cc",
+      "v111": "66a8b2ca2915bc727f4361a14f8104b6653c08eb67aa06c57584ccb286a8a8cc"
+    },
+    "packages/browser-db-sqlite-persistence/tests/follower-rotation-node-host.ts": {
+      "reviewedCurrent": "d89c691ae5b6761f29820c4afc58b4e76edaec43d0006450f34edc69e2857cf5",
+      "v111": "d89c691ae5b6761f29820c4afc58b4e76edaec43d0006450f34edc69e2857cf5"
+    },
+    "packages/db/tests/property-registry/sqlite.ts": {
+      "reviewedCurrent": "340ef34b33f3139e3ef270b658a48c0b7e60fd05f2b3e8641d52adb766c60927",
+      "v111": "340ef34b33f3139e3ef270b658a48c0b7e60fd05f2b3e8641d52adb766c60927"
+    }
+  },
+  "changedSinceV111": [
+    "packages/db-sqlite-persistence-core/tests/follower-rotation-oracle.ts",
+    "packages/db-sqlite-persistence-core/tests/persisted-oracle.test.ts"
+  ],
+  "sourceDelta": "Only type/local comments, law/limits and two enum display names; semantic histories and machinery unchanged.",
+  "v111ArchiveSha256": "df6d5a72c592bfebd13e6c41bb529a7d5d06f6e56213be8004b69ad4f6e49c39",
+  "nativeEvidenceFreezeSha256": "d47cd619b78b7685c7f1860209a193c881b564a807641330ee7e2847d0627bee",
+  "logHashes": {
+    "prep-review-follower-grammar-enumerated-node-normal.log": "c9158dfbd45b13e7765c0c2c1b5a00c8da7f6aa48c0c60bb9f7e14d2f73d294d",
+    "prep-review-follower-grammar-enumerated-opfs-normal.log": "04b1185d8a82ec6202ea96067eebbd302d365efe65c77a3689a9be4521813c2d",
+    "prep-review-follower-grammar-enumerated-post-node-replay.log": "d495bbf7b48d495d1f1771347d071cdc816fdf4bf245aa28b69f7d7589e00824",
+    "prep-review-follower-grammar-enumerated-post-opfs-replay.log": "c2470d9638a4c71aaca2e861f8ae86af3e19f79132ea7b6aa56f2ba9397819a8",
+    "prep-review-follower-grammar-enumerated-post-sib-node.log": "b1426a10c2150bc14b3eb67324b2b25ec8c0cf3fb4d390eca9af01b1bfc5bfd3",
+    "prep-review-follower-grammar-enumerated-post-sib-opfs.log": "66df64de87fb1cca778ea297ae2925809a2cf6dd979aff4118c0a94f1a9a8da0",
+    "prep-review-follower-grammar-enumerated-post-calibration.log": "9d8d4c12a1a0e8bd3c617c4004aeb5a8ebab95eb5a237204ec588798373e23c8",
+    "prep-review-follower-current-core-controls.log": "ec1f1bf74c04f494a13b1a714a228577c3f55441b6c9900ddac65f9933a6bf07",
+    "prep-review-follower-current-receiver-controls.log": "569e30b353085589413829525ece268e9bd58ddf5a2a0d60b5ce8a59f1ce9477"
+  },
+  "independentReviews": {
+    "fresh-review-follower.md": "5eec6eeef4d8ef397fc23fc7bc773533ea4e46e03338298de81c0fbfabc2163e",
+    "fresh-review-follower-followup.md": "d1e3f58dd7975f160b984cd430b1967f31965d6264fd86b27ada06c91a8301ea"
+  },
+  "unchangedProduction": {
+    "count": 338,
+    "matches": true,
+    "baselineSha256": "4a7a5d9fab3fce882c9346a9f601922da1b89aae2b26244dcec08ac03e6e341f"
+  },
+  "limits": [
+    "No new runtime execution for prose-only delta.",
+    "Failed main campaigns do not establish completed35-state reach minima.",
+    "Blocked clean-base calibrations are not kills.",
+    "Fresh-only coordinator-invocation count idea is conditional and unexecuted; no new numerical law or allowance.",
+    "Final exact-source integration remains pending."
+  ]
+}

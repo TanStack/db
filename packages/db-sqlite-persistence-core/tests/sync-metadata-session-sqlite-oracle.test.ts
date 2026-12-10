@@ -166,16 +166,30 @@ const pathsFor = (notice: NativePeerInput[`notice`]) => {
     return productionPaths.filter(({ fullRows }) => !fullRows)
   return productionPaths
 }
+// Each sync transaction is independent and applies in commit order (decision
+// 6), and a named peer notice is a source write in the receiving run (D11).
+// After each action the driver waits for every correlated notice on both
+// coordinators and drains them, so each committed transaction has applied at
+// that checkpoint. The peer law is therefore compared after every action as
+// well as after settlement. The peer's sync run can read that metadata through
+// `metadata.row.get` at any time, and a later write to the same key can hide a
+// loss from a settlement-only comparison. Under decision 23 metadata lives
+// with its row: a delete clears it and a write for a missing row is refused,
+// so the peer's run-local metadata is its durable metadata at every cut, and
+// the per-action comparison sees any lost or misapplied named write.
 const statesFor = (notice: NativePeerInput[`notice`]) =>
-  pathsFor(notice).flatMap(({ name }) =>
-    leaderRoles.map((leader) => `${name}: ${noticeCase(notice, leader)}`),
-  )
+  pathsFor(notice)
+    .map(({ name }) =>
+      leaderRoles.map((leader) => `${name}: ${noticeCase(notice, leader)}`),
+    )
+    .flat()
+const declaredStates = new Set(peerNoticeKinds.flatMap(statesFor))
 oracleProperty({
   id: `sync-metadata-session.sqlite-peer-notices`,
   law: {
-    statement: `A real peer's full row, partial update, metadata or delete remains a named source write on delivery or journal recovery. A reload preserves the shared session's unknown-write rules, including for a cached write from before the current run.`,
-    authority: `Session decisions D9, D11, D15, D16 and D18 and the two-coordinator receiving path requested by #2272.`,
-    limits: `Two real Browser coordinators sharing Node SQLite, with partial, full and on-demand peer production paths. Crosses immediate application, a core hold, one or two dropped notices followed by journal recovery, and recovery across the startup row version on the on-demand path.`,
+    statement: `A real peer's full row, partial update, metadata or delete remains a named source write on delivery or journal recovery. A reload preserves the shared session's unknown-write rules, including for a cached write from before the current run. The other tab's sync run shows committed rows and their metadata after every action and after settlement; a metadata write for a missing row is refused, so none survives its row.`,
+    authority: `Session decisions 6 (independent sync transactions that apply in commit order), D9, D11, D15, D18 and 23, and the two-coordinator receiving path requested by #2272. The driver waits for each correlated notice on both coordinators before the per-action peer comparison.`,
+    limits: `Two real Browser coordinators sharing Node SQLite, with partial, full and on-demand peer production paths. Crosses immediate application, a core hold, one or two dropped notices followed by journal recovery, and recovery across the startup row version on the on-demand path. Each per-action checkpoint follows delivery of each correlated notice to both coordinators and a quiesced drain; reads during a delivery or a peer-local reload are not observed. The file's other properties compare the peer after settlement only.`,
   },
   owns: [
     `src/broadcast-coordinator.ts`,
@@ -186,7 +200,7 @@ oracleProperty({
     arbitrary: nativePeerInput,
     fixedSeeds: [2272],
     runs: 8,
-    states: peerNoticeKinds.flatMap(statesFor),
+    states: [...declaredStates],
     constructed: peerNoticeKinds.map((notice) => ({
       name: `real peer ${notice} with a live neighboring row`,
       enters: statesFor(notice),
@@ -195,9 +209,10 @@ oracleProperty({
   },
   resolve: ({ notice, key: selectedKey, hold, keepsValue, metadataWrites }) => {
     if (notice === `delete gap without a held row`) {
-      // Row 2 is absent when this run sets its metadata. A peer inserts and
-      // deletes row 2 while both notices are lost. The receiver never held
-      // the row, but the recovered delete still clears its local metadata.
+      // Row 2 is absent when this run sets its metadata, so the source
+      // refuses each write (decision 23). A peer then inserts and deletes
+      // row 2 while both notices are lost; the receiver never held the row,
+      // and recovery leaves it with neither the row nor metadata.
       const actions: Array<SessionAction> = [
         { type: `begin` },
         ...Array.from({ length: metadataWrites }, (): SessionAction => ({
@@ -219,17 +234,22 @@ oracleProperty({
       // A later local delete and set supersede this lost metadata notice,
       // including when the local commit prompts recovery. The next keeping
       // update recreates the row without making the local metadata durable.
+      // The batch first creates row 1 with a metadata-free commit; the older
+      // notice follows it, because a commit that only keeps metadata would
+      // expose the gap before any write supersedes the key.
       const { history } = missingRowMetadataBatch(metadataWrites)[0]!
+      const created = history.findIndex(({ type }) => type === `commit`) + 1
       const actions: Array<SessionAction> =
         notice === `older peer metadata before a local keep`
           ? [
+              ...history.slice(0, created),
               {
                 type: `peer`,
                 key: 1,
                 notice: `metadata`,
                 gap: `before-same-key-replacement`,
               },
-              ...history,
+              ...history.slice(created),
             ]
           : [
               ...history,
@@ -297,9 +317,11 @@ oracleProperty({
         actions: actions.length,
       })),
     ),
+  // The shared runner compares the peer replica with the model after every
+  // action, as well as after settlement.
   driver: async ({ notice, actions }, observe) => {
     for (const productionPath of pathsFor(notice))
-      for (const leader of leaderRoles)
+      for (const leader of leaderRoles) {
         await observeSessionRun(
           observe,
           {
@@ -309,36 +331,39 @@ oracleProperty({
           },
           actions,
           () =>
-            runSessionHistory(productionPath, actions, () =>
-              createSQLiteDriver(productionPath, leader),
-            ),
-          isCachedStartup(notice)
-            ? (result) =>
-                result.recoveryInputs.some(
-                  (input) => input.journalIncludesCachedStartup,
-                )
-                  ? [startupJournalState]
-                  : []
-            : undefined,
+            runSessionHistory(productionPath, actions, async () => ({
+              ...(await createSQLiteDriver(productionPath, leader)),
+              peerReplicaCheckpoint: `each-step` as const,
+            })),
+          (result) => [
+            ...(isCachedStartup(notice) &&
+            result.recoveryInputs.some(
+              (input) => input.journalIncludesCachedStartup,
+            )
+              ? [startupJournalState]
+              : []),
+          ],
         )
+      }
   },
+  // Every run of a construction must enter the states its notice names,
+  // including runs that generated histories build from it.
   check: ({ notice }, observations, owed) => {
     const verdict = checkSessionRuns(observations, owed)
-    if (verdict.kind === `violation` || !isCachedStartup(notice)) return verdict
-    const missingJournal = completedSessionRuns(observations).find(
-      ({ facts }) => !facts?.includes(startupJournalState),
-    )
-    return missingJournal
-      ? violation(`run`, missingJournal.name, startupJournalState)
-      : verdict
+    if (verdict.kind === `violation`) return verdict
+    const required = isCachedStartup(notice) ? [startupJournalState] : []
+    for (const run of completedSessionRuns(observations)) {
+      const missing = required.find((state) => !run.facts?.includes(state))
+      if (missing) return violation(`run`, run.name, missing)
+    }
+    return verdict
   },
-  reached: (_plan, observations) =>
-    completedSessionRuns(observations)
-      .filter(
-        ({ facts }) =>
-          facts === undefined || facts.includes(startupJournalState),
-      )
-      .map(({ path, name }) => `${path}: ${name}`),
+  reached: ({ notice }, observations) =>
+    completedSessionRuns(observations).flatMap(({ path, name, facts }) => [
+      ...(!isCachedStartup(notice) || facts?.includes(startupJournalState)
+        ? [`${path}: ${name}`]
+        : []),
+    ]),
   calibrations: [
     ...sessionRunCalibrations().map((calibration) => ({
       ...calibration,

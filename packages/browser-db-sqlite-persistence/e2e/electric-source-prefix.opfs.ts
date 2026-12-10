@@ -11,6 +11,10 @@ import {
   persistedCollectionOptions,
 } from '../src/index'
 import { recordSourcePublications } from '../tests/electric-convergence-oracle'
+import {
+  releaseHeldElectricResponses,
+  takeCompletingElectricResponse,
+} from './electric-held-responses'
 import type { ElectricCollectionConfig } from '../../electric-db-collection/src/electric'
 
 type Offset = NonNullable<
@@ -171,6 +175,16 @@ const options = persistedCollectionOptions({
           return params.begin(...args)
         },
         write: (...args) => {
+          // A receiving calibration can omit one authored write while the
+          // real SDK still delivers its completion and stream evidence.
+          const omitLabel = parameters.get(`omitLabel`)
+          const change = args[0]
+          if (
+            omitLabel !== null &&
+            `value` in change &&
+            change.value.label === omitLabel
+          )
+            return
           openWrites++
           return params.write(...args)
         },
@@ -235,7 +249,7 @@ const probe = {
   releaseFetch: () => releaseFetch?.(),
   releaseAndContinue: () => {
     hold = false
-    for (const entry of pending.splice(0)) entry.release()
+    releaseHeldElectricResponses(pending)
   },
   drainMembership: async (present: boolean) => {
     const matched = collection.utils.awaitMatch(
@@ -265,9 +279,7 @@ const probe = {
     )
   },
   releaseInvalidUpdate: async () => {
-    const held = pending.shift()
-    if (!held?.complete || held.changes.length === 0)
-      throw new Error(`expected a completing response at the fault position`)
+    const held = takeCompletingElectricResponse(pending, true)
     const waitForRejectedBatch = () =>
       Promise.all(
         [
@@ -293,8 +305,7 @@ const probe = {
     expected: string | { id: string; operation: `delete` },
     recoverFrom?: { handle: string; offset: string },
   ) => {
-    const held = pending.shift()
-    if (!held?.complete) throw new Error(`expected one complete held callback`)
+    const held = takeCompletingElectricResponse(pending)
     const matched = collection.utils.awaitMatch(
       (message) =>
         `key` in message &&
@@ -453,7 +464,7 @@ const probe = {
     stopHealth?.()
     releaseFetch?.()
     const cleanup = collection.cleanup()
-    for (const entry of pending.splice(0)) entry.release()
+    releaseHeldElectricResponses(pending)
     const failures: Array<string> = []
     for (const action of [
       () => cleanup,

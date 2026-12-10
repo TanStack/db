@@ -246,6 +246,11 @@ describe(`persistedCollectionOptions`, () => {
       })
 
       remoteBegin?.()
+      // Row metadata needs its row (decision 23).
+      remoteWrite?.({
+        type: `insert`,
+        value: { id: `shared`, title: `shared` },
+      })
       sourceParams.metadata!.row.set(`shared`, { owner: `aborted` })
       abortedReceipt = Promise.resolve(remoteCommit?.(aborted.signal)).then(
         () => undefined,
@@ -1196,6 +1201,11 @@ describe(`persistedCollectionOptions`, () => {
       )
 
       sourceParams.begin()
+      // Row metadata needs its row (decision 23).
+      sourceParams.write({
+        type: `insert`,
+        value: { id: `shared`, title: `shared` },
+      })
       sourceParams.metadata!.row.set(`shared`, { owner: `aborted` })
       abortedReceipt = Promise.resolve(
         sourceParams.commit(aborted.signal),

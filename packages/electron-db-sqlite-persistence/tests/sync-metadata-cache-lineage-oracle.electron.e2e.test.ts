@@ -1,0 +1,56 @@
+/** Actual renderer/main/SQLite receiving for the shared lineage judgment. */
+import { afterAll, beforeAll } from 'vitest'
+import { registerMetadataCacheLineage } from '../../db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-campaign-oracle'
+import { createMetadataElectronFixture } from './sync-metadata-electron-fixture'
+import { receiveElectronScenario } from './atomic-subset-reload-electron-driver'
+import type { MetadataLineageResult } from '../../db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-driver'
+import type { MetadataDiagnosticError } from '../../db/tests/sync-metadata-diagnostics'
+
+let fixture:
+  Awaited<ReturnType<typeof createMetadataElectronFixture>> | undefined
+beforeAll(async () => {
+  fixture = await createMetadataElectronFixture({
+    fixtureName: `sync-metadata-cache-lineage`,
+  })
+}, 120_000)
+afterAll(() => fixture?.close())
+registerMetadataCacheLineage({
+  property: `sync-metadata-session.electron-cache-lineage`,
+  owns: [
+    `src/renderer.ts`,
+    `src/main.ts`,
+    `src/electron-coordinator.ts`,
+    `../db-sqlite-persistence-core/src/persisted.ts`,
+    `../db-sqlite-persistence-core/src/sqlite-core-adapter.ts`,
+    `../db-sqlite-persistence-core/src/broadcast-coordinator.ts`,
+  ],
+  receive: async (history) => {
+    if (!fixture) throw new Error(`lineage Electron fixture did not start`)
+    const result = await receiveElectronScenario<{
+      lineage?: MetadataLineageResult
+      boundaryDiagnostics: Array<MetadataDiagnosticError>
+      mainDiagnostics: Array<MetadataDiagnosticError>
+      cleanupErrors: Array<string>
+    }>(history, fixture.output)
+    if (!result.lineage)
+      throw new Error(
+        `Electron cache-lineage receiver failed before recording`,
+        { cause: result },
+      )
+    return {
+      ...result.lineage,
+      diagnostics: [
+        ...result.lineage.diagnostics,
+        ...result.boundaryDiagnostics.map((error) => ({
+          checkpoint: `renderer boundary`,
+          error,
+        })),
+      ],
+      cleanupErrors: [
+        ...result.lineage.cleanupErrors,
+        ...result.mainDiagnostics,
+        ...result.cleanupErrors.map((message) => ({ name: `Error`, message })),
+      ],
+    }
+  },
+})

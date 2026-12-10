@@ -93,6 +93,8 @@ describe(`sync metadata session boundaries`, () => {
         sync: (actions) => {
           sync = actions
           actions.begin()
+          // Row metadata needs its row (decision 23).
+          actions.write({ type: `insert`, value: { id: 1, v: 1 } })
           actions.metadata!.row.set(1, { m: 1 })
           actions.metadata!.collection.set(`cursor`, 1)
           actions.commit()
@@ -195,9 +197,9 @@ describe(`sync metadata session oracle`, () => {
     expect(held.collection.cursor).toEqual({ s: 2 })
     expect(held.base[1]).toBe(absentMarker)
     // Wrong answer: the open transaction hides every held write.
-    const open = await at(`openOverHeld`, 5)
-    expect(open.rowMetadata[1]).toEqual({ s: 2 })
-    expect(open.prefixList).toEqual([[`gc:a`, { s: 3 }]])
+    const open = await at(`openOverHeld`, 8)
+    expect(open.rowMetadata[1]).toEqual({ s: 5 })
+    expect(open.prefixList).toEqual([[`gc:a`, { s: 6 }]])
     // Wrong answer under closed nesting: the outer abort undoes the inner
     // commit, and its receipt waits for the outer commit.
     const innerCommitted = await at(`outerAbortKeepsInnerCommit`, 3)
@@ -210,20 +212,20 @@ describe(`sync metadata session oracle`, () => {
     expect(outerAborted.base[1]).toEqual(insertedRow)
     // Wrong answers: issue order (the inner write wins), and on 30175be48 a
     // held inner commit read over the open outer write and applied after it.
-    expect((await at(`commitOrderDuringHold`, 4)).rowMetadata[1]).toEqual({
-      s: 4,
+    expect((await at(`commitOrderDuringHold`, 7)).rowMetadata[1]).toEqual({
+      s: 7,
     })
-    expect((await at(`commitOrderDuringHold`, 5)).rowMetadata[1]).toEqual({
-      s: 2,
+    expect((await at(`commitOrderDuringHold`, 8)).rowMetadata[1]).toEqual({
+      s: 5,
     })
-    const released = await at(`commitOrderDuringHold`, 7)
-    expect(released.rowMetadata[1]).toEqual({ s: 2 })
-    expect(released.receipts).toEqual([`applied`, `applied`])
+    const released = await at(`commitOrderDuringHold`, 10)
+    expect(released.rowMetadata[1]).toEqual({ s: 5 })
+    expect(released.receipts).toEqual([`applied`, `applied`, `applied`])
     // Wrong answer on 30175be48: the outer transaction cannot write after an
     // inner one commits during a hold.
-    const continued = await at(`outerContinuesAfterInnerDuringHold`, 6)
-    expect(continued.rowMetadata).toEqual({ 1: { s: 3 }, 2: { s: 5 } })
-    expect(continued.receipts).toEqual([`pending`, `pending`])
+    const continued = await at(`outerContinuesAfterInnerDuringHold`, 10)
+    expect(continued.rowMetadata).toEqual({ 1: { s: 7 }, 2: { s: 9 } })
+    expect(continued.receipts).toEqual([`applied`, `pending`, `pending`])
     // Wrong answer under closed nesting: the inner truncate waits for the
     // outer commit.
     const innerTruncated = await at(`innerTruncateAppliesAtItsCommit`, 7)
@@ -242,9 +244,9 @@ describe(`sync metadata session oracle`, () => {
     expect(reinserted.base[1]).toEqual({ id: 1, v: { s: 2 } })
     expect(reinserted.receipts).toEqual([`applied`])
     // Wrong answer: the seed's metadata replaces the source's metadata write.
-    const seeded = await at(`seedUnderMetadataOnlyWrite`, 3)
-    expect(seeded.rowMetadata[1]).toEqual({ s: 1 })
-    expect(seeded.base[1]).toEqual({ id: 1, v: { s: 3 }, seeded: { s: 3 } })
+    const seeded = await at(`seedUnderMetadataOnlyWrite`, 4)
+    expect(seeded.rowMetadata[1]).toEqual({ s: 2 })
+    expect(seeded.base[1]).toEqual({ id: 1, v: { s: 4 }, seeded: { s: 4 } })
     // Wrong answer on 30175be48: the open insert becomes an update over the
     // late seed, so the seed's metadata and other field survive it.
     const underOpen = await at(`seedUnderOpenInsert`, 2)
@@ -259,7 +261,37 @@ describe(`sync metadata session oracle`, () => {
     // Wrong answer on 30175be48: core counts it as an equal re-insert.
     const equalInsert = await at(`equalInsertOverSeed`, 2)
     expect(equalInsert.rowMetadata[1]).toBe(absentMarker)
-    const truncated = await at(`openTruncateHidesHeldRow`, 5)
+    // Wrong answer before decision 23: the rejected write sets the metadata.
+    const rejected = await at(`missingRowMetadataRejected`, 2)
+    expect(rejected.rowMetadata[2]).toBe(absentMarker)
+    expect(rejected.receipts).toEqual([`applied`])
+    // While the enclosing write stays open over the committed delete, row 2
+    // is missing, so its metadata reads as absent.
+    const landed = await at(`metadataLandsOnMissingRow`, 7)
+    expect(landed.rowMetadata[2]).toBe(absentMarker)
+    // Wrong answer under decision 16: the dropped write survives the
+    // recreation as run-only metadata.
+    const recreated = await at(`metadataLandsOnMissingRow`, 11)
+    expect(recreated.base[2]).toEqual({ id: 2, v: { s: 10 } })
+    expect(recreated.rowMetadata[2]).toBe(absentMarker)
+    // Wrong answer that judges only the row after the transaction: the
+    // write survives because the same transaction recreates the row.
+    const droppedBefore = await at(`metadataDroppedBeforeRecreation`, 9)
+    expect(droppedBefore.base[2]).toEqual({ id: 2, v: { s: 5 } })
+    expect(droppedBefore.rowMetadata[2]).toBe(absentMarker)
+    // While both are open, the enclosing update makes the row exist for the
+    // source, so the inner write is legal and reads back. Its commit orders
+    // it beneath that update, after the delete, so it then reads as absent.
+    const committedOpen = await at(`committedWriteDroppedBeforeRecreation`, 9)
+    expect(committedOpen.rowMetadata[2]).toEqual({ s: 9 })
+    const committedInner = await at(`committedWriteDroppedBeforeRecreation`, 10)
+    expect(committedInner.rowMetadata[2]).toBe(absentMarker)
+    // Wrong answer that judges only open transactions: the committed write
+    // applied while the row was missing and the recreation revives it.
+    const committedAfter = await at(`committedWriteDroppedBeforeRecreation`, 11)
+    expect(committedAfter.base[2]).toEqual({ id: 2, v: { s: 4 } })
+    expect(committedAfter.rowMetadata[2]).toBe(absentMarker)
+    const truncated = await at(`openTruncateHidesHeldRow`, 8)
     expect(truncated.rowMetadata[1]).toBe(absentMarker)
     const deleted = await at(`openDeleteHidesHeldListEntry`, 5)
     expect(deleted.list).toEqual([])

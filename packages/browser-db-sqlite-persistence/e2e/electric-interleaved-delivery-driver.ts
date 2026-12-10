@@ -5,6 +5,7 @@
  * older callback while a peer establishes the durable head.
  */
 import { expect } from '@playwright/test'
+import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { makePgClient } from '../../db-collection-e2e/support/global-setup'
 import {
   sourceHeadViolation,
@@ -37,7 +38,12 @@ export async function runInterleavedElectricPublication(
   context: BrowserContext,
   pageUrl: string,
   providerUrl: string,
-  history: { schedule: InterleavedElectricSchedule; tag?: string },
+  history: {
+    schedule: InterleavedElectricSchedule
+    tag?: string
+    // Wrong-observation control for a recovery that starts but never applies.
+    missingLaggingRecovery?: boolean
+  },
   compare: <T>(checkpoint: string, judge: () => T) => T = (
     _checkpoint,
     judge,
@@ -51,6 +57,7 @@ export async function runInterleavedElectricPublication(
   const pg = makePgClient()
   const pages: Array<Page> = []
   const diagnostics: Array<unknown> = []
+  const cleanupErrors: Array<unknown> = []
   const heldSnapshot = schedule.startsWith(`held initial snapshot`)
   const invalid =
     schedule === `invalid partial update at the established position`
@@ -115,15 +122,12 @@ export async function runInterleavedElectricPublication(
   }
   const close = async (page: Page) => {
     if (page.isClosed()) return
-    try {
-      diagnostics.push(
-        ...(await page.evaluate(
-          () => window.__electricSourcePrefix?.cleanup() ?? [],
-        )),
+    await withOracleCleanup(async () => {
+      const failures = await page.evaluate(
+        () => window.__electricSourcePrefix?.cleanup() ?? [],
       )
-    } finally {
-      await page.close()
-    }
+      cleanupErrors.push(...failures.map((message) => new Error(message)))
+    }, [() => page.close()])
   }
   const pendingChanges = async (page: Page) => {
     await expect
@@ -638,8 +642,9 @@ export async function runInterleavedElectricPublication(
         expect((await observe(b)).pendingOffsets[0]).toBe(olderOffset)
         reach.reach(`older HTTP response held across fast application`)
         const laggingAtHead =
+          !history.missingLaggingRecovery &&
           sourcePublicationViolation([head], [(await observe(b)).baseRows]) ===
-          undefined
+            undefined
         const releaseError = await b
           .evaluate(
             ({ label, recoverFrom }) =>
@@ -659,7 +664,58 @@ export async function runInterleavedElectricPublication(
             () => undefined,
             (error: unknown) => String(error),
           )
-        const lagging = await observe(b)
+        // Request entry is not recovery application. Let the real provider's
+        // replacement reach B before comparing this still-live receiver.
+        if (schedule !== `split stale`) await call(b, `releaseAndContinue`)
+        await expect
+          .poll(
+            async () => {
+              const state = await observe(b)
+              return sourceHeadViolation(head, {
+                durableRows: state.durableRows,
+                tabs: [{ ...state, rows: state.baseRows }],
+              })
+            },
+            { timeout: 30_000 },
+          )
+          .toBeUndefined()
+          .catch(() => undefined)
+        const observedLagging = await observe(b)
+        const lagging = history.missingLaggingRecovery
+          ? {
+              ...observedLagging,
+              baseRows: [],
+              error: `replacement did not apply`,
+            }
+          : observedLagging
+        compare(`lagging source applied recovery before close`, () => {
+          expect(
+            sourceHeadViolation(head, {
+              durableRows: lagging.durableRows,
+              tabs: [{ ...lagging, rows: lagging.baseRows }],
+            }),
+          ).toBeUndefined()
+          expect(lagging.sourceErrors).toEqual([])
+          expect(
+            sourcePublicationViolation([head], [lagging.subscriberRows ?? []]),
+          ).toBeUndefined()
+          // A cold tab owes monotonic publication after it first exposes the
+          // established head. Its earlier never-established rows are outside
+          // that comparison, while its final fold is always judged above.
+          const establishedAt = laggingAtHead
+            ? 0
+            : lagging.publications.findIndex(
+                ({ exposed }) =>
+                  sourcePublicationViolation([head], [exposed]) === undefined,
+              )
+          if (establishedAt >= 0)
+            expect(
+              sourceSubscriberViolation(
+                [head],
+                lagging.publications.slice(establishedAt),
+              ),
+            ).toBeUndefined()
+        })
         await close(b)
         const surviving = await observe(a)
         const difference = sourcePublicationViolation(
@@ -744,28 +800,32 @@ export async function runInterleavedElectricPublication(
       try {
         await close(page)
       } catch (error) {
-        diagnostics.push(error)
+        cleanupErrors.push(error)
       }
     }
     try {
       await pg.query(`DROP TABLE IF EXISTS public.${table}`)
     } catch (error) {
-      diagnostics.push(error)
+      cleanupErrors.push(error)
     }
     try {
       await pg.end()
     } catch (error) {
-      diagnostics.push(error)
+      cleanupErrors.push(error)
     }
   }
-  if (failure && !diagnostics.length) throw failure.error
+  if (failure && !cleanupErrors.length && !diagnostics.length)
+    throw failure.error
   if (failure)
-    throw Object.assign(
-      new Error(
-        `${String(failure.error)}\nCleanup: ${diagnostics.map(String).join(`\n`)}`,
-        { cause: failure.error },
-      ),
-      { cleanupErrors: diagnostics },
+    throw new AggregateError(
+      [failure.error, ...diagnostics, ...cleanupErrors],
+      `Electric publication and teardown failed`,
+      { cause: failure.error },
+    )
+  if (cleanupErrors.length)
+    throw new AggregateError(
+      cleanupErrors,
+      `Electric publication cleanup failed`,
     )
   expect(diagnostics).toEqual([])
   return [...reach.counts()].map(([state]) => state)

@@ -3,9 +3,12 @@
  * same SDK schedule reaches both native Node and Chromium OPFS. The subset's
  * row and load settlement demonstrate demand completion independently of the
  * durable reset marker, which survives until live up-to-date.
+ * Completing that log supplies no deletion of the applied demanded row. Its
+ * final public and durable result therefore contains both authored inserts.
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import type { Observation as OracleObservation } from '../../db/tests/oracle-property'
 import type {
   ElectricResetDelivery,
   recordElectricResetDelivery,
@@ -22,7 +25,7 @@ export function registerElectricResetDelivery(
     id: setup.id,
     owns: setup.owns,
     law: {
-      statement: `A successful subset does not finish an ordinary Electric log reset. A reopen before live up-to-date uses a fresh log. Live up-to-date permits a complete continuation.`,
+      statement: `A successful subset does not finish an ordinary Electric log reset. A reopen before live up-to-date uses a fresh log. Live up-to-date retains the replacement and applied subset rows and permits a complete continuation.`,
       authority: `Electric collection cleanup and resume safety, and the documented distinction between subset and source completion.`,
       limits: `Installed SDK with authored HTTP replies and real ${setup.host}; one managed on-demand Collection, no optimizer or SDK changes.`,
     },
@@ -40,7 +43,15 @@ export function registerElectricResetDelivery(
         build: (history: ElectricResetDelivery) => ({ ...history, next }),
       })),
     },
-    model: (history) => ({ id: 2, name: history.name }),
+    model: (history) => ({
+      id: 2,
+      name: history.name,
+      replacement: { id: 1, name: history.name },
+      completedRows: [
+        { id: 1, name: history.name },
+        { id: 2, name: history.name },
+      ],
+    }),
     driver: async (history, observe) =>
       observe(`reset and subset delivery`, await run(history)),
     reached: (history, trace) => {
@@ -81,22 +92,108 @@ export function registerElectricResetDelivery(
             result.restartedAt.handle !== null
       )
         return fail(`completion or interrupted reopen`, JSON.stringify(result))
+      if (
+        history.next === `complete` &&
+        !result.completedSourceCompletion?.some((event) =>
+          `writes` in event ? event.writes > 0 : true,
+        )
+      )
+        return fail(
+          `live completion application`,
+          `the completed response has no original source application evidence`,
+        )
+      const sorted = (rows: typeof result.completedRows) =>
+        rows?.map(({ id, name }) => ({ id, name })).sort((a, b) => a.id - b.id)
+      if (
+        history.next === `complete` &&
+        (JSON.stringify(sorted(result.completedRows)) !==
+          JSON.stringify(expected.completedRows) ||
+          JSON.stringify(sorted(result.completedPublicRows)) !==
+            JSON.stringify(expected.completedRows))
+      )
+        return fail(
+          `source and subset rows at live completion`,
+          JSON.stringify(result),
+        )
       if (result.cleanupErrors.length)
         return fail(`cleanup`, result.cleanupErrors.join(`\n`))
       return pass
     },
-    calibrations: cuts.map((next) => ({
-      name: `missing replacement log evidence for ${next}`,
-      law: `Electric log reset completion`,
-      history: { constructed: next },
-      corrupt: (trace) =>
-        trace.map((entry) => ({
-          ...entry,
-          value: {
-            ...(entry.value as Observation),
-            replacementRequested: false,
-          },
+    calibrations: [
+      ...cuts.map((next) => ({
+        name: `missing replacement log evidence for ${next}`,
+        law: `Electric log reset completion`,
+        history: { constructed: next },
+        corrupt: (trace: ReadonlyArray<OracleObservation>) =>
+          trace.map((entry) => ({
+            ...entry,
+            value: {
+              ...(entry.value as Observation),
+              replacementRequested: false,
+            },
+          })),
+      })),
+      // Both authored inserts remain after the completed log. Corrupt each
+      // receiving projection independently while retaining earlier subset rows.
+      ...([`omitted`, `changed`] as const).map((mutation) => ({
+        name: `replacement log row is ${mutation} at live completion`,
+        law: `Electric log reset completion`,
+        history: { constructed: `complete` },
+        corrupt: (trace: ReadonlyArray<OracleObservation>) =>
+          trace.map((entry) => {
+            const value = entry.value as Observation
+            return {
+              ...entry,
+              value: {
+                ...value,
+                completedRows: value.completedRows?.flatMap((row) =>
+                  row.id !== 1
+                    ? [row]
+                    : mutation === `omitted`
+                      ? []
+                      : [{ ...row, name: `${row.name}:corrupted` }],
+                ),
+              },
+            }
+          }),
+      })),
+      ...([`completedRows`, `completedPublicRows`] as const).flatMap((field) =>
+        ([`omitted`, `changed`] as const).map((mutation) => ({
+          name: `applied subset row is ${mutation} in ${field} at live completion`,
+          law: `Electric log reset completion`,
+          history: { constructed: `complete` },
+          corrupt: (trace: ReadonlyArray<OracleObservation>) =>
+            trace.map((entry) => {
+              const value = entry.value as Observation
+              return {
+                ...entry,
+                value: {
+                  ...value,
+                  [field]: value[field]?.flatMap((row) =>
+                    row.id !== 2
+                      ? [row]
+                      : mutation === `omitted`
+                        ? []
+                        : [{ ...row, name: `${row.name}:corrupted` }],
+                  ),
+                },
+              }
+            }),
         })),
-    })),
+      ),
+      {
+        name: `live completion has only an empty reservation receipt`,
+        law: `Electric log reset completion`,
+        history: { constructed: `complete` },
+        corrupt: (trace) =>
+          trace.map((entry) => ({
+            ...entry,
+            value: {
+              ...(entry.value as Observation),
+              completedSourceCompletion: [{ event: `applied`, writes: 0 }],
+            },
+          })),
+      },
+    ],
   })
 }

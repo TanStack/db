@@ -112,6 +112,7 @@ const config = defineConfig({
       enabled: true,
       include: [`tests/**/*.test.ts`, `tests/**/*.test-d.ts`],
       exclude: [
+        `tests/electric-source-delivery-sdk-oracle.test.ts`,
         `tests/follower-rotation-node-oracle.test.ts`,
         ...adapterBrowserTests,
         `**/node_modules/**`,

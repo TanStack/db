@@ -259,21 +259,25 @@ describe(`Replay publication storage`, () => {
         [`delete`, 1, 1],
         [`delete`, 2, 1],
       ])
-      expect(batches.slice(1).flat().sort()).toEqual([
-        [`insert`, 1, 2],
-        [`insert`, 2, 2],
+      // Each load authored one source transaction. Acquisition order may
+      // vary, but merging the two callbacks would erase an applied boundary.
+      const byFirstKey = (left: Batch, right: Batch) =>
+        Number(left[0]?.[1]) - Number(right[0]?.[1])
+      expect(batches.slice(1).sort(byFirstKey)).toEqual([
+        [[`insert`, 1, 2]],
+        [[`insert`, 2, 2]],
       ])
       // The query peer keeps its last complete result behind its own barrier.
       expect(peerLive.get(2)?.version).toBe(1)
       // The demand-free peer saw the truncate deletes and the reloads.
-      expect(peerBatches.flat().sort()).toEqual(
-        [
-          [`delete`, 1, 1],
-          [`delete`, 2, 1],
-          [`insert`, 1, 2],
-          [`insert`, 2, 2],
-        ].sort(),
-      )
+      expect(peerBatches[0]).toEqual([
+        [`delete`, 1, 1],
+        [`delete`, 2, 1],
+      ])
+      expect(peerBatches.slice(1).sort(byFirstKey)).toEqual([
+        [[`insert`, 1, 2]],
+        [[`insert`, 2, 2]],
+      ])
 
       // A request made during replay still has its own applied transaction.
       sub.requestSnapshot({ where: eq(idRef(), 3), optimizedOnly: false })

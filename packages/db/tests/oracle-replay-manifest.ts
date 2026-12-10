@@ -19,6 +19,201 @@ const ownerGroups: ReadonlyArray<
   readonly [string, string, string] | readonly [string, string, string, string]
 > = [
   [
+    `db/tests/collection-subscription-replay-oracle.property.test.ts`,
+    `subscription-replay`,
+    `signed-zero transaction-partition`,
+  ],
+  [
+    `db/tests/collection-subscription-lifecycle-publication-oracle.property.test.ts`,
+    `subscription-lifecycle`,
+    `publication-abort-authority`,
+  ],
+  [
+    `db/tests/collection-subscription-lifecycle-history-oracle.property.test.ts`,
+    `subscription-lifecycle`,
+    `diagnostic-fidelity`,
+  ],
+  [
+    `query-db-collection/tests/collection-publication-query-oracle.test.ts`,
+    `query-db`,
+    `collection-publication-receipt-diagnostics`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/collection-public-snapshot-persisted-oracle.test.ts`,
+    `persistence`,
+    `raw-replay-diagnostic-fidelity`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sqlite-resume-snapshot-oracle.test.ts`,
+    `sqlite-resume`,
+    `subset-selection source-prefix-authority guarded-source-slot seed-continuation`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-delayed-notice-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-delayed-notice sqlite-delayed-notice-informed-recovery sqlite-delayed-notice-unwritten-prefix sqlite-delayed-notice-dropped-row sqlite-coherent-late-journal`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-coherent-read-grammar-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-coherent-read`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-journal-only-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-journal-only-n`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-named-detail-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-named-detail`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-schema-factory-oracle.test.ts`,
+    `sync-metadata-session`,
+    `node-schema-factory browser-schema-factory-native`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-schema-local-mutation-oracle.test.ts`,
+    `sync-metadata-session`,
+    `node-schema-local-mutation browser-schema-local-mutation-native`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-guarded-order-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-guarded-order`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-guarded-cancellation-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-guarded-cancellation`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-cache-lineage`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-cleanup-lineage-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-cleanup-lineage`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/sync-metadata-cleanup-lineage-oracle.browser.test.ts`,
+    `sync-metadata-session`,
+    `opfs-cleanup-lineage`,
+  ],
+  [
+    `electron-db-sqlite-persistence/tests/sync-metadata-cleanup-lineage-oracle.electron.e2e.test.ts`,
+    `sync-metadata-session`,
+    `electron-cleanup-lineage`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/sync-metadata-cache-lineage-oracle.browser.test.ts`,
+    `sync-metadata-session`,
+    `opfs-cache-lineage`,
+  ],
+  [
+    `electron-db-sqlite-persistence/tests/sync-metadata-cache-lineage-oracle.electron.e2e.test.ts`,
+    `sync-metadata-session`,
+    `electron-cache-lineage`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-peer-truncate-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-peer-source-truncate`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-overlap-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-overlap`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-recreation-oracle.test.ts`,
+    `sync-metadata-session`,
+    `controlled-recreation sqlite-recreation`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/sync-metadata-session-oracle.browser.test.ts`,
+    `sync-metadata-session`,
+    `opfs-overlap opfs-delayed-notice opfs-delayed-notice-informed-recovery opfs-delayed-notice-unwritten-prefix opfs-delayed-notice-dropped-row opfs-coherent-read opfs-named-detail opfs-peer-source-truncate opfs-guarded-order opfs-guarded-cancellation opfs-coherent-late-journal`,
+  ],
+  [
+    `electron-db-sqlite-persistence/tests/sync-metadata-session-oracle.electron.e2e.test.ts`,
+    `sync-metadata-session`,
+    `electron-overlap electron-delayed-notice electron-delayed-notice-informed-recovery electron-delayed-notice-unwritten-prefix electron-delayed-notice-dropped-row electron-coherent-read electron-named-detail electron-peer-source-truncate electron-coherent-late-journal`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/sync-metadata-recreation-oracle.browser.test.ts`,
+    `sync-metadata-session`,
+    `opfs-recreation`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/sync-metadata-schema-factory-oracle.browser.test.ts`,
+    `sync-metadata-session`,
+    `opfs-schema-factory`,
+  ],
+  [
+    `electron-db-sqlite-persistence/tests/sync-metadata-schema-factory-oracle.electron.e2e.test.ts`,
+    `sync-metadata-session`,
+    `electron-schema-factory`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/sync-metadata-schema-local-mutation-oracle.browser.test.ts`,
+    `sync-metadata-session`,
+    `opfs-schema-local-mutation`,
+  ],
+  [
+    `electron-db-sqlite-persistence/tests/sync-metadata-schema-local-mutation-oracle.electron.e2e.test.ts`,
+    `sync-metadata-session`,
+    `electron-schema-local-mutation`,
+  ],
+  [
+    `electron-db-sqlite-persistence/tests/sync-metadata-recreation-oracle.electron.e2e.test.ts`,
+    `sync-metadata-session`,
+    `electron-recreation`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
+    `persistence`,
+    `persisted-read-failure-teardown follower-restart-failure`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/scoped-recovery-peer-publication-oracle.test.ts`,
+    `persistence`,
+    `scoped-recovery-scan-barrier-probe`,
+  ],
+  [
+    `browser-db-sqlite-persistence/tests/multi-tab-electric-oracle.test.ts`,
+    `browser`,
+    `electric-guarded-admission electric-causal-outage`,
+  ],
+  [
+    `browser-db-sqlite-persistence/tests/electric-source-delivery-sdk-oracle.test.ts`,
+    `browser`,
+    `electric-guarded-admission-sdk electric-causal-outage-sdk`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/electric-source-delivery-sdk-oracle.browser.test.ts`,
+    `browser`,
+    `electric-guarded-admission-sdk.opfs electric-causal-outage-sdk.opfs`,
+  ],
+  [
+    `browser-db-sqlite-persistence/tests/electric-resume-authority-sdk-oracle.test.ts`,
+    `browser`,
+    `electric-seed-continuation-sdk electric-prefix-authority-sdk`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/electric-resume-authority-sdk-oracle.browser.test.ts`,
+    `browser`,
+    `electric-seed-continuation-sdk.opfs electric-prefix-authority-sdk.opfs`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/electric-resume-authority-sdk-oracle.browser.test.ts`,
+    `sqlite-resume`,
+    `guarded-source-slot.opfs`,
+  ],
+  [
     `browser-db-sqlite-persistence/tests/host-quiescence-oracle.test.ts`,
     `browser`,
     `host-quiescence`,
@@ -1582,6 +1777,26 @@ const ownerGroups: ReadonlyArray<
     `class`,
   ],
   [
+    `browser-db-sqlite-persistence/tests/reload-class-oracle.test.ts`,
+    `sqlite-reload`,
+    `reconciliation.browser-node writer-wait.browser-node`,
+  ],
+  [
+    `electron-db-sqlite-persistence/tests/reload-class-oracle.test.ts`,
+    `sqlite-reload`,
+    `reconciliation.electron-node writer-wait.electron-node`,
+  ],
+  [
+    `electron-db-sqlite-persistence/tests/reload-class-oracle.electron.e2e.test.ts`,
+    `sqlite-reload`,
+    `reconciliation.electron-app writer-wait.electron-app`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/reload-reconciliation-oracle.browser.test.ts`,
+    `sqlite-reload`,
+    `reconciliation.chromium-opfs writer-wait.chromium-opfs`,
+  ],
+  [
     `browser-db-sqlite-persistence/tests/electric-source-delivery-sdk-oracle.test.ts`,
     `browser`,
     `electric-source-delivery-sdk electric-reset-delivery-sdk`,
@@ -2520,6 +2735,11 @@ const reseededProperties = new Set<string>()
 // Keep their literal registry names here; the owner groups still supply their
 // receiving files and any shared source module.
 const enumeratedProperties = new Set([
+  `subscription-lifecycle.diagnostic-fidelity`,
+  `query-db.collection-publication-receipt-diagnostics`,
+  `persistence.raw-replay-diagnostic-fidelity`,
+  `persistence.persisted-read-failure-teardown`,
+  `persistence.scoped-recovery-scan-barrier-probe`,
   `browser.electric-source-prefix.postgres-opfs`,
   `evaluators.cold-public-ir`,
   `sqlite-persistence.cold-received-predicate`,
@@ -2711,6 +2931,7 @@ function directReplayTestName(property: string): string | undefined {
     property === `sqlite-persistence.source-fifo-order.node-sqlite` ||
     property === `sqlite-persistence.source-fifo-order.chromium-opfs` ||
     property === `sqlite-resume.row-projection.chromium-opfs` ||
+    property === `sqlite-resume.guarded-source-slot.opfs` ||
     property.startsWith(`adapter.powersync-direct.`) ||
     property.startsWith(`adapter.convex.eager-`) ||
     property.startsWith(`adapter.convex.initial-receipt.`) ||
@@ -2874,6 +3095,10 @@ const outsideReplayConfigs = new Map([
  */
 const ownerReplayConfigs = new Map([
   [
+    `packages/browser-db-sqlite-persistence/e2e/opfs-request-order-oracle.browser.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
+  ],
+  [
     `packages/browser-db-sqlite-persistence/e2e/electric-covered-delivery-oracle.browser.test.ts`,
     `vitest.electric-oracles.config.ts`,
   ],
@@ -2888,6 +3113,50 @@ const ownerReplayConfigs = new Map([
   [
     `packages/browser-db-sqlite-persistence/e2e/electric-source-delivery-sdk-oracle.browser.test.ts`,
     `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/e2e/electric-resume-authority-sdk-oracle.browser.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/e2e/sync-metadata-session-oracle.browser.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/electron-db-sqlite-persistence/tests/sync-metadata-session-oracle.electron.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/e2e/sync-metadata-recreation-oracle.browser.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/e2e/sync-metadata-schema-factory-oracle.browser.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/e2e/sync-metadata-cache-lineage-oracle.browser.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/e2e/sync-metadata-cleanup-lineage-oracle.browser.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/electron-db-sqlite-persistence/tests/sync-metadata-schema-factory-oracle.electron.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
+  ],
+  [
+    `packages/electron-db-sqlite-persistence/tests/sync-metadata-cache-lineage-oracle.electron.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
+  ],
+  [
+    `packages/electron-db-sqlite-persistence/tests/sync-metadata-cleanup-lineage-oracle.electron.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
+  ],
+  [
+    `packages/electron-db-sqlite-persistence/tests/sync-metadata-recreation-oracle.electron.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
   ],
   [
     `packages/rxdb-db-collection/tests/mutation-source-batch-oracle.browser.test.ts`,
@@ -3003,6 +3272,10 @@ const ownerReplayConfigs = new Map([
   ],
   [
     `packages/browser-db-sqlite-persistence/e2e/atomic-subset-reload-oracle.browser.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/e2e/reload-reconciliation-oracle.browser.test.ts`,
     `vitest.adapter-oracles.config.ts`,
   ],
   [

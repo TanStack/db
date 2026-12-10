@@ -29,11 +29,13 @@ export type RotatedReacquisitionHistory = {
   fails: `none` | `a` | `b` | `both` | `released`
   // A new demand, c, loads while the reacquisitions are in flight.
   newDemand?: boolean
+  // Receiver-only replay selection; generated histories retain the full matrix.
+  receivingSchedule?: `retained-a-retired-b`
   // c may already own a request in the fresh generation when restart returns.
   demandBeforeSourceRestart?: boolean
   // How rotation starts: the source asks for scoped recovery after both
-  // demands loaded, or both demands' first reads are in flight when the
-  // cache claim is found lost.
+  // demands loaded, or both callers request their first loads while one
+  // old-generation adapter read is held before claim loss.
   trigger?: `source` | `claim-lost-during-reads` | `initial-transport-held`
   // Error representation does not establish whether the caller retired demand.
   // Existing histories retain their default errors and replay coordinates.
@@ -47,6 +49,9 @@ export type RotatedReacquisitionHistory = {
   retiredNewDemand?: boolean
   oldResultDuringRestart?: `resolve` | `reject`
   oldRejectionDuringIndex?: boolean
+  // The restart hook's promise is a different authority boundary from an old
+  // coordinator result. A superseded hook cannot terminalize its replacement.
+  restartFailure?: `current` | `before-current-result` | `after-current-result`
   // Two scoped recoveries overlap before the first dispatches reacquisition.
   // The hold is at an adapter boundary, never a private mutex reservation.
   overlappingRotation?: {
@@ -176,6 +181,65 @@ export function followerApplicationCoverage(
     ),
   )
 }
+// Only the selected source heads are owed at these deferred receipt cuts.
+// Earlier accepted commits can publish together at a newer source head; they
+// need not expose their older values separately. Required tokens come from
+// authored source revisions, never from choosing a token for an observed row.
+export function followerHeadApplicationViolations(
+  source: ReadonlyArray<FollowerSourceRevision>,
+  applications: ReadonlyArray<FollowerPublicApplication>,
+  requiredRevisions: ReadonlyArray<string>,
+): Array<string> {
+  const violations: Array<string> = []
+  for (const token of requiredRevisions) {
+    const revision = source.find((entry) => entry.token === token)
+    if (!revision) {
+      violations.push(
+        `instrument: required token ${token} has no authored revision`,
+      )
+      continue
+    }
+    const head = source
+      .filter(
+        (entry) =>
+          entry.storageId === revision.storageId &&
+          entry.group === revision.group,
+      )
+      .at(-1)
+    if (head?.token !== token) {
+      violations.push(
+        `instrument: required token ${token} is not its source head`,
+      )
+      continue
+    }
+    const key = `${revision.group}-row`
+    const credited = applications.filter(
+      (application) =>
+        application.outcome === `visible` &&
+        application.revisions[key] === token,
+    )
+    if (credited.length === 0)
+      violations.push(
+        `${token}: required source head has no visible application`,
+      )
+    for (const application of credited) {
+      if (application.storageId !== revision.storageId)
+        violations.push(`${token}: receipt names another cache generation`)
+      if (!application.observation)
+        violations.push(
+          `${token}: instrument: applied receipt has no row observation`,
+        )
+      else if (
+        application.observation.rows[revision.group] !== revision.version
+      )
+        violations.push(
+          `${token}: applied ${revision.group} expected ${revision.version}, received ${application.observation.rows[revision.group]}`,
+        )
+    }
+  }
+  return violations
+}
+
 export const expectedReacquisition = (
   history: RotatedReacquisitionHistory,
   settled:
@@ -318,7 +382,10 @@ export function followerPublicationViolations(
     }
     for (const group of [`a`, `b`, `c`] as const) {
       const actual = event.observation.rows[group]
-      if (event.kind === `applied` && event.subscriberRows[group] !== actual)
+      if (
+        (event.kind === `change` || event.kind === `applied`) &&
+        event.subscriberRows[group] !== actual
+      )
         violations.push(
           `${index}: ${group} subscriber fold: expected ${actual}, received ${event.subscriberRows[group]}`,
         )

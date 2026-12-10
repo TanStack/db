@@ -1,5 +1,6 @@
 /** Real receiving history for exact covered partial updates after a peer delete. */
 import { expect } from '@playwright/test'
+import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { makePgClient } from '../../db-collection-e2e/support/global-setup'
 import { requiredBrowserObservations } from '../tests/browser-required-observations'
 import { sourceHeadViolation } from '../tests/electric-convergence-oracle'
@@ -20,7 +21,12 @@ export type PeerDeletionSchedule = (typeof peerDeletionSchedules)[number]
 export async function runElectricCoveredDeletion(
   context: BrowserContext,
   pageUrl: string,
-  history: { schedule: PeerDeletionSchedule; tag?: string },
+  history: {
+    schedule: PeerDeletionSchedule
+    tag?: string
+    // Wrong-subject control: the lagging adapter omits its ordinary patch.
+    omitOrdinaryUpdate?: boolean
+  },
   compare: <T>(checkpoint: string, judge: () => T) => T = (
     _checkpoint,
     judge,
@@ -36,7 +42,9 @@ export async function runElectricCoveredDeletion(
     [
       `real persisted resume requested`,
       `same-row partial SDK update held`,
-      `peer applied the same update endpoint`,
+      peerDeletesFirst
+        ? `peer applied the same update endpoint`
+        : `lagging source applied the partial update while the peer response was held`,
       peerDeletesFirst
         ? `peer deletion applied before SDK update delivery`
         : `SDK update applied before peer deletion`,
@@ -56,15 +64,16 @@ export async function runElectricCoveredDeletion(
   const pg = makePgClient()
   const pages: Array<Page> = []
   const diagnostics: Array<unknown> = []
+  const cleanupErrors: Array<unknown> = []
   let primary: { error: unknown } | undefined
   const close = async (page: Page) => {
     if (page.isClosed()) return
-    diagnostics.push(
-      ...(await page.evaluate(
+    await withOracleCleanup(async () => {
+      const failures = await page.evaluate(
         () => window.__electricSourcePrefix?.cleanup() ?? [],
-      )),
-    )
-    await page.close()
+      )
+      cleanupErrors.push(...failures.map((message) => new Error(message)))
+    }, [() => page.close()])
   }
   await pg.connect()
   try {
@@ -78,7 +87,12 @@ export async function runElectricCoveredDeletion(
       const page = await context.newPage()
       pages.push(page)
       page.on(`pageerror`, (error) => diagnostics.push(error))
-      await page.goto(`${url}&holdInitial=${hold}`)
+      await page.goto(
+        `${url}&${new URLSearchParams({
+          holdInitial: String(hold),
+          ...(hold && history.omitOrdinaryUpdate ? { omitLabel: updated } : {}),
+        })}`,
+      )
       await page.waitForFunction(
         () =>
           window.__electricSourcePrefix || window.__electricSourcePrefixFailure,
@@ -120,33 +134,37 @@ export async function runElectricCoveredDeletion(
       .poll(async () => (await observe(b)).status, { timeout: 30_000 })
       .toBe(`ready`)
 
-    const waitForChange = async () => {
+    const waitForChange = async (page: Page = b) => {
       await expect
         .poll(
           async () => {
-            const state = await observe(b)
+            const state = await observe(page)
             if (state.pending[0] === 0)
-              await b.evaluate(() =>
+              await page.evaluate(() =>
                 window.__electricSourcePrefix!.releaseOne(),
               )
-            return (await observe(b)).pendingChanges[0]?.[0]
+            return (await observe(page)).pendingChanges[0]?.[0]
           },
           { timeout: 30_000 },
         )
         .toBeDefined()
-      return (await observe(b)).pendingChanges[0]![0]!
+      return (await observe(page)).pendingChanges[0]![0]!
     }
+    // B must apply the ordinary patch before A can supply its matching row.
+    if (!peerDeletesFirst)
+      await a.evaluate(() => window.__electricSourcePrefix!.arm())
     await pg.query(
       `UPDATE public.${table} SET label = $1 WHERE id = 'target'`,
       [updated],
     )
-    await expect
-      .poll(
-        async () =>
-          (await observe(a)).rows.find(({ id }) => id === `target`)?.label,
-        { timeout: 30_000 },
-      )
-      .toBe(updated)
+    if (peerDeletesFirst)
+      await expect
+        .poll(
+          async () =>
+            (await observe(a)).rows.find(({ id }) => id === `target`)?.label,
+          { timeout: 30_000 },
+        )
+        .toBe(updated)
     expect(await waitForChange()).toEqual({
       operation: `update`,
       values: { id: `target`, label: updated },
@@ -154,22 +172,34 @@ export async function runElectricCoveredDeletion(
     reach.reach(`same-row partial SDK update held`)
     const updateEndpoint = (await observe(b)).pendingOffsets[0]
     expect(updateEndpoint).toEqual(expect.any(String))
-    await expect
-      .poll(async () => (await observe(a)).resume, { timeout: 30_000 })
-      .toMatchObject({
-        kind: `resume`,
-        handle: position.handle,
-        offset: updateEndpoint,
+    if (peerDeletesFirst) {
+      await expect
+        .poll(async () => (await observe(a)).resume, { timeout: 30_000 })
+        .toMatchObject({
+          kind: `resume`,
+          handle: position.handle,
+          offset: updateEndpoint,
+        })
+      await expect
+        .poll(
+          async () =>
+            (await observe(b)).rows.find(({ id }) => id === `target`)?.label,
+          { timeout: 30_000 },
+        )
+        .toBe(updated)
+      expect((await observe(b)).pendingOffsets[0]).toBe(updateEndpoint)
+      reach.reach(`peer applied the same update endpoint`)
+    } else {
+      expect(await waitForChange(a)).toEqual({
+        operation: `update`,
+        values: { id: `target`, label: updated },
       })
-    await expect
-      .poll(
-        async () =>
-          (await observe(b)).rows.find(({ id }) => id === `target`)?.label,
-        { timeout: 30_000 },
-      )
-      .toBe(updated)
-    expect((await observe(b)).pendingOffsets[0]).toBe(updateEndpoint)
-    reach.reach(`peer applied the same update endpoint`)
+      expect((await observe(b)).baseRows).toContainEqual({
+        id: `target`,
+        label: `old`,
+        extra: `retained`,
+      })
+    }
     const release = (change: string | { id: string; operation: `delete` }) =>
       b
         .evaluate(
@@ -186,13 +216,25 @@ export async function runElectricCoveredDeletion(
       const applied = await observe(b)
       compare(`ordinary update keeps the retained field`, () => {
         expect(error).toBeUndefined()
+        expect(applied.error).toBeUndefined()
+        expect(applied.durableRows).toContainEqual({
+          id: `target`,
+          label: updated,
+          extra: `retained`,
+        })
         expect(applied.baseRows).toContainEqual({
           id: `target`,
           label: updated,
           extra: `retained`,
         })
       })
+      reach.reach(
+        `lagging source applied the partial update while the peer response was held`,
+      )
       reach.reach(`SDK update applied before peer deletion`)
+      await a.evaluate(() =>
+        window.__electricSourcePrefix!.releaseAndContinue(),
+      )
     }
     await pg.query(`DELETE FROM public.${table} WHERE id = 'target'`)
     await expect.poll(() => rowIds(a), { timeout: 30_000 }).toEqual([`anchor`])
@@ -298,24 +340,31 @@ export async function runElectricCoveredDeletion(
       try {
         await close(page)
       } catch (error) {
-        diagnostics.push(error)
+        cleanupErrors.push(error)
       }
     }
     try {
       await pg.query(`DROP TABLE IF EXISTS public.${table}`)
     } catch (error) {
-      diagnostics.push(error)
+      cleanupErrors.push(error)
     }
     try {
       await pg.end()
     } catch (error) {
-      diagnostics.push(error)
+      cleanupErrors.push(error)
     }
   }
+  if (primary && !cleanupErrors.length) throw primary.error
   if (primary)
-    throw Object.assign(
-      new Error(String(primary.error), { cause: primary.error }),
-      { diagnostics },
+    throw new AggregateError(
+      [primary.error, ...cleanupErrors],
+      `Electric peer deletion failed; snapshots=${JSON.stringify(diagnostics)}`,
+      { cause: primary.error },
+    )
+  if (cleanupErrors.length)
+    throw new AggregateError(
+      cleanupErrors,
+      `Electric peer deletion cleanup failed`,
     )
   expect(diagnostics).toEqual([])
   return [...reach.counts()].map(([state]) => state)

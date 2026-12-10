@@ -1,8 +1,21 @@
 # Follower cache rotation PR preparation
 
+Current status, December 1: PR readiness remains open on
+`6f2474d795c86ec32683cdb9e3b0bdb03d5a05cf` plus working changes. The complete
+recorded preproduction receiving and independent-review gate passed before
+the first production edits. Initial SQLite and obsolete-recovery repairs are
+under verification. Metadata ordering and informed-D15 receiving distinctions
+are being encoded and independently reviewed before metadata production
+changes. The [current metadata evidence](2026-12-02-metadata-ordering-instruments.md)
+separates completed frozen runs from the remaining receiving gate. Earlier sections record earlier checkpoints;
+[post-publication review](#post-publication-review-enforcement-work-reopened)
+supersedes their completion statements. Production GREEN, mutation accounting,
+final integration and PR preparation remain open. No whole-cluster closure
+follows from the initial passing selections.
+
 The current integration target is `d3aec600e2ab62cc622a9dbeb0c4b3251e3a2a7f`. The production patch applied cleanly on that commit. Six merge conflicts in tests, registrations and coverage documentation were resolved while preserving the upstream histories. The new Electric comparisons run against that port before any further production edits.
 
-The latest metadata implementation is `persisted.ts` SHA-256
+The earlier integrated metadata implementation was `persisted.ts` SHA-256
 `28dc7a211065001dada88845ec92e0d7a8ffbafc543153935e5947ef78fcec8e`.
 The OPFS worker is SHA-256
 `47ff9f1c1b459af4fa090b68bd1db126d867b024a3632dce57cf063242b35fe5`.
@@ -231,7 +244,9 @@ database-wide writer lock. A second receiver trace captured native
 `SQLITE_BUSY` in `sqlite3.step` with a VFS handle acquisition queued. A raw
 SQLite control with three OPFS connections, the claim-style join, and
 overlapping transactions completed 8,100 operations without reproducing it.
-The TanStack DB receiving path still has an open contention failure.
+This was an open contention failure at that checkpoint. The later
+[OPFS lock-admission evidence](#opfs-lock-admission) records its repair and
+bounded receiving results.
 
 ## Metadata during journal recovery
 
@@ -913,3 +928,256 @@ review or semantic result.
 Implementation and oracle repair are complete for the known in-scope cluster
 within the recorded history, host and observation bounds. A review-ready pushed
 head and CI verdict remain unproved until PR preparation and CI finish.
+
+## Post-publication review: enforcement work reopened
+
+The preceding completion statement describes the earlier evidence. External
+review of `d142a69e9` and CI on `6f2474d795c86ec32683cdb9e3b0bdb03d5a05cf`
+exposed further gaps. The PR is not ready. All 58 original review items and
+the incremental scope comment remain individually recorded in the working
+audit. A scope suggestion does not override the maintainer's whole-cluster
+assignment. No production repair follows this review until the complete
+oracle-first gate and fresh independent oracle review finish.
+
+The v86, v87, v88, v89 and v90 snapshots change only oracle definitions,
+receiving drivers, test instruments, configuration and documentation. Their
+manifests verify all 338 transferred production files unchanged. In particular,
+`persisted.ts` remains SHA-256
+`a490b8d2913939ff64ebc735c68d8c8121177d20ecc29b76578de8c4b492ead9`.
+Setup errors, blocked clean-baseline calibrations and timeouts are reported
+separately from semantic comparison failures.
+
+| Law or instrument | Executed evidence before further production changes | Remaining gate |
+| --- | --- | --- |
+| Superseded source restart cannot terminalize current recovery | Controlled core and native Node/Chromium OPFS reject healthy-to-crashed changes before and after current rows apply. The current-hook failure control passes. | Complete final receiving accounting and fresh review. |
+| Named absent-row metadata follows source session writes | Controlled and real SQLite/coordinator histories reject lost named metadata during journal and queued snapshot recovery. | Correlate the second peer's delivery cut; review the independent run-only metadata projection. |
+| Atomic cursor reads obey ordinary subset selection | Native Node SQLite and Chromium OPFS reject incorrect cursor membership. Real Electron legacy cursor controls pass. | Final truthful atomic-versus-legacy receiving campaigns. |
+| Source-prefix proof requires truthful durable membership evidence | The real SQLite delete/reinsert/raw-loss history rejects a proof that credits an obsolete deletion despite incompatible key evidence. | Composed receiving-path checks and final calibration after repair. |
+| A compatible source token certifies the complete provider materialization | v90's generated before-restore and after-startup seed histories fail at `certified durable successor`; no/equal seed controls pass. Incompatible restore may select an authored full replacement. | Installed-SDK receiving evidence, fresh review, production repair and mutant. |
+| Full Electric rows, recovery health and first-load settlement | Native controlled stream histories reject all three mismatches; installed SDK confirms first-load settlement. | Repair the SDK fixture's earlier bootstrap observation before crediting the other SDK paths. |
+| Receiving comparison cuts and teardown retain evidence | v85 exposes teardown faults; v88 passes all 19 repaired receiver-harness checks. All five real PostgreSQL/Electric wrong-subject controls fail the old comparisons in v89 and pass the repaired comparisons in v90. | Normal receiving campaigns and final source review. |
+| Electron process cleanup owns descendants through close | v87 rejects exit-before-stdio and premature timeout cleanup. v90 passes the repaired harness, including a real POSIX wrapper with a SQLite-owning descendant. | Final real Electron campaign. |
+| Diagnostic and reach comparisons reject false greens | v86/v88 isolate copied errors, missing publication cuts, duplicate recording, wrong targets and missing reach; subsequent repaired checks pass their corresponding controls. | Finish DB replay grammar reconstruction and final replay checks. |
+
+Authority review preserves two existing promises. Provider stream evidence may
+fulfill Electric utilities before local persistence acceptance (#2265); no
+stronger acceptance gate is adopted. D13 permits a held hydration seed to
+differ from SQLite at restore. That public difference alone is not a defect;
+the later certified durable materialization is the distinguishing observation.
+Different transaction IDs at one identical complete source position remain
+idempotent. Independent same-ID coordinator allocator support is not inferred
+merely because a configuration executes.
+
+Desktop CI also exposes an unresolved work-accounting distinction: its SQL
+classifier calls two recovery certificates startup snapshots. The same history
+has an unanswered durable commit followed by exact-ID reconciliation. The
+existing no-unnecessary-reread law must be evaluated before changing either
+the classifier or production; the two legacy atomicity certificates remain
+required whenever that reload runs.
+
+### December 1 receiving-gate continuation
+
+The v101 and v102 snapshots still match all 338 production hashes captured for
+this external-review round. This section records instrument progress before
+any further production repair; it does not supersede the open readiness gate.
+All six affected package typechecks and changed-oracle lint pass in v101.
+
+The complete native absent-row metadata selection reports 243 semantic failures
+at `metadata.row.get` and 93 passes. The passing cases include the controlled
+model paths and contiguous peer deliveries. Every recorded queued-snapshot
+premise includes the correlated notice version, authored snapshot version and
+received version; the native records report 4/4/4 with the row absent. All 882
+native execution records have empty cleanup diagnostics. The complete corrected
+real Electron selection reports 63 semantic failures at that same comparison,
+covering partial, full and on-demand paths in both roles. Its 110 execution
+records have empty cleanup diagnostics, and all 220 legacy-certificate premise
+records satisfy the same version relation. The earlier 20 Electron logical-ID
+fixture failures are retained as setup failures, not reclassified as semantic
+results. The corrected fixture uses the supported Collection-bound IPC adapter.
+Logs are `prep-review-v101-metadata-native.log` and
+`prep-review-metadata-v103-electron-full.log`. Full OPFS accounting remains open.
+
+The two repaired ordinary persistence files pass all 101 tests on Node 24 and
+on Node 22.23.5. The latter also passes ten Web Locks fixture checks and one
+selected native SQLite atomic-reload receiving unit. The first native selector
+matched no tests; only the corrected `notice: filtered reload crosses peer
+commit after atomic` selection supplies receiving evidence. These results are
+in `prep-review-v102-core-{ordinary-node24,ordinary-node22,locks-node22}.log`
+and `prep-review-v102-core-atomic-node22-corrected.log`.
+
+The earlier-prefix reconciliation fixture now retains an actual live-query
+subscription through the real RPC wait. Its former preload-only consumer could
+end before the default five-second query GC, so the v101 cleaned-up-query
+failures are not product evidence. The retained-consumer native histories then
+observe correct public source and durable rows but a live query without the
+earlier peer row. Their original source-apply barrier does not establish that
+the live query's later replay settled. That observation cut is under
+investigation; it supplies no additional production RED yet. The independently
+established four-host no-peer row-reread RED remains valid.
+
+Native installed-SDK seed continuation still rejects a compatible successor
+that certifies a seed-contaminated provider materialization, in both restore
+timings; its no-seed control passes. The current OPFS seed controls stop before
+the first SDK request. Full guarded-SDK OPFS execution likewise contains startup
+timeouts, alongside separately recorded settled comparisons. Those startup
+failures are receiving-instrument work, not evidence of a repaired product or
+an oracle kill. Fresh independent oracle review and production repairs remain
+gated on the receiving work described above.
+
+The subsequent retained-query diagnostic identifies the missing observation
+boundary. At the original source-only cut, the native query reports
+`isLoadingSubset: true`, its existing source subscription reports
+`loadingSubset`, and that subscription has an outstanding replay. Awaiting
+that existing replay, without a new demand or recovery, produces `ready` and
+the complete peer/source/warm result. Ten of eleven recorded original/later
+pairs expose this distinction; the remaining pair had already settled. The
+diagnostic's enclosing unit later timed out and is not a GREEN campaign.
+These bounded observations show why the original query comparison was early.
+The four-host comparison must be rerun at the actual replay-settlement cut.
+
+### Independent review follow-up: December 1 instruments
+
+The fresh raw-publication reviewer and SQLite reviewer independently rechecked
+the final G01 and R12 repairs. Their bounded comparison/resource findings are
+repaired: Convex passes 28/28, compiled Query passes 63/63 selected checks, and
+Electron cleanup passes 16/16 ordinary instrument checks plus its five-history
+real Electron control. The [exact-source evidence](2026-12-01-follower-review-instruments.md)
+records the old-check failures, final source hashes, reach, omission controls,
+authority and limits. These verdicts concern the instruments. Remaining
+receiver repairs and their independent review still block production changes;
+no whole-cluster or PR-readiness claim follows.
+
+The [reconciliation receiving continuation](2026-12-01-reconciliation-receiving.md)
+supersedes the earlier pending query-cut status: all eight fixed/fresh
+earlier-prefix units pass across four hosts. It preserves the original
+source/durable cut, awaits the query's actual existing replay for its separate
+completed-result cut, and retains the final-source no-peer row-reread RED.
+The independent reconciliation review found no new instrument blocker.
+
+The frozen [Electric guard/reset instruments](2026-12-01-electric-receiving-instruments.md)
+now pass their complete three-path controls and native/OPFS receiving checks,
+with two independent final rechecks. Seven deliberately weakened instruments
+are rejected by twenty-eight controls. Normal campaigns still expose the known
+I08/O20/O21 product failures. Four O21 cause calibrations have failing clean
+baselines and receive no kill credit. The later accepted causal outage law,
+seed/prefix completion work and metadata recreation receiving work remain
+separate gates before production changes.
+
+The [follower receiving review](2026-12-01-follower-receiving-instruments.md)
+preserves the original Node/Chromium I02 authority REDs, separate enumerated
+receiving reach, exact source identities and the independent follow-up. Its
+description now distinguishes two invoked callers from one entered held read.
+The semantic histories and budgets are unchanged. A fresh-only coordinator-call
+count idea remains conditional and unexecuted; no numerical transport rule or
+allowance follows. Production GREEN and whole-cluster readiness remain open.
+
+## Final oracle receiving review before production repairs
+
+The unchanged-production rerun completes all three original metadata registrars.
+All 331 full-trace repeatability units pass after preserving raw transaction
+identifiers and comparing their identity relationships. The remaining 549
+metadata semantic REDs and 277 blocked calibration baselines remain production
+work. The [metadata record](2026-12-01-metadata-recreation.md) distinguishes
+new full-host runs from earlier selected witnesses.
+
+The accepted buffered-response health law now has sixteen constructed overlaps
+in both campaigns on each of three receiving paths. All 57 repeatability units
+pass; reused-Error outage retention remains RED at the actual U1 health event.
+The [causal record](2026-12-01-electric-causal-outage-instruments.md) retains
+original/reduced failures, response/receipt premises and raw clock evidence.
+
+The [final seed/prefix review](2026-12-01-seed-prefix-receiving-safety.md) checks
+the D17 public and durable applied row, preserves permitted seed merges and
+independently judges finite public loss before a simultaneous proof-only
+failure. All new public-row controls pass on all three paths. Native and OPFS
+public-loss REDs retain their law through shrinking and direct replay; core
+keeps independent omission-authority REDs and the deep proof histories.
+
+Nine direct captured-path replays each execute one intended semantic RED. Final
+receiving and replay manifests match all 171 tested inputs and all 338 baseline
+production paths. Independent reviewers find no remaining instrument blocker
+within their declared boundaries. The final parent static pass covers two
+import-order-only changes and these appended records. Production GREEN,
+baseline-blocked calibrations, production mutants, the changed-function gap
+ratchet and whole-cluster readiness remain open. No production edit, new commit
+or push has occurred in this review round.
+
+## Initial production repairs after the receiving gate
+
+The final v6 static gate passed before production edits: three affected package
+typechecks, ordinary causal/seed/prefix controls, changed-file lint, focused
+ESLint, registration checks, formatting and source integrity. The private
+preproduction manifest records 174 instrument inputs and all 338 unchanged
+production paths. Subsequent results compare candidate production separately.
+
+The initial SQLite candidate passes all 240 core atomic-reload checks and all
+36 core source-prefix checks. Selected Chromium cursor constructions pass
+18 checks and actual Electron legacy cursor constructions pass 12. The later
+guarded-slot candidate passes 52 core and 52 Chromium checks. Native follower
+receiving passes 13 checks. These are bounded selections: the source-prefix
+public-loss sibling still fails on its SDK receiving paths, and the full
+Chromium follower campaign has not completed at this checkpoint.
+
+The controlled follower selection exposed a previously masked oracle error:
+it required healthy HealthNode slots to be undefined, although the public type
+requires null. Only those two assertions changed. Independent source review
+confirmed the existing authority and preserved the row, status, caller and
+current-owner failure checks. The corrected controlled run and original-defect
+mutant remain pending; the old null mismatch receives no production RED credit.
+
+The independent metadata production-law review identified two missing rival
+repair distinctions under the existing session laws: queued absent-row M
+followed by a local or peer set/clear on the same or another key, and an equal
+explicit set/clear followed by a later hydration seed. The new receiving
+schedules reuse the existing session event model and source comparison. They
+retain held source reads, completed source reads and separate durable metadata.
+The isolated metadata worktree verifies unchanged production, even while the
+initial unrelated production candidate runs in the original test checkout.
+
+The first native overlap execution passes 203 units and fails 162. Queued
+local same-key successors pass, while other-key and peer successors retain
+the earlier local metadata. Equal peer effects on demand can lose authority
+to a late seed; eager and local controls pass. All recorded body and cleanup
+diagnostics are empty. These initial results still require explicit shared
+notice-premise checks, real-host receiving and independent final review before
+they can complete the metadata pre-edit gate. Earlier registration and grammar
+setup failures execute no production comparison and receive no RED credit.
+
+No metadata repair, new commit or push has occurred at this checkpoint. The
+known in-scope cluster, changed-function gap ratchet and review readiness remain
+open. No allowance or SDK repair is used.
+
+### Follow-up: follower controlled GREEN
+
+The pending v9 controlled run passes all 17 units. Reintroducing the original
+unconditional terminal-report catch causes six normal authority comparison
+failures, with two separately blocked calibration baselines and no null-slot
+mismatch. The candidate is restored. The full selected Chromium follower
+campaign also finishes with 13 passing units, matching the native selection.
+The [follower record](2026-12-01-follower-receiving-instruments.md#initial-production-repair-and-original-defect-challenge)
+contains reach, exact source/result identities and remaining obligations.
+
+
+## December 7 independent M674 retirement verification
+
+Historical M674 remains timeout-only. It is neither a comparison kill nor a
+maintainer allowance. Its exact polling anchor is absent from the current
+`waitForRemoteSubset`; commit `c90998a81` introduced the structural handoff.
+The current pending diff does not restore the loop.
+
+Fresh independent execution on the current sources passes all four normal
+fixed/random campaign units in 49.439 seconds. Fixed seed 21393 and random seed
+2001447534 each reach all fourteen states, with five constructed and four
+generated reaches per state. Two in-memory omission mutants independently
+fail all four normal units at the finite comparison `original callers wait
+through overlapping rotations: a`: expected pending, received rejected.
+One omits obsolete-rejection handoff; the other omits current-owner settlement.
+Four repeatability checks pass per mutant. Fourteen blocked calibration
+baselines per mutant receive no kill credit. No production source was written.
+
+This confirms the replacement's current-reacquisition and applied-settlement
+law under #2139/#2128: the original caller stays pending while superseding R2
+is held, then receives its current row or exact current error. It adds no
+wall-clock deadline. Exact reports, mutation markers, commands and source
+integrity are retained in `/private/tmp/m674-retirement-results/m674-retirement-review/`.
+The writer-lock disposal defect and whole-cluster gate remain separate and open.

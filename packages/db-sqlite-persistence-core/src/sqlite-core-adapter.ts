@@ -889,6 +889,32 @@ function stableStringify(value: unknown): string {
   return serializePersistedRowValue(value)
 }
 
+/** A transaction's replayable effects, apart from its identity and position. */
+function replayEffects(tx: PersistedTx) {
+  return {
+    ...(tx.sourceProgress ? { sourceProgress: tx.sourceProgress } : {}),
+    changedRows: tx.mutations
+      .filter((mutation) => mutation.type !== `delete`)
+      .map((mutation) => ({ key: mutation.key, value: mutation.value })),
+    deletedKeys: tx.mutations
+      .filter((mutation) => mutation.type === `delete`)
+      .map((mutation) => mutation.key),
+    rowMetadataMutations: tx.rowMetadataMutations ?? [],
+    collectionMetadataMutations: tx.collectionMetadataMutations ?? [],
+  }
+}
+
+/** Whether a stored replay delta records exactly this transaction's effects. */
+function replaysEffects(storedReplay: string | null, tx: PersistedTx) {
+  if (storedReplay === null || tx.truncate) return false
+  const {
+    txId: _txId,
+    latestRowVersion: _position,
+    ...effects
+  } = deserializePersistedRowValue<ReplayableTxDelta>(storedReplay)
+  return stableStringify(effects) === stableStringify(replayEffects(tx))
+}
+
 /** Balance disjunctions so a large membership index stays below SQL depth limits. */
 function joinSqlDisjunction(parts: ReadonlyArray<string>): string {
   if (parts.length === 1) return parts[0]!
@@ -1673,7 +1699,9 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
   private scheduler: SharedPersistenceScheduler | undefined
   private readonly activeUnscheduledHydrations = new Set<Promise<unknown>>()
   private readonly hydrationAdapter: HydrationPersistenceAdapter
-  private readonly schemaVersion: number
+  readonly schemaVersion: number
+  readonly durableRowShape = <TRow>(row: TRow): TRow =>
+    decodePersistedJsonValue(encodePersistedJsonValue(row)) as TRow
   private readonly schemaMismatchPolicy: SQLiteCoreAdapterSchemaMismatchPolicy
   private readonly appliedTxPruneMaxRows: number | undefined
   private readonly appliedTxPruneMaxAgeSeconds: number | undefined
@@ -2277,54 +2305,6 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
         transactionDriver,
       )
 
-      if (options.cursor) {
-        const whereCurrentOptions: LoadSubsetOptions = {
-          where: options.where
-            ? new IR.Func(`and`, [options.where, options.cursor.whereCurrent])
-            : options.cursor.whereCurrent,
-          orderBy: options.orderBy,
-        }
-        const whereFromOptions: LoadSubsetOptions = {
-          where: options.where
-            ? new IR.Func(`and`, [options.where, options.cursor.whereFrom])
-            : options.cursor.whereFrom,
-          orderBy: options.orderBy,
-          limit: options.limit,
-        }
-
-        const [whereCurrentRows, whereFromRows] = await Promise.all([
-          this.loadSubsetInternal(
-            tableMapping,
-            whereCurrentOptions,
-            transactionDriver,
-          ),
-          this.loadSubsetInternal(
-            tableMapping,
-            whereFromOptions,
-            transactionDriver,
-          ),
-        ])
-
-        const mergedRows = new Map<
-          string,
-          InMemoryRow<string | number, Record<string, unknown>>
-        >()
-        for (const row of [...whereCurrentRows, ...whereFromRows]) {
-          mergedRows.set(encodePersistedStorageKey(row.key), row)
-        }
-
-        const orderedRows = this.applyInMemoryOrderBy(
-          Array.from(mergedRows.values()),
-          options.orderBy,
-        )
-
-        return orderedRows.map((row) => ({
-          key: row.key,
-          value: row.value,
-          metadata: row.metadata,
-        }))
-      }
-
       const rows = await this.loadSubsetInternal(
         tableMapping,
         options,
@@ -2498,11 +2478,13 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
           driver,
           `prove applied source progress`,
         )
-        const { sourceProgressCompatible } = await this.readResumeEvidence(
-          collectionId,
-          driver,
+        const { sourceProgressCompatible, keySet } =
+          await this.readResumeEvidence(collectionId, driver)
+        if (
+          !sourceProgressCompatible ||
+          (missingKeys.length > 0 && keySet.status === `incompatible`)
         )
-        if (!sourceProgressCompatible) return false
+          return false
         const [progress] = await driver.query<{ value: string }>(
           `SELECT value FROM collection_metadata WHERE collection_id = ? AND key = ?`,
           [collectionId, metadataKey],
@@ -2625,7 +2607,8 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
         latest_row_version: number
         key_set_evidence_available: number
         schema_version: number
-        already_applied: number
+        applied_tx_id: string | null
+        applied_replay_json: string | null
         reset_epoch: number | null
       }>(
         `SELECT
@@ -2639,17 +2622,25 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
              WHERE collection_id = ?
              LIMIT 1
            ) AS schema_version,
-           EXISTS (
-             SELECT 1
+           (
+             SELECT tx_id
              FROM applied_tx
              WHERE collection_id = ? AND term = ? AND seq = ?
-           ) AS already_applied
+           ) AS applied_tx_id,
+           (
+             SELECT replay_json
+             FROM applied_tx
+             WHERE collection_id = ? AND term = ? AND seq = ?
+           ) AS applied_replay_json
          FROM collection_version
          WHERE collection_id = ?
          LIMIT 1`,
         [
           collectionId,
           collectionId,
+          collectionId,
+          tx.term,
+          tx.seq,
           collectionId,
           tx.term,
           tx.seq,
@@ -2663,10 +2654,16 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
           `Missing persisted version state for collection "${collectionId}"`,
         )
       }
-      if (version.schema_version !== this.schemaVersion) {
+      // The originating Collection's descriptor names its schema, so a stale
+      // descriptor cannot write through a newer schema's adapter either.
+      const expectedSchemaVersion = tx.schemaVersion ?? this.schemaVersion
+      if (
+        version.schema_version !== this.schemaVersion ||
+        expectedSchemaVersion !== this.schemaVersion
+      ) {
         throw new InvalidPersistedCollectionConfigError(
           `Schema version mismatch for collection "${collectionId}": ` +
-            `found ${version.schema_version}, expected ${this.schemaVersion}. ` +
+            `found ${version.schema_version}, expected ${expectedSchemaVersion}. ` +
             `Refusing to apply a committed transaction through a stale cached adapter.`,
         )
       }
@@ -2710,12 +2707,26 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
         }
       }
 
-      if (version.already_applied === 1) {
+      const occupied = version.applied_tx_id !== null
+      if (
+        occupied &&
+        (!tx.sourceProgress?.guard || version.applied_tx_id === tx.txId)
+      ) {
+        // A reconciliation reports the outcome as uncertified. A plain apply
+        // whose stream position holds other effects wrote nothing, so it
+        // refuses instead of reporting success (RFC1659 invariant 7). An
+        // exact replay of the stored effects is idempotent.
+        if (
+          !anchor &&
+          version.applied_tx_id !== tx.txId &&
+          !replaysEffects(version.applied_replay_json, tx)
+        )
+          throw new PersistedCollectionDurabilityError(
+            `Another transaction already holds this stream position`,
+          )
         return { kind: `unknown` }
       }
 
-      const currentRowVersion = version.latest_row_version
-      const nextRowVersion = Math.max(currentRowVersion + 1, tx.rowVersion)
       const replacesPersistedBaseline = tx.truncate === true
       const collectionMetadataMutations = lastMetadataByKey(
         tx.collectionMetadataMutations ?? [],
@@ -2743,19 +2754,33 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
           (previous === undefined
             ? undefined
             : serializePersistedRowValue(previous))
-        if (differs && tx.sourceProgress.guard)
+        const endsAtCurrentPosition =
+          next?.type === `set` &&
+          progress[0]?.value === serializePersistedRowValue(next.value)
+        // A foreign occupied slot cannot acknowledge a new materialization.
+        // Exact immutable replay returned above; complete-position identity
+        // also permits a different source transaction ID to be idempotent.
+        if (
+          tx.sourceProgress.guard &&
+          (occupied ? !endsAtCurrentPosition : differs)
+        )
           throw new PersistedCollectionDurabilityError(
             `The durable source position changed before the write`,
             { code: SYNC_SOURCE_POSITION_CHANGED },
           )
         sourceProgressDiscontinuous =
           !replacesPersistedBaseline &&
-          differs &&
-          // Delivering a complete source position twice is idempotent. It
-          // neither breaks a coherent baseline nor repairs a previous gap.
-          (next?.type !== `set` ||
-            progress[0]?.value !== serializePersistedRowValue(next.value))
+          // A merged seed is not the provider's row, so the stored baseline
+          // is no longer that position's complete materialization.
+          (tx.sourceProgress.seedMerged === true ||
+            (differs &&
+              // Delivering a complete source position twice is idempotent. It
+              // neither breaks a coherent baseline nor repairs a previous gap.
+              !endsAtCurrentPosition))
       }
+      if (occupied) return { kind: `unknown` }
+      const currentRowVersion = version.latest_row_version
+      const nextRowVersion = Math.max(currentRowVersion + 1, tx.rowVersion)
       const tracksPersistedKeySet =
         version.key_set_evidence_available === 1 || replacesPersistedBaseline
       const replayDelta: ReplayableTxDelta | null = replacesPersistedBaseline
@@ -2763,18 +2788,7 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
         : {
             txId: tx.txId,
             latestRowVersion: nextRowVersion,
-            ...(tx.sourceProgress ? { sourceProgress: tx.sourceProgress } : {}),
-            changedRows: tx.mutations
-              .filter((mutation) => mutation.type !== `delete`)
-              .map((mutation) => ({
-                key: mutation.key,
-                value: mutation.value,
-              })),
-            deletedKeys: tx.mutations
-              .filter((mutation) => mutation.type === `delete`)
-              .map((mutation) => mutation.key),
-            rowMetadataMutations: tx.rowMetadataMutations ?? [],
-            collectionMetadataMutations: tx.collectionMetadataMutations ?? [],
+            ...replayEffects(tx),
           }
 
       if (replacesPersistedBaseline) {
@@ -3764,6 +3778,37 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
     options: LoadSubsetOptions,
     driver: SQLiteDriver = this.driver,
   ): Promise<Array<InMemoryRow<string | number, Record<string, unknown>>>> {
+    // Ordinary loads and atomic resume snapshots select the same cursor
+    // window, using the transaction driver that owns their row certificate.
+    if (options.cursor) {
+      const whereCurrentOptions: LoadSubsetOptions = {
+        where: options.where
+          ? new IR.Func(`and`, [options.where, options.cursor.whereCurrent])
+          : options.cursor.whereCurrent,
+        orderBy: options.orderBy,
+      }
+      const whereFromOptions: LoadSubsetOptions = {
+        where: options.where
+          ? new IR.Func(`and`, [options.where, options.cursor.whereFrom])
+          : options.cursor.whereFrom,
+        orderBy: options.orderBy,
+        limit: options.limit,
+      }
+      const [whereCurrentRows, whereFromRows] = await Promise.all([
+        this.loadSubsetInternal(tableMapping, whereCurrentOptions, driver),
+        this.loadSubsetInternal(tableMapping, whereFromOptions, driver),
+      ])
+      const mergedRows = new Map<
+        string,
+        InMemoryRow<string | number, Record<string, unknown>>
+      >()
+      for (const row of [...whereCurrentRows, ...whereFromRows])
+        mergedRows.set(encodePersistedStorageKey(row.key), row)
+      return this.applyInMemoryOrderBy(
+        [...mergedRows.values()],
+        options.orderBy,
+      )
+    }
     const collectionTableSql = quoteIdentifier(tableMapping.tableName)
     // Compile even when SQL cannot safely prefilter: invalid bindings must
     // reject before the in-memory fallback reads rows.

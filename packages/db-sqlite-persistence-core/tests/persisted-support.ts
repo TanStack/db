@@ -1462,14 +1462,32 @@ export type FollowerRemoteDemandHistory = {
 
 export type FollowerRow = { id: string; group: string }
 
-export function createFollowerTab(history: FollowerRemoteDemandHistory) {
-  const durable: Array<FollowerRow> = []
+export function createFollowerTab(
+  history: FollowerRemoteDemandHistory,
+  targetFault?: `ensure` | `read`,
+) {
+  let durable: Array<FollowerRow> = []
   const applyRead = createDeferred()
   const applyReadStarted = createDeferred()
   const otherHydrationStarted = createDeferred()
   const otherHydration = createDeferred()
   let reads = 0
   let storageId = `follower-demand-cache-1`
+  const durableById = new Map<string, Array<FollowerRow>>([
+    [storageId, durable],
+  ])
+  const targetViolations: Array<string> = []
+  const invalidReadTarget = createDeferred()
+  const rowsFor = (id: string): Array<FollowerRow> => {
+    let rows = durableById.get(id)
+    if (!rows) {
+      // Unmanaged histories address their logical Collection ID. Their rows
+      // retain the original fixture array; managed generations are distinct.
+      rows = rotated || expiring || renewalAtReply ? [] : durable
+      durableById.set(id, rows)
+    }
+    return rows
+  }
   let loseClaim = false
   const expiresAfterFlush = history.renewal === `rotates-after-flush`
   const replyRotation =
@@ -1493,9 +1511,27 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
   const renewalFailure = new Error(`transient renewal failure`)
   let now = 1_000_000
   const adapter: PersistenceAdapter = {
-    loadSubset: async () => {
+    loadSubset: async (requestedTarget) => {
+      const target =
+        targetFault === `read` && storageId === `follower-demand-cache-2`
+          ? requestedTarget.kind === `managed`
+            ? {
+                ...requestedTarget,
+                storageCollectionId: `follower-demand-cache-1`,
+              }
+            : { ...requestedTarget, collectionId: `follower-demand-cache-1` }
+          : requestedTarget
+      const requestedId = recordedStorageId(target)
+      if (
+        replyRotation &&
+        storageId === `follower-demand-cache-2` &&
+        requestedId !== storageId
+      ) {
+        targetViolations.push(`read ${requestedId}, current ${storageId}`)
+        invalidReadTarget.resolve()
+      }
       const read = ++reads
-      const snapshot = durable.slice()
+      const snapshot = rowsFor(requestedId).slice()
       if (
         snapshot.some((row) => row.id === `remote`) &&
         !(expiresAfterFlush && storageId === `follower-demand-cache-1`)
@@ -1557,7 +1593,8 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
           rotateCacheGeneration: async () => {
             loseClaim = false
             storageId = `follower-demand-cache-2`
-            durable.length = 0
+            durable = []
+            durableById.set(storageId, durable)
             return claim()
           },
           releaseCacheGenerationClaim: async () => {},
@@ -1613,8 +1650,18 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
     requestEnsurePersistedIndex: async () => {},
     // The owner commits once, broadcasts, then replies; later ensures find
     // nothing new.
-    requestEnsureRemoteSubset: async (collectionId) => {
+    requestEnsureRemoteSubset: async (requestedId) => {
+      const collectionId =
+        targetFault === `ensure` && storageId === `follower-demand-cache-2`
+          ? `follower-demand-cache-1`
+          : requestedId
       ++ensures
+      if (
+        replyRotation &&
+        storageId === `follower-demand-cache-2` &&
+        collectionId !== storageId
+      )
+        targetViolations.push(`ensure ${collectionId}, current ${storageId}`)
       // The first reply arrives at claim expiry. Let the replacement owner
       // commit into the fresh cache before releasing its result.
       if (history.renewal === `rotates-at-reply` && ensures === 1) {
@@ -1629,7 +1676,7 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
       // The follower's claim lapses before the owner's notice reaches it.
       if (expiring) now += 20_000
       const value = { id: `remote`, group: history.demandGroup ?? `a` }
-      durable.push(value)
+      rowsFor(collectionId).push(value)
       const payload: TxCommitted = {
         type: `tx:committed`,
         term: 1,
@@ -1714,6 +1761,8 @@ export function createFollowerTab(history: FollowerRemoteDemandHistory) {
     },
     releaseFlushScope: () => releaseFlushScope.resolve(),
     rotatedEnsureStarted: rotatedEnsureStarted.promise,
+    invalidReadTarget: invalidReadTarget.promise,
+    targetViolations: () => [...targetViolations],
     releaseRotatedEnsure: () => rotatedReply.resolve(),
     applyReadStarted: applyReadStarted.promise,
     otherHydrationStarted: otherHydrationStarted.promise,

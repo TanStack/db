@@ -928,6 +928,11 @@ async function runHistory(
     retiredDelivery?: `resolve` | `reject`
     callerFault?: CallerFault
     cleanupFault?: () => void
+    commandDiagnosticFault?: {
+      primary: Error
+      callback: Error
+      onCallback?: () => void
+    }
     onResultCheckpoint?: (
       command: LifecycleCommand,
       results: ReadonlyArray<ReturnedResult>,
@@ -1185,6 +1190,13 @@ async function runHistory(
   // public observation. The host still runs each queued callback in its turn.
   // Separate release-breach properties model intentionally throwing adapters.
   const uncaught = captureMicrotaskErrors()
+  let reportedCallbackErrors = 0
+  const assertCallbackErrors = (checkpoint: string, context?: string) => {
+    const unreported = uncaught.errors.slice(reportedCallbackErrors)
+    // This checkpoint owns even the errors that make its assertion throw.
+    reportedCallbackErrors = uncaught.errors.length
+    oracleAssertion(checkpoint, () => check(unreported, context).toEqual([]))
+  }
 
   const assertState = (command: LifecycleCommand) => {
     const context = JSON.stringify({
@@ -1193,9 +1205,9 @@ async function runHistory(
       observedTrace,
       expectedTrace: model.trace,
     })
-    oracleAssertion(
+    assertCallbackErrors(
       `conforming lifecycle callbacks report no uncaught error`,
-      () => check(uncaught.errors, context).toEqual([]),
+      context,
     )
     oracleAssertion(`lifecycle history comparison at 715`, () =>
       check(observedLoads, context).toEqual(model.loads),
@@ -1334,6 +1346,7 @@ async function runHistory(
   let primaryFailure: unknown
   let primaryFailed = false
   const cleanupFailures: Array<Error> = []
+  const commandDiagnostics: Array<Error> = []
   const cleanup = async (
     boundary: string,
     action: () => void | Promise<unknown>,
@@ -1639,7 +1652,17 @@ async function runHistory(
         observedUnsubscribed = true
         runtimeOwners.length = 0
       }
+      if (demandChangeCompletion && runOptions.commandDiagnosticFault)
+        queueMicrotask(() => {
+          runOptions.commandDiagnosticFault!.onCallback?.()
+          throw runOptions.commandDiagnosticFault!.callback
+        })
       await flushPromises()
+      if (demandChangeCompletion && runOptions.commandDiagnosticFault)
+        rejectAt(
+          `command verdict before callback checkpoint`,
+          runOptions.commandDiagnosticFault.primary,
+        )
       if (demandChangeCompletion) {
         const failure = model.owners
           .map(({ attemptId }) =>
@@ -1743,9 +1766,8 @@ async function runHistory(
         `retired-attempt-delivery:${runOptions.retiredDelivery}`,
       )
     }
-    oracleAssertion(
+    assertCallbackErrors(
       `conforming lifecycle history ends without an uncaught error`,
-      () => check(uncaught.errors).toEqual([]),
     )
   } catch (error) {
     primaryFailure = error
@@ -1754,6 +1776,14 @@ async function runHistory(
     // The command checkpoint owns errors it already observed. Only errors
     // first raised by cleanup belong to the secondary cleanup diagnostics.
     const errorsBeforeCleanup = uncaught.errors.length
+    for (const error of uncaught.errors.slice(
+      reportedCallbackErrors,
+      errorsBeforeCleanup,
+    ))
+      commandDiagnostics.push(
+        new Error(`unchecked command callback failed`, { cause: error }),
+      )
+    reportedCallbackErrors = errorsBeforeCleanup
     if (runOptions.cleanupFault) {
       await cleanup(`injected cleanup`, runOptions.cleanupFault)
     }
@@ -1772,11 +1802,11 @@ async function runHistory(
     )
     uncaught.restore()
   }
-  if (cleanupFailures.length > 0) {
+  if (commandDiagnostics.length > 0 || cleanupFailures.length > 0) {
     throw new AggregateError(
-      cleanupFailures,
+      [...commandDiagnostics, ...cleanupFailures],
       primaryFailed
-        ? `lifecycle refinement and cleanup failed`
+        ? `lifecycle refinement and diagnostics failed`
         : `lifecycle cleanup failed`,
       { cause: primaryFailed ? primaryFailure : undefined },
     )
@@ -3154,4 +3184,128 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
     check: forwardAssertionJudgment,
     timeout: 120_000,
   })
+})
+
+/** ORC-010 applies to the harness too. A command can fail before assertState
+ * checks an error captured during its drain. That error must remain separate
+ * from the command mismatch and from errors first raised during cleanup.
+ * These fault-injected histories use the unchanged lifecycle driver. The
+ * independent judgment counts exact sentinel identities in the error report.
+ */
+const diagnosticLaw = `lifecycle reports every unchecked callback error once`
+const countErrorIdentity = (
+  root: unknown,
+  target: unknown,
+  seen = new Set<unknown>(),
+): number => {
+  if (root === target) return 1
+  if (!(root instanceof Error) || seen.has(root)) return 0
+  seen.add(root)
+  return (
+    (root instanceof AggregateError
+      ? root.errors.reduce<number>(
+          (sum, error: unknown) =>
+            sum + countErrorIdentity(error, target, seen),
+          0,
+        )
+      : 0) + countErrorIdentity(root.cause, target, seen)
+  )
+}
+oracleProperty({
+  id: `subscription-lifecycle.diagnostic-fidelity`,
+  law: {
+    statement: diagnosticLaw,
+    authority: `ORC-010 failure fidelity; the conforming callback error channel in this driver.`,
+    limits: `One command mismatch and captured callback error, with or without a later cleanup error. Faults calibrate diagnostics, not product conformance.`,
+  },
+  owns: [`src/collection/subscription.ts`],
+  histories: {
+    enumerated: [false, true],
+    states: [`command and callback diagnostic faults entered`],
+  },
+  label: (cleanup) =>
+    `preserves command and callback errors${cleanup ? ` with cleanup failure` : ``}`,
+  resolve: (cleanup) => ({ cleanup }),
+  model: () => ({ primary: 1, callback: 1 }),
+  driver: async ({ cleanup }, observe) => {
+    const primary = new Error(`command mismatch sentinel`)
+    const callback = new Error(`unreported callback sentinel`)
+    const later = new Error(`cleanup sentinel`)
+    let reported: unknown
+    let callbackEntered = false as boolean
+    try {
+      await runHistory(changeRetiresReplacementHistory, {
+        observeDemandChangeCompletion: true,
+        commandDiagnosticFault: {
+          primary,
+          callback,
+          onCallback: () => {
+            callbackEntered = true
+          },
+        },
+        ...(cleanup
+          ? {
+              cleanupFault: () => {
+                throw later
+              },
+            }
+          : {}),
+      })
+    } catch (error) {
+      reported = error
+    }
+    if (callbackEntered && countErrorIdentity(reported, primary) > 0)
+      observe(`command and callback diagnostic faults entered`, true)
+    observe(`diagnostic identities`, {
+      primary: countErrorIdentity(reported, primary),
+      callback: countErrorIdentity(reported, callback),
+      cleanup: countErrorIdentity(reported, later),
+    })
+  },
+  check: (plan, observations, expected) => {
+    if (
+      !observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `command and callback diagnostic faults entered` &&
+          value === true,
+      )
+    )
+      return violation(
+        `diagnostic fault reach`,
+        `the command and callback faults did not both run`,
+        diagnosticLaw,
+      )
+    const actual = observations.find(
+      ({ checkpoint }) => checkpoint === `diagnostic identities`,
+    )?.value
+    const wanted = { ...expected, cleanup: Number(plan.cleanup) }
+    return JSON.stringify(actual) === JSON.stringify(wanted)
+      ? pass
+      : violation(
+          `command failure report`,
+          JSON.stringify({ actual, expected: wanted }),
+          diagnosticLaw,
+        )
+  },
+  reached: (_plan, observations) =>
+    observations
+      .filter(
+        ({ checkpoint, value }) =>
+          checkpoint === `command and callback diagnostic faults entered` &&
+          value === true,
+      )
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: [
+    {
+      name: `a callback error cannot disappear behind a command mismatch`,
+      law: diagnosticLaw,
+      history: { enumerated: 0 },
+      corrupt: (observations) =>
+        observations.map((observation) =>
+          observation.checkpoint === `diagnostic identities`
+            ? { ...observation, value: { primary: 1, callback: 0, cleanup: 0 } }
+            : observation,
+        ),
+    },
+  ],
 })

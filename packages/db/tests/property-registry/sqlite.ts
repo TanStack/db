@@ -62,7 +62,9 @@ export const properties: ReadonlyArray<string> = [
   `persistence.targeted-seed-replacement`,
   `persistence.targeted-same-key-order`,
   `persistence.follower-rotation-node`,
+  `persistence.follower-rotation-node.sib002`,
   `persistence.follower-rotation-opfs`,
+  `persistence.follower-rotation-opfs.sib002`,
   `persistence.follower-opfs-contention`,
   `persistence.follower-generation-notice`,
   `persistence.follower-reply-rotation`,
@@ -104,12 +106,12 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `browser-db-sqlite-persistence/tests/follower-rotation-node-oracle.test.ts`,
     `persistence`,
-    `follower-rotation-node`,
+    `follower-rotation-node follower-rotation-node.sib002`,
   ],
   [
     `browser-db-sqlite-persistence/tests/follower-rotation-opfs-oracle.test.ts`,
     `persistence`,
-    `follower-rotation-opfs follower-opfs-contention`,
+    `follower-rotation-opfs follower-rotation-opfs.sib002 follower-opfs-contention`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-persisted-oracle.test.ts`,

@@ -1,5 +1,5 @@
 import { fc } from '@fast-check/vitest'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
@@ -9,12 +9,10 @@ import { createTransaction } from '../src/transactions.js'
 import { valueOrderBy } from './collection-subscription-ordered-fixture.js'
 import {
   isGeneratedOracleCampaign,
-  oracleFixedSeed,
   oracleReplayRequested,
-  oracleRoute,
-  readOracleRunConfig,
 } from './oracle-config.js'
-import { oracleProperty } from './oracle-property.js'
+import { oracleProperty, pass, violation } from './oracle-property.js'
+import { requirePublicationReach } from './collection-publication-reach-oracle.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -29,6 +27,7 @@ import {
   sortedRows,
 } from './collection-subscription-replay-support.js'
 import {
+  reconstructibleReplayScenarioArbitrary,
   replayScenarioArbitrary,
   rowsArbitrary,
 } from './collection-subscription-replay-grammar-oracle.js'
@@ -46,6 +45,7 @@ import type { Collection } from '../src/collection/index.js'
 import type {
   ChangeMessageOrDeleteKeyMessage,
   LoadSubsetOptions,
+  SyncConfig,
 } from '../src/types.js'
 import type { Scheduler } from 'fast-check'
 
@@ -176,23 +176,40 @@ const optimisticReplayScenarioArbitrary: fc.Arbitrary<OptimisticReplayScenario> 
         maxLength: 3,
       }),
     })
-    .map(({ operation, outcome, serverRetainsTarget, values }) => ({
-      operation,
-      outcome,
-      serverRetainsTarget,
-      initialValue: values[0]!,
-      optimisticValue: values[1]!,
-      serverValue: values[2]!,
-    }))
+    .map(
+      ({ operation, outcome, serverRetainsTarget, values }) => ({
+        operation,
+        outcome,
+        serverRetainsTarget,
+        initialValue: values[0]!,
+        optimisticValue: values[1]!,
+        serverValue: values[2]!,
+      }),
+      // Construction can change an operation without changing its legal
+      // values. Recover the original record so membership and shrinking use
+      // the same distinct-value and schedule grammar as ordinary generation.
+      (value) => {
+        if (typeof value !== `object` || value === null)
+          throw new Error(`Expected an optimistic replay scenario`)
+        const history = value as OptimisticReplayScenario
+        return {
+          operation: history.operation,
+          outcome: history.outcome,
+          serverRetainsTarget: history.serverRetainsTarget,
+          values: [
+            history.initialValue,
+            history.optimisticValue,
+            history.serverValue,
+          ],
+        }
+      },
+    )
 
 function rowsById(
   rows: ReadonlyArray<ReplayRow>,
 ): Map<string | number, ReplayRow> {
   return new Map(rows.map((row) => [row.id, { ...row }]))
 }
-
-// Reach: replacements in which a row changed only by the sign of a zero.
-let zeroSignReplacements = 0
 
 function publicationDiff(
   baseline: ReadonlyMap<string | number, ReplayRow>,
@@ -209,7 +226,6 @@ function publicationDiff(
       })
     } else if (!Object.is(value.value, previousValue.value)) {
       // -0 and 0 are distinct row values.
-      if (value.value === previousValue.value) zeroSignReplacements++
       changes.push({
         type: `update`,
         key,
@@ -260,6 +276,7 @@ afterEach(({ task }) => {
 async function runReplayScenario(
   scenario: ReplayScenario,
   reached?: (state: ReplayPublicationState) => void,
+  sourceCheckpoint?: (index: number, signChanged: boolean) => void,
 ): Promise<void> {
   let begin!: () => void
   let write!: (
@@ -678,7 +695,7 @@ async function runReplayScenario(
       expect(modelReplayState?.pending.size ?? 0).toBe(0),
     )
 
-    for (const action of scenario.afterSettlement) {
+    for (const [actionIndex, action] of scenario.afterSettlement.entries()) {
       if (action.type === `request`) {
         queuedReacquisitions.add(action.demandId)
         activeDemandIds.add(action.demandId)
@@ -690,6 +707,8 @@ async function runReplayScenario(
         // snapshot still delivers its empty selection batch.
         expectedRawBatches.push([])
       }
+      const previous =
+        action.type === `put` ? sourceRows.get(action.row.id)?.value : undefined
       const applied = applySourceAction(action)
       if (applied && action.type === `put`) {
         recordExpectedSourceWrite([action.row], { type: `ordinary` }, true)
@@ -697,6 +716,14 @@ async function runReplayScenario(
       }
       assertSource()
       assertRawPublication(`raw publication after ${action.type}`)
+      sourceCheckpoint?.(
+        actionIndex,
+        applied &&
+          action.type === `put` &&
+          previous === 0 &&
+          action.row.value === 0 &&
+          !Object.is(previous, action.row.value),
+      )
     }
 
     subscription.unsubscribe()
@@ -722,6 +749,11 @@ async function runReplayScenario(
 
 async function runSequentialReplayScenario(
   scenario: SequentialReplayScenario,
+  options: {
+    delayCallbacks?: boolean
+    legacyLateCut?: boolean
+    reached?: () => void
+  } = {},
 ): Promise<void> {
   let begin!: () => void
   let write!: (
@@ -815,9 +847,32 @@ async function runSequentialReplayScenario(
   const visible = new Map<string | number, ReplayRow>()
   let publicationCount = 0
   const publicationBatches: Array<Array<ReplayChange>> = []
-  const subscription = collection.subscribeChanges((changes) => {
+  let holdingCallbacks = false
+  const heldCallbacks: Array<Array<ReplayChange>> = []
+  const deliver = (changes: Array<ReplayChange>) => {
     publicationCount++
     publicationBatches.push(recordPublishedChanges(visible, changes))
+  }
+  const releaseCallbacks = () => {
+    holdingCallbacks = false
+    for (const changes of heldCallbacks.splice(0)) deliver(changes)
+  }
+  const subscription = collection.subscribeChanges((changes) => {
+    const recorded = changes.map((change) => ({
+      type: change.type,
+      key: change.key,
+      value: { id: change.value.id, value: change.value.value },
+      ...(change.previousValue === undefined
+        ? {}
+        : {
+            previousValue: {
+              id: change.previousValue.id,
+              value: change.previousValue.value,
+            },
+          }),
+    }))
+    if (holdingCallbacks) heldCallbacks.push(recorded)
+    else deliver(recorded)
   })
   const reportedErrors: Array<unknown> = []
   subscription.on(`loadSubset:error`, ({ error }) => reportedErrors.push(error))
@@ -837,6 +892,9 @@ async function runSequentialReplayScenario(
           ? `Synchronous replay failure`
           : `Asynchronous replay failure`,
       )
+      holdingCallbacks =
+        options.delayCallbacks === true &&
+        (load.outcome === `resolve` || load.outcome === `reject`)
       nextLoad = load
       nextError = expectedError
       begin()
@@ -845,22 +903,34 @@ async function runSequentialReplayScenario(
       sourceRows.clear()
       await flushPromises()
 
+      expectedPublished.clear()
+      for (const row of load.rows) expectedPublished.set(row.id, { ...row })
+      const expectedBatches = [
+        publicationDiff(baseline, new Map()),
+        publicationDiff(new Map(), expectedPublished),
+      ].filter((batch) => batch.length > 0)
+      const checkBatches = () =>
+        expect(
+          publicationBatches.slice(publicationBefore).map(sortedChanges),
+        ).toEqual(expectedBatches.map(sortedChanges))
+      if (load.outcome === `resolve` || load.outcome === `reject`) {
+        if (!options.legacyLateCut)
+          oracleAssertion(
+            `raw sequential replay before acquisition settlement`,
+            checkBatches,
+          )
+        options.reached?.()
+      }
       const pendingLoad = pending[pendingBefore]
       if (load.outcome === `resolve`) pendingLoad?.deferred.resolve()
       if (load.outcome === `reject`) {
         pendingLoad?.deferred.reject(pendingLoad.error)
       }
       await flushPromises()
+      releaseCallbacks()
 
       if (load.outcome === `throw` || load.outcome === `reject`)
         expectedLastError = expectedError
-      expectedPublished.clear()
-      for (const row of load.rows) expectedPublished.set(row.id, { ...row })
-
-      const expectedBatches = [
-        publicationDiff(baseline, new Map()),
-        publicationDiff(new Map(), expectedPublished),
-      ].filter((batch) => batch.length > 0)
       oracleAssertion(
         `raw sequential replay publishes accepted transactions`,
         () =>
@@ -1293,6 +1363,11 @@ function applyOptimisticOperation(
 
 async function runOptimisticReplayScenario(
   scenario: OptimisticReplayScenario,
+  options: {
+    delayTruncate?: boolean
+    legacyLateCut?: boolean
+    reached?: () => void
+  } = {},
 ): Promise<void> {
   let begin!: () => void
   let write!: (
@@ -1352,8 +1427,26 @@ async function runOptimisticReplayScenario(
   })
   const visible = new Map<string | number, ReplayRow>()
   const batches: Array<Array<ReplayChange>> = []
-  const subscription = collection.subscribeChanges((changes) => {
+  let holdTruncate = false
+  const heldCallbacks: Array<Array<ReplayChange>> = []
+  const deliver = (changes: Array<ReplayChange>) =>
     batches.push(recordPublishedChanges(visible, changes))
+  const subscription = collection.subscribeChanges((changes) => {
+    const recorded = changes.map((change) => ({
+      type: change.type,
+      key: change.key,
+      value: { id: change.value.id, value: change.value.value },
+      ...(change.previousValue === undefined
+        ? {}
+        : {
+            previousValue: {
+              id: change.previousValue.id,
+              value: change.previousValue.value,
+            },
+          }),
+    }))
+    if (holdTruncate) heldCallbacks.push(recorded)
+    else deliver(recorded)
   })
   const transaction = createTransaction({
     mutationFn: () => mutation.promise,
@@ -1391,10 +1484,30 @@ async function runOptimisticReplayScenario(
     )
     batches.length = 0
 
+    holdTruncate = options.delayTruncate === true
     begin()
     truncate()
     commit()
     await flushPromises()
+    const afterTruncate = applyOptimisticOperation(new Map(), scenario)
+    const truncateBatches = [
+      [
+        ...publicationDiff(optimisticBaseline, new Map()),
+        ...publicationDiff(new Map(), afterTruncate),
+      ],
+    ].filter((batch) => batch.length > 0)
+    if (!options.legacyLateCut) {
+      oracleAssertion(
+        `optimistic replay truncate before mutation settlement`,
+        () => {
+          expect(batches.map(sortedChanges)).toEqual(
+            truncateBatches.map(sortedChanges),
+          )
+          expect(sortedRows(visible)).toEqual(sortedRows(afterTruncate))
+        },
+      )
+    }
+    options.reached?.()
     // A loadSubset adapter commits its request-scoped rows before its
     // promise settles. The persisting mutation holds them; they publish with
     // the drop of its optimistic state when it settles.
@@ -1406,6 +1519,8 @@ async function runOptimisticReplayScenario(
     if (scenario.outcome === `resolve`) replay.resolve()
     else replay.reject(replayFailure)
     await flushPromises()
+    holdTruncate = false
+    for (const changes of heldCallbacks.splice(0)) deliver(changes)
     mutation.resolve()
     await transaction.when(`settled`)
     await flushPromises()
@@ -1413,7 +1528,6 @@ async function runOptimisticReplayScenario(
 
     // Truncate releases the synced baseline and replays the optimistic
     // overlay. The held source write then publishes with overlay settlement.
-    const afterTruncate = applyOptimisticOperation(new Map(), scenario)
     const expected = replaySource
     const expectedBatches = [
       [
@@ -1446,9 +1560,6 @@ async function runOptimisticReplayScenario(
     await collection.cleanup()
   }
 }
-
-const { multiplier } = readOracleRunConfig()
-const generatedRuns = 30 * multiplier
 
 /**
  * A truncate deletes the selected baseline. During source callback reentry,
@@ -1674,32 +1785,99 @@ describe(`CollectionSubscription replay oracle`, () => {
     check: forwardAssertionJudgment,
   })
 
-  // A truncate starts an empty row prefix, so a prior zero sign can only
-  // affect a same-key update within an applied prefix. Cross both signs
-  // after the same generated replay histories while preserving their cuts.
-  it(`publishes signed-zero source updates after generated replays`, async () => {
-    oracleRoute(`fixed seed`)
-    zeroSignReplacements = 0
-    const histories = fc.sample(
-      replayScenarioArbitrary,
-      oracleFixedSeed(1756, { numRuns: generatedRuns }),
-    )
-    for (const [index, scenario] of histories.entries()) {
-      const [id] = scenario.demandIds
-      if (id === undefined) throw new Error(`Missing generated demand`)
-      const from = index % 2 === 0 ? 0 : -0
-      await runReplayScenario({
-        ...scenario,
-        afterSettlement: [
-          ...scenario.afterSettlement,
-          { type: `put`, row: { id, value: from } },
-          { type: `put`, row: { id, value: -from } },
-        ],
-      })
+  // The final put is the required cut. Earlier sign changes cannot supply it.
+  // Fresh constructions retain the generated replay and source-action prefix.
+  const zeroStates = [
+    `appended positive-to-negative zero update`,
+    `appended negative-to-positive zero update`,
+  ]
+  const zeroBuilder = `append an opposite-sign source update`
+  const zeroLaw = `each generated replay publishes its appended signed-zero update`
+  const appendZeroChange = (scenario: ReplayScenario): ReplayScenario => {
+    const id = scenario.demandIds[0]!
+    return {
+      ...scenario,
+      afterSettlement: [
+        ...scenario.afterSettlement,
+        { type: `put`, row: { id, value: 0 } },
+        { type: `put`, row: { id, value: -0 } },
+        { type: `put`, row: { id, value: 0 } },
+      ],
     }
-    oracleAssertion(`each generated replay reaches a signed-zero update`, () =>
-      expect(zeroSignReplacements).toBeGreaterThanOrEqual(histories.length),
-    )
+  }
+  oracleProperty({
+    id: `subscription-replay.signed-zero`,
+    law: {
+      statement: zeroLaw,
+      authority: `2026-10-29 signed-zero row-value decision; ORC-015 required reach.`,
+      limits: `The existing replay grammar followed by a sign-only source update.`,
+    },
+    owns: [`src/collection/subscription.ts`],
+    histories: {
+      arbitrary: reconstructibleReplayScenarioArbitrary.map(
+        appendZeroChange,
+        (value) => {
+          if (typeof value !== `object` || value === null)
+            throw new Error(`Expected a signed-zero replay history`)
+          const history = value as ReplayScenario
+          const suffix = history.afterSettlement.slice(-3)
+          const id = history.demandIds[0]
+          if (
+            suffix.length !== 3 ||
+            suffix.some(
+              (action, index) =>
+                action.type !== `put` ||
+                action.row.id !== id ||
+                !Object.is(action.row.value, index === 1 ? -0 : 0),
+            )
+          )
+            throw new Error(`Missing signed-zero replay suffix`)
+          return {
+            ...history,
+            afterSettlement: history.afterSettlement.slice(0, -3),
+          }
+        },
+      ),
+      fixedSeeds: [1756],
+      runs: 30,
+      states: zeroStates,
+      constructed: [
+        {
+          name: zeroBuilder,
+          enters: zeroStates,
+          build: (history: ReplayScenario) =>
+            appendZeroChange({
+              ...history,
+              afterSettlement: history.afterSettlement.slice(0, -3),
+            }),
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(zeroLaw, plan, observe, () =>
+        runReplayScenario(plan.history, undefined, (index, signChanged) => {
+          const offset = index - (plan.history.afterSettlement.length - 2)
+          if (offset >= 0 && signChanged) observe(zeroStates[offset]!, true)
+        }),
+      ),
+    check: (_plan, observations, judgment) =>
+      requirePublicationReach(observations, judgment, zeroStates, zeroLaw),
+    reached: (_plan, observations) =>
+      observations
+        .filter(
+          ({ checkpoint, value }) =>
+            zeroStates.includes(checkpoint) && value === true,
+        )
+        .map(({ checkpoint }) => checkpoint),
+    calibrations: zeroStates.map((state) => ({
+      name: `missing ${state} despite earlier sign changes`,
+      law: zeroLaw,
+      history: { constructed: zeroBuilder },
+      corrupt: (observations) =>
+        observations.filter(({ checkpoint }) => checkpoint !== state),
+    })),
   })
 })
 
@@ -2130,6 +2308,20 @@ oracleProperty({
     arbitrary: sequentialReplayScenarioArbitrary,
     runs: 30,
     fixedSeeds: [1761],
+    states: [`async sequential transactions applied before load settlement`],
+    constructed: ([`resolve`, `reject`] as const).map((outcome) => ({
+      name: `apply sequential transactions before ${outcome}`,
+      enters: [`async sequential transactions applied before load settlement`],
+      build: (history: SequentialReplayScenario): SequentialReplayScenario => ({
+        ...history,
+        initialRows: [{ id: `one`, value: 1 }],
+        // Replacing one load preserves the original one-to-three-load grammar.
+        loads: [
+          { rows: [{ id: `one`, value: 2 }], outcome },
+          ...history.loads.slice(1),
+        ],
+      }),
+    })),
     fixed: [
       {
         name: `publishes a new transaction restoring a row after a synchronous replay failure`,
@@ -2150,9 +2342,57 @@ oracleProperty({
       `A load failure preserves applied raw source writes and reports the original error.`,
       plan,
       observe,
-      () => runSequentialReplayScenario(plan.history),
+      () =>
+        runSequentialReplayScenario(plan.history, {
+          reached: () =>
+            observe(
+              `async sequential transactions applied before load settlement`,
+              true,
+            ),
+        }),
     ),
-  check: forwardAssertionJudgment,
+  check: (plan, observations, judgment) =>
+    requirePublicationReach(
+      observations,
+      judgment,
+      plan.history.loads.some(
+        ({ outcome }) => outcome === `resolve` || outcome === `reject`,
+      )
+        ? [`async sequential transactions applied before load settlement`]
+        : [],
+      `sequential applied publication`,
+    ),
+  reached: (_plan, observations) =>
+    observations
+      .filter(({ value }) => value === true)
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: ([`resolve`, `reject`] as const).map((outcome) => ({
+    name: `late-only sequential check accepts callbacks delayed until ${outcome}`,
+    law: `sequential applied publication`,
+    history: { constructed: `apply sequential transactions before ${outcome}` },
+    driver: (
+      plan: { history: SequentialReplayScenario },
+      observe: (checkpoint: string, value: unknown) => void,
+    ) =>
+      recordAssertionJudgment(
+        `sequential applied publication`,
+        plan,
+        observe,
+        async () => {
+          await runSequentialReplayScenario(plan.history, {
+            delayCallbacks: true,
+            legacyLateCut: true,
+          })
+          observe(
+            `legacy late-only sequential comparison accepted the delayed trace`,
+            true,
+          )
+          await runSequentialReplayScenario(plan.history, {
+            delayCallbacks: true,
+          })
+        },
+      ),
+  })),
 })
 
 // The existing independent helper retains its model and comparison checkpoints.
@@ -2245,6 +2485,19 @@ oracleProperty({
     arbitrary: optimisticReplayScenarioArbitrary,
     runs: 30,
     fixedSeeds: [1759],
+    states: [`truncate compared before optimistic settlement`],
+    constructed: [
+      {
+        name: `truncate a retained baseline beneath an optimistic insert`,
+        enters: [`truncate compared before optimistic settlement`],
+        build: (
+          history: OptimisticReplayScenario,
+        ): OptimisticReplayScenario => ({
+          ...history,
+          operation: `insert`,
+        }),
+      },
+    ],
   },
   resolve: (history) => ({ history }),
   model: recordedAssertionJudgment,
@@ -2253,7 +2506,264 @@ oracleProperty({
       `Replay preserves optimistic overlays until their existing settlement checkpoint.`,
       plan,
       observe,
-      () => runOptimisticReplayScenario(plan.history),
+      () =>
+        runOptimisticReplayScenario(plan.history, {
+          reached: () =>
+            observe(`truncate compared before optimistic settlement`, true),
+        }),
     ),
-  check: forwardAssertionJudgment,
+  check: (_plan, observations, judgment) =>
+    requirePublicationReach(
+      observations,
+      judgment,
+      [`truncate compared before optimistic settlement`],
+      `optimistic truncate publication`,
+    ),
+  reached: (_plan, observations) =>
+    observations
+      .filter(({ value }) => value === true)
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: [
+    {
+      name: `late-only optimistic check accepts a truncate delayed until settlement`,
+      law: `optimistic truncate publication`,
+      history: {
+        constructed: `truncate a retained baseline beneath an optimistic insert`,
+      },
+      driver: (
+        plan: { history: OptimisticReplayScenario },
+        observe: (checkpoint: string, value: unknown) => void,
+      ) =>
+        recordAssertionJudgment(
+          `optimistic truncate publication`,
+          plan,
+          observe,
+          async () => {
+            await runOptimisticReplayScenario(plan.history, {
+              delayTruncate: true,
+              legacyLateCut: true,
+            })
+            observe(
+              `legacy late-only optimistic comparison accepted the delayed trace`,
+              true,
+            )
+            await runOptimisticReplayScenario(plan.history, {
+              delayTruncate: true,
+            })
+          },
+        ),
+    },
+  ],
+})
+
+/** A replay can synchronously apply two load transactions before either load
+ * promise settles. The source owns each transaction boundary. The raw batch
+ * judgment retains those boundaries while allowing the two disjoint demand
+ * loads in either order. The ordinary storage witness also keeps its live
+ * query peer behind that peer's complete-result publication boundary.
+ */
+type TransactionPartitionHistory = {
+  initial: [number, number]
+  replacement: [number, number]
+  reverse: boolean
+}
+const transactionPartitionState = `two source transactions applied with both replay loads pending`
+const transactionPartitionLaw = `raw replay preserves each applied transaction's callback batch`
+const normalizeTransactionBatches = (
+  batches: ReadonlyArray<ReadonlyArray<ReplayChange>>,
+) => {
+  const [truncate, ...loads] = batches.map((batch) => sortedChanges(batch))
+  return [
+    truncate,
+    ...loads.sort((left, right) =>
+      String(left[0]?.key).localeCompare(String(right[0]?.key)),
+    ),
+  ]
+}
+oracleProperty({
+  id: `subscription-replay.transaction-partition`,
+  law: {
+    statement: transactionPartitionLaw,
+    authority: `2026-10-30 raw Collection publication decision; Collection.subscribeChanges transaction batches.`,
+    limits: `Two disjoint demands, synchronous per-load source writes, held acquisition promises, one truncate. Distinct demand acquisition order is free.`,
+  },
+  owns: [`src/collection/subscription.ts`],
+  histories: {
+    arbitrary: fc.record({
+      initial: fc.tuple(fc.integer(), fc.integer()),
+      replacement: fc.tuple(fc.integer(), fc.integer()),
+      reverse: fc.boolean(),
+    }),
+    fixedSeeds: [20261130],
+    runs: 30,
+    states: [transactionPartitionState],
+    constructed: [
+      {
+        name: `apply two independent replay transactions`,
+        enters: [transactionPartitionState],
+        build: (history: TransactionPartitionHistory) => ({ ...history }),
+      },
+    ],
+  },
+  resolve: (history) => ({ history }),
+  model: ({ history }) => {
+    const rows = [`one`, `two`].map((id, index) => ({
+      id: id as ReplayRow[`id`],
+      value: history.replacement[index]!,
+    }))
+    const initial = rows.map(({ id }, index) => ({
+      id,
+      value: history.initial[index]!,
+    }))
+    return {
+      rows,
+      batches: [
+        publicationDiff(rowsById(initial), new Map()),
+        ...rows.map((row) => [
+          { type: `insert` as const, key: row.id, value: row },
+        ]),
+      ],
+    }
+  },
+  driver: async ({ history }, observe) => {
+    let source!: Parameters<
+      SyncConfig<ReplayRow>[`sync`]
+    >[0]
+    const gate = createDeferred<void>()
+    let replaying = false
+    let pending = 0
+    const ids = [`one`, `two`] as const
+    const where = ids.map(
+      (id) => new Func(`eq`, [new PropRef([`id`]), new Value(id)]),
+    )
+    const batches: Array<Array<ReplayChange>> = []
+    const visible = new Map<string | number, ReplayRow>()
+    const collection = createCollection<ReplayRow>({
+      getKey: ({ id }) => id,
+      syncMode: `on-demand`,
+      sync: {
+        sync: (operations) => {
+          source = operations
+          operations.markReady()
+          return {
+            loadSubset: (options) => {
+              const index = where.findIndex(
+                (predicate) => predicate === options.where,
+              )
+              if (index < 0) throw new Error(`unknown partition demand`)
+              operations.begin()
+              operations.write({
+                type: `insert`,
+                value: {
+                  id: ids[index]!,
+                  value: (replaying ? history.replacement : history.initial)[
+                    index
+                  ]!,
+                },
+              })
+              operations.commit()
+              if (!replaying) return true
+              pending++
+              return gate.promise
+            },
+          }
+        },
+      },
+    })
+    const subscription = collection.subscribeChanges((changes) =>
+      batches.push(recordPublishedChanges(visible, changes)),
+    )
+    try {
+      for (const index of history.reverse ? [1, 0] : [0, 1])
+        subscription.requestSnapshot({
+          where: where[index],
+          optimizedOnly: false,
+        })
+      batches.length = 0
+      replaying = true
+      source.begin()
+      source.truncate()
+      source.commit()
+      await flushPromises()
+      if (pending === 2 && subscription.status === `loadingSubset`)
+        observe(transactionPartitionState, true)
+      observe(`raw transaction batches`, {
+        batches: batches.map(sortedChanges),
+        rows: sortedRows(visible),
+      })
+    } finally {
+      gate.resolve()
+      await flushPromises()
+      subscription.unsubscribe()
+      await collection.cleanup()
+    }
+  },
+  check: (_plan, observations, expected) => {
+    if (
+      !observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint === transactionPartitionState && value === true,
+      )
+    )
+      return violation(
+        `transaction partition reach`,
+        `both held acquisitions were not entered`,
+        transactionPartitionLaw,
+      )
+    const actual = observations.find(
+      ({ checkpoint }) => checkpoint === `raw transaction batches`,
+    )?.value as typeof expected | undefined
+    try {
+      expect(actual?.rows).toEqual(expected.rows)
+      expect(actual && normalizeTransactionBatches(actual.batches)).toEqual(
+        normalizeTransactionBatches(expected.batches),
+      )
+      return pass
+    } catch (error) {
+      if (!(error instanceof Error) || error.name !== `AssertionError`)
+        throw error
+      return violation(
+        `raw transaction callback partition`,
+        error.message,
+        transactionPartitionLaw,
+      )
+    }
+  },
+  reached: (_plan, observations) =>
+    observations
+      .filter(
+        ({ checkpoint, value }) =>
+          checkpoint === transactionPartitionState && value === true,
+      )
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: [
+    {
+      name: `flattening accepts two source transactions coalesced into one callback`,
+      law: transactionPartitionLaw,
+      history: { constructed: `apply two independent replay transactions` },
+      corrupt: (observations) =>
+        observations.map((observation) => {
+          if (observation.checkpoint !== `raw transaction batches`)
+            return observation
+          const actual = observation.value as {
+            batches: Array<Array<ReplayChange>>
+            rows: Array<ReplayRow>
+          }
+          const [truncate, ...loads] = actual.batches
+          const merged = [truncate!, loads.flat()]
+          // The original flattened receiving assertion accepts this exact mutant.
+          expect(merged.slice(1).flat()).toEqual(loads.flat())
+          return { ...observation, value: { ...actual, batches: merged } }
+        }),
+    },
+    {
+      name: `missing held two-transaction premise`,
+      law: transactionPartitionLaw,
+      history: { constructed: `apply two independent replay transactions` },
+      corrupt: (observations) =>
+        observations.filter(
+          ({ checkpoint }) => checkpoint !== transactionPartitionState,
+        ),
+    },
+  ],
 })

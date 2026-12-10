@@ -56,12 +56,6 @@ export const registrationExceptions = [
     why: `A census of at least 5 zero-sign source writes over fixed seed 1657005.`,
   },
   {
-    file: `packages/db/tests/collection-subscription-replay-oracle.property.test.ts`,
-    reports: 1,
-    retiredBy: `F33`,
-    why: `A census of more than 0 over fixed seed 1756.`,
-  },
-  {
     file: `packages/db/tests/d2-source-reconciliation-oracle.property.test.ts`,
     reports: 1,
     retiredBy: `F33`,

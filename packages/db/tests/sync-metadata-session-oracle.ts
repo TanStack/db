@@ -1,4 +1,6 @@
-import { fc } from '@fast-check/vitest'
+import fc from 'fast-check'
+import { captureMetadataDiagnosticError } from './sync-metadata-diagnostics'
+import type { MetadataDiagnosticError } from './sync-metadata-diagnostics'
 
 /**
  * # What does a sync source read back, and what do consumers see?
@@ -66,9 +68,14 @@ import { fc } from '@fast-check/vitest'
  *   re-inserts without explicit metadata leave durable metadata alone. A
  *   named current-run write is source-written (D11); under unknown writes,
  *   differing stored metadata may become source-written (D15 and D18).
- * - Metadata written for a missing row stays in this sync run until a source
- *   deletes the row (D16). It is not durable. Recreating the row without a
- *   metadata write cannot make that run-only value durable (D9/D18).
+ * - Row metadata exists only with its row (decision 23, which retires D16).
+ *   `metadata.row.set` throws when the row is missing from the source's
+ *   view at the call and records nothing; `metadata.row.delete` of a missing
+ *   row changes nothing. Independent transactions can still order a legal
+ *   set after its row's delete. That write never happened: a read gives no
+ *   metadata while the row is missing, a later recreation does not revive
+ *   it, and a later seed is not beneath it. A peer's metadata for a row this tab lacks is dropped the
+ *   same way.
  *
  * Authority: maintainer decisions of 2026-10-22 to borrow standard theory and
  * to place seeds beneath source writes (D4, D5, and its clarification "b");
@@ -77,7 +84,7 @@ import { fc } from '@fast-check/vitest'
  * share the sync API with the source; the glossary
  * entries for accepted sync transactions and the exposed authoritative base;
  * and the row-metadata write rules of 2026-10-05 for implicit metadata.
- * Decisions 9, 11, 14, 15, 16 and 18 are recorded in
+ * Decisions 9, 11, 14, 15, 18 and 23 are recorded in
  * `docs/contributing/oracle-reviews/2026-10-22-sync-metadata-session.md`.
  *
  * ## Limits
@@ -92,7 +99,11 @@ import { fc } from '@fast-check/vitest'
  * storage read in flight. Only the peer grammars model storage, so only they
  * compare stored rows after settlement. Durable metadata is also compared
  * after each action whose storage I/O is not held, and after settlement.
- * A restart reads storage, but this oracle's claim ends with one sync run. A
+ * The general session grammars judge one sync run. The companion
+ * `sync-metadata-recreation-campaign-oracle.ts` additionally compares two fresh
+ * sync runs with this model's durable projection after the authored runs end.
+ * Native SQLite and OPFS close/reopen the file; Electron uses fresh IPC adapter
+ * resolutions over its existing main-process SQLite host. A
  * source update of an absent row is not a legal history (the change-message
  * protocol), so it is not generated; it arises only when an inner
  * transaction's update commits ahead of the enclosing write it relied on.
@@ -103,8 +114,13 @@ import { fc } from '@fast-check/vitest'
  * D15 storage observation. The companion `sync-metadata-recovery-oracle.ts`
  * uses this same model and source comparison for held response, storage-read
  * and captured-row application cuts, crossed with seeds, peer writes and
- * cleanup. Arbitrary overlapping recoveries, cache claim expiry, persisted
- * cache generation rotation and the necessity of gap detection remain outside
+ * cleanup. The cache-lineage and cleanup-lineage companions in
+ * db-sqlite-persistence-core/tests reuse this model for selected exact-claim
+ * retirement/expiry, private callback recovery and actual Collection
+ * cleanup/restart compositions. Their generated receiving qualification and
+ * review status is recorded in 2026-12-07-metadata-claim-lineage.md. Their
+ * registration alone supplies no receiving or closure evidence. Arbitrary
+ * overlapping recoveries and the necessity of gap detection remain outside
  * these bounded schedules.
  */
 
@@ -132,11 +148,19 @@ export type SessionRowKey = (typeof sessionRowKeys)[number]
 export type SessionCollectionKey = (typeof sessionCollectionKeys)[number]
 
 type PeerNoticeGap =
-  boolean | `before-same-key-replacement` | `unchanged-marker`
+  | boolean
+  | `before-same-key-replacement`
+  | `unchanged-marker`
+  | `snapshot-overtakes-metadata`
 
 export type SessionAction =
   | { type: `begin` }
-  | { type: `commit` }
+  /**
+   * `guard` commits through the host's source-progress guard (grammar P5):
+   * `accepted` is an ordinary commit; `refused` rejects the commit's receipt
+   * and writes nothing.
+   */
+  | { type: `commit`; guard?: `accepted` | `refused` }
   | { type: `cancel` }
   /**
    * Aborts the signal of the newest outermost transaction committed during
@@ -145,7 +169,11 @@ export type SessionAction =
    * there (decision 21).
    */
   | { type: `abandon` }
-  | { type: `rowSet`; key: SessionRowKey }
+  /**
+   * `unchanged` writes the metadata the source reads now, as an explicit
+   * write equal to it (for example equal to a seed's).
+   */
+  | { type: `rowSet`; key: SessionRowKey; unchanged?: boolean }
   | { type: `rowDelete`; key: SessionRowKey }
   | { type: `upsert`; key: SessionRowKey; metadata: boolean }
   | { type: `reinsert`; key: SessionRowKey; metadata: boolean }
@@ -157,7 +185,22 @@ export type SessionAction =
       undefinedValue?: boolean
     }
   | { type: `collectionDelete`; key: SessionCollectionKey }
-  | { type: `hold`; store?: boolean; read?: boolean }
+  /**
+   * `recovery` holds this tab's next recovery at that phase instead of its
+   * own writes; a notice that arrives meanwhile waits for that recovery.
+   */
+  | {
+      type: `hold`
+      store?: boolean
+      read?: boolean
+      recovery?: SessionRecoveryPhase
+      /**
+       * `reply` holds this tab's next source commit's durable reply (grammar
+       * P4). The source reads the commit; consumers wait; peer notices still
+       * arrive.
+       */
+      reply?: boolean
+    }
   | { type: `release` }
   | { type: `seed`; key: SessionRowKey; narrow?: boolean; bare?: boolean }
   | { type: `insertOverSeed`; key: SessionRowKey; metadata: boolean }
@@ -186,16 +229,69 @@ export type SessionAction =
        */
       rewrites?: boolean
     }
+  /**
+   * Another tab commits one transaction of ordered effects to storage
+   * (session receiving grammar P1). Its notice is delivered, withheld until a
+   * later `deliver`, or lost; a lost or withheld transaction stays unknown to
+   * this tab until a delivery or a named journal recovery reveals it at its
+   * original position.
+   */
+  | {
+      type: `peerTx`
+      id: string
+      effects: ReadonlyArray<PeerEffect>
+      delivery: `deliver` | `withhold` | `lose`
+    }
+  /** Releases a withheld peer transaction's notice (grammar P2). */
+  | { type: `deliver`; id: string }
+  /**
+   * This tab reads storage without a notice (grammar P3). `unknown` reads
+   * the baseline without transaction names; D15 judges it when this tab
+   * reports the read as unknown.
+   */
+  | { type: `recover`; kind: `unknown` }
+  /**
+   * This tab asks the leader to reconcile one lost or withheld peer
+   * transaction by ID. Its reply is a full reload without a complete
+   * source-effect claim, so D15 judges it when this tab reports it unknown.
+   */
+  | { type: `recover`; kind: `reconcile`; id: string }
+
+/**
+ * One effect of a peer transaction. `metadata` with `restores` writes the
+ * metadata its key had before that earlier peer transaction; `snapshot`
+ * rewrites every stored row and its metadata unchanged, and its notice names
+ * no keys.
+ */
+export type PeerEffect =
+  | {
+      op: `row` | `partial` | `metadata` | `metadata-delete` | `delete`
+      key: SessionRowKey
+      restores?: string
+      /** Writes the metadata this tab's source reads now for the key. */
+      sourceValue?: boolean
+    }
+  | { op: `snapshot` }
+  | { op: `truncate` }
+
+/** Where a held recovery waits: its response, storage read or application. */
+export type SessionRecoveryPhase = `response` | `read` | `application`
 
 /**
  * How another tab's source write reaches this tab: a notice that names the
- * row with its metadata, its metadata alone, or its delete, a notice that
+ * row with its metadata, a metadata set or delete, or its row delete, a notice that
  * names no keys and makes this tab reload every row from storage, or a
  * reset of storage (`collection:reset`). Model-only term: a peer is another
  * tab; its notice is the `tx:committed` or `collection:reset` message.
  */
 export type PeerNotice =
-  `row` | `partial` | `metadata` | `delete` | `reload` | `reset`
+  | `row`
+  | `partial`
+  | `metadata`
+  | `metadata-delete`
+  | `delete`
+  | `reload`
+  | `reset`
 
 /**
  * A grammar profile fixes which actions the grammar may choose and the nesting depth.
@@ -244,6 +340,11 @@ export type SessionGrammar = {
    * as a seed accepted before any action (decision of 2026-10-23).
    */
   cached?: boolean
+  /**
+   * Whether histories may use the receiving grammar's peer transactions,
+   * deliveries and recovery holds (session receiving grammar P1, P2, P4).
+   */
+  peerTransactions?: boolean
   /**
    * Whether an insert over a different row replaces it, as the persisted
    * wrapper's inserts do (maintainer decision C1 of 2026-10-23; the SQLite
@@ -648,6 +749,7 @@ export function sessionActionArbitrary(
             fc.constantFrom<PeerNotice>(
               `row`,
               `metadata`,
+              `metadata-delete`,
               `delete`,
               `reload`,
               `reset`,
@@ -873,20 +975,31 @@ export const queuedMetadataRepairHistoriesArbitrary =
   queuedMetadataRepairInputArbitrary.map(queuedMetadataRepairBatch)
 
 /**
- * D16 keeps metadata written while a row is missing in this run, without
- * storing it. An enclosing update can recreate the row after an inner delete
- * commits first. Keeping that metadata still does not write it (D9/D18).
- * Named writes of the same key replace it (D11), unknown writes use D15, and
- * source deletes and truncates clear it. Each batch includes these boundaries
- * and immediate/core-held implicit/explicit writes. Repetition varies the
- * missing-row value. The source-truncate prefix removes the prior seed and
- * creates a source row before reconstructing the same nested history.
+ * Row metadata exists only with its row (decision 23). Each case writes row
+ * 1's metadata where the row is missing, in two ways. The enclosing
+ * transaction writes it while the row exists, which is legal at the call.
+ * The inner transaction then deletes the row and writes its metadata, which
+ * the sync API rejects. The inner transaction commits first, so in commit
+ * order the enclosing write lands on the missing row and writes none. The
+ * enclosing transaction then recreates the row, with or without metadata; a
+ * recreation without it revives nothing (D9/D18). The tails follow with
+ * named writes of the same key (D11), unknown writes (D15), and source
+ * deletes and truncates. Each batch crosses immediate and core-held
+ * application with explicit and kept metadata. Repetition varies the
+ * rejected and dropped values. The source-truncate prefix removes the prior
+ * seed and creates the source row; the other cases create it first.
  */
 export const missingRowMetadataCases: ReadonlyArray<{
   name: string
   held?: boolean
   metadata?: boolean
   priorTruncate?: boolean
+  /**
+   * The sets commit in their own transaction, begun while the outer update
+   * still holds the row, so they land after the delete without sharing the
+   * recreating transaction.
+   */
+  committedSets?: boolean
   tail: ReadonlyArray<SessionAction>
 }> = [
   ...[false, true].flatMap((held) =>
@@ -897,6 +1010,12 @@ export const missingRowMetadataCases: ReadonlyArray<{
       tail: [{ type: `peer`, key: 2, notice: `row` }] as Array<SessionAction>,
     })),
   ),
+  ...[false, true].map((held) => ({
+    name: `committed sets dropped before recreation: ${held ? `core held` : `immediate`}`,
+    held,
+    committedSets: true,
+    tail: [{ type: `peer`, key: 2, notice: `row` }] as Array<SessionAction>,
+  })),
   ...[false, true].map((held) => ({
     name: `after source truncate: ${held ? `core held` : `immediate`}`,
     held,
@@ -945,28 +1064,50 @@ export const missingRowMetadataRepeatsArbitrary = fc.integer({ min: 1, max: 3 })
 /** Every missing-row case of one batch, from its repeat count. */
 export function missingRowMetadataBatch(repeats: number) {
   return missingRowMetadataCases.map(
-    ({ name, held, metadata, priorTruncate, tail }) => {
+    ({ name, held, metadata, priorTruncate, committedSets, tail }) => {
+      const metadataWrites = Array.from(
+        { length: repeats },
+        (): SessionAction => ({ type: `rowSet`, key: 1 }),
+      )
+      if (committedSets) {
+        const history: Array<SessionAction> = [
+          { type: `begin` },
+          { type: `upsert`, key: 1, metadata: false },
+          { type: `commit` },
+          ...(held ? [{ type: `hold` as const }] : []),
+          { type: `begin` },
+          { type: `upsert`, key: 1, metadata: false },
+          { type: `begin` },
+          { type: `remove`, key: 1 },
+          { type: `commit` },
+          { type: `begin` },
+          ...metadataWrites,
+          { type: `commit` },
+          { type: `commit` },
+          ...(held ? [{ type: `release` as const }] : []),
+          ...tail,
+        ]
+        return { name, history }
+      }
       const history: Array<SessionAction> = [
         ...(priorTruncate
           ? [
               { type: `begin` as const },
               { type: `truncate` as const },
               { type: `commit` as const },
-              { type: `begin` as const },
-              { type: `upsert` as const, key: 1 as const, metadata: false },
-              { type: `commit` as const },
             ]
           : []),
+        { type: `begin` },
+        { type: `upsert`, key: 1, metadata: false },
+        { type: `commit` },
         ...(held ? [{ type: `hold` as const }] : []),
         { type: `begin` },
-        { type: `upsert`, key: 1, metadata: metadata === true },
+        ...metadataWrites,
         { type: `begin` },
         { type: `remove`, key: 1 },
-        ...Array.from({ length: repeats }, (): SessionAction => ({
-          type: `rowSet`,
-          key: 1,
-        })),
+        ...metadataWrites,
         { type: `commit` },
+        { type: `upsert`, key: 1, metadata: metadata === true },
         { type: `commit` },
         ...(held ? [{ type: `release` as const }] : []),
         ...tail,
@@ -1034,11 +1175,35 @@ export function historyRegimes(
   // settled storage check then reads what storage kept of that row. The drop
   // counts once an outermost commit accepts it.
   let pendingDrop = false
+  // For each open transaction, the keys whose metadata it sets and whose row
+  // it writes; a commit of a set without its row's write is a separate set.
+  const openWrites: Array<{ sets: Set<number>; rows: Set<number> }> = []
+  let separateSet = false
   for (const [step, action] of history.entries()) {
     if (!isLegal(grammar, model, action)) continue
+    if (action.type === `begin`)
+      openWrites.push({ sets: new Set(), rows: new Set() })
+    else if (action.type === `commit` || action.type === `cancel`) {
+      const closed = openWrites.pop()
+      if (
+        action.type === `commit` &&
+        openWrites.length > 0 &&
+        [...(closed?.sets ?? [])].some((key) => !closed!.rows.has(key))
+      )
+        separateSet = true
+    } else if (`key` in action && typeof action.key === `number`)
+      (action.type === `rowSet`
+        ? openWrites.at(-1)?.sets
+        : openWrites.at(-1)?.rows
+      )?.add(action.key)
     if (action.type === `hold` && action.read === true) reading = true
     if (action.type === `release`) reading = false
-    if (reading && writesSource(action) && model.depth > 0)
+    // The sync API rejects row metadata for a missing row (decision 23).
+    const rejectsMetadata =
+      action.type === `rowSet` &&
+      model.depth > 0 &&
+      !model.sourceRow(action.key).present
+    if (reading && writesSource(action) && model.depth > 0 && !rejectsMetadata)
       regimes.add(`write during a storage read`)
     // A read hold over rows the source already committed reads them back.
     if (
@@ -1050,6 +1215,7 @@ export function historyRegimes(
     const before = {
       held: model.heldTransactions,
       depth: model.depth,
+      landsOnMissingRow: model.metadataWriteLandsOnMissingRow(),
       invalidations: model.invalidations,
       replacedConflicts: model.replacedConflicts,
       invalid: model.depth > 0 && model.innermostInvalid,
@@ -1089,6 +1255,23 @@ export function historyRegimes(
       if (action.type === `commit` && pendingDrop)
         regimes.add(`accepted update drops a field`)
       pendingDrop = false
+    }
+    if (rejectsMetadata) regimes.add(`row metadata for a missing row`)
+    if (model.metadataWriteLandsOnMissingRow())
+      regimes.add(`metadata write lands on a missing row`)
+    // An inner commit that puts its own set where its row is missing: the
+    // accepted transaction applies ahead of the one that creates the row.
+    if (
+      action.type === `commit` &&
+      before.depth >= 2 &&
+      !before.landsOnMissingRow &&
+      model.metadataWriteLandsOnMissingRow()
+    )
+      regimes.add(`an accepted set lands before its row`)
+    if (model.metadataWriteLandsOnMissingRow(true)) {
+      regimes.add(`recreation after a dropped metadata write`)
+      if (separateSet)
+        regimes.add(`recreation after a dropped committed metadata write`)
     }
     if (before.held >= 2) regimes.add(`read with two held transactions`)
     if (model.depth > 0 && model.heldTransactions >= 1)
@@ -1259,11 +1442,77 @@ export const regimeConstructions = {
     commit,
   ],
   'write during a storage read': (grammar) => [
+    begin,
+    upsert(1, false),
+    commit,
     sessionHold(grammar, `read`),
     begin,
     { type: `rowSet`, key: 1 },
     commit,
     release,
+  ],
+  // Row 2, which no grammar caches, is missing when its metadata is written.
+  'row metadata for a missing row': () => [
+    begin,
+    { type: `rowSet`, key: 2 },
+    commit,
+  ],
+  // The outer write and update are legal at their calls; the inner delete
+  // commits first, so the write lands on the missing row and the update
+  // then recreates it (decision 23).
+  'recreation after a dropped metadata write': () => [
+    begin,
+    upsert(2, false),
+    commit,
+    begin,
+    { type: `rowSet`, key: 2 },
+    upsert(2, false),
+    begin,
+    { type: `remove`, key: 2 },
+    commit,
+    commit,
+  ],
+  // A transaction begun inside an open update sets metadata that the update
+  // makes legal, and commits after the inner delete, so its set lands on the
+  // missing row; the update's commit recreates the row (decision 23).
+  'recreation after a dropped committed metadata write': () => [
+    begin,
+    upsert(2, false),
+    commit,
+    begin,
+    upsert(2, false),
+    begin,
+    { type: `remove`, key: 2 },
+    commit,
+    begin,
+    { type: `rowSet`, key: 2 },
+    commit,
+    commit,
+  ],
+  // The inner set is legal through the outer open upsert, but the inner
+  // transaction commits first, before row 2 exists; its own update then
+  // creates the row, and the set never happened (decision 23).
+  'an accepted set lands before its row': () => [
+    begin,
+    upsert(2, false),
+    begin,
+    { type: `rowSet`, key: 2 },
+    upsert(2, false),
+    commit,
+    commit,
+  ],
+  // The outer write is legal at its call; the inner delete commits first, so
+  // the outer write lands on the missing row (decision 23).
+  'metadata write lands on a missing row': () => [
+    begin,
+    upsert(2, false),
+    commit,
+    begin,
+    { type: `rowSet`, key: 2 },
+    begin,
+    { type: `remove`, key: 2 },
+    commit,
+    commit,
   ],
   'storage read of a stored row': (grammar) => [
     begin,
@@ -1402,6 +1651,14 @@ function writesSource(action: SessionAction): boolean {
  */
 type ObjectStore = `row` | `rowMetadata` | `collection`
 type ModelValue = { present: false } | { present: true; value: unknown }
+/** Model-authored durable objects, independent of any receiving source frame. */
+export type SessionDurableProjection = ReadonlyArray<
+  [SessionRowKey, { row: ModelValue; metadata: ModelValue }]
+>
+/** Model-only source effects inferred by one D15 storage observation. */
+export type SessionStorageObservation = ReadonlyArray<
+  [ObjectStore, SessionRowKey, ModelValue]
+>
 const absent: ModelValue = { present: false }
 
 type InsertKind = `insert` | `reinsert` | `duplicate`
@@ -1446,6 +1703,11 @@ type ModelFrame = {
   status: FrameStatus
   /** Whether a transaction begun inside this one committed while it was open. */
   innerCommitted: boolean
+  /**
+   * A peer transaction this tab has not learned yet: storage holds it, but
+   * no read includes it until a delivery or a named journal reveals it.
+   */
+  unknown?: boolean
 }
 type ModelSeed = {
   key: SessionRowKey
@@ -1517,6 +1779,12 @@ export class SessionModel {
   private accepted: Array<{ frame: number } | { seed: ModelSeed }> = []
   private holding = false
   private reading = false
+  /**
+   * Model-only scheduling distinction: a wrapper has not handed these source
+   * commits to core. Even a truncate is still abandonable under D21. Ordinary
+   * accepted truncates retain their immediate-application rule.
+   */
+  private beforeHandoff = false
   /** Outermost transactions committed during the read hold, oldest first. */
   private committedDuringRead: Array<number> = []
   /** A transaction whose signal aborted; the read's end abandons it. */
@@ -1528,9 +1796,8 @@ export class SessionModel {
    * What a reload restores for each row: storage's row and metadata, which
    * the peer's notices name. Each of this tab's transactions stores the row
    * that this tab shows once it commits, fields a `DbClient` seed supplied
-   * included (decision 17), and the metadata it wrote. Row metadata of a row
-   * that storage lacks is not durable, but a reload keeps it in this tab
-   * until a source deletes the row (decision 16), so it stands here too.
+   * included (decision 17), and the metadata it wrote. A row that storage
+   * lacks has no metadata (decision 23).
    * Metadata no source wrote in this run is a seed's, and a reload after a
    * notice that names its keys keeps it as this tab shows it (decision 18).
    */
@@ -1538,7 +1805,6 @@ export class SessionModel {
     SessionRowKey,
     { row: ModelValue; metadata: ModelValue }
   >()
-
   get depth(): number {
     return this.openStack.length
   }
@@ -1646,6 +1912,32 @@ export class SessionModel {
     this.events.push({ frame, seq: this.seq++, truncate: true })
   }
 
+  /**
+   * Whether a legal row metadata write lands on its missing row in the
+   * source's order, so it writes none (decision 23). With `recreated`, the
+   * row exists again, so the dropped write must stay dropped.
+   */
+  metadataWriteLandsOnMissingRow(recreated = false): boolean {
+    const entries = this.sessionEntries()
+    return entries.some(
+      (entry, index) =>
+        `event` in entry &&
+        !entry.event.truncate &&
+        entry.event.store === `rowMetadata` &&
+        entry.event.value.present &&
+        !this.fold(`row`, entry.event.key, entries, index).present &&
+        (!recreated || this.fold(`row`, entry.event.key, entries).present),
+    )
+  }
+
+  /** The row metadata the source reads now; a missing row has none. */
+  sourceRowMetadata(key: SessionRowKey): ModelValue {
+    const entries = this.sessionEntries()
+    return this.fold(`row`, key, entries).present
+      ? this.fold(`rowMetadata`, key, entries)
+      : absent
+  }
+
   /** The row as the source sees it; the driver classifies inserts by it. */
   sourceRow(key: SessionRowKey): ModelValue {
     return this.fold(`row`, key, this.sessionEntries())
@@ -1676,10 +1968,15 @@ export class SessionModel {
       this.frames[enclosing]!.innerCommitted = true
     this.frames[frame]!.status = `accepted`
     this.accepted.push({ frame })
-    if (this.reading && this.openStack.length === 0 && !this.truncates(frame))
+    if (
+      this.reading &&
+      this.openStack.length === 0 &&
+      (this.beforeHandoff || !this.truncates(frame))
+    )
       this.committedDuringRead.push(frame)
     this.store(frame)
-    if (!this.holding || this.truncates(frame)) this.applyAccepted()
+    if (!this.holding || (this.truncates(frame) && !this.beforeHandoff))
+      this.applyAccepted()
     this.invalidateOpen()
   }
 
@@ -1715,16 +2012,18 @@ export class SessionModel {
         row: absent,
         metadata: absent,
       }
-      // D16's metadata for a missing row exists only in this run. Recreating
-      // the durable row cannot revive it without a metadata write (D9/D18).
-      // The session events still retain it for source reads.
+      // A missing row has no metadata, and recreating it without a metadata
+      // write does not revive any (decision 23, D9/D18).
+      const row = writesRow ? this.fold(`row`, key, entries) : previous.row
       this.storage.set(key, {
-        row: writesRow ? this.fold(`row`, key, entries) : previous.row,
-        metadata: writesMetadata
-          ? this.fold(`rowMetadata`, key, entries)
-          : previous.row.present
-            ? previous.metadata
-            : absent,
+        row,
+        metadata: !row.present
+          ? absent
+          : writesMetadata
+            ? this.fold(`rowMetadata`, key, entries)
+            : previous.row.present
+              ? previous.metadata
+              : absent,
       })
     }
   }
@@ -1740,6 +2039,41 @@ export class SessionModel {
     this.holding = true
     this.noticesBlocked = blocksNotices
     this.reading = reads
+  }
+
+  /** D21: source reads include deferred commits; no deferred commit is public. */
+  holdBeforeHandoff(): void {
+    this.hold(true, true)
+    this.beforeHandoff = true
+  }
+
+  /**
+   * A companion model folds independently authored storage events. Copy only
+   * its durable objects; receiving them here establishes no source writes,
+   * source receipts, or named peer metadata in this sync run.
+   */
+  durableProjection(): SessionDurableProjection {
+    return structuredClone([...this.storage])
+  }
+
+  replaceDurableProjection(projection: SessionDurableProjection): void {
+    this.storage = new Map(structuredClone(projection))
+  }
+
+  /** A complete received collection-metadata snapshot creates no source receipt. */
+  receiveCollectionMetadataSnapshot(
+    entries: ReadonlyArray<[string, unknown]>,
+  ): void {
+    const snapshot = new Map(entries)
+    this.acceptPeerFrame(
+      sessionCollectionKeys.map((key) => [
+        `collection`,
+        key,
+        snapshot.has(key)
+          ? { present: true, value: snapshot.get(key) }
+          : absent,
+      ]),
+    )
   }
 
   /**
@@ -1774,6 +2108,29 @@ export class SessionModel {
   }
 
   release(): void {
+    if (this.recoveryHold !== undefined) {
+      this.recoveryHold = undefined
+      return
+    }
+    if (this.replyHold) {
+      this.replyHold = false
+      const refused = this.refusedOnRelease
+      this.refusedOnRelease = undefined
+      if (refused !== undefined) {
+        // Restoring storage would drop a peer write staged meanwhile.
+        if (this.peerTxs.size !== refused.peerTxs)
+          throw new Error(
+            `a peer write during a refused held reply is outside the model`,
+          )
+        this.storage = refused.storage
+        this.frames[refused.frame]!.status = `aborted`
+        this.accepted = this.accepted.filter(
+          (item) => !(`frame` in item && item.frame === refused.frame),
+        )
+      }
+      for (const id of this.learnsOnRelease.splice(0))
+        this.learnPeerTransaction(id)
+    }
     const frame = this.abandoning
     if (frame !== undefined) {
       // Its writes never apply. A seed that arrived after it was judged
@@ -1804,6 +2161,7 @@ export class SessionModel {
     this.holding = false
     this.noticesBlocked = false
     this.reading = false
+    this.beforeHandoff = false
     this.committedDuringRead = []
     this.applyAccepted()
   }
@@ -1851,14 +2209,28 @@ export class SessionModel {
             ]
           : notice === `metadata`
             ? [[`rowMetadata`, key, metadata]]
-            : [
-                [`row`, key, absent],
-                [`rowMetadata`, key, absent],
-              ],
+            : notice === `metadata-delete`
+              ? [[`rowMetadata`, key, absent]]
+              : [
+                  [`row`, key, absent],
+                  [`rowMetadata`, key, absent],
+                ],
       )
       return
     }
     this.observeUnknownStorage()
+  }
+
+  /**
+   * One named peer transaction has one ordered frame (D6/D11). These are
+   * model-only object effects authored by a history, not parsed protocol data.
+   * A metadata write for a row the frame leaves missing writes none
+   * (decision 23). It creates no local applied-receipt obligation.
+   */
+  acceptNamedPeerTransaction(
+    effects: ReadonlyArray<[`row` | `rowMetadata`, SessionRowKey, ModelValue]>,
+  ): void {
+    this.acceptPeerFrame(effects)
   }
 
   /**
@@ -1892,12 +2264,27 @@ export class SessionModel {
     const metadata: ModelValue = { present: true, value: { peer: value } }
     this.storage.set(
       key,
-      notice === `metadata`
-        ? { row: previous.row, metadata }
+      notice === `metadata` || notice === `metadata-delete`
+        ? // A peer's metadata write needs its row (decision 23).
+          {
+            row: previous.row,
+            metadata:
+              notice === `metadata` && previous.row.present ? metadata : absent,
+          }
         : notice === `delete`
           ? { row: absent, metadata: absent }
           : { row, metadata },
     )
+  }
+
+  /**
+   * Stage a peer's actual source truncate into its durable projection.
+   * D13/D15 do not make that authored intent a received source effect: an
+   * ordinary full-reload notice still infers only changed stored objects.
+   * The truncate leaves the peer no row to hold metadata (decision 23).
+   */
+  stagePeerSourceTruncate(): void {
+    this.storage.clear()
   }
 
   /**
@@ -1906,7 +2293,7 @@ export class SessionModel {
    * replay details supplies the same information gap as an unnamed notice;
    * it performs no peer write. The fold uses only this model's storage.
    */
-  observeUnknownStorage(): void {
+  observeUnknownStorage(): SessionStorageObservation {
     // A held seed keeps the peer's write from this tab until a notice names
     // the row; a write of the row by this tab stores this tab's row over it
     // (decision 17).
@@ -1922,13 +2309,26 @@ export class SessionModel {
       // names its keys does a reload keep a seed's metadata (decision 18).
       const rowChanged =
         canonical(storedRow) !== canonical(this.fold(`row`, other, current))
+      // An already-absent row has no metadata to change (decision 23).
+      // An actual row drop is a source delete (D15), so its metadata clear
+      // has authority even when the current value is already absent. A later
+      // seed or newly learned older M can distinguish that equal clear.
       const metadataChanged =
-        canonical(storedMetadata) !==
-        canonical(this.fold(`rowMetadata`, other, current))
+        (rowChanged && !storedRow.present) ||
+        ((storedRow.present || rowChanged) &&
+          canonical(storedMetadata) !==
+            canonical(this.fold(`rowMetadata`, other, current)))
       if (!rowChanged && !metadataChanged) continue
       if (rowChanged) writes.push([`row`, other, storedRow])
       if (metadataChanged) writes.push([`rowMetadata`, other, storedMetadata])
     }
+    this.applyStorageObservation(writes)
+    // A companion knowledge projection can enact the SAME inferred source
+    // effects, rather than judging D15 against facts it had not learned yet.
+    return structuredClone(writes)
+  }
+
+  applyStorageObservation(writes: SessionStorageObservation): void {
     if (writes.length > 0) this.acceptPeerFrame(writes)
   }
 
@@ -1942,8 +2342,6 @@ export class SessionModel {
    * accepted; a later seed of a row it never saw still applies (decision 20).
    */
   private reset(rewrites: boolean): void {
-    // Only rows are durable; metadata of a row storage lacks stood here only
-    // for this tab (decision 16), and a reset truncates it.
     for (const key of sessionRowKeys)
       if (!rewrites || !this.storedRow(key).present) this.storage.delete(key)
     this.fenced = true
@@ -1973,8 +2371,13 @@ export class SessionModel {
   private acceptPeerFrame(
     writes: ReadonlyArray<[ObjectStore, string | number, ModelValue]>,
     truncateKeeps?: ReadonlySet<string | number>,
-  ): void {
-    this.frames.push({ status: `accepted`, innerCommitted: false })
+    unknown = false,
+  ): number {
+    this.frames.push({
+      status: `accepted`,
+      innerCommitted: false,
+      ...(unknown ? { unknown } : {}),
+    })
     const frame = this.frames.length - 1
     const truncates = truncateKeeps !== undefined
     if (truncates)
@@ -2000,7 +2403,251 @@ export class SessionModel {
       })
     this.accepted.push({ frame })
     // A transaction that truncates applies at once, as a commit's does.
-    if (!this.holding || truncates) this.applyAccepted()
+    if (!this.holding || (truncates && !this.beforeHandoff))
+      this.applyAccepted()
+    this.invalidateOpen()
+    return frame
+  }
+
+  /**
+   * Peer transactions authored as `peerTx`: each one's named frame, whether
+   * its notice names no keys, and whether its notice is still withheld.
+   */
+  private peerTxs = new Map<
+    string,
+    {
+      frame?: number
+      reload: boolean
+      withheld: boolean
+      /** Each touched key's stored metadata before this transaction. */
+      before: Map<SessionRowKey, ModelValue>
+    }
+  >()
+  private recoveryHold: SessionRecoveryPhase | undefined
+
+  /** Whether a recovery hold is armed (grammar P4). */
+  get isHoldingRecovery(): boolean {
+    return this.recoveryHold !== undefined
+  }
+
+  holdRecovery(phase: SessionRecoveryPhase): void {
+    this.recoveryHold = phase
+  }
+
+  private replyHold = false
+  /** Whether a source commit's durable reply is held (grammar P4). */
+  get isHoldingReply(): boolean {
+    return this.replyHold
+  }
+
+  /** Holds application like a core hold; notices still arrive. */
+  holdReply(): void {
+    this.hold(false, false)
+    this.replyHold = true
+  }
+
+  /** A guarded commit refused while its reply is held, aborted at release. */
+  private refusedOnRelease:
+    | {
+        frame: number
+        /** Storage before the refused commit; a refusal writes nothing. */
+        storage: Map<SessionRowKey, { row: ModelValue; metadata: ModelValue }>
+        /** Peer transactions staged when it was refused. */
+        peerTxs: number
+      }
+    | undefined
+  /** Peer transactions delivered while a reply is held, learned at release. */
+  private learnsOnRelease: Array<string> = []
+
+  /**
+   * A guarded commit the host refuses: its receipt rejects and its writes
+   * never apply (grammar P5). While its reply is held the host has not yet
+   * refused it, so the source reads it until the release, as before a
+   * handoff (D21).
+   */
+  refuseCommit(): void {
+    if (this.replyHold) {
+      const storage = structuredClone(this.storage)
+      this.commit()
+      this.refusedOnRelease = {
+        frame: this.committed.at(-1)!,
+        storage,
+        peerTxs: this.peerTxs.size,
+      }
+      return
+    }
+    const frame = this.openStack.pop()!
+    this.frames[frame]!.status = `aborted`
+    this.committed.push(frame)
+  }
+
+  /**
+   * A delivered notice waits behind a held reply in the receiver, so this
+   * tab learns the transaction at the release.
+   */
+  deliverPeerTransaction(id: string): void {
+    if (!this.replyHold) {
+      this.learnPeerTransaction(id)
+      return
+    }
+    const tx = this.peerTxs.get(id)
+    if (tx) tx.withheld = false
+    this.learnsOnRelease.push(id)
+  }
+
+  /** Whether `peerTx` with this ID was authored. */
+  hasPeerTx(id: string): boolean {
+    return this.peerTxs.has(id)
+  }
+
+  /** Whether this peer transaction's notice is still withheld. */
+  awaitsDelivery(id: string): boolean {
+    return this.peerTxs.get(id)?.withheld === true
+  }
+
+  /**
+   * Whether the peer may write these effects: its source writes row metadata
+   * only for a row it holds, which storage and the transaction's earlier
+   * effects show (decision 23); a partial update and a delete need the row.
+   */
+  peerEffectsLegal(effects: ReadonlyArray<PeerEffect>): boolean {
+    const present = new Set(
+      sessionRowKeys.filter((key) => this.storedRow(key).present),
+    )
+    for (const effect of effects) {
+      if (effect.op === `snapshot`) continue
+      if (effect.op === `truncate`) {
+        present.clear()
+        continue
+      }
+      const has = present.has(effect.key)
+      if (effect.op === `row`) present.add(effect.key)
+      else if (effect.op === `delete`) {
+        if (!has) return false
+        present.delete(effect.key)
+      } else if (effect.op !== `metadata-delete` && !has) return false
+    }
+    return true
+  }
+
+  /**
+   * Stage a peer transaction's effects in storage, in order, and accept its
+   * named frame. This tab knows the frame only when its notice is delivered
+   * while no recovery is held; otherwise a delivery or a named journal
+   * reveals it later at this position. A notice that names no keys (a
+   * snapshot, or any notice after a reset) becomes an unknown read when this
+   * tab learns of it (D15). Returns each effect's stored payload, so the
+   * driver writes exactly what the model authored.
+   */
+  peerTransaction(
+    id: string,
+    effects: ReadonlyArray<PeerEffect>,
+    value: unknown,
+    delivery: `deliver` | `withhold` | `lose`,
+  ): Array<{
+    op: PeerEffect[`op`]
+    key?: SessionRowKey
+    row?: unknown
+    metadata?: unknown
+  }> {
+    const writes: Array<[ObjectStore, SessionRowKey, ModelValue]> = []
+    const payloads: Array<{
+      op: PeerEffect[`op`]
+      key?: SessionRowKey
+      row?: unknown
+      metadata?: unknown
+    }> = []
+    let reload = this.fenced
+    const before = new Map<SessionRowKey, ModelValue>()
+    for (const effect of effects)
+      if (`key` in effect && !before.has(effect.key))
+        before.set(effect.key, this.storage.get(effect.key)?.metadata ?? absent)
+    for (const [index, effect] of effects.entries()) {
+      if (effect.op === `snapshot` || effect.op === `truncate`) {
+        // Neither notice names keys: this tab learns them by reading storage.
+        if (effect.op === `truncate`) this.stagePeerSourceTruncate()
+        reload = true
+        payloads.push({ op: effect.op })
+        continue
+      }
+      const { key } = effect
+      const effectValue = { ...(value as object), e: index }
+      if (
+        effect.op === `metadata` &&
+        (effect.restores !== undefined || effect.sourceValue === true)
+      ) {
+        const restored =
+          effect.restores !== undefined
+            ? (this.peerTxs.get(effect.restores)?.before.get(key) ?? absent)
+            : this.sourceRowMetadata(key)
+        const previous = this.storage.get(key) ?? {
+          row: absent,
+          metadata: absent,
+        }
+        this.storage.set(key, {
+          row: previous.row,
+          metadata: previous.row.present ? restored : absent,
+        })
+        writes.push([`rowMetadata`, key, restored])
+        payloads.push({ op: effect.op, key, metadata: encode(restored) })
+        continue
+      }
+      this.stagePeerWrite(key, effect.op, effectValue, effectValue)
+      const metadata: ModelValue = {
+        present: true,
+        value: { peer: effectValue },
+      }
+      if (effect.op === `row` || effect.op === `partial`) {
+        writes.push([`row`, key, this.storedRow(key)])
+        writes.push([`rowMetadata`, key, metadata])
+        payloads.push({
+          op: effect.op,
+          key,
+          row: { id: key, v: effectValue },
+          metadata: metadata.value,
+        })
+      } else if (effect.op === `metadata`) {
+        writes.push([`rowMetadata`, key, metadata])
+        payloads.push({ op: effect.op, key, metadata: metadata.value })
+      } else if (effect.op === `metadata-delete`) {
+        writes.push([`rowMetadata`, key, absent])
+        payloads.push({ op: effect.op, key })
+      } else {
+        writes.push([`row`, key, absent], [`rowMetadata`, key, absent])
+        payloads.push({ op: effect.op, key })
+      }
+    }
+    const known = delivery === `deliver` && this.recoveryHold === undefined
+    const frame =
+      reload || writes.length === 0
+        ? undefined
+        : this.acceptPeerFrame(writes, undefined, !known)
+    this.peerTxs.set(id, {
+      ...(frame === undefined ? {} : { frame }),
+      reload,
+      withheld: delivery === `withhold`,
+      before,
+    })
+    if (reload && known) this.observeUnknownStorage()
+    return payloads
+  }
+
+  /**
+   * This tab learns a peer transaction by its delivered notice or a named
+   * journal: its frame joins every read at its original position. A notice
+   * that names no keys is an unknown read instead (D15).
+   */
+  learnPeerTransaction(id: string, delivered = true): void {
+    const tx = this.peerTxs.get(id)
+    if (!tx) return
+    if (delivered) tx.withheld = false
+    if (tx.reload) {
+      this.observeUnknownStorage()
+      return
+    }
+    const frame = tx.frame === undefined ? undefined : this.frames[tx.frame]
+    if (frame?.unknown !== true) return
+    delete frame.unknown
     this.invalidateOpen()
   }
 
@@ -2060,7 +2707,7 @@ export class SessionModel {
     )
   }
 
-  /** Only metadata attached to a durable row survives a restart (D16). */
+  /** Only metadata attached to a durable row survives a restart (decision 23). */
   storedRowMetadata(): Record<string, unknown> {
     return Object.fromEntries(
       sessionRowKeys.map((key) => [
@@ -2072,6 +2719,18 @@ export class SessionModel {
         ),
       ]),
     )
+  }
+
+  /**
+   * The other tab's sync run reads the rows storage holds and their metadata.
+   * Metadata lives only with its row (decision 23), and every named write is
+   * stored before its notice, so its run has no metadata that storage lacks.
+   */
+  expectedPeerReplica() {
+    return {
+      rows: this.storedRows(),
+      rowMetadata: this.storedRowMetadata(),
+    }
   }
 
   /**
@@ -2178,7 +2837,12 @@ export class SessionModel {
     const rowMetadata: Record<string, unknown> = {}
     const base: Record<string, unknown> = {}
     for (const key of sessionRowKeys) {
-      rowMetadata[key] = encode(this.fold(`rowMetadata`, key, session))
+      // A missing row has no metadata to read (decision 23).
+      rowMetadata[key] = encode(
+        this.fold(`row`, key, session).present
+          ? this.fold(`rowMetadata`, key, session)
+          : absent,
+      )
       base[key] = encode(this.fold(`row`, key, consumers))
     }
     const collection: Record<string, unknown> = {}
@@ -2242,10 +2906,17 @@ export class SessionModel {
     ]
   }
 
-  /** Accepted transactions and seeds that this tab sees, in order. */
+  /**
+   * Accepted transactions and seeds that this tab sees, in order. A peer
+   * transaction this tab has not learned stays out until it is revealed.
+   */
   private acceptedEntries(): Array<ModelEntry> {
     return this.accepted.flatMap((item) =>
-      `frame` in item ? this.frameEntries(item.frame) : [item],
+      `frame` in item
+        ? this.frames[item.frame]!.unknown === true
+          ? []
+          : this.frameEntries(item.frame)
+        : [item],
     )
   }
 
@@ -2253,7 +2924,8 @@ export class SessionModel {
   private consumerEntries(): Array<ModelEntry> {
     return this.accepted.flatMap((item) =>
       `frame` in item
-        ? this.frames[item.frame]!.status === `applied`
+        ? this.frames[item.frame]!.status === `applied` &&
+          this.frames[item.frame]!.unknown !== true
           ? this.frameEntries(item.frame)
           : []
         : item.seed.applied
@@ -2295,6 +2967,10 @@ export class SessionModel {
       if (store === `rowMetadata` && this.clearsMetadata(entries, index, key))
         return absent
       if (event.store !== store || event.key !== key) continue
+      // Row metadata exists only with its row (decision 23). A write that
+      // lands on a missing row in this order never happened, so a later
+      // recreation without a metadata write does not revive it.
+      if (this.landsOnMissingRow(store, entries, index)) continue
       if (
         !this.fullRows &&
         event.rowWrite === `update` &&
@@ -2329,10 +3005,33 @@ export class SessionModel {
           `event` in entry &&
           (entry.event.truncate
             ? truncatesRow(entry.event, key)
-            : (entry.event.store === store && entry.event.key === key) ||
+            : (entry.event.store === store &&
+                entry.event.key === key &&
+                !this.landsOnMissingRow(store, entries, index)) ||
               (store === `rowMetadata` &&
                 this.clearsMetadata(entries, index, key))),
       )
+  }
+
+  /**
+   * Whether the row metadata write at `index` lands on its missing row in
+   * this order. It never happened (decision 23): it writes nothing and is
+   * not a source write that a later seed sits beneath.
+   */
+  private landsOnMissingRow(
+    store: ObjectStore,
+    entries: ReadonlyArray<ModelEntry>,
+    index: number,
+  ): boolean {
+    const entry = entries[index]!
+    return (
+      store === `rowMetadata` &&
+      `event` in entry &&
+      !entry.event.truncate &&
+      entry.event.store === `rowMetadata` &&
+      entry.event.value.present &&
+      !this.fold(`row`, entry.event.key, entries, index).present
+    )
   }
 
   /** Whether the entry at `index` is an insert that clears `key`'s metadata. */
@@ -2410,9 +3109,22 @@ function encode(value: ModelValue): unknown {
  * thrown error or an unexpected receipt rejection is an observation too, so
  * the comparison can report it as a law violation rather than a crash.
  */
+export type SessionPeerReplica = {
+  rows: Record<string, unknown>
+  rowMetadata: Record<string, unknown>
+}
+
+/** One stored peer effect, as the model authored it. */
+export type SessionPeerWrite = {
+  op: PeerEffect[`op`]
+  key?: SessionRowKey
+  row?: unknown
+  metadata?: unknown
+}
+
 export type SessionDriver = {
   begin: () => void
-  commit: () => void | Promise<void>
+  commit: (guard?: `accepted` | `refused`) => void | Promise<void>
   cancel: () => void
   rowSet: (key: SessionRowKey, value: unknown) => void
   rowDelete: (key: SessionRowKey) => void
@@ -2426,7 +3138,12 @@ export type SessionDriver = {
    * `store` holds a wrapping sync's next durable step instead of core;
    * `read` keeps a wrapping sync's storage read in flight.
    */
-  hold: (store: boolean, read?: boolean) => void
+  hold: (
+    store: boolean,
+    read?: boolean,
+    recovery?: SessionRecoveryPhase,
+    reply?: boolean,
+  ) => void
   release: () => Promise<void>
   seed?: (key: SessionRowKey, row: unknown, metadata: unknown) => void
   /**
@@ -2441,8 +3158,28 @@ export type SessionDriver = {
     rewrites: boolean,
     gap?: PeerNoticeGap,
   ) => Promise<void>
+  /**
+   * Another tab commits one transaction with these stored payloads, then its
+   * notice is delivered, withheld under this ID, or lost (grammar P1). With
+   * a recovery hold armed, it resolves once the notice reaches that hold.
+   */
+  peerTransaction?: (
+    id: string,
+    writes: ReadonlyArray<SessionPeerWrite>,
+    delivery: `deliver` | `withhold` | `lose`,
+  ) => Promise<void>
+  /** Releases a withheld peer transaction's notice (grammar P2). */
+  deliver?: (id: string) => Promise<void>
+  /** Reads storage without a notice (grammar P3). */
+  recover?: (kind: `unknown` | `reconcile`, id?: string) => Promise<void>
   /** Whether a thrown error is core's duplicate-key rejection. */
   isDuplicateKeyError?: (error: unknown) => boolean
+  /**
+   * Whether a thrown error rejects row metadata for a missing row. The
+   * default reads the public error name, which crosses page and IPC
+   * boundaries.
+   */
+  isMissingRowMetadataError?: (error: unknown) => boolean
   /**
    * Aborts the signal of the newest outermost transaction committed during
    * the read hold. Grammars with read holds use it.
@@ -2456,10 +3193,9 @@ export type SessionDriver = {
    */
   storedRows?: () => Record<string, unknown>
   /** A peer receiver may also compare both tabs at the same settled cut. */
-  peerReplica?: () => {
-    rows: Record<string, unknown>
-    rowMetadata: Record<string, unknown>
-  }
+  peerReplica?: () => SessionPeerReplica
+  /** A receiver with correlated delivery/apply cuts may compare each action. */
+  peerReplicaCheckpoint?: `each-step` | `final`
   /** Durable metadata, distinct from the source's tab-local seed reads. */
   storedRowMetadata?: () => Record<string, unknown>
   /** Raw completed storage snapshots, including commits drained by one release. */
@@ -2488,10 +3224,16 @@ export type SessionDriver = {
  * from the response, independently of the resulting metadata values.
  */
 export type SessionRecoveryInput = {
-  type: `unknown-storage-observation` | `cached-startup-journal`
+  type:
+    `unknown-storage-observation` | `cached-startup-journal` | `named-journal`
   fromRowVersion: number
   latestRowVersion: number
   journalIncludesCachedStartup?: true
+  /**
+   * With `named-journal`, the authored peer transactions the retained
+   * journal named. The receiver learns them at their original positions.
+   */
+  peerTxIds?: ReadonlyArray<string>
 }
 
 export type SessionMismatch = {
@@ -2529,14 +3271,39 @@ export type SessionMismatch = {
  * replaces a seeded row, and `reinsert` over a row that only a seed supplied
  * is an insert.
  */
+export type SessionDiagnostic = {
+  step: number
+  checkpoint: string
+  error: MetadataDiagnosticError
+}
+
+export type SessionObservationCut = {
+  step: number
+  action: SessionAction | `admission` | `settle`
+  observation?: SessionObservation
+  peerReplica?: SessionPeerReplica
+  /**
+   * The model's side of an action-cut peer comparison: the replica it owes
+   * and its durable row metadata. Reach for run-only peer metadata reads
+   * these model states, never the production replica.
+   */
+  expectedPeerReplica?: SessionPeerReplica
+  expectedStoredRowMetadata?: Record<string, unknown>
+  failure?: unknown
+  mismatch?: SessionMismatch
+}
+
 export async function runSessionHistory(
   grammar: SessionGrammar,
   history: ReadonlyArray<SessionAction>,
   createDriver: () => Promise<SessionDriver>,
+  recordCut?: (cut: SessionObservationCut) => void,
+  continueAfterMismatch = false,
 ): Promise<{
   mismatch: SessionMismatch | undefined
   steps: number
   recoveryInputs: ReadonlyArray<SessionRecoveryInput>
+  diagnostics?: ReadonlyArray<SessionDiagnostic>
 }> {
   const model = createSessionModel(grammar)
   const driver = await createDriver()
@@ -2544,6 +3311,10 @@ export async function runSessionHistory(
   let steps = 0
   let primary: unknown
   const recoveryInputs: Array<SessionRecoveryInput> = []
+  const diagnostics: Array<SessionDiagnostic> = []
+  let currentStep = -1
+  let checkpoint = `admission`
+  let currentAction: SessionAction | `admission` | `settle` = `admission`
   const durableTrace = [model.storedRowMetadata()]
   const recordDurableMetadata = () => {
     durableTrace.push(model.storedRowMetadata())
@@ -2553,6 +3324,11 @@ export async function runSessionHistory(
       recoveryInputs.push(input)
       if (input.type === `unknown-storage-observation`)
         model.observeUnknownStorage()
+      // A named journal reveals these peer transactions in place; their
+      // notices may still be withheld (grammar P3).
+      else if (input.type === `named-journal`)
+        for (const id of input.peerTxIds ?? [])
+          model.learnPeerTransaction(id, false)
     }
   }
   try {
@@ -2560,42 +3336,71 @@ export async function runSessionHistory(
     // Consume it against the initial model, never against a later seed/write.
     applyRecoveryInputs()
     recordDurableMetadata()
+    recordCut?.({
+      step: -1,
+      action: `admission`,
+      observation: driver.observe(),
+    })
     for (const [step, action] of history.entries()) {
       if (!isLegal(grammar, model, action)) continue
       steps++
+      currentStep = step
+      currentAction = action
+      checkpoint = `action`
       const value = { s: step }
       let thrown: string | undefined
-      let lawError: string | undefined
+      let lawError: SessionLawError | undefined
       try {
         await planAction(model, action, value)(driver)
       } catch (error) {
         thrown = describeError(error)
-        if (error instanceof SessionLawError) lawError = error.law
+        recordCut?.({ step, action, failure: error })
+        if (continueAfterMismatch)
+          diagnostics.push({
+            step,
+            checkpoint,
+            error: captureMetadataDiagnosticError(error),
+          })
+        if (error instanceof SessionLawError) lawError = error
       }
       if (thrown !== undefined) {
-        mismatch = {
+        mismatch ??= {
           step,
           action,
-          law: lawError ?? `legal action threw`,
-          expected: lawError ? `a duplicate-key error` : `no error`,
+          law: lawError?.law ?? `legal action threw`,
+          expected: lawError?.expected ?? `no error`,
           actual: lawError ? `no error` : thrown,
         }
         break
       }
+      checkpoint = `flush`
       await driver.flush()
+      checkpoint = `observation`
       applyRecoveryInputs()
       recordDurableMetadata()
-      mismatch = compare(
+      const observation = driver.observe()
+      const peerReplica =
+        driver.peerReplicaCheckpoint === `each-step`
+          ? driver.peerReplica?.()
+          : undefined
+      let actionMismatch = compare(
         step,
         action,
         model.observe(),
-        driver.observe(),
+        observation,
         driver.consumerCheckpoint === `final`,
       )
       // A later explicit write must not hide an earlier wrong durable keep.
-      // Store/read holds deliberately postpone this cut until their release.
-      if (!mismatch && !model.blocksPeerNotices)
-        mismatch = compareStoredMetadata(
+      // Store/read holds deliberately postpone this cut until their release,
+      // and so does a recovery hold: the elected tab's storage I/O can wait
+      // behind it.
+      if (
+        !actionMismatch &&
+        !model.blocksPeerNotices &&
+        !model.isHoldingRecovery &&
+        !model.isHoldingReply
+      )
+        actionMismatch = compareStoredMetadata(
           step,
           action,
           grammar,
@@ -2603,34 +3408,59 @@ export async function runSessionHistory(
           driver,
           durableTrace,
         )
-      if (mismatch) break
+      if (!actionMismatch && peerReplica)
+        actionMismatch = comparePeerReplica(step, action, model, peerReplica)
+      recordCut?.({
+        step,
+        action,
+        observation,
+        ...(peerReplica
+          ? {
+              peerReplica,
+              expectedPeerReplica: model.expectedPeerReplica(),
+              expectedStoredRowMetadata: model.storedRowMetadata(),
+            }
+          : {}),
+        ...(actionMismatch ? { mismatch: actionMismatch } : {}),
+      })
+      // A receiving diagnostic can finish the authored history while retaining
+      // its earliest mismatch. Later writes never change the verdict.
+      mismatch ??= actionMismatch
+      if (mismatch && !continueAfterMismatch) break
     }
-    if (!mismatch) {
+    if (!mismatch || continueAfterMismatch) {
+      currentStep = history.length
+      currentAction = `settle`
+      checkpoint = `settle`
       const rejections = await driver.settle()
       if (model.isHolding) model.release()
       while (model.depth > 0) model.cancel()
       applyRecoveryInputs()
       recordDurableMetadata()
+      let settlementMismatch: SessionMismatch | undefined
       if (rejections.length > 0)
-        mismatch = {
+        settlementMismatch = {
           step: history.length,
           action: `settle`,
           law: `accepted transaction applies`,
           expected: [],
           actual: rejections,
         }
-      else
-        mismatch = compare(
+      else {
+        const observation = driver.observe()
+        recordCut?.({ step: history.length, action: `settle`, observation })
+        settlementMismatch = compare(
           history.length,
           `settle`,
           model.observe(),
-          driver.observe(),
+          observation,
         )
-      if (!mismatch && grammar.peers === true && driver.storedRows) {
+      }
+      if (!settlementMismatch && grammar.peers === true && driver.storedRows) {
         const expected = model.storedRows()
         const actual = driver.storedRows()
         if (canonical(expected) !== canonical(actual))
-          mismatch = {
+          settlementMismatch = {
             step: history.length,
             action: `settle`,
             law: `storage holds the rows this tab shows once they are durable`,
@@ -2638,23 +3468,16 @@ export async function runSessionHistory(
             actual,
           }
       }
-      if (!mismatch && driver.peerReplica) {
-        const expected = {
-          rows: model.storedRows(),
-          rowMetadata: model.storedRowMetadata(),
-        }
-        const actual = driver.peerReplica()
-        if (canonical(expected) !== canonical(actual))
-          mismatch = {
-            step: history.length,
-            action: `settle`,
-            law: `the second native peer reaches the same durable rows and metadata`,
-            expected,
-            actual,
-          }
+      if (!settlementMismatch && driver.peerReplica) {
+        settlementMismatch = comparePeerReplica(
+          history.length,
+          `settle`,
+          model,
+          driver.peerReplica(),
+        )
       }
-      if (!mismatch)
-        mismatch = compareStoredMetadata(
+      if (!settlementMismatch)
+        settlementMismatch = compareStoredMetadata(
           history.length,
           `settle`,
           grammar,
@@ -2662,9 +3485,23 @@ export async function runSessionHistory(
           driver,
           durableTrace,
         )
+      mismatch ??= settlementMismatch
     }
   } catch (error) {
-    primary = error
+    if (continueAfterMismatch) {
+      // The receiving transport needs the partial result, not an exception
+      // that would discard the first mismatch and its already-recorded cuts.
+      diagnostics.push({
+        step: currentStep,
+        checkpoint,
+        error: captureMetadataDiagnosticError(error),
+      })
+      recordCut?.({
+        step: currentStep,
+        action: currentAction,
+        failure: captureMetadataDiagnosticError(error),
+      })
+    } else primary = error
   }
   if (mismatch && recoveryInputs.length)
     mismatch.recoveryInputs = recoveryInputs
@@ -2689,7 +3526,31 @@ export async function runSessionHistory(
     )
   }
   if (primary !== undefined) throw primary
-  return { mismatch, steps, recoveryInputs }
+  return {
+    mismatch,
+    steps,
+    recoveryInputs,
+    ...(diagnostics.length ? { diagnostics } : {}),
+  }
+}
+
+/** Peer source metadata belongs to its sync run, independently of durability. */
+function comparePeerReplica(
+  step: number,
+  action: SessionAction | `settle`,
+  model: SessionModel,
+  actual: SessionPeerReplica,
+): SessionMismatch | undefined {
+  const expected = model.expectedPeerReplica()
+  return canonical(expected) === canonical(actual)
+    ? undefined
+    : {
+        step,
+        action,
+        law: `the peer observes committed rows and run-local metadata`,
+        expected,
+        actual,
+      }
 }
 
 /** Compare completed durable metadata independently of this tab's source read. */
@@ -2720,7 +3581,7 @@ function compareStoredMetadata(
     : {
         step,
         action,
-        law: `keeping metadata does not write it to durable storage (decisions 9 and 18)`,
+        law: `durable row metadata follows committed writes: a keep writes nothing and a write that lands on a missing row is dropped (decisions 9, 18 and 23)`,
         expected,
         actual,
       }
@@ -2757,7 +3618,7 @@ export async function runHoldInvariance(
         thrown = describeError(error)
       }
       if (thrown !== undefined) {
-        mismatch = {
+        mismatch ??= {
           step,
           action,
           law: `legal action threw`,
@@ -2894,7 +3755,9 @@ export async function runKeyIndependence(
  * row updates; metadata is compared in every grammar. For the same reason a
  * re-insert planned from the arrival-order row need not equal the row when
  * the seed moves first (decision "b"), so partial grammars drop `reinsert` from
- * both runs.
+ * both runs. A seed can also supply the row that a metadata write needs
+ * (decision 23), so a write rejected in arrival order can be legal when its
+ * seed moves first. A rejected write records nothing, so both runs drop it.
  */
 export async function runSeedOrderInvariance(
   grammar: SessionGrammar,
@@ -2903,13 +3766,29 @@ export async function runSeedOrderInvariance(
 ): Promise<SessionMismatch | undefined> {
   const asArrived = await createDriver()
   const seedsFirst = await createDriver()
+  const arrived = grammar.fullRows
+    ? history
+    : history.filter((action) => action.type !== `reinsert`)
+  const rejected = rejectedMetadataSteps(grammar, arrived)
   const planned = planHistory(
     grammar,
-    grammar.fullRows
-      ? history
-      : history.filter((action) => action.type !== `reinsert`),
+    arrived.filter((_, step) => !rejected.has(step)),
   )
   const isSeed = ({ action }: PlannedCall) => action.type === `seed`
+  const seedsFirstOrder = [
+    ...planned.filter(isSeed),
+    ...planned.filter((other) => !isSeed(other)),
+  ]
+  // Decision 24: a seed is judged when it arrives (D22) and a set is judged
+  // where it applies (decision 23), so a seed that arrives after a set it
+  // would carry changes the outcome. Such a history makes no order claim.
+  const landsOnMissingRow = (calls: ReadonlyArray<PlannedCall>) =>
+    historyRegimes(
+      grammar,
+      calls.map(({ action }) => action),
+    ).has(`metadata write lands on a missing row`)
+  if (landsOnMissingRow(planned) !== landsOnMissingRow(seedsFirstOrder))
+    return undefined
   let mismatch: SessionMismatch | undefined
   try {
     for (const next of planned) {
@@ -2917,10 +3796,7 @@ export async function runSeedOrderInvariance(
       if (mismatch) break
     }
     if (!mismatch)
-      for (const next of [
-        ...planned.filter(isSeed),
-        ...planned.filter((other) => !isSeed(other)),
-      ]) {
+      for (const next of seedsFirstOrder) {
         mismatch = await performCall(seedsFirst, next)
         if (mismatch) break
       }
@@ -2944,6 +3820,22 @@ export async function runSeedOrderInvariance(
   return mismatch
 }
 
+/** Steps whose row metadata write the sync API rejects (decision 23). */
+function rejectedMetadataSteps(
+  grammar: SessionGrammar,
+  history: ReadonlyArray<SessionAction>,
+): Set<number> {
+  const model = createSessionModel(grammar)
+  const steps = new Set<number>()
+  for (const [step, action] of history.entries()) {
+    if (!isLegal(grammar, model, action)) continue
+    if (action.type === `rowSet` && !model.sourceRow(action.key).present)
+      steps.add(step)
+    void planAction(model, action, { s: step })(modelOnly)
+  }
+  return steps
+}
+
 const modelOnly: SessionDriver = {
   begin: () => {},
   commit: () => {},
@@ -2958,6 +3850,9 @@ const modelOnly: SessionDriver = {
   collectionSet: () => {},
   collectionDelete: () => {},
   hold: () => {},
+  peerTransaction: async () => {},
+  deliver: async () => {},
+  recover: async () => {},
   release: () => Promise.resolve(),
   seed: () => {},
   peer: () => Promise.resolve(),
@@ -2997,9 +3892,31 @@ function isLegal(
     case `begin`:
       return model.depth < grammar.maxDepth
     case `hold`:
-      return !model.isHolding
+      return (
+        !model.isHolding &&
+        !model.isHoldingRecovery &&
+        ((action.recovery === undefined && action.reply !== true) ||
+          grammar.peerTransactions === true)
+      )
     case `release`:
-      return model.isHolding
+      return model.isHolding || model.isHoldingRecovery
+    case `peerTx`:
+      return (
+        grammar.peerTransactions === true &&
+        !model.blocksPeerNotices &&
+        !model.hasPeerTx(action.id) &&
+        model.peerEffectsLegal(action.effects)
+      )
+    case `deliver`:
+      return model.awaitsDelivery(action.id) && !model.blocksPeerNotices
+    case `recover`:
+      return (
+        (action.kind !== `reconcile` || model.hasPeerTx(action.id)) &&
+        grammar.peerTransactions === true &&
+        !model.blocksPeerNotices &&
+        !model.isHoldingRecovery &&
+        model.depth === 0
+      )
     case `abandon`:
       return grammar.readHold === true && model.canAbandon
     case `seed`:
@@ -3014,10 +3931,19 @@ function isLegal(
         (action.gap !== `before-same-key-replacement` ||
           action.notice === `metadata` ||
           action.notice === `row`) &&
+        // The peer's source writes row metadata only for a row it holds,
+        // which storage shows (decision 23).
         (action.notice === `row` ||
+          action.notice === `metadata-delete` ||
           action.notice === `reload` ||
           action.notice === `reset` ||
           model.storedRow(action.key).present)
+      )
+    case `commit`:
+      return (
+        model.depth > 0 &&
+        (action.guard === undefined ||
+          (grammar.peerTransactions === true && model.depth === 1))
       )
     case `insertOverSeed`:
       return (
@@ -3056,8 +3982,9 @@ export function planAction(
       model.begin()
       return (driver) => driver.begin()
     case `commit`:
-      model.commit()
-      return (driver) => driver.commit()
+      if (action.guard === `refused`) model.refuseCommit()
+      else model.commit()
+      return (driver) => driver.commit(action.guard)
     case `cancel`:
       model.cancel()
       return (driver) => driver.cancel()
@@ -3065,8 +3992,35 @@ export function planAction(
       model.abandon()
       return (driver) => driver.abandon!()
     case `rowSet`:
-      model.write(`rowMetadata`, action.key, { present: true, value })
-      return (driver) => driver.rowSet(action.key, value)
+      // Row metadata needs its row in the source's view at the call
+      // (decision 23). The sync API rejects the write and records nothing.
+      if (!model.sourceRow(action.key).present)
+        return async (driver) => {
+          if (driver === modelOnly) return
+          try {
+            await driver.rowSet(action.key, value)
+          } catch (error) {
+            if (
+              (driver.isMissingRowMetadataError ?? isMissingSyncRowError)(error)
+            )
+              return
+            throw error
+          }
+          throw new SessionLawError(
+            `row metadata for a missing row is rejected`,
+            `a missing-row metadata error`,
+          )
+        }
+      {
+        const current = model.sourceRowMetadata(action.key)
+        const written =
+          action.unchanged === true && current.present ? current.value : value
+        model.write(`rowMetadata`, action.key, {
+          present: true,
+          value: written,
+        })
+        return (driver) => driver.rowSet(action.key, written)
+      }
     case `rowDelete`:
       model.write(`rowMetadata`, action.key, absent)
       return (driver) => driver.rowDelete(action.key)
@@ -3126,12 +4080,46 @@ export function planAction(
       model.write(`collection`, action.key, absent)
       return (driver) => driver.collectionDelete(action.key)
     case `hold`:
+      if (action.recovery !== undefined) {
+        const phase = action.recovery
+        model.holdRecovery(phase)
+        return (driver) => driver.hold(false, false, phase)
+      }
+      if (action.reply === true) {
+        model.holdReply()
+        return (driver) => driver.hold(false, false, undefined, true)
+      }
       model.hold(
         action.store === true || action.read === true,
         action.read === true,
       )
       return (driver) =>
         driver.hold(action.store === true, action.read === true)
+    case `peerTx`: {
+      const writes = model.peerTransaction(
+        action.id,
+        action.effects,
+        value,
+        action.delivery,
+      )
+      return (driver) =>
+        driver.peerTransaction!(action.id, writes, action.delivery)
+    }
+    case `deliver`:
+      model.deliverPeerTransaction(action.id)
+      return (driver) => driver.deliver!(action.id)
+    case `recover`:
+      // A reconciliation's reply is a full reload, always an unknown read
+      // (D15). A baseline read is unknown only if this tab knows its writes
+      // may be incomplete; it reports that as an unknown-storage input, which
+      // the runner applies under D15, and otherwise keeps what it holds (D18).
+      // Both are admissible (session receiving grammar R3).
+      if (action.kind === `reconcile`) model.observeUnknownStorage()
+      return (driver) =>
+        driver.recover!(
+          action.kind,
+          action.kind === `reconcile` ? action.id : undefined,
+        )
     case `release`:
       model.release()
       return (driver) => driver.release()
@@ -3173,6 +4161,7 @@ export function planAction(
           }
           throw new SessionLawError(
             `a source insert over a different source row is rejected`,
+            `a duplicate-key error`,
           )
         }
       model.writeRow(action.key, row, `insert`, metadata === undefined)
@@ -3290,9 +4279,27 @@ export function compareSource(
   return compare(step, action, expected, actual, true)
 }
 
+/** Settled cuts additionally owe the public base and applied receipts. */
+export function compareApplied(
+  step: number,
+  action: SessionAction | `settle`,
+  expected: SessionObservation,
+  actual: SessionObservation,
+): SessionMismatch | undefined {
+  return compare(step, action, expected, actual)
+}
+
+/** The public sync error for row metadata of a missing row (decision 23). */
+function isMissingSyncRowError(error: unknown): boolean {
+  return error instanceof Error && error.name === `MissingSyncRowError`
+}
+
 /** A driver call that observed a production result the law forbids. */
 class SessionLawError extends Error {
-  constructor(readonly law: string) {
+  constructor(
+    readonly law: string,
+    readonly expected: string,
+  ) {
     super(law)
   }
 }

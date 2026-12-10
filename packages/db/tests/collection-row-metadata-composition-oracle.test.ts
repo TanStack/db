@@ -54,8 +54,10 @@ import type { SyncConfig } from '../src/types.js'
  * - An update without `metadata` keeps the current value.
  * - A row delete clears the value, even when the message carries metadata.
  * - A truncate clears the value.
- * - `metadata.row.set` after a delete or a truncate keeps metadata for the
- *   absent row.
+ * - `metadata.row.set` needs its row: the sync API refuses it for a
+ *   missing row (decision 23, 2026-12-08), so a history sets metadata only
+ *   while its row exists. A set that applies after its row's delete, because
+ *   an independent transaction deleted the row first, is dropped.
  *
  * This oracle covers one key, one transaction of up to three writes, and four
  * variants: immediate, held, rebuilt, and nested. The nested variant applies a

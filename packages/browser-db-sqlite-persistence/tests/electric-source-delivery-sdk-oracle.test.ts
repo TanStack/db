@@ -3,6 +3,10 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { retainOracleCleanupObservation } from '../../db/tests/oracle-cleanup'
+import { registerElectricGuardedAdmission } from '../../electric-db-collection/tests/electric-guarded-admission-oracle'
+import { registerElectricCausalOutage } from '../../electric-db-collection/tests/electric-causal-outage-oracle'
+import { recordElectricCausalOutageSDK } from './electric-causal-outage-sdk-driver'
+import { receiveElectricGuardedAdmissionNative } from './electric-guarded-admission-receiving'
 import { recordElectricResetDelivery } from './electric-reset-delivery-driver'
 import { registerElectricResetDelivery } from './electric-reset-delivery-oracle'
 import { recordElectricDelivery } from './electric-source-delivery-sdk-driver'
@@ -49,6 +53,32 @@ registerElectricResetDelivery(
     host: `native Node SQLite with Browser coordination`,
     owns: [
       `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
+    ],
+  },
+)
+
+registerElectricGuardedAdmission(receiveElectricGuardedAdmissionNative, {
+  id: `browser.electric-guarded-admission-sdk`,
+  host: `installed Electric SDK, controlled HTTP and native SQLite with two Browser coordinators`,
+  owns: [
+    `src/browser-persistence.ts`,
+    `src/browser-coordinator.ts`,
+    `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
+  ],
+})
+
+registerElectricCausalOutage(
+  (history, fault) =>
+    withDatabase((database, id) =>
+      recordElectricCausalOutageSDK(history, database, id, fault),
+    ),
+  {
+    id: `browser.electric-causal-outage-sdk`,
+    host: `installed Electric SDK and native SQLite with a real Browser coordinator`,
+    owns: [
+      `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
+      `../db-sqlite-persistence-core/src/persisted.ts#createWrappedSyncConfig`,
+      `src/browser-coordinator.ts#BrowserCollectionCoordinator.requestApplyCommittedTx`,
     ],
   },
 )

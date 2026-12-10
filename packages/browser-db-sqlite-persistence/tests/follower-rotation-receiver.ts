@@ -5,6 +5,7 @@ import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import {
   expectedReacquisition,
   followerApplicationCoverage,
+  followerHeadApplicationViolations,
   followerPublicationViolations,
   followerReacquisitionViolations,
 } from '../../db-sqlite-persistence-core/tests/follower-rotation-oracle'
@@ -65,6 +66,9 @@ export async function runFollowerReceiver(
   },
   reach: (state: string, value: unknown) => void,
   beforeCleanup?: (judge: () => void) => Promise<void>,
+  // A checker calibration can corrupt the completed snapshot while preserving
+  // the actual native path and its earlier acquisition snapshots.
+  completedObservation?: (state: RecordedState) => void,
 ) {
   const cleanups: Array<() => Promise<void>> = []
   const openTracked: OpenTab = async (version, held) => {
@@ -97,6 +101,163 @@ export async function runFollowerReceiver(
       )
       if (old.leader)
         throw new Error(`Receiving premise missing: distinct old owner`)
+      if (history.restartFailure) {
+        // A provider's hook may settle after a newer recovery owns this sync
+        // run. Native SQLite rotation and elected owners supply the same
+        // premise as the controlled core history; no stale callback is used.
+        await follower(`load`, `a`)
+        await follower(`load`, `b`)
+        await follower(`holdSourceRestart`)
+        const first = follower(`rotate`).then(
+          () => ({ outcome: `fulfilled` as const }),
+          (error: unknown) => ({
+            outcome: `rejected` as const,
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        )
+        const rotating = await waitFor(
+          () => follower(`state`),
+          ({ rotationReached }) => rotationReached,
+          `native first rotation waits before binding`,
+        )
+        const middleOwner = await openTracked(2, true)
+        const middle = await waitFor(
+          () => middleOwner(`state`),
+          ({ leader, sourceStarted }) => leader && sourceStarted,
+          `native middle owner elected`,
+        )
+        if (middle.storageId !== rotating.rotatedId)
+          throw new Error(
+            `Receiving premise missing: middle-generation election`,
+          )
+        await follower(`releaseRotation`)
+        await waitFor(
+          () => follower(`state`),
+          ({ sourceRestartEntries }) => sourceRestartEntries.includes(1),
+          `first source restart entered its held promise`,
+        )
+        const message = `held native source restart failed`
+        if (history.restartFailure === `current`) {
+          await follower(`rejectSourceRestart`, 1, message)
+          const outcome = await first
+          const observed = await follower(`observe`)
+          reach(`current native source restart failure remains terminal`, true)
+          oracleAssertion(
+            `current native restart failure remains terminal`,
+            () => {
+              expect(outcome.outcome).toBe(`rejected`)
+              if (outcome.outcome === `rejected`)
+                expect(outcome.message).toContain(message)
+              expect(observed.status).toBe(`crashed`)
+            },
+          )
+          return
+        }
+        // The next hook has no hold. Keep the old hook's captured gate pending
+        // while the second native cache generation elects another owner.
+        await follower(`allowNextSourceRestart`)
+        await follower(`holdNextRotation`)
+        const second = follower(`rotate`)
+        void second.catch(() => undefined)
+        const replacing = await waitFor(
+          () => follower(`state`),
+          ({ rotationReached, rotatedId }) =>
+            rotationReached && rotatedId !== middle.storageId,
+          `native replacement rotation waits before binding`,
+        )
+        const currentOwner = await openTracked(4, true)
+        const current = await waitFor(
+          () => currentOwner(`state`),
+          ({ leader, sourceStarted }) => leader && sourceStarted,
+          `native current owner elected`,
+        )
+        if (current.storageId !== replacing.rotatedId)
+          throw new Error(
+            `Receiving premise missing: current-generation election`,
+          )
+        await follower(`releaseRotation`)
+        await second
+        await waitFor(
+          () => currentOwner(`state`),
+          ({ loaded }) => loaded.includes(`a`) && loaded.includes(`b`),
+          `current native owner has both retained demands`,
+        )
+        const rejectObsolete = async () => {
+          await follower(`rejectSourceRestart`, 1, message)
+          await first
+          const checkpoint =
+            history.restartFailure === `before-current-result`
+              ? `obsolete native restart rejects while current acquisition is held`
+              : `obsolete native restart rejects after current rows apply`
+          reach(checkpoint, true)
+        }
+        const modelHistory = {
+          ...history,
+          supersededResult: `resolve` as const,
+        }
+        if (history.restartFailure === `before-current-result`) {
+          await rejectObsolete()
+          const observed = await follower(`observe`)
+          delete observed.newLoad
+          oracleAssertion(
+            `pending native replacement retains runtime authority`,
+            () =>
+              expect(
+                followerReacquisitionViolations(
+                  observed,
+                  expectedReacquisition(modelHistory, 0),
+                ),
+              ).toEqual([]),
+          )
+        }
+        await currentOwner(`release`, `a`)
+        await currentOwner(`release`, `b`)
+        const applied = await waitFor(
+          () => follower(`state`),
+          ({ applications }) => {
+            const heads = applications.filter(
+              ({ outcome, storageId }) =>
+                outcome === `visible` && storageId === current.storageId,
+            )
+            return [`a-row`, `b-row`].every((key) =>
+              heads.some(({ keys }) => keys.includes(key)),
+            )
+          },
+          `current native retained rows have real applied receipts`,
+        )
+        if (!applied.sourceRestartEntries.includes(2))
+          throw new Error(`Receiving premise missing: replacement hook entered`)
+        if (history.restartFailure === `after-current-result`)
+          await rejectObsolete()
+        const observed = await follower(`observe`)
+        delete observed.newLoad
+        oracleAssertion(
+          `obsolete native restart preserves applied current rows`,
+          () =>
+            expect(
+              followerReacquisitionViolations(
+                observed,
+                expectedReacquisition(modelHistory, 2),
+              ),
+            ).toEqual([]),
+        )
+        // A snapshot can survive terminalization. A new load must still reach
+        // the actual current owner and settle with its current source row.
+        await follower(`beginNewLoad`)
+        const settled = await waitFor(
+          () => follower(`state`),
+          ({ newLoad }) => newLoad !== `pending`,
+          `native next demand settles after obsolete hook rejection`,
+        )
+        oracleAssertion(
+          `native runtime continues after obsolete restart failure`,
+          () => {
+            expect(settled.newLoad).toBe(`fulfilled`)
+            expect(settled.rowAtNewLoadSettlement).toBe(4)
+          },
+        )
+        return
+      }
       if (history.journalGap) {
         await follower(`load`, `a`)
         await follower(`load`, `b`)
@@ -1060,6 +1221,22 @@ export async function runFollowerReceiver(
         // drops, so this lane checks the original applied receipts and the row
         // recorded at actual caller settlement.
         if (!history.holdApplication) await compareTrace(advanced)
+        if (history.holdApplication) {
+          const source = (await owner(`state`)).sourceRevisions
+          await compare(() =>
+            oracleAssertion(
+              `required source heads are correct at their applied receipts`,
+              () =>
+                expect(
+                  followerHeadApplicationViolations(
+                    source,
+                    advanced.applications,
+                    required,
+                  ),
+                ).toEqual([]),
+            ),
+          )
+        }
         if (rejection) {
           const { originalLoad } = await waitFor(
             () => follower(`state`),
@@ -1087,6 +1264,13 @@ export async function runFollowerReceiver(
             () => follower(`state`),
             ({ newLoad }) => newLoad !== `pending`,
             `crossing public load settled`,
+          )
+          completedObservation?.(completed)
+          await compare(() =>
+            oracleAssertion(
+              `one acquisition per fresh demand at caller settlement`,
+              () => expect(duplicateRequest(completed)).toBe(false),
+            ),
           )
           oracleAssertion(`crossing load fulfills with its applied row`, () => {
             expect(completed.newLoad).toBe(`fulfilled`)
