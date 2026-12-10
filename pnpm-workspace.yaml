@@ -10,6 +10,12 @@ trustPolicyExclude:
   # trusted publishing and was released earlier, so pnpm reads 1.9.20 as a
   # downgrade. Earlier 1.9.x releases have the same publisher and no provenance.
   - 'solid-js@1.9.20'
+# pnpm checks every lockfile entry against a one-day minimumReleaseAge. The
+# oracle tooling is released from TanStack/oracles and adopted here on the
+# same day, so exclude it from that wait.
+minimumReleaseAgeExclude:
+  - '@tanstack/oracles'
+  - '@tanstack/eslint-plugin-oracles'
 
 packages:
   - packages/**
