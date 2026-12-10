@@ -37,6 +37,41 @@ oracle guide below and a small [instrument library](docs/contributing/instrument
 that is also available for other design work. Select instruments as needed;
 routine work does not require a full instrument sequence.
 
+<!-- BEGIN @tanstack/oracles (template 4) -->
+
+### Installed oracle skills and gap checks
+
+The root workspace pins `@tanstack/oracles` and its ESLint plugin to the
+same commit. Use the skills shipped with that pin:
+
+- Before exploring an oracle or proposing laws, read
+  `node_modules/@tanstack/oracles/skills/oracles-explore/SKILL.md`.
+- Before changing an oracle or production code it owns, read
+  `node_modules/@tanstack/oracles/skills/oracles-design/SKILL.md`.
+- Before reviewing oracle work, read
+  `node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md`.
+- Before acting on review findings, read
+  `node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md`.
+- When setting up or upgrading the tools, read
+  `node_modules/@tanstack/oracles/skills/oracles-setup/SKILL.md`.
+
+Read each applicable skill in full. The checked-in pointers under
+`.agents/skills/` and `.claude/skills/` resolve to the installed version.
+The package Vitest configs discover oracle tests in
+`packages/*/tests/**/*oracle*.test.ts`. Some owners share models and drivers
+in other `*oracle*` modules.
+
+Run `pnpm gap-report --package <package-dir> --source <package-relative-source-list> --seed <seed>`
+on the owned production files. Rebuild any changed workspace dependencies
+before the SQLite gap check, for example `pnpm --filter @tanstack/db build`
+after a core edit. The gap runner bundles the dependency's built export.
+Keep the seed fixed when comparing reports and retain the final report link
+or run identifier in the evidence. A passing Vitest run supplies RED/GREEN
+evidence. Run the gap check as well before claiming mutation coverage.
+Run `pnpm lint:changed` and typecheck the affected packages.
+
+<!-- END @tanstack/oracles -->
+
 ## How oracle work is scored
 
 Every behavior change in an area that an oracle owns has two possible paths.
@@ -44,6 +79,17 @@ The maintainer runs hostile auditors on every pull request. The auditors look
 for the shortcuts listed below and report each one. Pick the path with this in
 mind: a shortcut does not finish the task sooner. It moves the work into
 review, where it costs more.
+
+### Installed oracle skills
+
+For work with `@tanstack/oracles`, read the installed skill that matches the
+task. The repository-specific oracle guidance above also applies.
+
+- Explore an area and propose laws using [`oracles-explore`](node_modules/@tanstack/oracles/skills/oracles-explore/SKILL.md).
+- Design or change an oracle or its owned code using [`oracles-design`](node_modules/@tanstack/oracles/skills/oracles-design/SKILL.md).
+- Review oracle work using [`oracles-review`](node_modules/@tanstack/oracles/skills/oracles-review/SKILL.md).
+- Evaluate review findings using [`oracles-evaluate-review`](node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md).
+- Set up or refresh the oracle tools using [`oracles-setup`](node_modules/@tanstack/oracles/skills/oracles-setup/SKILL.md).
 
 ### The oracle migration and gap ratchet
 
@@ -747,15 +793,20 @@ entry, contract comment, or table of fixtures does not turn examples into an
 oracle.
 
 Keep a fixed regression as input to the same model, production driver, and
-comparison that the generated campaign uses. It must not carry a separate
-expected answer or its own assertions. Checker calibration may supply a wrong
-observation to that same comparison. Put supplemental unit tests in ordinary
-test files; they do not discharge an oracle-owned coverage obligation.
+comparison that the generated campaign uses: a fixed history
+(`histories.fixed`) of that `oracleProperty`, or an enumerated property with
+the same driver, model, and check when the grammar cannot produce it. It must
+not carry a separate expected answer or its own assertions. A checker
+calibration is a `calibrations` entry that supplies a wrong observation or a
+mutant driver to that same comparison. Put supplemental unit tests, and
+expectations that step only the model, in ordinary test files; they do not
+discharge an oracle-owned coverage obligation.
 
 For compile-time contracts, generate legal TypeScript inputs and check their
-public types against a reusable independent type law. A list of
-`expectTypeOf` calls or `@ts-expect-error` examples is not an oracle. Negative
-checks derived by the shared law from generated inputs are permitted.
+public types against a reusable independent type law, with an `oracleProperty`
+whose driver runs the type checker. A list of `expectTypeOf` calls or
+`@ts-expect-error` examples is not an oracle. Negative checks derived by the
+shared law from generated inputs are permitted.
 
 ### Name Oracle Files for Discovery
 
@@ -765,17 +816,28 @@ Modules that define the model, checker, or its history grammar also qualify.
 Identify the actual mechanism before renaming a file. A coverage-map entry,
 contract comment, or collection of fixed assertions is not sufficient evidence.
 
-An oracle file holds only oracle tests. It declares its check, model, and
-history grammar with `declareOracle` from
-`packages/db/tests/oracle-declaration.ts`. A type-level oracle names its model
-types in `typeModel`. Each part is optional. Every test in the file must use a
-declared part, directly or through a production driver, or run a generated
-property that states its law inline. A test that compares production with a
-hand-written value is a unit test: put it in an ordinary test file. The
-`oracle/no-unit-test` lint rule reports a test that does neither.
+An oracle file holds only oracle tests, and it registers them only through
+`oracleProperty`, which takes the check, model, history grammar, and driver.
+Its fixed regressions and cases are its histories, its calibrations are its
+`calibrations`, and its reach checks are its declared states. Every other
+test belongs in an ordinary test file, including a test that compares
+production with a hand-written value and a test that steps only the model.
+The `oracle/no-unit-test` lint rule reports every other registration in a file
+whose name contains `oracle` (maintainer decision, 2026-11-11).
+
+Two kinds of test files support an oracle without being oracle files. An
+`it.fails` witness of a known defect goes in an ordinary
+`<subject>-known-defects.test.ts` that reuses the oracle's driver and check;
+the coverage map records the defect as open and names the file. A spec for a
+runtime where `oracleProperty` cannot load, such as a Playwright spec or a
+suite that a WebView app bundles, is a receiving witness named `*-witness.*`:
+it compares production with its oracle owner's shared check, and every oracle
+lint rule except `oracle/no-unit-test` applies to it.
 
 Name the production code that an oracle file judges in the `owns` list of each
-`oracleProperty` call, written inline as a literal array. A law has no owner
+`oracleProperty` call, written inline as a literal array. A file that registers
+through a wrapper passes the list in the wrapper call's options literal, and
+the wrapper forwards it to `oracleProperty`. A law has no owner
 field; code ownership belongs to CODEOWNERS. The oracle rubric's
 [naming section](docs/contributing/oracle-rubric.md#name-oracle-files-consistently)
 states the form that the gap report reads.

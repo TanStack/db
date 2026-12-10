@@ -1,4 +1,3 @@
-import { declareOracle } from '../../../db/tests/oracle-declaration.js'
 import { differs, pass } from '../../../db/tests/oracle-property.js'
 import type { Observation, Verdict } from '../../../db/tests/oracle-property.js'
 import type { TopKComparisonRecorder } from './topk-relation-oracle.js'
@@ -9,6 +8,12 @@ import type { TopKComparisonRecorder } from './topk-relation-oracle.js'
  * Record before the original assertion, then let that assertion or any runtime
  * error propagate. A trace cut by a runtime error has no invented comparison.
  */
+// Diagnostics retain measurements without making access schedules, comparison
+// constants or delta encodings part of the selected-row contract.
+const diagnosticsCheckpoint = `topk diagnostics`
+const isComparison = (checkpoint: string) =>
+  checkpoint !== `reach` && checkpoint !== diagnosticsCheckpoint
+
 type Comparison = {
   law: string
   actual: unknown
@@ -20,7 +25,7 @@ export function topKReferences(
   trace: ReadonlyArray<Observation>,
 ) {
   return trace
-    .filter(({ checkpoint }) => checkpoint !== `reach`)
+    .filter(({ checkpoint }) => isComparison(checkpoint))
     .map(({ value }) => (value as Comparison).expected)
 }
 export function checkTopKComparisons(
@@ -30,7 +35,7 @@ export function checkTopKComparisons(
 ): Verdict {
   let at = 0
   for (const { checkpoint, value } of trace) {
-    if (checkpoint === `reach`) continue
+    if (!isComparison(checkpoint)) continue
     const comparison = value as Comparison
     const expected = references[at++]
     const mismatch = comparison.structural
@@ -64,9 +69,11 @@ export function topKRecorder(
   }
   return {
     record,
+    diagnostic: (measurement: string, value: unknown) => {
+      observe(diagnosticsCheckpoint, { checkpoint, measurement, value })
+    },
     at: (cut: string) => {
       checkpoint = cut
     },
   }
 }
-declareOracle({ check: [checkTopKComparisons], model: [topKReferences] })

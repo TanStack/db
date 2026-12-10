@@ -7,10 +7,17 @@ import {
   Table,
   column,
 } from '@powersync/node'
-import { IR, createCollection } from '@tanstack/db'
+import {
+  IR,
+  createCollection,
+  createLiveQueryCollection,
+  eq,
+} from '@tanstack/db'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { z } from 'zod'
 import { compileSQLite, powerSyncCollectionOptions } from '../src'
+import { persistedCollectionOptions } from '../../db-sqlite-persistence-core/src'
+import { createStartupHost } from '../../db-adapter-conformance/tests/persisted-startup-host'
 import type { PowerSyncLogger } from '@powersync/node'
 
 // SQLite stores every PowerSync id as text. A backend with integer primary
@@ -21,6 +28,7 @@ import type { PowerSyncLogger } from '@powersync/node'
 
 const APP_SCHEMA = new Schema({
   products: new Table({ name: column.text, category: column.text }),
+  lines: new Table({ product_id: column.integer, quantity: column.integer }),
 })
 
 const row = z.object({
@@ -132,6 +140,135 @@ describe(`numeric collection keys`, () => {
     expect(await db.getAll(`SELECT id, name FROM products`)).toEqual([
       { id: `1`, name: `A3` },
     ])
+    expect(errors).toEqual([])
+  })
+
+  // A local insert stores the key as text, uploads it as text, and its synced
+  // diff must resolve to the same number key that holds the optimistic row.
+  it(`confirms a local insert under its numeric key`, async () => {
+    const { db, errors } = await createDatabase()
+    const collection = createNumericCollection(db, `eager`)
+    await collection.stateWhenReady()
+
+    await collection.insert({ id: 4, name: `D`, category: `x` }).when(`settled`)
+
+    expect(
+      await db.getAll(
+        `SELECT id, typeof(id) AS type FROM products WHERE id = '4'`,
+      ),
+    ).toEqual([{ id: `4`, type: `text` }])
+    const [upload] = await db.getAll<{ data: string }>(
+      `SELECT data FROM ps_crud ORDER BY id DESC LIMIT 1`,
+    )
+    expect(JSON.parse(upload!.data)).toMatchObject({ op: `PUT`, id: `4` })
+
+    expect([...collection.keys()].sort()).toEqual([1, 2, 3, 4])
+    expect(collection.get(4)).toMatchObject({
+      id: 4,
+      name: `D`,
+      $hasPendingWrites: false,
+    })
+    expect(collection.has(`4` as unknown as number)).toBe(false)
+    expect(errors).toEqual([])
+  })
+
+  // Persisted startup restores keys from a second store, then deletes the
+  // restored keys that SQLite no longer lists. Both sides must be numbers, or
+  // every restored row would look omitted.
+  it(`restores persisted rows under numeric keys and drops omitted ones`, async () => {
+    const { db, errors } = await createDatabase()
+    const host = createStartupHost(`node-sqlite`)
+    onTestFinished(() => host.close())
+    const open = () => {
+      const collection = createCollection(
+        persistedCollectionOptions({
+          ...powerSyncCollectionOptions({
+            id: `numeric-products`,
+            database: db,
+            table: APP_SCHEMA.props.products,
+            schema: row,
+            deserializationSchema: sqliteRow,
+            onDeserializationError: () => {},
+            numericIds: true,
+          }),
+          persistence: host.persistence,
+        }),
+      )
+      onTestFinished(() => collection.cleanup())
+      return collection
+    }
+
+    const first = open()
+    await first.stateWhenReady()
+    expect([...first.keys()].sort()).toEqual([1, 2, 3])
+    await first.cleanup()
+
+    // Changed while no collection was tracking the table.
+    await db.execute(`DELETE FROM products WHERE id = '3'`)
+
+    const second = open()
+    await second.stateWhenReady()
+    await vi.waitFor(() => expect([...second.keys()].sort()).toEqual([1, 2]))
+    expect(second.get(1)).toMatchObject({ id: 1, name: `A` })
+    expect(errors).toEqual([])
+  })
+
+  // The issue's case: an integer foreign key joins a numeric key. On demand,
+  // the join loads the products it needs by the lines' product ids.
+  it(`joins an integer foreign key to numeric keys on demand`, async () => {
+    const { db, errors } = await createDatabase()
+    await db.execute(
+      `INSERT INTO lines (id, product_id, quantity) VALUES ('l1', 1, 5), ('l2', 3, 7)`,
+    )
+    const products = createNumericCollection(db, `on-demand`)
+    const lineRow = z.object({
+      id: z.string(),
+      product_id: z.number(),
+      quantity: z.number(),
+    })
+    const lines = createCollection(
+      powerSyncCollectionOptions({
+        database: db,
+        table: APP_SCHEMA.props.lines,
+        schema: lineRow,
+        deserializationSchema: lineRow,
+        onDeserializationError: () => {},
+        syncMode: `on-demand`,
+      }),
+    )
+    onTestFinished(() => lines.cleanup())
+
+    const joined = createLiveQueryCollection((q) =>
+      q
+        .from({ line: lines })
+        .join({ product: products }, ({ line, product }) =>
+          eq(line.product_id, product.id),
+        )
+        .select(({ line, product }) => ({
+          line: line.id,
+          product: product.name,
+        })),
+    )
+    onTestFinished(() => joined.cleanup())
+    await joined.preload()
+    const rows = () =>
+      joined.toArray
+        .map(({ line, product }) => ({ line, product }))
+        .sort((a, b) => a.line.localeCompare(b.line))
+    expect(rows()).toEqual([
+      { line: `l1`, product: `A` },
+      { line: `l2`, product: `C` },
+    ])
+    // Only the joined products were loaded.
+    expect([...products.keys()].sort()).toEqual([1, 3])
+
+    await db.execute(`UPDATE products SET name = 'C2' WHERE id = '3'`)
+    await vi.waitFor(() =>
+      expect(rows()).toEqual([
+        { line: `l1`, product: `A` },
+        { line: `l2`, product: `C2` },
+      ]),
+    )
     expect(errors).toEqual([])
   })
 
@@ -305,9 +442,15 @@ describe(`a row that fails deserialization`, () => {
     expect(openTransactions()).toBe(0)
     expect(collection.size).toBe(0)
 
+    // A refused row fails this sync run; later loads keep its original cause.
     invalid.clear()
-    await collection._sync.loadSubset({ where: categoryEquals(`x`) })
-    expect(collection.size).toBe(2)
+    await expect(
+      Promise.resolve(
+        collection._sync.loadSubset({ where: categoryEquals(`x`) }),
+      ),
+    ).rejects.toThrow(`Failed to validate incoming data for products`)
+    expect(openTransactions()).toBe(0)
+    expect(collection.size).toBe(0)
   })
 
   // A JavaScript caller can omit numericIds for a schema that outputs number

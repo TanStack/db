@@ -16,6 +16,7 @@
  * Collection, metadata and dehydrate/hydrate paths record the original cuts.
  * Native SQLite and arbitrary transport retries are separate receiving paths.
  */
+import fc from 'fast-check'
 import { hashKey } from '@tanstack/query-core'
 import {
   DbClient,
@@ -27,7 +28,6 @@ import {
   getLoadSubsetDemandKey,
 } from '@tanstack/db'
 import { afterEach, vi } from 'vitest'
-import { declareOracle } from '../../db/tests/oracle-declaration.js'
 import {
   differs,
   oracleProperty,
@@ -41,6 +41,7 @@ import {
   toBooleanPredicate,
 } from '../../db/src/query/compiler/evaluators.js'
 import { queryCollectionOptions } from '../src/query.js'
+import { registerStartupResourceOracle } from './startup-resources-oracle.js'
 import {
   categorySubset,
   cleanups,
@@ -57,6 +58,21 @@ import type { LoadSubsetOptions } from '@tanstack/db'
 import type { QueryFunctionContext } from '@tanstack/query-core'
 
 afterEach(runCleanups)
+
+registerStartupResourceOracle({
+  id: `query-db.startup-resources`,
+  owns: [`src/query.ts#queryCollectionOptions`],
+  create: (queryClient, id) =>
+    createCollection(
+      queryCollectionOptions({
+        queryClient,
+        queryKey: [`startup-rows`],
+        queryFn: async () => [{ id }],
+        getKey: (row) => row.id,
+      }),
+    ),
+})
+
 type RecordFact = (checkpoint: string, value: unknown) => void
 
 /** Wait for a production boundary without computing an expected row. If the
@@ -297,16 +313,6 @@ const publishedOwnerHistories: Array<PublishedOwnerHistory> = (
  * dehydrate/hydrate histories. Neither family had a generated-run budget or
  * literal reach table to retire. Publication holds and row observations are
  * the original real QueryClient cuts, now judged by the framework check. */
-declareOracle({
-  model: [
-    modelReacquisition,
-    modelPublishedOwners,
-    lifetimeModel,
-    directOrderModel,
-    overlapModel,
-  ],
-  check: [checkCuts],
-})
 oracleProperty({
   id: 'query-db.ownership.reacquisition',
   law: {
@@ -1211,4 +1217,423 @@ oracleProperty({
   },
   check: (_h, trace, expected) =>
     checkCuts(trace, expected, 'overlapping fetch values'),
+})
+
+// Each call made during startup retention maintenance has its own acquisition.
+// The model counts authored releases, even when the calls reused one options
+// object. Only surviving acquisitions can start the shared provider fetch.
+const startupRetirementStates = [
+  `partial release`,
+  `full release`,
+  `cleanup`,
+] as const
+
+const distinctPartialRelease = `partial release of distinct requests`
+const distinctTailRelease = `release of a later distinct request`
+const startupSignalAbort = `signal abort before observer admission`
+const abortsStartupSignal = (history: StartupRetirementHistory) =>
+  history.bySignal && !history.sharedOptions && history.retirement !== `cleanup`
+
+function observesDistinctRelease(history: StartupRetirementHistory) {
+  return (
+    !history.bySignal &&
+    !history.sharedOptions &&
+    history.retirement === `partial release`
+  )
+}
+
+const startupRetirementHistory = fc.record({
+  requests: fc.integer({ min: 2, max: 5 }),
+  sharedOptions: fc.boolean(),
+  keepOne: fc.boolean(),
+  releaseTail: fc.boolean(),
+  bySignal: fc.boolean(),
+  retirement: fc.constantFrom(...startupRetirementStates),
+})
+
+type StartupRetirementHistory =
+  typeof startupRetirementHistory extends fc.Arbitrary<infer History>
+    ? History
+    : never
+
+const startupConstructionStates = new WeakMap<
+  StartupRetirementHistory,
+  ReadonlyArray<string>
+>()
+
+function rememberStartupConstruction(
+  history: StartupRetirementHistory,
+  states: ReadonlyArray<string>,
+) {
+  startupConstructionStates.set(history, states)
+  return history
+}
+
+oracleProperty<StartupRetirementHistory, Array<Observation>>({
+  id: `query-db.ownership.startup-retirement`,
+  law: {
+    statement: `An acquisition released during startup retention maintenance rejects with AbortError and cannot start provider work. Cleanup releases all pending acquisitions. Surviving acquisitions of the same demand share one fetch.`,
+    authority: `Collection subscription lifecycle acquisition cancellation and the Query DB ownership lifecycle startup retention and per-call ownership contracts.`,
+    limits: `A warm Query DB module, one on-demand Collection, until-revalidated metadata, equivalent demands, and release or signal cancellation before observer admission.`,
+  },
+  owns: [`src/query.ts#queryCollectionOptions`],
+  histories: {
+    arbitrary: startupRetirementHistory,
+    runs: 12,
+    fixedSeeds: [2492],
+    states: [
+      ...startupRetirementStates,
+      distinctPartialRelease,
+      distinctTailRelease,
+      startupSignalAbort,
+    ],
+    constructed: [
+      ...([`full release`, `partial release`] as const).map((retirement) => ({
+        name: `${retirement} by signal`,
+        enters: [retirement, startupSignalAbort],
+        build: (history: StartupRetirementHistory) =>
+          rememberStartupConstruction(
+            { ...history, bySignal: true, sharedOptions: false, retirement },
+            [retirement, startupSignalAbort],
+          ),
+      })),
+      ...startupRetirementStates.map((retirement) => ({
+        name: retirement,
+        enters: [retirement],
+        build: (history: StartupRetirementHistory) =>
+          rememberStartupConstruction(
+            { ...history, bySignal: false, retirement },
+            [retirement],
+          ),
+      })),
+      {
+        name: distinctPartialRelease,
+        enters: [`partial release`, distinctPartialRelease],
+        build: (history) =>
+          rememberStartupConstruction(
+            {
+              ...history,
+              bySignal: false,
+              sharedOptions: false,
+              retirement: `partial release`,
+            },
+            [`partial release`, distinctPartialRelease],
+          ),
+      },
+      {
+        name: distinctTailRelease,
+        enters: [
+          `partial release`,
+          distinctPartialRelease,
+          distinctTailRelease,
+        ],
+        build: (history) =>
+          rememberStartupConstruction(
+            {
+              ...history,
+              sharedOptions: false,
+              bySignal: false,
+              retirement: `partial release`,
+              releaseTail: true,
+            },
+            [`partial release`, distinctPartialRelease, distinctTailRelease],
+          ),
+      },
+    ],
+  },
+  model(history) {
+    const active =
+      history.retirement === `partial release`
+        ? history.keepOne
+          ? 1
+          : history.requests - 1
+        : 0
+    const retired = history.requests - active
+    return [
+      { checkpoint: `before retirement`, value: 0 },
+      { checkpoint: `reach`, value: history.retirement },
+      ...(observesDistinctRelease(history)
+        ? [
+            { checkpoint: `reach`, value: distinctPartialRelease },
+            ...(history.releaseTail
+              ? [{ checkpoint: `reach`, value: distinctTailRelease }]
+              : []),
+          ]
+        : []),
+      ...(abortsStartupSignal(history)
+        ? [{ checkpoint: `reach`, value: startupSignalAbort }]
+        : []),
+      {
+        checkpoint: `settlement`,
+        value: {
+          fulfilled: active,
+          aborts: retired,
+          outcomes: history.sharedOptions
+            ? undefined
+            : Array.from({ length: history.requests }, (_, i) =>
+                (history.releaseTail ? i >= active : i < retired)
+                  ? `AbortError`
+                  : `fulfilled`,
+              ),
+          calls: Number(active > 0),
+          ids: active > 0 ? [shared.id] : [],
+        },
+      },
+    ]
+  },
+  async driver(history, record) {
+    // A completed on-demand startup warms the same extension import used by
+    // subsequent sync runs, independently of test execution order.
+    const warm = createOwnershipFixture({
+      id: `warm-startup-module`,
+      results: [],
+    })
+    await warm.collection.preload()
+    const id = `startup-retirement`
+    const subset = categorySubset(`detail`)
+    const key = hashKey([id, getLoadSubsetDemandKey(subset)])
+    const { collection, queryFn } = createOwnershipFixture({
+      id,
+      results: [[shared]],
+      setupMetadata: (metadata) =>
+        metadata.collection.set(`queryCollection:gc:${key}`, {
+          queryHash: key,
+          mode: `until-revalidated`,
+        }),
+    })
+    const controllers = Array.from(
+      { length: history.requests },
+      () => new AbortController(),
+    )
+    const requests = controllers.map(({ signal }) =>
+      history.sharedOptions ? subset : { ...subset, signal },
+    )
+    const settlements = Promise.allSettled(
+      requests.map((request) => collection._sync.loadSubset(request)),
+    )
+    record(`before retirement`, queryFn.mock.calls.length)
+    if (history.retirement === `cleanup`) {
+      await collection.cleanup()
+      record(`reach`, `cleanup`)
+    } else {
+      const retired =
+        history.retirement === `full release`
+          ? requests.length
+          : history.keepOne
+            ? requests.length - 1
+            : 1
+      for (const request of history.releaseTail
+        ? requests.slice(-retired)
+        : requests.slice(0, retired)) {
+        if (abortsStartupSignal(history))
+          controllers[requests.indexOf(request)]!.abort()
+        else collection._sync.unloadSubset(request)
+      }
+      record(
+        `reach`,
+        retired === requests.length ? `full release` : `partial release`,
+      )
+    }
+    if (observesDistinctRelease(history)) {
+      record(`reach`, distinctPartialRelease)
+      if (history.releaseTail) record(`reach`, distinctTailRelease)
+    }
+    if (
+      abortsStartupSignal(history) &&
+      controllers.some(({ signal }) => signal.aborted)
+    )
+      record(`reach`, startupSignalAbort)
+    const outcomes = await settlements
+    record(`settlement`, {
+      fulfilled: outcomes.filter(({ status }) => status === `fulfilled`).length,
+      aborts: outcomes.filter(
+        (result) =>
+          result.status === `rejected` && result.reason?.name === `AbortError`,
+      ).length,
+      outcomes: history.sharedOptions
+        ? undefined
+        : outcomes.map((result) =>
+            result.status === `fulfilled` ? `fulfilled` : result.reason?.name,
+          ),
+      calls: queryFn.mock.calls.length,
+      ids: rows(collection),
+    })
+  },
+  check(history, trace, expected) {
+    const verdict = checkCuts(
+      trace,
+      expected,
+      `startup acquisition cancellation`,
+    )
+    if (verdict !== pass) return verdict
+    const reached = new Set(
+      trace
+        .filter((entry) => entry.checkpoint === `reach`)
+        .map((entry) => entry.value),
+    )
+    const missing = startupConstructionStates
+      .get(history)
+      ?.find((state) => !reached.has(state))
+    return missing === undefined
+      ? pass
+      : violation(
+          `reach`,
+          `constructed history did not enter ${missing}`,
+          `startup acquisition cancellation`,
+        )
+  },
+  calibrations: [
+    ...startupRetirementStates.map((retirement) => ({
+      name: `omits the ${retirement} observation`,
+      history: { constructed: retirement },
+      law: `startup acquisition cancellation`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    {
+      name: `exchanges the released and surviving acquisition outcomes`,
+      history: { constructed: distinctPartialRelease },
+      law: `startup acquisition cancellation`,
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `settlement`) return entry
+          const settlement = entry.value as { outcomes: Array<string> }
+          return {
+            ...entry,
+            value: {
+              ...settlement,
+              outcomes: [...settlement.outcomes].reverse(),
+            },
+          }
+        }),
+    },
+  ],
+})
+
+// Cold start keeps the same leases as warm startup. Each cancellation must
+// finish while the runtime delivery is still held. The other leases remain
+// pending and can share one provider fetch after delivery.
+const coldRetirementActions = ['release', 'abort', 'cleanup'] as const
+const coldRetirementHistories = coldRetirementActions.flatMap((action) =>
+  [1, 2, 3].flatMap((count) =>
+    Array.from({ length: action === 'cleanup' ? 1 : count }, (_, index) => ({
+      action,
+      count,
+      index,
+    })),
+  ),
+)
+
+oracleProperty({
+  id: 'query-db.ownership.cold-startup-retirement',
+  law: {
+    statement:
+      'Retired acquisitions reject before a held startup runtime is delivered, and surviving acquisitions can still apply one shared fetch.',
+    authority:
+      'Live-query materialization architecture, Replay participants and failure, and the Query ownership startup-retirement law.',
+    limits:
+      'One on-demand Collection, held runtime delivery, and up to three distinct acquisitions for the same demand.',
+  },
+  owns: ['src/query.ts#queryCollectionOptions'],
+  histories: {
+    enumerated: coldRetirementHistories,
+    states: [...coldRetirementActions],
+  },
+  model({ action, count, index }) {
+    const retired = (candidate: number) =>
+      action === 'cleanup' || candidate === index
+    const outcomes = Array.from({ length: count }, (_, candidate) =>
+      retired(candidate) ? 'AbortError' : 'fulfilled',
+    )
+    const surviving = outcomes.includes('fulfilled')
+    return [
+      { checkpoint: 'reach', value: action },
+      {
+        checkpoint: 'while runtime is held',
+        value: {
+          outcomes: outcomes.map((outcome) =>
+            outcome === 'AbortError' ? outcome : 'pending',
+          ),
+          calls: 0,
+        },
+      },
+      {
+        checkpoint: 'after delivery',
+        value: {
+          outcomes,
+          calls: Number(surviving),
+          keys: surviving ? [shared.id] : [],
+        },
+      },
+    ]
+  },
+  async driver({ action, count, index }, observe) {
+    vi.resetModules()
+    const { queryCollectionOptions: coldOptions } =
+      await import('../src/query.js')
+    const { createCollection: makeCollection } = await import('@tanstack/db')
+    const runtimeRequested = createDeferred<void>()
+    const deliverRuntime = createDeferred<void>()
+    vi.doMock('../src/query-sync', async (importOriginal) => {
+      runtimeRequested.resolve()
+      await deliverRuntime.promise
+      return importOriginal()
+    })
+    const queryClient = createQueryClient()
+    const queryFn = vi.fn(() => Promise.resolve([shared]))
+    const collection = makeCollection(
+      coldOptions({
+        queryKey: ['cold-startup-retirement'],
+        queryClient,
+        queryFn,
+        getKey: (row) => row.id,
+        syncMode: 'on-demand',
+      }),
+    )
+    try {
+      collection.startSyncImmediate()
+      await runtimeRequested.promise
+      const controllers = Array.from(
+        { length: count },
+        () => new AbortController(),
+      )
+      const options = controllers.map(({ signal }) => ({ signal }))
+      const outcomes = options.map(() => 'pending')
+      const loads = options.map(async (request, candidate) => {
+        try {
+          await collection._sync.loadSubset(request)
+          outcomes[candidate] = 'fulfilled'
+        } catch (error) {
+          outcomes[candidate] =
+            error instanceof Error ? error.name : String(error)
+        }
+      })
+      if (action === 'cleanup') await collection.cleanup()
+      else if (action === 'abort') controllers[index]!.abort()
+      else collection._sync.unloadSubset(options[index]!)
+      observe('reach', action)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe('while runtime is held', {
+        outcomes: [...outcomes],
+        calls: queryFn.mock.calls.length,
+      })
+      deliverRuntime.resolve()
+      await Promise.all(loads)
+      observe('after delivery', {
+        outcomes,
+        calls: queryFn.mock.calls.length,
+        keys: [...collection.keys()],
+      })
+    } finally {
+      deliverRuntime.resolve()
+      vi.doUnmock('../src/query-sync')
+      try {
+        await collection.cleanup()
+      } finally {
+        queryClient.clear()
+      }
+    }
+  },
+  check: (_history, trace, expected) =>
+    checkCuts(trace, expected, 'cold startup acquisition cancellation'),
 })

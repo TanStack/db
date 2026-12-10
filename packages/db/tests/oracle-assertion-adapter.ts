@@ -3,11 +3,31 @@
 // functions neither compute an expected product result nor replace that helper:
 // they pass its already-computed judgment to oracleProperty without changing
 // the observation cut or catching setup, production, or cleanup failures.
-import { pass, violation } from './oracle-property'
+import {
+  OracleCheckpointFailure,
+  OracleDataError,
+  OracleFailureReport,
+  OracleModelError,
+  OracleViolation,
+  pass,
+  violation,
+} from './oracle-property'
 import type { Observation, Verdict } from './oracle-property'
 
 const comparisonFailures = new WeakMap<Error, string>()
 const judgments = new WeakMap<object, Verdict>()
+
+/** Keep framework/probe failures outside a recorded production result. */
+export function rethrowOracleFailure(error: unknown): void {
+  if (
+    error instanceof OracleDataError ||
+    error instanceof OracleModelError ||
+    error instanceof OracleViolation ||
+    error instanceof OracleCheckpointFailure ||
+    error instanceof OracleFailureReport
+  )
+    throw error
+}
 
 /** Mark an error at an explicit semantic comparison failure, preserving it. */
 export function rejectAt(checkpoint: string, error: Error): never {

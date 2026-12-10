@@ -1,5 +1,43 @@
 # @tanstack/db
 
+## 1.0.0-rc.1.7
+
+### Patch Changes
+
+- Avoid structural hashing on small `Index` buckets. A bucket of up to two values compares them with `equalHashValues` and promotes to a hashed map at the third value, which removes redundant hashing of large rows during incremental join updates. `equalHashValues` lists an object's keys natively and skips type tests for plain arrays and plain objects, and `join` reads each key's rows as an array instead of through nested generators. ([#2488](https://github.com/TanStack/db/pull/2488))
+
+  `Index`, and so `join` and `reduce`, no longer merges two distinct values whose 32-bit hashes collide. An `Index.addValue` that throws leaves the entries and presence of its key unchanged. A cyclic or very deep value is rejected when a bucket first hashes it, at its third distinct value, where it was rejected at the second before. `equalHashValues` compares deeply nested values without overflowing the call stack.
+
+  Two separate `RegExp` values with a `NaN` `lastIndex` now stay distinct in an `Index`, as `equalHashValues` already defined them. They merged before because their hashes are equal.
+
+  Operators no longer take or store an `id`: the `Operator`, `UnaryOperator`, and `BinaryOperator` constructors lose their first parameter, and `D2.getNextOperatorId` is removed. Nothing read the id.
+
+  `structuralIdentity` gives a RegExp whose `lastIndex` is not a primitive no identity, and `hash` refuses a RegExp whose `lastIndex` is a plain object with a TypeError, so `groupBy` no longer merges two such RegExps that D2 compares as different. The hash stream no longer writes a marker for `null`, so digest values differ from earlier versions; D2 value identity is unchanged. `MultiSet.consolidate` keeps two records of different structure apart when their digests collide.
+
+  An Effect whose query graph step throws now reports the error once through `onSourceError` (or `console.error` without a handler) and disposes, as a live query does, instead of rerunning the graph over partly applied state.
+
+- Preserve SQLite Collection metadata during peer reloads and recovery from failed reads. Validate rows accepted during a sync hold even after their on-demand subscription retires. ([#2493](https://github.com/TanStack/db/pull/2493))
+
+- Reduce the initial JavaScript download for eager React and Query DB apps. Load on-demand and persisted Query sync as needed. Preserve refetch settlement during startup and support built-in functions in manually constructed query expressions. ([#2500](https://github.com/TanStack/db/pull/2500))
+
+- Speed up indexed query filters and ordered collection snapshots. Reuse B-tree equality buckets during intersections and cache ordering values during a scan. ([#2502](https://github.com/TanStack/db/pull/2502))
+
+- Updated dependencies [[`caa134a`](https://github.com/TanStack/db/commit/caa134ab43aa9d0f39180654af4522bc1ee1233e), [`bc9de77`](https://github.com/TanStack/db/commit/bc9de77d60d3602f02dc5c1ace0520ab7784cd26)]:
+  - @tanstack/db-ivm@1.0.0-rc.1.5
+
+## 1.0.0-rc.1.6
+
+### Patch Changes
+
+- Keep live query Effect callbacks behind the truncate replay when it starts as a subset acquisition completes. For Effects with `skipInitial`, suppress replay callbacks when the replay starts during initial acquisition and resume ordinary callbacks after the current replay settles. Keep the previous joined live-query window visible while its repair refills after truncate or reload, including after a synchronous adapter reply. A newer truncate can replace an aborted refill without waiting for its transport to settle. Revalidate the ordered prefix when a replay retirement deletes a source row before a new boundary is established. Reuse a retained full-source demand when a retry unload starts truncate replay before releasing that demand. ([#2477](https://github.com/TanStack/db/pull/2477))
+
+- Make the TypeScript peer dependency optional so JavaScript consumers do not automatically install the compiler. Keep the existing minimum version requirement for projects that install TypeScript. ([#2417](https://github.com/TanStack/db/pull/2417))
+
+- Start the replacement of an ordered repair before an obsolete step runs. When the source ordering changed while a repair's next page or refill was waiting, for example behind joined work, the obsolete repair issued one more request before it was replaced. ([#2419](https://github.com/TanStack/db/pull/2419))
+
+- Updated dependencies [[`83c8ebd`](https://github.com/TanStack/db/commit/83c8ebdf60d8a3bd5d2e2aa8c12870023691c634)]:
+  - @tanstack/db-ivm@1.0.0-rc.1.4
+
 ## 1.0.0-rc.1.5
 
 ### Patch Changes

@@ -36,8 +36,6 @@ jobs:
         run: pnpm run lint:oracles
       - name: Report lowered oracle run budgets
         run: node scripts/check-oracle-run-counts.mjs --format=github
-      - name: Test oracle lint rules
-        run: pnpm run test:lint-rules
   minified-db:
     name: Minified DB public API
     runs-on: ubuntu-latest
@@ -80,7 +78,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [db-1, db-2, db-replay]
+        group: [db-1, db-2, db-3, db-replay]
     env:
       TEST_GROUP: ${{ matrix.group }}
     steps:
@@ -109,7 +107,19 @@ jobs:
       fail-fast: false
       matrix:
         group:
-          [ivm-offline, sqlite-core, sqlite-adapters, frameworks, collections]
+          [
+            ivm-offline,
+            sqlite-core,
+            sqlite-adapters,
+            frameworks,
+            collections-1,
+            collections-2,
+            collections-3,
+            collections-4,
+            collections-5,
+            lint-rules,
+            lint-scope,
+          ]
     env:
       TEST_GROUP: ${{ matrix.group }}
     steps:
@@ -185,6 +195,8 @@ jobs:
         run: pnpm run build
       - name: Check that no build carries an oracle probe
         run: node scripts/check-dist-probes.mjs
+      - name: Check package exports and types
+        run: pnpm run test:build
       - name: Publish Previews
         run: pnpx pkg-pr-new publish --pnpm --compact './packages/*' --template './examples/*/*'
   size:

@@ -1,13 +1,13 @@
 import fc from 'fast-check'
 import { compileExpression } from '../../../src/query/compiler/evaluators.js'
-import { Func, Value } from '../../../src/query/ir.js'
+import { ilike, like } from '../../../src/query/builder/functions.js'
+import { Value } from '../../../src/query/ir.js'
 import {
   differs,
   oracleProperty,
   pass,
   violation,
 } from '../../oracle-config.js'
-import { declareOracle } from '../../oracle-declaration.js'
 import type {
   ConstructedHistory,
   Observation,
@@ -166,10 +166,10 @@ function driveLike(
   history: LikeCase,
   observe: (checkpoint: string, value: unknown) => void,
 ): void {
-  const name = history.caseInsensitive ? `ilike` : `like`
-  const actual = compileExpression(
-    new Func(name, [new Value(history.value), new Value(history.pattern)]),
-  )({})
+  const expr = history.caseInsensitive
+    ? ilike(new Value(history.value), new Value(history.pattern))
+    : like(new Value(history.value), new Value(history.pattern))
+  const actual = compileExpression(expr)({})
   observe(`evaluation returned`, actual)
   observe(
     `reach`,
@@ -219,12 +219,6 @@ function checkLike(
       )
 }
 
-declareOracle({
-  model: [referenceLike, modelLike],
-  grammar: [likeCase],
-  check: [checkLike],
-})
-
 oracleProperty({
   id: `evaluators.like`,
   law: {
@@ -232,7 +226,10 @@ oracleProperty({
     authority: `The LIKE/ILIKE contract in evaluators.ts and the Structural values and ordered primitives coverage owner.`,
     limits: `The existing bounded alphabet and fixed string witnesses; boolean matching only. No nullish three-valued logic, general Unicode collation, or work-bound claim.`,
   },
-  owns: [`src/query/compiler/evaluators.ts#compileExpression`],
+  owns: [
+    `src/query/compiler/evaluators.ts#compileExpression`,
+    `src/query/compiler/func-evaluators.ts#compileLikePattern`,
+  ],
   histories: {
     arbitrary: likeCase,
     runs: 10_000,

@@ -14,7 +14,7 @@ import type { CompareOptions } from '../query/builder/types'
  */
 export function isUnorderable(value: any): boolean {
   return (
-    (typeof value === `number` && Number.isNaN(value)) ||
+    Number.isNaN(value) ||
     (value instanceof Date && Number.isNaN(value.getTime()))
   )
 }
@@ -38,9 +38,7 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
   // values can be sorted and stored in tree-based indexes.
   const aUnordered = isUnorderable(a)
   const bUnordered = isUnorderable(b)
-  if (aUnordered && bUnordered) return 0
-  if (aUnordered) return 1
-  if (bUnordered) return -1
+  if (aUnordered || bUnordered) return +aUnordered - +bUnordered
 
   // If both values are strings, apply the configured string collation.
   if (typeof a === `string` && typeof b === `string`) {
@@ -75,33 +73,17 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
     return compareTemporalValues(a, b)
   }
 
-  // Symbols have identity but no built-in order: relational comparison throws.
-  // A stable runtime ID gives tree indexes a total order while preserving
-  // equality only for the same symbol.
-  const aIsSymbol = typeof a === `symbol`
-  const bIsSymbol = typeof b === `symbol`
-  if (aIsSymbol && bIsSymbol) {
-    if (a === b) return 0
+  // Primitives precede objects, which precede symbols. Same-kind references
+  // share the runtime identity sequence; only an identical symbol skips it.
+  const aReferenceKind =
+    typeof a === `symbol` ? 2 : typeof a === `object` ? 1 : 0
+  const bReferenceKind =
+    typeof b === `symbol` ? 2 : typeof b === `object` ? 1 : 0
+  if (aReferenceKind || bReferenceKind) {
+    if (aReferenceKind !== bReferenceKind)
+      return aReferenceKind > bReferenceKind ? 1 : -1
+    if (aReferenceKind === 2 && a === b) return 0
     return getRuntimeReferenceIdentity(a)[2] - getRuntimeReferenceIdentity(b)[2]
-  }
-  if (aIsSymbol) return 1
-  if (bIsSymbol) return -1
-
-  // If at least one of the values is an object, use stable IDs for comparison
-  const aIsObject = typeof a === `object`
-  const bIsObject = typeof b === `object`
-
-  if (aIsObject || bIsObject) {
-    // Symbols and objects share the runtime's reference-identity sequence.
-    if (aIsObject && bIsObject) {
-      const aId = getRuntimeReferenceIdentity(a)[2]
-      const bId = getRuntimeReferenceIdentity(b)[2]
-      return aId - bId
-    }
-
-    // If only one is an object, objects come after primitives
-    if (aIsObject) return 1
-    if (bIsObject) return -1
   }
 
   // For primitive values, use direct comparison
@@ -208,19 +190,6 @@ export function isUint8Array(value: unknown): value is Uint8Array {
     value instanceof Uint8Array ||
     (typeof Buffer !== `undefined` && value instanceof Buffer)
   )
-}
-
-/** Compare two Uint8Arrays for content equality. */
-function areUint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) {
-    return false
-  }
-  for (let i = 0; i < a.byteLength; i++) {
-    if (a[i] !== b[i]) {
-      return false
-    }
-  }
-  return true
 }
 
 const NORMALIZED_KEY_PREFIX = `\u0000tanstack-db:`
@@ -354,17 +323,14 @@ export function compareValues(a: unknown, b: unknown): number {
  * Compare two values for equality, with special handling for Uint8Arrays and Buffers
  */
 export function areValuesEqual(a: any, b: any): boolean {
-  // Fast path for reference equality
-  if (a === b) {
-    return true
-  }
+  // Fast path for reference equality.
+  if (a === b) return true
 
-  // Check for Uint8Array/Buffer comparison
-  // If both are Uint8Arrays, compare by content
-  if (isUint8Array(a) && isUint8Array(b)) {
-    return areUint8ArraysEqual(a, b)
+  // Unlike non-binary values are unequal; binary values compare their content.
+  if (!isUint8Array(a) || !isUint8Array(b) || a.byteLength !== b.byteLength)
+    return false
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false
   }
-
-  // Different types or not Uint8Arrays
-  return false
+  return true
 }

@@ -1,5 +1,6 @@
+import { isDeepStrictEqual } from 'node:util'
 import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
 import {
   OrderedLoaderInvariantError,
   OrderedSourceLoader,
@@ -7,11 +8,10 @@ import {
 import { PropRef } from '../../src/query/ir.js'
 import { captureMicrotaskErrors, flushPromises } from '../utils.js'
 import {
+  isGeneratedOracleCampaign,
   oracleProperty,
   oracleReplayRequested,
-  oracleRoute,
 } from '../oracle-config.js'
-import { declareOracle } from '../oracle-declaration.js'
 import { createCollection } from '../../src/collection/index.js'
 import { createLiveQueryCollection } from '../../src/query/index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
@@ -23,10 +23,14 @@ import {
   recordedComparison,
   rejectAt,
 } from './ordered-comparison-oracle.js'
+import { checkRetirementProgress } from './ordered-source-loader-state-model-oracle.js'
+import { receiveFullSourceRetryReplay } from './ordered-full-source-replay-driver.js'
 import {
   createDeferred,
   createOrderByInfo,
 } from './ordered-source-loader-support.js'
+import type { DeltaEvent } from '../../src/query/effect.js'
+import type { FullSourceRetryReplayHistory } from './ordered-full-source-replay-driver.js'
 import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
 import type { CollectionSubscription } from '../../src/collection/subscription.js'
 import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
@@ -51,19 +55,23 @@ function tieValue(options: RequestOptions): unknown {
  * ARCHITECTURE.md, "Ordered requests, continuation, and recovery", gives the
  * loader authority rules for requests that overlap an ordering invalidation:
  *
- * - **Held:** a successful bounded repair holds the acquisitions it read.
- *   Only a later read that covers them may retire them: a newer repair, a
- *   full-source read, or a truncate replay that covers the source, or a
- *   prefix read issued after the repair that reaches every repair row still
- *   inside the window. That prefix counts once it succeeds or once a
- *   successful replay reacquires its demand while it is still in flight. A request issued before the invalidation proves no
- *   current coverage, so it never retires them.
+ * - **Held:** a successful bounded repair holds the acquisitions it read:
+ *   its prefix, its ties, and its refills. Only a later read that covers
+ *   them may retire them: a newer repair, a full-source read, or a truncate
+ *   replay that covers the source. A prefix read at least as long, issued
+ *   after one of the chain's prefixes, may also retire that prefix, but no
+ *   tie or cursor page (ARCHITECTURE.md: a successful larger prefix retires
+ *   settled smaller prefixes, not ties or cursor suffixes). That prefix counts once it succeeds or once a successful
+ *   replay reacquires its demand while it is still in flight. A request
+ *   issued before the invalidation proves no current coverage, so it never
+ *   retires them.
  * - **No leak:** once loading is quiet and no failure blocks it, the loader
  *   holds nothing issued before its last successful authoritative read.
  *   Otherwise every later refetch would read that request again. A
  *   superseded request that failed is retired once a full-source read issued
- *   after it succeeds, or a replay that covers the source settles after it;
- *   it needs no explicit retry.
+ *   after it succeeds, or a replay that covers the source settles after it,
+ *   once active replay finishes. An explicit retry may replace failed demand
+ *   sooner; covering retirement needs no explicit retry.
  * - **Covering lease:** a full-source lease whose read succeeded, or whose
  *   demand a successful replay reacquired, is never released. A late failure
  *   of its own transport does not undo that coverage.
@@ -71,14 +79,24 @@ function tieValue(options: RequestOptions): unknown {
  *   oracle records any `OrderedLoaderInvariantError` the loader throws, so
  *   the generated histories also fuzz that table.
  * - **No stale step:** a repair chain whose ordering epoch moved is replaced
- *   before it issues another tie or refill.
+ *   before it issues another tie or refill. That includes a step that a
+ *   continuation the chain staged, or a window move that joined work
+ *   blocked, resumes after the move: the request it issues must start the
+ *   replacement. Its settlement cannot start another replacement for that
+ *   same debt. A request failure after it starts raises new full-source debt,
+ *   so that settlement must start the covering read instead.
+ * - **One start per epoch:** a chain step does not read the chain's start
+ *   demand again unless an optimistic departure, a head insert, or a source
+ *   delete gave the window new source input since the start. Reading it
+ *   again restarts the repair without new debt.
  * - **Error identity:** a request that fails reports its own error through
  *   its participant. Neither a release's cleanup error nor a read the loader
  *   starts while handling it can replace that error. A dead request's failure
  *   belongs to its replay, and one a replay reacquired is absorbed.
  * - **Cost:** once loading is quiet and a bounded repair is available, an
  *   invalidation reads no full source, and it issues at most one chain (in
- *   this fake, a prefix, a tie, and a refill) per ordering epoch move.
+ *   this fake, a prefix, a tie, and a refill) per ordering epoch within
+ *   each source snapshot. A truncate replaces that snapshot.
  * - **Ignored report:** a sync adapter's report that served pages may have
  *   shifted issues no authoritative request before any request settled: a
  *   request in flight still owes an exact result for its own options. The
@@ -142,7 +160,26 @@ function tieValue(options: RequestOptions): unknown {
  * - a repair prefix is a step of a running chain, not a start, when it is
  *   issued while a chain member settles or by the continuation such a
  *   settlement left staged (a synchronous answer) or deferred (joined work),
- *   as an optimistic refill or a shrunk window's prefix is;
+ *   as an optimistic refill or a shrunk window's prefix is. The chain's start
+ *   and its steps are the chain's acquisitions. A graph pass that a release
+ *   callback runs does not consume that continuation: the loader blocks
+ *   ordered refinement until its release pass unwinds (ARCHITECTURE.md), so
+ *   the refinement resumes on a later pass. The one release outside a
+ *   release pass is a stale finite request that settles after its repair
+ *   finished and is released at once; the ledger sees it as the request
+ *   being settled, issued before the current epoch, in this truncate
+ *   generation, with no full-source lease. That its graph pass is ordinary
+ *   is a stated assumption: ARCHITECTURE.md says only that such a request
+ *   is released at once, not whether refinement is blocked meanwhile. If
+ *   production later blocks it, the driver may misclassify the next request
+ *   and report a false failure;
+ * - a request is resumed after an epoch move when it is authoritative and
+ *   finite, a continuation was owed, no request was settling, and the
+ *   ordering epoch moved since the latest start. That premise
+ *   over-approximates a pending continuation, so the no-stale-step law
+ *   judges such a request by what its own settlement issues, separating a
+ *   full-source read that a later request failure requires from a second
+ *   replacement for the same debt;
  * - a truncate replay that settles while the subscription holds a
  *   full-source lease, even a failed one, covers the source and counts as a
  *   successful start after every earlier request; the leases it reacquired
@@ -183,13 +220,13 @@ function tieValue(options: RequestOptions): unknown {
  * - `joinedBusy` and `joinedIdle` hold and finish LEFT-joined work, which
  *   defers ordinary loading, and the pass the subscriber runs after it;
  * - `truncate` resets the cursor and holds ordinary passes behind a pending
- *   replay; `replaySucceeds` settles the replay and `replayFails` leaves it
- *   pending;
+ *   replay; `replaySucceeds` answers acquisitions started during replay
+ *   before completing it, and `replayFails` leaves it pending;
  * - `optimisticDeparture` hides the window's row behind an optimistic
  *   overlay, and `sourceDelete` deletes it from the source;
  * - `timer` runs the bounded backoff retry when that scenario enables it;
- * - `hang` makes the provider never answer the oldest open request, like a
- *   lost TCP segment; the drain leaves it in flight;
+ * - `hang` makes the provider never answer the oldest open request, or the
+ *   newest when selected; the drain leaves it in flight;
  * - `startThrows` makes the next request throw while it starts, so it
  *   acquires nothing; `failOldestThrowingRecovery` fails a superseded
  *   request (the oldest, if none is) while the recovery read it starts
@@ -198,7 +235,9 @@ function tieValue(options: RequestOptions): unknown {
  *   releases no lease, even as earlier requests settle; the end laws then
  *   judge nothing more.
  * Passes are ordinary graph passes, which the subscriber skips while a
- * truncate replay is pending; a window move still runs. Scenarios cross an
+ * truncate replay is pending; an explicit loader retry still runs. Unlike
+ * this component call, the public window API waits for replay before moving
+ * (ARCHITECTURE.md, "Atomic window publication"). Scenarios cross an
  * indexed loader (pages and ties) with an unindexed one (prefix reads),
  * window limits 1 and 2, whether the first page settles before the history
  * (a bounded repair needs a settled request), whether the first release
@@ -216,19 +255,26 @@ function tieValue(options: RequestOptions): unknown {
  *
  * ## Checkpoints
  *
- * Held, one request at a time, and release are checked after every step.
+ * Held, one request at a time, and release are checked after every step,
+ * and inside the drain after each replay settlement and each request it
+ * settles: replay retirement can release a lease that a later read in the
+ * same drain covers.
  * A release that throws is an adapter bug: the loader reports it uncaught
  * from a microtask and changes nothing else, so each one must be reported
  * that way exactly once, and no other error may escape a microtask.
  * The release law says each acquisition is released at most once, and that
  * nothing is released while a truncate replay owns it, unless an explicit
- * retry replaces it or a held successful full-source lease covers it. After
+ * retry replaces it or a held successful full-source lease covers it. The
+ * stronger retention check tracks finite leases acquired inside active replay.
+ * Full-source transport success does not permit their retirement. After
  * the history, a drain finishes joined work, settles each truncate replay,
  * including one a release starts during the drain, settles every in-flight
  * request that is not hung, and runs ordinary passes until the loader issues
  * nothing new. No strand is checked at that point. Then, if an own
  * failure still blocks the loader, one explicit window move retries it and
- * the drain runs again. No leak is checked next, then progress.
+ * the drain runs again. No leak is checked next only if replay completed,
+ * then progress. Leases observed held during a blocked replay must retire after
+ * a later successful replay, including when a newer truncate supersedes it.
  *
  * ## Limits
  *
@@ -241,7 +287,10 @@ function tieValue(options: RequestOptions): unknown {
  * is not required then, the leak law does not judge the unfinished chain,
  * and the strand law accepts recovery that is owed behind it. A failed replay stays pending until the drain
  * settles it. The fake releases an acquisition when the loader calls its
- * release; it does not model an adapter that removes rows later.
+ * release; it does not model an adapter that removes rows later. The
+ * no-stale-step law sees an obsolete step only when it succeeds and its
+ * settlement then starts the replacement; a hung or failed obsolete step
+ * is not judged by it.
  */
 type LedgerRequest = {
   index: number
@@ -271,6 +320,15 @@ type LedgerRequest = {
   issuedTruncates: number
   failedTruncates: number
   failedAt: number
+  // How the loader asked for it, and the epoch moves before it was issued. A
+  // finite request issued before the current epoch is stale.
+  method: Observed[`method`]
+  issuedEpochMoves: number
+  // The repair chain the request belongs to: the ledger index of that chain's
+  // start. A full-source read and an ordinary page belong to none.
+  chain: number | undefined
+  // A pending continuation issued the request after its chain's epoch moved.
+  resumedAfterEpochMove: boolean
 }
 
 type AuthorityCommand =
@@ -294,7 +352,7 @@ type AuthorityCommand =
   | { type: `optimisticDeparture` }
   | { type: `sourceDelete`; react: boolean }
   | { type: `timer` }
-  | { type: `hang` }
+  | { type: `hang`; newest?: boolean }
   | { type: `dispose` }
   | { type: `startThrows` }
   | { type: `failOldestThrowingRecovery` }
@@ -487,6 +545,7 @@ type AuthorityObservation = {
   // Such failures where the strand law was checkable: no own failure since
   // the last full-source read.
   checkedStrandPremises: number
+  coveringReadHandoffs: number
   // Superseded requests that failed after their repair finished while a
   // newer invalidation's reaction was deferred.
   deferredStrandShapes: number
@@ -529,36 +588,18 @@ type AuthorityObservation = {
   startThrows: number
   startThrowsDuringFailure: number
   costChecks: number
+  costChecksAcrossTruncate: number
   hungRequests: number
   offsetWindows: number
   releaseInvalidations: number
+  // Graph passes in the stale self-release, which runs outside a release
+  // pass, while a continuation was owed.
+  unblockedReleasePasses: number
+  epochMovesWithContinuation: number
   retirementSuccessorChains: number
   replayContinuationHandoffs: number
   // Current failed requests whose participant reason reached the identity cut.
   requestErrorChecks: number
-}
-
-// ARCHITECTURE's ordered repair and publication laws: a read started before
-// an invalidation cannot pay it, and a later read must start before replacement
-// publication. Event order comes only from observed source callbacks and
-// adapter requests on one clock; a read that starts after the invalidation is
-// in its epoch. Dispatch may be deferred while the public gate holds.
-function checkRetirementProgress(
-  invalidationAt: number | undefined,
-  startedAt: Array<number>,
-  publicationAt = Number.POSITIVE_INFINITY,
-): void {
-  if (
-    invalidationAt !== undefined &&
-    !startedAt.some((at) => at > invalidationAt && at < publicationAt)
-  ) {
-    rejectAt(
-      `ordered-source-loader-state-oracle.test.ts:550`,
-      new Error(
-        `retirement invalidation: no authoritative read followed the adapter invalidation before publication`,
-      ),
-    )
-  }
 }
 
 type RetirementReceiverCase = {
@@ -570,6 +611,7 @@ type RetirementReceiverCase = {
   kind: `collection` | `collection-window` | `effect`
   offset: 0 | 1
   holdReplacement: boolean
+  replacementOutcome: `success` | `failure` | `superseded`
   // The unload moves the repaired prefix, deletes its rows before the
   // boundary, or deletes the boundary row itself: each is new source
   // information. Or it evicts a sent row past the boundary that only a
@@ -578,7 +620,13 @@ type RetirementReceiverCase = {
   // `delete-tie` deletes only a prefix row that ties with the boundary row,
   // which the repair also holds.
   unloadChange:
-    `move` | `delete` | `delete-boundary` | `delete-tie` | `evict` | `evict-tie`
+    | `move`
+    | `delete`
+    | `delete-boundary`
+    | `delete-tie`
+    | `evict`
+    | `evict-tie`
+    | `truncate`
   // A row that ties with the repair's boundary row. Ties order by key
   // (ARCHITECTURE, pooled live queries publish what the live-query Collection
   // would), so row 0 sorts before the boundary row, inside the prefix, and
@@ -593,20 +641,26 @@ type RetirementReceiverCase = {
 // the prior complete snapshot until the newer repair completes. A window move
 // cannot report success until its chosen window is visible (ARCHITECTURE.md,
 // Atomic window publication), so it stays pending behind a held replacement
-// and settles with the moved window installed.
+// and settles with the moved window installed. A newer ordering write
+// supersedes a held answer. The next acquisition starts its own prefix
+// before any tie or refill. If the held answer rejects after applying writes,
+// the raw source can advance and the preceding complete window stays public.
 async function checkRetirementReceiver(
   scenario: RetirementReceiverCase,
   reached: (
     cut:
       | `release`
       | `held-answer`
+      | `failed-after-writes`
+      | `superseded-answer`
       | `delete-release`
       | `delete-held-answer`
       | `delete-boundary-release`
       | `tie-delete-boundary`
       | `delete-tie-release`
       | `evict-release`
-      | `evict-tie-release`,
+      | `evict-tie-release`
+      | `held-replay`,
   ) => void,
 ): Promise<void> {
   type Row = { id: number; rank: number }
@@ -633,11 +687,18 @@ async function checkRetirementReceiver(
   const starts: Array<number> = []
   const publications: Array<{ at: number; rows: Array<Row> }> = []
   const effectRows = new Map<number, Row>()
+  const effectEvents: Array<DeltaEvent<Row, number>> = []
   const replacement = createDeferred()
+  const successor = createDeferred()
+  const replacementError = new Error(`replacement acquisition failed`)
+  const effectErrors: Array<Error> = []
   let heldAnswers = 0
   let clock = 0
   let unloaded: number | undefined
   let invalidation: number | undefined
+  const replay = { started: false }
+  let supersedingInvalidation: number | undefined
+  let firstSuccessorStartsRepair: boolean | undefined
   let armed = false
   let sync!: Parameters<SyncConfig<Row, number>[`sync`]>[0]
   const source = createCollection<Row, number>({
@@ -655,14 +716,16 @@ async function checkRetirementReceiver(
             // A repair reissues the window's whole prefix. A larger refetch
             // prefix is a step of a running chain, such as unindexed growth,
             // so it cannot start the replacement.
-            if (
+            const startsRepair =
               options.refetch === true &&
               options.where === undefined &&
               options.cursor === undefined &&
               (options.limit === scenario.offset + scenario.limit ||
                 options.limit === windowOffset + scenario.limit)
-            )
-              starts.push(at)
+            if (startsRepair) starts.push(at)
+            if (supersedingInvalidation !== undefined) {
+              firstSuccessorStartsRepair ??= startsRepair
+            }
             const deliver = () => {
               if (options.signal?.aborted) return true
               const matching = [...truth.values()]
@@ -696,10 +759,19 @@ async function checkRetirementReceiver(
               }
               return operations.commit()
             }
-            if (invalidation !== undefined && scenario.holdReplacement) {
+            if (
+              (invalidation !== undefined || replay.started) &&
+              scenario.holdReplacement
+            ) {
               heldAnswers++
-              return replacement.promise.then(async () => {
+              const gate =
+                supersedingInvalidation === undefined ? replacement : successor
+              return gate.promise.then(async () => {
+                // An adapter may apply rows before a failed acquisition. That
+                // advances the raw source but does not establish coverage.
                 await deliver()
+                if (scenario.replacementOutcome === `failure`)
+                  throw replacementError
               })
             }
             return scenario.synchronous
@@ -712,6 +784,25 @@ async function checkRetirementReceiver(
             if (!armed || unloaded !== undefined) return
             unloaded = ++clock
             reached(`release`)
+            if (scenario.unloadChange === `truncate`) {
+              // The source discards its installed baseline while the loader
+              // retires superseded acquisitions. The held replay answers
+              // serve a different provider snapshot.
+              replay.started = true
+              const replacementRows = [...truth.values()].map(
+                ({ id, rank }) => ({
+                  id: id + 20,
+                  rank,
+                }),
+              )
+              truth.clear()
+              for (const row of replacementRows) truth.set(row.id, row)
+              installed.clear()
+              operations.begin()
+              operations.truncate()
+              operations.commit()
+              return
+            }
             if (
               scenario.unloadChange !== `move` &&
               scenario.unloadChange !== `evict-tie`
@@ -790,13 +881,22 @@ async function checkRetirementReceiver(
       ? undefined
       : createLiveQueryCollection({ query })
   let move:
-    { at: number; rows: Array<Row> } | `pending` | `rejected` | undefined
+    | {
+        at: number
+        rows: Array<Row>
+        window: { offset: number; limit: number } | undefined
+      }
+    | { error: unknown }
+    | `pending`
+    | undefined
   const visible = () => {
     const rows = (live ? live.toArray : [...effectRows.values()]).map(
       ({ id, rank }) => ({ id, rank }),
     )
     return live ? rows : rows.sort(byOrder)
   }
+  const rawRows = () =>
+    source.toArray.map(({ id, rank }) => ({ id, rank })).sort(byOrder)
   const recordPublication = () => {
     if (armed) publications.push({ at: ++clock, rows: visible() })
   }
@@ -807,7 +907,9 @@ async function checkRetirementReceiver(
     scenario.kind === `effect`
       ? createEffect<Row, number>({
           query,
+          onSourceError: (error) => effectErrors.push(error),
           onBatch: (events) => {
+            if (armed) effectEvents.push(...events)
             for (const event of events) {
               if (event.type === `exit`) effectRows.delete(event.key)
               else effectRows.set(event.key, { ...event.value })
@@ -822,7 +924,7 @@ async function checkRetirementReceiver(
       .slice(offset, offset + scenario.limit)
       .map((row) => ({ ...row }))
   const settleMove = () => {
-    move = { at: ++clock, rows: visible() }
+    move = { at: ++clock, rows: visible(), window: live?.utils.getWindow() }
   }
   try {
     if (live) await live.preload()
@@ -833,6 +935,7 @@ async function checkRetirementReceiver(
       ),
     )
     const prior = visible()
+    const priorWindow = live?.utils.getWindow()
     armed = true
     const moved = { id: 1, rank: 10 }
     truth.set(1, moved)
@@ -848,8 +951,8 @@ async function checkRetirementReceiver(
       if (settled === true) settleMove()
       else {
         move = `pending`
-        void settled.then(settleMove, () => {
-          move = `rejected`
+        void settled.then(settleMove, (error: unknown) => {
+          move = { error }
         })
       }
     }
@@ -861,7 +964,11 @@ async function checkRetirementReceiver(
         `real subscription retirement was reached`,
       ).toBeDefined(),
     )
-    if (scenario.holdReplacement && invalidation !== undefined) {
+    const beforeAnswer = rawRows()
+    if (
+      scenario.holdReplacement &&
+      (invalidation !== undefined || replay.started)
+    ) {
       compareAt(`ordered-source-loader-state-oracle.test.ts:850`, () =>
         expect(
           heldAnswers,
@@ -886,17 +993,89 @@ async function checkRetirementReceiver(
             `pending`,
           ),
         )
+        compareAt(`retirement receiver: window during held replacement`, () =>
+          expect(live?.utils.getWindow()).toEqual(priorWindow),
+        )
       }
       reached(`held-answer`)
+      if (replay.started) {
+        compareAt(`retirement receiver: raw truncate applied`, () =>
+          expect(rawRows()).toEqual([]),
+        )
+        reached(`held-replay`)
+      }
       // Every delete unload owes the replacement this held answer delays.
       if (scenario.unloadChange.startsWith(`delete`)) {
         reached(`delete-held-answer`)
       }
+      if (scenario.replacementOutcome === `superseded`) {
+        // Row 1 is still sent after a moving or deleting unload. Move it to
+        // the head while the successor's prefix answer is held. Its read
+        // started before this write and cannot pay the new invalidation.
+        const updated = { id: 1, rank: 0 }
+        truth.set(1, updated)
+        installed.set(1, updated)
+        supersedingInvalidation = ++clock
+        sync.begin()
+        sync.write({ type: `update`, value: updated })
+        await sync.commit()
+      }
       replacement.resolve()
       await flushPromises()
+      if (supersedingInvalidation !== undefined) {
+        compareAt(
+          `retirement receiver: first acquisition after supersession`,
+          () =>
+            expect(
+              firstSuccessorStartsRepair,
+              `the first acquisition after supersession starts the replacement prefix`,
+            ).toBe(true),
+        )
+        checkRetirementProgress(
+          supersedingInvalidation,
+          starts,
+          publications[0]?.at,
+        )
+        compareAt(`retirement receiver: held successor publication`, () => {
+          expect(visible()).toEqual(prior)
+          expect(publications).toEqual([])
+          if (scenario.kind === `collection-window`) {
+            expect(move).toBe(`pending`)
+            expect(live?.utils.getWindow()).toEqual(priorWindow)
+          }
+        })
+        reached(`superseded-answer`)
+        successor.resolve()
+        await flushPromises()
+      }
     }
     checkRetirementProgress(invalidation, starts, publications[0]?.at)
-    if (invalidation === undefined) {
+    if (scenario.replacementOutcome === `failure`) {
+      compareAt(`retirement receiver: failed replacement publication`, () => {
+        expect(visible()).toEqual(prior)
+        expect(publications).toEqual([])
+      })
+      compareAt(`retirement receiver: failed replacement outcome`, () => {
+        if (effect) {
+          expect(effectErrors).toHaveLength(1)
+          expect(effectErrors[0]).toBe(replacementError)
+          expect(effect.disposed).toBe(true)
+        } else {
+          expect(live?.utils.lastSubsetError).toBe(replacementError)
+          expect(live?.utils.getWindow()).toEqual(priorWindow)
+        }
+        if (scenario.kind === `collection-window`) {
+          expect(
+            move && move !== `pending` && `error` in move && move.error,
+          ).toBe(replacementError)
+        }
+      })
+      if (!isDeepStrictEqual(rawRows(), beforeAnswer)) {
+        reached(`failed-after-writes`)
+      }
+      return
+    }
+    if (invalidation === undefined && !replay.started) {
       compareAt(`ordered-source-loader-state-oracle.test.ts:877`, () =>
         expect(
           starts.filter((at) => at > unloaded!),
@@ -919,12 +1098,43 @@ async function checkRetirementReceiver(
         `one complete replacement publication`,
       ).toEqual(changed ? [expected()] : []),
     )
+    if (effect) {
+      // Derive net callback events from the two complete windows. Key order
+      // within the batch is free, but classification and previous values
+      // are observable even when applying the events produces the right rows.
+      const before = new Map(prior.map((row) => [row.id, row]))
+      const after = new Map(expected().map((row) => [row.id, row]))
+      const changes: Array<DeltaEvent<Row, number>> = []
+      for (const [key, value] of before) {
+        const next = after.get(key)
+        if (!next) changes.push({ type: `exit`, key, value })
+        else if (next.rank !== value.rank)
+          changes.push({
+            type: `update`,
+            key,
+            value: next,
+            previousValue: value,
+          })
+      }
+      for (const [key, value] of after) {
+        if (!before.has(key)) changes.push({ type: `enter`, key, value })
+      }
+      const byKey = (a: DeltaEvent<Row, number>, b: DeltaEvent<Row, number>) =>
+        a.key - b.key
+      compareAt(`retirement receiver: Effect callback deltas`, () =>
+        expect(effectEvents.sort(byKey)).toEqual(changes.sort(byKey)),
+      )
+    }
     if (move !== undefined) {
       compareAt(`ordered-source-loader-state-oracle.test.ts:894`, () =>
         expect(
           move,
           `the window move settles with its chosen window visible`,
-        ).toEqual({ at: expect.any(Number), rows: expected() }),
+        ).toEqual({
+          at: expect.any(Number),
+          rows: expected(),
+          window: { offset: windowOffset, limit: scenario.limit },
+        }),
       )
     }
     compareAt(`ordered-source-loader-state-oracle.test.ts:899`, () =>
@@ -933,6 +1143,7 @@ async function checkRetirementReceiver(
   } finally {
     armed = false
     replacement.resolve()
+    successor.resolve()
     listener?.unsubscribe()
     await effect?.dispose()
     await live?.cleanup()
@@ -948,10 +1159,21 @@ async function checkAuthorityCase(
       | `late-release-invalidation`
       | `completed-repair-release`
       | `deferred-refill`
-      | `reset-continuation`,
+      | `reset-continuation`
+      | `release-pass-continuation`
+      | `release-pass-refill-resumed`
+      | `release-pass-refill-revalidation`
+      | `current-acquisition-before-replay-success`
+      | `successful-finite-held-during-replay`
+      | `failed-finite-held-during-replay`
+      | `finite-retired-after-replay`
+      | `resumed repair with newer failure`
+      | `resumed repair with older-generation failure`,
   ) => void,
   observeRejection?: (reason: unknown) => unknown,
-  observeRelease: (released: boolean) => boolean = (released) => released,
+  observeRelease: (released: boolean, request: LedgerRequest) => boolean = (
+    released,
+  ) => released,
 ): Promise<AuthorityObservation> {
   const ledger: Array<LedgerRequest> = []
   const participants: Array<Promise<unknown>> = []
@@ -1015,11 +1237,13 @@ async function checkAuthorityCase(
   let releaseDuringAnswer = false
   let startThrowsDuringFailure = 0
   let costChecks = 0
+  let costChecksAcrossTruncate = 0
   // The start-throw branch sets the flag, so read it through a call.
   const retryStartThrew = () => startThrewDuringRetry
   let startThrows = 0
   let identityViolation: string | undefined
   let requestErrorChecks = 0
+  let coveringReadHandoffs = 0
   // A request may fail, but the loader's own transition table must never
   // reject a move: that is a broken rule, wherever it surfaces.
   let invariantViolation: string | undefined
@@ -1029,6 +1253,9 @@ async function checkAuthorityCase(
     }
   }
   let releaseViolation: string | undefined
+  let refillAuthorityViolation: string | undefined
+  let obsoleteStepViolation: string | undefined
+  let restartViolation: string | undefined
   let unexpressibleTieViolation: string | undefined
   let resetViolation: string | undefined
   // A disposed loader owns nothing: it issues no request and releases no
@@ -1052,6 +1279,37 @@ async function checkAuthorityCase(
   // continuation survives bookkeeping, while cursor reset discards its
   // boundary and every pre-reset request belongs to truncate replay.
   let continuationOwed = false
+  // The repair chain of the latest start, the request being settled, and a
+  // blocked release pass that ran while a continuation was owed.
+  let currentChain: number | undefined
+  // The ledger length at the last command that delivered new source input
+  // to the window: an optimistic departure, a head insert, or a source
+  // delete.
+  let lastSourceInputAt = -1
+  // Epoch moves while a repair continuation was owed.
+  let epochMovesWithContinuation = 0
+  let settlingRequest: LedgerRequest | undefined
+  let deferredByReleasePass:
+    | { epochMoves: number; truncates: number; repairPrefixLimit?: number }
+    | undefined
+  let settlingReplay = false
+  let unblockedReleasePasses = 0
+  const sameDemand = (a: LedgerRequest, b: LedgerRequest) =>
+    a.method === b.method &&
+    isDeepStrictEqual(
+      [
+        a.options.orderBy,
+        a.options.limit,
+        a.options.where,
+        a.options.minValues,
+      ],
+      [
+        b.options.orderBy,
+        b.options.limit,
+        b.options.where,
+        b.options.minValues,
+      ],
+    )
   let invalidateNextPage = false
   let releaseFaults = 0
   let releaseInvalidations = 0
@@ -1112,6 +1370,21 @@ async function checkAuthorityCase(
       issuedTruncates: truncates,
       failedTruncates: -1,
       failedAt: -1,
+      method,
+      issuedEpochMoves: epochMoves,
+      chain: undefined,
+      // A continuation that the chain staged, or that joined work blocked,
+      // issues this request from a later graph pass after the chain's epoch
+      // moved. The chain must be replaced first (ARCHITECTURE.md, ordered
+      // repair), so this request must start the replacement.
+      resumedAfterEpochMove:
+        authoritative &&
+        !fullSource &&
+        continuationOwed &&
+        !settlingChainMember &&
+        settlingRequest === undefined &&
+        epochMovesAtLastStart >= 0 &&
+        epochMoves !== epochMovesAtLastStart,
     }
     ledger.push(request)
     // No cursor expresses a NaN or infinite rank, so the loader reads the
@@ -1153,7 +1426,124 @@ async function checkAuthorityCase(
     if (startsAuthority(request)) {
       epochMovesAtLastStart = epochMoves
       repairOwed = false
+      currentChain = fullSource ? undefined : request.index
     }
+    if (startsAuthority(request) || request.chainStep)
+      request.chain = currentChain
+    // No obsolete step: a request that a pending continuation issued after
+    // its chain's epoch moved must start the replacement. If its own
+    // successful settlement starts a repair of the same epoch, the request
+    // was a step of the obsolete chain. Its shape alone cannot tell: an
+    // unindexed step and a replacement start read the same prefix.
+    const resumed = settlingRequest
+    // A failure after this replacement began raises new full-source debt
+    // (ARCHITECTURE.md, superseded failures). Its covering read says nothing
+    // about whether the replacement was an obsolete step when issued.
+    const newerFailure =
+      resumed !== undefined &&
+      ledger.some(
+        ({ outcome, failedAt }) =>
+          outcome === `failed` && failedAt > resumed.issuedAt,
+      )
+    if (
+      resumed?.resumedAfterEpochMove &&
+      resumed.outcome === `ok` &&
+      resumed.issuedTruncates === truncates &&
+      resumed.issuedEpochMoves === epochMoves &&
+      fullSource &&
+      newerFailure
+    ) {
+      reached?.(`resumed repair with newer failure`)
+      // A request retained by truncate replay can fail after the new prefix
+      // starts. Issue generation does not erase that later failure's debt.
+      if (
+        ledger.some(
+          ({ outcome, failedAt, issuedTruncates }) =>
+            outcome === `failed` &&
+            failedAt > resumed.issuedAt &&
+            issuedTruncates < resumed.issuedTruncates,
+        ) &&
+        ledger.every(
+          ({ outcome, failedAt, issuedTruncates }) =>
+            outcome !== `failed` ||
+            failedAt <= resumed.issuedAt ||
+            issuedTruncates !== resumed.issuedTruncates,
+        )
+      )
+        reached?.(`resumed repair with older-generation failure`)
+    }
+    if (
+      resumed?.resumedAfterEpochMove &&
+      resumed.outcome === `ok` &&
+      resumed.issuedTruncates === truncates &&
+      resumed.issuedEpochMoves === epochMoves &&
+      authoritative &&
+      // A full-source read proves an obsolete step only when every installed
+      // rank is finite: a head insert or an unexpressible boundary sends a
+      // genuine replacement start's settlement to a full-source read too.
+      // A later failure can require the same covering read under finite ranks.
+      ((fullSource &&
+        snapshot().every(({ value }) => Number.isFinite(value.rank)) &&
+        !newerFailure) ||
+        (options.orderBy !== undefined &&
+          options.where === undefined &&
+          options.minValues === undefined))
+    ) {
+      obsoleteStepViolation ??= `request ${resumed.index} resumed a repair continuation after its chain's epoch moved, and its settlement started the replacement (request ${request.index}): it was a step of the obsolete chain`
+    }
+    // One start per epoch: a chain step that reads its chain's start demand
+    // again restarts the repair without new debt. Only new source input
+    // since the start, an optimistic departure, a head insert, or a source
+    // delete, can make that read return more (ARCHITECTURE.md, ordered
+    // repair: a prefix, then a tie and refill per new boundary).
+    if (
+      request.chainStep &&
+      request.chain !== undefined &&
+      sameDemand(ledger[request.chain]!, request) &&
+      lastSourceInputAt <= request.chain
+    ) {
+      restartViolation ??= `request ${request.index}, a step of repair chain ${request.chain}, read the chain's start demand again with no new source input since`
+    }
+    // A blocked release pass deferred a pending refill, and a later graph pass
+    // resumed it: a refetch step of the same chain, in the same epoch, that
+    // reads a demand the chain has not read. Only a staged or blocked
+    // continuation issues such a step from a pass; a new start, or a restart
+    // inside the chain, would read the chain's first prefix again.
+    const afterBlockedReleasePass =
+      deferredByReleasePass &&
+      settlingRequest === undefined &&
+      !settlingChainMember &&
+      deferredByReleasePass.epochMoves === epochMoves &&
+      deferredByReleasePass.truncates === truncates
+    if (afterBlockedReleasePass) {
+      // This prefix grows a successful bounded repair whose tie had already
+      // settled at replay retirement. A later graph pass cannot turn that
+      // owed refill into a cacheable acquisition.
+      const prefixLimit = deferredByReleasePass?.repairPrefixLimit
+      if (
+        prefixLimit !== undefined &&
+        options.orderBy !== undefined &&
+        options.where === undefined &&
+        options.minValues === undefined &&
+        (options.limit ?? 0) > prefixLimit
+      ) {
+        reached?.(`release-pass-refill-revalidation`)
+        if (options.refetch !== true)
+          refillAuthorityViolation ??= `request ${request.index} grew the repair prefix after replay retirement without revalidation`
+      }
+      if (
+        request.chainStep &&
+        ledger.every(
+          (other) =>
+            other === request ||
+            other.chain !== request.chain ||
+            !sameDemand(other, request),
+        )
+      ) {
+        reached?.(`release-pass-refill-resumed`)
+      }
+    }
+    deferredByReleasePass = undefined
     // An issued request consumes an owed continuation. An ordinary page also
     // shows the chain finished, since none is issued while a repair runs.
     continuationOwed = false
@@ -1212,16 +1602,36 @@ async function checkAuthorityCase(
       }
       // A pending truncate replay owns every demand the subscription holds.
       // A release is safe only when an explicit retry replaces the demand or
-      // a held successful full-source lease covers it.
+      // a held successful full-source lease covers it. The tracked current
+      // replay leases below retain the stronger pending-replay obligation.
       const coveredBySource = ledger.some(
         (other) =>
           other.fullSource &&
           (other.outcome === `ok` || other.replayed) &&
           !other.released,
       )
-      if (truncatePending && !explicitRetrying && !coveredBySource) {
+      if (
+        truncatePending &&
+        !explicitRetrying &&
+        (!coveredBySource ||
+          (request.index >= replayOwnedBefore &&
+            blockedReplayLeases.has(request)))
+      ) {
         releaseViolation ??= `request ${request.index} was released while a truncate replay was pending`
       }
+      // Every release the loader makes runs inside a release pass, which
+      // blocks ordered refinement until it unwinds, except one: a stale
+      // finite request that settles after its repair finished is released at
+      // once, from its own settlement (ARCHITECTURE.md, ordered repair). The
+      // driver sees that case directly: the request is the one it is
+      // settling, it was issued before the current epoch, in this truncate
+      // generation, and no full-source lease covers the source.
+      const selfRelease =
+        request === settlingRequest &&
+        !request.authoritative &&
+        request.issuedEpochMoves !== epochMoves &&
+        request.issuedTruncates === truncates &&
+        !coveredBySource
       request.released = true
       const invalidate = () => {
         if (!testCase.releaseInvalidates || releaseInvalidations > 0) return
@@ -1258,10 +1668,40 @@ async function checkAuthorityCase(
         return
       }
       if (testCase.releaseReenters && !reentering) {
+        // A release callback runs a graph pass while a repair continuation
+        // is still owed: the state where a pass that issues nothing must not
+        // be read as consuming that continuation.
+        if (continuationOwed && selfRelease) unblockedReleasePasses++
+        if (continuationOwed && !selfRelease) {
+          reached?.(`release-pass-continuation`)
+          deferredByReleasePass = { epochMoves, truncates }
+          const settledTie = ledger.at(-1)
+          const prefix =
+            currentChain === undefined ? undefined : ledger[currentChain]
+          if (
+            settlingReplay &&
+            !testCase.indexed &&
+            testCase.needsMore &&
+            prefix?.outcome === `ok` &&
+            prefix.issuedTruncates === truncates &&
+            prefix.issuedEpochMoves === epochMoves &&
+            settledTie?.chain === prefix.index &&
+            settledTie.outcome === `ok` &&
+            tieValue(settledTie.options) !== undefined
+          ) {
+            deferredByReleasePass.repairPrefixLimit = prefix.options.limit
+          }
+        }
         reentering = true
         reentrantPasses++
         try {
-          run(() => loader.loadMore())
+          // The loader blocks ordered refinement until its release pass
+          // unwinds (ARCHITECTURE.md, Ordered requests, continuation, and
+          // recovery), so that pass consumes no owed continuation. The
+          // refinement it asked for resumes on a later pass as the same chain.
+          // The stale self-release runs no pass, so its graph pass is an
+          // ordinary one.
+          run(() => loader.loadMore(), selfRelease)
         } finally {
           reentering = false
         }
@@ -1374,8 +1814,27 @@ async function checkAuthorityCase(
     () => revision,
     () => joinedPending,
   )
+  // A window operation may resume through a public loadMore call from its
+  // asynchronous continuation. Its retry still owns failed-demand retirement;
+  // the permission is not confined to the initiating synchronous call stack.
+  const loadMore = loader.loadMore.bind(loader)
+  loader.loadMore = (
+    windowOperationGeneration,
+    continuesOrderedPrefixRepair = false,
+  ) => {
+    const previous = explicitRetrying
+    explicitRetrying ||=
+      windowOperationGeneration !== undefined && !continuesOrderedPrefixRepair
+    try {
+      return loadMore(windowOperationGeneration, continuesOrderedPrefixRepair)
+    } finally {
+      explicitRetrying = previous
+    }
+  }
   const invalidateSourceOrdering = loader.invalidateSourceOrdering.bind(loader)
   loader.invalidateSourceOrdering = () => {
+    if (continuationOwed && currentChain !== undefined)
+      epochMovesWithContinuation++
     epochMoves++
     invalidateSourceOrdering()
   }
@@ -1398,7 +1857,18 @@ async function checkAuthorityCase(
   let clock = 0
   let replaySettledAt = -1
   let replayCoverage = new Set<LedgerRequest>()
+  // Requests begun inside replay join its barrier. Pre-truncate transports
+  // may remain in flight because replay reacquires their logical demands.
+  const currentReplayRequest = () =>
+    ledger.find(
+      (request) =>
+        request.index >= replayOwnedBefore &&
+        request.outcome === `inflight` &&
+        !request.released,
+    )
+  const blockedReplayLeases = new Set<LedgerRequest>()
   const settleReplay = () => {
+    if (currentReplayRequest()) return false
     if (continuationOwed) {
       replayContinuationHandoffs++
       reached?.(`deferred-refill`)
@@ -1406,7 +1876,10 @@ async function checkAuthorityCase(
     truncatePending = false
     replaySettledAt = ++clock
     for (const request of ledger) {
-      if (!request.released && request.outcome !== `failed`) {
+      if (
+        !request.released &&
+        (request.outcome !== `failed` || request.fullSource)
+      ) {
         request.replayed = true
       }
     }
@@ -1416,7 +1889,13 @@ async function checkAuthorityCase(
     if (replayCoverage.size > 0) replayAuthority = ledger.length - 0.5
     // Replay settlement is not a graph pass. It can finish retirement while
     // joined work still owns a staged continuation; only a pass consumes it.
-    run(() => loader.settleFullSourceReplay(), false)
+    settlingReplay = true
+    try {
+      run(() => loader.settleFullSourceReplay(), false)
+    } finally {
+      settlingReplay = false
+    }
+    return true
   }
   let unexpressibleBoundaries = 0
   let joinedDeferrals = 0
@@ -1488,7 +1967,7 @@ async function checkAuthorityCase(
       observe(error)
     }
     // A pass that issues nothing consumed or finished an owed continuation,
-    // unless joined work deferred it.
+    // unless joined work deferred it or a release pass blocked it.
     if (consumesContinuation && ledger.length === before && !joinedPending) {
       continuationOwed = false
     }
@@ -1501,6 +1980,8 @@ async function checkAuthorityCase(
   const replayPending = () => truncatePending
   function truncate() {
     truncates++
+    currentChain = undefined
+    deferredByReleasePass = undefined
     // Reset discards any staged continuation. A later settlement may stage a
     // new one only for a request issued in this replay generation.
     if (continuationOwed) reached?.(`reset-continuation`)
@@ -1530,7 +2011,29 @@ async function checkAuthorityCase(
     }
     const chainMember = request.authoritative && !request.fullSource
     const before = ledger.length
+    const snapshotAtSettlement = truncates
+    const chain =
+      request.chain === undefined ? undefined : ledger[request.chain]
+    // A superseded finite answer can leave partial writes. When the
+    // current bounded repair settles, it owes a covering read in this
+    // settlement, before a separate graph pass can refine or publish.
+    const owesCoveringRead =
+      ok &&
+      !joinedPending &&
+      !truncatePending &&
+      chain !== undefined &&
+      chain.index === currentChain &&
+      request.issuedTruncates === snapshotAtSettlement &&
+      ledger.some(
+        (older) =>
+          older.index < chain.index &&
+          older.outcome === `failed` &&
+          older.superseded &&
+          older.failedAt > chain.issuedAt &&
+          older.issuedTruncates === snapshotAtSettlement,
+      )
     settlingChainMember = chainMember
+    settlingRequest = request
     if (ok) request.deferred.resolve()
     else {
       request.error = new Error(`request ${request.index} failed`)
@@ -1539,8 +2042,25 @@ async function checkAuthorityCase(
     settlingFailure = !ok
     answeringRepair = ok && chainMember
     await flush()
+    settlingRequest = undefined
     settlingFailure = false
     answeringRepair = false
+    if (
+      owesCoveringRead &&
+      truncates === snapshotAtSettlement &&
+      !disposed &&
+      !truncatePending
+    ) {
+      coveringReadHandoffs++
+      if (!ledger.slice(before).some(({ fullSource }) => fullSource)) {
+        rejectAt(
+          `covering read at repair settlement`,
+          new Error(
+            `The bounded repair settled without starting the covering read owed by the superseded failure`,
+          ),
+        )
+      }
+    }
     // The chain completed in this settlement when it issued no further step:
     // the release belonged to its completion-time retirement.
     if (releaseDuringAnswer) {
@@ -1635,6 +2155,12 @@ async function checkAuthorityCase(
         new Error(`release ${checkpoint}: ${releaseViolation}`),
       )
     }
+    if (refillAuthorityViolation) {
+      rejectAt(
+        `repair refill after replay retirement`,
+        new Error(refillAuthorityViolation),
+      )
+    }
     if (resetViolation) {
       rejectAt(
         `ordered-source-loader-state-oracle.test.ts:1591`,
@@ -1649,6 +2175,18 @@ async function checkAuthorityCase(
         ),
       )
     }
+    if (obsoleteStepViolation) {
+      rejectAt(
+        `ordered-source-loader-state-oracle.test.ts:obsolete-step`,
+        new Error(`no obsolete step ${checkpoint}: ${obsoleteStepViolation}`),
+      )
+    }
+    if (restartViolation) {
+      rejectAt(
+        `ordered-source-loader-state-oracle.test.ts:restart`,
+        new Error(`one start per epoch ${checkpoint}: ${restartViolation}`),
+      )
+    }
     if (concurrencyViolation) {
       rejectAt(
         `ordered-source-loader-state-oracle.test.ts:1599`,
@@ -1656,6 +2194,57 @@ async function checkAuthorityCase(
           `one request at a time ${checkpoint}: ${concurrencyViolation}`,
         ),
       )
+    }
+    // ARCHITECTURE.md requires finite retirement to await active replay,
+    // even after a full-source transport succeeds. Remember those exact leases
+    // across a newer truncate so completion cannot erase the release obligation.
+    const authority = [...ledger]
+      .reverse()
+      .find((request) => request.authoritative && !request.released)
+    if (truncatePending && currentReplayRequest() && authority) {
+      for (const request of ledger) {
+        if (
+          request.index < replayOwnedBefore ||
+          request.index >= authority.index ||
+          request.fullSource ||
+          request.released ||
+          !(
+            request.outcome === `ok` ||
+            (request.outcome === `failed` && request.superseded)
+          )
+        )
+          continue
+        blockedReplayLeases.add(request)
+        reached?.(
+          request.outcome === `ok`
+            ? `successful-finite-held-during-replay`
+            : `failed-finite-held-during-replay`,
+        )
+      }
+    }
+    const coveredBlockedLeases = [...blockedReplayLeases].filter(
+      (request) =>
+        replayCoverage.size > 0 ||
+        ledger.some(
+          (later) =>
+            later.fullSource &&
+            later.outcome === `ok` &&
+            later.index > request.index &&
+            !later.released,
+        ),
+    )
+    if (!isDisposed() && !truncatePending && coveredBlockedLeases.length > 0) {
+      for (const request of coveredBlockedLeases) {
+        if (!observeRelease(request.released, request)) {
+          rejectAt(
+            `finite retirement after replay`,
+            new Error(
+              `no leak: request ${request.index} is still held after replay completed`,
+            ),
+          )
+        }
+      }
+      reached?.(`finite-retired-after-replay`)
     }
     // The latest successful repair prefix, if no later authoritative read
     // has succeeded, must still be held.
@@ -1673,29 +2262,43 @@ async function checkAuthorityCase(
       lastAuthoritativeSuccess() > repair.index
     )
       return
-    // A prefix read issued after the repair covers the repair's rows that are
-    // still inside the window when it reaches as far; it may retire the
-    // repair's prefix. One issued before the repair proves no current
-    // coverage and may not.
-    const windowRows = Math.min(
-      repair.options.limit ?? 0,
-      info.offset + info.limit,
-    )
-    const coveredByLaterPrefix = ledger.some(
-      (request) =>
-        request.index > repair.index &&
-        (request.outcome === `ok` || request.replayed) &&
-        request.options.orderBy !== undefined &&
-        request.options.where === undefined &&
-        request.options.minValues === undefined &&
-        (request.options.limit ?? 0) >= windowRows,
-    )
-    if (coveredByLaterPrefix) return
-    if (repair.released) {
+    // Every successful acquisition of that chain stays held: its prefix,
+    // ties, and refills (ARCHITECTURE.md: only the new repair acquisitions
+    // remain, and a larger prefix does not retire ties or cursor suffixes).
+    // A prefix read issued after a prefix member covers that member's rows
+    // still inside the window when it reaches as far; it may retire it. One
+    // issued before it proves no current coverage and may not.
+    const isPrefix = (request: LedgerRequest) =>
+      request.options.orderBy !== undefined &&
+      request.options.where === undefined &&
+      request.options.minValues === undefined
+    for (const member of ledger) {
+      if (
+        member.chain !== repair.index ||
+        member.outcome !== `ok` ||
+        !member.released
+      )
+        continue
+      // Only a prefix at least as long retires a prefix member: a smaller
+      // later prefix that still reaches the window does not hold the
+      // member's other rows (ARCHITECTURE.md: a successful larger prefix
+      // retires settled smaller prefix acquisitions).
+      const coveredByLaterPrefix =
+        isPrefix(member) &&
+        ledger.some(
+          (request) =>
+            request.index > member.index &&
+            (request.outcome === `ok` || request.replayed) &&
+            isPrefix(request) &&
+            (request.options.limit ?? 0) >= (member.options.limit ?? 0),
+        )
+      if (coveredByLaterPrefix) continue
       rejectAt(
         `ordered-source-loader-state-oracle.test.ts:1638`,
         new Error(
-          `held ${checkpoint}: request ${repair.index}, a successful repair prefix, was released before a later authoritative read succeeded`,
+          member === repair
+            ? `held ${checkpoint}: request ${repair.index}, a successful repair prefix, was released before a later authoritative read succeeded`
+            : `held ${checkpoint}: request ${member.index}, a successful acquisition of repair chain ${repair.index}, was released before a later authoritative read succeeded`,
         ),
       )
     }
@@ -1704,10 +2307,27 @@ async function checkAuthorityCase(
     joinedPending = false
     for (let round = 0; round < 40; round++) {
       // A release during the drain can start a truncate of its own.
-      if (truncatePending) settleReplay()
+      // A replay publishes only after every acquisition started inside its
+      // attempt settles (ARCHITECTURE.md, Replay participants), so the drain
+      // settles those first, as the real subscription waits for them.
+      const attempt = inflight().find(
+        (request) => request.index >= replayOwnedBefore,
+      )
+      if (truncatePending && attempt) {
+        await settle(attempt, true)
+        checkHeld(`after the drain settles request ${attempt.index}`)
+        continue
+      }
+      if (truncatePending) {
+        if (!settleReplay()) return
+        // Replay retirement can release leases that a later read in this
+        // drain covers, so the held law is checked at each drain event.
+        checkHeld(`after the drain's replay settles`)
+      }
       const next = inflight()[0]
       if (next) {
         await settle(next, true)
+        checkHeld(`after the drain settles request ${next.index}`)
         continue
       }
       const before = ledger.length
@@ -1967,6 +2587,7 @@ async function checkAuthorityCase(
         }
         // A refetch delivered a row that sorts before every installed row.
         case `headInsert`: {
+          lastSourceInputAt = ledger.length
           // One `-Infinity` row at most: a second would tie with it, which
           // the fake's subtraction order cannot compare.
           const unexpressible =
@@ -2044,12 +2665,28 @@ async function checkAuthorityCase(
         case `truncate`:
           truncate()
           break
-        case `replaySucceeds`:
+        case `replaySucceeds`: {
           if (!replayPending()) break
+          // Answer acquisitions that joined replay before reporting success,
+          // including any continuation those answers start. Keep the same
+          // per-request held-law checkpoint that the drain uses.
+          for (let round = 0; ; round++) {
+            const request = currentReplayRequest()
+            if (!request || request.hung) break
+            reached?.(`current-acquisition-before-replay-success`)
+            if (round === 40)
+              rejectAt(
+                `replay acquisition fixed point`,
+                new Error(`replay acquisitions did not reach a fixed point`),
+              )
+            await settle(request, true)
+            checkHeld(`before replay completes after request ${request.index}`)
+          }
           settleReplay()
           graphPass()
           await flush()
           break
+        }
         case `replayFails`:
           if (replayPending()) {
             replayFailures++
@@ -2059,6 +2696,7 @@ async function checkAuthorityCase(
         // An optimistic overlay hides the window's row, so the loader must
         // refill it from the source.
         case `optimisticDeparture`:
+          lastSourceInputAt = ledger.length
           optimisticDepartures++
           loader.onSourceChanges(
             [{ type: `delete`, key: 1, value: { id: 1, rank: 1 } }],
@@ -2069,6 +2707,7 @@ async function checkAuthorityCase(
           await flush()
           break
         case `sourceDelete`:
+          lastSourceInputAt = ledger.length
           repairOwed = true
           sourceDeletes++
           loader.onSourceChanges(
@@ -2100,9 +2739,10 @@ async function checkAuthorityCase(
             loader.dispose()
           }
           break
-        // The provider never answers the oldest open request.
+        // The provider never answers the selected open request.
         case `hang`: {
-          const request = inflight()[0]
+          const open = inflight()
+          const request = command.newest ? open.at(-1) : open[0]
           if (request) {
             request.hung = true
             hungRequests++
@@ -2190,7 +2830,7 @@ async function checkAuthorityCase(
       const leaked = ledger.filter(
         (request) =>
           request.outcome === `ok` &&
-          !observeRelease(request.released) &&
+          !observeRelease(request.released, request) &&
           request.index >= replayOwnedBefore &&
           !replayCoverage.has(request) &&
           request.index < authority,
@@ -2200,9 +2840,11 @@ async function checkAuthorityCase(
         (request) =>
           request.hung && request.authoritative && request.index > authority,
       )
-      // A release during the retry can dispose the loader; it owes nothing more.
+      // Retirement waits for replay completion, even when the latest transport
+      // succeeded. A release during retry can also dispose the loader.
       if (
         !isDisposed() &&
+        !replayPending() &&
         authority >= 0 &&
         !unfinishedChain &&
         leaked.length > 0
@@ -2235,7 +2877,7 @@ async function checkAuthorityCase(
                   request.outcome === `ok`,
               ))),
       )
-      if (!isDisposed() && heldFailures.length > 0) {
+      if (!isDisposed() && !replayPending() && heldFailures.length > 0) {
         rejectAt(
           `ordered-source-loader-state-oracle.test.ts:2161`,
           new Error(
@@ -2272,7 +2914,6 @@ async function checkAuthorityCase(
       }
       if (!coveredByFullSource && !hungAuthority && !isDisposed()) {
         const before = ledger.length
-        const movesBefore = epochMoves
         loader.invalidateSourceOrdering()
         run(() => loader.loadMore())
         await flush()
@@ -2290,10 +2931,11 @@ async function checkAuthorityCase(
         // not need the full source, with an expressible boundary. An
         // unindexed window that still needs rows grows its prefix instead
         // (ARCHITECTURE.md, "an underfilled unindexed prefix grows"). One
-        // repair is then one chain per ordering epoch move: a prefix, then a
-        // tie and a refill page for each boundary it reaches (ARCHITECTURE.md,
-        // ordered repair). Each boundary is a different installed row, so a
-        // chain issues at most one prefix plus two requests per row.
+        // repair is then one chain per ordering epoch and source snapshot:
+        // a prefix, then a tie and refill per boundary. Truncate replaces the
+        // source snapshot and discards the cursor (ARCHITECTURE.md, Ordered
+        // requests, continuation, and recovery). A chain issues at most one
+        // prefix plus two requests per installed row in each snapshot.
         await drain()
         const repair = ledger.slice(before)
         const boundedRepair =
@@ -2319,40 +2961,45 @@ async function checkAuthorityCase(
               ),
             )
           }
-          const authoritative = repair.filter(
-            (request) => request.authoritative,
-          ).length
-          const chains = epochMoves - movesBefore
-          if (authoritative > chains * (1 + 2 * snapshot().length)) {
-            rejectAt(
-              `ordered-source-loader-state-oracle.test.ts:2240`,
-              new Error(
-                `cost: one invalidation issued ${authoritative} authoritative requests for ${chains} epoch moves`,
-              ),
-            )
-          }
-          // Each boundary is a different read: no chain reads the same
-          // prefix, tie, or page twice.
-          const reads = new Map<string, number>()
-          for (const { authoritative: owed, options } of repair) {
-            if (!owed) continue
+          const readsByAuthority = new Map<string, Set<string>>()
+          const snapshotsRead = new Set<number>()
+          // The fake installs the same number of rows on either side of a
+          // truncate during this drain.
+          const maximum = 1 + 2 * snapshot().length
+          for (const request of repair) {
+            if (!request.authoritative) continue
+            snapshotsRead.add(request.issuedTruncates)
+            const costScope = JSON.stringify([
+              request.issuedEpochMoves,
+              request.issuedTruncates,
+            ])
+            const reads = readsByAuthority.get(costScope) ?? new Set<string>()
+            readsByAuthority.set(costScope, reads)
+            const { options } = request
             const read = JSON.stringify([
               options.limit,
               tieValue(options),
               options.minValues,
             ])
-            reads.set(read, (reads.get(read) ?? 0) + 1)
-          }
-          for (const [read, count] of reads) {
-            if (count > chains) {
+            if (reads.has(read)) {
               rejectAt(
                 `ordered-source-loader-state-oracle.test.ts:2258`,
                 new Error(
-                  `cost: one invalidation repeated the read ${read} ${count} times for ${chains} epoch moves`,
+                  `cost: repeated the read ${read} in one ordering epoch and source snapshot ${costScope}`,
+                ),
+              )
+            }
+            reads.add(read)
+            if (reads.size > maximum) {
+              rejectAt(
+                `ordered-source-loader-state-oracle.test.ts:2240`,
+                new Error(
+                  `cost: issued more than ${maximum} authoritative reads in one ordering epoch and source snapshot ${costScope}`,
                 ),
               )
             }
           }
+          if (snapshotsRead.size > 1) costChecksAcrossTruncate++
         }
       }
     }
@@ -2381,6 +3028,7 @@ async function checkAuthorityCase(
     ).length,
     supersededFailuresAfterRepair,
     checkedStrandPremises,
+    coveringReadHandoffs,
     staleSettlementsAfterRepair,
     deferredStrandShapes,
     releaseFaults,
@@ -2413,9 +3061,12 @@ async function checkAuthorityCase(
     startThrows,
     startThrowsDuringFailure,
     costChecks,
+    costChecksAcrossTruncate,
     hungRequests,
     offsetWindows: testCase.offset > 0 && ledger.length > 0 ? 1 : 0,
     releaseInvalidations,
+    unblockedReleasePasses,
+    epochMovesWithContinuation,
     retirementSuccessorChains: ledger.filter(
       (request) =>
         startsAuthority(request) &&
@@ -2442,14 +3093,12 @@ const ordinaryScenario = {
 
 const authorityProperty = `ordered-loader.request-authority`
 
+type AuthorityRegression = { label: string; testCase: AuthorityCase }
+
 // The authority law is checked by checkAuthorityCase: it runs one generated or
 // replayed history through the real loader and compares each observation with
 // the request ledger. The grammar is authorityCaseArbitrary, which the campaigns
 // and the calibration witnesses below read for coverage.
-declareOracle({
-  check: [checkAuthorityCase, checkRetirementProgress, checkRetirementReceiver],
-  grammar: [authorityCaseArbitrary],
-})
 
 describe(`Ordered source request authority`, () => {
   // Checker calibration changes only the recorded participant reason. Every
@@ -2457,57 +3106,79 @@ describe(`Ordered source request authority`, () => {
   // Neither cleanup timing nor error text grants another value authority to
   // replace that failure. The existing generated authority grammar contains
   // these indexed/full-source, width, and throwing-release dimensions too.
-  it.each(
-    [false, true].flatMap((indexed) =>
-      ([1, 2] as const).flatMap((limit) =>
-        [false, true].flatMap((releaseFault) =>
-          [false, true].map((requiresFullSource) => ({
-            indexed,
-            limit,
-            releaseFault,
-            requiresFullSource,
-          })),
-        ),
+  const substitutionAxes = [false, true].flatMap((indexed) =>
+    ([1, 2] as const).flatMap((limit) =>
+      [false, true].flatMap((releaseFault) =>
+        [false, true].map((requiresFullSource) => ({
+          indexed,
+          limit,
+          releaseFault,
+          requiresFullSource,
+        })),
       ),
     ),
-  )(
-    `rejects substituted participant errors across current failures: %j`,
-    async (axes) => {
-      oracleRoute(`case`)
-      const testCase: AuthorityCase = {
-        ...ordinaryScenario,
-        ...axes,
-        settledFirst: false,
-        syncRepair: false,
-        history: [{ type: `settle`, pick: 0, ok: false }],
-      }
-      const genuine = await checkAuthorityCase(testCase)
-      if (axes.releaseFault) expect(genuine.releaseFaults).toBeGreaterThan(0)
-      for (const replacement of [
-        new Error(`release 0 failed`),
-        new Error(`another request failed`),
-        `release non-Error failure`,
-      ]) {
-        let substitutions = 0
-        try {
-          await expect(
-            checkAuthorityCase(testCase, undefined, () => {
-              substitutions++
-              return replacement
-            }),
-          ).rejects.toThrow(`error identity`)
-        } finally {
-          expect(substitutions).toBeGreaterThan(0)
-        }
-      }
-    },
   )
+  async function runSubstitutedParticipantErrors(
+    axes: (typeof substitutionAxes)[number],
+  ): Promise<void> {
+    const testCase: AuthorityCase = {
+      ...ordinaryScenario,
+      ...axes,
+      settledFirst: false,
+      syncRepair: false,
+      history: [{ type: `settle`, pick: 0, ok: false }],
+    }
+    const genuine = await checkAuthorityCase(testCase)
+    if (axes.releaseFault) expect(genuine.releaseFaults).toBeGreaterThan(0)
+    for (const replacement of [
+      new Error(`release 0 failed`),
+      new Error(`another request failed`),
+      `release non-Error failure`,
+    ]) {
+      let substitutions = 0
+      try {
+        await expect(
+          checkAuthorityCase(testCase, undefined, () => {
+            substitutions++
+            return replacement
+          }),
+        ).rejects.toThrow(`error identity`)
+      } finally {
+        expect(substitutions).toBeGreaterThan(0)
+      }
+    }
+  }
+  oracleProperty({
+    id: `ordered-loader.request-authority-substitution`,
+    law: {
+      statement: `Neither cleanup timing nor error text grants another value authority to replace a current request failure.`,
+      authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
+      limits: `One legal current-failure history over the indexed/full-source, width, throwing-release, and full-source-requirement axes, each with three substituted participant reasons.`,
+    },
+    owns: [
+      'src/collection/index.ts#createCollection',
+      'src/indexes/btree-index.ts',
+      'src/query/effect.ts#createEffect',
+      'src/query/live-query-collection.ts#createLiveQueryCollection',
+      'src/query/live/ordered-source-loader.ts',
+    ],
+    histories: substitutionAxes,
+    label: (axes) =>
+      `rejects substituted participant errors across current failures: ${JSON.stringify(axes)}`,
+    resolve: (axes) => ({ axes }),
+    model: (plan, observations) => recordedComparison(plan, observations),
+    driver: (plan, observe) =>
+      observeComparison(plan, observe, () =>
+        runSubstitutedParticipantErrors(plan.axes),
+      ),
+    check: (_plan, _observations, verdict) => verdict,
+  })
 
   // The model's strand trace: a repair supersedes the in-flight tie and
   // finishes; a newer invalidation's reaction is deferred; the old tie fails.
-  it(`recovers a superseded tie that fails after its repair finished (generated campaign replay)`, async () => {
-    oracleRoute(`fixed history`)
-    await checkAuthorityCase({
+  const supersededTieRegression: AuthorityRegression = {
+    label: `recovers a superseded tie that fails after its repair finished (generated campaign replay)`,
+    testCase: {
       indexed: true,
       limit: 1,
       settledFirst: false,
@@ -2523,8 +3194,8 @@ describe(`Ordered source request authority`, () => {
         { type: `invalidate`, react: false },
         { type: `settle`, pick: 0, ok: false },
       ],
-    })
-  })
+    },
+  }
 
   // Traces the generated campaign found, kept as fixed regressions. Each ran
   // through the same laws and failed before its repair:
@@ -2565,443 +3236,565 @@ describe(`Ordered source request authority`, () => {
   //   start error replaced the request's own error in its participant);
   // A superseded page that fails before a covering replay settles reaches
   // the failed-lease law through a replay, which the campaigns rarely do.
-  // Two fixed regressions keep traces that first failed the generated
+  // Four fixed regressions keep traces that first failed the generated
   // campaign's own model: a chain step it took for a chain start (an optimistic
-  // refill, and a shrunk window's prefix deferred by joined work).
-  it.each([
-    {
-      name: `a throwing release during a window move that resumes a repair`,
-      testCase: {
-        indexed: true,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: true,
-        syncRepair: true,
-        ...ordinaryScenario,
-        history: [
-          { type: `invalidate`, react: true },
-          { type: `invalidateThenFailOldest` },
-          { type: `move`, delta: 0 },
-          { type: `settleNewest` },
-        ],
+  // refill, a shrunk window's prefix deferred by joined work, and two refills
+  // deferred across a release pass during replay retirement).
+  const campaignRegressions: Array<AuthorityRegression> = (
+    [
+      {
+        name: `a throwing release during a window move that resumes a repair`,
+        testCase: {
+          indexed: true,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: true,
+          syncRepair: true,
+          ...ordinaryScenario,
+          history: [
+            { type: `invalidate`, react: true },
+            { type: `invalidateThenFailOldest` },
+            { type: `move`, delta: 0 },
+            { type: `settleNewest` },
+          ],
+        },
       },
-    },
-    {
-      name: `a repair that answers at once behind an older tie`,
-      testCase: {
-        indexed: true,
-        limit: 1,
-        settledFirst: false,
-        releaseFault: false,
-        syncRepair: true,
-        ...ordinaryScenario,
-        history: [
-          { type: `settleNewest` },
-          { type: `invalidate`, react: true },
-          { type: `invalidate`, react: true },
-          { type: `invalidate`, react: false },
-        ],
+      {
+        name: `a repair that answers at once behind an older tie`,
+        testCase: {
+          indexed: true,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: true,
+          ...ordinaryScenario,
+          history: [
+            { type: `settleNewest` },
+            { type: `invalidate`, react: true },
+            { type: `invalidate`, react: true },
+            { type: `invalidate`, react: false },
+          ],
+        },
       },
-    },
-    {
-      name: `a repair prefix that settles after a replay started its replacement`,
-      testCase: {
-        indexed: true,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        history: [
-          { type: `truncate` },
-          { type: `invalidate`, react: false },
-          { type: `move`, delta: -1 },
-          { type: `invalidate`, react: false },
-        ],
+      {
+        name: `a repair prefix that settles after a replay started its replacement`,
+        testCase: {
+          indexed: true,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          history: [
+            { type: `truncate` },
+            { type: `invalidate`, react: false },
+            { type: `move`, delta: -1 },
+            { type: `invalidate`, react: false },
+          ],
+        },
       },
-    },
-    {
-      name: `an optimistic refill inside a running repair chain`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: false,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        needsMore: false,
-        history: [
-          { type: `settleNewest` },
-          { type: `settleNewest` },
-          { type: `invalidate`, react: true },
-          { type: `settle`, pick: 0, ok: true },
-          { type: `optimisticDeparture` },
-        ],
+      {
+        name: `an optimistic refill inside a running repair chain`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          needsMore: false,
+          history: [
+            { type: `settleNewest` },
+            { type: `settleNewest` },
+            { type: `invalidate`, react: true },
+            { type: `settle`, pick: 0, ok: true },
+            { type: `optimisticDeparture` },
+          ],
+        },
       },
-    },
-    {
-      name: `a replay after an explicit retry whose release throws`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: true,
-        syncRepair: false,
-        ...ordinaryScenario,
-        history: [
-          { type: `settleNewest` },
-          { type: `settle`, pick: 0, ok: false },
-          { type: `move`, delta: -1 },
-          { type: `truncate` },
-          { type: `replaySucceeds` },
-        ],
+      {
+        name: `a replay after an explicit retry whose release throws`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: true,
+          syncRepair: false,
+          ...ordinaryScenario,
+          history: [
+            { type: `settleNewest` },
+            { type: `settle`, pick: 0, ok: false },
+            { type: `move`, delta: -1 },
+            { type: `truncate` },
+            { type: `replaySucceeds` },
+          ],
+        },
       },
-    },
-    {
-      name: `a shrunk window's prefix deferred by joined work inside a repair`,
-      testCase: {
-        indexed: false,
-        limit: 2,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: true,
-        ...ordinaryScenario,
-        joined: true,
-        needsMore: false,
-        history: [
-          { type: `settle`, pick: 0, ok: true },
-          { type: `report`, react: true },
-          { type: `joinedBusy` },
-          { type: `move`, delta: -1 },
-          { type: `settle`, pick: 0, ok: true },
-          { type: `replaySucceeds` },
-        ],
+      {
+        name: `a shrunk window's prefix deferred by joined work inside a repair`,
+        testCase: {
+          indexed: false,
+          limit: 2,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: true,
+          ...ordinaryScenario,
+          joined: true,
+          needsMore: false,
+          history: [
+            { type: `settle`, pick: 0, ok: true },
+            { type: `report`, react: true },
+            { type: `joinedBusy` },
+            { type: `move`, delta: -1 },
+            { type: `settle`, pick: 0, ok: true },
+            { type: `replaySucceeds` },
+          ],
+        },
       },
-    },
-    {
-      name: `a repair tie from before a truncate that fails during the next repair`,
-      testCase: {
-        indexed: true,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: true,
-        ...ordinaryScenario,
-        history: [
-          { type: `syncInvalidatingPage` },
-          { type: `move`, delta: -1 },
-          { type: `invalidate`, react: true },
-          { type: `truncate` },
-          { type: `replaySucceeds` },
-          { type: `settle`, pick: 0, ok: true },
-          { type: `syncInvalidatingPage` },
-          { type: `invalidateThenFailOldest` },
-        ],
+      {
+        name: `a repair tie from before a truncate that fails during the next repair`,
+        testCase: {
+          indexed: true,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: true,
+          ...ordinaryScenario,
+          history: [
+            { type: `syncInvalidatingPage` },
+            { type: `move`, delta: -1 },
+            { type: `invalidate`, react: true },
+            { type: `truncate` },
+            { type: `replaySucceeds` },
+            { type: `settle`, pick: 0, ok: true },
+            { type: `syncInvalidatingPage` },
+            { type: `invalidateThenFailOldest` },
+          ],
+        },
       },
-    },
-    {
-      name: `a superseded page that fails before a covering replay settles`,
-      testCase: {
-        indexed: true,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        history: [
-          { type: `settleNewest` },
-          { type: `truncate` },
-          { type: `move`, delta: 0 },
-          { type: `invalidate`, react: false },
-          { type: `move`, delta: 0 },
-          { type: `settle`, pick: 1, ok: false },
-          { type: `settleNewest` },
-          { type: `replaySucceeds` },
-        ],
+      {
+        name: `a superseded page that fails before a covering replay settles`,
+        testCase: {
+          indexed: true,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          history: [
+            { type: `settleNewest` },
+            { type: `truncate` },
+            { type: `move`, delta: 0 },
+            { type: `invalidate`, react: false },
+            { type: `move`, delta: 0 },
+            { type: `settle`, pick: 1, ok: false },
+            { type: `settleNewest` },
+            { type: `replaySucceeds` },
+          ],
+        },
       },
-    },
-    {
-      name: `a repair prefix that settles after full-source coverage`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: false,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        needsMore: false,
-        history: [
-          { type: `settle`, pick: 0, ok: true },
-          { type: `truncate` },
-          { type: `sourceDelete`, react: false },
-          { type: `move`, delta: -1 },
-          { type: `failOldest` },
-          { type: `replaySucceeds` },
-          { type: `settleNewest` },
-        ],
+      {
+        name: `a repair prefix that settles after full-source coverage`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          needsMore: false,
+          history: [
+            { type: `settle`, pick: 0, ok: true },
+            { type: `truncate` },
+            { type: `sourceDelete`, react: false },
+            { type: `move`, delta: -1 },
+            { type: `failOldest` },
+            { type: `replaySucceeds` },
+            { type: `settleNewest` },
+          ],
+        },
       },
-    },
-    {
-      name: `a backoff retry whose first release starts a truncate`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: false,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        retryTimer: true,
-        releaseTruncates: true,
-        history: [
-          { type: `settleNewest` },
-          { type: `report`, react: false },
-          { type: `joinedIdle` },
-          { type: `failOldest` },
-          { type: `invalidateThenFailOldest` },
-          { type: `timer` },
-          { type: `replaySucceeds` },
-        ],
+      {
+        name: `a backoff retry whose first release starts a truncate`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          retryTimer: true,
+          releaseTruncates: true,
+          history: [
+            { type: `settleNewest` },
+            { type: `report`, react: false },
+            { type: `joinedIdle` },
+            { type: `failOldest` },
+            { type: `invalidateThenFailOldest` },
+            { type: `timer` },
+            { type: `replaySucceeds` },
+          ],
+        },
       },
-    },
-    {
-      name: `a full-source transport that fails after a replay covered the source`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        history: [
-          { type: `truncate` },
-          { type: `move`, delta: 0 },
-          { type: `settleNewest` },
-          { type: `settleNewest` },
-          { type: `replaySucceeds` },
-          { type: `settle`, pick: 1, ok: false },
-        ],
+      {
+        name: `a full-source transport that fails after a replay covered the source`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          history: [
+            { type: `truncate` },
+            { type: `move`, delta: 0 },
+            { type: `settleNewest` },
+            { type: `settleNewest` },
+            { type: `replaySucceeds` },
+            { type: `settle`, pick: 1, ok: false },
+          ],
+        },
       },
-    },
-    {
-      name: `a repair prefix that fails after a replay finished its chain`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        needsMore: false,
-        history: [
-          { type: `report`, react: false },
-          { type: `settleNewest` },
-          { type: `truncate` },
-          { type: `move`, delta: -1 },
-          { type: `replaySucceeds` },
-          { type: `failOldest` },
-        ],
+      {
+        name: `a repair prefix that fails after a replay finished its chain`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          needsMore: false,
+          history: [
+            { type: `report`, react: false },
+            { type: `settleNewest` },
+            { type: `truncate` },
+            { type: `move`, delta: -1 },
+            { type: `replaySucceeds` },
+            { type: `failOldest` },
+          ],
+        },
       },
-    },
-    {
-      name: `a release that runs the graph during another request's settlement`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: false,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        releaseReenters: true,
-        history: [
-          { type: `truncate` },
-          { type: `replaySucceeds` },
-          { type: `optimisticDeparture` },
-          { type: `joinedBusy` },
-        ],
+      {
+        name: `a release that runs the graph during another request's settlement`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          releaseReenters: true,
+          history: [
+            { type: `truncate` },
+            { type: `replaySucceeds` },
+            { type: `optimisticDeparture` },
+            { type: `joinedBusy` },
+          ],
+        },
       },
-    },
-    {
-      name: `a superseded failure before a truncate whose replay covers the source`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        releaseTruncates: true,
-        releaseReenters: true,
-        history: [
-          { type: `invalidate`, react: true },
-          { type: `failOldest` },
-          { type: `replayFails` },
-        ],
+      {
+        name: `a superseded failure before a truncate whose replay covers the source`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          releaseTruncates: true,
+          releaseReenters: true,
+          history: [
+            { type: `invalidate`, react: true },
+            { type: `failOldest` },
+            { type: `replayFails` },
+          ],
+        },
       },
-    },
-    {
-      name: `a superseded failure whose recovery read throws while it starts`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        needsMore: false,
-        history: [
-          { type: `report`, react: true },
-          { type: `settleNewest` },
-          { type: `settle`, pick: 7, ok: true },
-          { type: `failOldestThrowingRecovery` },
-          { type: `pass` },
-        ],
+      {
+        name: `a superseded failure whose recovery read throws while it starts`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          needsMore: false,
+          history: [
+            { type: `report`, react: true },
+            { type: `settleNewest` },
+            { type: `settle`, pick: 7, ok: true },
+            { type: `failOldestThrowingRecovery` },
+            { type: `pass` },
+          ],
+        },
       },
-    },
-    {
-      name: `a page whose own delivery invalidates ordering`,
-      testCase: {
-        indexed: true,
-        limit: 1,
-        settledFirst: false,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        history: [
-          { type: `settle`, pick: 0, ok: true },
-          { type: `syncInvalidatingPage` },
-          { type: `settleNewest` },
-          { type: `pass` },
-          { type: `settleNewest` },
-          { type: `settleNewest` },
-          { type: `settle`, pick: 3, ok: true },
-        ],
+      {
+        name: `a page whose own delivery invalidates ordering`,
+        testCase: {
+          indexed: true,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          history: [
+            { type: `settle`, pick: 0, ok: true },
+            { type: `syncInvalidatingPage` },
+            { type: `settleNewest` },
+            { type: `pass` },
+            { type: `settleNewest` },
+            { type: `settleNewest` },
+            { type: `settle`, pick: 3, ok: true },
+          ],
+        },
       },
-    },
-    {
-      // The first page and its tie settle, then joined work starts. A report
-      // over the moved end stages only that end's tie, and pending joined
-      // work defers it. The pass after the joined work finishes must read it;
-      // a loader that dropped the staged tie read nothing.
-      name: `a staged end tie that waits for joined work`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        joined: true,
-        snapshotRows: 3,
-        needsMore: false,
-        history: [
-          { type: `settle`, pick: 0, ok: true },
-          { type: `settleNewest` },
-          { type: `joinedBusy` },
-          { type: `report`, react: true },
-          { type: `joinedIdle` },
-        ],
+      {
+        // The first page and its tie settle, then joined work starts. A report
+        // over the moved end stages only that end's tie, and pending joined
+        // work defers it. The pass after the joined work finishes must read it;
+        // a loader that dropped the staged tie read nothing.
+        name: `a staged end tie that waits for joined work`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          joined: true,
+          snapshotRows: 3,
+          needsMore: false,
+          history: [
+            { type: `settle`, pick: 0, ok: true },
+            { type: `settleNewest` },
+            { type: `joinedBusy` },
+            { type: `report`, react: true },
+            { type: `joinedIdle` },
+          ],
+        },
       },
-    },
-    {
-      // A truncate after a deferred unproven report hands the window to its
-      // replay, so the pass after the joined work owes no repair or tie.
-      name: `an unproven report whose deferred pass a truncate replaces`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        joined: true,
-        snapshotRows: 3,
-        needsMore: false,
-        history: [
-          { type: `joinedBusy` },
-          { type: `settle`, pick: 0, ok: true },
-          { type: `report`, react: true },
-          { type: `truncate` },
-          { type: `joinedIdle` },
-        ],
+      {
+        // A truncate after a deferred unproven report hands the window to its
+        // replay, so the pass after the joined work owes no repair or tie.
+        name: `an unproven report whose deferred pass a truncate replaces`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          joined: true,
+          snapshotRows: 3,
+          needsMore: false,
+          history: [
+            { type: `joinedBusy` },
+            { type: `settle`, pick: 0, ok: true },
+            { type: `report`, react: true },
+            { type: `truncate` },
+            { type: `joinedIdle` },
+          ],
+        },
       },
-    },
-    {
-      // Pending joined work defers the pass after an unproven report, so the
-      // repair or tie that the report owes waits for that work. The pass that
-      // runs when it finishes must start it. A random campaign found the law
-      // judging the deferred pass instead.
-      name: `an unproven report while joined work defers loading`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        joined: true,
-        snapshotRows: 3,
-        needsMore: false,
-        history: [
-          { type: `joinedBusy` },
-          { type: `settle`, pick: 0, ok: true },
-          { type: `settleNewest` },
-          { type: `report`, react: true },
-          { type: `joinedIdle` },
-        ],
+      {
+        // Pending joined work defers the pass after an unproven report, so the
+        // repair or tie that the report owes waits for that work. The pass that
+        // runs when it finishes must start it. A random campaign found the law
+        // judging the deferred pass instead.
+        name: `an unproven report while joined work defers loading`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          joined: true,
+          snapshotRows: 3,
+          needsMore: false,
+          history: [
+            { type: `joinedBusy` },
+            { type: `settle`, pick: 0, ok: true },
+            { type: `settleNewest` },
+            { type: `report`, react: true },
+            { type: `joinedIdle` },
+          ],
+        },
       },
-    },
-    {
-      // The first page read only the window, and the loader's tie request
-      // read a value past it, not the page's end. An installed row past the
-      // page can come from another request, so it proves nothing, and the
-      // report must repair. Ignoring it kept a window that missed a row tied
-      // with a refetched page's end.
-      name: `a report over a first page that read only the window`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: true,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        snapshotRows: 3,
-        needsMore: false,
-        history: [
-          { type: `settle`, pick: 0, ok: true },
-          { type: `settle`, pick: 0, ok: true },
-          { type: `report`, react: true },
-        ],
+      {
+        // The first page read only the window, and the loader's tie request
+        // read a value past it, not the page's end. An installed row past the
+        // page can come from another request, so it proves nothing, and the
+        // report must repair. Ignoring it kept a window that missed a row tied
+        // with a refetched page's end.
+        name: `a report over a first page that read only the window`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          snapshotRows: 3,
+          needsMore: false,
+          history: [
+            { type: `settle`, pick: 0, ok: true },
+            { type: `settle`, pick: 0, ok: true },
+            { type: `report`, react: true },
+          ],
+        },
       },
-    },
-    {
-      // Without the settled check, a report before the first page settled
-      // forced a full-source read.
-      name: `a report before any request settles`,
-      testCase: {
-        indexed: false,
-        limit: 1,
-        settledFirst: false,
-        releaseFault: false,
-        syncRepair: false,
-        ...ordinaryScenario,
-        history: [{ type: `report`, react: true }],
+      // A release callback ran a graph pass during replay retirement while
+      // joined work deferred the repair's refill. The driver took that blocked
+      // pass for one that consumed the refill, so the refill that resumed later
+      // counted as a new repair start and its chain's own leases as a leak.
+      // CI random seed -1691316941; an on-demand source.
+      {
+        name: `a release pass during replay retirement while a refill is deferred`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          joined: true,
+          releaseReenters: true,
+          releaseInvalidates: false,
+          history: [
+            { type: `settle`, pick: 0, ok: true },
+            { type: `report`, react: false },
+            { type: `truncate` },
+            { type: `move`, delta: -1 },
+            { type: `joinedBusy` },
+            { type: `settle`, pick: 0, ok: true },
+            { type: `settle`, pick: 0, ok: true },
+            { type: `settleNewest` },
+          ],
+        },
       },
-    },
-  ] satisfies Array<{ name: string; testCase: AuthorityCase }>)(
-    `keeps request authority for $name (generated campaign replay)`,
-    async ({ testCase }) => {
-      oracleRoute(`case`)
-      await checkAuthorityCase(testCase)
-    },
-  )
+      // The same misclassification after a synchronous repair answer, from the
+      // 2026-11-03 coverage-map entry (CI run 41699469835).
+      {
+        name: `a release pass during replay retirement after a synchronous repair answer`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: true,
+          ...ordinaryScenario,
+          joined: true,
+          releaseReenters: true,
+          releaseInvalidates: false,
+          history: [
+            { type: `truncate` },
+            { type: `settle`, pick: 0, ok: true },
+            { type: `invalidateThenFailOldest` },
+            { type: `move`, delta: -1 },
+            { type: `joinedBusy` },
+            { type: `settle`, pick: 0, ok: true },
+          ],
+        },
+      },
+      // A continuation of a repair chain resumed after its epoch moved and
+      // issued one more step of the obsolete chain; that step's settlement then
+      // started the replacement. Fixed seed 20261016 of the request-authority
+      // campaign found it once the no-stale-step law judged resumed requests.
+      {
+        name: `a staged repair step resumed after its epoch moved`,
+        testCase: {
+          indexed: true,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: true,
+          ...ordinaryScenario,
+          releaseInvalidates: false,
+          history: [
+            { type: `settle`, pick: 0, ok: true },
+            { type: `sourceDelete`, react: true },
+            { type: `invalidateThenFailOldest` },
+            { type: `settle`, pick: 0, ok: true },
+          ],
+        },
+      },
+      {
+        name: `a bounded repair whose retirement replaces the source snapshot`,
+        testCase: {
+          ...ordinaryScenario,
+          indexed: true,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: false,
+          joined: true,
+          releaseTruncates: true,
+          releaseInvalidates: false,
+          history: [{ type: `joinedBusy` }],
+        },
+      },
+      {
+        // Without the settled check, a report before the first page settled
+        // forced a full-source read.
+        name: `a report before any request settles`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: false,
+          ...ordinaryScenario,
+          history: [{ type: `report`, react: true }],
+        },
+      },
+      {
+        name: `a replacement prefix whose later superseded failure requires full-source coverage`,
+        testCase: {
+          indexed: false,
+          limit: 1,
+          settledFirst: true,
+          releaseFault: false,
+          syncRepair: false,
+          requiresFullSource: false,
+          joined: false,
+          snapshotRows: 1,
+          needsMore: true,
+          retryTimer: false,
+          releaseTruncates: false,
+          offset: 0,
+          releaseReenters: false,
+          releaseDisposes: false,
+          releaseInvalidates: false,
+          history: [
+            { type: 'invalidate', react: true },
+            { type: 'joinedBusy' },
+            { type: 'settleNewest' },
+            { type: 'settle', pick: 3, ok: true },
+            { type: 'settleNewest' },
+            { type: 'invalidate', react: false },
+            { type: 'joinedIdle' },
+            { type: 'failOldest' },
+            { type: 'settleNewest' },
+            { type: 'hang' },
+          ],
+        },
+      },
+    ] satisfies Array<{ name: string; testCase: AuthorityCase }>
+  ).map(({ name, testCase }) => ({
+    label: `keeps request authority for ${name} (generated campaign replay)`,
+    testCase,
+  }))
 
   // A replay's bookkeeping call is not a pass over the graph. In this trace,
   // joined work staged a repair refill, then replay settlement retired older
   // leases before the pass resumed that refill. It remains one repair chain.
   // Source: https://github.com/TanStack/db/issues/2296
-  it(`keeps a deferred repair refill in its chain after replay retirement`, async () => {
-    oracleRoute(`fixed history`)
-    await checkAuthorityCase({
+  const deferredRefillRegression: AuthorityRegression = {
+    label: `keeps a deferred repair refill in its chain after replay retirement`,
+    testCase: {
       indexed: false,
       limit: 1,
       settledFirst: true,
@@ -3018,52 +3811,528 @@ describe(`Ordered source request authority`, () => {
         { type: `joinedBusy` },
         { type: `settleNewest` },
       ],
-    })
+    },
+  }
+
+  // A release starts replay, then an explicit loader retry starts a repair
+  // inside it. Its next prefix is still in flight when replay success is
+  // requested. Replay must wait for that acquisition before retiring leases.
+  // Source: https://github.com/TanStack/db/issues/2480
+  const replaySettlementRegression: AuthorityCase = {
+    ...ordinaryScenario,
+    indexed: false,
+    limit: 1,
+    settledFirst: true,
+    releaseFault: false,
+    syncRepair: false,
+    releaseTruncates: true,
+    releaseInvalidates: true,
+    history: [
+      { type: `settle`, pick: 0, ok: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `move`, delta: -1 },
+      { type: `settleNewest` },
+      { type: `unexpressibleBoundary` },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `replaySucceeds` },
+      { type: `timer` },
+    ],
+  }
+  const replaySettlementCase = fc.record({
+    delta: fc.constantFrom(-1 as const, 0 as const, 1 as const),
+    offset: fc.constantFrom(0 as const, 1 as const),
+    releaseFault: fc.boolean(),
+    releaseReenters: fc.boolean(),
+    suffix: fc.array(
+      fc.record({
+        type: fc.constantFrom(
+          `pass` as const,
+          `truncate` as const,
+          `replaySucceeds` as const,
+          `unexpressibleBoundary` as const,
+          `settleNewest` as const,
+          `timer` as const,
+        ),
+      }),
+      { maxLength: 8 },
+    ),
+  })
+  type ReplaySettlementCase =
+    typeof replaySettlementCase extends fc.Arbitrary<infer History>
+      ? History
+      : never
+  const pendingReplayCase: ReplaySettlementCase = {
+    delta: -1,
+    offset: 0,
+    releaseFault: false,
+    releaseReenters: false,
+    suffix: [],
+  }
+  async function driveReplaySettlement(
+    history: AuthorityCase,
+    observe: (checkpoint: string, value: unknown) => void,
+  ): Promise<void> {
+    const reached = new Set<string>()
+    await observeComparison(history, observe, () =>
+      checkAuthorityCase(history, (state) => {
+        if (state === `current-acquisition-before-replay-success`)
+          reached.add(state)
+      }),
+    )
+    for (const state of reached) observe(`reach`, state)
+  }
+  oracleProperty({
+    id: `ordered-loader.replay-settlement`,
+    law: {
+      statement: `Successful repair acquisitions stay held until a covering acquisition or replay succeeds.`,
+      authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Replay participants and failure.`,
+      limits: `Controlled loader calls and the shared request-ledger comparisons. The public window API defers moves behind replay; this component driver also exercises loader retries during replay.`,
+    },
+    owns: [
+      'src/collection/index.ts#createCollection',
+      'src/indexes/btree-index.ts',
+      'src/query/effect.ts#createEffect',
+      'src/query/live-query-collection.ts#createLiveQueryCollection',
+      'src/query/live/ordered-source-loader.ts',
+    ],
+    histories: {
+      arbitrary: replaySettlementCase,
+      runs: 100,
+      fixedSeeds: [1040058663],
+      states: [`current-acquisition-before-replay-success`],
+      fixed: [
+        {
+          name: `replay success requested while its replacement prefix is in flight`,
+          history: pendingReplayCase,
+        },
+      ],
+      constructed: [
+        {
+          name: `a pending replacement prefix before replay success with generated later work`,
+          enters: [`current-acquisition-before-replay-success`],
+          build: (base): ReplaySettlementCase => ({
+            ...pendingReplayCase,
+            suffix: base.suffix,
+          }),
+        },
+      ],
+    },
+    resolve: ({ delta, suffix, ...axes }): AuthorityCase => ({
+      ...replaySettlementRegression,
+      ...axes,
+      history: [
+        ...replaySettlementRegression.history.map((command) =>
+          command.type === `move` ? { ...command, delta } : command,
+        ),
+        ...suffix,
+      ],
+    }),
+    model: (history, observations) => recordedComparison(history, observations),
+    driver: driveReplaySettlement,
+    check: (_history, observations, verdict) => {
+      // Every input retains the replay-success prefix. Its state is owed
+      // before generated later work, for constructed and random histories.
+      // Preserve a product-law failure before judging this grammar obligation.
+      if (verdict.kind === `violation`) return verdict
+      return observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` &&
+          value === `current-acquisition-before-replay-success`,
+      )
+        ? verdict
+        : {
+            kind: `violation`,
+            law: `replay settlement reach`,
+            checkpoint: `replay participation`,
+            difference: `history did not enter current-acquisition-before-replay-success`,
+          }
+    },
+    // The bound construction must pass unchanged. Removing replay success
+    // then runs the same driver without entering the state it promised.
+    calibrations: [
+      {
+        name: `rejects a construction without replay success`,
+        law: `replay settlement reach`,
+        difference: `current-acquisition-before-replay-success`,
+        history: {
+          constructed: `a pending replacement prefix before replay success with generated later work`,
+        },
+        driver: (history, observe) =>
+          driveReplaySettlement(
+            {
+              ...history,
+              history: history.history.filter(
+                ({ type }) => type !== `replaySucceeds`,
+              ),
+            },
+            observe,
+          ),
+      },
+    ],
+  })
+
+  // Transport success and replay completion are distinct checkpoints. This
+  // grammar reconstructs CI seed 332327919, then supersedes the blocked replay.
+  // The shared ledger checks retention before that truncate and retirement
+  // after its successor completes; neither observation reads loader fields.
+  const replayRetirementCase = fc.oneof(
+    fc.record({
+      end: fc.constantFrom(`complete` as const, `dispose` as const),
+      failedFinite: fc.constant(false),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      releaseFault: fc.boolean(),
+      releaseReenters: fc.boolean(),
+    }),
+    // One row makes the bounded prefix produce its held tie. Wider starting
+    // windows grow a different prefix and do not establish this schedule.
+    fc.record({
+      end: fc.constantFrom(`complete` as const, `dispose` as const),
+      failedFinite: fc.constant(true),
+      limit: fc.constant(1 as const),
+      offset: fc.constant(0 as const),
+      releaseFault: fc.boolean(),
+      releaseReenters: fc.boolean(),
+    }),
+  )
+  type ReplayRetirementCase =
+    typeof replayRetirementCase extends fc.Arbitrary<infer History>
+      ? History
+      : never
+  const replayRetirementStates = [
+    `successful-finite-held-during-replay`,
+    `failed-finite-held-during-replay`,
+    `finite-retired-after-replay`,
+  ] as const
+  async function driveReplayRetirement(
+    history: AuthorityCase,
+    observe: (checkpoint: string, value: unknown) => void,
+    retainFailed = false,
+  ): Promise<void> {
+    const reached = new Set<string>()
+    await observeComparison(history, observe, () =>
+      checkAuthorityCase(
+        history,
+        (state) => {
+          if ((replayRetirementStates as ReadonlyArray<string>).includes(state))
+            reached.add(state)
+        },
+        undefined,
+        (released, request) =>
+          retainFailed && request.outcome === `failed` && request.superseded
+            ? false
+            : released,
+      ),
+    )
+    for (const state of reached) observe(`reach`, state)
+  }
+  oracleProperty({
+    id: `ordered-loader.replay-retirement`,
+    law: {
+      statement: `Covering retirement waits for active replay to complete; an explicit retry may replace failed demand.`,
+      authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Replay participants and failure.`,
+      limits: `Controlled loader and subscription boundary, including explicit loader retry during replay. No public window timing or real provider claim.`,
+    },
+    owns: ['src/query/live/ordered-source-loader.ts'],
+    histories: {
+      arbitrary: replayRetirementCase,
+      runs: 100,
+      fixedSeeds: [332327919],
+      states: [...replayRetirementStates],
+      constructed: [false, true].map((failedFinite) => ({
+        name: `${failedFinite ? `failed` : `successful`} finite lease during blocked replay`,
+        enters: [
+          failedFinite
+            ? `failed-finite-held-during-replay`
+            : `successful-finite-held-during-replay`,
+          `finite-retired-after-replay`,
+        ],
+        build: (base: ReplayRetirementCase): ReplayRetirementCase =>
+          failedFinite
+            ? {
+                ...base,
+                failedFinite: true,
+                limit: 1,
+                offset: 0,
+                end: `complete`,
+              }
+            : { ...base, failedFinite: false, end: `complete` },
+      })),
+    },
+    resolve: ({
+      failedFinite,
+      end,
+      ...axes
+    }: ReplayRetirementCase): AuthorityCase => ({
+      ...ordinaryScenario,
+      ...axes,
+      indexed: false,
+      settledFirst: failedFinite,
+      syncRepair: false,
+      needsMore: false,
+      releaseInvalidates: true,
+      history: failedFinite
+        ? [
+            { type: `settle`, pick: 0, ok: true },
+            { type: `truncate` },
+            { type: `move`, delta: 0 },
+            { type: `invalidate`, react: false },
+            { type: `move`, delta: 0 },
+            { type: `settleNewest` },
+            { type: `hang`, newest: true },
+            { type: `failOldest` },
+            { type: `settleNewest` },
+            ...(end === `dispose` ? [{ type: `dispose` as const }] : []),
+            { type: `truncate` },
+            { type: `replaySucceeds` },
+          ]
+        : [
+            { type: `truncate` },
+            { type: `move`, delta: -1 },
+            { type: `settle`, pick: 1, ok: true },
+            { type: `failOldestThrowingRecovery` },
+            { type: `hang` },
+            { type: `move`, delta: 0 },
+            { type: `settleNewest` },
+            ...(end === `dispose` ? [{ type: `dispose` as const }] : []),
+            { type: `truncate` },
+            { type: `replaySucceeds` },
+          ],
+    }),
+    model: (history, observations) => recordedComparison(history, observations),
+    driver: driveReplayRetirement,
+    check: (_history, observations, verdict) => {
+      if (verdict.kind === `violation`) return verdict
+      const required = [
+        _history.settledFirst
+          ? `failed-finite-held-during-replay`
+          : `successful-finite-held-during-replay`,
+        ...(_history.history.some(({ type }) => type === `dispose`)
+          ? []
+          : [`finite-retired-after-replay`]),
+      ]
+      const missing = required.find(
+        (state) =>
+          !observations.some(
+            (observation) =>
+              observation.checkpoint === `reach` && observation.value === state,
+          ),
+      )
+      return missing
+        ? {
+            kind: `violation`,
+            law: `replay retirement reach`,
+            checkpoint: `replay retirement participation`,
+            difference: `history did not enter ${missing}`,
+          }
+        : verdict
+    },
+    // Each builder must lose its own reach when its premise is omitted.
+    // Omitting only the successor replay preserves blocked retention while
+    // proving that the completed-retirement checkpoint is separately required.
+    calibrations: [
+      {
+        name: `rejects a superseded failed lease retained after replay`,
+        law: `finite retirement after replay`,
+        difference: `is still held after replay completed`,
+        history: { constructed: `failed finite lease during blocked replay` },
+        driver: (
+          history: AuthorityCase,
+          observe: (checkpoint: string, value: unknown) => void,
+        ) => driveReplayRetirement(history, observe, true),
+      },
+      ...[false, true].flatMap((failedFinite) => [
+        {
+          name: `rejects ${failedFinite ? `failed` : `successful`} construction without replay`,
+          law: `replay retirement reach`,
+          difference: failedFinite
+            ? `failed-finite-held-during-replay`
+            : `successful-finite-held-during-replay`,
+          history: {
+            constructed: `${failedFinite ? `failed` : `successful`} finite lease during blocked replay`,
+          },
+          driver: (
+            history: AuthorityCase,
+            observe: (checkpoint: string, value: unknown) => void,
+          ) =>
+            driveReplayRetirement(
+              {
+                ...history,
+                history: history.history.filter(
+                  ({ type }) => type !== `truncate`,
+                ),
+              },
+              observe,
+            ),
+        },
+        {
+          name: `rejects ${failedFinite ? `failed` : `successful`} construction without successor replay`,
+          law: `replay retirement reach`,
+          difference: `finite-retired-after-replay`,
+          history: {
+            constructed: `${failedFinite ? `failed` : `successful`} finite lease during blocked replay`,
+          },
+          driver: (
+            history: AuthorityCase,
+            observe: (checkpoint: string, value: unknown) => void,
+          ) =>
+            driveReplayRetirement(
+              {
+                ...history,
+                history: history.history.slice(0, -2),
+              },
+              observe,
+            ),
+        },
+      ]),
+    ],
+  })
+
+  // CI seed 332327919 ends while a current finite acquisition never answers.
+  // The full-source transport succeeds, but replay still owes that acquisition.
+  const blockedReplayRegression: AuthorityRegression = {
+    label: `keeps finite leases when a successful full-source transport leaves replay blocked`,
+    testCase: {
+      ...ordinaryScenario,
+      indexed: false,
+      limit: 1,
+      settledFirst: false,
+      releaseFault: false,
+      syncRepair: false,
+      needsMore: false,
+      releaseInvalidates: true,
+      history: [
+        { type: `truncate` },
+        { type: `move`, delta: -1 },
+        { type: `settle`, pick: 1, ok: true },
+        { type: `failOldestThrowingRecovery` },
+        { type: `hang` },
+      ],
+    },
+  }
+
+  // The fixed regressions above use the authority helper directly. The
+  // generated authority grammar maps its values without an unmapper, so it
+  // cannot take them back; each replays through `checkAuthorityCase` under its
+  // old test name.
+  oracleProperty({
+    id: `ordered-loader.request-authority-fixed`,
+    law: {
+      statement: `Each ordered-source request keeps exactly the authority the request ledger grants it through settlement, invalidation, replay, and recovery.`,
+      authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
+      limits: `Named regressions that the generated campaigns found, each replayed through checkAuthorityCase.`,
+    },
+    owns: [
+      'src/collection/index.ts#createCollection',
+      'src/indexes/btree-index.ts',
+      'src/query/effect.ts#createEffect',
+      'src/query/live-query-collection.ts#createLiveQueryCollection',
+      'src/query/live/ordered-source-loader.ts',
+    ],
+    histories: [
+      supersededTieRegression,
+      ...campaignRegressions,
+      deferredRefillRegression,
+      blockedReplayRegression,
+    ],
+    label: ({ label }) => label,
+    resolve: (regression) => ({ regression }),
+    model: (plan, observations) => recordedComparison(plan, observations),
+    driver: (plan, observe) =>
+      observeComparison(plan, observe, () =>
+        checkAuthorityCase(plan.regression.testCase),
+      ),
+    check: (_plan, _observations, verdict) => verdict,
   })
 
   // The broad grammar already generated the source trace. This directed
   // grammar makes its replay/continuation handoff frequent enough to measure,
   // while index-free prefix size, local rows, joined deferral, synchronous
-  // answers, and release-triggered truncation vary independently. Without
-  // joined deferral there is no held continuation; without the release truncate
-  // there is no replay bookkeeping to distinguish from a graph pass.
-  // `deferred-refill` needs a synchronous answer and a release-triggered
-  // truncate together: 6 of the 96 inputs. An eager source never reaches its
-  // adapter on release, so production cannot pair them; the campaign calibrates
-  // the driver's continuation provenance rather than a reachable product state.
-  // Random draws run twice the fixed count so that rare state stays above its
-  // minimum (expected 25 of 400).
+  // answers, release-triggered truncation, a graph pass inside each release
+  // callback, the truncate's place, and one or two provider answers vary
+  // independently. Without joined deferral there is no held continuation;
+  // without a truncate there is no replay bookkeeping to distinguish from a
+  // graph pass. A synchronous answer settles the repair prefix and issues its
+  // tie at once; an asynchronous one needs a second answer before joined work
+  // can defer the refill. A truncate before the repair hands the pre-truncate
+  // leases to replay retirement, so an on-demand source, whose release reaches
+  // the adapter, reaches `deferred-refill` and a release pass during it.
+  // Each declared state has a constructed history that fixes only the axes it
+  // needs. The campaign-local minima stay as they were. Random draws run twice
+  // the fixed count.
   const handoffProperty = `ordered-loader.replay-continuation`
-  const handoffCase = fc
+  const handoffResets = [
+    `none` as const,
+    `before-repair` as const,
+    `before-settle` as const,
+    `after-settle` as const,
+  ]
+  type HandoffAxes = {
+    limit: 1 | 2
+    snapshotRows: 1 | 3
+    syncRepair: boolean
+    joined: boolean
+    releaseTruncates: boolean
+    releaseReenters: boolean
+    reset: (typeof handoffResets)[number]
+    answers: 1 | 2
+  }
+  const handoffHistory = ({
+    reset,
+    answers,
+    ...axes
+  }: HandoffAxes): AuthorityCase => ({
+    ...ordinaryScenario,
+    indexed: false,
+    settledFirst: true,
+    releaseFault: false,
+    ...axes,
+    history: [
+      { type: `settle`, pick: 0, ok: true },
+      { type: `settle`, pick: 0, ok: true },
+      { type: `report`, react: false },
+      ...(reset === `before-repair` ? [{ type: `truncate` as const }] : []),
+      { type: `move`, delta: -1 },
+      { type: `joinedBusy` },
+      ...(reset === `before-settle` ? [{ type: `truncate` as const }] : []),
+      ...Array.from({ length: answers }, () => ({
+        type: `settleNewest` as const,
+      })),
+      ...(reset === `after-settle` ? [{ type: `truncate` as const }] : []),
+    ],
+  })
+  // The unmapper takes a history back to its axes, so constructed histories
+  // stay inside this grammar and shrink like generated ones.
+  const handoffAxes = (value: unknown): HandoffAxes => {
+    const candidate = value as AuthorityCase
+    for (const reset of handoffResets)
+      for (const answers of [1, 2] as const) {
+        const axes: HandoffAxes = {
+          limit: candidate.limit,
+          snapshotRows: candidate.snapshotRows,
+          syncRepair: candidate.syncRepair,
+          joined: candidate.joined,
+          releaseTruncates: candidate.releaseTruncates,
+          releaseReenters: candidate.releaseReenters,
+          reset,
+          answers,
+        }
+        if (isDeepStrictEqual(handoffHistory(axes), value)) return axes
+      }
+    throw new Error(`not a replay-continuation history`)
+  }
+  const handoffCase: fc.Arbitrary<AuthorityCase> = fc
     .record({
       limit: fc.constantFrom(1 as const, 2 as const),
       snapshotRows: fc.constantFrom(1 as const, 3 as const),
       syncRepair: fc.boolean(),
       joined: fc.boolean(),
       releaseTruncates: fc.boolean(),
-      reset: fc.constantFrom(
-        `none` as const,
-        `before-settle` as const,
-        `after-settle` as const,
-      ),
+      releaseReenters: fc.boolean(),
+      reset: fc.constantFrom(...handoffResets),
+      answers: fc.constantFrom(1 as const, 2 as const),
     })
-    .map(({ reset, ...axes }): AuthorityCase => ({
-      ...ordinaryScenario,
-      indexed: false,
-      settledFirst: true,
-      releaseFault: false,
-      ...axes,
-      history: [
-        { type: `settle`, pick: 0, ok: true },
-        { type: `settle`, pick: 0, ok: true },
-        { type: `report`, react: false },
-        { type: `move`, delta: -1 },
-        { type: `joinedBusy` },
-        ...(reset === `before-settle` ? [{ type: `truncate` as const }] : []),
-        { type: `settleNewest` },
-        ...(reset === `after-settle` ? [{ type: `truncate` as const }] : []),
-      ],
-    }))
+    .map(handoffHistory, handoffAxes)
 
   describe(`preserves repair continuation identity across replay bookkeeping`, () => {
     // Campaign-local counters preserve the legacy history minima; fixed examples
@@ -3073,12 +4342,60 @@ describe(`Ordered source request authority`, () => {
     let counts = new Map<State, number>()
     let executed = 0
 
+    // A release callback runs a graph pass while the repair's deferred
+    // refill may still be pending. The loader blocks refinement until its
+    // release pass unwinds, so that pass consumes nothing, and the refill
+    // that resumes later is still a step of the repair chain. An on-demand
+    // source reaches it: an explicit truncate before the repair hands the
+    // pre-truncate leases to replay retirement, and two asynchronous answers
+    // settle the repair prefix and its tie while joined work defers the
+    // refill. The release reaches the adapter, so this pairing is one that
+    // production can produce.
+    // `release-pass-continuation` counts the passes where the driver's
+    // provenance owes a continuation, which over-approximates a pending one,
+    // so it is measured only. `release-pass-refill-resumed` is the required
+    // state: production then resumed the pending refill on a later graph pass
+    // as a step of the same chain that reads a new demand.
+    const releasePassState = `release-pass-continuation`
+    const resumedState = `release-pass-refill-resumed`
+    const revalidationState = `release-pass-refill-revalidation`
+
     // The pinned runner reads this object at execution. Keep the existing
     // fixed/random asymmetry without adding or widening a campaign.
     const histories = {
       arbitrary: handoffCase,
       runs: 400,
       fixedSeeds: [20261029],
+      states: [...states, resumedState, revalidationState],
+      measured: [releasePassState],
+      // Each builder keeps the generated limit, local rows, and release
+      // truncate, and fixes only the axes its states need.
+      constructed: [
+        {
+          name: `a release pass during replay retirement while an on-demand refill is deferred`,
+          enters: [`deferred-refill`, resumedState, revalidationState],
+          build: (generated: AuthorityCase) =>
+            handoffHistory({
+              ...handoffAxes(generated),
+              syncRepair: false,
+              joined: true,
+              releaseReenters: true,
+              reset: `before-repair`,
+              answers: 2,
+            }),
+        },
+        {
+          name: `a truncate after the repair's refill is deferred`,
+          enters: [`reset-continuation`],
+          build: (generated: AuthorityCase) =>
+            handoffHistory({
+              ...handoffAxes(generated),
+              joined: true,
+              reset: `after-settle`,
+              answers: 2,
+            }),
+        },
+      ],
     }
     beforeEach(({ task }) => {
       counts = new Map(states.map((state) => [state, 0]))
@@ -3088,7 +4405,7 @@ describe(`Ordered source request authority`, () => {
     })
     afterEach(({ task }) => {
       if (
-        (!task.name.startsWith(`fixed seed `) && task.name !== `random seed`) ||
+        !isGeneratedOracleCampaign(task.name) ||
         task.result?.state === `fail`
       )
         return
@@ -3107,7 +4424,7 @@ describe(`Ordered source request authority`, () => {
       law: {
         statement: `preserves repair continuation identity across replay bookkeeping`,
         authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
-        limits: `The existing request-ledger and receiving grammars retain their bounded laws and observation checkpoints; no coverage expansion.`,
+        limits: `One unindexed loader over a fake subscription, limit 1/2, offset 0, one fixed history shape around a deferred refill, and the request-ledger laws at their checkpoints. The refill revalidation comparison requires a successful prefix and tie in the current replay and ordering epoch.`,
       },
       owns: [
         'src/collection/index.ts#createCollection',
@@ -3119,8 +4436,9 @@ describe(`Ordered source request authority`, () => {
       histories: histories,
       model: (history, observations) =>
         recordedComparison(history, observations),
-      driver: async (history, observe) =>
-        observeComparison(history, observe, async () => {
+      driver: async (history, observe) => {
+        const reached = new Set<string>()
+        await observeComparison(history, observe, async () => {
           executed++
           const entered = new Set<State>()
           const enter = (state: State) => {
@@ -3136,8 +4454,19 @@ describe(`Ordered source request authority`, () => {
           await checkAuthorityCase(testCase, (state) => {
             if (state === `deferred-refill` || state === `reset-continuation`)
               enter(state)
+            if (
+              state === `deferred-refill` ||
+              state === `reset-continuation` ||
+              state === releasePassState ||
+              state === resumedState ||
+              state === revalidationState
+            )
+              reached.add(state)
           })
-        }),
+        })
+        // The comparison's verdict is the first observation, so reach follows it.
+        for (const state of reached) observe(`reach`, state)
+      },
       check: (_history, _observations, verdict) => verdict,
     })
   })
@@ -3205,7 +4534,7 @@ describe(`Ordered source request authority`, () => {
     })
     afterEach(({ task }) => {
       if (
-        (!task.name.startsWith(`fixed seed `) && task.name !== `random seed`) ||
+        !isGeneratedOracleCampaign(task.name) ||
         task.result?.state === `fail`
       )
         return
@@ -3274,14 +4603,66 @@ describe(`Ordered source request authority`, () => {
   // evicting a row past its boundary, including the boundary's tie, owes none.
   // A tie with the boundary row makes the boundary row and its tie differ
   // only by key. Each
-  // grammar runs 600 histories so held answers and ties stay well above
+  // grammar runs 1200 histories so held answers and ties stay well above
   // their minimum.
   // A Collection window move in the same turn as the ordering write must
   // wait for the replacement before it reports success.
   // Held replacement answers and offsets add timing and source-prefix cuts;
   // every completed history must reach its consumer's adapter callback.
-  // Separate held-answer reach for each consumer requires generated histories
-  // to exercise the prior-snapshot and no-publication comparisons too.
+  // Each consumer reaches a held answer, rejection after applied writes, and
+  // another invalidation while the replacement is held. A failed move keeps
+  // the settled window and exposes the request error. An Effect ends with
+  // that error and no partial callback batch. A superseding invalidation
+  // needs a newer read and keeps the same gate. A truncate from the unload
+  // keeps that gate closed until replay has applied (ARCHITECTURE.md,
+  // Ordered requests, Atomic window publication, and laws 9 and 16).
+  // Deleting the tie needs the before-tie, and evicting it the after-tie. A
+  // delete before the boundary and a before-tie both need a two-row prefix.
+  // A same-turn window move may repair either window's prefix, so it keeps
+  // the unloads independent of that prefix: an ordering move, row 1's
+  // eviction, and a truncate.
+  const normalizeRetirementCase = (
+    drawn: RetirementReceiverCase,
+  ): RetirementReceiverCase => {
+    const generated =
+      drawn.kind === `collection-window`
+        ? {
+            ...drawn,
+            boundaryTie: `none` as const,
+            unloadChange:
+              drawn.unloadChange === `evict` ||
+              drawn.unloadChange === `truncate`
+                ? drawn.unloadChange
+                : (`move` as const),
+          }
+        : drawn
+    const boundaryTie =
+      generated.unloadChange === `delete-tie`
+        ? (`before` as const)
+        : generated.unloadChange === `evict-tie`
+          ? (`after` as const)
+          : generated.boundaryTie
+    const windowOffset =
+      generated.kind === `collection-window`
+        ? 1 - generated.offset
+        : generated.offset
+    const needsTwo =
+      generated.unloadChange === `delete` || boundaryTie === `before`
+    return {
+      ...generated,
+      boundaryTie,
+      replacementOutcome:
+        !generated.holdReplacement ||
+        generated.unloadChange.startsWith(`evict`) ||
+        (generated.unloadChange === `truncate` &&
+          generated.replacementOutcome === `superseded`)
+          ? `success`
+          : generated.replacementOutcome,
+      ...(needsTwo && windowOffset + generated.limit < 2
+        ? { limit: 2 as const }
+        : {}),
+    }
+  }
   const retirementReceiverCase = fc
     .record({
       indexed: fc.boolean(),
@@ -3298,6 +4679,13 @@ describe(`Ordered source request authority`, () => {
         { weight: 2, arbitrary: fc.constant(true) },
         { weight: 1, arbitrary: fc.constant(false) },
       ),
+      replacementOutcome: fc.constantFrom(
+        `failure` as const,
+        `superseded` as const,
+        `failure` as const,
+        `superseded` as const,
+        `success` as const,
+      ),
       // The boundary-row delete also needs a tie to reach its tie state, so
       // it is drawn twice as often as each other unload.
       unloadChange: fc.oneof(
@@ -3307,6 +4695,7 @@ describe(`Ordered source request authority`, () => {
         { weight: 1, arbitrary: fc.constant(`delete-tie` as const) },
         { weight: 1, arbitrary: fc.constant(`evict` as const) },
         { weight: 1, arbitrary: fc.constant(`evict-tie` as const) },
+        { weight: 2, arbitrary: fc.constant(`truncate` as const) },
       ),
       // Ties need the deterministic prefix of the other kinds, so they are
       // drawn more often than no tie.
@@ -3316,41 +4705,13 @@ describe(`Ordered source request authority`, () => {
         { weight: 2, arbitrary: fc.constant(`after` as const) },
       ),
     })
-    // Deleting the tie needs the before-tie, and evicting it the after-tie. A
-    // delete before the boundary and a before-tie both need a two-row prefix.
-    // A same-turn window move may repair either window's prefix, so it keeps
-    // the unloads that do not name that prefix: a move and row 1's eviction.
-    .map((drawn): RetirementReceiverCase => {
-      const generated =
-        drawn.kind === `collection-window`
-          ? {
-              ...drawn,
-              boundaryTie: `none` as const,
-              unloadChange:
-                drawn.unloadChange === `evict`
-                  ? (`evict` as const)
-                  : (`move` as const),
-            }
-          : drawn
-      const boundaryTie =
-        generated.unloadChange === `delete-tie`
-          ? (`before` as const)
-          : generated.unloadChange === `evict-tie`
-            ? (`after` as const)
-            : generated.boundaryTie
-      const windowOffset =
-        generated.kind === `collection-window`
-          ? 1 - generated.offset
-          : generated.offset
-      const needsTwo =
-        generated.unloadChange === `delete` || boundaryTie === `before`
-      return {
-        ...generated,
-        boundaryTie,
-        ...(needsTwo && windowOffset + generated.limit < 2
-          ? { limit: 2 as const }
-          : {}),
-      }
+    .map(normalizeRetirementCase, (value): RetirementReceiverCase => {
+      // Normalized inputs are also draws of the primitive record. Reject a
+      // constructed history that normalization would change.
+      const scenario = value as RetirementReceiverCase
+      if (!isDeepStrictEqual(normalizeRetirementCase(scenario), scenario))
+        throw new Error(`not a legal retirement receiver history`)
+      return scenario
     })
   // A shrink path belongs to one arbitrary and driver. The receiving grammar
   // has its own identity so replay never applies a controlled history's path.
@@ -3366,6 +4727,15 @@ describe(`Ordered source request authority`, () => {
       `collection-held-answer`,
       `collection-window-held-answer`,
       `effect-held-answer`,
+      `collection-failed-after-writes`,
+      `collection-window-failed-after-writes`,
+      `effect-failed-after-writes`,
+      `collection-superseded-answer`,
+      `collection-window-superseded-answer`,
+      `effect-superseded-answer`,
+      `collection-held-replay`,
+      `collection-window-held-replay`,
+      `effect-held-replay`,
       `delete-release`,
       `delete-held-answer`,
       `delete-boundary-release`,
@@ -3384,7 +4754,7 @@ describe(`Ordered source request authority`, () => {
     })
     afterEach(({ task }) => {
       if (
-        (!task.name.startsWith(`fixed seed `) && task.name !== `random seed`) ||
+        !isGeneratedOracleCampaign(task.name) ||
         task.result?.state === `fail`
       )
         return
@@ -3398,12 +4768,67 @@ describe(`Ordered source request authority`, () => {
           `${state} history minimum`,
         ).toBeGreaterThanOrEqual(20)
     })
+    // The pinned runner binds every constructed base to its own required
+    // cuts. Generated campaigns still measure the natural overlap separately.
+    const kinds = [`collection`, `collection-window`, `effect`] as const
+    const constructions = [
+      {
+        name: (kind: RetirementReceiverCase[`kind`]) =>
+          `an adapter unload starts a held truncate replay for ${kind}`,
+        unloadChange: `truncate`,
+        replacementOutcome: `success`,
+        cuts: [`release`, `held-answer`, `held-replay`],
+      },
+      {
+        name: (kind: RetirementReceiverCase[`kind`]) =>
+          `a held replacement rejects after applying writes for ${kind}`,
+        unloadChange: `move`,
+        replacementOutcome: `failure`,
+        cuts: [`failed-after-writes`],
+      },
+      {
+        name: (kind: RetirementReceiverCase[`kind`]) =>
+          `a held truncate replay rejects after applying writes for ${kind}`,
+        unloadChange: `truncate`,
+        replacementOutcome: `failure`,
+        cuts: [`held-replay`, `failed-after-writes`],
+      },
+      {
+        name: (kind: RetirementReceiverCase[`kind`]) =>
+          `a newer ordering write supersedes a held answer for ${kind}`,
+        unloadChange: `move`,
+        replacementOutcome: `superseded`,
+        cuts: [`superseded-answer`],
+      },
+    ] as const
+    const constructed = constructions.flatMap(
+      ({ name, unloadChange, replacementOutcome, cuts }) =>
+        kinds.map((kind) => ({
+          name: name(kind),
+          enters: cuts.map((cut) => `${kind}-${cut}` as const),
+          build: (
+            scenario: RetirementReceiverCase,
+          ): RetirementReceiverCase => ({
+            ...scenario,
+            kind,
+            holdReplacement: true,
+            replacementOutcome,
+            boundaryTie: `none`,
+            unloadChange,
+            // A growing window needs rows beyond the old window's coverage.
+            ...(kind === `collection-window` && replacementOutcome === `failure`
+              ? { offset: 0 as const }
+              : {}),
+          }),
+        })),
+    )
+    const required = new Set<State>(constructed.flatMap(({ enters }) => enters))
     oracleProperty({
       id: retirementReceiverProperty,
       law: {
         statement: `repairs retirement invalidation through a real subscription`,
         authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
-        limits: `The existing request-ledger and receiving grammars retain their bounded laws and observation checkpoints; no coverage expansion.`,
+        limits: `One ascending numeric source, one real Collection or Effect, at most one retirement-triggered replay or one additional ordering invalidation, and controlled adapter answers. No joined demand, network provider, or overlapping sync runs.`,
       },
       owns: [
         'src/collection/index.ts#createCollection',
@@ -3414,33 +4839,36 @@ describe(`Ordered source request authority`, () => {
       ],
       histories: {
         arbitrary: retirementReceiverCase,
-        runs: 600,
+        runs: 1200,
         fixedSeeds: [20261029],
+        states: [...required],
+        measured: states.filter((state) => !required.has(state)),
+        constructed,
+        bases: 20,
       },
       model: (history, observations) =>
         recordedComparison(history, observations),
-      driver: async (history, observe) =>
-        observeComparison(history, observe, async () => {
+      driver: async (scenario, observe) => {
+        const entered = new Set<State>()
+        await observeComparison(scenario, observe, async () => {
           executed++
-          const entered = new Set<State>()
-          const enter = (state: State) => {
-            if (!counts.has(state))
-              throw new Error(`Undeclared loader state: ${state}`)
+          await checkRetirementReceiver(scenario, (cut) => {
+            const state: State =
+              cut === `release` ||
+              cut === `held-answer` ||
+              cut === `failed-after-writes` ||
+              cut === `superseded-answer` ||
+              cut === `held-replay`
+                ? `${scenario.kind}-${cut}`
+                : cut
             if (!entered.has(state)) {
               entered.add(state)
               counts.set(state, counts.get(state)! + 1)
             }
-          }
-          const scenario = history
-
-          await checkRetirementReceiver(scenario, (cut) =>
-            enter(
-              cut === `release` || cut === `held-answer`
-                ? `${scenario.kind}-${cut}`
-                : cut,
-            ),
-          )
-        }),
+          })
+        })
+        for (const state of entered) observe(`reach`, state)
+      },
       check: (_history, _observations, verdict) => verdict,
     })
   })
@@ -3448,7 +4876,7 @@ describe(`Ordered source request authority`, () => {
   // Fixed histories force a held answer in each real consumer. They use the
   // same model and comparison as the generated receiving campaign, and keep
   // mutant failure independent for the two publication paths.
-  it.each([
+  const heldReceiverCases = [
     [`collection`, `move`],
     [`collection-window`, `move`],
     [`effect`, `move`],
@@ -3457,74 +4885,421 @@ describe(`Ordered source request authority`, () => {
     [`collection`, `delete-tie`],
     [`collection`, `evict`],
     [`collection`, `evict-tie`],
-  ] as const)(
-    `receives retirement invalidation in a held %s replay (unload: %s)`,
-    async (kind, unloadChange) => {
-      oracleRoute(`case`)
-      await checkRetirementReceiver(
-        {
-          indexed: false,
-          limit:
-            unloadChange === `delete` || unloadChange === `delete-tie` ? 2 : 1,
-          synchronous: false,
-          offset: 0,
-          holdReplacement: true,
-          kind,
-          unloadChange,
-          boundaryTie:
-            unloadChange === `delete-tie`
-              ? `before`
-              : unloadChange === `delete-boundary` ||
-                  unloadChange === `evict-tie`
-                ? `after`
-                : `none`,
-        },
-        () => {},
-      )
+    [`collection`, `truncate`],
+    [`effect`, `truncate`],
+  ] as const
+  // The scenario of one held receiving case, as the old fixed test built it.
+  const heldReceiverScenario = ([
+    kind,
+    unloadChange,
+  ]: (typeof heldReceiverCases)[number]): RetirementReceiverCase => ({
+    indexed: false,
+    limit: unloadChange === `delete` || unloadChange === `delete-tie` ? 2 : 1,
+    synchronous: false,
+    offset: 0,
+    holdReplacement: true,
+    replacementOutcome: `success`,
+    kind,
+    unloadChange,
+    boundaryTie:
+      unloadChange === `delete-tie`
+        ? `before`
+        : unloadChange === `delete-boundary` || unloadChange === `evict-tie`
+          ? `after`
+          : `none`,
+  })
+  oracleProperty({
+    id: `ordered-loader.retirement-receiver-fixed`,
+    law: {
+      statement: `repairs retirement invalidation through a real subscription`,
+      authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
+      limits: `One held replacement answer in each real consumer and unload change, through the generated receiving campaign's checkRetirementReceiver.`,
     },
-  )
+    owns: [
+      'src/collection/index.ts#createCollection',
+      'src/indexes/btree-index.ts',
+      'src/query/effect.ts#createEffect',
+      'src/query/live-query-collection.ts#createLiveQueryCollection',
+      'src/query/live/ordered-source-loader.ts',
+    ],
+    histories: heldReceiverCases,
+    label: ([kind, unloadChange]) =>
+      `receives retirement invalidation in a held ${kind} replay (unload: ${unloadChange})`,
+    resolve: (cell) => ({ scenario: heldReceiverScenario(cell) }),
+    model: (plan, observations) => recordedComparison(plan, observations),
+    driver: (plan, observe) =>
+      observeComparison(plan, observe, () =>
+        checkRetirementReceiver(plan.scenario, () => {}),
+      ),
+    check: (_plan, _observations, verdict) => verdict,
+  })
 
-  // A start before the invalidation, or after public replacement, cannot
-  // discharge the debt. These adversarial observations calibrate the same
-  // relation used by both consumers and the request ledger.
-  it.each([`before-invalidation`, `after-publication`] as const)(
-    `rejects a retirement start observed %s`,
-    (fault) => {
-      oracleRoute(`calibration`)
-      const startedAt = fault === `before-invalidation` ? 1 : 4
-      expect(() => checkRetirementProgress(2, [startedAt], 4)).toThrow(
-        `retirement invalidation`,
-      )
-    },
+  // Either a retained covering demand replays or a new covering demand
+  // replaces the released one. Only one whole-source read is necessary in
+  // either case. Replay recovers the source. The earlier failed window
+  // still retains its public result until an explicit move, whose rows
+  // come from sorting complete provider truth.
+  const fullSourceRetryReplayHistories: Array<FullSourceRetryReplayHistory> = (
+    [2, 3] as const
+  ).flatMap((width) =>
+    ([`superseded finite demand`, `failed full-source demand`] as const).map(
+      (truncateOn) => ({
+        width,
+        truncateOn,
+        initial: Array.from({ length: 8 }, (_, i) => ({
+          id: i + 1,
+          rank: i + 1,
+        })),
+        replacement: Array.from({ length: 8 }, (_, i) => ({
+          id: i + 21,
+          rank: i + 1,
+        })),
+      }),
+    ),
   )
+  oracleProperty({
+    id: `ordered-loader.full-source-retry-replay`,
+    law: {
+      statement: `A retry-triggered replay takes over a retained covering demand without reading the full source twice. A later explicit window move keeps the recovered source lease and publishes its requested window.`,
+      authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Replay participants and failure.`,
+      limits: `An on-demand unindexed ordered Collection, one retry, one truncate, and held provider answers.`,
+    },
+    owns: [
+      `src/query/live/ordered-source-loader.ts`,
+      `src/query/live/collection-subscriber.ts`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+    ],
+    histories: {
+      enumerated: fullSourceRetryReplayHistories,
+      states: [
+        `truncate on superseded finite demand`,
+        `truncate on failed full-source demand`,
+      ],
+    },
+    label: ({ truncateOn, width }) =>
+      `window width ${width}, truncate on ${truncateOn}`,
+    model: ({ initial, replacement, truncateOn, width }) => {
+      const window = (rows: typeof initial, size: number) =>
+        [...rows]
+          .sort((left, right) => left.rank - right.rank)
+          .slice(0, size)
+          .map(({ id }) => id)
+      const prior = window(initial, 1)
+      return {
+        initial: prior,
+        growthFailedWithOriginal: true,
+        originalFullFailure: true,
+        retryUnloaded: truncateOn,
+        held: { rows: prior, publications: [], fullLoads: 1 },
+        settled: { rows: prior, publications: [], clearedFailure: true },
+        moved: window(replacement, width + 1),
+        loadsAfterReplay: 0,
+        releasedReplayFullDemands: 0,
+        boundedRepair: true,
+      }
+    },
+    driver: async (history, observe) => {
+      const actual = await receiveFullSourceRetryReplay(history)
+      if (actual.retryUnloaded && actual.held.fullLoads > 0)
+        observe(`reach`, `truncate on ${actual.retryUnloaded}`)
+      observe(`retry replay`, actual)
+    },
+    check: (_history, observations, expected) => {
+      const actual = observations.find(
+        ({ checkpoint }) => checkpoint === `retry replay`,
+      )?.value
+      return isDeepStrictEqual(actual, expected)
+        ? { kind: `pass` }
+        : {
+            kind: `violation`,
+            checkpoint: `retry replay`,
+            difference: JSON.stringify({ actual, expected }),
+          }
+    },
+  })
 
   // Calibrate the shared no-leak judgment with a retained-lease observation.
   // The real release callbacks still run; only their recorded result changes
   // at comparison. This works for source and minified builds without reading
   // private members. The same history first proves the unmodified path agrees.
-  it(`rejects retained successful acquisition observations after a covering repair`, async () => {
-    oracleRoute(`calibration`)
-    const testCase: AuthorityCase = {
+  const retainedLeaseCase: AuthorityCase = {
+    ...ordinaryScenario,
+    indexed: true,
+    limit: 1,
+    settledFirst: true,
+    releaseFault: false,
+    syncRepair: false,
+    history: [{ type: `invalidate`, react: true }],
+  }
+  oracleProperty({
+    id: `ordered-loader.retained-lease`,
+    law: {
+      statement: `A covering repair leaves no successful acquisition held.`,
+      authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
+      limits: `One indexed history whose invalidation reaction issues a covering repair; its calibration changes only the recorded release result.`,
+    },
+    owns: [
+      'src/collection/index.ts#createCollection',
+      'src/indexes/btree-index.ts',
+      'src/query/effect.ts#createEffect',
+      'src/query/live-query-collection.ts#createLiveQueryCollection',
+      'src/query/live/ordered-source-loader.ts',
+    ],
+    histories: [
+      {
+        label: `rejects retained successful acquisition observations after a covering repair`,
+        testCase: retainedLeaseCase,
+      },
+    ],
+    label: ({ label }) => label,
+    resolve: (regression) => ({ regression }),
+    model: (plan, observations) => recordedComparison(plan, observations),
+    driver: (plan, observe) =>
+      observeComparison(plan, observe, () =>
+        checkAuthorityCase(plan.regression.testCase),
+      ),
+    check: (_plan, _observations, verdict) => verdict,
+    calibrations: [
+      {
+        name: `rejects retained successful acquisition observations after a covering repair`,
+        law: `retained successful acquisition`,
+        driver: (plan: { regression: AuthorityRegression }, observe) =>
+          observeComparison(plan, observe, async () => {
+            let substitutions = 0
+            try {
+              await checkAuthorityCase(
+                plan.regression.testCase,
+                undefined,
+                undefined,
+                (released) => {
+                  if (released) substitutions++
+                  return false
+                },
+              )
+            } catch (error) {
+              // Exactly the old matcher: a rejection whose message names the
+              // no-leak law, after at least one substituted release.
+              if (
+                substitutions > 0 &&
+                error instanceof Error &&
+                error.message.includes(`no leak`)
+              )
+                rejectAt(`retained successful acquisition`, error)
+              throw error
+            }
+            if (substitutions === 0)
+              throw new Error(`no release result was substituted`)
+          }),
+      },
+    ],
+  })
+
+  // An ordering invalidation replaces a joined-blocked repair continuation.
+  // While that replacement is held, an older finite acquisition fails. The
+  // failure is new debt, so its full-source read is owed at the replacement's
+  // successful settlement; it does not show that replacement was stale.
+  // A prior truncate and replay optionally retain the failing acquisition
+  // from an older issue generation; that failure still creates repair debt.
+  // Width, installed rows, offset and failure selection vary within the broad
+  // authority grammar. The suffix explores later work after that checkpoint.
+  const resumedRepairFailureCase = fc.record({
+    priorTruncate: fc.boolean(),
+    limit: fc.constantFrom(1 as const, 2 as const),
+    snapshotRows: fc.constantFrom(1 as const, 3 as const),
+    offset: fc.constantFrom(0 as const, 1 as const),
+    selectFailure: fc.boolean(),
+    suffix: fc.array(
+      fc.oneof(
+        authorityCommand,
+        // Keep the fixed hung suffix in the grammar's shrinkable inputs.
+        fc.record({ type: fc.constant(`hang` as const) }),
+      ),
+      { maxLength: 3 },
+    ),
+  })
+  const driveResumedRepairFailure = async (
+    history: AuthorityCase,
+    observe: (checkpoint: string, value: unknown) => void,
+  ) => {
+    const reached = new Set<string>()
+    await observeComparison(history, observe, () =>
+      checkAuthorityCase(history, (state) => reached.add(state)),
+    )
+    for (const state of reached) observe(`reach`, state)
+  }
+  oracleProperty({
+    id: `ordered-loader.resumed-repair-failure`,
+    law: {
+      statement: `A failure after a replacement repair starts requires full-source coverage without giving the replaced chain authority.`,
+      authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery: a superseded failure raises full-source repair debt and a running repair restarts as that read; an obsolete chain issues no further step.`,
+      limits: `One controlled unindexed loader, finite installed ranks, width 1/2, offset 0/1, one/three installed rows, and up to three generated later commands. This corrects request-ledger classification and establishes no new public receiving-path claim.`,
+    },
+    owns: ['src/query/live/ordered-source-loader.ts'],
+    histories: {
+      arbitrary: resumedRepairFailureCase,
+      runs: 100,
+      fixedSeeds: [792273022],
+      states: [
+        `resumed repair with newer failure`,
+        `resumed repair with older-generation failure`,
+      ],
+      fixed: [
+        {
+          name: `a superseded failure after the replacement prefix starts`,
+          history: {
+            priorTruncate: false,
+            limit: 1,
+            snapshotRows: 1,
+            offset: 0,
+            selectFailure: false,
+            suffix: [],
+          },
+        },
+        {
+          name: `an older-generation failure after the replacement prefix starts`,
+          history: {
+            priorTruncate: true,
+            limit: 1,
+            snapshotRows: 1,
+            offset: 0,
+            selectFailure: false,
+            suffix: [{ type: `hang` }],
+          },
+        },
+      ],
+      constructed: [
+        {
+          name: `a held replacement prefix then a superseded finite failure`,
+          enters: [`resumed repair with newer failure`],
+          build: (base) => ({ ...base, priorTruncate: false, suffix: [] }),
+        },
+        {
+          name: `a prior truncate replay then a later older-generation failure`,
+          enters: [
+            `resumed repair with newer failure`,
+            `resumed repair with older-generation failure`,
+          ],
+          build: (base) => ({ ...base, priorTruncate: true, suffix: [] }),
+        },
+      ],
+    },
+    resolve: ({
+      priorTruncate,
+      limit,
+      snapshotRows,
+      offset,
+      selectFailure,
+      suffix,
+    }): AuthorityCase => ({
       ...ordinaryScenario,
-      indexed: true,
-      limit: 1,
+      indexed: false,
       settledFirst: true,
       releaseFault: false,
       syncRepair: false,
-      history: [{ type: `invalidate`, react: true }],
-    }
-    await checkAuthorityCase(testCase)
-    let substitutions = 0
-    try {
-      await expect(
-        checkAuthorityCase(testCase, undefined, undefined, (released) => {
-          if (released) substitutions++
-          return false
-        }),
-      ).rejects.toThrow(`no leak`)
-    } finally {
-      expect(substitutions).toBeGreaterThan(0)
-    }
+      releaseInvalidates: false,
+      limit,
+      snapshotRows,
+      offset,
+      history: [
+        ...(priorTruncate
+          ? [{ type: `truncate` as const }, { type: `replaySucceeds` as const }]
+          : []),
+        { type: `invalidate`, react: true },
+        { type: `joinedBusy` },
+        { type: `settleNewest` },
+        { type: `settle`, pick: priorTruncate ? 2 : 3, ok: true },
+        { type: `settleNewest` },
+        // Each new prefix boundary needs its tie and a doubled prefix.
+        // Finish those answers before joined work leaves the refill deferred.
+        ...Array.from(
+          {
+            length:
+              2 *
+              Math.max(
+                0,
+                Math.ceil(Math.log2(snapshotRows / (limit + offset))),
+              ),
+          },
+          () => ({ type: `settleNewest` as const }),
+        ),
+        { type: `invalidate`, react: false },
+        { type: `joinedIdle` },
+        selectFailure
+          ? { type: `settle`, pick: 0, ok: false }
+          : { type: `failOldest` },
+        { type: `settleNewest` },
+        ...suffix,
+      ],
+    }),
+    model: (history, observations) => recordedComparison(history, observations),
+    driver: driveResumedRepairFailure,
+    check: (history, observations, verdict) => {
+      if (verdict.kind === `violation`) return verdict
+      const reached = (state: string) =>
+        observations.some(
+          ({ checkpoint, value }) => checkpoint === `reach` && value === state,
+        )
+      if (!reached(`resumed repair with newer failure`))
+        return {
+          kind: `violation`,
+          law: `resumed repair failure reach`,
+          checkpoint: `replacement repair settlement`,
+          difference: `No full-source handoff followed a failure after the resumed replacement began.`,
+        }
+      // The authored prelude retains the oldest acquisition across truncate.
+      // Its later failure must reach the older-generation handoff too; a
+      // production observation cannot decide whether this plan requires it.
+      if (
+        history.history[0]?.type === `truncate` &&
+        history.history[1]?.type === `replaySucceeds` &&
+        !reached(`resumed repair with older-generation failure`)
+      )
+        return {
+          kind: `violation`,
+          law: `older-generation repair failure reach`,
+          checkpoint: `replacement repair settlement`,
+          difference: `No full-source handoff followed an older-generation failure after the resumed replacement began.`,
+        }
+      return verdict
+    },
+    calibrations: [
+      {
+        name: `rejects a construction whose later failure was not delivered`,
+        history: {
+          constructed: `a held replacement prefix then a superseded finite failure`,
+        },
+        law: `resumed repair failure reach`,
+        difference: `No full-source handoff`,
+        driver: (history, observe) =>
+          driveResumedRepairFailure(
+            {
+              ...history,
+              history: history.history.filter(
+                (command) =>
+                  command.type !== `failOldest` &&
+                  !(command.type === `settle` && !command.ok),
+              ),
+            },
+            observe,
+          ),
+      },
+      {
+        name: `rejects missing older-generation reach while newer-failure reach remains`,
+        history: {
+          constructed: `a prior truncate replay then a later older-generation failure`,
+        },
+        law: `older-generation repair failure reach`,
+        difference: `No full-source handoff followed an older-generation failure`,
+        driver: (history, observe) =>
+          driveResumedRepairFailure(history, (checkpoint, value) => {
+            if (
+              checkpoint !== `reach` ||
+              value !== `resumed repair with older-generation failure`
+            )
+              observe(checkpoint, value)
+          }),
+      },
+    ],
   })
 
   describe(`holds, retires, and recovers requests under generated settlement orders`, () => {
@@ -3542,6 +5317,10 @@ describe(`Ordered source request authority`, () => {
       `retirement-with-retry-timer`,
       `retirement-with-later-chains`,
       `retirement-with-full-source-plan`,
+      // The ordering epoch moved while a repair continuation was owed: the
+      // premise of the no-obsolete-step law.
+      `continuation-before-epoch-move`,
+      `superseded failure followed by repair settlement`,
     ] as const
     type State = (typeof states)[number]
     let counts = new Map<State, number>()
@@ -3554,6 +5333,8 @@ describe(`Ordered source request authority`, () => {
     let releaseFaults = 0
     let syncRepairs = 0
     let invalidatingPages = 0
+    // Measured, not gated: graph passes in the stale self-release.
+    let unblockedReleasePasses = 0
     let later = {
       unexpressibleBoundaries: 0,
       joinedDeferrals: 0,
@@ -3574,6 +5355,7 @@ describe(`Ordered source request authority`, () => {
       startThrows: 0,
       startThrowsDuringFailure: 0,
       costChecks: 0,
+      costChecksAcrossTruncate: 0,
       hungRequests: 0,
       offsetWindows: 0,
     }
@@ -3589,6 +5371,7 @@ describe(`Ordered source request authority`, () => {
       releaseFaults = 0
       syncRepairs = 0
       invalidatingPages = 0
+      unblockedReleasePasses = 0
       later = {
         unexpressibleBoundaries: 0,
         joinedDeferrals: 0,
@@ -3609,18 +5392,19 @@ describe(`Ordered source request authority`, () => {
         startThrows: 0,
         startThrowsDuringFailure: 0,
         costChecks: 0,
+        costChecksAcrossTruncate: 0,
         hungRequests: 0,
         offsetWindows: 0,
       }
     })
     afterEach(({ task }) => {
       if (
-        (!task.name.startsWith(`fixed seed `) && task.name !== `random seed`) ||
+        !isGeneratedOracleCampaign(task.name) ||
         task.result?.state === `fail`
       )
         return
       process.stderr.write(
-        `${authorityProperty} ${task.name} ${JSON.stringify({ histories: executed, ...Object.fromEntries(counts) })}\n`,
+        `${authorityProperty} ${task.name} ${JSON.stringify({ histories: executed, ...Object.fromEntries(counts), unblockedReleasePasses, costChecksAcrossTruncate: later.costChecksAcrossTruncate })}\n`,
       )
       if (oracleReplayRequested()) return
       for (const state of states)
@@ -3653,7 +5437,7 @@ describe(`Ordered source request authority`, () => {
       law: {
         statement: `holds, retires, and recovers requests under generated settlement orders`,
         authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
-        limits: `The existing request-ledger and receiving grammars retain their bounded laws and observation checkpoints; no coverage expansion.`,
+        limits: `A controlled subscription records request authority through each step, including whether a covering read starts during repair settlement with no joined or replay hold.`,
       },
       owns: [
         'src/collection/index.ts#createCollection',
@@ -3666,13 +5450,15 @@ describe(`Ordered source request authority`, () => {
         arbitrary: authorityCaseArbitrary,
         runs: 10000,
         fixedSeeds: [20261016],
+        measured: [`superseded failure followed by repair settlement`],
       },
       model: (history, observations) =>
         recordedComparison(history, observations),
-      driver: async (history, observe) =>
-        observeComparison(history, observe, async () => {
+      driver: async (history, observe) => {
+        const coveringReadState = `superseded failure followed by repair settlement`
+        const entered = new Set<State>()
+        await observeComparison(history, observe, async () => {
           executed++
-          const entered = new Set<State>()
           const enter = (state: State) => {
             if (!counts.has(state))
               throw new Error(`Undeclared loader state: ${state}`)
@@ -3700,6 +5486,9 @@ describe(`Ordered source request authority`, () => {
             if (observation.retirementSuccessorChains > 1)
               enter(`retirement-with-later-chains`)
           }
+          if (observation.epochMovesWithContinuation > 0)
+            enter(`continuation-before-epoch-move`)
+          if (observation.coveringReadHandoffs > 0) enter(coveringReadState)
           if (observation.requestErrorChecks > 0) {
             enter(`current-request-error`)
             if (observation.releaseFaults > 0)
@@ -3714,10 +5503,13 @@ describe(`Ordered source request authority`, () => {
           releaseFaults += observation.releaseFaults
           syncRepairs += observation.syncRepairs
           invalidatingPages += observation.invalidatingPages
+          unblockedReleasePasses += observation.unblockedReleasePasses
           for (const key of Object.keys(later) as Array<keyof typeof later>) {
             later[key] += observation[key]
           }
-        }),
+        })
+        if (entered.has(coveringReadState)) observe(`reach`, coveringReadState)
+      },
       check: (_history, _observations, verdict) => verdict,
       timeout: 120_000,
     })
@@ -3871,7 +5663,7 @@ describe(`Ordered source request authority`, () => {
     })
     afterEach(({ task }) => {
       if (
-        (!task.name.startsWith(`fixed seed `) && task.name !== `random seed`) ||
+        !isGeneratedOracleCampaign(task.name) ||
         task.result?.state === `fail`
       )
         return

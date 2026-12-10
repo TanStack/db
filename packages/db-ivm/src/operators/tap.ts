@@ -14,12 +14,11 @@ export class TapOperator<T> extends LinearUnaryOperator<T, T> {
   #f: (data: MultiSet<T>) => void
 
   constructor(
-    id: number,
     inputA: DifferenceStreamReader<T>,
     output: DifferenceStreamWriter<T>,
     f: (data: MultiSet<T>) => void,
   ) {
-    super(id, inputA, output)
+    super(inputA, output)
     this.#f = f
   }
 

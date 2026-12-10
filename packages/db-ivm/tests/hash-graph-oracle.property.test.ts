@@ -6,7 +6,6 @@
  * carriers, collision freedom, and work bounds remain separate owners.
  */
 import fc from 'fast-check'
-import { declareOracle } from '../../db/tests/oracle-declaration.js'
 import {
   oracleProperty,
   pass,
@@ -23,6 +22,7 @@ import {
 import type {
   ConstructedHistory,
   Observation,
+  ReadonlyHistory,
   Verdict,
 } from '../../db/tests/oracle-property.js'
 import type { GraphHistory } from './hash-graph-shared-oracle'
@@ -106,7 +106,10 @@ function prefix(
 // e1fb504 associates only the initially seeded constructions with their state
 // claims. Record every fresh result, including generated and shrunk builds, so
 // the shared comparison enforces each builder's declared states independently.
-const constructionStates = new WeakMap<GraphHistory, ReadonlyArray<string>>()
+const constructionStates = new WeakMap<
+  ReadonlyHistory<GraphHistory>,
+  ReadonlyArray<string>
+>()
 
 function enforceConstructed(
   builders: Array<ConstructedHistory<GraphHistory>>,
@@ -149,12 +152,6 @@ function checkCampaign(
   }
   return pass
 }
-
-declareOracle({
-  model: [isAcyclic, expectedGraph, expectedCampaign],
-  check: [checkGraph, checkCampaign],
-  grammar: [graphArbitrary, historyArbitrary],
-})
 
 oracleProperty({
   id: `ivm.hash-graph`,

@@ -1,4 +1,8 @@
 import { registeredOracleProperties } from './oracle-config.js'
+import {
+  convertedOwners,
+  convertedProperties,
+} from './property-registry/index.js'
 
 /**
  * This manifest maps a replay name to the source file that can prove it ran.
@@ -14,6 +18,511 @@ import { registeredOracleProperties } from './oracle-config.js'
 const ownerGroups: ReadonlyArray<
   readonly [string, string, string] | readonly [string, string, string, string]
 > = [
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `provider-window-reentrancy`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `offset-admission-replay-pending-negative offset-admission-replay-pending-valid offset-admission-builder-negative offset-admission-builder-valid offset-admission-unstarted-negative offset-admission-unstarted-valid offset-admission-ready-negative offset-admission-ready-valid offset-admission-initial-pending-negative offset-admission-initial-pending-valid offset-admission-move-pending-negative offset-admission-move-pending-valid numeric-findOne numeric-builder numeric-ready numeric-unstarted numeric-scan numeric-authored-builder numeric-authored-findOne numeric-indexed numeric-controller numeric-raw-IR`,
+    `db/tests/query/limit-admission-oracle.ts`,
+  ],
+  [
+    `browser-db-sqlite-persistence/tests/host-quiescence-oracle.test.ts`,
+    `browser`,
+    `host-quiescence`,
+  ],
+  ...[
+    `query`,
+    `electric`,
+    `powersync`,
+    `trailbase`,
+    `convex`,
+    `supabase`,
+  ].flatMap((adapter) => [
+    [
+      `db-adapter-conformance/tests/persisted-demand-receiving-oracle.test.ts`,
+      `adapter.${adapter}.persisted-demand`,
+      `node-sqlite`,
+    ] as const,
+    [
+      `browser-db-sqlite-persistence/e2e/adapter-persisted-demand-oracle.browser.test.ts`,
+      `adapter.${adapter}.persisted-demand`,
+      `chromium-opfs`,
+    ] as const,
+  ]),
+  [
+    `db-adapter-conformance/tests/persisted-demand-peer-oracle.test.ts`,
+    `adapter.convex.persisted-demand-peer`,
+    `node-sqlite`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/adapter-persisted-demand-peer-oracle.browser.test.ts`,
+    `adapter.convex.persisted-demand-peer`,
+    `chromium-opfs`,
+  ],
+  [
+    `db-adapter-conformance/tests/persisted-demand-peer-oracle.test.ts`,
+    `adapter.supabase.persisted-demand-peer`,
+    `node-sqlite`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/adapter-persisted-demand-peer-oracle.browser.test.ts`,
+    `adapter.supabase.persisted-demand-peer`,
+    `chromium-opfs`,
+  ],
+  [
+    `electric-db-collection/tests/cross-adapter-receiving-oracle.browser.test.ts`,
+    `adapter-conformance.eager-live-source.electric`,
+    `chromium no-on-error.chromium`,
+  ],
+  [
+    `electric-db-collection/tests/cross-adapter-receiving-oracle.browser.test.ts`,
+    `electric.sdk-snapshot-delivery`,
+    `chromium`,
+  ],
+  [
+    `electric-db-collection/tests/electric-sdk-delivery-oracle.property.test.ts`,
+    `electric`,
+    `sdk-decoder-delivery`,
+  ],
+  [
+    `electric-db-collection/tests/cross-adapter-receiving-oracle.browser.test.ts`,
+    `electric.sdk-decoder-delivery`,
+    `chromium`,
+  ],
+  [
+    `rxdb-db-collection/tests/mutation-source-batch-oracle.property.test.ts`,
+    `adapter.rxdb`,
+    `mutation-source-batch`,
+  ],
+  [
+    `rxdb-db-collection/tests/mutation-source-batch-oracle.browser.test.ts`,
+    `adapter.rxdb.mutation-source-batch`,
+    `chromium`,
+  ],
+  [
+    `rxdb-db-collection/tests/persisted-initial-receipt-oracle.property.test.ts`,
+    `adapter.rxdb.persisted-initial-receipt`,
+    `controlled node-sqlite`,
+  ],
+  [
+    `rxdb-db-collection/tests/persisted-initial-receipt-oracle.browser.test.ts`,
+    `adapter.rxdb.persisted-initial-receipt`,
+    `chromium-opfs`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/native-powersync-hooks-oracle.browser.test.ts`,
+    `adapter.powersync.hook-lifecycle`,
+    `chromium`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/native-powersync-union-oracle.browser.test.ts`,
+    `adapter.powersync.demand-union`,
+    `chromium`,
+  ],
+  [
+    `powersync-db-collection/tests/demand-union-conformance-oracle.property.test.ts`,
+    `adapter.powersync`,
+    `demand-union`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
+    `adapter.powersync.batch-decode`,
+    `chromium mutations.chromium`,
+  ],
+  [
+    `electric-db-collection/tests/cross-adapter-receipt-oracle.property.test.ts`,
+    `adapter.electric.initial-receipt.applied`,
+    `controlled node-sqlite`,
+  ],
+  [
+    `electric-db-collection/tests/cross-adapter-receiving-oracle.browser.test.ts`,
+    `adapter.electric.initial-receipt.applied`,
+    `chromium`,
+  ],
+  [
+    `powersync-db-collection/tests/batch-decode-conformance-oracle.property.test.ts`,
+    `adapter.powersync`,
+    `batch-decode batch-decode.mutations`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-sdk-oracle.property.test.ts`,
+    `adapter-conformance.eager-live-source.neon-sdk`,
+    `ordered`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-receiving-oracle.browser.test.ts`,
+    `adapter-conformance.eager-live-source.neon-sdk`,
+    `ordered.chromium`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/trailbase-mutation-events-oracle.browser.test.ts`,
+    `trailbase.mutation-events.sdk`,
+    `chromium`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-receiving-oracle.browser.test.ts`,
+    `adapter-conformance.eager-live-source.neon-sdk`,
+    `chromium`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-receiving-oracle.browser.test.ts`,
+    `adapter.neon.eager-reload.sdk`,
+    `chromium`,
+  ],
+  [
+    `powersync-db-collection/tests/hook-lifecycle-conformance-oracle.property.test.ts`,
+    `adapter.powersync`,
+    `hook-lifecycle`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-sdk-oracle.property.test.ts`,
+    `adapter-conformance.eager-live-source`,
+    `neon-sdk`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-reload-oracle.property.test.ts`,
+    `adapter.neon.eager-reload`,
+    `sdk`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-initial-receipt-oracle.property.test.ts`,
+    `adapter.neon.initial-receipt-cleanup`,
+    `sdk`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-shared-client-oracle.property.test.ts`,
+    `adapter.neon.shared-client`,
+    `sdk`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-receiving-oracle.browser.test.ts`,
+    `adapter.neon.initial-receipt-cleanup.sdk`,
+    `chromium`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-receiving-oracle.browser.test.ts`,
+    `adapter.neon.shared-client.sdk`,
+    `chromium`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-idempotent-removal-oracle.property.test.ts`,
+    `adapter.neon.idempotent-removal`,
+    `sdk`,
+  ],
+  [
+    `db-adapter-conformance/tests/neon-receiving-oracle.browser.test.ts`,
+    `adapter.neon.idempotent-removal.sdk`,
+    `chromium`,
+  ],
+  [
+    `rxdb-db-collection/tests/eager-gate-conformance-oracle.property.test.ts`,
+    `adapter.rxdb`,
+    `eager-gate`,
+  ],
+  [
+    `rxdb-db-collection/tests/eager-gate-conformance-oracle.browser.test.ts`,
+    `adapter.rxdb.eager-gate`,
+    `chromium`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/native-powersync-initial-receipt-oracle.browser.test.ts`,
+    `adapter.powersync.initial-receipt-cleanup`,
+    `persisted-opfs`,
+  ],
+  [
+    `db/tests/local-storage-eager-reload-oracle.browser.test.ts`,
+    `local-storage.write-order`,
+    `chromium`,
+  ],
+  [
+    `convex-db-collection/tests/snapshot-oracle.property.test.ts`,
+    `convex.snapshot-projection`,
+    `javascript react wrapped`,
+  ],
+  [
+    `convex-db-collection/tests/lazy-persisted-acceptance-oracle.test.ts`,
+    `convex.lazy-persisted-acceptance`,
+    `node-sqlite`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/adapter-persisted-demand-acceptance-oracle.browser.test.ts`,
+    `convex.lazy-persisted-acceptance`,
+    `chromium-opfs`,
+  ],
+  [
+    `electric-db-collection/tests/cross-adapter-receipt-oracle.property.test.ts`,
+    `adapter.electric.initial-receipt`,
+    `controlled node-sqlite`,
+  ],
+  [
+    `electric-db-collection/tests/cross-adapter-receiving-oracle.browser.test.ts`,
+    `adapter.electric`,
+    `initial-receipt.chromium mutation-confirmation.chromium`,
+  ],
+  [
+    `electric-db-collection/tests/cross-adapter-mutation-oracle.property.test.ts`,
+    `adapter.electric`,
+    `mutation-confirmation`,
+  ],
+  [
+    `powersync-db-collection/tests/initial-receipt-conformance-oracle.property.test.ts`,
+    `adapter.powersync.initial-receipt-cleanup`,
+    `persisted-controlled persisted-node-sqlite`,
+  ],
+  [
+    `rxdb-db-collection/tests/initial-receipt-oracle.browser.test.ts`,
+    `adapter.rxdb.initial-receipt-cleanup`,
+    `chromium`,
+  ],
+  [
+    `rxdb-db-collection/tests/shared-client-oracle.browser.test.ts`,
+    `adapter.rxdb.shared-client`,
+    `chromium`,
+  ],
+  [
+    `electric-db-collection/tests/cross-adapter-reload-oracle.property.test.ts`,
+    `adapter.electric`,
+    `eager-reload`,
+  ],
+  [
+    `electric-db-collection/tests/cross-adapter-gate-oracle.property.test.ts`,
+    `adapter.electric`,
+    `eager-gate-failure`,
+  ],
+  [
+    `electric-db-collection/tests/cross-adapter-receiving-oracle.browser.test.ts`,
+    `adapter.electric`,
+    `eager-reload.chromium eager-gate-failure.chromium`,
+  ],
+  [
+    `db/tests/local-storage-eager-reload-oracle.property.test.ts`,
+    `adapter.local-storage.eager-reload`,
+    `node`,
+  ],
+  [
+    `db/tests/local-storage-eager-reload-oracle.browser.test.ts`,
+    `adapter.local-storage.eager-reload`,
+    `chromium`,
+  ],
+  [
+    `rxdb-db-collection/tests/initial-receipt-oracle.property.test.ts`,
+    `adapter.rxdb`,
+    `initial-receipt-cleanup`,
+  ],
+  [
+    `rxdb-db-collection/tests/shared-client-oracle.property.test.ts`,
+    `adapter.rxdb`,
+    `shared-client`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/request-boundary-conformance-oracle.property.test.ts`,
+    `adapter.powersync-direct`,
+    `request-boundary`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/startup-ownership-oracle.property.test.ts`,
+    `adapter.powersync-direct`,
+    `construction`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-startup-ownership-oracle.browser.test.ts`,
+    `adapter.powersync-direct.construction`,
+    `chromium`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-request-boundary-oracle.browser.test.ts`,
+    `adapter.powersync-direct.request-boundary`,
+    `chromium`,
+  ],
+  [
+    `query-db-collection/tests/failing-queries-oracle.test.ts`,
+    `query-db`,
+    `select-failures select-failures.node-sqlite`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/query-cross-adapter-oracle.browser.test.ts`,
+    `adapter.query`,
+    `complete-result-reload.chromium initial-gate.chromium`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/query-cross-adapter-oracle.browser.test.ts`,
+    `query-db.select-failures`,
+    `chromium-opfs`,
+  ],
+  [
+    `db/tests/local-only-direct-write-oracle.test.ts`,
+    `local-only`,
+    `handler-confirmation`,
+  ],
+  [
+    `trailbase-db-collection/tests/mutation-events-sdk-oracle.property.test.ts`,
+    `trailbase.mutation-events`,
+    `sdk`,
+  ],
+  [
+    `trailbase-db-collection/tests/sdk-eager-reload-conformance-oracle.property.test.ts`,
+    `adapter.trailbase.eager-reload`,
+    `sdk`,
+  ],
+  [
+    `trailbase-db-collection/tests/sdk-eager-gate-conformance-oracle.property.test.ts`,
+    `adapter.trailbase.eager-gate`,
+    `sdk`,
+  ],
+  [
+    `trailbase-db-collection/tests/sdk-persisted-startup-conformance-oracle.property.test.ts`,
+    `adapter.trailbase.persisted-startup`,
+    `sdk`,
+  ],
+  [
+    `convex-db-collection/tests/eager-gate-conformance-oracle.property.test.ts`,
+    `adapter.convex.eager-gate`,
+    `javascript react wrapped`,
+  ],
+  [
+    `convex-db-collection/tests/initial-receipt-conformance-oracle.property.test.ts`,
+    `adapter.convex.initial-receipt`,
+    `javascript react wrapped`,
+  ],
+  [
+    `convex-db-collection/tests/eager-lifecycle-receiving-oracle.property.test.ts`,
+    `adapter.convex.eager-lifecycle`,
+    `javascript react wrapped`,
+  ],
+  [
+    `convex-db-collection/tests/eager-reload-conformance-oracle.property.test.ts`,
+    `adapter.convex.eager-reload`,
+    `javascript react wrapped`,
+  ],
+  [
+    `query-db-collection/tests/eager-reload-conformance-oracle.property.test.ts`,
+    `adapter.query`,
+    `complete-result-reload initial-gate`,
+  ],
+  [
+    `trailbase-db-collection/tests/sdk-eager-live-source-conformance-oracle.property.test.ts`,
+    `adapter-conformance.eager-live-source`,
+    `trailbase-sdk`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/persisted-demand-conformance-oracle.test.ts`,
+    `adapter.powersync-direct.persisted-demand`,
+    `node-sqlite`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-persisted-demand-oracle.browser.test.ts`,
+    `adapter.powersync-direct.persisted-demand`,
+    `chromium-opfs`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/cursor-persisted-demand-oracle.property.test.ts`,
+    `adapter.powersync-direct.persisted-cursor`,
+    `node-sqlite`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-cursor-persisted-demand-oracle.browser.test.ts`,
+    `adapter.powersync-direct.persisted-cursor`,
+    `chromium-opfs`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/shared-client-conformance-oracle.property.test.ts`,
+    `adapter.powersync-direct`,
+    `shared-client`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-shared-client-oracle.browser.test.ts`,
+    `adapter.powersync-direct.shared-client`,
+    `chromium`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/eager-reload-conformance-oracle.property.test.ts`,
+    `adapter.powersync-direct`,
+    `eager-reload eager-gate-failure`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-eager-oracle.browser.test.ts`,
+    `adapter.powersync-direct`,
+    `eager-reload.chromium eager-gate-failure.chromium`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/initial-receipt-oracle.property.test.ts`,
+    `adapter.powersync-direct`,
+    `initial-receipt-cleanup`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/persisted-initial-receipt-oracle.property.test.ts`,
+    `adapter.powersync-direct.initial-receipt-cleanup`,
+    `persisted-controlled persisted-node-sqlite`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-persisted-receipt-oracle.browser.test.ts`,
+    `adapter.powersync-direct.initial-receipt-cleanup`,
+    `chromium-opfs`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/on-demand-streams-conformance-oracle.property.test.ts`,
+    `adapter.powersync-direct`,
+    `on-demand-streams`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-subsets-oracle.browser.test.ts`,
+    `adapter.powersync-direct.on-demand-streams`,
+    `chromium`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/on-demand-streams-persisted-conformance-oracle.property.test.ts`,
+    `adapter.powersync-direct.on-demand-streams`,
+    `persisted-controlled persisted-node-sqlite`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-persisted-subsets-oracle.browser.test.ts`,
+    `adapter.powersync-direct.on-demand-streams`,
+    `persisted-chromium-opfs`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/persisted-startup-conformance-oracle.property.test.ts`,
+    `adapter.powersync-direct`,
+    `persisted-startup`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-startup-oracle.browser.test.ts`,
+    `adapter.powersync-direct.persisted-startup`,
+    `chromium-opfs`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/decode-refusal-oracle.property.test.ts`,
+    `adapter-conformance.decode-refusal`,
+    `powersync-direct`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-decode-oracle.browser.test.ts`,
+    `adapter-conformance.decode-refusal.powersync-direct`,
+    `chromium`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/mutation-confirmation-oracle.property.test.ts`,
+    `powersync-direct`,
+    `mutation-confirmation`,
+  ],
+  [
+    `powersync-direct-db-collection/tests/mutation-confirmation-cancellation-oracle.property.test.ts`,
+    `powersync-direct`,
+    `mutation-confirmation-cancellation`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-mutation-oracle.browser.test.ts`,
+    `powersync-direct`,
+    `mutation-confirmation.chromium mutation-confirmation-cancellation.chromium`,
+  ],
+  [
+    `db/tests/oracle-campaign-units.test.ts`,
+    `oracle-campaign-units`,
+    `contract`,
+  ],
   [
     `query-db-collection/tests/documented-mutations-oracle.test.ts`,
     `documented-mutations`,
@@ -55,6 +564,11 @@ const ownerGroups: ReadonlyArray<
     `rxdb-db-collection/tests/persisted-baseline-lifecycle-oracle.test.ts`,
     `adapter-conformance.persisted-baseline-lifecycle.rxdb`,
     `controlled node-sqlite`,
+  ],
+  [
+    `db-adapter-conformance/tests/persisted-baseline-checkpoint-oracle.test.ts`,
+    `adapter-conformance.persisted-baseline-lifecycle`,
+    `checkpoint`,
   ],
   [
     `powersync-db-collection/tests/persisted-baseline-lifecycle-oracle.test.ts`,
@@ -114,6 +628,16 @@ const ownerGroups: ReadonlyArray<
     `chromium`,
   ],
   [
+    `electron-db-sqlite-persistence/tests/reload-sql-recording-oracle.test.ts`,
+    `sqlite-reload.electron`,
+    `sql-recording`,
+  ],
+  [
+    `browser-db-sqlite-persistence/tests/native-browser-context-oracle.test.ts`,
+    `adapter-browser`,
+    `native-context`,
+  ],
+  [
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
     `persistence`,
     `crossed-leadership-index`,
@@ -138,7 +662,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sqlite-boolean-arity-oracle.test.ts`,
     `sqlite-persistence`,
-    `boolean-arity-fixed`,
+    `boolean-arity-fixed cold-received-predicate`,
   ],
   [
     `browser-db-sqlite-persistence/tests/opfs-page-lifecycle-oracle.test.ts`,
@@ -199,6 +723,16 @@ const ownerGroups: ReadonlyArray<
     `solid-db/tests/row-materialization-oracle.test.tsx`,
     `solid`,
     `row-materialization native-parent-materialization descriptor-visibility live-getters shared-graph-calibration shared-graphs callable-fields reserved-fields array-methods`,
+  ],
+  [
+    `svelte-db/tests/result-consumer-history-oracle.svelte.test.ts`,
+    `svelte.result-consumer-history.list`,
+    `callback getter config collection client`,
+  ],
+  [
+    `svelte-db/tests/result-consumer-history-oracle.svelte.test.ts`,
+    `svelte.result-consumer-history.single`,
+    `callback getter config collection client`,
   ],
   [
     `svelte-db/tests/cache-options-oracle.svelte.test.ts`,
@@ -274,6 +808,11 @@ const ownerGroups: ReadonlyArray<
     `convex-db-collection/tests/lazy-paging-oracle.property.test.ts`,
     `convex`,
     `lazy-values lazy-work lazy-publication lazy-lifecycle lazy-receipt`,
+  ],
+  [
+    `convex-db-collection/tests/lazy-paging-baseline-oracle.property.test.ts`,
+    `convex`,
+    `lazy-baseline lazy-deferred-baseline lazy-retained-omission lazy-late-baseline lazy-support-baseline`,
   ],
   [
     `convex-db-collection/tests/lazy-paging-receipt-oracle.property.test.ts`,
@@ -502,6 +1041,11 @@ const ownerGroups: ReadonlyArray<
   ],
   [`../scripts/lint-scope-oracle.property.test.js`, `scripts`, `lint-scope`],
   [
+    `../scripts/package-names-oracle.property.test.js`,
+    `scripts`,
+    `package-names`,
+  ],
+  [
     `../scripts/publish-history-oracle.property.test.js`,
     `scripts`,
     `publish-command`,
@@ -624,6 +1168,51 @@ const ownerGroups: ReadonlyArray<
     `source-fifo-order abort-graph owner-isolation open-transaction-boundary`,
   ],
   [
+    `db-sqlite-persistence-core/tests/persisted-source-fifo-sqlite-oracle.test.ts`,
+    `sqlite-persistence.source-fifo-order`,
+    `node-sqlite`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
+    `sqlite-persistence.source-publication`,
+    `recording`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/persisted-source-fifo-sqlite-oracle.test.ts`,
+    `sqlite-persistence.source-publication`,
+    `node-sqlite`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/persisted-source-fifo-oracle.browser.test.ts`,
+    `sqlite-persistence.source-publication`,
+    `chromium-opfs`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
+    `sqlite-persistence.source-claim-boundary`,
+    `recording`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/persisted-source-fifo-sqlite-oracle.test.ts`,
+    `sqlite-persistence.source-claim-boundary`,
+    `node-sqlite`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/persisted-source-fifo-oracle.browser.test.ts`,
+    `sqlite-persistence.source-claim-boundary`,
+    `chromium-opfs`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/persisted-source-fifo-oracle.browser.test.ts`,
+    `sqlite-persistence.source-fifo-order`,
+    `chromium-opfs`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/resume-row-projection-oracle.browser.test.ts`,
+    `sqlite-resume.row-projection`,
+    `chromium-opfs`,
+  ],
+  [
     `db/tests/optimistic-transaction-oracle.property.test.ts`,
     `collection-state`,
     `mixed-transaction same-key`,
@@ -661,12 +1250,12 @@ const ownerGroups: ReadonlyArray<
   [
     `query-db-collection/tests/ownership-lifecycle.oracle.test.ts`,
     `query-db.ownership`,
-    `reacquisition published-owners direct-lifetime direct-order overlap`,
+    `reacquisition startup-retirement cold-startup-retirement published-owners direct-lifetime direct-order overlap`,
   ],
   [
     `query-db-collection/tests/ownership-settlement.oracle.test.ts`,
     `query-db.ownership`,
-    `application-failure handler-failure empty-result reentrant-receipt invalid-result deferred-result deferred-cleanup recovered-result eager-recovery retained-invalid overlapping-deferral independent-result`,
+    `application-failure cold-refetch sync-start-refusal handler-failure empty-result reentrant-receipt invalid-result deferred-result deferred-cleanup recovered-result eager-recovery retained-invalid overlapping-deferral independent-result`,
   ],
   [
     `query-db-collection/tests/ownership-bottom.oracle.test.ts`,
@@ -878,7 +1467,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/ordered-work-oracle.property.test.ts`,
     `ordered-work`,
-    `consumer-parity eager-indexed-window eager-joined-window eager-joined-gap eager-full-join eager-held-load eager-proven-report eager-unindexed-refetch`,
+    `consumer-parity joined-replay-refill eager-indexed-window eager-joined-window eager-joined-gap eager-full-join eager-held-load eager-proven-report eager-unindexed-refetch`,
   ],
   [
     `db/tests/query/load-subset-replay-refinement-oracle.test.ts`,
@@ -953,7 +1542,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/ordered-source-loader-state-oracle.test.ts`,
     `ordered-loader`,
-    `request-authority unproven-report replay-continuation retirement-invalidation retirement-receiver`,
+    `request-authority resumed-repair-failure unproven-report replay-continuation replay-settlement replay-retirement retirement-invalidation retirement-receiver`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-core-adapter-cli-runtime.test.ts`,
@@ -987,6 +1576,11 @@ const ownerGroups: ReadonlyArray<
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
     `persistence`,
     `generation-notice`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
+    `persistence`,
+    `validation-seed-authority retired-validation-seed-authority`,
   ],
   [
     `db-sqlite-persistence-core/tests/persisted-optimistic-history-oracle.property.test.ts`,
@@ -1078,6 +1672,7 @@ const ownerGroups: ReadonlyArray<
     `db/tests/local-storage-write-order-oracle.test.ts`,
     `local-storage`,
     `write-order`,
+    `db/tests/local-storage-write-order-oracle.ts`,
   ],
   [
     `db/tests/query/bucket-facade-rollback-oracle.property.test.ts`,
@@ -1147,7 +1742,7 @@ const ownerGroups: ReadonlyArray<
   ],
   [`db/tests/proxy-oracle.test.ts`, `proxy`, `callback-history`],
   [
-    `db/e2e/indexed-db/cross-tab-oracle.spec.ts`,
+    `db/e2e/indexed-db/cross-tab-witness.spec.ts`,
     `indexeddb`,
     `browser-native-history`,
   ],
@@ -1170,7 +1765,17 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/hash-identity-oracle.property.test.ts`,
     `ivm`,
-    `hash-identity hash-identity-cycles`,
+    `hash-identity hash-identity-shared hash-caps hash-dense-array-sorts hash-reference-leaves`,
+  ],
+  [
+    `db-ivm/tests/hash-identity-cycles-oracle.property.test.ts`,
+    `ivm`,
+    `hash-identity-cycles`,
+  ],
+  [
+    `db-ivm/tests/hash-identity-hidden-oracle.property.test.ts`,
+    `ivm`,
+    `hash-identity-hidden`,
   ],
   [
     `db-ivm/tests/multiset-consolidate-oracle.property.test.ts`,
@@ -1180,7 +1785,7 @@ const ownerGroups: ReadonlyArray<
   [
     `electric-db-collection/tests/electric-oracle.property.test.ts`,
     `electric`,
-    `adapter-failure-policy design-convergence durable-prefix initial-tagged-move-outs invalid-resume-partition metadata-merge-complete-state process-grammar source-ledger-calibration publication-before-persistence queued-presence-order resume-metadata-merge retry-decision subset-request-row-validity synthetic-batch-partition valid-batch-partition`,
+    `adapter-failure-policy design-convergence durable-prefix initial-tagged-move-outs invalid-resume-partition metadata-merge-complete-state process-grammar source-ledger-calibration publication-before-persistence queued-presence-order resume-metadata-merge retry-decision retry-renewed-hold subset-request-row-validity synthetic-batch-partition valid-batch-partition`,
   ],
   [
     `electric-db-collection/tests/pg-serializer-oracle.property.test.ts`,
@@ -1195,7 +1800,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/index-refinement-oracle.property.test.ts`,
     `ivm`,
-    `index-refinement`,
+    `index-refinement index-bucket-promotion index-update-work index-atomic-promotion index-hash-collision index-deep-cached-values index-get-snapshot index-append-rejection`,
   ],
   [
     `offline-transactions/tests/KeyScheduler-oracle.property.test.ts`,
@@ -1326,9 +1931,14 @@ const ownerGroups: ReadonlyArray<
     `topk-batch-relations topk-batch-file-independent topk-batch-shared-subtrees topk-batch-unrelated-payloads topk-batch-long-cancellation`,
   ],
   [
+    `db-ivm/tests/operators/fractional-index-oracle.test.ts`,
+    `ivm`,
+    `fractional-key-bounds`,
+  ],
+  [
     `db-ivm/tests/operators/topk-support-window-oracle.test.ts`,
     `ivm`,
-    `topk-support-window topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy`,
+    `topk-hook-pending-support topk-comparator-row-admission topk-support-window topk-default-support topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy topk-small-flush-result-support topk-small-flush-native-return`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-boolean-arity-oracle.test.ts`,
@@ -1342,6 +1952,36 @@ const ownerGroups: ReadonlyArray<
     `settled-history`,
   ],
   [`db/tests/query/compiler/evaluators-oracle.test.ts`, `evaluators`, `like`],
+  [
+    `db/tests/db-client-hydration-authority-oracle.test.ts`,
+    `db-client-hydration`,
+    `held-metadata-authority queued-truncate-authority open-write-intent sync-write-admission`,
+  ],
+  [
+    `db/tests/collection-index-value-oracle.test.ts`,
+    `collection-index`,
+    `runtime-metadata cursor-capability`,
+  ],
+  [
+    `db/tests/query/subquery-user-value-oracle.test.ts`,
+    `subquery`,
+    `public-parent-routing include-payload-projection`,
+  ],
+  [
+    `query-db-collection/tests/reload-housekeeping-oracle.test.ts`,
+    `query-db.retention`,
+    `startup-expiry-race startup-scan-refusal`,
+  ],
+  [
+    `db/tests/query/ordered-runtime-startup-oracle.test.ts`,
+    `ordered-runtime`,
+    `startup initial-cut window-startup`,
+  ],
+  [
+    `db/tests/query/compiler/cold-public-ir-oracle.test.ts`,
+    `evaluators`,
+    `cold-public-ir`,
+  ],
   [
     `db/tests/sync-metadata-session-oracle.property.test.ts`,
     `sync-metadata-session`,
@@ -1358,22 +1998,27 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-persisted-oracle.test.ts`,
     `sync-metadata-session`,
-    `persisted-flat persisted-nested persisted-seeds persisted-conflicts persisted-cached persisted-nested-seeds persisted-reads persisted-reads-seeds persisted-peers persisted-peers-full persisted-peers-on-demand persisted-seed-reinsert-reload persisted-kept-metadata-durability persisted-queued-metadata-repair`,
+    `persisted-flat persisted-nested persisted-seeds persisted-conflicts persisted-cached persisted-nested-seeds persisted-reads persisted-reads-seeds persisted-peers persisted-peers-full persisted-peers-on-demand persisted-seed-reinsert-reload persisted-kept-metadata-durability persisted-queued-metadata-repair persisted-staged-dependency persisted-read-hold-durability persisted-observed-peer-metadata persisted-restart-seed-metadata persisted-retired-demand-held-rows`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability`,
+    `sqlite-seed-reinsert-reload sqlite-kept-metadata-durability sqlite-read-hold-durability sqlite-observed-peer-metadata sqlite-fresh-restore-before-repair sqlite-coordinator-inline-metadata`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-recovery-oracle.test.ts`,
     `sync-metadata-session`,
-    `sqlite-recovery-schedules`,
+    `sqlite-recovery-schedules sqlite-notice-across-restart sqlite-retirement-during-metadata-read sqlite-baseline-acceptance sqlite-reload-object-authority sqlite-named-gap-trigger sqlite-named-metadata-alongside-row-reload sqlite-ordered-peer-metadata`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-missing-row-oracle.test.ts`,
     `sync-metadata-session`,
     `persisted-missing-row-metadata sqlite-missing-row-metadata`,
+  ],
+  [
+    `db-sqlite-persistence-core/tests/sync-metadata-buffered-recovery-oracle.test.ts`,
+    `sync-metadata-session`,
+    `sqlite-buffered-source-after-silent-peer`,
   ],
   [
     `db-adapter-conformance/tests/reference-adapter-oracle.property.test.ts`,
@@ -1409,6 +2054,16 @@ const ownerGroups: ReadonlyArray<
     `powersync`,
   ],
   [
+    `powersync-direct-db-collection/tests/eager-live-source-conformance-oracle.property.test.ts`,
+    `adapter-conformance.eager-live-source`,
+    `powersync-direct`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/powersync-direct-eager-source-oracle.browser.test.ts`,
+    `adapter-conformance.eager-live-source.powersync-direct`,
+    `chromium`,
+  ],
+  [
     `electric-db-collection/tests/eager-live-source-conformance-oracle.property.test.ts`,
     `adapter-conformance.eager-live-source`,
     `electric electric.no-on-error`,
@@ -1418,6 +2073,7 @@ const ownerGroups: ReadonlyArray<
     `adapter-conformance.eager-live-source`,
     `convex convex.react convex.wrapped`,
   ],
+  ...convertedOwners,
 ]
 
 const owners = new Map<string, string>()
@@ -1452,6 +2108,101 @@ for (const law of [
 owners.set(
   `collection-lifecycle.gc-retention-boundaries`,
   `packages/db/tests/collection-gc-retention-oracle.property.test.ts`,
+)
+
+for (const property of [
+  `adapter.supabase.eager-reload`,
+  `adapter.supabase.eager-gate`,
+  `adapter.supabase.initial-receipt`,
+]) {
+  owners.set(
+    property,
+    `packages/supabase-db-collection/tests/eager-reload-oracle.property.test.ts`,
+  )
+}
+owners.set(
+  `adapter-conformance.eager-live-source.supabase`,
+  `packages/supabase-db-collection/tests/eager-live-source-oracle.property.test.ts`,
+)
+for (const property of [
+  `adapter-conformance.eager-live-source.supabase.chromium`,
+  `adapter.supabase.eager-reload.chromium`,
+  `adapter.supabase.eager-gate.chromium`,
+  `adapter.supabase.initial-receipt.chromium`,
+]) {
+  owners.set(
+    property,
+    `packages/supabase-db-collection/tests/eager-live-source-oracle.browser.test.ts`,
+  )
+}
+owners.set(
+  `supabase.query-once-aggregate`,
+  `packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts`,
+)
+owners.set(
+  `supabase.query-once-aggregate.controlled`,
+  `packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.query-once-aggregate.foreign-source`,
+  `packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.filtered-ordered-window.controlled`,
+  `packages/supabase-db-collection/tests/query-once-aggregate-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.filtered-ordered-window`,
+  `packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts`,
+)
+owners.set(
+  `supabase.realtime-filter-handoff.local-supabase`,
+  `packages/supabase-db-collection/e2e/realtime-filter-handoff-oracle.e2e.test.ts`,
+)
+
+owners.set(
+  `supabase.startup-ownership`,
+  `packages/supabase-db-collection/tests/persisted-startup-oracle.property.test.ts`,
+)
+
+owners.set(
+  `supabase.patch-concurrency`,
+  `packages/supabase-db-collection/tests/patch-concurrency-oracle.property.test.ts`,
+)
+
+owners.set(
+  `supabase.mutation-confirmation`,
+  `packages/supabase-db-collection/tests/mutation-confirmation-oracle.property.test.ts`,
+)
+
+owners.set(
+  `supabase.db-client-routing`,
+  `packages/supabase-db-collection/tests/db-client-routing-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.startup-resources`,
+  `packages/supabase-db-collection/tests/db-client-routing-oracle.property.test.ts`,
+)
+owners.set(
+  `query-db.startup-resources`,
+  `packages/query-db-collection/tests/ownership-lifecycle.oracle.test.ts`,
+)
+
+owners.set(
+  `supabase.query-client-ownership`,
+  `packages/supabase-db-collection/tests/query-client-ownership-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.realtime-filter-handoff`,
+  `packages/supabase-db-collection/tests/query-client-ownership-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.realtime-owner-replacement`,
+  `packages/supabase-db-collection/tests/query-client-ownership-oracle.property.test.ts`,
+)
+owners.set(
+  `supabase.realtime-receipt`,
+  `packages/supabase-db-collection/tests/realtime-receipt-oracle.property.test.ts`,
 )
 
 for (const property of registeredOracleProperties) {
@@ -1507,6 +2258,7 @@ export type OracleReplayManifestEntry = {
   cwd?: string
   command?: string
   testNamePattern?: string
+  /** UNIT applies to generated oracleProperty sources; use its printed value. */
   environment: ReadonlyArray<string>
 }
 
@@ -1830,9 +2582,31 @@ const replayTestNames = new Map([
   ],
   [`ivm.hash-identity`, `ivm\\.hash-identity > random seed`],
   [`ivm.hash-identity-cycles`, `ivm\\.hash-identity-cycles > random seed`],
+  [`ivm.hash-identity-hidden`, `ivm\\.hash-identity-hidden > random seed`],
+  [`ivm.hash-identity-shared`, `ivm\\.hash-identity-shared > random seed`],
+  [`ivm.hash-caps`, `ivm\\.hash-caps > random seed`],
+  [`ivm.hash-dense-array-sorts`, `ivm\\.hash-dense-array-sorts > random seed`],
+  [`ivm.hash-reference-leaves`, `ivm\\.hash-reference-leaves > random seed`],
   [`ivm.hash-value`, `ivm\\.hash-value > random seed`],
   [`ivm.incrementalization-law`, `ivm\\.incrementalization-law > random seed`],
+  [
+    `ivm.topk-comparator-row-admission`,
+    `ivm\\.topk-comparator-row-admission > random seed`,
+  ],
+  [
+    `ivm.topk-hook-pending-support`,
+    `ivm\\.topk-hook-pending-support > random seed`,
+  ],
+  [
+    `ivm.topk-small-flush-result-support`,
+    `ivm\\.topk-small-flush-result-support > random seed`,
+  ],
+  [
+    `ivm.topk-small-flush-native-return`,
+    `ivm\\.topk-small-flush-native-return > random seed`,
+  ],
   [`ivm.topk-support-window`, `ivm\\.topk-support-window > random seed`],
+  [`ivm.topk-default-support`, `ivm\\.topk-default-support > random seed`],
   [`ivm.topk-numeric-window`, `ivm\\.topk-numeric-window > random seed`],
   [
     `ivm.topk-negative-window-array`,
@@ -1871,6 +2645,16 @@ const replayTestNames = new Map([
     `ivm\\.topk-fractional-keyed-grouped > random seed`,
   ],
   [`ivm.index-refinement`, `ivm\\.index-refinement > random seed`],
+  [`ivm.index-bucket-promotion`, `ivm\\.index-bucket-promotion > random seed`],
+  [`ivm.index-update-work`, `ivm\\.index-update-work > random seed`],
+  [`ivm.index-atomic-promotion`, `ivm\\.index-atomic-promotion > random seed`],
+  [`ivm.index-hash-collision`, `ivm\\.index-hash-collision > random seed`],
+  [
+    `ivm.index-deep-cached-values`,
+    `ivm\\.index-deep-cached-values > random seed`,
+  ],
+  [`ivm.index-get-snapshot`, `ivm\\.index-get-snapshot > random seed`],
+  [`ivm.index-append-rejection`, `ivm\\.index-append-rejection > random seed`],
   [`ivm.murmur-stream`, `ivm\\.murmur-stream > random seed`],
   [`ivm.reduce-fast-path`, `ivm\\.reduce-fast-path > random seed`],
   [`group-result-key.groups`, `group-result-key\\.groups > random seed`],
@@ -1884,6 +2668,41 @@ const reseededProperties = new Set<string>()
 // Keep their literal registry names here; the owner groups still supply their
 // receiving files and any shared source module.
 const enumeratedProperties = new Set([
+  `adapter.supabase.persisted-demand-peer.node-sqlite`,
+  `adapter.supabase.persisted-demand-peer.chromium-opfs`,
+  `evaluators.cold-public-ir`,
+  `sqlite-persistence.cold-received-predicate`,
+  `query-db.ownership.sync-start-refusal`,
+  `ordered-runtime.startup`,
+  `ordered-runtime.initial-cut`,
+  `ordered-runtime.window-startup`,
+  `query-db.retention.startup-expiry-race`,
+  `query-db.retention.startup-scan-refusal`,
+  `subquery.public-parent-routing`,
+  `subquery.include-payload-projection`,
+  `collection-index.runtime-metadata`,
+  `collection-index.cursor-capability`,
+  `ivm.fractional-key-bounds`,
+  `adapter.convex.persisted-demand-peer.node-sqlite`,
+  `adapter.convex.persisted-demand-peer.chromium-opfs`,
+  ...[
+    `query`,
+    `electric`,
+    `powersync`,
+    `trailbase`,
+    `convex`,
+    `supabase`,
+  ].flatMap((adapter) => [
+    `adapter.${adapter}.persisted-demand.node-sqlite`,
+    `adapter.${adapter}.persisted-demand.chromium-opfs`,
+  ]),
+  `adapter.electric.mutation-confirmation`,
+  `adapter.electric.mutation-confirmation.chromium`,
+  `local-storage.write-order.chromium`,
+  `adapter.powersync-direct.persisted-startup.chromium-opfs`,
+  // Every property that the declareOracle removal added is an enumerated
+  // source: one test per history, and no random campaign.
+  ...convertedProperties,
   ...[`rxdb`, `powersync`].flatMap((adapter) =>
     [`controlled`, `node-sqlite`].map(
       (host) => `adapter.${adapter}.capability.${host}`,
@@ -1901,6 +2720,8 @@ const enumeratedProperties = new Set([
   `query-db.ownership.direct-order`,
   `query-db.ownership.overlap`,
   `query-db.ownership.application-failure`,
+  `query-db.ownership.cold-startup-retirement`,
+  `query-db.ownership.cold-refetch`,
   `query-db.ownership.handler-failure`,
   `query-db.ownership.empty-result`,
   `query-db.ownership.reentrant-receipt`,
@@ -2014,6 +2835,7 @@ const nativeSyncMetadataProperties = new Set(
     `persisted-seed-reinsert-reload`,
     `persisted-kept-metadata-durability`,
     `persisted-queued-metadata-repair`,
+    `persisted-staged-dependency`,
     `persisted-nested`,
     `persisted-seeds`,
     `persisted-cached`,
@@ -2028,6 +2850,62 @@ const nativeSyncMetadataProperties = new Set(
 )
 
 function directReplayTestName(property: string): string | undefined {
+  // An enumerated source registers one test per history and no random
+  // campaign, so its direct replay selects every test of the property, before
+  // any prefix rule below can name a campaign it does not have.
+  if (enumeratedProperties.has(property))
+    return `${property.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)} > `
+  if (
+    property.startsWith(`sqlite-persistence.source-publication.`) ||
+    property.startsWith(`sqlite-persistence.source-claim-boundary.`) ||
+    property === `sqlite-persistence.source-fifo-order.node-sqlite` ||
+    property === `sqlite-persistence.source-fifo-order.chromium-opfs` ||
+    property === `sqlite-resume.row-projection.chromium-opfs` ||
+    property.startsWith(`adapter.powersync-direct.`) ||
+    property.startsWith(`adapter.convex.eager-`) ||
+    property.startsWith(`adapter.convex.initial-receipt.`) ||
+    property.startsWith(`adapter.local-storage.eager-reload.`) ||
+    property.startsWith(`adapter.rxdb.initial-receipt-cleanup`) ||
+    property.startsWith(`adapter.rxdb.shared-client`) ||
+    property.startsWith(`adapter.rxdb.eager-gate`) ||
+    property.startsWith(`adapter.rxdb.persisted-initial-receipt.`) ||
+    property.startsWith(`adapter.rxdb.mutation-source-batch`) ||
+    property.startsWith(`adapter.powersync.initial-receipt-cleanup.`) ||
+    property.startsWith(`adapter.powersync.hook-lifecycle`) ||
+    property.startsWith(`adapter.powersync.demand-union`) ||
+    property.startsWith(`adapter.powersync.batch-decode`) ||
+    property.startsWith(`adapter.electric.initial-receipt.`) ||
+    property.startsWith(`adapter.electric.mutation-confirmation`) ||
+    property.startsWith(`electric.sdk-decoder-delivery`) ||
+    property === `electric.sdk-snapshot-delivery.chromium` ||
+    property === `adapter-conformance.eager-live-source.electric.chromium` ||
+    property ===
+      `adapter-conformance.eager-live-source.electric.no-on-error.chromium` ||
+    property.startsWith(`query-db.select-failures`) ||
+    property === `local-only.handler-confirmation` ||
+    property.startsWith(`convex.snapshot-projection.`) ||
+    property.startsWith(`convex.lazy-persisted-acceptance.`) ||
+    property.startsWith(`trailbase.mutation-events.sdk`) ||
+    property.startsWith(`adapter.electric.eager-`) ||
+    property.startsWith(`adapter.query.complete-result-reload`) ||
+    property.startsWith(`adapter.query.initial-gate`) ||
+    property.startsWith(`adapter.trailbase.eager-`) ||
+    property.startsWith(`adapter.neon.eager-reload.sdk`) ||
+    property.startsWith(`adapter.neon.initial-receipt-cleanup.sdk`) ||
+    property.startsWith(`adapter.neon.shared-client.sdk`) ||
+    property.startsWith(`adapter.neon.idempotent-removal.sdk`) ||
+    property.startsWith(`adapter-conformance.eager-live-source.neon-sdk`) ||
+    property === `adapter.trailbase.persisted-startup.sdk` ||
+    property === `adapter-conformance.eager-live-source.trailbase-sdk` ||
+    property.startsWith(`powersync-direct.`) ||
+    property.startsWith(
+      `adapter-conformance.decode-refusal.powersync-direct`,
+    ) ||
+    property === `adapter-conformance.eager-live-source.powersync-direct` ||
+    property ===
+      `adapter-conformance.eager-live-source.powersync-direct.chromium`
+  )
+    return `${property.replaceAll(`.`, `\\.`)} > random seed`
   if (nativeSyncMetadataProperties.has(property))
     return `${property.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)} > random seed`
   if (property.startsWith(`adapter-conformance.persisted-baseline-lifecycle.`))
@@ -2061,8 +2939,6 @@ function directReplayTestName(property: string): string | undefined {
     ].includes(property)
   )
     return `${property.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)} > random seed`
-  if (enumeratedProperties.has(property))
-    return `${property.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)} > `
   if (
     [
       `query.persisted-direct-ownership`,
@@ -2085,7 +2961,12 @@ function directReplayTestName(property: string): string | undefined {
     ].includes(property)
   )
     return `${property.replaceAll(`.`, `\\.`)}.*random seed`
-  if (property.startsWith(`pagination.limit-admission-`))
+  if (property.startsWith(`pagination.numeric-`))
+    return `${property.replaceAll(`.`, `\\.`)} > random seed`
+  if (
+    property.startsWith(`pagination.limit-admission-`) ||
+    property.startsWith(`pagination.offset-admission-`)
+  )
     return `${property.replaceAll(`.`, `\\.`)} > random seed`
   if (property.startsWith(`framework.`)) {
     switch (property.split(`.`).at(-1)) {
@@ -2101,6 +2982,7 @@ function directReplayTestName(property: string): string | undefined {
     }
   }
   if (
+    property.startsWith(`svelte.result-consumer-history.`) ||
     nativeReactProperties.has(property) ||
     property.startsWith(`react.ssr-effects-`)
   )
@@ -2137,6 +3019,111 @@ const outsideReplayConfigs = new Map([
  */
 const ownerReplayConfigs = new Map([
   [
+    `packages/rxdb-db-collection/tests/mutation-source-batch-oracle.browser.test.ts`,
+    `vitest.browser-oracles.config.ts`,
+  ],
+  [
+    `packages/rxdb-db-collection/tests/persisted-initial-receipt-oracle.browser.test.ts`,
+    `vitest.browser-oracles.config.ts`,
+  ],
+  [
+    `packages/db-adapter-conformance/tests/neon-receiving-oracle.browser.test.ts`,
+    `vitest.neon-browser.config.ts`,
+  ],
+  [
+    `packages/db-adapter-conformance/tests/neon-sdk-oracle.property.test.ts`,
+    `vitest.neon.config.ts`,
+  ],
+  [
+    `packages/db-adapter-conformance/tests/neon-reload-oracle.property.test.ts`,
+    `vitest.neon.config.ts`,
+  ],
+  [
+    `packages/db-adapter-conformance/tests/neon-initial-receipt-oracle.property.test.ts`,
+    `vitest.neon.config.ts`,
+  ],
+  [
+    `packages/db-adapter-conformance/tests/neon-shared-client-oracle.property.test.ts`,
+    `vitest.neon.config.ts`,
+  ],
+  [
+    `packages/db-adapter-conformance/tests/neon-idempotent-removal-oracle.property.test.ts`,
+    `vitest.neon.config.ts`,
+  ],
+  [
+    `packages/db/tests/local-storage-eager-reload-oracle.browser.test.ts`,
+    `vitest.local-stores.config.ts`,
+  ],
+  ...[
+    `native-powersync-hooks-oracle.browser.test.ts`,
+    `native-powersync-union-oracle.browser.test.ts`,
+    `adapter-persisted-demand-oracle.browser.test.ts`,
+    `adapter-persisted-demand-peer-oracle.browser.test.ts`,
+    `adapter-persisted-demand-acceptance-oracle.browser.test.ts`,
+    `persisted-source-fifo-oracle.browser.test.ts`,
+    `reload-class-oracle.browser.test.ts`,
+    `resume-row-projection-oracle.browser.test.ts`,
+    `native-powersync-batch-decode-oracle.browser.test.ts`,
+    `trailbase-mutation-events-oracle.browser.test.ts`,
+    `native-powersync-initial-receipt-oracle.browser.test.ts`,
+    `query-cross-adapter-oracle.browser.test.ts`,
+    `powersync-direct-shared-client-oracle.browser.test.ts`,
+    `powersync-direct-request-boundary-oracle.browser.test.ts`,
+    `powersync-direct-startup-ownership-oracle.browser.test.ts`,
+    `powersync-direct-eager-oracle.browser.test.ts`,
+    `powersync-direct-eager-source-oracle.browser.test.ts`,
+    `powersync-direct-persisted-receipt-oracle.browser.test.ts`,
+    `powersync-direct-subsets-oracle.browser.test.ts`,
+    `powersync-direct-persisted-subsets-oracle.browser.test.ts`,
+    `powersync-direct-startup-oracle.browser.test.ts`,
+    `powersync-direct-decode-oracle.browser.test.ts`,
+    `powersync-direct-mutation-oracle.browser.test.ts`,
+    `powersync-direct-persisted-demand-oracle.browser.test.ts`,
+    `powersync-direct-cursor-persisted-demand-oracle.browser.test.ts`,
+  ].map(
+    (file) =>
+      [
+        `packages/browser-db-sqlite-persistence/e2e/${file}`,
+        `vitest.adapter-oracles.config.ts`,
+      ] as const,
+  ),
+  [
+    `packages/electric-db-collection/tests/cross-adapter-receiving-oracle.browser.test.ts`,
+    `vitest.cross-adapter.config.ts`,
+  ],
+  [
+    `packages/rxdb-db-collection/tests/initial-receipt-oracle.browser.test.ts`,
+    `vitest.browser-oracles.config.ts`,
+  ],
+  [
+    `packages/rxdb-db-collection/tests/shared-client-oracle.browser.test.ts`,
+    `vitest.browser-oracles.config.ts`,
+  ],
+  [
+    `packages/rxdb-db-collection/tests/eager-gate-conformance-oracle.browser.test.ts`,
+    `vitest.browser-oracles.config.ts`,
+  ],
+  [
+    `packages/convex-db-collection/e2e/auth-app-oracle.test.ts`,
+    `vitest.e2e.config.ts`,
+  ],
+  [
+    `packages/convex-db-collection/e2e/public-pagination-oracle.test.ts`,
+    `vitest.e2e.config.ts`,
+  ],
+  [
+    `packages/convex-db-collection/e2e/lazy-paging-oracle.test.ts`,
+    `vitest.lazy.e2e.config.ts`,
+  ],
+  [
+    `packages/electric-db-collection/e2e/electric.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
+  ],
+  [
+    `packages/electron-db-sqlite-persistence/tests/reload-class-oracle.electron.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
+  ],
+  [
     `packages/browser-db-sqlite-persistence/e2e/query-scope-omission-oracle.browser.test.ts`,
     `vitest.adapter-oracles.config.ts`,
   ],
@@ -2163,6 +3150,22 @@ const ownerReplayConfigs = new Map([
   [
     `packages/browser-db-sqlite-persistence/tests/trailbase-eager-live-source-oracle.test.ts`,
     `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/browser-db-sqlite-persistence/tests/native-browser-context-oracle.test.ts`,
+    `vitest.adapter-oracles.config.ts`,
+  ],
+  [
+    `packages/supabase-db-collection/tests/eager-live-source-oracle.browser.test.ts`,
+    `vitest.browser-oracles.config.ts`,
+  ],
+  [
+    `packages/supabase-db-collection/e2e/query-once-aggregate-oracle.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
+  ],
+  [
+    `packages/supabase-db-collection/e2e/realtime-filter-handoff-oracle.e2e.test.ts`,
+    `vitest.e2e.config.ts`,
   ],
   [
     `packages/convex-db-collection/e2e/backend-oracle.test.ts`,
@@ -2241,7 +3244,7 @@ export const oracleReplayManifest: ReadonlyArray<OracleReplayManifestEntry> = [
           : status === `reseeded-campaign`
             ? `pnpm exec vitest run ${file.split(`/`).slice(2).join(`/`)}`
             : status === `enumerated-campaign`
-              ? `env -u TANSTACK_DB_ORACLE_SEED -u TANSTACK_DB_ORACLE_PATH -u TANSTACK_DB_ORACLE_PROPERTY pnpm exec vitest run ${config === undefined ? `` : `--config ${config} `}-t '${testNamePattern!.replaceAll(`'`, `'\\''`)}' ${outsidePackages ? file.split(`/`).pop() : file.split(`/`).slice(2).join(`/`)}`
+              ? `env -u TANSTACK_DB_ORACLE_SEED -u TANSTACK_DB_ORACLE_PATH -u TANSTACK_DB_ORACLE_PROPERTY -u TANSTACK_DB_ORACLE_UNIT pnpm exec vitest run ${config === undefined ? `` : `--config ${config} `}-t '${testNamePattern!.replaceAll(`'`, `'\\''`)}' ${outsidePackages ? file.split(`/`).pop() : file.split(`/`).slice(2).join(`/`)}`
               : outsidePackages
                 ? `node --import tsx ${`../`.repeat(cwd!.split(`/`).length)}packages/db/tests/oracle-replay.ts ${outsideConfig === undefined ? `` : `--config ${outsideConfig} `}${file.split(`/`).pop()}`
                 : `node --import tsx ${cwd === `packages/db` ? `tests` : `../db/tests`}/oracle-replay.ts ${ownerReplayConfigs.has(file) ? `--config ${ownerReplayConfigs.get(file)} ` : ``}${file.split(`/`).slice(2).join(`/`)}`,
@@ -2258,6 +3261,7 @@ export const oracleReplayManifest: ReadonlyArray<OracleReplayManifestEntry> = [
                 `TANSTACK_DB_ORACLE_SEED`,
                 `TANSTACK_DB_ORACLE_PATH`,
                 `TANSTACK_DB_ORACLE_PROPERTY`,
+                `TANSTACK_DB_ORACLE_UNIT`,
               ],
   }
 })

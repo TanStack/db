@@ -1,8 +1,8 @@
 // @vitest-environment node
 import { fc } from '@fast-check/vitest'
-import { expect } from 'vitest'
+import { expect, vi } from 'vitest'
 import { IR } from '@tanstack/db'
-import { oracleProperty } from '../../db/tests/oracle-property'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-config'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -12,6 +12,7 @@ import {
 import { SQLiteCorePersistenceAdapter } from '../src'
 import { CountingDriver } from './sqlite-boolean-arity-support'
 import type { Read } from './sqlite-boolean-arity-support'
+import type { TransportedLoadSubsetOptions } from '../src'
 
 /**
  * # Boolean arity at the SQLite persistence boundary
@@ -234,18 +235,19 @@ function canPush(model: Model): boolean {
   return model.children.every(canPush)
 }
 
-function toIR(model: Model): IR.BasicExpression {
+function toIR(model: Model, received = false): IR.BasicExpression {
+  const func = (name: string, args: Array<IR.BasicExpression>): IR.Func =>
+    received
+      ? ({ type: 'func', name, args } as IR.Func)
+      : new IR.Func(name, args)
   if (model.kind === 'atom') {
     const first = () =>
-      new IR.Func('eq', [new IR.PropRef(['id']), new IR.Value('row-1')])
+      func('eq', [new IR.PropRef(['id']), new IR.Value('row-1')])
     switch (model.atom) {
       case 'first':
         return first()
       case 'last':
-        return new IR.Func('eq', [
-          new IR.PropRef(['id']),
-          new IR.Value('row-20'),
-        ])
+        return func('eq', [new IR.PropRef(['id']), new IR.Value('row-20')])
       case 'true':
         return new IR.Value(true)
       case 'false':
@@ -259,63 +261,41 @@ function toIR(model: Model): IR.BasicExpression {
       case 'text-ref':
         return new IR.PropRef(['meta-field'])
       case 'unsupported-function':
-        return new IR.Func('caseWhen', [
+        return func('caseWhen', [
           first(),
           new IR.Value(true),
           new IR.Value(false),
         ])
       case 'unsupported-path':
-        return new IR.Func('eq', [
-          new IR.PropRef(['meta-field']),
-          new IR.Value('yes'),
-        ])
+        return func('eq', [new IR.PropRef(['meta-field']), new IR.Value('yes')])
       case 'in-empty':
-        return new IR.Func('in', [new IR.PropRef(['id']), new IR.Value([])])
+        return func('in', [new IR.PropRef(['id']), new IR.Value([])])
       case 'like-prefix':
-        return new IR.Func('like', [
-          new IR.PropRef(['id']),
-          new IR.Value('row-1%'),
-        ])
+        return func('like', [new IR.PropRef(['id']), new IR.Value('row-1%')])
       case 'ilike-unicode-exact':
-        return new IR.Func('ilike', [
-          new IR.PropRef(['name']),
-          new IR.Value('ä'),
-        ])
+        return func('ilike', [new IR.PropRef(['name']), new IR.Value('ä')])
       case 'ilike-unicode-prefix':
-        return new IR.Func('ilike', [
-          new IR.PropRef(['name']),
-          new IR.Value('ä%'),
-        ])
+        return func('ilike', [new IR.PropRef(['name']), new IR.Value('ä%')])
       case 'ilike-ascii-prefix':
-        return new IR.Func('ilike', [
-          new IR.PropRef(['name']),
-          new IR.Value('al%'),
-        ])
+        return func('ilike', [new IR.PropRef(['name']), new IR.Value('al%')])
       case 'gt-positive':
-        return new IR.Func('gt', [new IR.PropRef(['n']), new IR.Value(0)])
+        return func('gt', [new IR.PropRef(['n']), new IR.Value(0)])
       case 'eq-paired-surrogate':
-        return new IR.Func('eq', [new IR.PropRef(['name']), new IR.Value('😀')])
+        return func('eq', [new IR.PropRef(['name']), new IR.Value('😀')])
       case 'eq-lone-surrogate':
-        return new IR.Func('eq', [
-          new IR.PropRef(['name']),
-          new IR.Value('\uD800'),
-        ])
+        return func('eq', [new IR.PropRef(['name']), new IR.Value('\uD800')])
       case 'not-is-undefined':
-        return new IR.Func('not', [
-          new IR.Func('isUndefined', [new IR.PropRef(['x'])]),
-        ])
+        return func('not', [func('isUndefined', [new IR.PropRef(['x'])])])
       case 'not-is-null':
-        return new IR.Func('not', [
-          new IR.Func('isNull', [new IR.PropRef(['x'])]),
-        ])
+        return func('not', [func('isNull', [new IR.PropRef(['x'])])])
       case 'like-emoji-two':
-        return new IR.Func('like', [
-          new IR.PropRef(['name']),
-          new IR.Value('__'),
-        ])
+        return func('like', [new IR.PropRef(['name']), new IR.Value('__')])
     }
   }
-  return new IR.Func(model.kind, model.children.map(toIR))
+  return func(
+    model.kind,
+    model.children.map((child) => toIR(child, received)),
+  )
 }
 
 function matrix(): Array<Model> {
@@ -732,6 +712,124 @@ async function judgeBooleanHistory(history: Model | undefined) {
   if (failed) throw primary
   if (cleanupFailed) throw cleanupError
 }
+// A follower sends structural function nodes. Use a fresh module context
+// and the real SQLite receiver, with forced fallback and native candidates.
+const coldPredicateKinds = [
+  'gt-positive',
+  'unsupported-function',
+  'ilike-unicode-prefix',
+] as const
+const coldReceivers = ['sqlite', 'custom subset owner'] as const
+const coldReceiverHistories = coldReceivers.flatMap((receiver) =>
+  coldPredicateKinds.flatMap((kind) =>
+    [
+      atom(kind),
+      op('and', atom('true'), atom(kind)),
+      op('or', atom('first'), atom(kind)),
+    ].map((predicate, shape) => ({
+      receiver,
+      state: `${receiver} ${kind}`,
+      predicate,
+      shape,
+    })),
+  ),
+)
+
+oracleProperty({
+  id: 'sqlite-persistence.cold-received-predicate',
+  law: {
+    statement:
+      'SQLite subset reads apply the same predicate before any authoring constructor or builder runs on the receiver.',
+    authority: 'The SQLite subset loading and remote subset wire contracts.',
+    limits:
+      'Numeric comparison, conditional fallback and Unicode prefix fallback, alone and below AND or OR. Covers Node SQLite and a custom subset owner through the single-process coordinator transport projection.',
+  },
+  owns: ['src/sqlite-core-adapter.ts#loadSubset'],
+  histories: {
+    enumerated: coldReceiverHistories,
+    states: [...new Set(coldReceiverHistories.map(({ state }) => state))],
+  },
+  model: ({ predicate }) => expectedKeys(predicate),
+  async driver({ receiver, state, predicate }, observe) {
+    vi.resetModules()
+    const { SQLiteCorePersistenceAdapter: Adapter, SingleProcessCoordinator } =
+      await import('../src')
+    const where = JSON.parse(
+      JSON.stringify(toIR(predicate, true)),
+    ) as IR.BasicExpression
+    observe('reach', state)
+    if (receiver === 'custom subset owner') {
+      const { compileSingleRowExpression } = await import('@tanstack/db')
+      const coordinator = new SingleProcessCoordinator('cold-receiver')
+      let keys: Array<string> = []
+      const unregister = coordinator.registerRemoteSubsetOwner(
+        'cold-boolean-arity',
+        Object.assign(
+          (options: TransportedLoadSubsetOptions) => {
+            const matches = compileSingleRowExpression(
+              options.where as IR.BasicExpression,
+            )
+            keys = fixture
+              .filter((row) => matches(row) === true)
+              .map(({ id }) => id)
+              .sort()
+          },
+          { unloadSubset: () => {}, onError: () => {} },
+        ),
+      )
+      try {
+        await coordinator.requestEnsureRemoteSubset('cold-boolean-arity', {
+          where,
+        })
+        observe('loadSubset-return', keys)
+      } catch (error) {
+        observe('loadSubset-return', String(error))
+      } finally {
+        unregister()
+      }
+      return
+    }
+    const driver = new CountingDriver()
+    const adapter = new Adapter({ driver })
+    const target = {
+      kind: 'eager',
+      collectionId: 'cold-boolean-arity',
+    } as const
+    try {
+      await adapter.applyCommittedTx(target, {
+        txId: 'seed',
+        term: 1,
+        seq: 1,
+        rowVersion: 1,
+        mutations: fixture.map((row) => ({
+          type: 'insert',
+          key: row.id,
+          value: row,
+        })),
+      })
+      try {
+        const rows = await adapter.loadSubset(target, { where })
+        observe('loadSubset-return', rows.map((row) => String(row.key)).sort())
+      } catch (error) {
+        observe('loadSubset-return', String(error))
+      }
+    } finally {
+      driver.db.close()
+    }
+  },
+  check(_history, trace, expected) {
+    return (
+      differs(
+        'loadSubset-return',
+        'received SQLite predicate',
+        trace.find(({ checkpoint }) => checkpoint === 'loadSubset-return')
+          ?.value,
+        expected,
+      ) ?? pass
+    )
+  },
+})
+
 oracleProperty({
   id: `sqlite-persistence.boolean-arity`,
   law: {

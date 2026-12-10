@@ -23,7 +23,6 @@ import { vi } from 'vitest'
 import { createCollection, createLiveQueryCollection, eq } from '@tanstack/db'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { createStartupHost } from '../../db-adapter-conformance/tests/persisted-startup-host'
-import { declareOracle } from '../../db/tests/oracle-declaration'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { trailBaseCollectionOptions } from '../src/trailbase'
 import { observeHydrationLifecycle } from './lifecycle-hydration-driver'
@@ -164,6 +163,17 @@ async function observeLifecycle(
       [...expected.values()].sort((a, b) => a.id - b.id),
     )
   const recordTimers = () => {
+    // Quantify over allocations, including implementations that need no timer.
+    // Keep identity checks below for every timer that was actually allocated.
+    facts.equal(
+      `unreleased timers`,
+      intervals.mock.results.filter(
+        (timer) =>
+          timer.type === `return` &&
+          !cleared.mock.calls.some(([handle]) => handle === timer.value),
+      ).length,
+      0,
+    )
     for (const timer of intervals.mock.results) {
       if (timer.type === `return`)
         facts.calledWith('cleared', cleared, timer.value)
@@ -1850,8 +1860,8 @@ oracleProperty({
       corrupt: (trace) =>
         corruptFirstFact(
           trace,
-          (entry) => entry.checkpoint.endsWith(`:cleared`),
-          () => [],
+          (entry) => entry.checkpoint.endsWith(`:unreleased timers`),
+          () => 1,
         ),
     },
     ...([`DOMException`, `class instance`, `symbol`] as const).map((kind) => ({
@@ -2073,14 +2083,6 @@ oracleProperty({
           : undefined,
     },
   ],
-})
-
-// The reusable judgments own this production boundary. The framework handles
-// campaign registration; this declaration retains gap-report discovery.
-declareOracle({
-  check: [checkLawFacts],
-  model: [referenceFacts, expectedEarlyDemand],
-  grammar: [scenarioArb, pageHistoryArb],
 })
 
 /** The same cleanup law receives controlled and real Node SQLite hydration.

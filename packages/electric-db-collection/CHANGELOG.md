@@ -1,5 +1,19 @@
 # @tanstack/electric-db-collection
 
+## 1.0.0-rc.1.7
+
+### Patch Changes
+
+- Updated dependencies [[`caa134a`](https://github.com/TanStack/db/commit/caa134ab43aa9d0f39180654af4522bc1ee1233e), [`c54b6f3`](https://github.com/TanStack/db/commit/c54b6f30ba7af9b146cdbcc7797ffc7035124629), [`bc9de77`](https://github.com/TanStack/db/commit/bc9de77d60d3602f02dc5c1ace0520ab7784cd26), [`777ead8`](https://github.com/TanStack/db/commit/777ead8611e3329af54a4c451122e91344796e1e)]:
+  - @tanstack/db@1.0.0-rc.1.7
+
+## 1.0.0-rc.1.6
+
+### Patch Changes
+
+- Updated dependencies [[`55e8692`](https://github.com/TanStack/db/commit/55e8692a78c6ef4b6b58dff05c1e8cd2d5d7d260), [`83c8ebd`](https://github.com/TanStack/db/commit/83c8ebdf60d8a3bd5d2e2aa8c12870023691c634), [`01f7b32`](https://github.com/TanStack/db/commit/01f7b324cd6ff6445e986f5b765d28fd73e7f5ac)]:
+  - @tanstack/db@1.0.0-rc.1.6
+
 ## 1.0.0-rc.1.5
 
 ### Patch Changes

@@ -17,10 +17,9 @@
  * through real QueryClient and Collection paths. Persistence is controlled;
  * this file makes no native-host or arbitrary retry claim.
  */
-import { hashKey, isCancelledError } from '@tanstack/query-core'
+import { QueryObserver, hashKey, isCancelledError } from '@tanstack/query-core'
 import { createCollection } from '@tanstack/db'
 import { afterEach, vi } from 'vitest'
-import { declareOracle } from '../../db/tests/oracle-declaration.js'
 import {
   differs,
   oracleProperty,
@@ -28,9 +27,11 @@ import {
   violation,
 } from '../../db/tests/oracle-property.js'
 
+import { withOracleCleanup } from '../../db/tests/oracle-cleanup.js'
 import { createDeferred } from '../../db/src/deferred.js'
 import { queryCollectionOptions } from '../src/query.js'
 import { InvalidQueryResultError } from '../src/errors.js'
+import { createInMemorySyncMetadataApi } from './query-persistence-harness.js'
 import {
   advanceResultSettlementModel,
   createRefetchCallSettlementModel,
@@ -51,6 +52,7 @@ import {
   runCleanups,
   shared,
 } from './ownership-lifecycle-support.js'
+import type * as QuerySyncModule from '../src/query-sync.js'
 import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
 import type {
   ExplicitRefetchApplicationModel,
@@ -515,23 +517,6 @@ function invalidResultCheck(
     ) ?? pass
   )
 }
-declareOracle({
-  model: [
-    emptySettlementModel,
-    deferredSettlementModel,
-    cleanupSettlementModel,
-    recoveredSettlementModel,
-    eagerRecoveredSettlementModel,
-    retainedInvalidSettlementModel,
-    overlappingDeferralModel,
-    independentSettlementModel,
-    applicationFailureModel,
-    handlerFailureModel,
-    reentrantSettlementModel,
-    invalidResultModel,
-  ],
-  check: [checkCuts, invalidResultCheck],
-})
 oracleProperty({
   id: 'query-db.ownership.application-failure',
   law: {
@@ -1750,4 +1735,940 @@ oracleProperty({
   },
   check: (_h, trace, expected) =>
     checkCuts(trace, expected, 'public result settlement'),
+})
+
+/**
+ * A refetch during persisted eager startup owes the same application boundary
+ * as a refetch in an installed sync run. The first provider request can already
+ * be running. Expired retention delays the first request until the runtime
+ * is installed and maintenance releases the expired entry. Joining an
+ * existing request preserves it, and a later fetch
+ * can supersede its still-unapplied result. A mutation handler waits for the
+ * provider only, so it can finish while runtime delivery is held.
+ *
+ * Enumerate each schedule with memory persistence and native SQLite. Hold
+ * module delivery or the expiry scan while the provider and storage run
+ * normally. The model predicts provider work at the corresponding gate and
+ * rows at the contract's fetch or application boundary. The driver captures
+ * promise outcomes and base rows in the refetch settlement callback.
+ */
+const startupRefetchModes = [
+  'runtime refusal',
+  'manual',
+  'select refusal',
+  'join first fetch',
+  'superseded',
+  'cleanup',
+  'handler',
+] as const
+
+type StartupRefetchHistory = {
+  mode: (typeof startupRefetchModes)[number]
+  storage: 'fake' | 'sqlite'
+  throwOnError: boolean
+  retention?: 'expired' | 'live'
+  duringMaintenance?: true
+}
+
+const retentionRefetchReach = ({
+  mode,
+  storage,
+  retention,
+  duringMaintenance,
+}: StartupRefetchHistory) =>
+  `${storage} ${retention} retention ${mode} ${duringMaintenance ? 'during maintenance' : 'before import'}`
+
+function startupRefetchModel(history: StartupRefetchHistory) {
+  const { mode, throwOnError, retention, duringMaintenance } = history
+  if (mode === 'runtime refusal') {
+    return [
+      fact('reach', mode),
+      fact('retired bootstrap', { status: 'error', observers: 0, calls: 1 }),
+      fact('restart', { status: 'ready', rows: ['second'], calls: 2 }),
+    ]
+  }
+  const applied =
+    mode !== 'select refusal' && mode !== 'handler' && mode !== 'cleanup'
+  const result =
+    mode === 'select refusal'
+      ? {
+          outcome: throwOnError ? 'select error' : 'fulfilled',
+          ids: [],
+          selectionObserved: true,
+        }
+      : mode === 'cleanup'
+        ? {
+            outcome: throwOnError ? 'AbortError' : 'fulfilled',
+            ...(!throwOnError && { fetched: [{ id: 'first', value: 1 }] }),
+            ids: [],
+            beforeRuntime: !duringMaintenance,
+            ...(duringMaintenance ? { beforeMaintenance: true } : {}),
+          }
+        : {
+            outcome: 'fulfilled',
+            ids: applied ? [mode === 'superseded' ? 'second' : 'first'] : [],
+            ...(mode === 'handler'
+              ? { beforeRuntime: retention !== 'expired' }
+              : {}),
+          }
+  return [
+    ...(mode === 'join first fetch'
+      ? [fact('provider calls before refetch', 1)]
+      : []),
+    ...(retention
+      ? [
+          fact('reach', retentionRefetchReach(history)),
+          fact(
+            'provider calls at held startup',
+            retention === 'expired' ? 0 : 1,
+          ),
+        ]
+      : [fact('reach', mode)]),
+    ...(mode === 'superseded' ? [fact('superseded row publications', 0)] : []),
+    fact(
+      'settlements',
+      mode === 'superseded'
+        ? [{ outcome: 'AbortError', stalePublished: false }, result]
+        : [result],
+    ),
+    fact(
+      'provider calls',
+      mode === 'superseded'
+        ? 2
+        : mode === 'cleanup' && retention === 'expired'
+          ? 0
+          : 1,
+    ),
+    fact(
+      'final rows',
+      mode === 'select refusal' || mode === 'cleanup'
+        ? []
+        : [mode === 'superseded' ? 'second' : 'first'],
+    ),
+  ]
+}
+
+async function driveStartupRefetch(
+  history: StartupRefetchHistory,
+  observe: RecordFact,
+) {
+  const {
+    mode,
+    storage: kind,
+    throwOnError,
+    retention,
+    duringMaintenance,
+  } = history
+  vi.resetModules()
+  const { queryCollectionOptions: coldOptions } =
+    await import('../src/query.js')
+  const { createCollection: makeCollection } = await import('@tanstack/db')
+  const { createStorage } = await import('./persisted-direct-write-support.js')
+  const { persistedCollectionOptions } =
+    await import('../../db-sqlite-persistence-core/src/index.js')
+  const moduleRequested = createDeferred<void>()
+  const deliverModule = createDeferred<void>()
+  const runtimeError = new Error('runtime import failed')
+  const maintenanceStarted = createDeferred<void>()
+  const finishMaintenance = createDeferred<void>()
+  vi.doMock('../src/query-sync', async (importOriginal) => {
+    moduleRequested.resolve()
+    await deliverModule.promise
+    return importOriginal()
+  })
+
+  const first = [{ id: 'first', value: 1 }]
+  const second = [{ id: 'second', value: 2 }]
+  const firstReply = createDeferred<typeof first>()
+  const secondReply = createDeferred<typeof second>()
+  const queryClient = createQueryClient()
+  const queryKey = ['cold-refetch', mode]
+  const queryFn = vi
+    .fn<() => Promise<typeof first>>()
+    .mockReturnValueOnce(firstReply.promise)
+    .mockReturnValueOnce(secondReply.promise)
+  const selectError = new Error('select refused the first provider response')
+  const select = vi.fn((response: typeof first) => {
+    if (mode === 'select refusal') throw selectError
+    return response
+  })
+  const id = 'cold-refetch'
+  const storage = createStorage(kind, [], id)
+  const entered = createDeferred<void>()
+  const handlerResult = createDeferred<unknown>()
+  const options = coldOptions({
+    id,
+    queryClient,
+    queryKey,
+    queryFn,
+    enabled: mode === 'join first fetch' || mode === 'runtime refusal',
+    select,
+    getKey: (row) => row.id,
+    onInsert: async ({ collection }) => {
+      handlerResult.resolve(
+        await snapshot(collection.utils.refetch({ throwOnError })),
+      )
+    },
+  })
+  const collection = makeCollection(
+    persistedCollectionOptions({
+      ...options,
+      persistence: storage.persistence,
+      sync: {
+        ...options.sync,
+        sync(params) {
+          const persistence = params.metadata?.persistence
+          const configured = options.sync.sync(
+            duringMaintenance && params.metadata && persistence
+              ? {
+                  ...params,
+                  metadata: {
+                    ...params.metadata,
+                    persistence: {
+                      ...persistence,
+                      async scanPersistedRows() {
+                        const rows = await persistence.scanPersistedRows()
+                        maintenanceStarted.resolve()
+                        await finishMaintenance.promise
+                        return rows
+                      },
+                    },
+                  },
+                }
+              : params,
+          )
+          entered.resolve()
+          return configured
+        },
+      },
+    }),
+  )
+  let moduleDelivered = false
+  let maintenanceReleased = false
+  let supersededPublications = 0
+  let stopRecording: (() => void) | undefined
+  const snapshot = (
+    call: ReturnType<typeof collection.utils.refetch>,
+    canBeSuperseded = false,
+  ) => {
+    const atSettlement = (outcome: string | undefined) => ({
+      outcome,
+      ...(canBeSuperseded
+        ? { stalePublished: collection.base.has(first[0]!.id) }
+        : { ids: [...collection.base.keys()] }),
+      ...(mode === 'handler' || mode === 'cleanup'
+        ? { beforeRuntime: !moduleDelivered }
+        : {}),
+      ...(duringMaintenance && mode === 'cleanup'
+        ? { beforeMaintenance: !maintenanceReleased }
+        : {}),
+      ...(mode === 'select refusal'
+        ? { selectionObserved: select.mock.calls.length > 0 }
+        : {}),
+    })
+    return call.then(
+      ([result]) => ({
+        ...atSettlement(
+          result?.isError
+            ? 'error result'
+            : result?.isSuccess
+              ? 'fulfilled'
+              : 'missing result',
+        ),
+        ...(mode === 'cleanup' &&
+          !throwOnError && {
+            fetched: result?.data,
+          }),
+      }),
+      (error: unknown) =>
+        atSettlement(
+          error === selectError
+            ? 'select error'
+            : diagnosticField(error, 'name'),
+        ),
+    )
+  }
+
+  try {
+    if (retention) {
+      const hash = hashKey(queryKey)
+      const value = {
+        queryHash: hash,
+        mode: 'ttl',
+        expiresAt: Date.now() + (retention === 'expired' ? -60_000 : 600_000),
+      }
+      await storage.persistence.adapter.applyCommittedTx(
+        { kind: 'eager', collectionId: id },
+        {
+          txId: 'seed-retention',
+          term: 1,
+          seq: 1,
+          rowVersion: 1,
+          mutations: [],
+          collectionMetadataMutations: [
+            { type: 'set', key: `queryCollection:gc:${hash}`, value },
+          ],
+        },
+      )
+    }
+    const preload = settle(collection.preload())
+    await entered.promise
+    await moduleRequested.promise
+    if (mode === 'runtime refusal') {
+      observe('reach', mode)
+      deliverModule.reject(runtimeError)
+      await preload
+      observe('retired bootstrap', {
+        status: collection.status,
+        observers:
+          queryClient.getQueryCache().find({ queryKey })?.getObserversCount() ??
+          0,
+        calls: queryFn.mock.calls.length,
+      })
+      await collection.cleanup()
+      vi.doUnmock('../src/query-sync')
+      secondReply.resolve(second)
+      const restarted = settle(collection.preload())
+      if (!(await boundary(() => collection.status !== 'loading'))) {
+        observe('restart', { status: collection.status })
+        return
+      }
+      await restarted
+      observe('restart', {
+        status: collection.status,
+        rows: [...collection.base.keys()],
+        calls: queryFn.mock.calls.length,
+      })
+      return
+    }
+    if (duringMaintenance) {
+      moduleDelivered = true
+      deliverModule.resolve()
+      await maintenanceStarted.promise
+    }
+    if (mode === 'join first fetch')
+      observe('provider calls before refetch', queryFn.mock.calls.length)
+    if (mode === 'superseded') {
+      const subscription = collection.subscribeChanges(
+        (changes) => {
+          for (const change of changes) {
+            if (change.type !== 'delete' && change.key === first[0]!.id)
+              supersededPublications++
+          }
+        },
+        { includeInitialState: false },
+      )
+      stopRecording = () => subscription.unsubscribe()
+    }
+    const mutation =
+      mode === 'handler' ? collection.insert(first[0]!) : undefined
+    const mutationSettled =
+      mutation && settle<unknown>(mutation.when('settled'))
+    const refetches = [
+      mutation
+        ? handlerResult.promise
+        : snapshot(
+            collection.utils.refetch({ throwOnError }),
+            mode === 'superseded',
+          ),
+    ]
+    if (retention) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      observe('reach', retentionRefetchReach(history))
+      observe('provider calls at held startup', queryFn.mock.calls.length)
+    }
+    if (retention === 'expired' && mode !== 'cleanup') {
+      moduleDelivered = true
+      deliverModule.resolve()
+      maintenanceReleased = true
+      finishMaintenance.resolve()
+    }
+    firstReply.resolve(first)
+    if (
+      retention !== 'expired' &&
+      !(await boundary(() => queryClient.getQueryData(queryKey) === first))
+    ) {
+      throw new Error('first provider result did not reach Query cache')
+    }
+    if (mode === 'superseded') {
+      refetches.push(snapshot(collection.utils.refetch({ throwOnError })))
+      secondReply.resolve(second)
+      if (
+        !(await boundary(
+          () =>
+            queryClient.getQueryData<typeof second>(queryKey)?.[0]?.id ===
+            'second',
+        ))
+      ) {
+        throw new Error('second provider result did not reach Query cache')
+      }
+    }
+    // Finish the fetch's synchronous notifications and queued promise jobs
+    // without giving the adapter its result handlers yet.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    if (mode === 'cleanup') {
+      await collection.cleanup()
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    }
+    moduleDelivered = true
+    deliverModule.resolve()
+    maintenanceReleased = true
+    finishMaintenance.resolve()
+    if (!retention) observe('reach', mode)
+    const settlements = await Promise.all(refetches)
+    await mutationSettled
+    // A missed refetch leaves the disabled Collection loading indefinitely.
+    if (!retention || queryFn.mock.calls.length > 0) await preload
+    if (mode === 'superseded')
+      observe('superseded row publications', supersededPublications)
+    observe('settlements', settlements)
+    observe('provider calls', queryFn.mock.calls.length)
+    observe('final rows', [...collection.base.keys()])
+  } finally {
+    deliverModule.resolve()
+    finishMaintenance.resolve()
+    firstReply.resolve(first)
+    secondReply.resolve(second)
+    vi.doUnmock('../src/query-sync')
+    stopRecording?.()
+    try {
+      await collection.cleanup()
+    } finally {
+      queryClient.clear()
+      await storage.close()
+    }
+  }
+}
+
+const startupRefetchHistories = (['fake', 'sqlite'] as const).flatMap(
+  (storage) =>
+    startupRefetchModes.flatMap((mode): Array<StartupRefetchHistory> => [
+      { mode, storage, throwOnError: true },
+      ...(mode === 'select refusal' || mode === 'cleanup'
+        ? [{ mode, storage, throwOnError: false }]
+        : []),
+    ]),
+)
+
+// Cross both real persistence entry points with the presence of an eager
+// observer at the held delivery cut. Compare application, mutation-handler
+// fetch settlement, and cleanup while refetch waits for an observer.
+const retentionRefetchHistories = (['fake', 'sqlite'] as const).flatMap(
+  (storage): Array<StartupRefetchHistory> => [
+    ...(['expired', 'live'] as const).flatMap((retention) =>
+      (['manual', 'handler'] as const).flatMap((mode) =>
+        [false, true].map((throwOnError) => ({
+          storage,
+          mode,
+          retention,
+          throwOnError,
+        })),
+      ),
+    ),
+    { storage, mode: 'cleanup', retention: 'expired', throwOnError: true },
+    ...(['manual', 'handler', 'cleanup'] as const).map((mode) => ({
+      storage,
+      mode,
+      retention: 'expired' as const,
+      throwOnError: true,
+      duringMaintenance: true as const,
+    })),
+  ],
+)
+
+oracleProperty({
+  id: 'query-db.ownership.cold-refetch',
+  law: {
+    statement:
+      'Cold refetches settle after their own application, except inside mutation handlers.',
+    authority:
+      'docs/collections/query-collection.md#explicit-refetch-inside-a-handler',
+    limits:
+      'Held eager runtime import or retention scan, one Query, memory or Node SQLite persistence, controlled fetches, cleanup and runtime failure followed by restart.',
+  },
+  owns: ['src/query.ts#queryCollectionOptions'],
+  histories: {
+    enumerated: [...startupRefetchHistories, ...retentionRefetchHistories],
+    states: [
+      ...startupRefetchModes,
+      ...new Set(retentionRefetchHistories.map(retentionRefetchReach)),
+    ],
+  },
+  model: startupRefetchModel,
+  driver: driveStartupRefetch,
+  check: (_history, trace, expected) =>
+    checkCuts(trace, expected, 'cold refetch settlement'),
+  calibrations: (
+    [
+      ['join first fetch', 'provider calls before refetch', 0],
+      ['superseded', 'superseded row publications', 1],
+    ] as const
+  ).map(([mode, checkpoint, value]) => ({
+    name: `rejects a false observation at ${checkpoint}`,
+    history: {
+      enumerated: startupRefetchHistories.findIndex(
+        (history) => history.mode === mode && history.storage === 'fake',
+      ),
+    },
+    law: 'cold refetch settlement',
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.map((entry) =>
+        entry.checkpoint === checkpoint ? { ...entry, value } : entry,
+      ),
+  })),
+})
+
+/**
+ * A QueryClient mount and manual-write context belong to one active sync run.
+ * A start refusal leaves no cache watcher, Collection listener, or observer
+ * from partial admission. Existing Query cache data and a second Collection's
+ * observer survive refusal. Import failure and installation failure occur
+ * after sync returns, so their mount and write context remain until cleanup.
+ */
+const syncRefusals = ['key factory', 'persistence capability'] as const
+const bootstrapRefusals = [
+  'bootstrap key factory',
+  'construct enabled',
+  'bootstrap subscribe',
+  'install options',
+  'install subscribe',
+  'runtime import',
+  'warm subscribe',
+  'warm construct',
+] as const
+// The same refusal law crosses ordinary eager, cold advanced and warm
+// advanced starts. Existing cache and peer ownership distinguish rollback
+// from successful-run cleanup. Each refusal occurs before provider work can begin.
+const startRefusalHistories = [
+  ...[false, true].flatMap((peer) => [
+    ...syncRefusals.map((refusal) => ({ refusal, peer })),
+    ...(['eager subscribe', 'eager construct'] as const).flatMap((refusal) =>
+      [false, true].map((cached) => ({ refusal, peer, cached })),
+    ),
+    ...bootstrapRefusals.flatMap((refusal) =>
+      (['fake', 'sqlite'] as const).flatMap((storage) =>
+        [false, true].map((cached) => ({
+          refusal,
+          peer,
+          storage,
+          cached,
+        })),
+      ),
+    ),
+  ]),
+  ...(['construct enabled', 'warm construct'] as const).flatMap((refusal) =>
+    (['fake', 'sqlite'] as const).map((storage) => ({
+      refusal,
+      storage,
+      peer: false,
+      cached: false,
+      adopted: true as const,
+    })),
+  ),
+  {
+    refusal: 'eager construct' as const,
+    peer: false,
+    cached: false,
+    adopted: true as const,
+  },
+]
+
+type StartRefusalHistory = (typeof startRefusalHistories)[number]
+
+function refusalReach(history: StartRefusalHistory): string {
+  return 'cached' in history
+    ? `${'storage' in history ? history.storage : 'eager'} ${history.refusal} ${history.cached ? 'cached' : 'new query'}${'adopted' in history ? ' adopted peer' : ''}`
+    : history.refusal
+}
+oracleProperty({
+  id: 'query-db.ownership.sync-start-refusal',
+  law: {
+    statement:
+      'Query sync start refusal preserves its cause and existing cache data, retires partial listeners and observers, and releases resources owned by the refused start.',
+    authority:
+      'Collection sync-run lifecycle, QueryClient mount/unmount ownership, and the Query guide’s documented standalone focus and reconnect behavior.',
+    limits:
+      'One failed ordinary eager, cold advanced, or warm advanced start. New and cached Queries, with or without a peer sharing the actual Query, in memory and Node SQLite. No arbitrary user callback failures.',
+  },
+  owns: ['src/query.ts#queryCollectionOptions'],
+  histories: {
+    enumerated: startRefusalHistories,
+    states: [...new Set(startRefusalHistories.map(refusalReach))],
+  },
+  model: (history: StartRefusalHistory) => [
+    fact('reach', refusalReach(history)),
+    fact(
+      'refusal phase',
+      history.refusal === 'warm subscribe' ||
+        history.refusal === 'warm construct' ||
+        ['install subscribe', 'install options'].includes(history.refusal)
+        ? 'advanced'
+        : history.refusal === 'bootstrap subscribe' ||
+            history.refusal === 'construct enabled'
+          ? 'bootstrap'
+          : history.refusal === 'eager subscribe' ||
+              history.refusal === 'eager construct'
+            ? 'eager'
+            : undefined,
+    ),
+    fact('installation subscription', history.refusal === 'install subscribe'),
+    fact('peer adoption', 'adopted' in history),
+    fact('startup refusal', history.refusal),
+    fact('resources after refusal', {
+      mounts:
+        Number(history.peer) +
+        Number(
+          history.refusal === 'runtime import' ||
+            ['install subscribe', 'install options'].includes(history.refusal),
+        ),
+      watchers: Number(history.peer),
+      listeners: 0,
+      observers: Number(
+        (history.peer && 'cached' in history) || 'adopted' in history,
+      ),
+      ...(!['runtime import', 'install subscribe', 'install options'].includes(
+        history.refusal,
+      ) && {
+        write: 'SyncNotInitializedError',
+      }),
+      providerCalls: 0,
+      ...('cached' in history && {
+        cache:
+          history.peer || 'adopted' in history
+            ? ['peer']
+            : history.cached
+              ? ['cached']
+              : [],
+        cacheExists: history.peer || history.cached || 'adopted' in history,
+      }),
+    }),
+    fact('resources after cleanup', { mounts: 0, watchers: 0 }),
+  ],
+  async driver(history: StartRefusalHistory, observe) {
+    const { refusal, peer: hasPeer } = history
+    const delivery = createDeferred<void>()
+    const teardown: Array<() => unknown> = [
+      () => {
+        delivery.resolve()
+        vi.doUnmock('../src/query-sync')
+      },
+    ]
+    return withOracleCleanup(async () => {
+      vi.resetModules()
+      const { queryCollectionOptions: optionsFor } =
+        await import('../src/query.js')
+      const { createCollection: makeCollection } = await import('@tanstack/db')
+      const { persistedCollectionOptions } =
+        await import('../../db-sqlite-persistence-core/src/index.js')
+      const { createStorage } =
+        await import('./persisted-direct-write-support.js')
+      const id = 'startup-refusal'
+      const storage =
+        'storage' in history
+          ? createStorage(history.storage, [], id)
+          : undefined
+      teardown.push(() => storage?.close())
+      let installing = false
+      let enteredAdvanced = false
+      let refusalPhase: string | undefined
+      if (storage) {
+        vi.doMock('../src/query-sync', async (original) => {
+          await delivery.promise
+          installing = true
+          if (refusal === 'runtime import') throw keyError
+          const module = await original<typeof QuerySyncModule>()
+          return {
+            ...module,
+            startQuerySync(...args: Parameters<typeof module.startQuerySync>) {
+              enteredAdvanced = true
+              return module.startQuerySync(...args)
+            },
+          }
+        })
+      }
+      if (refusal === 'warm subscribe' || refusal === 'warm construct') {
+        delivery.resolve()
+        // Constructing on-demand options starts the actual advanced runtime
+        // import. This receiver then starts after that same module is warm.
+        optionsFor({
+          queryClient: createQueryClient(),
+          queryKey: ['warm-runtime'],
+          syncMode: 'on-demand',
+          queryFn: async () => [],
+          getKey: (row: { id: string }) => row.id,
+        })
+        await import('../src/query-sync')
+        await new Promise<void>((resolve) => setTimeout(resolve, 0))
+      }
+      const client = createQueryClient()
+      teardown.splice(1, 0, () => client.clear())
+      client.setQueryDefaults([id], { gcTime: Infinity })
+      const mount = vi.spyOn(client, 'mount')
+      const unmount = vi.spyOn(client, 'unmount')
+      const mounts = () => mount.mock.calls.length - unmount.mock.calls.length
+      const cache = client.getQueryCache()
+      const subscribe = cache.subscribe
+      const watchers = new Set<() => void>()
+      let observerAdded = false
+      let armed = false
+      let preparedObserver: unknown
+      let installationSubscription = false
+      const subscribeObserver = QueryObserver.prototype.subscribe
+      const subscriptionSpy = vi
+        .spyOn(QueryObserver.prototype, 'subscribe')
+        .mockImplementation(function (
+          this: QueryObserver,
+          ...args: Parameters<typeof subscribeObserver>
+        ) {
+          const unsubscribe = subscribeObserver.apply(this, args)
+          if (armed && !enteredAdvanced) preparedObserver = this
+          if (armed && enteredAdvanced && refusal === 'install subscribe') {
+            installationSubscription = this === preparedObserver
+            refusalPhase = 'advanced'
+            throw keyError
+          }
+          return unsubscribe
+        })
+      teardown.splice(1, 0, () => subscriptionSpy.mockRestore())
+      const retireObservers = new Set<() => void>()
+      const stopRecording = subscribe((event) => {
+        if (event.type === 'observerAdded')
+          retireObservers.add(() => event.observer.destroy())
+        if (
+          armed &&
+          event.type === 'observerAdded' &&
+          event.query.queryKey[0] === id
+        )
+          observerAdded = true
+      })
+      vi.spyOn(cache, 'subscribe').mockImplementation((listener) => {
+        const detach = subscribe(listener)
+        watchers.add(detach)
+        return () => {
+          watchers.delete(detach)
+          detach()
+        }
+      })
+      const peer = hasPeer
+        ? makeCollection(
+            optionsFor({
+              queryClient: client,
+              queryKey: ['cached' in history ? id : 'startup-peer'],
+              queryFn: async () => [{ id: 'peer' }],
+              getKey: ({ id }) => id,
+            }),
+          )
+        : undefined
+      const keyError = new Error('query key refused startup')
+      const queryFn = vi.fn(async () => [{ id: 'result' }])
+      let keyReads = 0
+      let adoptionObserved = false
+      let retireAdopted: (() => void) | undefined
+      const options = optionsFor({
+        id,
+        queryClient: client,
+        queryKey: () => {
+          if (armed) {
+            keyReads++
+            if (
+              refusal === 'key factory' ||
+              (refusal === 'bootstrap key factory' && keyReads === 2)
+            )
+              throw keyError
+          }
+          return [id]
+        },
+        enabled: () => {
+          if (
+            armed &&
+            (([
+              'bootstrap subscribe',
+              'eager subscribe',
+              'warm subscribe',
+            ].includes(refusal) &&
+              observerAdded) ||
+              (refusal === 'install options' && installing) ||
+              [
+                'construct enabled',
+                'warm construct',
+                'eager construct',
+              ].includes(refusal))
+          ) {
+            if ('adopted' in history && !adoptionObserved) {
+              adoptionObserved = true
+              const observer = new QueryObserver(client, {
+                queryKey: [id],
+                enabled: false,
+                queryFn: async () => [{ id: 'peer' }],
+              })
+              client.setQueryData([id], [{ id: 'peer' }])
+              const unsubscribe = observer.subscribe(() => {})
+              retireAdopted = () => {
+                unsubscribe()
+                observer.destroy()
+              }
+            }
+            refusalPhase = enteredAdvanced
+              ? 'advanced'
+              : watchers.size > Number(hasPeer)
+                ? 'bootstrap'
+                : 'eager'
+            throw keyError
+          }
+          return false
+        },
+        queryFn,
+        getKey: ({ id: key }) => key,
+      })
+      const metadata = createInMemorySyncMetadataApi<string, { id: string }>()
+        .api
+      const collection = makeCollection(
+        storage
+          ? persistedCollectionOptions({
+              ...options,
+              persistence: storage.persistence,
+            })
+          : {
+              ...options,
+              sync: {
+                sync: (params: Parameters<typeof options.sync.sync>[0]) =>
+                  options.sync.sync(
+                    refusal === 'persistence capability'
+                      ? {
+                          ...params,
+                          metadata: { ...metadata, persistence: undefined! },
+                        }
+                      : params,
+                  ),
+              },
+            },
+      )
+      const listeners = new Set<() => void>()
+      const on = collection.on.bind(collection)
+      vi.spyOn(collection, 'on').mockImplementation(
+        (...args: Parameters<typeof collection.on>) => {
+          const off = on(...args)
+          if (args[0] !== 'subscribers:change') return off
+          listeners.add(off)
+          return () => {
+            listeners.delete(off)
+            off()
+          }
+        },
+      )
+      return withOracleCleanup(async () => {
+        await peer?.preload()
+        if ('cached' in history && history.cached && !hasPeer)
+          client.setQueryData([id], [{ id: 'cached' }])
+        armed = true
+        const starting = settle(
+          Promise.resolve().then(() => collection.preload()),
+        )
+        if (
+          ['install subscribe', 'install options', 'runtime import'].includes(
+            refusal,
+          )
+        )
+          delivery.resolve()
+        const started = await starting
+        const error = started.outcome === 'rejected' ? started.error : undefined
+        const errorName = diagnosticField(error, 'name')
+        const expectedPhase =
+          refusal === 'warm subscribe' ||
+          refusal === 'warm construct' ||
+          ['install subscribe', 'install options'].includes(refusal)
+            ? 'advanced'
+            : refusal === 'bootstrap subscribe' ||
+                refusal === 'construct enabled'
+              ? 'bootstrap'
+              : refusal === 'eager subscribe' || refusal === 'eager construct'
+                ? 'eager'
+                : undefined
+        observe(
+          'reach',
+          refusalPhase === expectedPhase
+            ? refusalReach(history)
+            : `unexpected ${refusalPhase} refusal`,
+        )
+        observe('refusal phase', refusalPhase)
+        observe('installation subscription', installationSubscription)
+        observe('peer adoption', adoptionObserved)
+        observe(
+          'startup refusal',
+          error === keyError ||
+            (error instanceof Error && error.cause === keyError)
+            ? refusal
+            : errorName === 'InvalidSyncPersistenceCapabilityError'
+              ? 'persistence capability'
+              : errorName,
+        )
+        const failedInstallation = [
+          'runtime import',
+          'install subscribe',
+          'install options',
+        ].includes(refusal)
+        const write = failedInstallation
+          ? undefined
+          : await settle(
+              Promise.resolve().then(() =>
+                options.utils.writeInsert({ id: 'write' }),
+              ),
+            )
+        observe('resources after refusal', {
+          mounts: mounts(),
+          watchers: watchers.size,
+          listeners: listeners.size,
+          observers:
+            cache.find({ queryKey: [id], exact: true })?.getObserversCount() ??
+            0,
+          ...(write && {
+            write:
+              write.outcome === 'rejected'
+                ? diagnosticField(write.error, 'name')
+                : 'accepted',
+          }),
+          providerCalls: queryFn.mock.calls.length,
+          ...('cached' in history && {
+            cacheExists:
+              cache.find({ queryKey: [id], exact: true }) !== undefined,
+            cache:
+              client
+                .getQueryData<Array<{ id: string }>>([id])
+                ?.map(({ id: key }) => key) ?? [],
+          }),
+        })
+        await collection.cleanup()
+        await peer?.cleanup()
+        observe('resources after cleanup', {
+          mounts: mounts(),
+          watchers: watchers.size,
+        })
+      }, [
+        () => {
+          armed = false
+          installing = false
+          delivery.resolve()
+          vi.doUnmock('../src/query-sync')
+        },
+        () => collection.cleanup(),
+        () => peer?.cleanup(),
+        () => stopRecording(),
+        () => retireAdopted?.(),
+        () => {
+          for (const retire of retireObservers) retire()
+        },
+        () => {
+          for (const detach of watchers) detach()
+        },
+        () => {
+          for (const off of listeners) off()
+        },
+        () => {
+          while (mounts() > 0) client.unmount()
+        },
+      ])
+    }, teardown)
+  },
+  check: (_history, trace, expected) =>
+    checkCuts(trace, expected, 'Query sync start ownership'),
 })
