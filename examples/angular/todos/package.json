@@ -21,24 +21,24 @@
   },
   "private": true,
   "dependencies": {
-    "@angular/common": "^20.3.35",
-    "@angular/compiler": "^20.3.35",
-    "@angular/core": "^20.3.35",
-    "@angular/forms": "^20.3.35",
-    "@angular/platform-browser": "^20.3.35",
-    "@angular/router": "^20.3.35",
+    "@angular/common": "^20.3.36",
+    "@angular/compiler": "^20.3.36",
+    "@angular/core": "^20.3.36",
+    "@angular/forms": "^20.3.36",
+    "@angular/platform-browser": "^20.3.36",
+    "@angular/router": "^20.3.36",
     "@tanstack/angular-db": "^1.0.0-rc.1.8",
     "@tanstack/db": "^1.0.0-rc.1.8",
     "rxjs": "^7.8.2",
     "tslib": "^2.9.1",
-    "zone.js": "~0.15.0"
+    "zone.js": "~0.16.4"
   },
   "devDependencies": {
-    "@angular/build": "^20.3.42",
-    "@angular/cli": "^20.3.42",
-    "@angular/compiler-cli": "^20.3.35",
+    "@angular/build": "^20.3.43",
+    "@angular/cli": "^20.3.43",
+    "@angular/compiler-cli": "^20.3.36",
     "@tailwindcss/postcss": "^4.3.5",
-    "postcss": "^8.5.32",
+    "postcss": "^8.5.34",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.2"
   }
