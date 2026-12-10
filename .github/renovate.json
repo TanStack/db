@@ -47,6 +47,12 @@
       "allowedVersions": "<0.16.0"
     },
     {
+      "description": "Expo 55.0.32 and Expo SQLite 55.0.20 fail the pnpm trust policy, so the Expo 55 e2e app stays on Expo 55.0.8 and Expo SQLite 55.0.11.",
+      "matchFileNames": ["packages/expo-db-sqlite-persistence/e2e/expo-runtime-app/**"],
+      "matchPackageNames": ["expo", "expo-sqlite"],
+      "enabled": false
+    },
+    {
       "description": "Expo SQLite 57.0.4 fails the pnpm provenance policy, so the 57 alias stays on 57.0.3 (#2374).",
       "matchDepNames": ["expo-sqlite-57"],
       "enabled": false
