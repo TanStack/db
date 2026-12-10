@@ -63,6 +63,6 @@
   },
   "devDependencies": {
     "@types/debug": "^4.1.13",
-    "@vitest/coverage-istanbul": "^5.1.0"
+    "@vitest/coverage-istanbul": "^5.1.2"
   }
 }
