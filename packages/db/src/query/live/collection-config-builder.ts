@@ -458,6 +458,15 @@ export class CollectionConfigBuilder<
       limit: normalizeWindowCount(limit) ?? null,
     }
     const sourceRecovery = this.pendingSourceRecovery()
+    // With no replay pending, a replay still holding publication has failed.
+    // The refused call is not a newer request: a deferred move that resumed
+    // into it still restores the settled window.
+    if (!sourceRecovery) {
+      for (const subscription of Object.values(this.subscriptions)) {
+        const failure = subscription.truncateReplacementCompletion
+        if (failure) return (this.latestWindowRequest = failure)
+      }
+    }
     const request = ++this.windowRequestGeneration
     if (sourceRecovery) {
       // Deferred moves still become the newest requested window. Later partial
@@ -502,11 +511,6 @@ export class CollectionConfigBuilder<
         throw error
       })
       return (this.latestWindowRequest = deferred)
-    }
-    // No replay is pending. A replay still holding publication has failed.
-    for (const subscription of Object.values(this.subscriptions)) {
-      const failure = subscription.truncateReplacementCompletion
-      if (failure) return (this.latestWindowRequest = failure)
     }
     const windowOperationGeneration = ++this.windowOperationGeneration
     const loadOperation =

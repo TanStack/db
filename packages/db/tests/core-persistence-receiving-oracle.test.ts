@@ -30,7 +30,7 @@ import {
   sessionRuns,
 } from '../../db-sqlite-persistence-core/tests/sync-metadata-session-runs'
 import { createSQLiteDriver } from '../../db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-driver'
-import { createCollection } from '../src/index'
+import { createCollection } from '../src/collection/index'
 import { oracleProperty, violation } from './oracle-property'
 import {
   constructRegime,

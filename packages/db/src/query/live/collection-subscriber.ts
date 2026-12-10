@@ -351,7 +351,7 @@ export class CollectionSubscriber<
       const subscription = subscriptionHolder.current
       if (!subscription) return
 
-      this.orderedLoader!.onSourceChanges(changes, this.sentToD2Rows, (key) =>
+      this.orderedLoader?.onSourceChanges(changes, this.sentToD2Rows, (key) =>
         this.collection._hasOptimisticOverlay(key),
       )
 

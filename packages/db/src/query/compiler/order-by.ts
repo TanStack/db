@@ -247,10 +247,29 @@ export function processOrderBy(
       orderByAlias = firstOrderByExpression.path[0]!
     }
 
+    const hasCrossAliasWhere =
+      rawQuery.where?.some((where) =>
+        [...getSourceAliasesFromExpression(getWhereExpression(where))].some(
+          (alias) => alias !== orderByAlias,
+        ),
+      ) ?? false
+    const joins = rawQuery.join ?? []
+    const joinedFilterSourceId =
+      hasCrossAliasWhere &&
+      joins.length === 1 &&
+      joins[0]!.type === `left` &&
+      joins[0]!.from.type === `collectionRef`
+        ? joins[0]!.from.sourceId
+        : undefined
+
+    // An unindexed eager source holds every row, so a plain top-K serves it.
+    // A joined filter still needs the ordered loader: a window move waits for
+    // the joined demand its rows depend on (Atomic window publication).
     if (
       orderBySourceId &&
       followRefResult &&
       (index !== undefined ||
+        joinedFilterSourceId !== undefined ||
         followRefResult.collection.config.syncMode === `on-demand`)
     ) {
       const sourceOrderBy = resolveOrderBy(
@@ -284,20 +303,6 @@ export function processOrderBy(
         a: Record<string, unknown> | null | undefined,
         b: Record<string, unknown> | null | undefined,
       ) => compareTerm(a ? extract(a) : a, b ? extract(b) : b)
-      const hasCrossAliasWhere =
-        rawQuery.where?.some((where) =>
-          [...getSourceAliasesFromExpression(getWhereExpression(where))].some(
-            (alias) => alias !== orderByAlias,
-          ),
-        ) ?? false
-      const joins = rawQuery.join ?? []
-      const joinedFilterSourceId =
-        hasCrossAliasWhere &&
-        joins.length === 1 &&
-        joins[0]!.type === `left` &&
-        joins[0]!.from.type === `collectionRef`
-          ? joins[0]!.from.sourceId
-          : undefined
 
       const info: OrderByOptimizationInfo = {
         sourceId: orderBySourceId,
