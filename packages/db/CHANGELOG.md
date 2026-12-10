@@ -1,5 +1,13 @@
 # @tanstack/db
 
+## 1.0.0-rc.1.9
+
+### Patch Changes
+
+- A live query built with `DbClient.collection()`, with `createCollection(liveQueryCollectionOptions(...))`, or with those options spread and their `utils` replaced now lists its sources in `collection.health`, as one built with `createLiveQueryCollection` does. Before, its health tree had no sources, so a source's sync error after readiness never reached the query's health tree or `isSyncError`. ([#2531](https://github.com/TanStack/db/pull/2531))
+
+  A live query or Effect that reads such a query now also waits for it in a transaction that writes several of its sources. Before, it could publish two change batches for one transaction, the first with a joined row missing one side, then retract that row.
+
 ## 1.0.0-rc.1.8
 
 ### Patch Changes

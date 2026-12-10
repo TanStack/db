@@ -1,5 +1,13 @@
 # @tanstack/supabase-db-collection
 
+## 1.0.0-rc.1.2
+
+### Patch Changes
+
+- Updated dependencies [[`3249a92`](https://github.com/TanStack/db/commit/3249a92ae9d3bba30891c8f1ab4a83892645e1c2)]:
+  - @tanstack/db@1.0.0-rc.1.9
+  - @tanstack/query-db-collection@1.5.4
+
 ## 1.0.0-rc.1.1
 
 ### Patch Changes
