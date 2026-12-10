@@ -2135,7 +2135,6 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
           where: options.where
             ? new IR.Func(`and`, [options.where, options.cursor.whereCurrent])
             : options.cursor.whereCurrent,
-          orderBy: options.orderBy,
         }
         const whereFromOptions: LoadSubsetOptions = {
           where: options.where
@@ -3533,27 +3532,25 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
     const collectionTableSql = quoteIdentifier(tableMapping.tableName)
     // Compile even when SQL cannot safely prefilter: invalid bindings must
     // reject before the in-memory fallback reads rows.
-    const whereCompiled = options.where
-      ? compileSqlExpression(options.where)
-      : { supported: false, sql: ``, params: [] as Array<SqliteSupportedValue> }
-    const safePrefilter = options.where
-      ? compileSafeSqlPrefilter(options.where, whereCompiled)
-      : undefined
+    const safePrefilter =
+      options.where &&
+      compileSafeSqlPrefilter(
+        options.where,
+        compileSqlExpression(options.where),
+      )
 
-    const queryParams: Array<SqliteSupportedValue> = []
     let sql = `SELECT key, value, metadata, row_version FROM ${collectionTableSql}`
-
-    if (safePrefilter) {
+    let params: Array<SqliteSupportedValue> = []
+    // Past the driver's bind limit the read takes every row; the in-memory
+    // filter still decides the result.
+    if (
+      safePrefilter &&
+      safePrefilter.params.length <= getBindLimit(driver, this.driver)
+    ) {
       sql = `${sql} WHERE ${safePrefilter.sql}`
-      queryParams.push(...safePrefilter.params)
+      params = safePrefilter.params
     }
-
-    if (queryParams.length > getBindLimit(driver, this.driver)) {
-      sql = `SELECT key, value, metadata, row_version FROM ${collectionTableSql}`
-      queryParams.length = 0
-    }
-
-    const storedRows = await driver.query<StoredSqliteRow>(sql, queryParams)
+    const storedRows = await driver.query<StoredSqliteRow>(sql, params)
     const parsedRows = decodeStoredSqliteRows(storedRows)
 
     const filteredRows = this.applyInMemoryWhere(parsedRows, options.where)
