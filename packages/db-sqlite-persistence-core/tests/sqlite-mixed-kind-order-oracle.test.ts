@@ -10,6 +10,7 @@
  * loadSubset(target, { orderBy: v desc, nulls: 'first' }) // → null first, then the reverse of every other class and value
  * loadSubset(target, { orderBy, offset: 1, limit: 2 }) // → the second and third rows of that order
  * loadSubset(target, { orderBy, cursor, limit: 1 }) // → every whereCurrent row and the first whereFrom row, in that order
+ * loadSubset(target, { orderBy: [v, w] })  // → rows that v ties (2 and 2n) in the order of w
  * ```
  *
  * Why is `new Date(5)` after `2` and before `10n`? SQLite persistence stores a
@@ -22,7 +23,8 @@
  * class holds numbers, bigints, booleans and Dates by value: a Date as its
  * timestamp, a boolean as 0 or 1, -Infinity and Infinity at the ends and NaN
  * after Infinity. The null place is first or last, as `nulls` says, in either
- * direction; a missing field is a null. The window is the offset and limit
+ * direction; a missing field is a null. A second clause orders the rows
+ * that the first ties, and only those. The window is the offset and limit
  * of the request; a cursor request returns its complete whereCurrent tie and
  * the first `limit` rows of whereFrom, as `CursorExpressions` describes.
  *
@@ -31,8 +33,8 @@
  * (`comparison.mixed-kind-order` in `packages/db`), ascending or descending,
  * with lexical or locale strings. Rows that the order ties (`2` and `2n`, `1`
  * and `true`, `new Date(2)` and `2`, a missing field and null) may come in
- * either order, and so may two plain objects, which a scan orders by
- * identity. A caller that pages a mixed column sees a row twice or never when
+ * either order unless a second clause orders them, and two plain objects
+ * may come in either order, since a scan orders them by identity. A caller that pages a mixed column sees a row twice or never when
  * the order breaks.
  *
  * The model never sees a value. It gives each row a sort key from its kind
@@ -88,13 +90,16 @@ const kinds = [
   `missing`,
 ] as const
 type Kind = (typeof kinds)[number]
-type Row = { kind: Kind; at: number; held: boolean }
+// `w` is the value of the second clause, when the history has one.
+type Row = { kind: Kind; at: number; w: number; held: boolean }
 type History = {
   direction: `asc` | `desc`
   nulls: `first` | `last`
   mode: `lexical` | `locale`
   temporal: `Temporal.Instant` | `Temporal.PlainDate`
   rows: Array<Row>
+  // Whether `orderBy` has a second clause, `w` ascending.
+  second: boolean
   route: `window` | `cursor`
   // A missing limit reads every row of the window.
   limit: number | undefined
@@ -148,7 +153,7 @@ const rowKey = (position: number) => `r${position}`
 
 function model(history: History): Owed {
   const sign = history.direction === `asc` ? 1 : -1
-  const compare = (left: Row, right: Row): number => {
+  const compareFirst = (left: Row, right: Row): number => {
     if (isNull(left.kind) || isNull(right.kind)) {
       if (isNull(left.kind) && isNull(right.kind)) return 0
       return isNull(left.kind) === (history.nulls === `first`) ? -1 : 1
@@ -157,6 +162,12 @@ function model(history: History): Owed {
     const [rightClass, rightValue] = sortKey(right)
     return sign * (leftClass - rightClass || leftValue - rightValue)
   }
+  // Two plain objects never tie, so the second clause never sees them.
+  const compare = (left: Row, right: Row): number =>
+    compareFirst(left, right) ||
+    (history.second && !(left.kind === `Object` && right.kind === `Object`)
+      ? left.w - right.w
+      : 0)
   const positions = history.rows.map((_, position) => position)
   positions.sort((a, b) => compare(history.rows[a]!, history.rows[b]!))
   const groupOf: Record<string, number> = {}
@@ -230,6 +241,11 @@ const orderedValue = new IR.PropRef([`v`])
 const heldIs = (held: boolean) =>
   new IR.Func(`eq`, [new IR.PropRef([`held`]), new IR.Value(held)])
 
+const secondClause: IR.OrderByClause = {
+  expression: new IR.PropRef([`w`]),
+  compareOptions: { direction: `asc`, nulls: `first`, stringSort: `lexical` },
+}
+
 function request(history: History): LoadSubsetOptions {
   const orderBy: IR.OrderBy = [
     {
@@ -242,6 +258,7 @@ function request(history: History): LoadSubsetOptions {
           : { stringSort: `lexical` }),
       },
     },
+    ...(history.second ? [secondClause] : []),
   ]
   return history.route === `window`
     ? { orderBy, limit: history.limit, offset: history.offset }
@@ -275,7 +292,10 @@ async function driver(
         return {
           type: `insert` as const,
           key: rowKey(position),
-          value: v === undefined ? { held: row.held } : { held: row.held, v },
+          value:
+            v === undefined
+              ? { held: row.held, w: row.w }
+              : { held: row.held, w: row.w, v },
         }
       }),
     })
@@ -330,6 +350,7 @@ const states = {
   nullDescending: `a null or missing value in descending order`,
   cutWindow: `a window that leaves out ordered rows`,
   cursorPage: `a cursor page cut by its limit beside a whereCurrent row`,
+  secondClause: `two rows that the first clause ties and the second orders`,
 } as const
 const measured = {
   twoObjects: `two plain objects`,
@@ -392,6 +413,21 @@ function reached(history: History): Array<string> {
     states.cursorPage,
   )
   add(
+    history.second &&
+      rows.some((left) =>
+        rows.some(
+          (right) =>
+            left.w !== right.w &&
+            left.kind !== `Object` &&
+            (isNull(left.kind)
+              ? isNull(right.kind)
+              : !isNull(right.kind) &&
+                sortKey(left).join() === sortKey(right).join()),
+        ),
+      ),
+    states.secondClause,
+  )
+  add(
     rows.filter(({ kind }) => kind === `Object`).length > 1,
     measured.twoObjects,
   )
@@ -406,6 +442,7 @@ function reached(history: History): Array<string> {
 const arbitraryRow: fc.Arbitrary<Row> = fc.record({
   kind: fc.constantFrom(...kinds),
   at: fc.integer({ min: -3, max: 3 }),
+  w: fc.integer({ min: 0, max: 1 }),
   held: fc.boolean(),
 })
 const maxRows = 8
@@ -418,6 +455,7 @@ const arbitraryHistory: fc.Arbitrary<History> = fc.record({
     `Temporal.PlainDate` as const,
   ),
   rows: fc.array(arbitraryRow, { minLength: 1, maxLength: maxRows }),
+  second: fc.boolean(),
   route: fc.constantFrom(`window` as const, `cursor` as const),
   limit: fc.option(fc.integer({ min: 0, max: maxRows }), { nil: undefined }),
   offset: fc.integer({ min: 0, max: maxRows }),
@@ -427,13 +465,13 @@ const arbitraryHistory: fc.Arbitrary<History> = fc.record({
 // generated rows, and adds the rows that enter its state.
 function withRows(
   base: History,
-  added: ReadonlyArray<Omit<Row, `held`>>,
+  added: ReadonlyArray<Omit<Row, `held` | `w`>>,
 ): History {
   return {
     ...base,
     rows: [
       ...base.rows.slice(0, maxRows - added.length),
-      ...added.map((row) => ({ ...row, held: false })),
+      ...added.map((row) => ({ ...row, w: 0, held: false })),
     ],
   }
 }
@@ -442,8 +480,8 @@ const low = (base: History) => Math.min(base.rows[0]!.at, 2)
 oracleProperty({
   id: `sqlite-persistence.mixed-kind-order`,
   law: {
-    statement: `For every set of rows stored through SQLite persistence whose ordered values are numbers, bigints, booleans, Dates, NaN, the infinities, arrays, plain objects, one Temporal type, strings, nulls or missing fields, loadSubset returns the rows of its offset window, or its cursor page (every whereCurrent row and the first limit whereFrom rows), in the core mixed-kind order: numeric, array, plain object, Temporal, string, with the numeric class by value, a Date as its timestamp and NaN after Infinity; nulls first or last as requested in either direction; descending reverses the other places; tied rows and two plain objects come in either order.`,
-    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the SQLite persistence path follows the core mixed-kind order, which comparison.mixed-kind-order in packages/db/tests/comparison-oracle.property.test.ts states. CompareOptions.nulls places nulls; LoadSubsetOptions documents offset and cursor as alternatives, and CursorExpressions the whereCurrent tie and the whereFrom rows.`,
+    statement: `For every set of rows stored through SQLite persistence whose ordered values are numbers, bigints, booleans, Dates, NaN, the infinities, arrays, plain objects, one Temporal type, strings, nulls or missing fields, loadSubset returns the rows of its offset window, or its cursor page (every whereCurrent row and the first limit whereFrom rows), in the core mixed-kind order: numeric, array, plain object, Temporal, string, with the numeric class by value, a Date as its timestamp and NaN after Infinity; nulls first or last as requested in either direction; descending reverses the other places; a second clause orders the rows that the first ties; rows tied on every clause and two plain objects come in either order.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the SQLite persistence path follows the core mixed-kind order, which comparison.mixed-kind-order in packages/db/tests/comparison-oracle.property.test.ts states. CompareOptions.nulls places nulls; an OrderBy compares its clauses in turn; LoadSubsetOptions documents offset and cursor as alternatives, and CursorExpressions the whereCurrent tie and the whereFrom rows.`,
     limits: `One value shape for each kind, built from an integer from -3 to 3; single-digit strings; at most one Temporal type in a history; one in-memory node:sqlite database without reopen. Binary values, invalid Dates, symbols and Temporal types other than Instant and PlainDate are not stored with their kind and are not generated. The WHERE prefilter and the cursor predicates belong to the boolean-arity and cursor owners.`,
   },
   owns: [`src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`],
@@ -530,15 +568,28 @@ oracleProperty({
         }),
       },
       {
+        name: `a number and a bigint that the second clause orders`,
+        enters: [states.secondClause],
+        build: (base): History => ({
+          ...base,
+          rows: [
+            ...base.rows.slice(0, maxRows - 2),
+            { kind: `number`, at: base.rows[0]!.at, w: 1, held: false },
+            { kind: `bigint`, at: base.rows[0]!.at, w: 0, held: false },
+          ],
+          second: true,
+        }),
+      },
+      {
         name: `a one-row cursor page beside a held row`,
         enters: [states.cursorPage],
         build: (base): History => ({
           ...base,
           rows: [
             ...base.rows.slice(0, maxRows - 3),
-            { kind: `Object`, at: 0, held: true },
-            { kind: `Date`, at: low(base), held: false },
-            { kind: `number`, at: low(base) + 1, held: false },
+            { kind: `Object`, at: 0, w: 0, held: true },
+            { kind: `Date`, at: low(base), w: 0, held: false },
+            { kind: `number`, at: low(base) + 1, w: 0, held: false },
           ],
           route: `cursor`,
           limit: 1,
