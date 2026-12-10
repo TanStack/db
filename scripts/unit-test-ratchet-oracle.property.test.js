@@ -21,8 +21,9 @@
  * that a file split moved unchanged into a new file, which is not new.
  *
  * Three parts make the reports necessary. The identity of a test is its title
- * under the titles of its `describe` blocks, and its source text with
- * whitespace collapsed; a computed title is its expression's source text, a
+ * under the titles of its `describe` blocks, and its text as a sequence of
+ * tokens and comments, so a change inside a literal changes it and a change
+ * of layout does not; a computed title is its expression's source text, a
  * title or test function in a constant is read from the declaration that the
  * call sees (the innermost one in scope, through a cast), and a named title's
  * value and a named test function's declaration are part of the text. The
@@ -31,7 +32,7 @@
  * unchanged is matched. The scope is the files a path judges: the edited file
  * for the edit hook, under whatever spelling of its path the harness passes,
  * the files that the repository's lint-staged configuration gives the
- * pre-commit hook, and every changed file for `pnpm lint:changed`, the stop
+ * pre-commit hook, judged as the commit stages them, and every changed file for `pnpm lint:changed`, the stop
  * hook, CI (`pnpm lint:oracles`, the command in package.json), and the check
  * run on its own. Git names a changed file with a character outside ASCII as
  * it is.
@@ -47,7 +48,8 @@
  * scope files exactly what CI reports for them. Every report points to
  * docs/contributing/oracle-coverage.md, where the author finds the oracle to
  * extend. A file in scope that does not parse is reported, and its tests are
- * not judged. A path with a report fails: the edit hook and the stop hook exit
+ * not judged; whether it still holds a merge-base test is unknown, so none of
+ * its merge-base tests is evidence that a test moved from it. A path with a report fails: the edit hook and the stop hook exit
  * 2, and the other paths exit 1; a stop hook that already continued the turn
  * lets it end. A registration is a call of `it` or `test`, with a modifier
  * such as `.each(table)`, a template table, or `.skip`, inside any `describe`
@@ -94,8 +96,7 @@
  * `it` from a local fixture module, or from Vitest globals, is not judged:
  * only its framework imports are visible to a syntactic check. Edits to
  * hooks and helpers that tests call are not judged, only registrations; a
- * named test function is read only from a declaration in the same module. The
- * pre-commit path judges the named files as they are in the working tree.
+ * named test function is read only from a declaration in the same module.
  * Windows path separators are converted to git's, but no Windows run checks
  * it. Reports from the oracle lint
  * rules on oracle files are set aside; the lint-scope oracle owns them.
@@ -256,6 +257,10 @@ const baseTest = fc.record({
     [1, `duplicate`],
     [1, `move`],
     [1, `copy`],
+    // Only the whitespace inside a string literal of its body changes.
+    [1, `respace`],
+    // Only its indentation and line breaks change.
+    [1, `reformat`],
   ),
 })
 
@@ -298,6 +303,8 @@ const arbitrary = fc.record({
     additions: fc.array(addition, { maxLength: 2 }),
   }),
   stagedRows: fc.boolean(),
+  // Whether the commit stages the new file, or leaves it untracked.
+  stagedFresh: weighted([3, true], [1, false]),
   hookTarget: weighted([3, `rows`], [2, `fresh`], [1, `split`]),
   // The spelling of the checkout's path that the edit hook and the
   // pre-commit hook pass.
@@ -336,8 +343,12 @@ const EXTRA = `extra`
 // holds the only copy, which moved.
 //
 // A file that does not parse owes one report that says so, and none for its
-// tests: it has no current tests in the pool, so its merge-base tests stay
-// there, and a copy of one in the split file reads as moved.
+// tests. Whether it still holds a test is unknown, so its merge-base tests are
+// no evidence that a test moved: a test that the split file gains from it is
+// added.
+//
+// A test's text is its sequence of tokens and comments, so a change inside a
+// literal changes the test, and a change of layout does not.
 //
 // A computed title's identity is the title expression's source text. A
 // conditional `test.skip(condition, reason)` registers nothing, so it owes
@@ -404,7 +415,8 @@ function rowsReports(history) {
       group,
     )
     const identityLost = test.inDescribe && rows.groupRenamed
-    if (test.fate === `change`)
+    // A changed literal changes the test; a change of layout does not.
+    if (test.fate === `change` || test.fate === `respace`)
       lines.push(report(identityLost ? `adds` : `changes`, file, key))
     if (test.fate === `duplicate`) lines.push(report(`adds`, file, key))
     if (test.fate === `rename`)
@@ -437,12 +449,19 @@ function rowsReports(history) {
   return lines
 }
 
-/** The reports that the split file owes: one for each copy. */
-function splitReports(history) {
+/**
+ * The reports that the split file owes: one for each copy. When rows does not
+ * parse, its merge-base tests are no evidence of a move, so each moved test is
+ * added too, and so it is when `asCopies` says that rows keeps its merge-base
+ * text, as the index does when its changes are not staged.
+ */
+function splitReports(history, asCopies = false) {
   const { rows } = history
-  if (rows.fate === `deleted` || rows.broken) return []
+  // Without rows, a test in the split file moved there, whatever it was.
+  if (!asCopies && rows.fate === `deleted`) return []
+  const moved = asCopies || rows.broken
   return rows.tests.flatMap((test, index) =>
-    test.fate === `copy`
+    test.fate === `copy` || (moved && test.fate === `move`)
       ? [
           report(
             `adds`,
@@ -534,7 +553,22 @@ function predict(history) {
       notice: `none`,
     },
     changed: linted(all, 1),
-    named: linted([...fresh, ...split, ...(history.stagedRows ? rows : [])], 1),
+    // The pre-commit hook judges the index. When rows' changes are not
+    // staged, the index holds rows as at the merge-base, so a test in the
+    // split file is a copy of it.
+    named: linted(
+      [
+        ...(history.stagedFresh ? fresh : []),
+        ...(history.stagedRows ? split : splitReports(history, true)),
+        ...(history.stagedRows ? rows : []),
+      ],
+      1,
+      // The lint reports every oracle file that a staged module reaches
+      // (scripts.lint-scope), so the new oracle file is linted when it is
+      // staged, or when it imports the fixture module that every commit here
+      // stages.
+      oracleFails && (history.stagedFresh || history.fresh.imports === `local`),
+    ),
     ci: oracleFails ? { exit: 1, reports: [] } : outcome(all, 1),
     direct: outcome(all, 1),
     stop: history.stopActive ? hook([]) : { ...linted(all, 2), notice: `none` },
@@ -574,7 +608,15 @@ function styleOf({ module, imports, ext = `ts` }) {
   return { prefix, jsx: !/^[cm]?ts$/.test(ext), types: isTypeScript(ext) }
 }
 
-function registration(form, title, quoting, body, style, routed = false) {
+function registration(
+  form,
+  title,
+  quoting,
+  body,
+  style,
+  routed = false,
+  look = `plain`,
+) {
   const { prefix } = style
   // A condition that is not a literal, as `test.skip(isWebKit, reason)` has.
   if (form === `condition`) return `${prefix}test.skip(1 > 0, 'not here')`
@@ -589,12 +631,16 @@ function registration(form, title, quoting, body, style, routed = false) {
       ? [`const unusedRoute = () => oracleRoute('fixed history')`]
       : []),
     ...(form === `each` || form === `table` ? [] : [`const value = 1`]),
+    `const label = '${look === `respace` ? `a  b` : `a b`}'`,
     // JSX where the file may hold it, and otherwise a TypeScript cast that a
     // JSX parser rejects.
     ...(style.jsx ? [`const node = <b />`] : [`const typed = <number>value`]),
     `expect(value).toBe(${body})`,
   ]
-  const block = statements.map((line) => `  ${line}\n`).join(``)
+  const block =
+    look === `reformat`
+      ? statements.map((line) => `\n      ${line}\n`).join(``)
+      : statements.map((line) => `  ${line}\n`).join(``)
   const parameter =
     form === `each` ? `(value)` : form === `table` ? `({ value })` : `()`
   const testFunction = `${parameter} => {\n${block}}`
@@ -734,6 +780,10 @@ function rowsText(history, isHead) {
         test.quote,
         test.fate === `change` ? 2 : 1,
         style,
+        false,
+        test.fate === `respace` || test.fate === `reformat`
+          ? test.fate
+          : `plain`,
       ),
     )
     if (test.fate === `duplicate`)
@@ -1073,16 +1123,24 @@ async function observePaths(history, mutant) {
     // left out unless the history stages it. The pre-commit hook passes them
     // through the repository's lint-staged configuration, under the spelling
     // of the checkout's path that the history draws.
-    const staged = [
+    const stagedFiles = [
       FIXTURES.vitest,
-      fresh !== undefined ? freshFile : undefined,
+      fresh !== undefined && history.stagedFresh ? freshFile : undefined,
       splitHead !== undefined ? split : undefined,
       history.stagedRows && rows.fate !== `deleted` && changesRows(rows)
         ? rowsHeadFile(rows)
         : undefined,
-    ]
-      .filter((file) => file !== undefined)
-      .map((file) => join(hookRoot, file))
+    ].filter((file) => file !== undefined)
+    // The commit stages those files, and rows' deletion or rename when it
+    // stages rows; any other change stays in the working tree only.
+    await git(
+      `add`,
+      `-A`,
+      `--`,
+      ...stagedFiles,
+      ...(history.stagedRows && changesRows(rows) ? [rowsFile(rows.ext)] : []),
+    )
+    const staged = stagedFiles.map((file) => join(hookRoot, file))
     // lint-staged names files under its own directory, so a pre-commit hook
     // that runs under the symlink passes that spelling.
     const preCommit = await preCommitCommands(
@@ -1355,6 +1413,26 @@ function statesOf(history) {
   add(`jsx-in-javascript`, rowsOwe && rows.ext === `js`)
   add(`unparsed-file`, rows.fate !== `deleted` && rows.broken)
   add(
+    `moved-out-of-unparsed-file`,
+    rows.fate !== `deleted` &&
+      rows.broken &&
+      tests.some((test) => test.fate === `move`),
+  )
+  add(
+    `respaced-literal`,
+    live && !rows.groupRenamed && tests.some((test) => test.fate === `respace`),
+  )
+  add(
+    `reformatted-test`,
+    live && tests.some((test) => test.fate === `reformat`),
+  )
+  add(
+    `unstaged-move`,
+    !history.stagedRows &&
+      rows.fate !== `deleted` &&
+      tests.some((test) => test.fate === `move`),
+  )
+  add(
     `linked-hook-path`,
     history.hookSpelling === `link` && predict(history).edit.exit !== 0,
   )
@@ -1401,7 +1479,15 @@ function statesOf(history) {
   )
   add(
     `quoted-file-name`,
-    history.freshName === `unicode` && freshReports(history).length > 0,
+    history.freshName === `unicode` &&
+      history.stagedFresh &&
+      freshReports(history).length > 0,
+  )
+  add(
+    `quoted-untracked-name`,
+    history.freshName === `unicode` &&
+      !history.stagedFresh &&
+      freshReports(history).length > 0,
   )
   add(
     `linked-pre-commit-path`,
@@ -1717,6 +1803,29 @@ const constructions = [
       ),
   },
   {
+    name: `moved-out-of-unparsed-file`,
+    build: (history) => ({
+      ...withFirstTest(history, { fate: `move` }, { broken: true }),
+      hookTarget: `split`,
+    }),
+  },
+  {
+    name: `respaced-literal`,
+    build: (history) =>
+      withFirstTest(history, { fate: `respace` }, { groupRenamed: false }),
+  },
+  {
+    name: `reformatted-test`,
+    build: (history) => withFirstTest(history, { fate: `reformat` }),
+  },
+  {
+    name: `unstaged-move`,
+    build: (history) => ({
+      ...withFirstTest(history, { fate: `move` }),
+      stagedRows: false,
+    }),
+  },
+  {
     name: `retitled-constant`,
     build: (history) =>
       withFirstTest(history, { quote: `named`, fate: `rename` }),
@@ -1751,6 +1860,15 @@ const constructions = [
     build: (history) => ({
       ...withFresh(history, `ordinary`, {}),
       freshName: `unicode`,
+      stagedFresh: true,
+    }),
+  },
+  {
+    name: `quoted-untracked-name`,
+    build: (history) => ({
+      ...withFresh(history, `ordinary`, {}),
+      freshName: `unicode`,
+      stagedFresh: false,
     }),
   },
   {
@@ -1830,6 +1948,7 @@ const reportedPullRequest = {
   hookTarget: `rows`,
   hookSpelling: `real`,
   freshName: `ascii`,
+  stagedFresh: true,
   stopActive: false,
   installed: true,
 }
@@ -1843,6 +1962,7 @@ const reviewed = {
   hookTarget: `rows`,
   hookSpelling: `real`,
   freshName: `ascii`,
+  stagedFresh: true,
   stopActive: false,
   installed: true,
 }
@@ -2139,15 +2259,9 @@ const mutants = [
     id: `edit-judges-every-changed-file`,
     history: { constructed: `edit-beside-other-reports` },
     file: FEEDBACK,
-    find: `unitTestReports(root, { files: touched })`,
-    replace: `unitTestReports(root, {})`,
-  },
-  {
-    id: `pre-commit-judges-every-changed-file`,
-    history: { constructed: `partial-stage` },
-    file: FEEDBACK,
-    find: `positionals.map((file) => realSpelling(resolve(file))),`,
-    replace: `changedFiles(),`,
+    find: `        files: touched,
+`,
+    replace: ``,
   },
   {
     id: `copy-matches-across-files-first`,
@@ -2226,8 +2340,8 @@ const mutants = [
     id: `parse-failures-silent`,
     history: { constructed: `unparsed-file` },
     file: CHECK,
-    find: `return { file, base: baseTests, head: [], error }`,
-    replace: `return { file, base: baseTests, head: [] }`,
+    find: `return { file, base: [], head: [], error }`,
+    replace: `return { file, base: [], head: [] }`,
   },
   {
     id: `cli-crashes-without-install`,
@@ -2298,8 +2412,15 @@ const mutants = [
     replace: `positionals.map((file) => resolve(file)),`,
   },
   {
-    id: `quoted-git-paths`,
+    id: `quoted-git-diff-paths`,
     history: { constructed: `quoted-file-name` },
+    file: FEEDBACK,
+    find: `git(\`diff\`, \`--name-only\`, \`-z\`, \`--diff-filter=ACMR\`, base),`,
+    replace: `git(\`diff\`, \`--name-only\`, \`--diff-filter=ACMR\`, base),`,
+  },
+  {
+    id: `quoted-git-paths`,
+    history: { constructed: `quoted-untracked-name` },
     file: FEEDBACK,
     find: `git(\`ls-files\`, \`-z\`, \`--others\`, \`--exclude-standard\`),`,
     replace: `git(\`ls-files\`, \`--others\`, \`--exclude-standard\`),`,
@@ -2368,6 +2489,34 @@ const mutants = [
     find: `            ...(namedTitle ? [title] : []),
 `,
     replace: ``,
+  },
+  {
+    id: `identity-from-collapsed-text`,
+    history: { constructed: `respaced-literal` },
+    file: CHECK,
+    find: `            .map(textOf)`,
+    replace: `            .map((part) => text.slice(...part.range).replace(/\\s+/g, \` \`))`,
+  },
+  {
+    id: `identity-from-raw-text`,
+    history: { constructed: `reformatted-test` },
+    file: CHECK,
+    find: `            .map(textOf)`,
+    replace: `            .map((part) => text.slice(...part.range))`,
+  },
+  {
+    id: `unparsed-files-as-move-sources`,
+    history: { constructed: `moved-out-of-unparsed-file` },
+    file: CHECK,
+    find: `return { file, base: [], head: [], error }`,
+    replace: `return { file, base: baseTests, head: [], error }`,
+  },
+  {
+    id: `pre-commit-reads-working-tree`,
+    history: { constructed: `unstaged-move` },
+    file: FEEDBACK,
+    find: `staged: scope === \`named\`,`,
+    replace: `staged: false,`,
   },
   {
     id: `command-line-always-fails`,

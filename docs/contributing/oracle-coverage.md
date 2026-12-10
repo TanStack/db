@@ -4648,8 +4648,9 @@ imports only the configuration hold ordinary tests). A unit-test-only change to
 lint path before this rule.
 `scripts/unit-test-ratchet-oracle.property.test.js` owns the rule
 (`scripts.unit-test-ratchet`). It generates an existing test file whose
-tests are kept, changed, removed, renamed, duplicated, moved to another file,
-or copied there, under a `describe` block that may be renamed; new tests in
+tests are kept, changed (in their body, in a literal's inner whitespace, or
+only in layout, which owes nothing), removed, renamed, duplicated, moved to
+another file (also out of a file left unparsable), or copied there, under a `describe` block that may be renamed; new tests in
 ten registration forms, under literal or computed titles or with the title
 and test function in constants (beside same-named declarations that the call
 does not see, and through a cast); Vitest or Playwright names taken from the
@@ -4665,12 +4666,13 @@ the body declares and never calls.
 It runs six paths in a temporary repository, with or without an install: the
 edit hook, under the checkout's real path or a symlink to it; `lint:changed`;
 the commands that the repository's lint-staged configuration gives the
-pre-commit hook, under either spelling; CI's `lint:oracles` command from
+pre-commit hook, under either spelling, judging the files as staged, with the
+existing test file's changes and the new file staged or not; CI's `lint:oracles` command from
 package.json; the check on its own; and the stop hook, on a turn that a stop
 hook has or has not continued. It compares each path's reports, coverage-map
-pointer, exit status, and a hook's JSON notice with the model. Each of its 56
+pointer, exit status, and a hook's JSON notice with the model. Each of its 61
 states has a constructed history, reached in both campaigns, and each of its
-58 source mutants (the `mutants` list in the file) fails it. Each history that the
+62 source mutants (the `mutants` list in the file) fails it. Each history that the
 review of 2026-12-09 reported stays as a fixed history. The lint-scope oracle
 (`scripts.lint-scope`) sets the ratchet's `(unit-test-ratchet)` lines aside,
 by the same decision: the ratchet oracle owns them, and judges the exit
@@ -4684,13 +4686,17 @@ call; a module that is not a test file and takes `it` from a local fixture
 module or from Vitest globals is not judged; registrations through a helper's
 parameter are not generated.
 Allowance (maintainer decision, 2026-12-09), for two gaps in
-`scripts/check-new-unit-tests.mjs`. First, a merge-base file that does not
+`scripts/check-new-unit-tests.mjs`, and for the gap report alone in this
+change's functions of `scripts/agent-lint-feedback.mjs` (`realSpelling`,
+`repositoryFiles`, `selectFiles`, `unitTestReport`, and the main block) and
+`scripts/check-oracle-run-counts.mjs` (the JSX parse option), whose oracles
+read those scripts from disk in the same way. First, a merge-base file that does not
 parse throws, and no history generates one: every committed file passes the
 repository's lint parse, so the throw only shows that this parser's options
 disagree with the repository's. Second, no gap report has run on the file.
 Each mutant costs a full campaign of about eleven minutes, and the oracle runs
 copies of the scripts in temporary repositories, which the gap tool's mutants
-cannot reach: it serves its mutants through Vite's module graph. The 58
+cannot reach: it serves its mutants through Vite's module graph. The 62
 source mutants in the oracle file stand in for it.
 
 The conversion also moved model-only reach censuses out of their oracle

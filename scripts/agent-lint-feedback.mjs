@@ -620,7 +620,11 @@ function unitTestReport(scope, touched) {
   if (scope === `all`) return { text: ``, failed: false }
   try {
     return {
-      text: unitTestReports(root, { files: touched })
+      // The named files are the pre-commit hook's: it judges them as staged.
+      text: unitTestReports(root, {
+        files: touched,
+        staged: scope === `named`,
+      })
         .map(unitTestReportLine)
         .join(`\n`),
       failed: false,

@@ -10,8 +10,9 @@
  *
  * A registration is a call of `it` or `test`, with modifiers such as
  * `.each(table)` or `.skip`, and is identified by its title under the titles
- * of the `describe` or `test.describe` blocks around it, and by its source
- * text with whitespace runs collapsed. In a test file (`.test.`, `.spec.`, or
+ * of the `describe` or `test.describe` blocks around it, and by its text as a
+ * sequence of tokens and comments: a change inside a literal changes the
+ * test, and a change of layout does not. In a test file (`.test.`, `.spec.`, or
  * `.test-d.`), the names count however they are bound, so Vitest globals and
  * a local fixture module count. In any other module, only names imported from
  * `vitest` or `@playwright/test` count. An import under another name, and a
@@ -42,8 +43,13 @@
  * oracle module, other than the oracle configuration, may gain `.fails`
  * witnesses (maintainer decision, 2026-12-09).
  *
+ * A file that does not parse is reported, and its tests are not judged.
+ * Whether it still holds a merge-base test is unknown, so none of its
+ * merge-base tests is evidence that a test moved from it.
+ *
  * scripts/agent-lint-feedback.mjs reports the edited, named, or changed files
- * through `unitTestReports`. Run directly (`pnpm lint:oracles` runs it), this
+ * through `unitTestReports`; the named files are the pre-commit hook's, judged
+ * as the commit stages them. Run directly (`pnpm lint:oracles` runs it), this
  * script judges every file that the branch changed:
  *
  *   node scripts/check-new-unit-tests.mjs
@@ -123,16 +129,16 @@ function git(root, args) {
 }
 
 /**
- * The text of each file at `base`, or undefined for a file that did not exist
- * there. One `git cat-file` process reads them all, and any other answer for a
+ * The text of each file at `revision`, the index when it is empty, or
+ * undefined for a file that does not exist there. One `git cat-file` process reads them all, and any other answer for a
  * file throws, so a test is never judged against a file that only seemed to be
  * missing.
  */
-function baseTexts(root, base, files) {
+function textsAt(root, revision, files) {
   if (files.length === 0) return []
   const output = execFileSync(`git`, [`cat-file`, `--batch`, `-z`], {
     cwd: root,
-    input: files.map((file) => `${base}:${file}\0`).join(``),
+    input: files.map((file) => `${revision}:${file}\0`).join(``),
     maxBuffer: Infinity,
     stdio: [`pipe`, `pipe`, `ignore`],
   })
@@ -141,7 +147,7 @@ function baseTexts(root, base, files) {
     const end = output.indexOf(`\n`, at)
     const header = output.toString(`utf8`, at, end)
     at = end + 1
-    if (header === `${base}:${file} missing`) return undefined
+    if (header === `${revision}:${file} missing`) return undefined
     const blob = /^[0-9a-f]+ blob (\d+)$/.exec(header)
     if (blob === null)
       throw new Error(`git cat-file answered "${header}" for ${file}`)
@@ -153,8 +159,17 @@ function baseTexts(root, base, files) {
 }
 
 /** Every file that differs from `base`, deleted and untracked files included. */
-function changedPaths(root, base) {
+function changedPaths(root, base, staged) {
   const names = (args) => git(root, args).split(`\0`).filter(Boolean)
+  if (staged)
+    return names([
+      `diff`,
+      `--cached`,
+      `--name-only`,
+      `--no-renames`,
+      `-z`,
+      base,
+    ])
   return [
     ...names([`diff`, `--name-only`, `--no-renames`, `-z`, base]),
     ...names([`ls-files`, `--others`, `--exclude-standard`, `-z`]),
@@ -226,6 +241,8 @@ function testRegistrations(text, file) {
   const ast = parse(text, {
     range: true,
     loc: true,
+    tokens: true,
+    comment: true,
     // TypeScript's own extensions forbid JSX, so `<T>value` stays a cast.
     jsx: !/\.[cm]?ts$/.test(file),
     sourceType: `module`,
@@ -386,6 +403,32 @@ function testRegistrations(text, file) {
     return `test`
   }
 
+  // A part's tokens and comments, so that a change of layout leaves its text
+  // as it was, and a change inside a literal does not.
+  const pieces = [...ast.tokens, ...ast.comments].sort(
+    (a, b) => a.range[0] - b.range[0],
+  )
+  const textOf = (part) => {
+    let low = 0
+    let high = pieces.length
+    while (low < high) {
+      const middle = (low + high) >> 1
+      if (pieces[middle].range[0] < part.range[0]) low = middle + 1
+      else high = middle
+    }
+    const words = []
+    for (let at = low; at < pieces.length; at++) {
+      const piece = pieces[at]
+      if (piece.range[1] > part.range[1]) break
+      words.push(
+        piece.type === `Line` || piece.type === `Block`
+          ? text.slice(...piece.range).replace(/\s+/g, ` `)
+          : piece.value,
+      )
+    }
+    return words.join(` `)
+  }
+
   const tests = []
   const visit = (node, path, parent) => {
     if (Array.isArray(node)) {
@@ -419,9 +462,8 @@ function testRegistrations(text, file) {
             ...(namedTitle ? [title] : []),
             ...(named ? [run] : []),
           ]
-            .map((part) => text.slice(...part.range))
-            .join(` `)
-            .replace(/\s+/g, ` `),
+            .map(textOf)
+            .join(` `),
           line: node.loc.start.line,
           fails: chainOf(node.callee).names.includes(`fails`),
           routed: routed(node),
@@ -462,14 +504,18 @@ function exempt(file, linked, test) {
  * the repository's lint parses every committed file, so this parser's options
  * disagree with the repository's, and no comparison would be right.
  */
-function loadFiles(root, base, files) {
-  const before = baseTexts(root, base, files)
-  return files.map((file, index) => loadFile(root, file, before[index]))
+function loadFiles(root, base, files, staged) {
+  const before = textsAt(root, base, files)
+  const after = staged
+    ? textsAt(root, ``, files)
+    : files.map((file) => {
+        const path = resolve(root, file)
+        return existsSync(path) ? readFileSync(path, `utf8`) : undefined
+      })
+  return files.map((file, index) => loadFile(file, before[index], after[index]))
 }
 
-function loadFile(root, file, before) {
-  const path = resolve(root, file)
-  const after = existsSync(path) ? readFileSync(path, `utf8`) : undefined
+function loadFile(file, before, after) {
   const read = (text) =>
     text !== undefined && mayRegister(file, text)
       ? testRegistrations(text, file)
@@ -493,7 +539,9 @@ function loadFile(root, file, before) {
       })),
     }
   } catch (error) {
-    return { file, base: baseTests, head: [], error }
+    // Whether the file still holds a merge-base test is unknown, so none of
+    // them is evidence that a test moved from it.
+    return { file, base: [], head: [], error }
   }
 }
 
@@ -571,9 +619,11 @@ export function unitTestReports(root, options = {}) {
         ].filter(judgedPath)
   if (scope?.length === 0) return []
   const base = mergeBase(root)
-  const changed = changedPaths(root, base).filter(judgedPath)
+  // The pre-commit hook judges the commit: the staged files, as staged.
+  const staged = options.staged === true
+  const changed = changedPaths(root, base, staged).filter(judgedPath)
   const judged = new Set(scope ?? changed)
-  const entries = loadFiles(root, base, [...judged])
+  const entries = loadFiles(root, base, [...judged], staged)
   const reports = entries.flatMap(({ file, error }) =>
     error === undefined
       ? []
@@ -594,6 +644,7 @@ export function unitTestReports(root, options = {}) {
             root,
             base,
             changed.filter((file) => !judged.has(file)),
+            staged,
           ),
         ]
       : entries
