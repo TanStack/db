@@ -24,12 +24,18 @@ import {
   checkGroupedProjection,
   checkPredicateInterval,
   checkWeightedFacade,
+  conservationFreedomStates,
+  conservationReach,
+  distinctAllocationOne,
+  groupedProjectionCuts,
   groupedProjectionLaw,
   groupedProjectionModel,
   groupedProjectionState,
   predicateIntervalLaw,
   predicateIntervalModel,
   predicateIntervalState,
+  survivorRefresh,
+  weightedFacadeCuts,
   weightedFacadeLaw,
   weightedFacadeModel,
   weightedFacadeState,
@@ -38,9 +44,7 @@ import type {
   GroupedProjectionHistory,
   PredicateIntervalHistory,
   WeightedFacadeHistory,
-  groupedProjectionCuts,
   predicateIntervalCuts,
-  weightedFacadeCuts,
 } from './includes-projection-conservation-check-oracle.js'
 import type { Observation } from '../oracle-config.js'
 import type { DeltaEvent, Effect } from '../../src/query/effect.js'
@@ -58,7 +62,77 @@ import type { DeltaEvent, Effect } from '../../src/query/effect.js'
  * Source facts, exact negative support, old immutable fixture functions,
  * child-only cuts and full retirement/current reentry remain observable.
  * No provider/framework, global lifetime policy or callback-count claim.
+ *
+ * The compiler refreshes surviving output at partial retirement and allocates
+ * one DISTINCT function for compressed input. Those choices are required reach
+ * states here; the actual Effect owner reaches the other choice of each pair.
+ * Every obligation of the shared comparison also has a calibration that edits
+ * a generated production trace into the wrong answer it must reject.
  */
+/**
+ * Calibration edits for the partial signed-conservation judgment. Each edit
+ * rewrites an actual production trace into one wrong answer, and a named
+ * obligation must reject it. An edit reads only the observed trace and the
+ * plan, never production internals, so it applies to every generated base of
+ * the constructed history it binds. The reference numbers below are the
+ * observer's alpha-names: a fresh one names a function no cut delivered.
+ */
+type SignedCut = {
+  error: unknown
+  deltas: Array<{ value: unknown; weight: number }>
+  functions?: Array<{ reference: number; value?: unknown; error?: string }>
+}
+function editCut(
+  trace: ReadonlyArray<Observation>,
+  checkpoint: string,
+  edit: (cut: SignedCut) => SignedCut,
+): ReadonlyArray<Observation> {
+  return trace.map((entry) =>
+    entry.checkpoint === checkpoint
+      ? { ...entry, value: edit(entry.value as SignedCut) }
+      : entry,
+  )
+}
+function freshReference(trace: ReadonlyArray<Observation>): number {
+  let used = -1
+  for (const { value } of trace) {
+    const cut = value as Partial<SignedCut> | null
+    if (!cut || !Array.isArray(cut.deltas)) continue
+    for (const delta of cut.deltas) {
+      const reference = (delta.value as { reference?: unknown } | null)
+        ?.reference
+      if (typeof reference === `number`) used = Math.max(used, reference)
+    }
+    for (const probe of cut.functions ?? [])
+      used = Math.max(used, probe.reference)
+  }
+  return used + 1
+}
+/** The selected functions still delivered after `checkpoint`'s own output. */
+function liveFunctions(
+  trace: ReadonlyArray<Observation>,
+  cuts: ReadonlyArray<string>,
+  checkpoint: string,
+): Array<{ value: { reference: number }; weight: number }> {
+  const live = new Map<
+    number,
+    { value: { reference: number }; weight: number }
+  >()
+  for (const cut of cuts.slice(0, cuts.indexOf(checkpoint) + 1)) {
+    const observed = trace.find((entry) => entry.checkpoint === cut)
+      ?.value as SignedCut
+    for (const { value, weight } of observed.deltas) {
+      const selected = value as { reference: number }
+      const previous = live.get(selected.reference)?.weight ?? 0
+      live.set(selected.reference, {
+        value: selected,
+        weight: previous + weight,
+      })
+    }
+  }
+  return [...live.values()].filter(({ weight }) => weight > 0)
+}
+
 export function registerProjectionConservationOracles() {
   // A union exports a public payload. A later join adds another source value to
   // that input, so retaining the union payload alone cannot identify a projection
@@ -1596,20 +1670,41 @@ export function registerProjectionConservationOracles() {
       }),
       runs: 16,
       fixedSeeds: [131],
-      states: groupedProjectionStates.map(({ name }) => name),
-      constructed: groupedProjectionStates.flatMap((state) =>
-        Array.from({ length: 5 }, (_, index) => ({
-          name: `${state.name}/${index}`,
-          enters: [state.name],
+      // The compiler refreshes the surviving group's selected function at
+      // partial retirement. No production path preserves it: see the limits.
+      states: [
+        ...groupedProjectionStates.map(({ name }) => name),
+        survivorRefresh,
+      ],
+      measured: conservationFreedomStates.filter(
+        (state) => state !== survivorRefresh,
+      ),
+      constructed: [
+        ...groupedProjectionStates.flatMap((state) =>
+          Array.from({ length: 5 }, (_, index) => ({
+            name: `${state.name}/${index}`,
+            enters: [state.name],
+            build: (
+              sample: GroupedProjectionHistory,
+            ): GroupedProjectionHistory => ({
+              ...sample,
+              shape: state.shape,
+              depth: state.depth,
+            }),
+          })),
+        ),
+        {
+          name: `survivor refresh/nested/QueryRef depth=1`,
+          enters: [`nested/QueryRef depth=1`, survivorRefresh],
           build: (
             sample: GroupedProjectionHistory,
           ): GroupedProjectionHistory => ({
             ...sample,
-            shape: state.shape,
-            depth: state.depth,
+            shape: `nested`,
+            depth: 1,
           }),
-        })),
-      ),
+        },
+      ],
       fixed: [
         {
           name: `partial grouped support retires the original selected function`,
@@ -1618,6 +1713,8 @@ export function registerProjectionConservationOracles() {
       ],
     },
     resolve: (history) => history,
+    reached: (_history, trace) =>
+      conservationReach(trace, `partial group support retirement`),
     // Source multiplicity affects one selected group. The partial comparison
     // permits lawful reference refresh and uses no expected allocation ordinals.
     model: groupedProjectionModel,
@@ -1734,6 +1831,7 @@ export function registerProjectionConservationOracles() {
       {
         name: `rejects a missing full group retirement`,
         law: groupedProjectionLaw,
+        difference: `wrong known result multiplicity`,
         history: { constructed: `nested/QueryRef depth=1/0` },
         corrupt: (trace: ReadonlyArray<Observation>) =>
           trace.map((entry) =>
@@ -1741,6 +1839,100 @@ export function registerProjectionConservationOracles() {
               ? { ...entry, value: { ...(entry.value as object), deltas: [] } }
               : entry,
           ),
+      },
+      // A balanced pair can hide a negative for a function no cut delivered.
+      {
+        name: `rejects retirement of an uninserted function`,
+        law: groupedProjectionLaw,
+        difference: `unmatched exact retirement`,
+        history: { constructed: `nested/QueryRef depth=1/1` },
+        corrupt: (trace: ReadonlyArray<Observation>, history) => {
+          const absent = freshReference(trace)
+          return editCut(trace, `partial group support retirement`, (cut) => ({
+            ...cut,
+            deltas: [
+              ...cut.deltas,
+              {
+                value: { reference: absent, group: history.first },
+                weight: -1,
+              },
+              {
+                value: { reference: absent + 1, group: history.first },
+                weight: 1,
+              },
+            ],
+          }))
+        },
+      },
+      // A lawful refresh retires the survivor exactly, but its replacement
+      // must still select the current group. Only the later replacement cut
+      // may select first + step.
+      {
+        name: `rejects a balanced refresh with an impossible group meaning`,
+        law: groupedProjectionLaw,
+        difference: `wrong current selected meaning`,
+        history: { constructed: `conditional/QueryRef depth=2/0` },
+        corrupt: (trace: ReadonlyArray<Observation>, history) => {
+          const replacement = freshReference(trace)
+          const wrong = history.first + history.step
+          return editCut(trace, `partial group support retirement`, (cut) => ({
+            ...cut,
+            deltas: [
+              ...liveFunctions(
+                trace,
+                groupedProjectionCuts,
+                `partial group support retirement`,
+              ).map(({ value, weight }) => ({ value, weight: -weight })),
+              ...cut.deltas,
+              { value: { reference: replacement, group: wrong }, weight: 1 },
+            ],
+            functions: [
+              ...(cut.functions ?? []),
+              { reference: replacement, value: wrong },
+            ],
+          }))
+        },
+      },
+      // Fixture functions close over an immutable number. Retirement does not
+      // end that obligation: every function ever delivered is probed again.
+      {
+        name: `rechecks a retired immutable fixture function`,
+        law: groupedProjectionLaw,
+        difference: `prior function snapshot changed or was not observed`,
+        history: { constructed: `array/QueryRef depth=1/0` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          editCut(trace, `full group support retirement`, (cut) => ({
+            ...cut,
+            functions: (cut.functions ?? []).map((probe, index) =>
+              index === 0
+                ? { ...probe, value: (probe.value as number) + 1 }
+                : probe,
+            ),
+          })),
+      },
+      // A function inserted and retired in one cut nets to zero, yet it was
+      // delivered, so its captured result is still checked.
+      {
+        name: `rechecks an immutable function that canceled in one cut`,
+        law: groupedProjectionLaw,
+        difference: `prior function snapshot changed or was not observed`,
+        history: { constructed: `nested/QueryRef depth=2/0` },
+        corrupt: (trace: ReadonlyArray<Observation>, history) => {
+          const canceled = freshReference(trace)
+          const selected = { reference: canceled, group: history.first }
+          return editCut(trace, `initial group`, (cut) => ({
+            ...cut,
+            deltas: [
+              { value: selected, weight: 1 },
+              { value: selected, weight: -1 },
+              ...cut.deltas,
+            ],
+            functions: [
+              ...(cut.functions ?? []),
+              { reference: canceled, value: history.first + 1 },
+            ],
+          }))
+        },
       },
     ],
   })
@@ -2108,20 +2300,71 @@ export function registerProjectionConservationOracles() {
       }),
       runs: 16,
       fixedSeeds: [131],
-      states: weightedFacadeStates.map(({ name }) => name),
-      constructed: weightedFacadeStates.flatMap((state) =>
-        Array.from({ length: 5 }, (_, index) => ({
-          name: `${state.name}/${index}`,
-          enters: [state.name],
+      // The compiler refreshes survivors and allocates one DISTINCT function
+      // for compressed input. The actual Effect owner reaches the other choice
+      // of each pair with the same model and comparison.
+      states: [
+        ...weightedFacadeStates.map(({ name }) => name),
+        survivorRefresh,
+        distinctAllocationOne,
+      ],
+      measured: conservationFreedomStates.filter(
+        (state) => state !== survivorRefresh && state !== distinctAllocationOne,
+      ),
+      constructed: [
+        ...weightedFacadeStates.flatMap((state) =>
+          Array.from({ length: 5 }, (_, index) => ({
+            name: `${state.name}/${index}`,
+            enters: [state.name],
+            build: (sample: WeightedFacadeHistory): WeightedFacadeHistory => ({
+              ...sample,
+              operator: state.operator,
+              kind: state.kind,
+              readsFacade: state.readsFacade,
+              having: state.having,
+            }),
+          })),
+        ),
+        {
+          name: `survivor refresh/plain/record`,
+          enters: [`plain/record/reads=true/having=false`, survivorRefresh],
           build: (sample: WeightedFacadeHistory): WeightedFacadeHistory => ({
             ...sample,
-            operator: state.operator,
-            kind: state.kind,
-            readsFacade: state.readsFacade,
-            having: state.having,
+            operator: `plain`,
+            kind: `record`,
+            readsFacade: true,
+            having: false,
           }),
-        })),
-      ),
+        },
+        {
+          name: `DISTINCT function allocation one`,
+          enters: [
+            `distinct/reference/reads=true/having=false`,
+            distinctAllocationOne,
+          ],
+          build: (sample: WeightedFacadeHistory): WeightedFacadeHistory => ({
+            ...sample,
+            operator: `distinct`,
+            kind: `reference`,
+            readsFacade: true,
+            having: false,
+          }),
+        },
+        // One surviving source occurrence bounds DISTINCT scalar output to one
+        // value, though two meanings are each permitted after partial retirement.
+        {
+          name: `one survivor/distinct/scalar`,
+          enters: [`distinct/scalar/reads=true/having=false`],
+          build: (sample: WeightedFacadeHistory): WeightedFacadeHistory => ({
+            ...sample,
+            operator: `distinct`,
+            kind: `scalar`,
+            readsFacade: true,
+            having: false,
+            support: 2,
+          }),
+        },
+      ],
       fixed: [
         {
           name: `changed facade contents cannot rewrite a weighted retirement`,
@@ -2168,6 +2411,14 @@ export function registerProjectionConservationOracles() {
       ...history,
       removed: Math.min(history.removed, history.added),
     }),
+    reached: (history, trace) =>
+      conservationReach(
+        trace,
+        `partial support retirement`,
+        history.operator === `distinct` && history.kind === `reference`
+          ? `initial`
+          : undefined,
+      ),
     model: weightedFacadeModel,
     async driver(history, observe) {
       const parents = createControlledCollection(`weighted-facade-parent`, [
@@ -2394,6 +2645,169 @@ export function registerProjectionConservationOracles() {
               : entry,
           ),
       },
+      // The calibrations below bind generated bases. `grown` is the facade
+      // count after child growth, the meaning a fresh entry reads; `initial`
+      // is the meaning captured before it. Added children make them differ.
+      {
+        name: `rejects repeated DISTINCT support for the same function`,
+        law: weightedFacadeLaw,
+        difference: `repeated support for one DISTINCT selected value`,
+        history: { constructed: `DISTINCT function allocation one` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          editCut(trace, `initial`, (cut) => ({
+            ...cut,
+            deltas: [{ value: cut.deltas[0]!.value, weight: 2 }],
+          })),
+      },
+      {
+        name: `rejects more DISTINCT functions than positive source support`,
+        law: weightedFacadeLaw,
+        difference: `wrong known result multiplicity`,
+        history: {
+          constructed: `distinct/reference/reads=true/having=false/0`,
+        },
+        corrupt: (trace: ReadonlyArray<Observation>, history) => {
+          const first = freshReference(trace)
+          const excess = Array.from(
+            { length: history.support + 1 },
+            (_, index) => first + index,
+          )
+          return editCut(trace, `initial`, (cut) => ({
+            ...cut,
+            deltas: excess.map((reference) => ({
+              value: { reference, count: history.initial },
+              weight: 1,
+            })),
+            functions: excess.map((reference) => ({
+              reference,
+              value: history.initial,
+            })),
+          }))
+        },
+      },
+      {
+        name: `rejects two DISTINCT scalar meanings from one surviving input`,
+        law: weightedFacadeLaw,
+        difference: `wrong known result multiplicity`,
+        history: { constructed: `one survivor/distinct/scalar` },
+        corrupt: (trace: ReadonlyArray<Observation>, history) =>
+          editCut(trace, `partial support retirement`, (cut) => ({
+            ...cut,
+            deltas: [{ value: history.initial + history.added, weight: 1 }],
+          })),
+      },
+      {
+        name: `rejects a weighted negative with a newly read meaning`,
+        law: weightedFacadeLaw,
+        difference: `unmatched exact retirement`,
+        history: { constructed: `plain/record/reads=true/having=false/0` },
+        corrupt: (trace: ReadonlyArray<Observation>, history) =>
+          editCut(trace, `partial support retirement`, (cut) => ({
+            ...cut,
+            deltas: [
+              { value: { count: history.initial + history.added }, weight: -1 },
+            ],
+          })),
+      },
+      {
+        name: `rejects lost plain weighted multiplicity`,
+        law: weightedFacadeLaw,
+        difference: `wrong known result multiplicity`,
+        history: { constructed: `plain/record/reads=true/having=false/1` },
+        corrupt: (trace: ReadonlyArray<Observation>, history) =>
+          editCut(trace, `partial support retirement`, (cut) => ({
+            ...cut,
+            deltas: [{ value: { count: history.initial }, weight: -2 }],
+          })),
+      },
+      {
+        name: `rejects support remaining after full weighted retirement`,
+        law: weightedFacadeLaw,
+        difference: `wrong known result multiplicity`,
+        history: { constructed: `plain/record/reads=true/having=false/2` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          editCut(trace, `full support retirement`, (cut) => ({
+            ...cut,
+            deltas: [],
+          })),
+      },
+      {
+        name: `rejects stale weighted values at fresh entry`,
+        law: weightedFacadeLaw,
+        difference: `wrong current selected meaning`,
+        history: { constructed: `plain/record/reads=true/having=false/3` },
+        corrupt: (trace: ReadonlyArray<Observation>, history) =>
+          editCut(trace, `support restoration`, (cut) => ({
+            ...cut,
+            deltas: [
+              { value: { count: history.initial }, weight: history.support },
+            ],
+          })),
+      },
+      {
+        name: `rejects a child-only output dependency`,
+        law: weightedFacadeLaw,
+        difference: `wrong current selected meaning`,
+        history: { constructed: `plain/record/reads=true/having=false/4` },
+        corrupt: (trace: ReadonlyArray<Observation>, history) =>
+          editCut(trace, `child growth`, (cut) => ({
+            ...cut,
+            deltas: [
+              { value: { count: history.initial }, weight: -history.support },
+              {
+                value: { count: history.initial + history.added },
+                weight: history.support,
+              },
+            ],
+          })),
+      },
+      // The replacement keeps every earlier obligation, including the meaning,
+      // so only the child-only guard can reject the new function.
+      {
+        name: `rejects same-meaning child-only function refresh at its own guard`,
+        law: weightedFacadeLaw,
+        difference: `hidden child-only dependency`,
+        history: {
+          constructed: `distinct/reference/reads=true/having=false/1`,
+        },
+        corrupt: (trace: ReadonlyArray<Observation>, history) => {
+          const replacement = freshReference(trace)
+          return editCut(trace, `child growth`, (cut) => ({
+            ...cut,
+            deltas: [
+              ...liveFunctions(trace, weightedFacadeCuts, `child growth`).map(
+                ({ value, weight }) => ({ value, weight: -weight }),
+              ),
+              ...cut.deltas,
+              {
+                value: { reference: replacement, count: history.initial },
+                weight: 1,
+              },
+            ],
+            functions: [
+              ...(cut.functions ?? []),
+              { reference: replacement, value: history.initial },
+            ],
+          }))
+        },
+      },
+      {
+        name: `requires the changed facade premise`,
+        law: weightedFacadeLaw,
+        history: { constructed: `plain/record/reads=true/having=false/0` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.filter(
+            ({ checkpoint }) => checkpoint !== `changed weighted facade`,
+          ),
+      },
+      {
+        name: `requires the receiving reach`,
+        law: weightedFacadeLaw,
+        difference: `The changed public facade did not reach this input path.`,
+        history: { constructed: `plain/record/reads=true/having=false/0` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+      },
     ],
   })
 
@@ -2435,21 +2849,43 @@ export function registerProjectionConservationOracles() {
       }),
       runs: 16,
       fixedSeeds: [131],
-      states: predicateIntervalStates.map(({ name }) => name),
-      constructed: predicateIntervalStates.flatMap((state) =>
-        Array.from({ length: 5 }, (_, index) => ({
-          name: `${state.name}/${index}`,
-          enters: [state.name],
+      // The compiler judges a surviving predicate decision again at partial
+      // retirement. The actual Effect owner reaches survivor preservation.
+      states: [
+        ...predicateIntervalStates.map(({ name }) => name),
+        survivorRefresh,
+      ],
+      measured: conservationFreedomStates.filter(
+        (state) => state !== survivorRefresh,
+      ),
+      constructed: [
+        ...predicateIntervalStates.flatMap((state) =>
+          Array.from({ length: 5 }, (_, index) => ({
+            name: `${state.name}/${index}`,
+            enters: [state.name],
+            build: (
+              sample: PredicateIntervalHistory,
+            ): PredicateIntervalHistory => ({
+              ...sample,
+              mode: state.mode,
+              operator: state.operator,
+              initialVisible: state.initialVisible,
+            }),
+          })),
+        ),
+        {
+          name: `survivor refresh/where/plain`,
+          enters: [`where/plain/initial-visible=false`, survivorRefresh],
           build: (
             sample: PredicateIntervalHistory,
           ): PredicateIntervalHistory => ({
             ...sample,
-            mode: state.mode,
-            operator: state.operator,
-            initialVisible: state.initialVisible,
+            mode: `where`,
+            operator: `plain`,
+            initialVisible: false,
           }),
-        })),
-      ),
+        },
+      ],
       fixed: [
         {
           name: `an initially rejected predicate cannot emit an unmatched negative`,
@@ -2487,6 +2923,8 @@ export function registerProjectionConservationOracles() {
       ],
     },
     resolve: (history) => history,
+    reached: (_history, trace) =>
+      conservationReach(trace, `predicate partial retirement`),
     model: predicateIntervalModel,
     async driver(history, observe) {
       const parents = createControlledCollection(`predicate-interval-parent`, [
@@ -2639,6 +3077,7 @@ export function registerProjectionConservationOracles() {
       {
         name: `rejects an unmatched predicate retirement`,
         law: predicateIntervalLaw,
+        difference: `unmatched exact retirement`,
         history: { constructed: `where/plain/initial-visible=false/0` },
         corrupt: (trace: ReadonlyArray<Observation>) =>
           trace.map((entry) =>
@@ -2649,6 +3088,30 @@ export function registerProjectionConservationOracles() {
                 }
               : entry,
           ),
+      },
+      {
+        name: `rejects support remaining after full predicate retirement`,
+        law: predicateIntervalLaw,
+        difference: `wrong known result multiplicity`,
+        history: { constructed: `where/plain/initial-visible=false/1` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          editCut(trace, `predicate full retirement`, (cut) => ({
+            ...cut,
+            deltas: [...cut.deltas, { value: 1, weight: 1 }],
+          })),
+      },
+      // Fresh entry judges current truth: growth made the rejected decision
+      // accept, so reentry owes the accepted contribution.
+      {
+        name: `rejects stale predicate decisions at fresh entry`,
+        law: predicateIntervalLaw,
+        difference: `wrong known result multiplicity`,
+        history: { constructed: `where/plain/initial-visible=false/2` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          editCut(trace, `predicate reentry`, (cut) => ({
+            ...cut,
+            deltas: [],
+          })),
       },
     ],
   })

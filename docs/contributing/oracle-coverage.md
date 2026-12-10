@@ -12212,6 +12212,41 @@ measurement and the affected real-host receiving witnesses remain open, so
 this section stays **open**. See the
 [versioned R22/R23 record](oracle-reviews/2026-11-24-live-query-replay-convergence.md#opaque-provenance-compiler-candidate-december-8-r22r23).
 
+### Checker calibrations moved into the conservation owners (December 10)
+
+The 40 ordinary checker tests in `projection-conservation-check.test.ts` and
+`projection-effect-conservation-check.test.ts` are retired. Their cases now
+run against actual production traces in the owners above, under the same
+models and comparisons:
+
+- **Wrong answers** are `calibrations` of `grouped-interval`,
+  `published-facade-weighted`, `predicate-interval`, `effect-facade-weighted`
+  and `effect-predicate-interval`. Each binds a constructed history, so it
+  edits a generated base rather than an authored trace. The signed comparison
+  now reports its reason as the violation's difference, and each calibration
+  requires that reason. Effect key faults run production with one wrong
+  native key, so the shared opaque key observation sees it before the event
+  boundary does.
+- **Implementation freedom** is measured, not authored. The reach states
+  `survivor refresh`, `survivor preservation`,
+  `DISTINCT function allocation one` and
+  `DISTINCT function allocation several` are read from observed signed
+  output only. The raw compiler refreshes survivors and allocates one
+  DISTINCT function for compressed input; the actual Effect preserves
+  survivors and allocates one per source key. Each owner requires the choice
+  that it reaches through one constructed history, and measures the others.
+- **Opaque key observation** is judged by the generated Effect histories
+  themselves. Collapsed or unmemoized names fail clean DISTINCT histories, and
+  native spellings fail the determinism units.
+
+Limits: no production path preserves a surviving group's selected function,
+so grouped `survivor preservation` stays unreached in both grouped owners;
+the shared comparison accepts it only by the weighted and predicate evidence.
+No generated history delivers keys that differ only by type, such as `1` and
+`"1"`, so the observer's type distinction has no witness. The literal-key
+identity path for plain and ordered Effects has no law that a comparison can
+observe; its unit test is removed, not moved.
+
 ### Row identity and retained-output retraction decisions (December 8)
 
 Two maintainer decisions, recorded in the live-query

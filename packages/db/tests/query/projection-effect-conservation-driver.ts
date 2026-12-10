@@ -116,7 +116,18 @@ function createEffectRecorder(
  * Grouped predicate output also contains a live facade; only its selected id is
  * judged as an immutable value. The facade itself remains intentionally live.
  */
-async function runEffectHistory(spec: Family, observe: Observer) {
+/**
+ * A calibration may rewrite a native Effect key before the shared key
+ * observation sees it, as a wrong production key would arrive. Clean runs pass
+ * no rewrite. The rewrite receives the cut whose drain delivered the event.
+ */
+export type NativeKeyFault = (cut: string, key: unknown) => unknown
+
+async function runEffectHistory(
+  spec: Family,
+  observe: Observer,
+  nativeKeyFault?: NativeKeyFault,
+) {
   const history = spec.history
   const parentsAt = (revision: number) =>
     Array.from({ length: history.support }, (_, index) => ({
@@ -160,7 +171,12 @@ async function runEffectHistory(spec: Family, observe: Observer) {
       ? spec.history.operator === `distinct`
       : spec.history.operator === `distinct` ||
         spec.history.mode === `grouped having`
-  const observeKey = createEffectKeyObservation(opaqueKeys)
+  const cuts =
+    spec.family === `weighted` ? weightedFacadeCuts : predicateIntervalCuts
+  let deliveringCut: string = cuts[0]
+  const observeOpaqueKey = createEffectKeyObservation(opaqueKeys)
+  const observeKey = (key: unknown) =>
+    observeOpaqueKey(nativeKeyFault ? nativeKeyFault(deliveringCut, key) : key)
   const batch = createEffectRecorder(
     spec.family === `predicate`,
     `count`,
@@ -192,6 +208,7 @@ async function runEffectHistory(spec: Family, observe: Observer) {
   // The timer gives Effect graph jobs a turn; model output and explicit source
   // premises, rather than elapsed time, establish that the required work ran.
   const drain = async (checkpoint: string, action: () => void) => {
+    deliveringCut = checkpoint
     try {
       action()
     } catch (error) {
@@ -326,8 +343,6 @@ async function runEffectHistory(spec: Family, observe: Observer) {
         captureFailure(error, `Effect source`)
       },
     })
-    const cuts =
-      spec.family === `weighted` ? weightedFacadeCuts : predicateIntervalCuts
     if (!(await drain(cuts[0], () => {}))) return
     observe(`effect callback path`, callbackWitness.entered)
     if (
@@ -482,7 +497,8 @@ async function runEffectHistory(spec: Family, observe: Observer) {
 export const runEffectWeightedHistory = (
   history: EffectWeightedHistory,
   observe: Observer,
-) => runEffectHistory({ family: `weighted`, history }, observe)
+  nativeKeyFault?: NativeKeyFault,
+) => runEffectHistory({ family: `weighted`, history }, observe, nativeKeyFault)
 export const runEffectPredicateHistory = (
   history: PredicateIntervalHistory,
   observe: Observer,

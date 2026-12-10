@@ -14,6 +14,11 @@ import type { Observation } from '../oracle-config.js'
  * still bounds every DISTINCT result. Exact allocation count remains unresolved
  * within that bound. This partial judgment still checks exact negative support,
  * known meanings, full removal/reentry and old snapshots remain checked.
+ *
+ * Each rejection names its obligation as the violation's difference. The
+ * owners' calibrations require that reason, so a wrong answer cannot pass by
+ * failing a neighboring obligation. The freedom it leaves open is measured as
+ * reach states below, from actual production output, never authored traces.
  */
 type Meaning = number | null
 type Kind = `record` | `scalar` | `null` | `reference` | `id`
@@ -117,6 +122,9 @@ export function checkSignedConservation(
           unchanged: rule.unchanged ?? false,
           exactRetirement: true,
         },
+        // The reason is the difference text, so a calibration can require the
+        // exact obligation that rejects its wrong answer.
+        reason,
       )!
     if (!cut || cut.error !== null || !Array.isArray(cut.deltas))
       return reject(`missing or failed cut`)
@@ -178,6 +186,78 @@ export function checkSignedConservation(
     }
   }
   return pass
+}
+
+/**
+ * The partial judgment leaves two implementation choices open, and generated
+ * histories must show it accepting each one. These reach states are read from
+ * observed signed output alone. The model never predicts which one production
+ * chooses, and a state credits nothing unless the history's own receiving
+ * premise was reached.
+ *
+ * - Partial retirement removes one source occurrence. **Survivor preservation**
+ *   retracts at most that occurrence's output and adds nothing. **Survivor
+ *   refresh** retracts surviving output too, or supplies new output, in the
+ *   same cut. The raw compiler refreshes survivors; an actual Effect over
+ *   separate source keys preserves them.
+ * - Compressed duplicate input under DISTINCT may allocate **one** selected
+ *   function or **several**, within source support. The raw compiler receives
+ *   one compressed occurrence; an actual Effect receives one per source key.
+ */
+export const survivorRefresh = `survivor refresh`
+export const survivorPreservation = `survivor preservation`
+export const distinctAllocationOne = `DISTINCT function allocation one`
+export const distinctAllocationSeveral = `DISTINCT function allocation several`
+export const conservationFreedomStates = [
+  survivorRefresh,
+  survivorPreservation,
+  distinctAllocationOne,
+  distinctAllocationSeveral,
+] as const
+
+function observedCut(trace: ReadonlyArray<Observation>, checkpoint: string) {
+  const cut = trace.find((entry) => entry.checkpoint === checkpoint)?.value as
+    CutObservation | undefined
+  return cut && cut.error === null && Array.isArray(cut.deltas)
+    ? cut.deltas
+    : undefined
+}
+
+export function conservationReach(
+  trace: ReadonlyArray<Observation>,
+  partialCut: string,
+  allocationCut?: string,
+): Array<string> {
+  const declared = trace
+    .filter(({ checkpoint }) => checkpoint === `reach`)
+    .map(({ value }) => String(value))
+  if (declared.length === 0) return declared
+  const partial = observedCut(trace, partialCut)
+  if (partial) {
+    const retired = partial
+      .filter(({ weight }) => weight < 0)
+      .reduce((sum, { weight }) => sum - weight, 0)
+    declared.push(
+      partial.some(({ weight }) => weight > 0) || retired > 1
+        ? survivorRefresh
+        : survivorPreservation,
+    )
+  }
+  const allocation =
+    allocationCut === undefined ? undefined : observedCut(trace, allocationCut)
+  if (allocation) {
+    const functions = new Map<unknown, number>()
+    for (const { value, weight } of allocation) {
+      const reference = (value as { reference?: unknown } | null)?.reference
+      functions.set(reference, (functions.get(reference) ?? 0) + weight)
+    }
+    const allocated = [...functions.values()].filter((net) => net > 0).length
+    if (allocated > 0)
+      declared.push(
+        allocated === 1 ? distinctAllocationOne : distinctAllocationSeveral,
+      )
+  }
+  return declared
 }
 
 export type GroupedProjectionHistory = {
