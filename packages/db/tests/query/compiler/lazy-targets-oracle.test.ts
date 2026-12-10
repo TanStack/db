@@ -22,6 +22,13 @@ import type { BasicExpression, QueryIR } from '../../../src/query/ir.js'
  * compiler-side receiving checks, beside the cold provider histories in the
  * cold-join owner. The model records exact field path segments and checks the
  * declared source's identity independently of alias spelling or remapping.
+ *
+ * Alias spelling matters most where a projected QueryRef hides its source: the
+ * outer key names only the projection (`shown`), and the target must still
+ * name the inner lexical source, whatever alias that source has. Each grammar
+ * alias is therefore a declared state of the projected field shape, so a
+ * resolver that finds the projected source by an alias name, rather than by
+ * its lexical position, fails for every other spelling.
  */
 const targetShapes = [
   `projected field`,
@@ -57,6 +64,8 @@ type TargetHistory = {
   field: (typeof targetFields)[number]
   ordinal: number
 }
+const projectedAliasState = (alias: TargetHistory[`alias`]) =>
+  `projected field through source alias ${JSON.stringify(alias)}`
 const requiredTargetShape = new WeakMap<TargetHistory, TargetHistory[`shape`]>()
 const targetIdentityLaw = `A lazy target retains the exact path and lexical Collection identity, including an empty path for a resolved whole row. An unresolved reference makes no request plan, and an unbound descriptor rejects.`
 
@@ -109,12 +118,20 @@ oracleProperty({
         },
       },
     ],
-    states: targetShapes,
-    constructed: targetShapes.map((shape) => ({
-      name: shape,
-      enters: [shape],
-      build: (sample: TargetHistory) => requireTargetShape(sample, shape),
-    })),
+    states: [...targetShapes, ...targetAliases.map(projectedAliasState)],
+    constructed: [
+      ...targetShapes.map((shape) => ({
+        name: shape,
+        enters: [shape],
+        build: (sample: TargetHistory) => requireTargetShape(sample, shape),
+      })),
+      ...targetAliases.map((alias) => ({
+        name: projectedAliasState(alias),
+        enters: [`projected field`, projectedAliasState(alias)],
+        build: (sample: TargetHistory) =>
+          requireTargetShape({ ...sample, alias }, `projected field`),
+      })),
+    ],
   },
   resolve: (sample) => ({
     ...sample,
@@ -351,6 +368,8 @@ oracleProperty({
       }
       observe(`target resolution`, observed)
       observe(`reach`, shape)
+      if (shape === `projected field`)
+        observe(`reach`, projectedAliasState(alias))
     }, [() => collection.cleanup(), () => peer.cleanup()])
   },
   check({ required }, trace, expected) {

@@ -96,6 +96,7 @@ const lifecycleProperties: ReadonlyArray<string> = [
   `cold-join.unequal-inner-input-work`,
   `cold-join.include-source-window`,
   `lazy-targets.references`,
+  `public-ir.prop-ref-alias-types`,
   `ordered-work.lifecycle-initial-settlement`,
   `ordered-work.lifecycle-product`,
   `ordered-work.lifecycle-initial-fallback`,
@@ -112,6 +113,11 @@ const lifecycleOwners: ReadonlyArray<ConvertedOwnerGroup> = [
     `db/tests/query/compiler/lazy-targets-oracle.test.ts`,
     `lazy-targets`,
     `references`,
+  ],
+  [
+    `db/tests/query/public-ir-types-oracle.test.ts`,
+    `public-ir`,
+    `prop-ref-alias-types`,
   ],
   [
     `db/tests/query/ordered-lifecycle-oracle.property.test.ts`,

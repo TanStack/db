@@ -3400,6 +3400,15 @@ oracleProperty({
 const grammarCellsByName = new Map(
   grammarCells.map((cell) => [grammarCellName(cell), cell]),
 )
+// Two cells with one name would run as one history and resolve to the later
+// cell, silently dropping the other from the enumeration. Every family's
+// product, including each union form's distinct and overlapping key domains,
+// must therefore name its cells apart; the overlapping cells are also
+// declared states below.
+if (grammarCellsByName.size !== grammarCells.length)
+  throw new Error(
+    `includes-context-transport.grammar: ${grammarCells.length - grammarCellsByName.size} grammar cells share a name`,
+  )
 const observationsOf = (cell: GrammarCell) =>
   cell.family === `public-field` || cell.family === `public-field-overlap`
     ? `root and correlated forms × field admission stages`

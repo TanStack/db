@@ -1931,6 +1931,111 @@ oracleProperty({
           }),
       })),
     ),
+    // The work judgments read a request's denotation at the rank probes, never
+    // its syntax, so `eq` and an equal lower/upper bound conjunction are one
+    // scope. An unlimited request that admits no authored rank, such as
+    // equality with a rank outside the window, is not a tie; that control
+    // appends one. After a complete answer, production reads one ordered,
+    // cursorless prefix of the window's width that admits every probe, plus
+    // one tie. Each complete-window control rewrites that prefix in place, so
+    // the request count stays legal and only its scope leaves the permitted
+    // work: a cursor page, an unordered prefix, or a prefix that admits only
+    // the suffix after the first authored rank.
+    ...([`collection`, `effect`] as const).flatMap((receiver) => {
+      const builder = (answer: `complete` | `refill`) =>
+        repeatedReplayBuilders.find(
+          ({ cell }) =>
+            cell.receiver === receiver &&
+            cell.answer === answer &&
+            cell.initialEligibility === `early` &&
+            cell.successorAt === `held predecessor` &&
+            !cell.indexed &&
+            !cell.holdJoined &&
+            cell.replaceHeldReplayVia === `truncate`,
+        )!.name
+      type Request = JoinedReplayTrace[`postReplayRequests`][number]
+      const replacing =
+        (
+          requests: (
+            current: ReadonlyArray<Request>,
+            rank: number,
+          ) => Array<Request> | undefined,
+        ) =>
+        (trace: ReadonlyArray<Observation>) => {
+          const corrupted = trace.map((entry) => {
+            if (entry.checkpoint !== `joined replay trace`) return entry
+            const actual = entry.value as JoinedReplayTrace
+            const next = requests(
+              actual.postReplayRequests,
+              actual.initial[0]!.rank,
+            )
+            if (!next) return entry
+            return { ...entry, value: { ...actual, postReplayRequests: next } }
+          })
+          // A rewritten entry is a new object; an untouched trace is no calibration.
+          return corrupted.some((entry, index) => entry !== trace[index])
+            ? corrupted
+            : undefined
+        }
+      const rewritingPrefix = (
+        rewrite: (prefix: Request, rank: number) => Request,
+      ) =>
+        replacing((current, rank) => {
+          const index = current.findIndex(
+            ({ ordered, cursor, limit }) =>
+              ordered && !cursor && limit !== undefined,
+          )
+          return index === -1
+            ? undefined
+            : current.map((request, at) =>
+                at === index ? rewrite(request, rank) : request,
+              )
+        })
+      return [
+        {
+          name: `${receiver}: rejects an unlimited request that admits no authored rank as a tie`,
+          law: repeatedReplayLaw,
+          history: { constructed: builder(`refill`) },
+          corrupt: replacing((current, rank) => [
+            ...current,
+            {
+              refetch: true,
+              ordered: false,
+              cursor: false,
+              limit: undefined,
+              rankProbes: [
+                { rank, boundary: true, matches: false },
+                { rank: rank + 0.5, boundary: false, matches: false },
+              ],
+            },
+          ]),
+        },
+        {
+          name: `${receiver}: rejects a cursor page as the complete window's prefix`,
+          law: repeatedReplayLaw,
+          history: { constructed: builder(`complete`) },
+          corrupt: rewritingPrefix((prefix) => ({ ...prefix, cursor: true })),
+        },
+        {
+          name: `${receiver}: rejects an unordered prefix as the complete window's prefix`,
+          law: repeatedReplayLaw,
+          history: { constructed: builder(`complete`) },
+          corrupt: rewritingPrefix((prefix) => ({ ...prefix, ordered: false })),
+        },
+        {
+          name: `${receiver}: rejects a prefix that admits only a suffix as the complete window's prefix`,
+          law: repeatedReplayLaw,
+          history: { constructed: builder(`complete`) },
+          corrupt: rewritingPrefix((prefix, rank) => ({
+            ...prefix,
+            rankProbes: prefix.rankProbes.map((probe) => ({
+              ...probe,
+              matches: probe.matches && probe.rank > rank,
+            })),
+          })),
+        },
+      ]
+    }),
   ],
 })
 
