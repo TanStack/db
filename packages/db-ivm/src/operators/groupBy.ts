@@ -105,7 +105,7 @@ export function groupBy<
 
           return [[result, 1]]
         },
-        { prefixIdentity: true },
+        { prefixIdentity: true, structuralOutput: true },
       ),
     )
 

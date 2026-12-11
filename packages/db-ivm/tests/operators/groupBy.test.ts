@@ -1517,5 +1517,108 @@ describe(`Operators`, () => {
       ]
       expect(result).toEqual(expectedPartialRemovalResult)
     })
+
+    test(`suppresses downstream emissions when updates leave aggregates unchanged and emits on real changes`, () => {
+      class TagA {
+        v: number
+        constructor(v: number) {
+          this.v = v
+        }
+      }
+      class TagB {
+        v: number
+        constructor(v: number) {
+          this.v = v
+        }
+      }
+
+      const graph = new D2()
+      const input = graph.newInput<{
+        id: string
+        group: string
+        tag: TagA | TagB
+        val: number
+        volatile: number
+      }>()
+      const emissions: Array<
+        Array<[[string, Record<string, unknown>], number]>
+      > = []
+
+      input.pipe(
+        groupBy((row) => ({ group: row.group, tag: row.tag }), {
+          cnt: count((r) => r.id),
+          total: sum((r) => r.val),
+          lo: min((r) => r.val),
+          hi: max((r) => r.val),
+          mean: avg((r) => r.val),
+        }),
+        output((msg) => emissions.push(msg.getInner())),
+      )
+      graph.finalize()
+
+      const tagA = new TagA(1)
+      input.sendData(
+        new MultiSet([
+          [{ id: `a`, group: `g1`, tag: tagA, val: 10, volatile: 0 }, 1],
+          [{ id: `b`, group: `g1`, tag: tagA, val: 20, volatile: 0 }, 1],
+        ]),
+      )
+      graph.run()
+      expect(emissions).toHaveLength(1)
+
+      // 1. Updating a non-aggregated field cancels at exact net-zero: no emission.
+      input.sendData(
+        new MultiSet([
+          [{ id: `a`, group: `g1`, tag: tagA, val: 10, volatile: 0 }, -1],
+          [{ id: `a`, group: `g1`, tag: tagA, val: 10, volatile: 99 }, 1],
+        ]),
+      )
+      graph.run()
+      expect(emissions).toHaveLength(1)
+
+      // 2. Swapping row values keeps all aggregates identical: structuralOutput suppresses emission.
+      input.sendData(
+        new MultiSet([
+          [{ id: `a`, group: `g1`, tag: tagA, val: 10, volatile: 99 }, -1],
+          [{ id: `a`, group: `g1`, tag: tagA, val: 20, volatile: 99 }, 1],
+          [{ id: `b`, group: `g1`, tag: tagA, val: 20, volatile: 0 }, -1],
+          [{ id: `b`, group: `g1`, tag: tagA, val: 10, volatile: 0 }, 1],
+        ]),
+      )
+      graph.run()
+      expect(emissions).toHaveLength(1)
+
+      // 3. Real aggregate change emits -1/+1.
+      input.sendData(
+        new MultiSet([
+          [{ id: `a`, group: `g1`, tag: tagA, val: 20, volatile: 99 }, -1],
+          [{ id: `a`, group: `g1`, tag: tagA, val: 30, volatile: 99 }, 1],
+        ]),
+      )
+      graph.run()
+      expect(emissions).toHaveLength(2)
+      expect(emissions[1]![1]![0][1]).toMatchObject({
+        group: `g1`,
+        cnt: 2,
+        total: 40,
+        lo: 10,
+        hi: 30,
+        mean: 20,
+      })
+
+      // 4. Key prototype change (TagA -> TagB) emits -1/+1 with new prototype.
+      const tagB = new TagB(1)
+      input.sendData(
+        new MultiSet([
+          [{ id: `a`, group: `g1`, tag: tagA, val: 30, volatile: 99 }, -1],
+          [{ id: `a`, group: `g1`, tag: tagB, val: 30, volatile: 99 }, 1],
+          [{ id: `b`, group: `g1`, tag: tagA, val: 10, volatile: 0 }, -1],
+          [{ id: `b`, group: `g1`, tag: tagB, val: 10, volatile: 0 }, 1],
+        ]),
+      )
+      graph.run()
+      expect(emissions).toHaveLength(3)
+      expect(emissions[2]![1]![0][1].tag).toBeInstanceOf(TagB)
+    })
   })
 })

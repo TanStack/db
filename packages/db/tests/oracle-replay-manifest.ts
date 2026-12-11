@@ -926,6 +926,11 @@ const ownerGroups: ReadonlyArray<
     `reduce-fast-path`,
   ],
   [
+    `db-ivm/tests/operators/reduce-cancellation-oracle.property.test.ts`,
+    `ivm`,
+    `reduce-net-zero-cancellation reduce-structural-output groupBy-structural-skip`,
+  ],
+  [
     `solid-db/tests/row-materialization-oracle.test.tsx`,
     `solid`,
     `row-materialization native-parent-materialization descriptor-visibility live-getters shared-graph-calibration shared-graphs callable-fields reserved-fields array-methods`,
@@ -2969,6 +2974,18 @@ const replayTestNames = new Map([
   [`ivm.index-append-rejection`, `ivm\\.index-append-rejection > random seed`],
   [`ivm.murmur-stream`, `ivm\\.murmur-stream > random seed`],
   [`ivm.reduce-fast-path`, `ivm\\.reduce-fast-path > random seed`],
+  [
+    `ivm.reduce-net-zero-cancellation`,
+    `ivm\\.reduce-net-zero-cancellation > random seed`,
+  ],
+  [
+    `ivm.reduce-structural-output`,
+    `ivm\\.reduce-structural-output > random seed`,
+  ],
+  [
+    `ivm.groupBy-structural-skip`,
+    `ivm\\.groupBy-structural-skip > random seed`,
+  ],
   [`group-result-key.groups`, `group-result-key\\.groups > random seed`],
 ])
 

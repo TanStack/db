@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { D2 } from '../../src/d2.js'
 import { MultiSet } from '../../src/multiset.js'
 import { reduce } from '../../src/operators/reduce.js'
@@ -613,6 +613,282 @@ describe(`Operators`, () => {
         ],
         4, // With object identity: 4 weighted deltas total (2 for 'a', 2 for 'b')
       )
+    })
+
+    test(`net-zero batch delta skips reducer invocation and emits nothing`, () => {
+      const graph = new D2()
+      const input =
+        graph.newInput<[string, { x: number; nested: { y: number } }]>()
+      const reducer = vi.fn(
+        (vals: Array<[{ x: number; nested: { y: number } }, number]>) => {
+          let sum = 0
+          for (const [val, diff] of vals) sum += val.x * diff
+          return [[sum, 1]] as Array<[number, number]>
+        },
+      )
+      const emissions: Array<Array<[[string, number], number]>> = []
+
+      input.pipe(
+        reduce(reducer),
+        output((message) => emissions.push(message.getInner())),
+      )
+      graph.finalize()
+
+      input.sendData(
+        new MultiSet([
+          [[`a`, { x: 10, nested: { y: 1 } }], 1],
+          [[`a`, { x: 20, nested: { y: 2 } }], 1],
+        ]),
+      )
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(1)
+      expect(emissions).toHaveLength(1)
+
+      // Exact -1/+1 net-zero batch with fresh structurally equal objects skips reducer.
+      input.sendData(
+        new MultiSet([
+          [[`a`, { x: 10, nested: { y: 1 } }], -1],
+          [[`a`, { x: 10, nested: { y: 1 } }], 1],
+        ]),
+      )
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(1)
+      expect(emissions).toHaveLength(1)
+    })
+
+    test(`prefixIdentity still invokes reducer when same prefix differs by value, -0/0, prototype, or non-enumerable symbol`, () => {
+      class TagA {
+        v: number
+        constructor(v: number) {
+          this.v = v
+        }
+      }
+      class TagB {
+        v: number
+        constructor(v: number) {
+          this.v = v
+        }
+      }
+      const hidden = Symbol(`hidden`)
+      const nestedHidden = Symbol(`nested_hidden`)
+
+      const makeWithSym = (topVal: number, nestedVal: number) => {
+        const inner: Record<string, unknown> = { n: 1 }
+        Object.defineProperty(inner, nestedHidden, {
+          value: nestedVal,
+          enumerable: false,
+        })
+        const outer: Record<string, unknown> = { inner }
+        Object.defineProperty(outer, hidden, {
+          value: topVal,
+          enumerable: false,
+        })
+        return outer
+      }
+
+      const graph = new D2()
+      const input = graph.newInput<[string, [string, unknown]]>()
+      const reducer = vi.fn((vals: Array<[[string, unknown], number]>) => [
+        [vals.length, 1] as [number, number],
+      ])
+
+      input.pipe(
+        reduce(reducer, { prefixIdentity: true }),
+        output(() => {}),
+      )
+      graph.finalize()
+
+      // Seed key 'k'
+      input.sendData(new MultiSet([[[`k`, [`p1`, { v: 0 }]], 1]]))
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(1)
+
+      // 1. Real payload change with same prefix
+      input.sendData(
+        new MultiSet([
+          [[`k`, [`p1`, { v: 0 }]], -1],
+          [[`k`, [`p1`, { v: 1 }]], 1],
+        ]),
+      )
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(2)
+
+      // 2. Signed-zero change (0 -> -0) with same prefix
+      input.sendData(
+        new MultiSet([
+          [[`k`, [`p1`, { v: 0 }]], -1],
+          [[`k`, [`p1`, { v: -0 }]], 1],
+        ]),
+      )
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(3)
+
+      // 3. Prototype change (TagA -> TagB) with same prefix
+      input.sendData(
+        new MultiSet([
+          [[`k`, [`p1`, new TagA(1)]], -1],
+          [[`k`, [`p1`, new TagB(1)]], 1],
+        ]),
+      )
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(4)
+
+      // 4. Top-level non-enumerable symbol change with same prefix
+      input.sendData(
+        new MultiSet([
+          [[`k`, [`p1`, makeWithSym(1, 10)]], -1],
+          [[`k`, [`p1`, makeWithSym(2, 10)]], 1],
+        ]),
+      )
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(5)
+
+      // 5. Nested non-enumerable symbol change with same prefix
+      input.sendData(
+        new MultiSet([
+          [[`k`, [`p1`, makeWithSym(2, 10)]], -1],
+          [[`k`, [`p1`, makeWithSym(2, 20)]], 1],
+        ]),
+      )
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(6)
+
+      // 6. Identical non-enumerable symbols cancel and skip reducer
+      input.sendData(
+        new MultiSet([
+          [[`k`, [`p1`, makeWithSym(2, 20)]], -1],
+          [[`k`, [`p1`, makeWithSym(2, 20)]], 1],
+        ]),
+      )
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(6)
+    })
+
+    test(`multi-write batches per key distinguish net-zero from net-non-zero`, () => {
+      const graph = new D2()
+      const input = graph.newInput<[string, [string, number]]>()
+      const reducer = vi.fn((vals: Array<[[string, number], number]>) => {
+        let sum = 0
+        for (const [[, n], m] of vals) sum += n * m
+        return [[sum, 1] as [number, number]]
+      })
+      const emitted: Array<Array<[[string, number], number]>> = []
+
+      input.pipe(
+        reduce(reducer, { prefixIdentity: true }),
+        output((msg) => emitted.push(msg.getInner())),
+      )
+      graph.finalize()
+
+      input.sendData(new MultiSet([[[`k`, [`a`, 10]], 1]]))
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(1)
+
+      // Multi-write net-zero across two messages in one run: skips reducer.
+      input.sendData(
+        new MultiSet([
+          [[`k`, [`a`, 10]], -1],
+          [[`k`, [`b`, 5]], 1],
+          [[`k`, [`b`, 5]], 1],
+        ]),
+      )
+      input.sendData(
+        new MultiSet([
+          [[`k`, [`a`, 10]], 1],
+          [[`k`, [`b`, 5]], -2],
+        ]),
+      )
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(1)
+      expect(emitted).toHaveLength(1)
+
+      // Multi-write net-non-zero: partial cancellation leaves surviving delta.
+      input.sendData(
+        new MultiSet([
+          [[`k`, [`a`, 10]], -1],
+          [[`k`, [`a`, 10]], 1],
+          [[`k`, [`b`, 7]], 2],
+          [[`k`, [`b`, 7]], -1],
+        ]),
+      )
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(2)
+      expect(emitted).toHaveLength(2)
+      expect(emitted[1]).toEqual([
+        [[`k`, 10], -1],
+        [[`k`, 17], 1],
+      ])
+    })
+
+    test(`structuralOutput suppresses identical fresh objects while preserving exact distinctions`, () => {
+      const graph = new D2()
+      const input = graph.newInput<[string, number]>()
+      const emissions: Array<Array<[[string, { total: number }], number]>> = []
+
+      input.pipe(
+        reduce(
+          (vals) => {
+            let sum = 0
+            for (const [val, diff] of vals) sum += val * diff
+            return [[{ total: sum }, 1] as [{ total: number }, number]]
+          },
+          { structuralOutput: true },
+        ),
+        output((msg) => emissions.push(msg.getInner())),
+      )
+      graph.finalize()
+
+      input.sendData(new MultiSet([[[`a`, 10], 1]]))
+      graph.run()
+      expect(emissions).toHaveLength(1)
+
+      // Distinct inputs that leave sum=10 emit nothing under structuralOutput.
+      input.sendData(
+        new MultiSet([
+          [[`a`, 5], 1],
+          [[`a`, -5], 1],
+        ]),
+      )
+      graph.run()
+      expect(emissions).toHaveLength(1)
+
+      // Real output change emits -1/+1.
+      input.sendData(new MultiSet([[[`a`, 2], 1]]))
+      graph.run()
+      expect(emissions).toHaveLength(2)
+      expect(emissions[1]).toEqual([
+        [[`a`, { total: 10 }], -1],
+        [[`a`, { total: 12 }], 1],
+      ])
+    })
+
+    test(`net-zero cancellation handles deeply nested objects without overflowing the stack`, () => {
+      const makeDeep = (depth: number, leaf: number) => {
+        let node: Record<string, unknown> = { leaf }
+        for (let i = 0; i < depth; i++) node = { child: node }
+        return node
+      }
+      const graph = new D2()
+      const input = graph.newInput<[string, Record<string, unknown>]>()
+      const reducer = vi.fn(
+        (vals: Array<[Record<string, unknown>, number]>) => [
+          [vals.length, 1] as [number, number],
+        ],
+      )
+      input.pipe(
+        reduce(reducer),
+        output(() => {}),
+      )
+      graph.finalize()
+
+      input.sendData(
+        new MultiSet([
+          [[`deep`, makeDeep(250, 1)], -1],
+          [[`deep`, makeDeep(250, 1)], 1],
+        ]),
+      )
+      graph.run()
+      expect(reducer).toHaveBeenCalledTimes(0)
     })
   })
 })
