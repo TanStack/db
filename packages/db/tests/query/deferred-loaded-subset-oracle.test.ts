@@ -55,7 +55,10 @@ import { compileSingleRowExpression } from '../../src/query/compiler/evaluators.
 import { PropRef } from '../../src/query/ir.js'
 import { oracleProperty } from '../oracle-config.js'
 import { differs, pass } from '../oracle-property.js'
-import { createOrderByInfo } from './ordered-source-loader-support.js'
+import {
+  createOrderByInfo,
+  fakeOrderedLoaderSubscription,
+} from './ordered-source-loader-support.js'
 import type { Observation, Verdict } from '../oracle-property.js'
 import type { CollectionSubscription } from '../../src/collection/subscription.js'
 import type { LoadSubsetOptions } from '../../src/types.js'
@@ -398,7 +401,7 @@ async function runFirstRequestCell(
   const requests: Array<`page` | `tie`> = []
   let joinedPending = cell.joined === `pending`
   let joinedReads = 0
-  const subscription = {
+  const subscription = fakeOrderedLoaderSubscription({
     setOrderByIndex: () => {},
     readOrderedSnapshot: () => [{ value: { rank: 1 } }],
     requestLimitedSnapshot: (options: RequestOptions) => {
@@ -409,10 +412,10 @@ async function runFirstRequestCell(
       requests.push(`tie`)
       options.onLoadSubsetResult?.(true, options, () => {})
     },
-  }
+  })
   const loader = new OrderedSourceLoader(
     createOrderByInfo({ joinedFilterSourceIds: [`joined`] }),
-    subscription as unknown as CollectionSubscription,
+    subscription,
     `row`,
     () => {},
     () => false,
