@@ -1853,17 +1853,17 @@ async function runPlacement(
     restores.push(() => {
       indexedSource.entries = entries
     })
-    const stored = indexedSource._state.entriesPassing.bind(
+    const stored = indexedSource._state.visitEntriesPassing.bind(
       indexedSource._state,
     )
-    indexedSource._state.entriesPassing = function* (prefilter) {
-      yield* stored((row) => {
+    indexedSource._state.visitEntriesPassing = function (prefilter, visit) {
+      stored((row) => {
         visits++
         return prefilter(row)
-      })
+      }, visit)
     }
     restores.push(() => {
-      indexedSource._state.entriesPassing = stored
+      indexedSource._state.visitEntriesPassing = stored
     })
     const snapshot = (checkpoint: string, optimizedOnly: boolean) => {
       oracleAssertion(`${checkpoint} scan model`, () =>
@@ -2846,16 +2846,16 @@ async function runPlacementRange(
     restores.push(() => {
       source.entries = entries
     })
-    const stored = source._state.entriesPassing.bind(source._state)
-    source._state.entriesPassing = function* (prefilter) {
-      yield* stored((row) => {
+    const stored = source._state.visitEntriesPassing.bind(source._state)
+    source._state.visitEntriesPassing = function (prefilter, visit) {
+      stored((row) => {
         visits++
         scannedKeys.push(String((row as RangeRow).id))
         return prefilter(row)
-      })
+      }, visit)
     }
     restores.push(() => {
-      source._state.entriesPassing = stored
+      source._state.visitEntriesPassing = stored
     })
     read(`initial`)
     source.utils.begin()
@@ -3413,15 +3413,15 @@ async function runCompoundConjunct(
             registerCleanup(`${population.name} entries`, () => {
               source.entries = entries
             })
-            const stored = source._state.entriesPassing.bind(source._state)
-            source._state.entriesPassing = function* (prefilter) {
-              yield* stored((row) => {
+            const stored = source._state.visitEntriesPassing.bind(source._state)
+            source._state.visitEntriesPassing = function (prefilter, visit) {
+              stored((row) => {
                 visits++
                 return prefilter(row)
-              })
+              }, visit)
             }
             registerCleanup(`${population.name} stored entries`, () => {
-              source._state.entriesPassing = stored
+              source._state.visitEntriesPassing = stored
             })
             const receivers = [
               h.firstReceiver,

@@ -4333,12 +4333,12 @@ async function runEagerWindow(
   // A stored-field predicate can scan synced rows before virtual-field
   // enrichment, bypassing Collection.entries(). Count each examined row at
   // that existing traversal too; forward the original predicate unchanged.
-  const storedEntries = source._state.entriesPassing.bind(source._state)
-  source._state.entriesPassing = function* (prefilter) {
-    yield* storedEntries((row) => {
+  const storedEntries = source._state.visitEntriesPassing.bind(source._state)
+  source._state.visitEntriesPassing = function (prefilter, visit) {
+    storedEntries((row) => {
       scanned++
       return prefilter(row)
-    })
+    }, visit)
   }
   let configuredOrderTerms = 0
   let configuredNullsLast = false
