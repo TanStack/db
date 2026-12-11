@@ -133,9 +133,9 @@ export function preparedDriver(
 ) {
   let record = false
   let nextSavepoint = 0
-  const nativeCap = (
-    db as DatabaseSync & { limits?: { variableNumber: number } }
-  ).limits?.variableNumber
+  // Newer @types/node declares limits, but supported Node releases can lack it.
+  const nativeCap = (db as { limits?: { variableNumber: number } }).limits
+    ?.variableNumber
   const controlledCap = forceControlledCap || nativeCap === undefined
   function checkCapacity(bindings: number): void {
     if (controlledCap && bindings > cap)
@@ -234,9 +234,9 @@ export function limitedDatabase(cap = BINDING_CAP): DatabaseSync {
       ConstructorParameters<typeof DatabaseSync>[1]
     >,
   )
-  const nativeCap = (
-    db as DatabaseSync & { limits?: { variableNumber: number } }
-  ).limits?.variableNumber
+  // Newer @types/node declares limits, but supported Node releases can lack it.
+  const nativeCap = (db as { limits?: { variableNumber: number } }).limits
+    ?.variableNumber
   if (nativeCap !== undefined)
     assert.equal(
       nativeCap,
