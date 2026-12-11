@@ -35,7 +35,7 @@ import type { Collection } from '../collection/index.js'
 import type { CollectionSubscription } from '../collection/subscription.js'
 import type { InitialQueryBuilder, QueryBuilder } from './builder/index.js'
 import type { Context } from './builder/types.js'
-import type { BasicExpression, QueryIR } from './ir.js'
+import type { BasicExpression, OrderBy, QueryIR } from './ir.js'
 import type { OrderByOptimizationInfo } from './compiler/order-by.js'
 import type { GraphDependency } from './live/graph-scheduler.js'
 import type {
@@ -584,16 +584,6 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
 
   /** Subscribe to source collections and start processing */
   start(): void {
-    if (this.collectionSources.length === 0) {
-      // Nothing to subscribe to
-      return
-    }
-
-    // When not skipping initial, we always process events immediately
-    if (!this.skipInitial) {
-      this.initialLoadComplete = true
-    }
-
     // We need to defer initial data processing until ALL subscriptions are
     // created, because join pipelines look up subscriptions by alias during
     // the graph run. If we run the graph while some aliases are still missing,
@@ -647,7 +637,7 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
       }
 
       // Get where clause for this alias (for predicate push-down)
-      const whereClause = this.sourceWhereClauses?.get(sourceId)
+      const whereClause = this.sourceWhereClauses!.get(sourceId)
       const whereExpression = whereClause
         ? normalizeExpressionPaths(whereClause, alias)
         : undefined
@@ -684,7 +674,7 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
       // Subscribe to source changes
       const subscription = collection.subscribeChanges(changeCallback, {
         ...this.buildSubscriptionOptions(
-          alias,
+          sourceId,
           isLazy,
           orderByInfo,
           whereExpression,
@@ -740,6 +730,7 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
         for (const plan of lazyCallbacks.plans ?? []) {
           if (plan.initialKeys.size > 0) {
             lazyCallbacks.setDemand(plan, plan.initialKeys)
+            if (this.isDisposed()) return
           }
         }
       }
@@ -830,6 +821,9 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
             () => subscription.pendingTruncateReplacement,
           )
         }
+        // A loader start can dispose the runner synchronously; do not
+        // subscribe to its invalidation events after that.
+        if (this.isDisposed()) return
         // The sync adapter reports that served pages may have shifted after
         // its own refetch. Re-establish the window with a bounded repair.
         this.unsubscribeCallbacks.add(
@@ -855,20 +849,9 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
           return
         }
 
-        // Source was manually cleaned up — effect can no longer function
-        if (status === `cleaned-up`) {
-          handleSourceCleanup()
-          return
-        }
-
         // Track source readiness for skipInitial
-        if (
-          this.skipInitial &&
-          !this.initialLoadComplete &&
-          this.canCompleteInitialLoad()
-        ) {
-          this.initialLoadComplete = true
-        }
+        this.initialLoadComplete ||=
+          this.skipInitial && this.canCompleteInitialLoad()
         // health:change follows every status change and reports the tree.
         this.latchReady()
       }
@@ -906,17 +889,6 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
     // Initial graph run to process any synchronously-available data.
     // For skipInitial, this run's output is discarded (initialLoadComplete is still false).
     this.runGraph()
-    this.latchReady()
-
-    // After the initial graph run, if all sources are ready,
-    // mark initial load as complete so future events are processed.
-    if (
-      this.skipInitial &&
-      !this.initialLoadComplete &&
-      this.canCompleteInitialLoad()
-    ) {
-      this.initialLoadComplete = true
-    }
   }
 
   /** Handle incoming changes from a source collection */
@@ -1209,45 +1181,29 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
 
   /**
    * Build subscription options for an alias based on whether it uses ordered
-   * loading, is lazy, or should pass orderBy/limit hints.
+   * loading, is lazy, or should pass an order hint.
    */
   private buildSubscriptionOptions(
-    alias: string,
+    sourceId: string,
     isLazy: boolean,
     orderByInfo: OrderByOptimizationInfo | undefined,
     whereExpression: BasicExpression<boolean> | undefined,
   ): {
     includeInitialState?: boolean
     whereExpression?: BasicExpression<boolean>
-    orderBy?: any
-    limit?: number
+    orderBy?: OrderBy
   } {
-    if (this.query.limit === 0) {
-      return { includeInitialState: false, whereExpression }
-    }
-
-    // Ordered aliases explicitly disable initial state — data is loaded
-    // via requestLimitedSnapshot/requestSnapshot after subscription setup.
-    if (orderByInfo) {
-      return { includeInitialState: false, whereExpression }
-    }
-
-    const includeInitialState = !isLazy
-
-    // For unordered subscriptions, pass orderBy/limit hints so on-demand
-    // collections can optimise server-side fetching.
-    const hints = computeSubscriptionOrderByHints(
+    // Ordered and lazy reads acquire explicitly; zero-width reads need no
+    // initial snapshot. A suppressed snapshot does not consume its order hint.
+    const includeInitialState =
+      !isLazy && !orderByInfo && this.query.limit !== 0
+    const orderBy = computeSubscriptionOrderByHints(
       this.query,
-      alias,
+      sourceId,
       this.queryCompareOptions,
     )
 
-    return {
-      includeInitialState,
-      whereExpression,
-      ...(hints.orderBy ? { orderBy: hints.orderBy } : {}),
-      ...(hints.limit !== undefined ? { limit: hints.limit } : {}),
-    }
+    return { includeInitialState, whereExpression, orderBy }
   }
 
   /**

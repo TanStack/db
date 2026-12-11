@@ -315,6 +315,8 @@ function applyModel(
  * provider work, the synchronous readiness cut, and the settled status and
  * rows with the model. A failure names the source state, query shape, depth,
  * history, and step.
+ * Only these model comparisons become native oracle verdicts. Source setup,
+ * command execution, and cleanup retain their original driver errors.
  */
 async function runAcquisitionHistory(
   state: SourceState,
@@ -382,32 +384,44 @@ async function runAcquisitionHistory(
       const { expected } = result
       const where = `${command} at step ${step}`
 
-      expect(
-        counts.starts - before.starts,
-        `${where}: source sync-run starts`,
-      ).toBe(expected.startsAdded)
+      oracleAssertion(`${where}: source sync-run starts`, () =>
+        expect(
+          counts.starts - before.starts,
+          `${where}: source sync-run starts`,
+        ).toBe(expected.startsAdded),
+      )
       const attempts = counts.acquisitions - before.acquisitions
       if (expected.acquisitions === `none`) {
-        expect(attempts, `${where}: acquisition attempts`).toBe(0)
+        oracleAssertion(`${where}: acquisition attempts`, () =>
+          expect(attempts, `${where}: acquisition attempts`).toBe(0),
+        )
       } else {
-        expect(attempts, `${where}: acquisition attempts`).toBeGreaterThan(0)
+        oracleAssertion(`${where}: acquisition attempts`, () =>
+          expect(attempts, `${where}: acquisition attempts`).toBeGreaterThan(0),
+        )
       }
       if (expected.readyAtCall) {
-        expect(statusAtCall, `${where}: ready before the call returns`).toBe(
-          `ready`,
+        oracleAssertion(`${where}: ready before the call returns`, () =>
+          expect(statusAtCall, `${where}: ready before the call returns`).toBe(
+            `ready`,
+          ),
         )
       }
       if (expected.ready !== `unchecked`) {
-        expect(
-          outer.status === `ready`,
-          `${where}: initial-query readiness (status ${outer.status})`,
-        ).toBe(expected.ready)
+        oracleAssertion(`${where}: initial-query readiness`, () =>
+          expect(
+            outer.status === `ready`,
+            `${where}: initial-query readiness (status ${outer.status})`,
+          ).toBe(expected.ready),
+        )
       }
       if (expected.ids !== `unchecked`) {
-        expect(
-          outer.toArray.map((row) => row.id),
-          `${where}: rows`,
-        ).toEqual(expected.ids)
+        oracleAssertion(`${where}: rows`, () =>
+          expect(
+            outer.toArray.map((row) => row.id),
+            `${where}: rows`,
+          ).toEqual(expected.ids),
+        )
       }
     }
   } finally {
@@ -435,6 +449,8 @@ describe(`live-query deferred acquisition`, () => {
     },
     owns: [
       `src/live-query-options.ts#resumeDeferredLiveQueryCollections`,
+      `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToMatchingChanges`,
+      `src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToOrderedChanges`,
       `src/query/pooled-live-query.ts#createPooledLiveQuery`,
       `src/collection/index.ts#CollectionImpl._deferSyncStart`,
       `src/collection/index.ts#CollectionImpl._resumeSyncStart`,

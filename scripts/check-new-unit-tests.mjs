@@ -120,6 +120,27 @@ const judgedPath = (file) =>
 const mayRegister = (file, text) =>
   isTestFile(file) || /['"](?:vitest|@playwright\/test)['"]/.test(text)
 
+/**
+ * The merge-base that the commit being judged gives the branch. During a
+ * merge, that commit also has MERGE_HEAD as a parent, so a test that the
+ * merge brings in from main is the base's, not the branch's.
+ */
+function judgedBase(root) {
+  try {
+    git(root, [`rev-parse`, `-q`, `--verify`, `MERGE_HEAD`])
+  } catch {
+    return mergeBase(root)
+  }
+  for (const branch of [`origin/main`, `main`]) {
+    try {
+      return git(root, [`merge-base`, branch, `HEAD`, `MERGE_HEAD`]).trim()
+    } catch {
+      // Try the next branch.
+    }
+  }
+  return mergeBase(root)
+}
+
 function git(root, args) {
   return execFileSync(`git`, args, {
     cwd: root,
@@ -617,7 +638,7 @@ export function unitTestReports(root, options = {}) {
           ),
         ].filter(judgedPath)
   if (scope?.length === 0) return []
-  const base = mergeBase(root)
+  const base = judgedBase(root)
   // The pre-commit hook judges the commit: the staged files, as staged.
   const staged = options.staged === true
   const changed = changedPaths(root, base, staged).filter(judgedPath)

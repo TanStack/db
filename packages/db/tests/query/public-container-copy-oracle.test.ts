@@ -4,13 +4,17 @@ import { afterAll, beforeAll, expect } from 'vitest'
 import { getQueryIR } from '../../src/query/builder/index.js'
 import { compileQuery } from '../../src/query/compiler/index.js'
 import {
+  INCLUDES_PUBLIC_KEY,
   INCLUDES_ROUTING,
+  attachRouteMetadataToResult,
+  getRouteMetadata,
+  getRoutedScalarMetadata,
   stripInternalCallbackMetadata,
   transformPublicContainers,
 } from '../../src/query/compiler/route-metadata.js'
 import { materializeCompilation } from '../../src/query/live/materialized-pipeline.js'
 import { Query, eq, include } from '../../src/query/index.js'
-import { oracleProperty, pass, violation } from '../oracle-config.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import { createControlledCollection } from './includes-oracle-helpers.js'
 import type { Observation, Verdict } from '../oracle-config.js'
 import type { ValueResolver } from '../../src/query/live/materialized-pipeline.js'
@@ -270,4 +274,196 @@ oracleProperty({
   model: () => copyStates,
   driver: checkCopyPrograms,
   check: checkCopyCampaign,
+})
+
+/** Route decoration follows the authored-value preservation law. A plain
+ * record retains the exact descriptors of its own fields. Other values are
+ * carried whole. The independent model names the supplied route facts and
+ * observes their receiving boundary before any public field is evaluated.
+ */
+const routeFacts = [
+  `absent`,
+  `correlation`,
+  `context`,
+  `public key`,
+  `all`,
+] as const
+const routedShapes = [
+  `record`,
+  `null prototype`,
+  `array`,
+  `opaque`,
+  `number`,
+] as const
+type RoutedCopyHistory = {
+  fact: (typeof routeFacts)[number]
+  shape: (typeof routedShapes)[number]
+  value: number
+}
+const routedCopyState = ({
+  fact,
+  shape,
+}: Pick<RoutedCopyHistory, `fact` | `shape`>) => `${fact}/${shape}`
+const routedCopyCases = routeFacts.flatMap((fact) =>
+  routedShapes.map((shape) => ({ fact, shape })),
+)
+const routedCopyLaw = `Route metadata accompanies authored data while preserving its fields, descriptors, and reference leaves.`
+class AuthoredObject {}
+
+oracleProperty({
+  id: `query.routed-result-copy`,
+  law: {
+    statement: routedCopyLaw,
+    authority: `Live-query ARCHITECTURE.md, Route-context transport and public-value preservation.`,
+    limits: `Direct route decoration and discovery before public enrichment. Plain and null-prototype records, sparse arrays, an opaque instance, and a numeric scalar. The histories isolate each route fact and their combination at this boundary.`,
+  },
+  owns: [`src/query/compiler/route-metadata.ts#attachRouteMetadataToResult`],
+  histories: {
+    arbitrary: fc.record({
+      fact: fc.constantFrom(...routeFacts),
+      shape: fc.constantFrom(...routedShapes),
+      value: fc.integer({ min: 0, max: 20 }),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: routedCopyCases.map(routedCopyState),
+    constructed: routedCopyCases.map((cell) => ({
+      name: routedCopyState(cell),
+      enters: [routedCopyState(cell)],
+      build: (sample: RoutedCopyHistory) => ({ ...sample, ...cell }),
+    })),
+  },
+  resolve: (history) => history,
+  model({ fact, shape, value }) {
+    const hasRoute = fact !== `absent`
+    const record = shape === `record` || shape === `null prototype`
+    return {
+      hasRoute,
+      returnedOriginal: !hasRoute,
+      carriesValue: hasRoute && !record,
+      samePayload: !hasRoute || !record,
+      samePrototype: true,
+      authoredDescriptors: true,
+      unchangedInput: true,
+      reads: 0,
+      hasPublicKeyTag: hasRoute,
+      correlationKey:
+        fact === `correlation` || fact === `all` ? value : undefined,
+      contextMatches: true,
+      publicKey:
+        fact === `public key` || fact === `all` ? value + 1 : undefined,
+    }
+  },
+  driver({ fact, shape, value }, observe) {
+    let reads = 0
+    const marker = { value }
+    const userKey = Symbol(`author field`)
+    const raw = {
+      record: {},
+      'null prototype': Object.create(null) as object,
+      array: new Array<unknown>(2),
+      opaque: new AuthoredObject(),
+      number: value,
+    }[shape]
+    const input =
+      typeof raw === `object`
+        ? Object.defineProperties(raw, {
+            hidden: { value, writable: false },
+            accessor: {
+              get: () => {
+                reads++
+                return marker
+              },
+              enumerable: true,
+            },
+            [userKey]: { value: marker },
+          })
+        : raw
+    const descriptors: Record<PropertyKey, PropertyDescriptor> =
+      Object.getOwnPropertyDescriptors(Object(input))
+    const originalKeys = Reflect.ownKeys(descriptors)
+    const hasOriginalDescriptors = (payload: unknown) =>
+      originalKeys.every((key) => {
+        const expected = descriptors[key]!
+        const actual = Object.getOwnPropertyDescriptor(Object(payload), key)
+        return (
+          actual !== undefined &&
+          Object.is(actual.value, expected.value) &&
+          actual.get === expected.get &&
+          actual.set === expected.set &&
+          actual.writable === expected.writable &&
+          actual.enumerable === expected.enumerable &&
+          actual.configurable === expected.configurable
+        )
+      })
+    const correlation =
+      fact === `correlation` || fact === `all` ? value : undefined
+    const context = fact === `context` || fact === `all` ? marker : undefined
+    const key = fact === `public key` || fact === `all` ? value + 1 : undefined
+    const decorated = attachRouteMetadataToResult(
+      input,
+      correlation,
+      context,
+      key,
+    )
+    const route = getRouteMetadata(decorated)
+    const carried = getRoutedScalarMetadata(decorated)
+    const payload = carried ? carried.value : decorated
+    observe(`routed value`, {
+      hasRoute: route !== undefined,
+      returnedOriginal: Object.is(decorated, input),
+      carriesValue: carried !== undefined,
+      samePayload: Object.is(payload, input),
+      samePrototype:
+        Object.getPrototypeOf(Object(payload)) ===
+        Object.getPrototypeOf(Object(input)),
+      authoredDescriptors: hasOriginalDescriptors(payload),
+      unchangedInput:
+        Reflect.ownKeys(Object(input)).length === originalKeys.length &&
+        hasOriginalDescriptors(input) &&
+        getRouteMetadata(input) === undefined,
+      reads,
+      hasPublicKeyTag: Object.hasOwn(Object(decorated), INCLUDES_PUBLIC_KEY),
+      correlationKey: route?.correlationKey,
+      contextMatches: Object.is(route?.parentContext, context),
+      publicKey: Object.getOwnPropertyDescriptor(
+        Object(decorated),
+        INCLUDES_PUBLIC_KEY,
+      )?.value,
+    })
+    observe(`reach`, routedCopyState({ fact, shape }))
+  },
+  check(history, trace, expected) {
+    const at = (name: string) =>
+      trace.find(({ checkpoint }) => checkpoint === name)?.value
+    return (
+      differs(`routed value`, routedCopyLaw, at(`routed value`), expected) ??
+      differs(
+        `route reach`,
+        routedCopyLaw,
+        at(`reach`),
+        routedCopyState(history),
+      ) ??
+      pass
+    )
+  },
+  calibrations: [
+    {
+      name: `rejects descriptor loss while preserving route data`,
+      law: routedCopyLaw,
+      history: { constructed: `context/null prototype` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `routed value`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as { authoredDescriptors: boolean }),
+                  authoredDescriptors: false,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

@@ -1489,6 +1489,8 @@ describe(`includes cross-formulation oracle`, () => {
         `src/collection/change-events.ts#createFilterFunctionFromExpression`,
         `src/collection/index.ts#createCollection`,
         `src/query/live-query-collection.ts#createLiveQueryCollection`,
+        `src/query/live/materialized-pipeline.ts#materializeCompilation`,
+        `src/query/live/materialized-pipeline.ts#materializeRelation`,
         `src/query/query-once.ts#queryOnce`,
       ],
     },

@@ -291,6 +291,24 @@ The executable companions keep distinct responsibilities:
 | `persistence-oracle.test.ts`                                                     | Three distinct Collection owners, mixed deletes/inserts, two stores and version isolation after each acceptance                                                                               | All six acceptance orders; no cross-Collection atomicity or same-ID identity policy                                                                                        |
 | `settlement.test.ts` (fixed tests; no oracle owner (tracked in #2264))           | Failure before, within and after valid rows in a three-row native batch                                                                                                                       | First/middle/last clone failures × automatic/manual/import, each a `SerializationError`, with populated replacement rollback                                               |
 | `e2e/indexed-db/cross-tab-witness.spec.ts`                                       | Native IndexedDB and BroadcastChannel, independent same-origin pages, runner-owned raw evidence                                                                                               | Chromium, Firefox and WebKit; fixed receiving matrix and 10 fixed + 10 random-campaign histories per engine                                                                |
+| `cross-tab-native-oracle.browser.test.ts`                                        | The same real-browser fixtures and independent publication, settlement and status comparisons, registered through `oracleProperty` in the native Vitest lane                                  | The original 10 fixed-seed + 10 fresh histories per engine, nine overlap/held settlement cases, 21 fixed publication placements, and 90 admitted-write retirement cases    |
+
+The native Vitest lane starts the same Vite browser fixture and opens isolated
+same-origin pages in Chromium, Firefox, and WebKit. It stores the received
+browser evidence under `test-results/indexed-db/native-oracles`. The
+`test:indexed-db:browser` script runs both the retained Playwright witness and
+the compatible registration. Its generated history recorder keeps the engine,
+law, checkpoint and reached premises in the failure signature.
+
+The compatible fixed histories cover accepted replacements with held intent,
+local confirmation and rollback, omitted fields, startup and reload, restart
+after abort, unversioned peer updates, a later local edit behind a held insert,
+and writes admitted before native closure. Those observations judge application
+of accepted sync state. The original Playwright witness also exercises native
+schema administration, deletion blockers and stale deletion receipts,
+pre-acceptance write abort, and Chromium DevTools forced closure. Those cases
+primarily judge the adapter's admission, native receipt, or durability before a
+new source commit reaches Collection state.
 
 The transport model combines exposed base and public rows only when local
 mutations have settled. The pending companion keeps them separate. It adapts

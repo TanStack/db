@@ -77,14 +77,16 @@ export type MaterializedRootCompilation = {
    * Undefined when the compiled pipeline passes through unchanged. Its rows
    * then carry no facade references or private route state to resolve.
    */
-  facades: Array<BucketFacadeCompilation> | undefined
+  facades?: Array<BucketFacadeCompilation>
   resolve?: ValueResolver
 }
 
-type BuiltRelations = WeakMap<
+type MaterializationInput = Pick<
   CompilationResult,
-  Partial<Record<RelationScope, MaterializedCompilation>>
+  `pipeline` | `includes` | `valueIdentity`
 >
+
+type BuiltRelations = WeakMap<MaterializationInput, MaterializedCompilation>
 
 let nextBucketFacadeEdgeId = 0
 
@@ -94,11 +96,11 @@ let nextBucketFacadeEdgeId = 0
  * adapter resolves those references after the graph reaches quiescence.
  */
 export function materializeCompilation(
-  compilation: CompilationResult,
+  compilation: MaterializationInput,
   getRootKey?: (row: any) => unknown,
 ): MaterializedRootCompilation {
   if (!compilation.includes?.length) {
-    return { pipeline: compilation.pipeline, facades: undefined }
+    return { pipeline: compilation.pipeline }
   }
 
   const built: BuiltRelations = new WeakMap()
@@ -115,12 +117,14 @@ export function materializeCompilation(
 }
 
 function materializeRelation(
-  compilation: CompilationResult,
+  compilation: MaterializationInput,
   getKey: ((row: any) => unknown) | undefined,
   built: BuiltRelations,
   scope: RelationScope,
 ): MaterializedCompilation {
-  const cached = built.get(compilation)?.[scope]
+  // The root descriptor cannot be a descendant in its own graph. Repeated
+  // placements of a child descriptor all use the same child scope.
+  const cached = built.get(compilation)
   if (cached) return cached
 
   let pipeline = canonicalizeByPublicKey(
@@ -185,7 +189,7 @@ function materializeRelation(
     facades,
     resolve: compileValueResolver(compilation.includes ?? []),
   }
-  built.set(compilation, { ...built.get(compilation), [scope]: result })
+  built.set(compilation, result)
   return result
 }
 

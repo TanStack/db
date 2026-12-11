@@ -9,12 +9,19 @@ import { createEffect } from '../../src/query/effect.js'
 import { getLoadSubsetDemandKey } from '../../src/query/ir-stable-identity.js'
 import { DeduplicatedLoadSubset } from '../../src/query/subset-dedupe.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
-import { eq, gte, isUndefined, not } from '../../src/query/builder/functions.js'
+import {
+  add,
+  eq,
+  gte,
+  isUndefined,
+  not,
+} from '../../src/query/builder/functions.js'
 import {
   isGeneratedOracleCampaign,
   oracleFixedSeed,
   oracleProperty,
   oracleReplayRequested,
+  pass,
   readOracleRunConfig,
   violation,
 } from '../oracle-config.js'
@@ -30,6 +37,11 @@ import {
 import { receiveOrderedCompilerCacheHistory } from './ordered-compiler-cache-driver.js'
 import { receiveOrderedJoinedPlanHistory } from './ordered-joined-plan-driver.js'
 import { receiveJoinedReplay } from './ordered-joined-replay-driver.js'
+import { receiveInvalidatedJoinedWindow } from './ordered-invalidation-driver.js'
+import {
+  emptyJoinedReplay,
+  postReadySkipInitialRefill,
+} from './effect-joined-settlement-oracle.js'
 import {
   compareRows,
   expectDistinctRequests,
@@ -57,7 +69,9 @@ import {
   exhaustiveScenarios,
   expectEagerWindow,
   fillerRows,
+  isCompleteReplayWindowWorkScope,
   isJoinedFilter,
+  isReplayRankTieScope,
   optimisticWindowViolations,
   prefixLeavesWindowShort,
   referenceOptimisticWindow,
@@ -78,6 +92,10 @@ import type {
   JoinedReplayHistory,
   JoinedReplayTrace,
 } from './ordered-joined-replay-driver.js'
+import type {
+  InvalidatedJoinedHistory,
+  InvalidatedJoinedTrace,
+} from './ordered-invalidation-driver.js'
 import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
 
 /**
@@ -1031,6 +1049,1202 @@ function orderedWorkJudgment<THistory>(
   }
 }
 
+const modelJoinedReplay = ({
+  initial,
+  replacement,
+  eligible,
+  limit,
+  answer,
+  move,
+  laterReplay,
+  retirementWrite,
+  nextUse,
+}: JoinedReplayHistory) => {
+  const priorWindow = { offset: 0, limit }
+  const window = (
+    rows: JoinedReplayHistory[`initial`],
+    { offset, limit: width }: { offset: number; limit: number } = priorWindow,
+  ) =>
+    rows
+      .filter(({ id }) => eligible.includes(id))
+      .sort((left, right) => left.rank - right.rank)
+      .slice(offset, offset + width)
+  const failed =
+    answer === `refill-rejection` || laterReplay?.outcome === `rejects`
+  const next = failed
+    ? window(initial)
+    : window(
+        laterReplay?.rows ??
+          replacement.filter(({ id }) => id !== retirementWrite?.deleteKey),
+        move,
+      )
+  const write = laterReplay?.subsequentWrite ?? nextUse
+  const repairRows = laterReplay?.rows ?? replacement
+  return {
+    prior: window(initial),
+    next,
+    publications: failed ? [] : [next],
+    priorWindow,
+    nextWindow: failed ? priorWindow : (move ?? priorWindow),
+    nextRepair: write
+      ? window(
+          write.type === `delete`
+            ? repairRows.filter(({ id }) => id !== write.key)
+            : repairRows.map((row) =>
+                row.id === write.value.id ? write.value : row,
+              ),
+        )
+      : undefined,
+    error: failed ? `originating error` : `none`,
+  }
+}
+
+const repeatedReplayState = ({
+  receiver,
+  indexed,
+  holdJoined,
+  replaceHeldReplayVia,
+  initialEligibility,
+  successorAt,
+  answer,
+}: Pick<
+  JoinedReplayHistory,
+  | `receiver`
+  | `indexed`
+  | `holdJoined`
+  | `replaceHeldReplayVia`
+  | `initialEligibility`
+  | `successorAt`
+  | `answer`
+>) =>
+  `${receiver}/${indexed ? `indexed` : `unindexed`}/${holdJoined ? `held join` : `immediate join`}/${replaceHeldReplayVia}/${initialEligibility ?? `early`} eligibility: successor acquisition started${successorAt === `predecessor ready` ? ` at predecessor ready` : ``}${answer === `complete` ? ` with complete current coverage` : ``}`
+
+const driveJoinedReplay = async (
+  history: JoinedReplayHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) => {
+  const trace = await receiveJoinedReplay(history)
+  if (trace.rootReadyWhileJoined && trace.heldRefill)
+    observe(`reach`, `${history.receiver} held refill after joined replay`)
+  if (
+    trace.heldRefill &&
+    trace.afterReplayAnswers.moveOutcome === `pending` &&
+    trace.waitingForRefill.moveOutcome === `pending`
+  ) {
+    observe(`reach`, `window move held through joined replay and refill`)
+  }
+  if (
+    trace.laterReplay?.started &&
+    trace.laterReplay.obsoleteAborted &&
+    trace.laterReplay.obsoleteStillPending
+  ) {
+    observe(
+      `reach`,
+      `${history.receiver} supersedes an aborted but unresolved refill`,
+    )
+  }
+  if (trace.firstRefillReturnedTrue && trace.heldRefill) {
+    observe(
+      `reach`,
+      `${history.receiver} literal-true refill followed by held repair`,
+    )
+  }
+  if (
+    history.laterReplay?.subsequentWrite?.type === `delete` &&
+    trace.laterReplay?.nextRepair
+  ) {
+    observe(`reach`, `ordinary delete after replay retirement`)
+  }
+  if (history.trigger === `reload` && trace.heldRefill) {
+    observe(`reach`, `${history.receiver} held refill after reload replay`)
+  }
+  const reference = modelJoinedReplay(history)
+  const lateCoverageApplied =
+    history.initialEligibility !== `late` ||
+    (reference.prior.length > 0 &&
+      reference.prior.every((expectedRow) =>
+        trace.initialInstalled.some(
+          (row) => row.id === expectedRow.id && row.rank === expectedRow.rank,
+        ),
+      ) &&
+      trace.initialRequestShapes.length > 0 &&
+      trace.appliedReplayRequests.some(
+        ({ installed, readySuccessor }) =>
+          (history.successorAt !== `predecessor ready` || readySuccessor) &&
+          reference.next.every((expectedRow) =>
+            installed.some(
+              (row) =>
+                row.id === expectedRow.id && row.rank === expectedRow.rank,
+            ),
+          ),
+      ))
+  if (
+    trace.repeatedReplay?.obsoleteAborted &&
+    trace.repeatedReplay.successorStarted &&
+    lateCoverageApplied &&
+    (history.successorAt !== `predecessor ready` ||
+      (trace.readyReplay?.listenerRan &&
+        trace.readyReplay.predecessorReady &&
+        trace.readyReplay.staleCallbackOpportunity &&
+        trace.readyReplay.successorSettled &&
+        trace.repeatedReplay.previousCompletion === `fulfilled` &&
+        !trace.repeatedReplay.sharedCompletion))
+  )
+    observe(`reach`, repeatedReplayState(history))
+  if (
+    trace.retirementDelete?.applied &&
+    trace.retirementDelete.before.some(
+      ({ id }) => id === history.retirementWrite?.backgroundKey,
+    )
+  ) {
+    observe(
+      `reach`,
+      `${history.receiver} retirement deletes a replayed prefix with a locally installed tail`,
+    )
+  }
+  observe(`joined replay trace`, trace)
+}
+
+const checkJoinedReplay = (
+  history: JoinedReplayHistory,
+  observations: ReadonlyArray<Observation>,
+  expected: ReturnType<typeof modelJoinedReplay>,
+  law?: string,
+) => {
+  const trace = observations.find(
+    ({ checkpoint }) => checkpoint === `joined replay trace`,
+  )?.value as JoinedReplayTrace | undefined
+  if (!trace)
+    return violation(
+      `joined replay trace`,
+      `missing receiver observations`,
+      law,
+    )
+
+  // The work exception is an exact leading-rank candidate scope, not merely a
+  // filtered request. Equivalent equality expressions and redundant metadata
+  // have the same scope. A >= suffix and empty acceptance do not qualify.
+  // A cursor is not a finite bound, and tie cardinality has no row-count bound.
+  const unboundedNonTie = (
+    request: JoinedReplayTrace[`postReplayRequests`][number],
+  ) => request.limit === undefined && !isReplayRankTieScope(request)
+  const short = history.answer !== `complete`
+  const held: Array<[string, JoinedReplayTrace[`waitingForReplay`]]> = [
+    [`held replay`, trace.waitingForReplay],
+  ]
+  if (history.holdJoined)
+    held.push([`held joined demand`, trace.afterReplayAnswers])
+  const deletedPrefixKey = history.retirementWrite?.deleteKey
+  if ((short || deletedPrefixKey !== undefined) && trace.heldRefill)
+    held.push([`held refill`, trace.waitingForRefill])
+  const requiredRefill =
+    trace.waitingForRefill.installed.filter(({ id }) =>
+      history.eligible.includes(id),
+    ).length <
+    (history.move?.offset ?? 0) + (history.move?.limit ?? history.limit)
+  const comparisons: Array<[string, unknown, unknown]> = [
+    // Public results decide the law. The later acquisition checks establish
+    // receiving premises only when applied replay coverage still needs work.
+    [`settled window`, trace.settled.rows, expected.next],
+    [`settled publications`, trace.settled.publications, expected.publications],
+    [`refill error identity`, trace.reportedError, expected.error],
+    [`prior window`, trace.initial, expected.prior],
+    [`bounded repair started`, trace.repairStarted, true],
+    [`replay started`, trace.replayRequests > 0, true],
+    [
+      `replay installed source rows`,
+      trace.afterReplayAnswers.installed.length > 0,
+      true,
+    ],
+  ]
+  if (history.replaceHeldReplayVia) {
+    const repeated = trace.repeatedReplay
+    const atReady = history.successorAt === `predecessor ready`
+    // A's completed result may publish before its ready listener starts B.
+    // Both schedules are legal, but B must retain exactly the public prefix
+    // recorded at that handoff. Judge that prefix against the model first.
+    const preceding = atReady ? trace.readyReplay?.predecessorPublic : undefined
+    if (atReady)
+      comparisons.push([
+        `predecessor ready public prefix`,
+        [
+          { rows: expected.prior, publications: [] },
+          { rows: expected.next, publications: [expected.next] },
+        ].some(
+          (allowed) => JSON.stringify(allowed) === JSON.stringify(preceding),
+        ),
+        true,
+      ])
+    comparisons.push(
+      [`first replay acquisition was aborted`, repeated?.obsoleteAborted, true],
+      [`successor source replay started`, repeated?.successorStarted, true],
+      [
+        `replacement completion identity`,
+        repeated?.sharedCompletion,
+        !atReady && history.replaceHeldReplayVia === `truncate`,
+      ],
+      [
+        `retired completion verdict`,
+        repeated?.previousCompletion,
+        atReady
+          ? `fulfilled`
+          : history.replaceHeldReplayVia === `truncate`
+            ? `pending`
+            : `aborted`,
+      ],
+      [
+        `current replay completion stays pending`,
+        repeated?.currentCompletionPending,
+        true,
+      ],
+      [`superseded replay reports no error`, repeated?.error, `none`],
+      [
+        `successor replay keeps prior rows`,
+        repeated?.held.rows,
+        preceding?.rows ?? expected.prior,
+      ],
+      [
+        `successor replay publishes nothing while held`,
+        repeated?.held.publications,
+        preceding?.publications ?? [],
+      ],
+      [
+        `successor source replacement holds its baseline`,
+        repeated?.held.installed,
+        atReady && history.replaceHeldReplayVia === `reload`
+          ? trace.readyReplay?.predecessorInstalled
+          : [],
+      ],
+    )
+    if (atReady)
+      comparisons.push(
+        [`predecessor ready reentry ran`, trace.readyReplay?.listenerRan, true],
+        [
+          `predecessor subscription really became ready`,
+          trace.readyReplay?.predecessorReady,
+          true,
+        ],
+        [
+          `predecessor follow callback had its held-successor opportunity`,
+          trace.readyReplay?.staleCallbackOpportunity,
+          true,
+        ],
+        [
+          `successor completion really fulfilled`,
+          trace.readyReplay?.successorSettled,
+          true,
+        ],
+        [
+          `held successor starts no unrequested root work`,
+          (() => {
+            // The query and joined source receive no new input in this
+            // interval. B reacquires A's retained demands; an obsolete A
+            // follower cannot add another root repair while B stays held.
+            // This is multiset containment, not a fixed request-count budget.
+            const remaining = (trace.readyReplay?.predecessorDemands ?? []).map(
+              (request) => JSON.stringify(request),
+            )
+            return (trace.readyReplay?.heldSuccessorDemands ?? []).filter(
+              (request) => {
+                const index = remaining.indexOf(JSON.stringify(request))
+                if (index < 0) return true
+                remaining.splice(index, 1)
+                return false
+              },
+            )
+          })(),
+          [],
+        ],
+      )
+  }
+  if (history.trigger === `reload`) {
+    const retained = trace.waitingForReplay.installed
+    comparisons.push([
+      `reload preserves the old source until provider writes`,
+      retained.length > 0 &&
+        retained.every(({ id }) =>
+          history.initial.some((row) => row.id === id),
+        ),
+      true,
+    ])
+  } else {
+    comparisons.push([
+      `raw truncate applied`,
+      trace.waitingForReplay.installed,
+      [],
+    ])
+  }
+  if (history.holdJoined)
+    comparisons.push([`joined load was held`, trace.joinedDemandHeld, true])
+  if (history.literalRoot) {
+    comparisons.push(
+      [
+        `first refill returned literal true`,
+        trace.firstRefillReturnedTrue,
+        true,
+      ],
+      [
+        `later repair demand is issued`,
+        trace.postReplayRequests.length > 1,
+        true,
+      ],
+    )
+  }
+  if (short && requiredRefill) {
+    comparisons.push([
+      `required refill acquisition held`,
+      trace.heldRefill,
+      true,
+    ])
+    if (history.trigger === `retirement` && history.holdJoined)
+      comparisons.push([
+        `root replay settled during joined demand`,
+        trace.rootReadyWhileJoined,
+        true,
+      ])
+  }
+  for (const [name, cut] of held) {
+    comparisons.push(
+      [`${name} reads`, cut.rows, expected.prior],
+      [`${name} publications`, cut.publications, []],
+    )
+  }
+  if (short && trace.postReplayRequests.length > 0) {
+    comparisons.push(
+      [
+        `repair refill revalidates its demand`,
+        trace.postReplayRequests.length > 0 &&
+          trace.postReplayRequests.every(({ refetch }) => refetch),
+        true,
+      ],
+      [
+        `short window refills without a full-source read`,
+        trace.postReplayRequests.filter(unboundedNonTie),
+        [],
+      ],
+    )
+  }
+  if (deletedPrefixKey !== undefined) {
+    const deleted = trace.retirementDelete
+    const newRequests = trace.postReplayRequests.slice(deleted?.requestIndex)
+    comparisons.push(
+      [
+        `retirement deletes an installed prefix row`,
+        deleted?.applied &&
+          deleted.before.some(({ id }) => id === deletedPrefixKey),
+        true,
+      ],
+      [
+        `retirement deletion revalidates an ordered prefix`,
+        newRequests.some(
+          ({ refetch, ordered, cursor, limit }) =>
+            refetch && ordered && !cursor && limit !== undefined,
+        ),
+        true,
+      ],
+      [
+        `retirement deletion avoids a full-source read`,
+        newRequests.filter(unboundedNonTie),
+        [],
+      ],
+      [`retirement deletion holds its repair`, trace.heldRefill, true],
+    )
+  }
+  if (!short && !history.move && deletedPrefixKey === undefined) {
+    // An explicit truncate can invalidate the old repair and require one
+    // current prefix and its tie. Once both are covered, a complete
+    // joined window needs no cursor or larger prefix.
+    const { postReplayRequests } = trace
+    // A ready notification can start a second complete replay. Each replay
+    // may need its own prefix and tie; count work in its actual epoch.
+    const handoff = trace.readyReplay?.predecessorPostReplayRequests
+    const epochs =
+      handoff === undefined
+        ? [postReplayRequests]
+        : [
+            postReplayRequests.slice(0, handoff),
+            postReplayRequests.slice(handoff),
+          ]
+    comparisons.push(
+      [
+        `complete window needs no forward refill`,
+        postReplayRequests.filter(
+          (request) => !isCompleteReplayWindowWorkScope(request, history.limit),
+        ),
+        [],
+      ],
+      [
+        `complete window reads at most one current prefix and tie`,
+        epochs.every(
+          (requests) =>
+            requests.filter(isReplayRankTieScope).length <= 1 &&
+            requests.filter((request) => !isReplayRankTieScope(request))
+              .length <= 1,
+        ),
+        true,
+      ],
+    )
+  }
+  if (history.move) {
+    const pending = [
+      [`held joined demand`, trace.afterReplayAnswers],
+      ...(short && trace.heldRefill
+        ? [[`held refill`, trace.waitingForRefill] as const]
+        : []),
+    ] as const
+    for (const [name, cut] of pending) {
+      comparisons.push(
+        [`${name} move outcome`, cut.moveOutcome, `pending`],
+        [`${name} settled options`, cut.window, expected.priorWindow],
+      )
+    }
+    const failed = history.answer === `refill-rejection`
+    comparisons.push(
+      [
+        `settled move outcome`,
+        trace.settled.moveOutcome,
+        failed ? `rejected` : `fulfilled`,
+      ],
+      [`settled move options`, trace.settled.window, expected.nextWindow],
+      [
+        `move fulfillment rows`,
+        trace.rowsAtMoveFulfillment,
+        failed ? undefined : expected.next,
+      ],
+      [
+        `move fulfillment options`,
+        trace.windowAtMoveFulfillment,
+        failed ? undefined : expected.nextWindow,
+      ],
+    )
+  }
+  if (history.laterReplay) {
+    const later = trace.laterReplay
+    if (!later)
+      return violation(
+        `second replay trace`,
+        `missing receiver observations`,
+        law,
+      )
+    comparisons.push(
+      [`second replay started`, later.started, true],
+      [`second raw truncate applied`, later.held.installed, []],
+      [`old refill aborted`, later.obsoleteAborted, true],
+      [
+        `old refill transport remains unresolved`,
+        later.obsoleteStillPending,
+        true,
+      ],
+      [`second replay held reads`, later.held.rows, expected.prior],
+      [`second replay held publications`, later.held.publications, []],
+      [
+        `second replay error before obsolete settlement`,
+        later.settledError,
+        expected.error,
+      ],
+      [
+        `second replay installed source rows`,
+        trace.settled.installed.length > 0,
+        true,
+      ],
+      [
+        `obsolete refill settlement reads`,
+        later.afterObsoleteSettlement.rows,
+        expected.next,
+      ],
+      [
+        `obsolete refill settlement publications`,
+        later.afterObsoleteSettlement.publications,
+        expected.publications,
+      ],
+    )
+  }
+  if (expected.nextRepair) {
+    const nextRepair =
+      trace.laterReplay?.nextRepair ?? trace.readyReplay?.nextRepair
+    comparisons.push(
+      [
+        `next repair starts bounded`,
+        nextRepair?.requests.some(
+          ({ refetch, ordered, cursor, limit }) =>
+            refetch && ordered && !cursor && limit !== undefined,
+        ),
+        true,
+      ],
+      [
+        `next repair avoids a full-source read`,
+        nextRepair?.requests.filter(unboundedNonTie),
+        [],
+      ],
+      [`next repair rows`, nextRepair?.rows, expected.nextRepair],
+    )
+    if (history.nextUse)
+      comparisons.push([
+        `next repair publishes its complete window`,
+        trace.readyReplay?.nextRepair?.publications,
+        [...expected.publications, expected.nextRepair],
+      ])
+  }
+  for (const [checkpoint, actual, expectedValue] of comparisons) {
+    if (!isDeepStrictEqual(actual, expectedValue))
+      return violation(
+        checkpoint,
+        `the receiver diverged from the complete-window model`,
+        law,
+        { actual, expected: expectedValue },
+      )
+  }
+  return pass
+}
+
+/**
+ * Truncate replaces a held acquisition attempt under the same completion.
+ * Reload retires the sync run, aborts that completion and starts another.
+ * Neither physical abort nor a retired run's AbortError settles the current
+ * replay before its rows arrive. It must still resume every refill the complete
+ * window requires. ARCHITECTURE.md's Replay participants and failure and
+ * Atomic window publication sections authorize this receiving distinction.
+ *
+ * This grammar supplies the same provider and complete-window judgment as the
+ * enumerated joined-replay owner. The successor starts either while A stays
+ * held, or synchronously from A's actual ready event. In the latter schedule,
+ * A resolved its native completion but its Effect follower has not run. B
+ * starts a new completion first and stays held through A's callback opportunity.
+ * A passive native observer registered after the production follower proves
+ * that cut. B then settles, completes its refill and accepts a later valid
+ * order change. Native completion identity and verdicts distinguish these cases;
+ * an aborted signal alone does not prove completion rejection. Random IDs
+ * and ranks remain independent inputs. Actual request entry and AbortSignals
+ * establish acquisition reach. Early initial eligibility retains narrow
+ * replay demand; late eligibility grows initial coverage through additional
+ * finite prefixes or pages. Its current replay can already supply the whole
+ * modeled window without another held refill. All initially eligible late
+ * rows move beyond the old prefix in one transaction, preserving the held
+ * repair premise. Current applied receipts and source rows establish that
+ * coverage; aborted obsolete responses do not. The shared check compares
+ * every held and settled public cut; source callbacks cannot substitute for it.
+ */
+type RepeatedReplayRecipe = {
+  receiver: `collection` | `effect`
+  indexed: boolean
+  holdJoined: boolean
+  limit: 1 | 2
+  answer: `complete` | `refill`
+  firstId: number
+  firstRank: number
+  replaceHeldReplayVia: `truncate` | `reload`
+  initialEligibility: `early` | `late`
+  successorAt: `held predecessor` | `predecessor ready`
+}
+const repeatedReplayCells = ([`collection`, `effect`] as const)
+  .flatMap((receiver) =>
+    [false, true].flatMap((indexed) =>
+      [false, true].flatMap((holdJoined) =>
+        ([`truncate`, `reload`] as const).flatMap((replaceHeldReplayVia) =>
+          ([`early`, `late`] as const).map((initialEligibility) => ({
+            receiver,
+            indexed,
+            holdJoined,
+            replaceHeldReplayVia,
+            initialEligibility,
+          })),
+        ),
+      ),
+    ),
+  )
+  .flatMap((cell) =>
+    ([`held predecessor`, `predecessor ready`] as const).map((successorAt) => ({
+      ...cell,
+      successorAt,
+    })),
+  )
+  .flatMap((cell) =>
+    ([`refill`, `complete`] as const).map((answer) => ({ ...cell, answer })),
+  )
+const repeatedReplayBuilders = repeatedReplayCells.flatMap((cell) =>
+  Array.from({ length: 5 }, (_, index) => ({
+    cell,
+    name: `${repeatedReplayState(cell)}/${index}`,
+  })),
+)
+const requiredRepeatedReplay = new WeakMap<RepeatedReplayRecipe, string>()
+const repeatedReplayLaw = `A replaced replay attempt or retired sync run cannot end or suppress the current replay's owed refill or complete-window publication.`
+
+oracleProperty({
+  id: `ordered-work.superseded-source-replay`,
+  law: {
+    statement: repeatedReplayLaw,
+    authority: `query/live/ARCHITECTURE.md: Replay participants and failure; Atomic window publication.`,
+    limits: `A source truncate followed by a second truncate or reload while the predecessor is held or synchronously from its actual ready notification, one numeric ascending source with one lazy LEFT-joined filter, one- or two-row windows, indexed/unindexed loading, and held/immediate joined demand. Ready-reentry histories also apply a later order mutation. Initial eligibility is early or late in the source order; late cells require current applied replay rows to contain the modeled window. Core Collection and Effect receiving paths, controlled provider, and settled or explicitly held cuts; no real provider, framework or arbitrary scheduler claim.`,
+  },
+  owns: [
+    `src/query/effect.ts#createEffect`,
+    `src/query/live/collection-subscriber.ts`,
+    `src/query/live/ordered-source-loader.ts`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      receiver: fc.constantFrom(`collection` as const, `effect` as const),
+      indexed: fc.boolean(),
+      holdJoined: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      answer: fc.constantFrom(`complete` as const, `refill` as const),
+      firstId: fc.integer({ min: 1, max: 100 }),
+      firstRank: fc.integer({ min: 0, max: 20 }),
+      replaceHeldReplayVia: fc.constantFrom(
+        `truncate` as const,
+        `reload` as const,
+      ),
+      initialEligibility: fc.constantFrom(`early` as const, `late` as const),
+      successorAt: fc.constantFrom(
+        `held predecessor` as const,
+        `predecessor ready` as const,
+      ),
+    }),
+    runs: 20,
+    fixedSeeds: [2326],
+    fixed: [
+      {
+        name: `each complete successor replay owns its own prefix work`,
+        history: {
+          receiver: `collection`,
+          indexed: false,
+          holdJoined: false,
+          limit: 1,
+          answer: `complete`,
+          firstId: 1,
+          firstRank: 0,
+          replaceHeldReplayVia: `truncate`,
+          initialEligibility: `early`,
+          successorAt: `predecessor ready`,
+        } satisfies RepeatedReplayRecipe,
+      },
+    ],
+    states: repeatedReplayCells.map(repeatedReplayState),
+    constructed: repeatedReplayBuilders.map(({ cell, name }) => ({
+      name,
+      enters: [repeatedReplayState(cell)],
+      build(sample: RepeatedReplayRecipe) {
+        const recipe = { ...sample, ...cell }
+        requiredRepeatedReplay.set(recipe, repeatedReplayState(cell))
+        return recipe
+      },
+    })),
+  },
+  resolve(recipe) {
+    const initial = Array.from({ length: 8 }, (_, index) => ({
+      id: recipe.firstId + index,
+      rank: recipe.firstRank + index,
+    }))
+    const replacement = initial.map(({ id, rank }) => ({ id: id + 100, rank }))
+    const eligible = [
+      ...(recipe.initialEligibility === `late`
+        ? initial.slice(4, 4 + recipe.limit)
+        : initial.slice(0, 4)
+      ).map(({ id }) => id),
+      ...replacement
+        .slice(
+          0,
+          recipe.answer === `complete` ? recipe.limit : recipe.limit - 1,
+        )
+        .map(({ id }) => id),
+      ...replacement.slice(4, 6).map(({ id }) => id),
+    ]
+    const nextUseRow = replacement.find(({ id }) => eligible.includes(id))!
+    return {
+      ...recipe,
+      initial,
+      replacement,
+      repairKeys:
+        recipe.initialEligibility === `late`
+          ? initial.slice(4, 4 + recipe.limit).map(({ id }) => id)
+          : undefined,
+      trigger: `explicit` as const,
+      eligible,
+      nextUse:
+        recipe.successorAt === `predecessor ready`
+          ? {
+              type: `update` as const,
+              value: {
+                ...nextUseRow,
+                rank: Math.max(...replacement.map(({ rank }) => rank)) + 1,
+              },
+            }
+          : undefined,
+      requiredState: requiredRepeatedReplay.get(recipe),
+    }
+  },
+  model: modelJoinedReplay,
+  async driver(history, observe) {
+    await driveJoinedReplay(history, (checkpoint, value) => {
+      if (checkpoint !== `reach` || value === repeatedReplayState(history))
+        observe(checkpoint, value)
+    })
+  },
+  check(history, observations, expected) {
+    const judgment = checkJoinedReplay(
+      history,
+      observations,
+      expected,
+      repeatedReplayLaw,
+    )
+    if (judgment.kind !== `pass`) return judgment
+    return observations.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reach` &&
+        value === (history.requiredState ?? repeatedReplayState(history)),
+    )
+      ? pass
+      : violation(
+          `successor replay reach`,
+          `The constructed successor replay did not start after aborting its predecessor.`,
+          repeatedReplayLaw,
+        )
+  },
+  calibrations: [
+    ...repeatedReplayBuilders.map(({ name }) => ({
+      name: `${name}: rejects missing generated successor reach`,
+      law: repeatedReplayLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    ...repeatedReplayBuilders
+      .filter(({ cell }) => cell.successorAt === `predecessor ready`)
+      .map(({ name }) => ({
+        name: `${name}: rejects unrequested work while the successor is held`,
+        law: repeatedReplayLaw,
+        history: { constructed: name },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `joined replay trace`) return entry
+            const actual = entry.value as JoinedReplayTrace
+            const ready = actual.readyReplay!
+            return {
+              ...entry,
+              value: {
+                ...actual,
+                readyReplay: {
+                  ...ready,
+                  heldSuccessorDemands: [
+                    ...ready.heldSuccessorDemands,
+                    ...ready.predecessorDemands,
+                    ready.predecessorDemands[0]!,
+                  ],
+                },
+              },
+            }
+          }),
+      })),
+    ...([`collection`, `effect`] as const).flatMap((receiver) =>
+      ([`early`, `late`] as const).flatMap((initialEligibility) => {
+        const name = repeatedReplayBuilders.find(
+          ({ cell }) =>
+            cell.receiver === receiver &&
+            cell.initialEligibility === initialEligibility &&
+            !cell.indexed &&
+            !cell.holdJoined &&
+            cell.replaceHeldReplayVia === `truncate`,
+        )!.name
+        return [
+          {
+            name: `${receiver}/${initialEligibility}: rejects a wrong settled window`,
+            law: repeatedReplayLaw,
+            history: { constructed: name },
+            corrupt: (trace: ReadonlyArray<Observation>) =>
+              trace.map((entry) => {
+                if (entry.checkpoint !== `joined replay trace`) return entry
+                const actual = entry.value as JoinedReplayTrace
+                return {
+                  ...entry,
+                  value: {
+                    ...actual,
+                    settled: { ...actual.settled, rows: [] },
+                  },
+                }
+              }),
+          },
+          {
+            name: `${receiver}/${initialEligibility}: rejects a partial publication during replay`,
+            law: repeatedReplayLaw,
+            history: { constructed: name },
+            corrupt: (trace: ReadonlyArray<Observation>) =>
+              trace.map((entry) => {
+                if (entry.checkpoint !== `joined replay trace`) return entry
+                const actual = entry.value as JoinedReplayTrace
+                return {
+                  ...entry,
+                  value: {
+                    ...actual,
+                    waitingForReplay: {
+                      ...actual.waitingForReplay,
+                      publications: [[]],
+                    },
+                  },
+                }
+              }),
+          },
+        ]
+      }),
+    ),
+    ...([`collection`, `effect`] as const).flatMap((receiver) =>
+      ([false, true] as const).map((cursor) => ({
+        name: `${receiver}: rejects an unlimited ${cursor ? `cursor suffix` : `filtered range`} disguised as a tie`,
+        law: repeatedReplayLaw,
+        history: {
+          constructed: repeatedReplayBuilders.find(
+            ({ cell }) =>
+              cell.receiver === receiver &&
+              cell.initialEligibility === `early` &&
+              !cell.indexed &&
+              !cell.holdJoined &&
+              cell.replaceHeldReplayVia === `truncate`,
+          )!.name,
+        },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `joined replay trace`) return entry
+            const actual = entry.value as JoinedReplayTrace
+            const rank = actual.initial[0]!.rank
+            return {
+              ...entry,
+              value: {
+                ...actual,
+                postReplayRequests: [
+                  ...actual.postReplayRequests,
+                  {
+                    refetch: true,
+                    ordered: false,
+                    cursor,
+                    limit: undefined,
+                    // >= admits the boundary and its next neighbor. A true
+                    // tie admits only the former, regardless of eq syntax or
+                    // an equivalent conjunction of lower and upper bounds.
+                    rankProbes: [
+                      { rank, boundary: true, matches: true },
+                      { rank: rank + 0.5, boundary: false, matches: true },
+                    ],
+                  },
+                ],
+              },
+            }
+          }),
+      })),
+    ),
+    // The work judgments read a request's denotation at the rank probes, never
+    // its syntax, so `eq` and an equal lower/upper bound conjunction are one
+    // scope. An unlimited request that admits no authored rank, such as
+    // equality with a rank outside the window, is not a tie; that control
+    // appends one. After a complete answer, production reads one ordered,
+    // cursorless prefix of the window's width that admits every probe, plus
+    // one tie. Each complete-window control rewrites that prefix in place, so
+    // the request count stays legal and only its scope leaves the permitted
+    // work: a cursor page, an unordered prefix, or a prefix that admits only
+    // the suffix after the first authored rank.
+    ...([`collection`, `effect`] as const).flatMap((receiver) => {
+      const builder = (answer: `complete` | `refill`) =>
+        repeatedReplayBuilders.find(
+          ({ cell }) =>
+            cell.receiver === receiver &&
+            cell.answer === answer &&
+            cell.initialEligibility === `early` &&
+            cell.successorAt === `held predecessor` &&
+            !cell.indexed &&
+            !cell.holdJoined &&
+            cell.replaceHeldReplayVia === `truncate`,
+        )!.name
+      type Request = JoinedReplayTrace[`postReplayRequests`][number]
+      const replacing =
+        (
+          requests: (
+            current: ReadonlyArray<Request>,
+            rank: number,
+          ) => Array<Request> | undefined,
+        ) =>
+        (trace: ReadonlyArray<Observation>) => {
+          const corrupted = trace.map((entry) => {
+            if (entry.checkpoint !== `joined replay trace`) return entry
+            const actual = entry.value as JoinedReplayTrace
+            const next = requests(
+              actual.postReplayRequests,
+              actual.initial[0]!.rank,
+            )
+            if (!next) return entry
+            return { ...entry, value: { ...actual, postReplayRequests: next } }
+          })
+          // A rewritten entry is a new object; an untouched trace is no calibration.
+          return corrupted.some((entry, index) => entry !== trace[index])
+            ? corrupted
+            : undefined
+        }
+      const rewritingPrefix = (
+        rewrite: (prefix: Request, rank: number) => Request,
+      ) =>
+        replacing((current, rank) => {
+          const index = current.findIndex(
+            ({ ordered, cursor, limit }) =>
+              ordered && !cursor && limit !== undefined,
+          )
+          return index === -1
+            ? undefined
+            : current.map((request, at) =>
+                at === index ? rewrite(request, rank) : request,
+              )
+        })
+      return [
+        {
+          name: `${receiver}: rejects an unlimited request that admits no authored rank as a tie`,
+          law: repeatedReplayLaw,
+          history: { constructed: builder(`refill`) },
+          corrupt: replacing((current, rank) => [
+            ...current,
+            {
+              refetch: true,
+              ordered: false,
+              cursor: false,
+              limit: undefined,
+              rankProbes: [
+                { rank, boundary: true, matches: false },
+                { rank: rank + 0.5, boundary: false, matches: false },
+              ],
+            },
+          ]),
+        },
+        {
+          name: `${receiver}: rejects a cursor page as the complete window's prefix`,
+          law: repeatedReplayLaw,
+          history: { constructed: builder(`complete`) },
+          corrupt: rewritingPrefix((prefix) => ({ ...prefix, cursor: true })),
+        },
+        {
+          name: `${receiver}: rejects an unordered prefix as the complete window's prefix`,
+          law: repeatedReplayLaw,
+          history: { constructed: builder(`complete`) },
+          corrupt: rewritingPrefix((prefix) => ({ ...prefix, ordered: false })),
+        },
+        {
+          name: `${receiver}: rejects a prefix that admits only a suffix as the complete window's prefix`,
+          law: repeatedReplayLaw,
+          history: { constructed: builder(`complete`) },
+          corrupt: rewritingPrefix((prefix, rank) => ({
+            ...prefix,
+            rankProbes: prefix.rankProbes.map((probe) => ({
+              ...probe,
+              matches: probe.matches && probe.rank > rank,
+            })),
+          })),
+        },
+      ]
+    }),
+  ],
+})
+
+/**
+ * A signalling refetch may leave a newly eligible row between served pages.
+ * Cached rows may remain, so neither a delete nor an order-field update need
+ * notify the loader. The report is then the only evidence that its window is
+ * incomplete. ARCHITECTURE.md, Ordered requests, continuation, and recovery,
+ * requires a repair from the start and complete-window publication.
+ *
+ * This additive grammar keeps the provider's former rows and varies public
+ * receiver, one- or two-row window, held/immediate repair, row IDs and rank
+ * translation. Ineligible new head rows push the eligible new row outside
+ * every former prefix; old cursor requests start after it. The production
+ * driver checks that it really remains unserved before reporting. A provider
+ * that reports before applying its own refetch is outside this grammar.
+ * After the established receiver retires, its source event registrations must
+ * be gone before the source cleans up (normative cleanup and space laws). A
+ * passive recorder accepts either returned-handle or public off() removal.
+ * Its active listener count is not a model rule.
+ */
+type InvalidationRecipe = {
+  receiver: `collection` | `effect`
+  holdRepair: boolean
+  limit: 1 | 2
+  firstId: number
+  firstRank: number
+}
+const invalidationCells = ([`collection`, `effect`] as const).flatMap(
+  (receiver) => [false, true].map((holdRepair) => ({ receiver, holdRepair })),
+)
+const invalidationState = ({
+  receiver,
+  holdRepair,
+}: (typeof invalidationCells)[number]) =>
+  `${receiver}/${holdRepair ? `held` : `immediate`} repair: applied refetch leaves an unserved row between pages`
+const invalidationBuilders = invalidationCells.flatMap((cell) =>
+  Array.from({ length: 5 }, (_, index) => ({
+    cell,
+    name: `${invalidationState(cell)}/${index}`,
+  })),
+)
+const requiredInvalidationState = new WeakMap<InvalidationRecipe, string>()
+const invalidationLaw = `After an applied page refetch reports invalidated coverage, an ordered joined window repairs the missing range and publishes only the complete replacement.`
+
+oracleProperty({
+  id: `ordered-work.signalled-page-gap`,
+  law: {
+    statement: invalidationLaw,
+    authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication; normative laws 13 and 14. types.ts: LoadSubsetFn and SyncConfig.invalidateLoadedSubsets.`,
+    limits: `An ascending indexed root with an eager LEFT-joined filter, retained cached rows, one- or two-row windows, an adapter-started refetch that applies new ineligible head rows but misses one newly eligible row between served pages, and held/immediate repair. Core Collection and Effect receiving paths with a controlled provider; no real-provider or framework claim.`,
+  },
+  owns: [
+    `src/query/effect.ts#createEffect`,
+    `src/query/live/collection-subscriber.ts`,
+    `src/query/live/ordered-source-loader.ts`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      receiver: fc.constantFrom(`collection` as const, `effect` as const),
+      holdRepair: fc.boolean(),
+      limit: fc.constantFrom(1 as const, 2 as const),
+      firstId: fc.integer({ min: 1, max: 100 }),
+      firstRank: fc.integer({ min: 0, max: 20 }),
+    }),
+    runs: 20,
+    fixedSeeds: [2326],
+    states: invalidationCells.map(invalidationState),
+    constructed: invalidationBuilders.map(({ cell, name }) => ({
+      name,
+      enters: [invalidationState(cell)],
+      build(sample: InvalidationRecipe) {
+        const recipe = { ...sample, ...cell }
+        requiredInvalidationState.set(recipe, invalidationState(cell))
+        return recipe
+      },
+    })),
+  },
+  resolve(recipe) {
+    const initial = Array.from({ length: 8 }, (_, index) => ({
+      id: recipe.firstId + index,
+      rank: recipe.firstRank + index,
+    }))
+    const hidden = { id: recipe.firstId + 100, rank: recipe.firstRank - 0.5 }
+    const head = Array.from({ length: 32 }, (_, index) => ({
+      id: recipe.firstId + 200 + index,
+      rank: recipe.firstRank - 100 + index,
+    }))
+    return {
+      ...recipe,
+      indexed: true,
+      initial,
+      replacement: [...head, hidden, ...initial],
+      eligible: [...initial.slice(2).map(({ id }) => id), hidden.id],
+      hiddenId: hidden.id,
+      requiredState: requiredInvalidationState.get(recipe),
+    }
+  },
+  // Full recomputation knows the provider's complete before/after tables. It
+  // neither reads acquisition bookkeeping nor predicts loader transitions.
+  model(history) {
+    const window = (rows: InvalidatedJoinedHistory[`initial`]) =>
+      rows
+        .filter(({ id }) => history.eligible.includes(id))
+        .sort((left, right) => left.rank - right.rank)
+        .slice(0, history.limit)
+    return { prior: window(history.initial), next: window(history.replacement) }
+  },
+  async driver(history, observe) {
+    const trace = await receiveInvalidatedJoinedWindow(history)
+    if (
+      trace.initialPaged &&
+      trace.refetchChanged &&
+      trace.hiddenUnserved &&
+      trace.reports === 1
+    )
+      observe(`reach`, invalidationState(history))
+    observe(`invalidated window trace`, trace)
+  },
+  check(history, observations, expected) {
+    const trace = observations.find(
+      ({ checkpoint }) => checkpoint === `invalidated window trace`,
+    )?.value as InvalidatedJoinedTrace | undefined
+    if (!trace)
+      return violation(
+        `invalidated window trace`,
+        `Missing receiver observations.`,
+        invalidationLaw,
+      )
+    const comparisons: Array<[string, unknown, unknown]> = [
+      [`initial joined window`, trace.initial.rows, expected.prior],
+      [
+        `refetched pages leave the prior window`,
+        trace.beforeReport.rows,
+        expected.prior,
+      ],
+      [
+        `refetched pages publish no changed window`,
+        trace.beforeReport.publications,
+        [],
+      ],
+      [`coverage report starts repair`, trace.repairStarted, true],
+      [`held repair premise`, trace.repairHeld, history.holdRepair],
+      [`settled repaired window`, trace.settled.rows, expected.next],
+      [
+        `one complete repaired publication`,
+        trace.settled.publications,
+        [expected.next],
+      ],
+      [`repair reports no source error`, trace.errors, []],
+      [
+        `repair revalidates every request`,
+        trace.repairRequests.every(({ refetch }) => refetch),
+        true,
+      ],
+      [
+        `repair starts with a bounded prefix`,
+        trace.repairRequests.some(
+          ({ ordered, cursor, limit }) =>
+            ordered && !cursor && limit === history.limit,
+        ),
+        true,
+      ],
+      [
+        `expressible indexed repair avoids a full-source read`,
+        trace.repairRequests.some(({ unbounded }) => unbounded),
+        false,
+      ],
+      [
+        `retired receiver releases its source event registrations`,
+        trace.retirement.retained,
+        [],
+      ],
+      [`receiver retirement reports no failure`, trace.retirement.errors, []],
+    ]
+    if (history.holdRepair)
+      comparisons.push(
+        [`held repair reads`, trace.held.rows, expected.prior],
+        [`held repair publications`, trace.held.publications, []],
+      )
+    for (const [checkpoint, actual, expectedValue] of comparisons)
+      if (!isDeepStrictEqual(actual, expectedValue))
+        return violation(
+          checkpoint,
+          `The receiver diverged from the complete-window model.`,
+          invalidationLaw,
+          { actual, expected: expectedValue },
+        )
+    return observations.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reach` &&
+        value === (history.requiredState ?? invalidationState(history)),
+    )
+      ? pass
+      : violation(
+          `applied refetch gap reach`,
+          `The refetched pages did not leave the required unserved row.`,
+          invalidationLaw,
+        )
+  },
+  calibrations: invalidationBuilders.map(({ name }) => ({
+    name: `${name}: rejects missing generated refetch-gap reach`,
+    law: invalidationLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
 describe(`ordered source work oracle`, () => {
   oracleProperty({
     id: `ordered-work.joined-replay-refill`,
@@ -1075,365 +2289,12 @@ describe(`ordered source work oracle`, () => {
       retirementWrite,
     }) =>
       `${receiver} ${trigger} ${indexed ? `indexed` : `unindexed`} window ${limit} with ${answer} and ${holdJoined ? `held` : `immediate`} joined demand${move ? ` moved to ${move.offset}+${move.limit}` : ``}${laterReplay ? ` superseded before obsolete refill ${laterReplay.obsoleteRefill} and the new replay ${laterReplay.outcome}${laterReplay.subsequentWrite ? ` before a new ${laterReplay.subsequentWrite.type}` : ``}` : ``}${literalRoot ? ` after a literal-true root answer` : ``}${retirementWrite ? (retirementWrite.deleteKey === undefined ? ` with a background tail` : ` deleting replayed prefix key ${retirementWrite.deleteKey}`) : ``}`,
-    model: ({
-      initial,
-      replacement,
-      eligible,
-      limit,
-      answer,
-      move,
-      laterReplay,
-      retirementWrite,
-    }) => {
-      const priorWindow = { offset: 0, limit }
-      const window = (
-        rows: JoinedReplayHistory[`initial`],
-        {
-          offset,
-          limit: width,
-        }: { offset: number; limit: number } = priorWindow,
-      ) =>
-        rows
-          .filter(({ id }) => eligible.includes(id))
-          .sort((left, right) => left.rank - right.rank)
-          .slice(offset, offset + width)
-      const failed =
-        answer === `refill-rejection` || laterReplay?.outcome === `rejects`
-      const next = failed
-        ? window(initial)
-        : window(
-            laterReplay?.rows ??
-              replacement.filter(({ id }) => id !== retirementWrite?.deleteKey),
-            move,
-          )
-      const write = laterReplay?.subsequentWrite
-      return {
-        prior: window(initial),
-        next,
-        publications: failed ? [] : [next],
-        priorWindow,
-        nextWindow: failed ? priorWindow : (move ?? priorWindow),
-        nextRepair:
-          laterReplay && write
-            ? window(
-                write.type === `delete`
-                  ? laterReplay.rows.filter(({ id }) => id !== write.key)
-                  : laterReplay.rows.map((row) =>
-                      row.id === write.value.id ? write.value : row,
-                    ),
-              )
-            : undefined,
-        error: failed ? `originating error` : `none`,
-      }
-    },
-    driver: async (history, observe) => {
-      const trace = await receiveJoinedReplay(history)
-      if (trace.rootReadyWhileJoined && trace.heldRefill)
-        observe(`reach`, `${history.receiver} held refill after joined replay`)
-      if (
-        trace.heldRefill &&
-        trace.afterReplayAnswers.moveOutcome === `pending` &&
-        trace.waitingForRefill.moveOutcome === `pending`
-      ) {
-        observe(`reach`, `window move held through joined replay and refill`)
-      }
-      if (
-        trace.laterReplay?.started &&
-        trace.laterReplay.obsoleteAborted &&
-        trace.laterReplay.obsoleteStillPending
-      ) {
-        observe(
-          `reach`,
-          `${history.receiver} supersedes an aborted but unresolved refill`,
-        )
-      }
-      if (trace.firstRefillReturnedTrue && trace.heldRefill) {
-        observe(
-          `reach`,
-          `${history.receiver} literal-true refill followed by held repair`,
-        )
-      }
-      if (
-        history.laterReplay?.subsequentWrite?.type === `delete` &&
-        trace.laterReplay?.nextRepair
-      ) {
-        observe(`reach`, `ordinary delete after replay retirement`)
-      }
-      if (history.trigger === `reload` && trace.heldRefill) {
-        observe(`reach`, `${history.receiver} held refill after reload replay`)
-      }
-      if (
-        trace.retirementDelete?.applied &&
-        trace.retirementDelete.before.some(
-          ({ id }) => id === history.retirementWrite?.backgroundKey,
-        )
-      ) {
-        observe(
-          `reach`,
-          `${history.receiver} retirement deletes a replayed prefix with a locally installed tail`,
-        )
-      }
-      observe(`joined replay trace`, trace)
-    },
+    model: modelJoinedReplay,
+    driver: driveJoinedReplay,
     // The replay's raw writes and root subscription readiness establish reach.
     // The publication comparison keeps the preceding window at every held cut.
     // The complete-prefix control can publish as soon as joined demand ends.
-    check: (history, observations, expected) => {
-      const trace = observations.find(
-        ({ checkpoint }) => checkpoint === `joined replay trace`,
-      )?.value as JoinedReplayTrace | undefined
-      if (!trace)
-        return violation(`joined replay trace`, `missing receiver observations`)
-
-      const short = history.answer !== `complete`
-      const held: Array<[string, JoinedReplayTrace[`waitingForReplay`]]> = [
-        [`held replay`, trace.waitingForReplay],
-      ]
-      if (history.holdJoined)
-        held.push([`held joined demand`, trace.afterReplayAnswers])
-      const deletedPrefixKey = history.retirementWrite?.deleteKey
-      if (short || deletedPrefixKey !== undefined)
-        held.push([`held refill`, trace.waitingForRefill])
-      const requiredRefill =
-        trace.waitingForRefill.installed.filter(({ id }) =>
-          history.eligible.includes(id),
-        ).length <
-        (history.move?.offset ?? 0) + (history.move?.limit ?? history.limit)
-      const comparisons: Array<[string, unknown, unknown]> = [
-        [`prior window`, trace.initial, expected.prior],
-        [`bounded repair started`, trace.repairStarted, true],
-        [`replay started`, trace.replayRequests > 0, true],
-        [
-          `replay installed source rows`,
-          trace.afterReplayAnswers.installed.length > 0,
-          true,
-        ],
-      ]
-      if (history.trigger === `reload`) {
-        const retained = trace.waitingForReplay.installed
-        comparisons.push([
-          `reload preserves the old source until provider writes`,
-          retained.length > 0 &&
-            retained.every(({ id }) =>
-              history.initial.some((row) => row.id === id),
-            ),
-          true,
-        ])
-      } else {
-        comparisons.push([
-          `raw truncate applied`,
-          trace.waitingForReplay.installed,
-          [],
-        ])
-      }
-      if (history.holdJoined)
-        comparisons.push([`joined load was held`, trace.joinedDemandHeld, true])
-      if (history.literalRoot) {
-        comparisons.push(
-          [
-            `first refill returned literal true`,
-            trace.firstRefillReturnedTrue,
-            true,
-          ],
-          [
-            `later repair demand is issued`,
-            trace.postReplayRequests.length > 1,
-            true,
-          ],
-        )
-      }
-      if (short) {
-        comparisons.push(
-          [`refill acquisition held`, trace.heldRefill, true],
-          [`installed replay cannot fill the window`, requiredRefill, true],
-        )
-        if (history.trigger === `retirement` && history.holdJoined)
-          comparisons.push([
-            `root replay settled during joined demand`,
-            trace.rootReadyWhileJoined,
-            true,
-          ])
-      }
-      for (const [name, cut] of held) {
-        comparisons.push(
-          [`${name} reads`, cut.rows, expected.prior],
-          [`${name} publications`, cut.publications, []],
-        )
-      }
-      if (short) {
-        comparisons.push(
-          [
-            `repair refill revalidates its demand`,
-            trace.postReplayRequests.length > 0 &&
-              trace.postReplayRequests.every(({ refetch }) => refetch),
-            true,
-          ],
-          [
-            `short window refills without a full-source read`,
-            trace.postReplayRequests.filter(
-              ({ cursor, tie, limit }) =>
-                !cursor && !tie && limit === undefined,
-            ),
-            [],
-          ],
-        )
-      }
-      if (deletedPrefixKey !== undefined) {
-        const deleted = trace.retirementDelete
-        const newRequests = trace.postReplayRequests.slice(
-          deleted?.requestIndex,
-        )
-        comparisons.push(
-          [
-            `retirement deletes an installed prefix row`,
-            deleted?.applied &&
-              deleted.before.some(({ id }) => id === deletedPrefixKey),
-            true,
-          ],
-          [
-            `retirement deletion revalidates an ordered prefix`,
-            newRequests.some(
-              ({ refetch, cursor, tie, limit }) =>
-                refetch && !cursor && !tie && limit !== undefined,
-            ),
-            true,
-          ],
-          [
-            `retirement deletion avoids a full-source read`,
-            newRequests.filter(
-              ({ cursor, tie, limit }) =>
-                !cursor && !tie && limit === undefined,
-            ),
-            [],
-          ],
-          [`retirement deletion holds its repair`, trace.heldRefill, true],
-        )
-      }
-      if (!short && !history.move && deletedPrefixKey === undefined) {
-        // An explicit truncate can invalidate the old repair and require one
-        // current prefix and its tie. Once both are covered, a complete
-        // joined window needs no cursor or larger prefix.
-        const { postReplayRequests } = trace
-        comparisons.push(
-          [
-            `complete window needs no forward refill`,
-            postReplayRequests.filter(
-              ({ cursor, tie, limit }) =>
-                cursor || (!tie && limit !== history.limit),
-            ),
-            [],
-          ],
-          [
-            `complete window reads at most one current prefix and tie`,
-            postReplayRequests.filter(({ tie }) => tie).length <= 1 &&
-              postReplayRequests.filter(({ tie }) => !tie).length <= 1,
-            true,
-          ],
-        )
-      }
-      if (history.move) {
-        const pending = [
-          [`held joined demand`, trace.afterReplayAnswers],
-          ...(short ? [[`held refill`, trace.waitingForRefill] as const] : []),
-        ] as const
-        for (const [name, cut] of pending) {
-          comparisons.push(
-            [`${name} move outcome`, cut.moveOutcome, `pending`],
-            [`${name} settled options`, cut.window, expected.priorWindow],
-          )
-        }
-        const failed = history.answer === `refill-rejection`
-        comparisons.push(
-          [
-            `settled move outcome`,
-            trace.settled.moveOutcome,
-            failed ? `rejected` : `fulfilled`,
-          ],
-          [`settled move options`, trace.settled.window, expected.nextWindow],
-          [
-            `move fulfillment rows`,
-            trace.rowsAtMoveFulfillment,
-            failed ? undefined : expected.next,
-          ],
-          [
-            `move fulfillment options`,
-            trace.windowAtMoveFulfillment,
-            failed ? undefined : expected.nextWindow,
-          ],
-        )
-      }
-      if (history.laterReplay) {
-        const later = trace.laterReplay
-        if (!later)
-          return violation(
-            `second replay trace`,
-            `missing receiver observations`,
-          )
-        comparisons.push(
-          [`second replay started`, later.started, true],
-          [`second raw truncate applied`, later.held.installed, []],
-          [`old refill aborted`, later.obsoleteAborted, true],
-          [
-            `old refill transport remains unresolved`,
-            later.obsoleteStillPending,
-            true,
-          ],
-          [`second replay held reads`, later.held.rows, expected.prior],
-          [`second replay held publications`, later.held.publications, []],
-          [
-            `second replay error before obsolete settlement`,
-            later.settledError,
-            expected.error,
-          ],
-          [
-            `second replay installed source rows`,
-            trace.settled.installed.length > 0,
-            true,
-          ],
-          [
-            `obsolete refill settlement reads`,
-            later.afterObsoleteSettlement.rows,
-            expected.next,
-          ],
-          [
-            `obsolete refill settlement publications`,
-            later.afterObsoleteSettlement.publications,
-            expected.publications,
-          ],
-        )
-      }
-      comparisons.push(
-        [`settled window`, trace.settled.rows, expected.next],
-        [
-          `settled publications`,
-          trace.settled.publications,
-          expected.publications,
-        ],
-        [`refill error identity`, trace.reportedError, expected.error],
-      )
-      if (expected.nextRepair) {
-        const nextRepair = trace.laterReplay?.nextRepair
-        comparisons.push(
-          [`next repair starts bounded`, nextRepair?.bounded, true],
-          [
-            `next repair avoids a full-source read`,
-            nextRepair?.unbounded,
-            false,
-          ],
-          [`next repair rows`, nextRepair?.rows, expected.nextRepair],
-        )
-      }
-      for (const [checkpoint, actual, expectedValue] of comparisons) {
-        if (!isDeepStrictEqual(actual, expectedValue))
-          return violation(
-            checkpoint,
-            `the receiver diverged from the complete-window model`,
-            undefined,
-            { actual, expected: expectedValue },
-          )
-      }
-      return { kind: `pass` }
-    },
+    check: checkJoinedReplay,
   })
 
   async function runOrderTermParity(): Promise<void> {
@@ -2261,6 +3122,44 @@ async function checkEagerWindow(testCase: EagerCase): Promise<void> {
   await runEagerWindow(testCase)
 }
 
+const eagerCrossAliasMoveState = `eager joined source cross-alias window move`
+const requiredEagerCrossAliasMove = new WeakSet<EagerCase>()
+const eagerJoinedWindowLaw = `keeps a joined-filter window to the first eligible rows for a random or replayed seed`
+// The existing mapped mutation grammar cannot take constructed values back.
+// This additive record grammar keeps eager moves reconstructible and shrinkable.
+const eagerCrossAliasMoveCases: fc.Arbitrary<EagerCase> = fc.record({
+  path: fc.constant(`on-demand`),
+  provider: fc.constant(`forward`),
+  latency: fc.constant(`immediate`),
+  cancellation: fc.constant(`cooperative`),
+  peer: fc.constant(false),
+  filter: fc.constant(`joined`),
+  joinedPredicate: fc.constant(`cross-alias`),
+  via: fc.constantFrom(`marker`, `link`),
+  indexed: fc.constant(true),
+  direction: fc.constantFrom(`asc`, `desc`),
+  nulls: fc.constantFrom(`first`, `last`),
+  terms: fc.constant(1),
+  limit: fc.integer({ min: 1, max: 3 }),
+  offset: fc.constant(0),
+  initial: fc.uniqueArray(
+    fc.record({
+      id: fc.integer({ min: 0, max: 9 }),
+      rank: fc.integer({ min: 0, max: 15 }),
+      eligible: fc.constant(true),
+    }),
+    { selector: (row) => row.id, minLength: 4, maxLength: 8 },
+  ),
+  history: fc.array(
+    fc.record({
+      type: fc.constant(`move`),
+      offset: fc.integer({ min: 1, max: 2 }),
+      limit: fc.integer({ min: 1, max: 3 }),
+    }),
+    { minLength: 1, maxLength: 4 },
+  ),
+})
+
 /** Runs one case and returns its held-load reach counts. */
 async function runEagerWindow(testCase: EagerCase): Promise<{
   heldChanges: number
@@ -2270,6 +3169,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   ignoredProvenReports: number
   unindexedRefetchChecks: number
   shortUnindexedRefills: number
+  eagerCrossAliasMoves: number
 }> {
   const joined = isJoinedFilter(testCase)
   const fullJoin = testCase.filter === `full-joined`
@@ -2479,6 +3379,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   // Reports that the first query's own page proved, so it owed no request,
   // and the first query's request count before the latest such report.
   let ignoredProvenReports = 0
+  let eagerCrossAliasMoves = 0
   // Signalling refetches of an unindexed plan where the full-source law
   // applied, and where the documented short-prefix fallback excused it.
   let unindexedRefetchChecks = 0
@@ -2794,7 +3695,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   // rows never come from the Collection under test.
   let nextMarkerKey = 100_000
   const markerModel = new Map<number, JoinMarker>()
-  const marker = (rowId: number): JoinMarker => {
+  const makeMarker = (rowId: number): JoinMarker => {
     const entry = { key: nextMarkerKey++, rowId }
     markerModel.set(entry.key, entry)
     return { ...entry }
@@ -2809,7 +3710,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
           ? [
               ...Array.from({ length: 30 }, (_, rowId) => rowId),
               ...[...rows.keys()].filter((rowId) => rowId >= 1000),
-            ].map(marker)
+            ].map(makeMarker)
           : [...rows.values()]
               // A full join's markers are sparse: fillers have none, so a
               // window can need far fewer root rows than the source holds.
@@ -2818,8 +3719,8 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
                   row.eligible === admitsWhenMatched &&
                   !(fullJoin && row.id >= 1000),
               )
-              .map((row) => marker(row.id))
-              .concat((testCase.orphans ?? []).map(marker)),
+              .map((row) => makeMarker(row.id))
+              .concat((testCase.orphans ?? []).map(makeMarker)),
     }),
   )
   // Source changes committed by the current step. A joined step can change a
@@ -2838,7 +3739,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
     if (!matched) for (const { key } of current) markerModel.delete(key)
     await (
       matched
-        ? markers.insert(marker(rowId))
+        ? markers.insert(makeMarker(rowId))
         : markers.delete(current.map(({ key }) => key))
     ).when(`settled`)
   }
@@ -2880,7 +3781,12 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
     const joinedRows = q
       .from({ row: source })
       .leftJoin({ marker: markers }, ({ row, marker: joinedMarker }) =>
-        eq(row.link, joinedMarker.rowId),
+        eq(
+          row.link,
+          testCase.joinedPredicate === `cross-alias`
+            ? add(joinedMarker.rowId, 0)
+            : joinedMarker.rowId,
+        ),
       )
     const ordered = (
       fullJoin
@@ -2892,9 +3798,13 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
             ) as unknown as typeof joinedRows)
         : joined
           ? admitsWhenMatched
-            ? joinedRows.where(({ marker: joinedMarker }) =>
-                not(isUndefined(joinedMarker.rowId)),
-              )
+            ? testCase.joinedPredicate === `cross-alias`
+              ? joinedRows.where(({ row, marker: joinedMarker }) =>
+                  eq(row.id, joinedMarker.rowId),
+                )
+              : joinedRows.where(({ marker: joinedMarker }) =>
+                  not(isUndefined(joinedMarker.rowId)),
+                )
             : joinedRows.where(({ marker: joinedMarker }) =>
                 isUndefined(joinedMarker.rowId),
               )
@@ -3350,10 +4260,31 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
         shown = { ...testCase, offset: command.offset, limit: command.limit }
         // A held load can block the move's settlement, so a holding history
         // moves without waiting; `drain` settles it.
-        const settled = query.utils.setWindow({
-          offset: command.offset,
-          limit: command.limit,
-        })
+        const admission = (() => {
+          try {
+            return {
+              kind: `accepted` as const,
+              result: query.utils.setWindow({
+                offset: command.offset,
+                limit: command.limit,
+              }),
+            }
+          } catch (error) {
+            return { kind: `rejected` as const, error }
+          }
+        })()
+        const eagerCrossAlias =
+          testCase.filter === `joined` &&
+          testCase.joinedPredicate === `cross-alias`
+        if (eagerCrossAlias)
+          compareAt(`eager cross-alias window admission`, () =>
+            expect(
+              admission.kind,
+              `a valid eager joined window move is admitted`,
+            ).toBe(`accepted`),
+          )
+        if (admission.kind === `rejected`) throw admission.error
+        const settled = admission.result
         if (settled !== true && !held) await settled
         else if (settled !== true) {
           const move: { settled: boolean; error?: unknown } = {
@@ -3368,6 +4299,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
             },
           )
         }
+        if (eagerCrossAlias) eagerCrossAliasMoves++
       } else if (command.type === `release-peer`) {
         const released = currentPeer()
         if (!released) continue
@@ -3426,7 +4358,9 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
         if (!(joined || fullJoin) || viaLink || !before) continue
         if (markersOf(before.link ?? before.id).length === 0) continue
         if (ledgerHasRoot(before.link ?? before.id)) noteChange()
-        await markers.insert(marker(before.link ?? before.id)).when(`settled`)
+        await markers
+          .insert(makeMarker(before.link ?? before.id))
+          .when(`settled`)
       } else if (command.type === `touch`) {
         if (!before) continue
         const next = { ...before, label: `touched-${step}` }
@@ -3645,6 +4579,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
       ignoredProvenReports,
       unindexedRefetchChecks,
       shortUnindexedRefills,
+      eagerCrossAliasMoves,
     }
   } finally {
     unsubscribe?.()
@@ -5103,12 +6038,15 @@ describe(`eager indexed ordered windows`, () => {
     const observation = await checkOptimisticWindow(testCase)
     const actual = optimisticWindowViolations(observation, testCase)
     // Each legal history must refine the independent public-window model.
-    expect(actual).toEqual([])
+    compareAt(`optimistic window publication and refill`, () =>
+      expect(actual).toEqual([]),
+    )
   }
+  const optimisticWindowLaw = `An optimistic departure from an on-demand ordered window is public before settlement, starts one useful bounded acquisition when extent is missing, keeps a pending answer private, and settles to the acknowledged or restored window.`
   oracleProperty({
     id: `ordered-work.work-optimistic-window`,
     law: {
-      statement: `An optimistic departure from an on-demand ordered window is public before settlement, starts one useful bounded acquisition when extent is missing, keeps a pending answer private, and settles to the acknowledged or restored window.`,
+      statement: optimisticWindowLaw,
       authority: `query/live/ARCHITECTURE.md: ordered requests, continuation, and atomic window publication.`,
       limits: `The finite optimistic-window grammar and named histories over one six-row ledger; callback payload coherence is owned elsewhere.`,
     },
@@ -5125,7 +6063,11 @@ describe(`eager indexed ordered windows`, () => {
     histories: optimisticNamedHistories,
     label: ({ name }) => name,
     ...orderedWorkJudgment(judgeOptimisticWindow),
-    check: (_plan, _observations, verdict) => verdict,
+    check: (_plan, _observations, verdict) =>
+      verdict.kind === `violation` &&
+      verdict.checkpoint === `optimistic window publication and refill`
+        ? { ...verdict, law: optimisticWindowLaw }
+        : verdict,
     calibrations: [
       {
         name: `rejects a source refill that omits eligibility or adds broad work`,
@@ -5677,9 +6619,9 @@ describe(`eager indexed ordered windows`, () => {
   oracleProperty({
     id: `ordered-work.eager-joined-window`,
     law: {
-      statement: `keeps a joined-filter window to the first eligible rows for a random or replayed seed`,
+      statement: eagerJoinedWindowLaw,
       authority: `query/live/ARCHITECTURE.md: ordered requests, continuation, and atomic window publication.`,
-      limits: `The existing bounded history grammar and controlled-provider observations; this registration preserves the existing independent judgment.`,
+      limits: `The existing bounded history grammar and controlled-provider observations; cross-alias WHERE histories add eager indexed window moves whose marker ids match their roots.`,
     },
     owns: [
       'src/collection/index.ts#createCollection',
@@ -5689,17 +6631,82 @@ describe(`eager indexed ordered windows`, () => {
       'src/query/effect.ts#createEffect',
       'src/query/live-query-collection.ts#createLiveQueryCollection',
       'src/query/live/ordered-source-loader.ts',
+      'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
       'src/query/subset-dedupe.ts',
     ],
-    histories: { arbitrary: eagerJoinedCase, runs: 40, fixedSeeds: [2059] },
+    // Comparing the matched marker's root id in WHERE preserves this fixture's
+    // independent join model and makes the planner retain both source aliases.
+    // Adding zero to the integer marker key preserves matching but cannot form
+    // a lazy field-demand plan. Eager markers already hold every row, so a
+    // valid window move still completes. Fresh constructions preserve that
+    // path in both campaigns and carry their obligation into generated units.
+    histories: {
+      arbitrary: fc.oneof(eagerJoinedCase, eagerCrossAliasMoveCases),
+      runs: 40,
+      fixedSeeds: [2059],
+      states: [eagerCrossAliasMoveState],
+      constructed: Array.from({ length: 5 }, (_, index) => ({
+        name: `${eagerCrossAliasMoveState}/${index}`,
+        enters: [eagerCrossAliasMoveState],
+        build(sample: EagerCase): EagerCase {
+          const history: EagerCase = {
+            path: `on-demand`,
+            provider: `forward`,
+            latency: `immediate`,
+            cancellation: `cooperative`,
+            peer: false,
+            filter: `joined`,
+            joinedPredicate: `cross-alias`,
+            via: sample.via ?? `marker`,
+            indexed: true,
+            direction: sample.direction,
+            nulls: sample.nulls ?? `first`,
+            terms: 1,
+            limit: sample.limit,
+            initial: sample.initial.map((row, rank) => ({
+              id: row.id,
+              rank: rank + sample.offset,
+              eligible: true,
+            })),
+            offset: 0,
+            history: [{ type: `move`, offset: 1, limit: sample.limit }],
+          }
+          requiredEagerCrossAliasMove.add(history)
+          return history
+        },
+      })),
+    },
     model: (history, observations) => recordedComparison(history, observations),
-    driver: async (history, observe) =>
-      observeComparison(history, observe, async () => {
-        const scenario = history
-
-        await checkEagerWindow(scenario)
-      }),
-    check: (_history, _observations, verdict) => verdict,
+    async driver(history, observe) {
+      let moves = 0
+      await observeComparison(history, observe, async () => {
+        moves = (await runEagerWindow(history)).eagerCrossAliasMoves
+      })
+      if (moves > 0) observe(`reach`, eagerCrossAliasMoveState)
+    },
+    check(history, observations, verdict) {
+      if (verdict.kind !== `pass`) return verdict
+      if (
+        requiredEagerCrossAliasMove.has(history) &&
+        !observations.some(
+          ({ checkpoint, value }) =>
+            checkpoint === `reach` && value === eagerCrossAliasMoveState,
+        )
+      )
+        return violation(
+          `eager cross-alias window move`,
+          `The generated construction did not complete its required eager joined move.`,
+          eagerJoinedWindowLaw,
+        )
+      return verdict
+    },
+    calibrations: Array.from({ length: 5 }, (_, index) => ({
+      name: `rejects missing eager cross-alias move/${index}`,
+      law: eagerJoinedWindowLaw,
+      history: { constructed: `${eagerCrossAliasMoveState}/${index}` },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
   })
 })
 
@@ -6016,4 +7023,27 @@ oracleProperty({
     `retains every joined dependency through ordered plans: ${JSON.stringify(history)}`,
   ...orderedWorkJudgment(runJoinedPlan),
   check: (_plan, _observations, verdict) => verdict,
+})
+
+oracleProperty({
+  id: `ordered-work.effect-empty-joined-replay`,
+  law: emptyJoinedReplay.law,
+  owns: ['src/query/effect.ts#EffectPipelineRunner.start'],
+  histories: emptyJoinedReplay.histories,
+  resolve: emptyJoinedReplay.resolve,
+  model: emptyJoinedReplay.model,
+  driver: emptyJoinedReplay.driver,
+  check: emptyJoinedReplay.check,
+  calibrations: emptyJoinedReplay.calibrations,
+})
+oracleProperty({
+  id: `ordered-work.effect-post-ready-skip-refill`,
+  law: postReadySkipInitialRefill.law,
+  owns: ['src/query/effect.ts#EffectPipelineRunner.start'],
+  histories: postReadySkipInitialRefill.histories,
+  resolve: postReadySkipInitialRefill.resolve,
+  model: postReadySkipInitialRefill.model,
+  driver: postReadySkipInitialRefill.driver,
+  check: postReadySkipInitialRefill.check,
+  calibrations: postReadySkipInitialRefill.calibrations,
 })

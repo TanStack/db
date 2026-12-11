@@ -261,6 +261,8 @@ export class CollectionChangesManager<
     if (rawEvents.length === 0 && !layoutChanged) {
       return
     }
+    // Capture before authored getters can retire the run during enrichment.
+    const syncRunGeneration = this.sync.getSyncRunGeneration()
 
     // Enrich all change messages with virtual properties
     // This uses the "add-if-missing" pattern to preserve pass-through semantics
@@ -280,7 +282,13 @@ export class CollectionChangesManager<
         callbacks.unshift(...layoutListeners)
       }
       try {
-        runAllCallbacks(callbacks)
+        runAllCallbacks(
+          callbacks.map((callback) => () => {
+            // An earlier recipient can clean up and synchronously restart.
+            if (syncRunGeneration === this.sync.getSyncRunGeneration())
+              callback()
+          }),
+        )
       } catch (error) {
         recordPublicationError(error)
       }

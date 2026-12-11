@@ -607,8 +607,10 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
     ) as RefsForContext<TContext>
     let selectObject = callback(refProxy)
 
-    // Returning a top-level alias directly is equivalent to spreading it.
-    // Leaf refs like `row.name` must remain scalar selections.
+    // A returned top-level alias selects that source row. The alias's spread
+    // with ID 0 keeps it an object selection with source attribution, and the
+    // compiler passes the row itself through (compiler/select.ts). Leaf refs
+    // like `row.name` must remain scalar selections.
     if (isRefProxy(selectObject) && selectObject.__path.length === 1) {
       const sentinelKey = `__SPREAD_SENTINEL__${selectObject.__path[0]}__0`
       selectObject = { [sentinelKey]: toExpression(selectObject) }
@@ -1115,9 +1117,10 @@ function buildNestedSelect(
     if (typeof k === `string` && k.startsWith(`__SPREAD_SENTINEL__`)) {
       // The proxy's process-wide key prevents JavaScript object spread from
       // dropping a captured ref before we get here. Re-key by local order so
-      // equivalent query plans still have the same stable identity.
+      // equivalent query plans still have the same stable identity. ID 0
+      // marks a returned source alias (see select()), which is not a spread.
       const base = k.slice(0, k.lastIndexOf(`__`))
-      out[`${base}__${++spreadIndex}`] = v
+      out[k.endsWith(`__0`) ? k : `${base}__${++spreadIndex}`] = v
       continue
     }
     if (v instanceof BaseQueryBuilder) throw new IncludeOperatorRequiredError(k)

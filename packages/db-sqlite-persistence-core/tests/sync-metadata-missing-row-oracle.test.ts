@@ -53,14 +53,14 @@ const owedRuns = (batch: Batch): Array<OwedSessionRun> =>
     })),
   )
 
+type MissingRowOptions = Parameters<
+  typeof oracleProperty<number, Array<OwedSessionRun>, Batch>
+>[0]
+
 const runMissingRowBatch = async (
   host: `persisted` | `sqlite`,
   batch: Batch,
-  observe: Parameters<
-    Parameters<
-      typeof oracleProperty<number, Array<OwedSessionRun>, Batch>
-    >[0][`driver`]
-  >[1],
+  observe: Parameters<MissingRowOptions[`driver`]>[1],
 ) => {
   for (const productionPath of productionPaths)
     for (const { name, history } of batch)
@@ -84,64 +84,55 @@ const runMissingRowBatch = async (
       )
 }
 
-oracleProperty<number, Array<OwedSessionRun>, Batch>({
-  id: `sync-metadata-session.persisted-missing-row-metadata`,
-  law: {
-    statement: `Metadata written while a row is missing in this run stays local unless explicitly written: an enclosing update that recreates the row after an inner delete commits first keeps it without storing it, named metadata-free peer updates keep it, named metadata writes replace it, unknown writes follow D15, and source deletes and truncates clear it. Source reads and durable metadata agree with the session model at every checkpoint (persisted receiver).`,
-    authority: `Sync metadata session oracle decisions D5, D9, D11, D15, D16 and D18 (packages/db/tests/sync-metadata-session-oracle.ts).`,
-    limits: `One sync run per history over the three peer production paths; restart and intermediate SQL statements are outside it.`,
-  },
+// Each receiver registers once and names the production code it judges.
+function missingRowOptions(
+  host: `persisted` | `sqlite`,
+  property: string,
+): Omit<MissingRowOptions, `owns` | `check`> {
+  return {
+    id: property,
+    law: {
+      statement: `Metadata written while a row is missing in this run stays local unless explicitly written: an enclosing update that recreates the row after an inner delete commits first keeps it without storing it, named metadata-free peer updates keep it, named metadata writes replace it, unknown writes follow D15, and source deletes and truncates clear it. Source reads and durable metadata agree with the session model at every checkpoint (${host} receiver).`,
+      authority: `Sync metadata session oracle decisions D5, D9, D11, D15, D16 and D18 (packages/db/tests/sync-metadata-session-oracle.ts).`,
+      limits: `One sync run per history over the three peer production paths; restart and intermediate SQL statements are outside it.`,
+    },
+    histories: {
+      arbitrary: missingRowMetadataRepeatsArbitrary,
+      runs: 8,
+      fixedSeeds: [2220037],
+      states,
+      constructed: [
+        {
+          name: `every missing-row case on every production path`,
+          enters: states,
+          build: (repeats) => repeats,
+        },
+      ],
+    },
+    resolve: missingRowMetadataBatch,
+    model: owedRuns,
+    driver: (batch, observe) => runMissingRowBatch(host, batch, observe),
+    reached: (_batch, trace) =>
+      completedSessionRuns(trace).map((run) => state(run.path, run.name)),
+    calibrations: sessionRunCalibrations(),
+    timeout: 240_000,
+  }
+}
+
+oracleProperty({
+  ...missingRowOptions(
+    `persisted`,
+    `sync-metadata-session.persisted-missing-row-metadata`,
+  ),
   owns: [`src/persisted.ts`],
-  histories: {
-    arbitrary: missingRowMetadataRepeatsArbitrary,
-    runs: 8,
-    fixedSeeds: [2220037],
-    states,
-    constructed: [
-      {
-        name: `every missing-row case on every production path`,
-        enters: states,
-        build: (repeats) => repeats,
-      },
-    ],
-  },
-  resolve: missingRowMetadataBatch,
-  model: owedRuns,
-  driver: (batch, observe) => runMissingRowBatch(`persisted`, batch, observe),
   check: (_batch, observations, owed) => checkSessionRuns(observations, owed),
-  reached: (_batch, trace) =>
-    completedSessionRuns(trace).map((run) => state(run.path, run.name)),
-  calibrations: sessionRunCalibrations(),
-  timeout: 240_000,
 })
 
-oracleProperty<number, Array<OwedSessionRun>, Batch>({
-  id: `sync-metadata-session.sqlite-missing-row-metadata`,
-  law: {
-    statement: `Metadata written while a row is missing in this run stays local unless explicitly written: an enclosing update that recreates the row after an inner delete commits first keeps it without storing it, named metadata-free peer updates keep it, named metadata writes replace it, unknown writes follow D15, and source deletes and truncates clear it. Source reads and durable metadata agree with the session model at every checkpoint (sqlite receiver).`,
-    authority: `Sync metadata session oracle decisions D5, D9, D11, D15, D16 and D18 (packages/db/tests/sync-metadata-session-oracle.ts).`,
-    limits: `One sync run per history over the three peer production paths; restart and intermediate SQL statements are outside it.`,
-  },
+oracleProperty({
+  ...missingRowOptions(
+    `sqlite`,
+    `sync-metadata-session.sqlite-missing-row-metadata`,
+  ),
   owns: [`src/persisted.ts`, `src/sqlite-core-adapter.ts`],
-  histories: {
-    arbitrary: missingRowMetadataRepeatsArbitrary,
-    runs: 8,
-    fixedSeeds: [2220037],
-    states,
-    constructed: [
-      {
-        name: `every missing-row case on every production path`,
-        enters: states,
-        build: (repeats) => repeats,
-      },
-    ],
-  },
-  resolve: missingRowMetadataBatch,
-  model: owedRuns,
-  driver: (batch, observe) => runMissingRowBatch(`sqlite`, batch, observe),
   check: (_batch, observations, owed) => checkSessionRuns(observations, owed),
-  reached: (_batch, trace) =>
-    completedSessionRuns(trace).map((run) => state(run.path, run.name)),
-  calibrations: sessionRunCalibrations(),
-  timeout: 240_000,
 })

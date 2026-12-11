@@ -23,6 +23,7 @@ import { expectedSourceMetadata } from './virtual-row-fields-source-oracle.js'
 import {
   metadataCollisionCases,
   metadataProjectionShapes,
+  returnsSourceRow,
 } from './virtual-row-fields-grammar-oracle.js'
 
 export type MetadataInputShape = (typeof metadataProjectionShapes)[number]
@@ -46,8 +47,7 @@ export const metadataInputDescriptions = metadataProjectionShapes.flatMap(
   (shape) =>
     metadataCollisionCases
       .filter(
-        ({ collision }) =>
-          shape !== `functional-direct` || collision === `none`,
+        ({ collision }) => !returnsSourceRow(shape) || collision === `none`,
       )
       .map((collision) => ({ shape, ...collision })),
 )

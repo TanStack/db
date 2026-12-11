@@ -3,6 +3,7 @@ import { UnhashableQueryIRError } from '../errors.js'
 import { normalizeValue } from '../utils/comparison.js'
 import { isRefProxy, toExpression } from './builder/ref-proxy.js'
 import { getQueryIR } from './builder/query-ir.js'
+import { isSelectedResultRef } from './builder/ref-proxy-identity.js'
 import {
   getRuntimeReferenceIdentity,
   getStringCollationIdentity,
@@ -562,6 +563,9 @@ function canonicalizeExpression(
   encodeValue: RuntimeValueEncoder = canonicalizeExactOutputRuntimeValue,
 ): StableIdentityValue {
   if (expression.type === `ref`) {
+    if (isSelectedResultRef(expression)) {
+      return { selectedPath: expression.path }
+    }
     const explicitAlias = getPropRefSourceAlias(expression)
     const binding = resolveAliasBinding(
       scope,
@@ -614,13 +618,14 @@ function canonicalizeExpression(
   }
 
   if (expression.type === `func`) {
+    const list = expression.args[1]!
     if (
       expression.name === `in` &&
       expression.args.length === 2 &&
-      expression.args[1]?.type === `val` &&
-      Array.isArray(expression.args[1].value)
+      list.type === `val` &&
+      Array.isArray(list.value)
     ) {
-      const candidates = expression.args[1].value.map((value, index) =>
+      const candidates = list.value.map((value, index) =>
         canonicalizeEqualityRuntimeValue(
           value,
           `${path}.args[1].value[${index}]`,
@@ -668,9 +673,8 @@ function canonicalizeExpression(
 
   if (expression.type === `agg`) {
     return {
-      type: `agg`,
-      // The types require operator code; IR built by hand may lack it.
-      ...((expression.grouping as unknown) ? {} : { withoutOperator: true }),
+      // IR built by hand can lack operator code and fail admission.
+      type: (expression.grouping as unknown) ? `agg` : `aggWithoutOperator`,
       name: expression.name,
       args: expression.args.map((arg, index) =>
         canonicalizeExpression(arg, `${path}.args[${index}]`, seen, scope),
@@ -679,8 +683,7 @@ function canonicalizeExpression(
   }
 
   if (expression.type === `conditionalSelect`) {
-    const result: Record<string, StableIdentityValue> = {
-      type: `conditionalSelect`,
+    return {
       branches: expression.branches.map((branch, index) => ({
         condition: canonicalizeExpression(
           branch.condition,
@@ -695,24 +698,20 @@ function canonicalizeExpression(
           scope,
         ),
       })),
-    }
-
-    if (expression.defaultValue !== undefined) {
-      result.defaultValue = canonicalizeSelectValue(
+      defaultValue: canonicalizeSelectValue(
         expression.defaultValue,
         `${path}.defaultValue`,
         seen,
         scope,
-      )
+      ),
     }
-
-    return result
   }
 
   const childScope = createAliasScope(expression.query, scope)
   const result: Record<string, StableIdentityValue> = {
-    type: `includesSubquery`,
-    ...((expression.runtime as unknown) ? {} : { withoutOperator: true }),
+    type: (expression.runtime as unknown)
+      ? `includesSubquery`
+      : `includeWithoutOperator`,
     query: canonicalizeQueryInScope(
       expression.query,
       `${path}.query`,
@@ -733,8 +732,12 @@ function canonicalizeExpression(
       childScope,
       canonicalizeEqualityRuntimeValue,
     ),
-    fieldName: expression.fieldName,
     materialization: expression.materialization,
+    scalarField: canonicalizeRuntimeValue(
+      expression.scalarField,
+      `${path}.scalarField`,
+      seen,
+    ),
   }
 
   if (expression.parentFilters) {
@@ -753,10 +756,6 @@ function canonicalizeExpression(
           scope,
         ),
     )
-  }
-
-  if (expression.scalarField !== undefined) {
-    result.scalarField = expression.scalarField
   }
 
   return result

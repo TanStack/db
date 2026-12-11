@@ -45,7 +45,10 @@ These metadata rules apply to published Collection row roots, including
 Collection-valued includes. Intermediate subquery projections, `.fn.select()`,
 `.fn.where()` and `.fn.having()` inputs, inline includes and Effect outputs keep
 their authored fields. For example, an intermediate projection with
-`$collectionId: 'application'` exposes that string to a downstream callback.
+`$collectionId: 'application'` exposes that string to a downstream callback. A subquery that returns its source row, with
+`.select(({ c }) => c)` or `.fn.select(({ c }) => c)`, passes that row object
+itself to a downstream callback. A spread such as `({ ...c })` creates a new
+object.
 Publishing that value as a Collection row supplies genuine computed metadata.
 Read source metadata before projection when you need the source's attribution.
 
@@ -1716,6 +1719,8 @@ See the [Aggregate Functions](#aggregate-functions) section for a complete list 
 
 Filter aggregated results using `having` - this is similar to the `where` clause, but is applied after the aggregation has been performed.
 
+A `having` expression can read grouping expressions and captured parent fields. An aggregate called in `having` must also appear as a top-level field in `select()`.
+
 #### Method Signature
 
 ```ts
@@ -1728,11 +1733,15 @@ having(
 - `condition` - A callback function that receives table references (and `$selected` if the query contains a `select()` clause) and returns a boolean expression
 
 ```ts
-// Using aggregate functions directly
+// Using the same aggregate as a SELECT field
 const highValueCustomers = createLiveQueryCollection((q) =>
   q
     .from({ order: ordersCollection })
     .groupBy(({ order }) => order.customerId)
+    .select(({ order }) => ({
+      customerId: order.customerId,
+      totalSpent: sum(order.amount),
+    }))
     .having(({ order }) => gt(sum(order.amount), 1000))
 )
 

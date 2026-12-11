@@ -30,6 +30,7 @@
     "playwright.indexed-db.config.ts",
     "playwright.collection-gc.config.ts",
     "vite.indexed-db.browser.config.ts",
+    "vitest.indexed-db.native.config.ts",
     "vitest.indexed-db.package.config.ts"
   ],
   "exclude": ["node_modules", "dist"]

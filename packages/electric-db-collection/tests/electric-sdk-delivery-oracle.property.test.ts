@@ -3,11 +3,13 @@ import { afterEach, beforeEach, expect, vi } from 'vitest'
 import {
   IR,
   createCollection,
+  createEffect,
   createLiveQueryCollection,
   eq,
 } from '@tanstack/db'
 import { ShapeStream } from '@electric-sql/client'
 import { describeOracleCleanupError } from '../../db/tests/oracle-cleanup'
+import { exactDemandFingerprint } from '../../db/tests/query/load-subset-grammar-oracle'
 import { persistedCollectionOptions } from '../../db-sqlite-persistence-core/src'
 import { electricCollectionOptions } from '../src/electric'
 import {
@@ -64,6 +66,7 @@ import type {
 } from './sdk-snapshot-delivery-oracle'
 import type { Observation } from '../../db/tests/oracle-property'
 import type { TestRow } from './electric-persistence-fixture'
+import type { ExactDemand } from '../../db/tests/query/load-subset-support'
 import type { Item, Request } from './electric-sdk-delivery-support'
 import type { ElectricCollectionUtils } from '../src/electric'
 import type { PersistenceAdapter } from '../../db-sqlite-persistence-core/src'
@@ -73,7 +76,11 @@ import type {
   RetryObservation,
   RetryStep,
 } from './electric-retry-decision-model'
-import type { SyncMetadataApi } from '@tanstack/db'
+import type {
+  InitialQueryBuilder,
+  LoadSubsetRequestResult,
+  SyncMetadataApi,
+} from '@tanstack/db'
 import type * as ElectricSdkModule from '@electric-sql/client'
 
 registerDecoder(`electric.sdk-decoder-delivery`, observeDecoder)
@@ -259,6 +266,303 @@ async function retainSdkViolation(
 }
 
 let sequence = 0
+
+/**
+ * Direct unbounded live queries carry their stored order into the exact demand
+ * (the live-query architecture's ordered requests and demand ownership laws).
+ * Give the installed SDK three sequential demands over one predicate. Each
+ * distinct order starts a snapshot once. This reuses the core exact-demand
+ * fingerprint and observes the snapshot URL after every acquisition. A
+ * Collection's preload and an Effect's source-subscription load receipt expose
+ * that cut even when the provider sends no rows.
+ */
+const unlimitedOrderAxes = [`repeat`, `field`, `direction`, `nulls`] as const
+const unlimitedOrderReceivers = [`collection`, `effect`] as const
+type UnlimitedOrderHistory = Pick<
+  ExactDemand,
+  `orderField` | `direction` | `nulls`
+> & {
+  axis: (typeof unlimitedOrderAxes)[number]
+  receiver: (typeof unlimitedOrderReceivers)[number]
+  value: number
+}
+const unlimitedOrderStates = unlimitedOrderReceivers.flatMap((receiver) =>
+  unlimitedOrderAxes.map((axis) => ({
+    axis,
+    receiver,
+    state: `${receiver}/${axis}`,
+  })),
+)
+const requiredUnlimitedOrder = new WeakMap<UnlimitedOrderHistory, string>()
+const unlimitedOrderConstructions = unlimitedOrderStates.map(
+  ({ axis, receiver, state }) => ({
+    name: state,
+    enters: [state],
+    build(sample: UnlimitedOrderHistory) {
+      const history = { ...sample, axis, receiver }
+      requiredUnlimitedOrder.set(history, state)
+      return history
+    },
+  }),
+)
+const unlimitedOrderLaw = `A direct unbounded stored order is part of the exact provider demand. Repeated complete demands share work, and different complete orders start distinct snapshots.`
+
+oracleProperty({
+  id: `electric.sdk-unlimited-order-demand`,
+  law: {
+    statement: unlimitedOrderLaw,
+    authority: `Live-query ARCHITECTURE.md's ordered requests and demand grouping and ownership rules; the exact unlimited order behavior established in #1797.`,
+    limits: `One installed ShapeStream, a changes-only on-demand Collection, one equality predicate over a numeric column, and three sequential fresh live-query Collections or Effects. The order is a single stored field. Histories change the field, direction, or null placement, or repeat the order. Empty provider snapshots isolate request identity and settlement.`,
+  },
+  owns: [
+    `src/electric.ts#createLoadSubsetDedupe`,
+    `src/sql-compiler.ts#compileSQL`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      axis: fc.constantFrom(...unlimitedOrderAxes),
+      receiver: fc.constantFrom(...unlimitedOrderReceivers),
+      orderField: fc.constantFrom(`rank` as const, `score` as const),
+      direction: fc.constantFrom(`asc` as const, `desc` as const),
+      nulls: fc.constantFrom(`first` as const, `last` as const),
+      value: fc.integer({ min: 1, max: 30 }),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: unlimitedOrderStates.map(({ state }) => state),
+    constructed: unlimitedOrderConstructions,
+  },
+  resolve(history) {
+    const { axis, receiver, orderField, direction, nulls, value } = history
+    const first: ExactDemand = {
+      values: [value],
+      orderField,
+      direction,
+      nulls,
+      stringSort: `lexical`,
+      offset: 0,
+      limit: undefined,
+      cursorBoundary: undefined,
+    }
+    const second = { ...first }
+    if (axis === `field`)
+      second.orderField = orderField === `rank` ? `score` : `rank`
+    if (axis === `direction`)
+      second.direction = direction === `asc` ? `desc` : `asc`
+    if (axis === `nulls`) second.nulls = nulls === `first` ? `last` : `first`
+    return {
+      axis,
+      receiver,
+      value,
+      demands: [first, second, first],
+      required: requiredUnlimitedOrder.get(history) ?? `${receiver}/${axis}`,
+    }
+  },
+  model({ demands, value }) {
+    const seen = new Set<string>()
+    return demands.map((demand) => {
+      const key = exactDemandFingerprint(demand)
+      const snapshots = seen.has(key)
+        ? []
+        : [
+            {
+              where: `"score" = $1`,
+              params: { 1: String(value) },
+              order: `"${demand.orderField}"${demand.direction === `desc` ? ` DESC` : ``} NULLS ${demand.nulls.toUpperCase()}`,
+              limit: null,
+            },
+          ]
+      seen.add(key)
+      return snapshots
+    })
+  },
+  async driver({ axis, receiver, demands, value }, observe) {
+    const http = controlledHttp()
+    const requests: Array<URL> = []
+    const id = `sdk-unlimited-order-${++sequence}`
+    const source = await withElectricSetup(
+      () =>
+        createCollection(
+          electricCollectionOptions<{
+            id: number
+            rank: number
+            score: number
+          }>({
+            id,
+            getKey: (row) => row.id,
+            syncMode: `on-demand`,
+            startSync: true,
+            shapeOptions: {
+              url: `http://test-url/${id}`,
+              params: { table: `rows` },
+              fetchClient: (input, init) => {
+                const url = new URL(String(input))
+                if (!url.searchParams.has(`subset__where`))
+                  return http.fetchClient(input, init)
+                requests.push(url)
+                const offset = 1 + requests.length
+                return Promise.resolve(
+                  new Response(
+                    JSON.stringify({
+                      metadata: {
+                        xmin: `10`,
+                        xmax: `20`,
+                        xip_list: [],
+                        database_lsn: `10`,
+                        snapshot_mark: offset,
+                      },
+                      data: [],
+                    }),
+                    { headers: headers(offset) },
+                  ),
+                )
+              },
+            },
+          }),
+        ),
+      [() => http.close()],
+    )
+    const releaseQueries: Array<() => Promise<void>> = []
+    let captureEffectReceipt:
+      ((result: LoadSubsetRequestResult) => void) | undefined
+    const subscribe = source.subscribeChanges.bind(source)
+    const subscriptions = vi
+      .spyOn(source, `subscribeChanges`)
+      .mockImplementation((callback, options) => {
+        const captureReceipt = captureEffectReceipt
+        if (!captureReceipt) return subscribe(callback, options)
+        return subscribe(callback, {
+          ...options,
+          onLoadSubsetResult(result, demand) {
+            options?.onLoadSubsetResult?.(result, demand)
+            captureReceipt(result)
+          },
+        })
+      })
+    await withElectricCleanup(async () => {
+      const stream = await atCheckpoint(
+        http.take(),
+        `unbounded order changes stream`,
+      )
+      stream.respond(
+        new Response(
+          JSON.stringify([
+            { headers: { control: `up-to-date`, global_last_seen_lsn: `1` } },
+          ]),
+          { headers: headers(1) },
+        ),
+      )
+      await atCheckpoint(
+        source.stateWhenReady(),
+        `unbounded order source ready`,
+      )
+      for (const [step, demand] of demands.entries()) {
+        const before = requests.length
+        const author = (q: InitialQueryBuilder) =>
+          q
+            .from({ row: source })
+            .where(({ row }) => eq(row.score, value))
+            .orderBy(({ row }) => row[demand.orderField], {
+              direction: demand.direction,
+              nulls: demand.nulls,
+              stringSort: demand.stringSort,
+            })
+        const checkpoint = `completed demand ${step}`
+        if (receiver === `collection`) {
+          const query = createLiveQueryCollection(author)
+          releaseQueries.push(() => query.cleanup())
+          await atCheckpoint(query.preload(), checkpoint)
+        } else {
+          const completion = deferred<
+            { result: LoadSubsetRequestResult } | { error: Error }
+          >()
+          captureEffectReceipt = (result) => completion.resolve({ result })
+          try {
+            const effect = createEffect({
+              query: author,
+              onSourceError: (error) => completion.resolve({ error }),
+            })
+            releaseQueries.push(() => effect.dispose())
+            const loaded = await atCheckpoint(completion.promise, checkpoint)
+            if (`error` in loaded) {
+              observe(checkpoint, { failure: loaded.error.message })
+              return
+            }
+            await atCheckpoint(Promise.resolve(loaded.result), checkpoint)
+          } finally {
+            captureEffectReceipt = undefined
+          }
+        }
+        observe(
+          checkpoint,
+          requests.slice(before).map(({ searchParams }) => ({
+            where: searchParams.get(`subset__where`),
+            params: JSON.parse(searchParams.get(`subset__params`) ?? `null`),
+            order: searchParams.get(`subset__order_by`),
+            limit: searchParams.get(`subset__limit`),
+          })),
+        )
+      }
+      observe(`reach`, `${receiver}/${axis}`)
+    }, [
+      async () => {
+        await Promise.all(releaseQueries.map((release) => release()))
+      },
+      () => source.cleanup(),
+      () => http.close(),
+      () => subscriptions.mockRestore(),
+    ])
+  },
+  check({ required }, trace, expected) {
+    for (const [step, snapshots] of expected.entries()) {
+      const checkpoint = `completed demand ${step}`
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(snapshots))
+        return oracleViolation(
+          checkpoint,
+          `The Electric SDK sent a different exact demand.`,
+          unlimitedOrderLaw,
+          { actual, expected: snapshots },
+        )
+    }
+    return trace.some(
+      ({ checkpoint, value }) => checkpoint === `reach` && value === required,
+    )
+      ? pass
+      : oracleViolation(
+          `receiver reach`,
+          `The order history did not finish through its required receiver.`,
+          unlimitedOrderLaw,
+          {
+            actual: trace.find(({ checkpoint }) => checkpoint === `reach`)
+              ?.value,
+            expected: required,
+          },
+        )
+  },
+  calibrations: [
+    ...unlimitedOrderConstructions.map(({ name }) => ({
+      name: `${name}: rejects missing receiver reach`,
+      law: unlimitedOrderLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    {
+      name: `rejects a distinct completed order reused as the first demand`,
+      law: unlimitedOrderLaw,
+      history: { constructed: `collection/field` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `completed demand 1`
+            ? { ...entry, value: [] }
+            : entry,
+        ),
+    },
+  ],
+})
 
 function resetResumeMetadata(): SyncMetadataApi<string | number> {
   const stored = new Map<string, unknown>([

@@ -64,7 +64,8 @@ export function findIndexForField<TKey extends string | number>(
   compareOptions?: CompareOptions,
   canUse?: (index: IndexReader<TKey>) => boolean,
 ): IndexReader<TKey> | undefined {
-  if (hasVirtualPropPath(fieldPath)) {
+  // Stored and exposed row roots have different object identities.
+  if (fieldPath.length === 0 || hasVirtualPropPath(fieldPath)) {
     return undefined
   }
   const compareOpts = compareOptions ?? {

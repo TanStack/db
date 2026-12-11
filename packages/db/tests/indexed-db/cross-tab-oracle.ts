@@ -73,6 +73,19 @@ function canonical(value: unknown): unknown {
 export function equal(left: unknown, right: unknown) {
   return JSON.stringify(canonical(left)) === JSON.stringify(canonical(right))
 }
+export function assertNativeObservation(
+  actual: unknown,
+  expected: unknown,
+  checkpoint: string,
+) {
+  if (!equal(actual, expected))
+    throw new OracleMismatch(
+      'native receiving observation',
+      checkpoint,
+      expected,
+      actual,
+    )
+}
 export function snapshot(rows: Iterable<OracleRow>): Array<OracleRow> {
   return [...rows]
     .map((row) => structuredClone(plain(row)))

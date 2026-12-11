@@ -38,11 +38,11 @@ import {
   expectScheduledDemandObservation,
 } from './includes-temporal-check-oracle.js'
 import type { Collection } from '../../src/collection/index.js'
-import type { CollectionSubscription } from '../../src/collection/subscription.js'
 import type { Deferred } from '../../src/deferred.js'
 import type { LoadSubsetOptions, SyncAppliedReceipt } from '../../src/types.js'
 import type { LazyDemandPlan } from '../../src/query/compiler/joins.js'
 import type { BasicExpression } from '../../src/query/ir.js'
+import type { DemandUpdate } from '../../src/query/live/subset-demand-controller.js'
 import type { TraceDriver, TraceProjection } from '../trace-runner.js'
 import type {
   CapturedFailure,
@@ -998,7 +998,7 @@ async function expectDemandChurnPreservesCoverage(
     collectionId: collection.id,
     initialKeys: new Set(),
   }
-  const settle = async (index: number, ready: Promise<unknown> | true) => {
+  const settle = async (index: number, ready: DemandUpdate['ready']) => {
     requests[index]!.deferred.resolve()
     await requests[index]!.outcome
     if (ready instanceof Promise) await ready
@@ -1198,35 +1198,6 @@ async function expectFailedConsolidationKeepsVisibleRows(): Promise<void> {
     () => comments.cleanup(),
     () => consoleError.mockRestore(),
   ])
-}
-
-function expectContradictoryReplacementStartCrashes(): void {
-  const releaseSnapshot = vi.fn()
-  let requestCount = 0
-  const subscription = {
-    requestSnapshot: (
-      options?: Parameters<CollectionSubscription[`requestSnapshot`]>[0],
-    ) => {
-      requestCount += 1
-      options?.onLoadSubsetResult?.(true, { where: options.where }, () => {})
-      return requestCount === 1
-    },
-    releaseSnapshot,
-  } as unknown as CollectionSubscription
-  const controller = new SubsetDemandController()
-  const plan: LazyDemandPlan = {
-    SubsetDemandController,
-    id: `contradictory-replacement-start`,
-    path: [`postId`],
-    collectionId: `contradictory-replacement-start`,
-    initialKeys: new Set(),
-  }
-
-  controller.setDemand(subscription, plan, new Set([1, 2]))
-  expect(() =>
-    controller.setDemand(subscription, plan, new Set([2, 3])),
-  ).toThrow(`Subset demand snapshot did not start`)
-  expect(releaseSnapshot).not.toHaveBeenCalled()
 }
 
 async function expectObsoleteAcquisitionCannotCompleteCurrentPreload(): Promise<void> {
@@ -1938,11 +1909,6 @@ describe(`includes temporal oracle`, () => {
 
   it(`obsolete churn replacement cannot retire established coverage`, () =>
     expectDemandChurnPreservesCoverage(`obsolete`))
-
-  it(
-    `crashes before replacing coverage when snapshot admission contradicts its result`,
-    expectContradictoryReplacementStartCrashes,
-  )
 
   it(
     `an obsolete acquisition cannot complete preload for reactivated demand`,

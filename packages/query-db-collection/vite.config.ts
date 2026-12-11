@@ -37,6 +37,7 @@ const config = defineConfig({
       exclude: [
         `tests/offline-executor-refresh-oracle.test.ts`,
         `tests/ownership-lifecycle.oracle.test.ts`,
+        `tests/ordered-include-publication-query-oracle.test.ts`,
         `tests/persisted-rejected-write-cutoff-oracle.test.ts`,
         `tests/persisted-direct-ownership-oracle.test.ts`,
         `tests/immediate-eager-materialization-oracle.test.ts`,

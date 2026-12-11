@@ -53,6 +53,10 @@ const paginationOwners: ReadonlyArray<ConvertedOwnerGroup> = [
 
 // ordered-work-oracle.property.test.ts
 const orderedWorkProperties: ReadonlyArray<string> = [
+  `ordered-work.effect-empty-joined-replay`,
+  `ordered-work.effect-post-ready-skip-refill`,
+  `ordered-work.signalled-page-gap`,
+  `ordered-work.superseded-source-replay`,
   `ordered-work.work-order-term-parity`,
   `ordered-work.work-finite-prefix-parity`,
   `ordered-work.work-value-update`,
@@ -74,7 +78,7 @@ const orderedWorkOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/ordered-work-oracle.property.test.ts`,
     `ordered-work`,
-    `work-order-term-parity work-finite-prefix-parity work-value-update work-anti-join-existing-row work-none-filter-bound work-left-join-bound work-joined-demand-settles work-joined-demand-waits work-joined-filter-refill work-joined-filter-stops work-underfilled-source work-eager-fixed work-optimistic-window work-installed-departure work-compiler-cache work-joined-plan`,
+    `effect-empty-joined-replay effect-post-ready-skip-refill signalled-page-gap superseded-source-replay work-order-term-parity work-finite-prefix-parity work-value-update work-anti-join-existing-row work-none-filter-bound work-left-join-bound work-joined-demand-settles work-joined-demand-waits work-joined-filter-refill work-joined-filter-stops work-underfilled-source work-eager-fixed work-optimistic-window work-installed-departure work-compiler-cache work-joined-plan`,
   ],
 ]
 
@@ -85,6 +89,14 @@ const lifecycleProperties: ReadonlyArray<string> = [
   `cold-join.equality-predicate`,
   `cold-join.reconciliation-fixed`,
   `cold-join.compound-fixed`,
+  `cold-join.source-window-boundary`,
+  `cold-join.demand-ownership`,
+  `cold-join.demand-disposal`,
+  `cold-join.retired-demand-work`,
+  `cold-join.unequal-inner-input-work`,
+  `cold-join.include-source-window`,
+  `lazy-targets.references`,
+  `public-ir.prop-ref-alias-types`,
   `ordered-work.lifecycle-initial-settlement`,
   `ordered-work.lifecycle-product`,
   `ordered-work.lifecycle-initial-fallback`,
@@ -98,6 +110,16 @@ const lifecycleProperties: ReadonlyArray<string> = [
 ]
 const lifecycleOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
+    `db/tests/query/compiler/lazy-targets-oracle.test.ts`,
+    `lazy-targets`,
+    `references`,
+  ],
+  [
+    `db/tests/query/public-ir-types-oracle.test.ts`,
+    `public-ir`,
+    `prop-ref-alias-types`,
+  ],
+  [
     `db/tests/query/ordered-lifecycle-oracle.property.test.ts`,
     `ordered-work`,
     `lifecycle-initial-settlement lifecycle-product lifecycle-initial-fallback lifecycle-initial-fallback-publication lifecycle-later-fallback lifecycle-later-fallback-cleanup lifecycle-nullable-cells lifecycle-nullable-directions lifecycle-full-source lifecycle-eager-full-source`,
@@ -110,12 +132,13 @@ const lifecycleOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/cold-join-reconciliation-oracle.test.ts`,
     `cold-join`,
-    `equality-predicate reconciliation-fixed compound-fixed`,
+    `equality-predicate reconciliation-fixed compound-fixed source-window-boundary demand-ownership demand-disposal retired-demand-work unequal-inner-input-work include-source-window`,
   ],
 ]
 
 // The remaining query oracles
 const otherProperties: ReadonlyArray<string> = [
+  `effect.replay-observation-idempotence`,
   `load-subset.transaction-refinement`,
   `load-subset.source-readiness-refinement`,
   `where-predicate.publication-fixed`,
@@ -135,6 +158,24 @@ const otherProperties: ReadonlyArray<string> = [
   `custom-index-order.later-eligible`,
   `custom-index-order.eager-reader`,
   `aggregate.select-fixed`,
+  `aggregate.empty-grouping`,
+  `aggregate.routed-union-grouping`,
+  `aggregate.include-diagnostic`,
+  `aggregate.exact-extrema`,
+  `aggregate.result-union-group-fields`,
+  `aggregate.grouped-parent-binding`,
+  `aggregate.group-expression-match`,
+  `aggregate.conditional-group-projection`,
+  `aggregate.having-reference-scope`,
+  `group-work.count-scaling`,
+  `query.distinct-projection-admission`,
+  `query.distinct-contribution-congruence`,
+  `query.compiler-admission`,
+  `query.result-union-alias-diagnostics`,
+  `query.compiler-source-bindings`,
+  `query.compiler-source-predicates`,
+  `query.compiler-source-union-join-namespace`,
+  `query.compiler-join-bindings`,
   `load-subset.exact-axis-pairs`,
   `load-subset.rejected-waiter-fixed`,
   `optimizer-semantics.aggregate-shapes`,
@@ -149,8 +190,15 @@ const otherProperties: ReadonlyArray<string> = [
   `subquery-user-value.flat-aggregate-join`,
   `subquery-user-value.ordered-find-one`,
   `subquery-user-value.materialized-find-one`,
+  `subquery-user-value.literal-transparency`,
   `query-identity.compound-join`,
   `ir-identity.output-denotation-fixed`,
+  `ir-identity.grouped-having-scope`,
+  `ir-identity.selected-ordering-scope`,
+  `ir-identity.persisted-reference-demand`,
+  `ir-identity.reference-addresses`,
+  `ir-identity.structured-projection-addresses`,
+  `ir-identity.captured-parent-admission`,
   `ir-identity.operator-code-outcome`,
   `ir-identity.operator-code-wide`,
   `ordered-loader.request-authority-substitution`,
@@ -160,6 +208,11 @@ const otherProperties: ReadonlyArray<string> = [
   `ordered-loader.retained-lease`,
 ]
 const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
+  [
+    `db/tests/query/effect-replay-observation-oracle.test.ts`,
+    `effect`,
+    `replay-observation-idempotence`,
+  ],
   [
     `db/tests/query/load-subset-transaction-refinement-oracle.test.ts`,
     `load-subset`,
@@ -243,7 +296,17 @@ const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/aggregate-select-oracle.property.test.ts`,
     `aggregate`,
-    `select-fixed`,
+    `select-fixed empty-grouping include-diagnostic routed-union-grouping exact-extrema result-union-group-fields grouped-parent-binding group-expression-match conditional-group-projection having-reference-scope`,
+  ],
+  [
+    `db/tests/query/group-by-work-oracle.test.ts`,
+    `group-work`,
+    `count-scaling`,
+  ],
+  [
+    `db/tests/query/distinct-collision-oracle.test.ts`,
+    `query`,
+    `distinct-projection-admission distinct-contribution-congruence compiler-admission result-union-alias-diagnostics compiler-source-bindings compiler-source-predicates compiler-source-union-join-namespace compiler-join-bindings`,
   ],
   [
     `db/tests/query/load-subset-oracle.property.test.ts`,
@@ -316,6 +379,11 @@ const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
     `materialized-find-one`,
   ],
   [
+    `db/tests/query/subquery-user-value-oracle.test.ts`,
+    `subquery-user-value`,
+    `literal-transparency`,
+  ],
+  [
     `db/tests/query/identity-output-shape-oracle.test.ts`,
     `query-identity`,
     `compound-join`,
@@ -324,6 +392,26 @@ const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
     `db/tests/query/ir-stable-identity-oracle.test.ts`,
     `ir-identity`,
     `output-denotation-fixed`,
+  ],
+  [
+    `db/tests/query/ir-stable-identity-oracle.test.ts`,
+    `ir-identity`,
+    `grouped-having-scope`,
+  ],
+  [
+    `db/tests/query/ir-stable-identity-oracle.test.ts`,
+    `ir-identity`,
+    `persisted-reference-demand`,
+  ],
+  [
+    `db/tests/query/ir-stable-identity-oracle.test.ts`,
+    `ir-identity`,
+    `reference-addresses`,
+  ],
+  [
+    `db/tests/query/ir-stable-identity-oracle.test.ts`,
+    `ir-identity`,
+    `structured-projection-addresses`,
   ],
   [
     `db/tests/query/ir-stable-identity-oracle.test.ts`,

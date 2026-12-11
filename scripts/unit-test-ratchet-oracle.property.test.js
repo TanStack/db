@@ -37,6 +37,10 @@
  * run on its own. Git names a changed file with a character outside ASCII as
  * it is.
  *
+ * The merge-base is the one that the commit being judged gives the branch: while
+ * a merge of main is staged, it counts main's side, so a test that the merge
+ * brings in from main is not the branch's and owes nothing.
+ *
  * The law (ratchet): for every branch, each test registration in a scope file
  * that the pool does not match, by identity in its own file, then by source
  * text in its own file, then by source text in any file, is reported on that
@@ -153,6 +157,12 @@ const rowsFile = (ext) => `packages/app/tests/rows.test.${ext}`
 const renamedRowsFile = (ext) => `packages/app/tests/rows-moved.test.${ext}`
 const splitFile = (ext) => `packages/app/tests/rows-split.test.${ext}`
 const ORACLE_MODULE = `packages/app/tests/rows-oracle.ts`
+// The test file that main changes after the merge-base.
+const MAIN_FILE = `packages/app/tests/main-side.test.ts`
+const mainText = (mainMerge, merged) =>
+  `import { it } from 'vitest'\n` +
+  `it('main kept', () => {${merged && mainMerge === `changed` ? ` void 0 ` : ``}})\n` +
+  (merged && mainMerge === `added` ? `it('main added', () => {})\n` : ``)
 const FIXTURES = {
   vitest: `packages/app/tests/fixtures.ts`,
   playwright: `packages/app/e2e/fixtures.ts`,
@@ -323,6 +333,9 @@ const arbitrary = fc.record({
   freshName: weighted([3, `ascii`], [1, `unicode`]),
   stopActive: weighted([3, false], [1, true]),
   installed: weighted([9, true], [1, false]),
+  // Whether main, after the merge-base, adds or changes a test in a file of
+  // its own, and the branch has that merge staged but not yet committed.
+  mainMerge: weighted([4, `none`], [1, `added`], [1, `changed`]),
 })
 
 // Titles come from a test's position, so every test has its own identity.
@@ -1101,6 +1114,8 @@ async function observePaths(history, mutant) {
     for (const module of [`vitest`, `playwright`])
       write(FIXTURES[module], FIXTURE_TEXT[module])
     write(rowsFile(rows.ext), rowsText(history, false))
+    if (history.mainMerge !== `none`)
+      write(MAIN_FILE, mainText(history.mainMerge, false))
     await git(`add`, `-A`)
     await git(`commit`, `-q`, `-m`, `base`)
     if (history.installed)
@@ -1108,6 +1123,17 @@ async function observePaths(history, mutant) {
         join(repoRoot, `node_modules`),
         join(directory, `node_modules`),
       )
+    // Main moves on with its own test change, and the branch merges it
+    // without committing: the merge stages main's file.
+    if (history.mainMerge !== `none`) {
+      await git(`checkout`, `-q`, `-b`, `topic`)
+      await git(`checkout`, `-q`, `main`)
+      write(MAIN_FILE, mainText(history.mainMerge, true))
+      await git(`add`, `-A`)
+      await git(`commit`, `-q`, `-m`, `main`)
+      await git(`checkout`, `-q`, `topic`)
+      await git(`merge`, `-q`, `--no-commit`, `--no-ff`, `main`)
+    }
 
     if (rows.fate !== `edited`) rmSync(join(directory, rowsFile(rows.ext)))
     if (rows.fate !== `deleted`)
@@ -1149,6 +1175,7 @@ async function observePaths(history, mutant) {
     // of the checkout's path that the history draws.
     const stagedFiles = [
       FIXTURES.vitest,
+      history.mainMerge === `none` ? undefined : MAIN_FILE,
       fresh !== undefined && history.stagedFresh ? freshFile : undefined,
       splitHead !== undefined ? split : undefined,
       history.stagedRows && rows.fate !== `deleted` && changesRows(rows)
@@ -1536,6 +1563,8 @@ function statesOf(history) {
     `oracle-fails-first`,
     fresh.kind === `oracle` && fresh.additions.some(registers),
   )
+  add(`main-merge-added`, history.mainMerge === `added`)
+  add(`main-merge-changed`, history.mainMerge === `changed`)
   add(
     `oracle-lint-without-a-test`,
     fresh.kind === `oracle` &&
@@ -1958,6 +1987,15 @@ const constructions = [
     name: `oracle-fails-first`,
     build: (history) => withFresh(history, `oracle`, {}),
   },
+  // A merge of main in progress, beside a test that the branch adds.
+  ...[`added`, `changed`].map((mainMerge) => ({
+    name: `main-merge-${mainMerge}`,
+    build: (history) => ({
+      ...withAddition(history, {}),
+      stagedRows: true,
+      mainMerge,
+    }),
+  })),
   {
     name: `not-installed`,
     build: (history) => ({ ...withAddition(history, {}), installed: false }),
@@ -2008,6 +2046,7 @@ const reportedPullRequest = {
   stagedFresh: true,
   stopActive: false,
   installed: true,
+  mainMerge: `none`,
 }
 
 // The histories that the review of 2026-12-09 reported, in this grammar. Each
@@ -2022,6 +2061,7 @@ const reviewed = {
   stagedFresh: true,
   stopActive: false,
   installed: true,
+  mainMerge: `none`,
 }
 const reviewedTest = {
   form: `it`,
@@ -2455,6 +2495,17 @@ const mutants = [
 `,
   },
   {
+    // The defect before the repair: a staged merge of main is judged against
+    // the old merge-base, so main's own test changes read as the branch's.
+    id: `merge-judged-against-old-base`,
+    history: { constructed: `main-merge-changed` },
+    file: CHECK,
+    find: `  const base = judgedBase(root)
+`,
+    replace: `  const base = mergeBase(root)
+`,
+  },
+  {
     id: `route-anywhere-in-the-call`,
     history: { constructed: `route-outside-the-body` },
     file: CHECK,
@@ -2615,7 +2666,7 @@ oracleProperty({
   law: {
     statement: `Every test registration that a branch adds or changes, in a file that a lint path judges, is reported on that path with a pointer to the coverage map, and fails it, as CI reports it for that file; a removed or unchanged moved test, a witness's test that calls oracleRoute, and the it.fails of a known-defects file that imports a local oracle module are not reported; a test that stayed in its own file is the original of its copies.`,
     authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no new unit tests anywhere in the repository; a branch that adds or edits one gets a lint failure that sends it to the oracle. Exemptions: AGENTS.md, Name Oracle Files for Discovery, in the syntactic form decided 2026-12-09 (oracleRoute in a witness test; a local oracle module, not the configuration, for known defects).`,
-    limits: `The bounded file grammar above; registrations only, not helpers or hooks; a non-test module that takes it from a local fixture module or from globals is not judged; a merge-base file that does not parse is not generated; report lines and wording beyond the coverage-map pointer are not judged.`,
+    limits: `The bounded file grammar above, with main's own test change merged but not committed in one file of its own (a merge that conflicts in a judged file is not generated); registrations only, not helpers or hooks; a non-test module that takes it from a local fixture module or from globals is not judged; a merge-base file that does not parse is not generated; report lines and wording beyond the coverage-map pointer are not judged.`,
   },
   histories: {
     arbitrary,

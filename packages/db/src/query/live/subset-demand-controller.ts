@@ -3,21 +3,19 @@ import { PropRef } from '../ir.js'
 import { createValueIdentity } from '../equality-value-identity.js'
 import { codedMessage, devBuild } from '../../error-message.js'
 import { normalizeError } from '../../utils/error.js'
+import { formatIndexSelector } from '../../utils/index-advice.js'
 import { resolveOnAbort } from '../../deferred.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
 import type { CollectionSubscription } from '../../collection/subscription.js'
-import type {
-  LazyCollectionCallbacks,
-  LazyDemandPlan,
-} from '../compiler/joins.js'
+import type { LazyDemandPlan } from '../compiler/joins.js'
 import type { BasicExpression } from '../ir.js'
 
 type DemandSegment = {
   keys: Map<string, unknown>
   where: BasicExpression<boolean>
   abortController: AbortController
-  ready: true | Promise<void>
-  state: `starting` | `pending` | `settled` | `failed`
+  ready?: Promise<void>
+  state?: `pending` | `settled` | `failed`
   replaces?: Array<DemandSegment>
 }
 
@@ -26,11 +24,10 @@ type DemandState = {
   segments: Array<DemandSegment>
 }
 
-export type DemandUpdate = {
-  changed: boolean
-  empty: boolean
-  ready: Promise<Array<unknown>> | true
-}
+export type DemandUpdate =
+  | { changed: false; empty?: never; ready?: never }
+  | { changed: true; empty: true; ready?: never }
+  | { changed: true; empty: false; ready: Promise<Array<unknown>> | true }
 
 /**
  * Keeps lazy subset requests aligned with the current relation of demanded
@@ -61,9 +58,14 @@ export class SubsetDemandController {
    * its failure replaces them with the replay's own failures, which the
    * query reports for the replay.
    */
-  clearRequestErrors(): void {
-    for (const [planId, state] of this.states)
+  clearRequestErrors(replaySucceeded: boolean): void {
+    for (const [planId, state] of this.states) {
+      if (replaySucceeded) {
+        for (const segment of state.segments)
+          if (segment.state === `failed`) segment.state = `settled`
+      }
       for (const key of state.keys.keys()) this.onKeyOutcome?.(planId, key)
+    }
   }
 
   setDemand(
@@ -82,7 +84,7 @@ export class SubsetDemandController {
       equalKeySets(previous.keys, nextKeys) &&
       !hasFailedCoverage
     ) {
-      return { changed: false, empty: nextKeys.size === 0, ready: true }
+      return { changed: false }
     }
 
     const segments = (previous?.segments ?? []).filter(
@@ -104,17 +106,27 @@ export class SubsetDemandController {
     this.states.set(plan.id, state)
     // A key the plan no longer needs shows no request error.
     for (const key of previous?.keys.keys() ?? [])
-      if (!nextKeys.has(key)) this.onKeyOutcome?.(plan.id, key)
+      if (!this.states.get(plan.id)?.keys.has(key))
+        this.onKeyOutcome?.(plan.id, key)
 
     // Law 9: a demand change is one step. Start its new demand before it
     // releases the retired segments, and release them together, so an open
     // replay keeps the new demand and is judged once, after the whole change.
     const release = () => releaseSegments(subscription, retired)
 
+    // A health callback can replace this demand before admission completes.
+    if (this.states.get(plan.id) !== state) {
+      release()
+      return { changed: false }
+    }
+
     if (nextKeys.size === 0) {
       this.states.delete(plan.id)
       release()
-      return { changed: true, empty: true, ready: true }
+      // An abort or unload callback can admit new work for this plan.
+      return this.states.has(plan.id)
+        ? { changed: false }
+        : { changed: true, empty: true }
     }
 
     const coveredKeys = new Set(
@@ -143,11 +155,16 @@ export class SubsetDemandController {
         const started = startSegment(
           subscription,
           segment,
+          retired.some(
+            (prior) =>
+              prior.state === `failed` &&
+              equalKeySets(prior.keys, requestedKeys),
+          ),
           () => this.warnUnoptimized(plan),
           (error) => this.recordOutcome(plan.id, segment, error),
         )
         if (this.states.get(plan.id) !== state) {
-          return { changed: false, empty: false, ready: true }
+          return { changed: false }
         }
         if (!started)
           throw new Error(
@@ -174,14 +191,12 @@ export class SubsetDemandController {
       release()
     }
     if (this.states.get(plan.id) !== state) {
-      return { changed: false, empty: false, ready: true }
+      return { changed: false }
     }
 
+    // Retained and newly requested segments already intersect this demand.
     const pending = (replacement ? [replacement] : state.segments)
-      .filter(
-        (segment) =>
-          segment.state === `pending` && intersects(segment.keys, nextKeys),
-      )
+      .filter((segment) => segment.state === `pending`)
       .map((segment) => segment.ready)
       .filter((ready) => ready instanceof Promise)
     return {
@@ -200,15 +215,24 @@ export class SubsetDemandController {
     segment: DemandSegment,
     error?: Error,
   ): void {
-    const state = this.states.get(planId)
-    if (!state?.segments.includes(segment)) return
-    const later = state.segments.slice(state.segments.indexOf(segment) + 1)
-    for (const key of segment.keys.keys())
+    for (const key of segment.keys.keys()) {
+      // A health callback can synchronously move or retire the demand.
+      // Recheck which segment owns each key after the previous outcome.
+      const state = this.states.get(planId)
+      if (!state) return
+      const position = state.segments.indexOf(segment)
+      if (position < 0) return
       if (
         state.keys.has(key) &&
-        !(error && later.some((loader) => loader.keys.has(key)))
+        !(
+          error &&
+          state.segments.some(
+            (loader, index) => index > position && loader.keys.has(key),
+          )
+        )
       )
         this.onKeyOutcome?.(planId, key, error)
+    }
   }
 
   clear(): void {
@@ -249,32 +273,17 @@ export class SubsetDemandController {
 
   private warnUnoptimized(plan: LazyDemandPlan): void {
     if (!(devBuild() && process.env.NODE_ENV !== `production`)) return
-    if (this.warnedPlans.has(plan.id)) return
+    // Stored-row indexes cannot serve an exposed whole-row identity predicate.
+    if (plan.path.length === 0 || this.warnedPlans.has(plan.id)) return
     this.warnedPlans.add(plan.id)
     const path = plan.path.join(`.`)
     console.warn(
       `[TanStack DB]${plan.collectionId ? ` [${plan.collectionId}]` : ``} Join requires an index on "${path}" for efficient loading. ` +
         `Falling back to scanning local data. ` +
-        `Consider creating an index on the collection with collection.createIndex((row) => row.${path}) ` +
+        `Consider creating an index on the collection with collection.createIndex((row) => ${formatIndexSelector(plan.path)}) ` +
         `or enable auto-indexing with autoIndex: 'eager' and a defaultIndexType.`,
     )
   }
-}
-
-/** An ordered filter waits only for demand on its joined source. */
-export function hasPendingJoinedWork(
-  joinedSourceId: string,
-  lazySourcesCallbacks: Record<string, LazyCollectionCallbacks>,
-  subscriptions: Record<string, CollectionSubscription>,
-  isPendingPlan: (planId: string) => boolean,
-): boolean {
-  return (
-    (lazySourcesCallbacks[joinedSourceId]?.plans?.some((plan) =>
-      isPendingPlan(plan.id),
-    ) ??
-      false) ||
-    subscriptions[joinedSourceId]?.status === `loadingSubset`
-  )
 }
 
 function canonicalizeKeys(
@@ -311,8 +320,6 @@ function createSegment(
     keys,
     where,
     abortController: new AbortController(),
-    ready: true,
-    state: `starting`,
   }
 }
 
@@ -324,26 +331,23 @@ function createSegment(
 function startSegment(
   subscription: CollectionSubscription,
   segment: DemandSegment,
+  refetch: boolean,
   onUnoptimized: () => void,
   onOutcome: (error?: Error) => void,
 ): boolean {
-  let observed = false
   const requested = subscription.requestSnapshot({
     where: segment.where,
     signal: segment.abortController.signal,
-    trackLoadSubsetPromise: false,
+    refetch,
     onUnoptimized,
     onLoadSubsetResult: (result, options) => {
-      observed = true
-      if (!(result instanceof Promise)) {
-        segment.state = `settled`
-        return
-      }
       segment.state = `pending`
       const settle = (failure?: {
         error: unknown
       }): Promise<void> | undefined => {
-        if (options.signal?.aborted)
+        // This request supplies a signal; the receipt reports that
+        // acquisition's signal, including replay's independent cancellation.
+        if (options.signal!.aborted)
           return replayed(subscription).then(() => {
             segment.state = `settled`
           })
@@ -354,13 +358,16 @@ function startSegment(
         if (error) throw error
         return undefined
       }
-      segment.ready = resolveOnAbort(result, options.signal).then(
-        () => settle(),
-        (error: unknown) => settle({ error }),
-      )
+      segment.ready =
+        result instanceof Promise
+          ? resolveOnAbort(result, options.signal).then(
+              () => settle(),
+              (error: unknown) => settle({ error }),
+            )
+          : settle()
     },
   })
-  return requested && observed
+  return requested && segment.state !== undefined
 }
 
 // Settles once no truncate's or reload's replay is pending, also when a

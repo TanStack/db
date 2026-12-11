@@ -1,6 +1,10 @@
 import { PropRef, Value, isBasicOrAggregateExpression } from '../ir.js'
 import { codedMessage, devBuild } from '../../error-message.js'
-import { REF_PROXY_BRAND, readRefProxyBrand } from './ref-proxy-identity.js'
+import {
+  REF_PROXY_BRAND,
+  SELECTED_RESULT_SCOPE,
+  readRefProxyBrand,
+} from './ref-proxy-identity.js'
 import { getWrapperExpressionName } from './wrapper-identity.js'
 import type { BasicExpression } from '../ir.js'
 import type { IsPlainObject, RefLeaf } from './types.js'
@@ -107,7 +111,11 @@ function readRefMetadata(
   if (prop === `__path`)
     return mode === 3 ? [] : mode === 1 ? [`$selected`, ...path!] : path
   if (prop === `__sourceAlias`)
-    return mode === 1 ? `$selected` : mode === 2 ? path![0] : undefined
+    return mode === 1
+      ? SELECTED_RESULT_SCOPE
+      : mode === 2
+        ? path![0]
+        : undefined
   if (prop === `__bindingId` && mode === 2) return bindings?.get(path![0] ?? ``)
   // __type exists only for TypeScript inference.
   return undefined
@@ -278,7 +286,7 @@ export function createRefProxyWithSelected<T extends Record<string, any>>(
     },
 
     ownKeys(target) {
-      return [...Reflect.ownKeys(target), `$selected`]
+      return [...new Set([...Reflect.ownKeys(target), `$selected`])]
     },
 
     getOwnPropertyDescriptor(target, prop) {

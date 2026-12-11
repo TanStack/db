@@ -36,6 +36,7 @@ export const properties: ReadonlyArray<string> = [
   `electric.durable-prefix-fixed`,
   `electric.sdk-snapshot-delivery-fixed`,
   `electric.sdk-client-retry`,
+  `electric.sdk-unlimited-order-demand`,
   `electric.sql-predicate-semantics-faults`,
   // convex-db-collection and db-adapter-conformance
   `adapter-conformance.eager-live-source.reference.prompt-restart`,
@@ -120,7 +121,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `electric-db-collection/tests/electric-sdk-delivery-oracle.property.test.ts`,
     `electric`,
-    `sdk-snapshot-delivery-fixed sdk-client-retry`,
+    `sdk-snapshot-delivery-fixed sdk-client-retry sdk-unlimited-order-demand`,
   ],
   [
     `electric-db-collection/e2e/sql-predicate-semantics-oracle.e2e.test.ts`,

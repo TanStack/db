@@ -1,7 +1,9 @@
+import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import {
   Query,
   add,
+  coalesce,
   count,
   createLiveQueryCollection,
   eq,
@@ -14,11 +16,13 @@ import { getQueryIR } from '../../src/query/builder/query-ir.js'
 import { getQueryIdentity } from '../../src/query/ir-stable-identity.js'
 import { optimizeQuery } from '../../src/query/optimizer.js'
 import { BasicIndex } from '../../src/indexes/basic-index.js'
+import { QueryCompilationError } from '../../src/errors.js'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
 import { flushPromises } from '../utils.js'
-import { oracleProperty } from '../oracle-config.js'
+import { oracleProperty, pass, violation } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
@@ -28,6 +32,7 @@ import {
   initialVotes,
   voteAt,
 } from './includes-alias-shadowing-support.js'
+import type { Observation } from '../oracle-config.js'
 import type {
   ChildAlias,
   Context,
@@ -46,7 +51,8 @@ import type {
  * that alias as a key. Same-scope and union-branch duplicates remain illegal.
  *
  * This finite oracle covers eager and on-demand children, direct and recursive
- * child plans, an implicit join, and writes after initial publication. Each
+ * child plans, an implicit join, a child that returns the captured parent row
+ * itself, and writes after initial publication. Each
  * ancestor/descendant source declaration starts from a fresh Query; a builder
  * may be placed in sibling include, QueryRef, union-branch, or joined-QueryRef
  * scopes without changing the rows. The
@@ -58,7 +64,7 @@ import type {
  * generation.
  */
 
-type Form = `direct` | `queryRef` | `union` | `joinedImplicit`
+type Form = `direct` | `capturedRow` | `queryRef` | `union` | `joinedImplicit`
 type OperandOrder = `childFirst` | `parentFirst`
 
 // Collection rows expose these documented virtual fields in addition to the
@@ -76,7 +82,8 @@ const rootVirtualKeys = [
  * vote.lockName to equal lock.name in their left or only branch. The union's
  * right branch supplies vote 11 when its lockId matches, preserving
  * multiplicity if both branches select it. A joined implicit child also
- * contains the matching lock row. Map replacement and deletion are the entire
+ * contains the matching lock row. A child that returns the captured parent
+ * row contributes that lock's id and name once per matching vote. Map replacement and deletion are the entire
  * legal write grammar; no production planner rule enters this model.
  */
 function modelRows(
@@ -105,18 +112,25 @@ function modelRows(
         id: lock.id,
         children: childVotes
           .map((vote) =>
-            form === `joinedImplicit`
-              ? {
-                  keys: [alias, `other`].sort(),
-                  sourceKeys: [...rootVirtualKeys, `id`, `lockId`, `lockName`],
-                  id: vote.id,
-                  lockId: vote.lockId,
-                  lockName: vote.lockName,
-                  otherKeys: [...rootVirtualKeys, `id`, `name`],
-                  otherId: lock.id,
-                  otherName: lock.name,
-                }
-              : { keys: [`id`, `lockId`], id: vote.id, lockId: vote.lockId },
+            form === `capturedRow`
+              ? { id: lock.id, name: lock.name }
+              : form === `joinedImplicit`
+                ? {
+                    keys: [alias, `other`].sort(),
+                    sourceKeys: [
+                      ...rootVirtualKeys,
+                      `id`,
+                      `lockId`,
+                      `lockName`,
+                    ],
+                    id: vote.id,
+                    lockId: vote.lockId,
+                    lockName: vote.lockName,
+                    otherKeys: [...rootVirtualKeys, `id`, `name`],
+                    otherId: lock.id,
+                    otherName: lock.name,
+                  }
+                : { keys: [`id`, `lockId`], id: vote.id, lockId: vote.lockId },
           )
           .sort((a, b) => a.id - b.id),
       }
@@ -140,6 +154,10 @@ function observedRows(
       id: row.id as number,
       children: (row.children as Array<Context>)
         .map((child) => {
+          // Virtual-field presence on a returned source row is not this law;
+          // the lock's own id and name show which source the capture read.
+          if (form === `capturedRow`)
+            return { id: child.id as number, name: child.name as string }
           if (form !== `joinedImplicit`) {
             return {
               keys: Object.keys(child).sort(),
@@ -178,8 +196,10 @@ function expectRowsFollowModel(
   alias: ChildAlias,
   checkpoint: string,
 ) {
-  expect(observedRows(live, form, alias), checkpoint).toEqual(
-    modelRows(modelLocks, modelVotes, form, alias),
+  oracleAssertion(`captured source rows at ${checkpoint}`, () =>
+    expect(observedRows(live, form, alias), checkpoint).toEqual(
+      modelRows(modelLocks, modelVotes, form, alias),
+    ),
   )
 }
 
@@ -208,6 +228,7 @@ function buildQuery(
           .where((context: Context) => correlated(voteAt(context, alias)))
 
       const children = (() => {
+        if (form === `capturedRow`) return toArray(base().select(() => parent))
         if (form === `direct`)
           return toArray(
             base().select((context: Context) => ({
@@ -334,7 +355,7 @@ function expectedLockChildren(
 
 describe(`captured alias scope oracle`, () => {
   const capturedScopeCells = (
-    [`direct`, `queryRef`, `union`, `joinedImplicit`] as const
+    [`direct`, `capturedRow`, `queryRef`, `union`, `joinedImplicit`] as const
   ).flatMap((form) =>
     ([`lock`, `vote`] as const).flatMap((alias) =>
       ([`childFirst`, `parentFirst`] as const).flatMap((order) =>
@@ -1951,7 +1972,9 @@ describe(`lazy join demand across nested alias scopes`, () => {
         const rows = entry.live.toArray
           .map(({ anchorId, userId, name }) => ({ anchorId, userId, name }))
           .sort((a, b) => a.anchorId - b.anchorId)
-        expect(rows, `${checkpoint}: public rows`).toEqual(expectedRows)
+        oracleAssertion(`${checkpoint}: public rows`, () => {
+          expect(rows).toEqual(expectedRows)
+        })
         const newRequests = entry.users.requests.slice(entry.requestCount)
         const requestedIds = new Set<number>()
         for (const request of newRequests) {
@@ -1960,10 +1983,12 @@ describe(`lazy join demand across nested alias scopes`, () => {
             if (requestMatches(where, user)) requestedIds.add(user.id)
           }
         }
-        expect(
-          [...requestedIds].sort((a, b) => a - b),
-          `${checkpoint}: provider work for ${entry.users.collection.id}`,
-        ).toEqual(newlyDemanded)
+        oracleAssertion(`${checkpoint}: provider work`, () => {
+          expect(
+            [...requestedIds].sort((a, b) => a - b),
+            entry.users.collection.id,
+          ).toEqual(newlyDemanded)
+        })
         entry.requestCount = entry.users.requests.length
       }
     }
@@ -2008,6 +2033,7 @@ describe(`lazy join demand across nested alias scopes`, () => {
       `src/indexes/basic-index.ts`,
       `src/query/builder/index.ts`,
       `src/query/builder/query-ir.ts#getQueryIR`,
+      `src/query/ir.ts#followRef`,
       `src/query/ir-stable-identity.ts#getQueryIdentity`,
       `src/query/live-query-collection.ts#createLiveQueryCollection`,
       `src/query/optimizer.ts#optimizeQuery`,
@@ -2422,8 +2448,10 @@ describe(`nested source placement preserves captured outer rows`, () => {
             capture,
           )
           for (const entry of cases) {
-            expect(observe(entry.live), `${entry.alias} at ${cut}`).toEqual(
-              expected,
+            oracleAssertion(`nested source rows at ${cut}`, () =>
+              expect(observe(entry.live), `${entry.alias} at ${cut}`).toEqual(
+                expected,
+              ),
             )
           }
           if (mode === `onDemand`) {
@@ -2747,7 +2775,12 @@ describe(`outer joins preserve absent source bindings under shadowing`, () => {
 
     await withHistoryCleanup(
       async () => {
-        for (const entry of cases) await entry.live.preload()
+        // RIGHT/FULL absence is a legal outcome, not a compilation failure.
+        // Observe rejection at the public preload cut, before reading rows.
+        for (const entry of cases)
+          await oracleAssertion(`outer join preload`, () =>
+            expect(entry.live.preload()).resolves.toBeUndefined(),
+          )
         const check = (cut: string) => {
           const expected = model(
             parentRows,
@@ -2757,10 +2790,12 @@ describe(`outer joins preserve absent source bindings under shadowing`, () => {
             correlationSide,
           )
           for (const entry of cases) {
-            expect(
-              observe(entry.live),
-              `${entry.sourceForm}, ${entry.alias} at ${cut}`,
-            ).toEqual(expected)
+            oracleAssertion(`outer join rows at ${cut}`, () =>
+              expect(
+                observe(entry.live),
+                `${entry.sourceForm}, ${entry.alias} at ${cut}`,
+              ).toEqual(expected),
+            )
             if (mode === `onDemand`) {
               expect(entry.mains.requests.length).toBeGreaterThan(0)
               expect(entry.anchors.requests.length).toBeGreaterThan(0)
@@ -2852,6 +2887,281 @@ describe(`outer joins preserve absent source bindings under shadowing`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+/**
+ * A named source union declares its aliases in the child's scope. When a
+ * RIGHT or FULL join retains an anchor without a union row, or matches a row
+ * contributed by only the other branch, the local alias stays absent. A
+ * separately bound capture of a same-named ancestor still reads its marker.
+ */
+const sourceUnionOuterKinds = [`right`, `full`] as const
+const sourceUnionOuterModes = [`eager`, `onDemand`] as const
+const sourceUnionAbsences = [`unmatched anchor`, `inactive branch`] as const
+const sourceUnionReceivers = [`Collection`, `QueryRef`] as const
+type SourceUnionOuterHistory = {
+  kind: (typeof sourceUnionOuterKinds)[number]
+  mode: (typeof sourceUnionOuterModes)[number]
+  absence: (typeof sourceUnionAbsences)[number]
+  receiver: (typeof sourceUnionReceivers)[number]
+  shadow: boolean
+  id: number
+}
+const sourceUnionOuterState = ({
+  kind,
+  absence,
+  receiver,
+  shadow,
+}: Pick<SourceUnionOuterHistory, `kind` | `shadow` | `absence` | `receiver`>) =>
+  `${kind} with a ${shadow ? `shadowed` : `renamed`} alias and ${absence} from ${receiver}`
+const sourceUnionOuterShapes = sourceUnionOuterKinds.flatMap((kind) =>
+  sourceUnionAbsences.flatMap((absence) =>
+    sourceUnionReceivers.flatMap((receiver) =>
+      [true, false].map((shadow) => ({ kind, absence, receiver, shadow })),
+    ),
+  ),
+)
+const sourceUnionOuterStates = sourceUnionOuterShapes.map(sourceUnionOuterState)
+const requiredSourceUnionOuter = new WeakMap<SourceUnionOuterHistory, string>()
+const sourceUnionOuterLaw = `A correlated outer join after a source-form union keeps its absent local source distinct from a captured ancestor.`
+
+oracleProperty({
+  id: `includes-alias-shadowing.source-union-outer-join-absence`,
+  law: {
+    statement: sourceUnionOuterLaw,
+    authority: `Live-query ARCHITECTURE.md, Identity and normative law 1, and the source-level unionAll and outer join contracts in docs/guides/live-queries.md.`,
+    limits: `One inline include over a two-branch source-form union followed by one RIGHT or FULL join. The joined source supplies the parent correlation. Checks anchors with and without a matching union row, including the inactive namespace on direct Collection and computed QueryRef peer branches, over two controlled parents with eager and on-demand sources after preload and two local source writes.`,
+  },
+  owns: [
+    `src/query/compiler/index.ts#processFromClause`,
+    `src/query/compiler/joins.ts#processJoins`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      kind: fc.constantFrom(...sourceUnionOuterKinds),
+      mode: fc.constantFrom(...sourceUnionOuterModes),
+      absence: fc.constantFrom(...sourceUnionAbsences),
+      receiver: fc.constantFrom(...sourceUnionReceivers),
+      shadow: fc.boolean(),
+      id: fc.integer({ min: 1, max: 100 }),
+    }),
+    runs: 20,
+    fixedSeeds: [2326],
+    states: sourceUnionOuterStates,
+    constructed: sourceUnionOuterShapes.flatMap((shape) =>
+      Array.from({ length: 5 }, (_, index) => {
+        const state = sourceUnionOuterState(shape)
+        return {
+          name: `${state}/${index}`,
+          enters: [state],
+          build(sample: SourceUnionOuterHistory) {
+            const mode =
+              sourceUnionOuterModes[index % sourceUnionOuterModes.length]!
+            const history = { ...sample, ...shape, mode }
+            requiredSourceUnionOuter.set(history, state)
+            return history
+          },
+        }
+      }),
+    ),
+  },
+  resolve(history) {
+    const { absence, id } = history
+    return {
+      ...history,
+      requiredState: requiredSourceUnionOuter.get(history),
+      parents: [
+        { id, marker: `first ancestor` },
+        { id: id + 1, marker: `second ancestor` },
+      ],
+      local: { id: id + 2, marker: `local` },
+      other: {
+        id: id + (absence === `inactive branch` ? 3 : 5),
+        marker: `other branch`,
+      },
+      anchors: [
+        { id: id + 2, owner: id },
+        { id: id + 3, owner: id },
+        { id: id + 4, owner: id + 1 },
+      ],
+    }
+  },
+  model({ parents, local, other, anchors }) {
+    // Only rows retained by anchors belong to a parent. A source contributes
+    // a marker only when one of its own rows matches the anchor. The captured
+    // marker belongs to the anchor's parent in every case.
+    const rows = (localMarker: string | null) =>
+      parents
+        .flatMap((parent) =>
+          anchors
+            .filter(({ owner }) => owner === parent.id)
+            .map((anchor) => ({
+              parent: parent.id,
+              anchor: anchor.id,
+              local: anchor.id === local.id ? localMarker : null,
+              peer: anchor.id === other.id ? other.marker : null,
+              captured: parent.marker,
+            })),
+        )
+        .sort((left, right) => left.anchor - right.anchor)
+    return {
+      preload: rows(local.marker),
+      removed: rows(null),
+      restored: rows(`restored local`),
+    }
+  },
+  async driver(plan, observe) {
+    type Local = typeof plan.local
+    type Parent = (typeof plan.parents)[number]
+    type Anchor = (typeof plan.anchors)[number]
+    const parents = createScopedSource(
+      `source-union-parent`,
+      plan.parents,
+      `eager`,
+    )
+    const local = createScopedSource(
+      `source-union-local`,
+      [plan.local],
+      plan.mode,
+    )
+    const other = createScopedSource(
+      `source-union-other`,
+      [plan.other],
+      plan.mode,
+    )
+    const anchors = createScopedSource(
+      `source-union-anchor`,
+      plan.anchors,
+      plan.mode,
+    )
+    const parentAlias = plan.shadow ? `slot` : `ancestor`
+    const cleanups: Array<() => Promise<void>> = []
+    await withHistoryCleanup(
+      async () => {
+        let reached = false
+        // A computed projection makes the peer a real QueryRef receiver
+        // while preserving the model's integer IDs and row markers.
+        const peerInput =
+          plan.receiver === `QueryRef`
+            ? new Query()
+                .from({ rawPeer: other.collection })
+                .select(({ rawPeer }) => ({
+                  id: add(rawPeer.id, 0),
+                  marker: rawPeer.marker,
+                }))
+            : other.collection
+        const construct = () =>
+          createLiveQueryCollection({
+            query: new Query()
+              .from({ [parentAlias]: parents.collection })
+              .select((context: Context) => {
+                const parent = context[parentAlias] as Parent
+                const child = new Query()
+                  .unionAll({ slot: local.collection, other: peerInput })
+                  .join(
+                    { anchor: anchors.collection },
+                    ({ slot, other: peer, anchor }: Context) =>
+                      eq(
+                        coalesce((slot as Local).id, (peer as Local).id),
+                        (anchor as Anchor).id,
+                      ),
+                    plan.kind,
+                  )
+                  .where(({ anchor }: Context) =>
+                    eq((anchor as Anchor).owner, parent.id),
+                  )
+                  .select(({ slot, other: peer, anchor }: Context) => ({
+                    anchor: (anchor as Anchor).id,
+                    local: coalesce((slot as Local).marker, null),
+                    peer: coalesce((peer as Local).marker, null),
+                    captured: parent.marker,
+                  }))
+                return { id: parent.id, rows: toArray(child) }
+              }),
+          })
+        let live: ReturnType<typeof construct>
+        try {
+          live = construct()
+          cleanups.push(() => live.cleanup())
+          await live.preload()
+        } catch (error) {
+          observe(
+            `preload outcome`,
+            error instanceof Error ? error.message : error,
+          )
+          return
+        }
+        observe(`preload outcome`, `ready`)
+        const record = (checkpoint: string) => {
+          const rows = live.toArray
+            .flatMap(({ id, rows: included }) =>
+              included.map(({ anchor, local: marker, peer, captured }) => ({
+                parent: id,
+                anchor,
+                local: marker,
+                peer,
+                captured,
+              })),
+            )
+            .sort((left, right) => left.anchor - right.anchor)
+          if (
+            !reached &&
+            rows.some(
+              ({ anchor, peer }) =>
+                anchor === plan.anchors[1]!.id &&
+                (peer === plan.other.marker) ===
+                  (plan.absence === `inactive branch`),
+            )
+          ) {
+            reached = true
+            observe(`reach`, sourceUnionOuterState(plan))
+          }
+          observe(checkpoint, rows)
+        }
+        record(`preload`)
+        local.remove(plan.local.id)
+        await flushPromises()
+        record(`removed`)
+        local.put({ ...plan.local, marker: `restored local` })
+        await flushPromises()
+        record(`restored`)
+      },
+      () => [
+        ...cleanups,
+        ...[parents, local, other, anchors].map(
+          ({ collection }) =>
+            () =>
+              collection.cleanup(),
+        ),
+      ],
+    )
+  },
+  check(plan, trace, expected) {
+    const seen = (checkpoint: string) =>
+      trace.find((observation) => observation.checkpoint === checkpoint)?.value
+    for (const [checkpoint, wanted] of [
+      [`preload outcome`, `ready`],
+      ...Object.entries(expected),
+      [`reach`, plan.requiredState ?? sourceUnionOuterState(plan)],
+    ] as const) {
+      const actual = seen(checkpoint)
+      if (JSON.stringify(actual) !== JSON.stringify(wanted))
+        return violation(
+          checkpoint,
+          `The include lost a joined row or an absent local source borrowed a captured ancestor value.`,
+          sourceUnionOuterLaw,
+          { expected: wanted, actual },
+        )
+    }
+    return pass
+  },
+  calibrations: sourceUnionOuterStates.map((state) => ({
+    name: `${state} rejects missing constructed reach`,
+    law: sourceUnionOuterLaw,
+    history: { constructed: `${state}/0` },
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
 })
 
 /**
@@ -3061,10 +3371,12 @@ describe(`chained joins keep an absent local source absent`, () => {
               .sort(
                 (a, b) => a.parentId - b.parentId || a.commentId - b.commentId,
               )
-            expect(
-              actual,
-              `${entry.alias}, ${entry.routeCause} at ${cut}`,
-            ).toEqual(expected)
+            oracleAssertion(`chained join rows at ${cut}`, () =>
+              expect(
+                actual,
+                `${entry.alias}, ${entry.routeCause} at ${cut}`,
+              ).toEqual(expected),
+            )
           }
         }
         check(`initial publication`)
@@ -3312,6 +3624,7 @@ describe(`joined QueryRef lazy targets retain lexical source identity`, () => {
       `src/indexes/basic-index.ts`,
       `src/query/builder/index.ts`,
       `src/query/builder/query-ir.ts#getQueryIR`,
+      `src/query/compiler/lazy-targets.ts#getLazyLoadTargets`,
       `src/query/ir-stable-identity.ts#getQueryIdentity`,
       `src/query/live-query-collection.ts#createLiveQueryCollection`,
       `src/query/optimizer.ts#optimizeQuery`,
@@ -3730,7 +4043,6 @@ describe(`captured ancestor join operands retain their bindings`, () => {
     (mode) => ({ mode }),
   )
 
-  // The former test body, unchanged.
   async function judgeCapturedJoinOperands({
     mode,
   }: (typeof capturedJoinOperandsCells)[number]): Promise<void> {
@@ -3771,45 +4083,53 @@ describe(`captured ancestor join operands retain their bindings`, () => {
           targets.collection.createIndex((row) => row.id, {
             indexType: BasicIndex,
           })
-          const live = createLiveQueryCollection({
-            query: new Query()
-              .from({ issue: parents.collection })
-              .select(({ issue: ancestor }) => ({
-                id: ancestor.id,
-                rows: toArray(
-                  new Query()
-                    .from({ child: children.collection })
-                    .innerJoin(
-                      { [alias]: targets.collection },
-                      (context: Context) => {
-                        const child = context.child as Child
-                        const target = context[alias] as Target
-                        const mainKey =
-                          ancestorSide === `main`
-                            ? add(child.base, ancestor.offset)
-                            : ancestorSide === `soleMain`
-                              ? ancestor.offset
-                              : child.base
-                        const joinedKey =
-                          ancestorSide === `joined`
-                            ? add(target.id, ancestor.offset)
-                            : target.id
-                        return order === `childFirst`
-                          ? eq(mainKey, joinedKey)
-                          : eq(joinedKey, mainKey)
-                      },
-                    )
-                    .where((context: Context) =>
-                      eq((context.child as Child).parentId, ancestor.id),
-                    )
-                    .select((context: Context) => ({
-                      parentId: ancestor.id,
-                      childId: (context.child as Child).id,
-                      targetId: (context[alias] as Target).id,
-                    })),
-                ),
-              })),
-          })
+          const construct = () =>
+            createLiveQueryCollection({
+              query: new Query()
+                .from({ issue: parents.collection })
+                .select(({ issue: ancestor }) => ({
+                  id: ancestor.id,
+                  rows: toArray(
+                    new Query()
+                      .from({ child: children.collection })
+                      .innerJoin(
+                        { [alias]: targets.collection },
+                        (context: Context) => {
+                          const child = context.child as Child
+                          const target = context[alias] as Target
+                          const mainKey =
+                            ancestorSide === `main`
+                              ? add(child.base, ancestor.offset)
+                              : ancestorSide === `soleMain`
+                                ? ancestor.offset
+                                : child.base
+                          const joinedKey =
+                            ancestorSide === `joined`
+                              ? add(target.id, ancestor.offset)
+                              : target.id
+                          return order === `childFirst`
+                            ? eq(mainKey, joinedKey)
+                            : eq(joinedKey, mainKey)
+                        },
+                      )
+                      .where((context: Context) =>
+                        eq((context.child as Child).parentId, ancestor.id),
+                      )
+                      .select((context: Context) => ({
+                        parentId: ancestor.id,
+                        childId: (context.child as Child).id,
+                        targetId: (context[alias] as Target).id,
+                      })),
+                  ),
+                })),
+            })
+          let live: ReturnType<typeof construct> | undefined
+          let constructionFailure: { error: unknown } | undefined
+          try {
+            live = construct()
+          } catch (error) {
+            constructionFailure = { error }
+          }
           return {
             alias,
             order,
@@ -3818,12 +4138,13 @@ describe(`captured ancestor join operands retain their bindings`, () => {
             children,
             targets,
             live,
+            constructionFailure,
           }
         }),
       ),
     )
 
-    const observe = (live: (typeof cases)[number][`live`]) =>
+    const observe = (live: NonNullable<(typeof cases)[number][`live`]>) =>
       live.toArray
         .map(({ id, rows }) => ({
           id,
@@ -3839,14 +4160,32 @@ describe(`captured ancestor join operands retain their bindings`, () => {
 
     await withHistoryCleanup(
       async () => {
-        for (const entry of cases) await entry.live.preload()
+        // These are valid lexical ancestor operands. Rejection is a result of
+        // the receiving path, not evidence that the oracle failed to start.
+        // Preserve the original error beside the public-row comparisons.
+        for (const entry of cases) {
+          oracleAssertion(`valid captured join construction`, () =>
+            expect(entry.constructionFailure).toBeUndefined(),
+          )
+          let acquisitionFailure: { error: unknown } | undefined
+          try {
+            await entry.live!.preload()
+          } catch (error) {
+            acquisitionFailure = { error }
+          }
+          oracleAssertion(`valid captured join initial publication`, () =>
+            expect(acquisitionFailure).toBeUndefined(),
+          )
+        }
         const check = (cut: string) => {
           for (const entry of cases) {
-            expect(
-              observe(entry.live),
-              `${entry.alias}, ${entry.order}, ${entry.ancestorSide} at ${cut}`,
-            ).toEqual(
-              model(parentRows, childRows, targetRows, entry.ancestorSide),
+            oracleAssertion(`captured join rows at ${cut}`, () =>
+              expect(
+                observe(entry.live!),
+                `${entry.alias}, ${entry.order}, ${entry.ancestorSide} at ${cut}`,
+              ).toEqual(
+                model(parentRows, childRows, targetRows, entry.ancestorSide),
+              ),
             )
           }
         }
@@ -3880,7 +4219,7 @@ describe(`captured ancestor join operands retain their bindings`, () => {
       },
       () =>
         cases.flatMap((entry) => [
-          () => entry.live.cleanup(),
+          () => entry.live?.cleanup(),
           () => entry.parents.collection.cleanup(),
           () => entry.children.collection.cleanup(),
           () => entry.targets.collection.cleanup(),
@@ -4113,144 +4452,202 @@ describe(`grouped includes keep valid ancestor references`, () => {
  * stream. Capturing that sibling's ref inside the QueryRef's join condition
  * must reject before preload can accept public rows. The independent scope
  * model calls the sibling unavailable even when its alias matches the
- * QueryRef's local alias. The finite grammar crosses root or include
- * placement, matching or renamed alias, and eager or on-demand sources. The
+ * QueryRef's local alias. The grammar crosses root or include placement,
+ * matching or renamed alias, and eager or on-demand sources. The
  * neighboring control below puts a real ancestor in the same nested join and
  * compares its public rows with plain relational recomputation.
  */
 describe(`joined subqueries reject captured sibling sources`, () => {
   type Row = { id: number }
-
-  const expectedAncestorRows = (
-    parentRows: ReadonlyArray<{ id: number }>,
-    mainRows: ReadonlyArray<{ id: number }>,
-    innerRows: ReadonlyArray<{ id: number }>,
-    probeRows: ReadonlyArray<{ id: number }>,
-  ) =>
-    parentRows.map((parent) => ({
-      id: parent.id,
-      rows: mainRows.flatMap((main) =>
-        innerRows
-          .filter(
-            (inner) =>
-              main.id === inner.id &&
-              main.id === parent.id &&
-              probeRows.some((probe) => probe.id === parent.id),
-          )
-          .map((inner) => ({
-            localId: main.id,
-            joinedId: inner.id,
-            ancestorId: parent.id,
-          })),
-      ),
-    }))
-
-  const joinedSubqueryAncestorCells = ([`eager`, `onDemand`] as const).flatMap(
-    (mode) => ([`issue`, `inner`] as const).map((alias) => ({ mode, alias })),
+  const placements = [`root`, `include`] as const
+  const modes = [`eager`, `onDemand`] as const
+  const aliases = [`local`, `inner`] as const
+  type SiblingCapture = {
+    placement: (typeof placements)[number]
+    mode: (typeof modes)[number]
+    alias: (typeof aliases)[number]
+    id: number
+  }
+  const states = [`root sibling capture`, `include sibling capture`] as const
+  const stateFor = (placement: (typeof placements)[number]) =>
+    placement === `root` ? states[0] : states[1]
+  const siblingCapture = fc.record({
+    placement: fc.constantFrom(...placements),
+    mode: fc.constantFrom(...modes),
+    alias: fc.constantFrom(...aliases),
+    id: fc.integer({ min: 1, max: 100 }),
+  })
+  const siblingShapes = placements.flatMap((placement) =>
+    modes.flatMap((mode) =>
+      aliases.map((alias) => ({ placement, mode, alias })),
+    ),
   )
 
-  // The former test body, unchanged.
-  async function judgeJoinedSubqueryAncestor({
+  const scopeLaw = `A joined QueryRef rejects a captured sibling before accepting public rows.`
+
+  oracleProperty({
+    id: `includes-alias-shadowing.joined-subquery-sibling`,
+    law: {
+      statement: scopeLaw,
+      authority: `Live-query ARCHITECTURE.md, Identity and normative law 1.`,
+      limits: `A joined QueryRef with one captured sibling operand, built at the Collection root or inside one inline include.`,
+    },
+    owns: [
+      `src/query/compiler/index.ts#compileCollectionQuery`,
+      `src/query/compiler/index.ts#compileQueryInternal`,
+    ],
+    histories: {
+      arbitrary: siblingCapture,
+      runs: 20,
+      fixedSeeds: [2326],
+      states: [...states],
+      constructed: siblingShapes.map((shape) => ({
+        name: `${shape.placement} ${shape.mode} ${shape.alias} sibling capture`,
+        enters: [stateFor(shape.placement)],
+        build: (history: SiblingCapture) => ({ ...history, ...shape }),
+      })),
+    },
+    resolve: (history) => history,
+    // The joined QueryRef's local source and the captured sibling are
+    // different declarations for every spelling and source mode.
+    model: () => ({ scopeRejection: true, acceptedRows: false }),
+    async driver({ placement, mode, alias, id }, observe) {
+      const rows = [{ id }]
+      const main = createScopedSource(`sibling-main`, rows, mode)
+      const inner = createScopedSource(`sibling-inner`, rows, mode)
+      const probe = createScopedSource(`sibling-probe`, rows, mode)
+      const parent = createScopedSource(`sibling-parent`, rows, mode)
+      const sources = [main, inner, probe, parent]
+      const cleanups: Array<() => Promise<void>> = []
+
+      await withHistoryCleanup(
+        async () => {
+          let scopeRejection = false
+          const publication = { acceptedRows: false }
+          let readSize: (() => number) | undefined
+          try {
+            let siblingRef!: number
+            const base = new Query()
+              .from({ local: main.collection })
+              .where((context: Context) => {
+                const local = context.local as Row
+                siblingRef = local.id
+                return eq(local.id, id)
+              })
+            const joined = new Query()
+              .from({ [alias]: inner.collection })
+              .innerJoin({ probe: probe.collection }, ({ probe: row }) => {
+                observe(`reach`, stateFor(placement))
+                return eq(siblingRef, row.id)
+              })
+              .select((context: Context) => ({
+                id: (context[alias] as Row).id,
+              }))
+            const child = base
+              .innerJoin({ nested: joined }, ({ local, nested }) =>
+                eq(local.id, nested.id),
+              )
+              .select(({ local, nested }) => ({
+                localId: local.id,
+                joinedId: nested.id,
+              }))
+            const live =
+              placement === `root`
+                ? createLiveQueryCollection({ query: child })
+                : createLiveQueryCollection({
+                    query: new Query()
+                      .from({ parent: parent.collection })
+                      .select(({ parent: row }) => ({
+                        id: row.id,
+                        rows: toArray(
+                          child.where(({ local }) => eq(local.id, row.id)),
+                        ),
+                      })),
+                  })
+            cleanups.push(() => live.cleanup())
+            readSize = () => live.size
+            live.onFirstReady(() => {
+              publication.acceptedRows = live.size > 0
+            })
+            await live.preload()
+          } catch (error) {
+            if (!(error instanceof QueryCompilationError)) throw error
+            scopeRejection = /out of scope/.test(error.message)
+          }
+          observe(`scope admission`, {
+            scopeRejection,
+            acceptedRows: publication.acceptedRows || (readSize?.() ?? 0) > 0,
+          })
+        },
+        () => [
+          ...cleanups,
+          ...sources.map(
+            ({ collection }) =>
+              () =>
+                collection.cleanup(),
+          ),
+        ],
+      )
+    },
+    check(history, trace, expected) {
+      const actual = trace.find(
+        ({ checkpoint }) => checkpoint === `scope admission`,
+      )?.value
+      return trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === stateFor(history.placement),
+      ) && JSON.stringify(actual) === JSON.stringify(expected)
+        ? pass
+        : violation(
+            `scope admission`,
+            `The sibling operand must be rejected before accepting rows`,
+            scopeLaw,
+            { actual, expected },
+          )
+    },
+    calibrations: placements.map((placement) => ({
+      name: `rejects missing ${placement} sibling capture`,
+      law: scopeLaw,
+      history: { constructed: `${placement} eager local sibling capture` },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+  })
+
+  /**
+   * A joined QueryRef receives actual ancestor route context. Source identity,
+   * rather than the inner alias spelling, decides each captured reference.
+   *
+   * The grammar varies source mode, shadowing, IDs, relation width and an absent
+   * probe. The four original two-parent cases remain fixed histories. Removing
+   * a probe and restoring it tests the same accepted capture after publication.
+   */
+  const ancestorAliases = [`issue`, `inner`] as const
+  type AncestorCapture = {
+    mode: (typeof modes)[number]
+    alias: (typeof ancestorAliases)[number]
+    id: number
+    width: number
+    omitLastProbe: boolean
+  }
+  const ancestorShapes = modes.flatMap((mode) =>
+    ancestorAliases.map((alias) => ({ mode, alias })),
+  )
+  const ancestorState = ({
     mode,
     alias,
-  }: (typeof joinedSubqueryAncestorCells)[number]): Promise<void> {
-    const parentRows = [{ id: 1 }, { id: 2 }]
-    const mainRows = [{ id: 1 }, { id: 2 }]
-    const innerRows = [{ id: 1 }, { id: 2 }]
-    const probeRows = [{ id: 1 }, { id: 2 }]
-    const expected = expectedAncestorRows(
-      parentRows,
-      mainRows,
-      innerRows,
-      probeRows,
-    )
-    const parent = createScopedSource(
-      `sibling-control-parent-${mode}-${alias}`,
-      parentRows,
-      `eager`,
-    )
-    const main = createScopedSource(
-      `sibling-control-main-${mode}-${alias}`,
-      mainRows,
-      mode,
-    )
-    const inner = createScopedSource(
-      `sibling-control-inner-${mode}-${alias}`,
-      innerRows,
-      mode,
-    )
-    const probe = createScopedSource(
-      `sibling-control-probe-${mode}-${alias}`,
-      probeRows,
-      mode,
-    )
-    const live = createLiveQueryCollection({
-      query: new Query()
-        .from({ issue: parent.collection })
-        .select(({ issue: ancestor }) => {
-          const joinedQuery = new Query()
-            .from({ [alias]: inner.collection })
-            .where((context: Context) =>
-              eq((context[alias] as Row).id, ancestor.id),
-            )
-            .innerJoin({ probe: probe.collection }, ({ probe: row }) =>
-              eq(ancestor.id, row.id),
-            )
-            .select((context: Context) => ({
-              id: (context[alias] as Row).id,
-              ancestorId: ancestor.id,
-            }))
-          return {
-            id: ancestor.id,
-            rows: toArray(
-              new Query()
-                .from({ local: main.collection })
-                .innerJoin({ nested: joinedQuery }, ({ local: row, nested }) =>
-                  eq(row.id, nested.id),
-                )
-                .where(({ local: row }) => eq(row.id, ancestor.id))
-                .select(({ local: row, nested }) => ({
-                  localId: row.id,
-                  joinedId: nested.id,
-                  ancestorId: nested.ancestorId,
-                })),
-            ),
-          }
-        }),
-    })
-
-    await withHistoryCleanup(
-      async () => {
-        await live.preload()
-        expect(
-          live.toArray.map(({ id, rows }) => ({
-            id,
-            rows: rows.map(({ localId, joinedId, ancestorId }) => ({
-              localId,
-              joinedId,
-              ancestorId,
-            })),
-          })),
-        ).toEqual(expected)
-      },
-      () => [
-        () => live.cleanup(),
-        () => parent.collection.cleanup(),
-        () => main.collection.cleanup(),
-        () => inner.collection.cleanup(),
-        () => probe.collection.cleanup(),
-      ],
-    )
-  }
-
+  }: Pick<AncestorCapture, `mode` | `alias`>) =>
+    `${mode} ${alias === `issue` ? `shadowed` : `renamed`} ancestor capture`
+  const ancestorStates = ancestorShapes.map(ancestorState)
+  const requiredAncestorState = new WeakMap<AncestorCapture, string>()
   const joinedSubqueryAncestorLaw = `A joined subquery may capture an actual ancestor, whatever its inner alias.`
 
   oracleProperty({
     id: `includes-alias-shadowing.joined-subquery-ancestor`,
     law: {
       statement: joinedSubqueryAncestorLaw,
-      authority: `The Identity section and normative law 1 (alpha-renaming) of packages/db/src/query/live/ARCHITECTURE.md: aliases are lexical names, a captured reference keeps its binding when a nested query shadows its alias, and source identity is preserved through plan rewrites, as stated at the start of this owner.`,
-      limits: `The enumerated cells of this fixture over controlled source Collections, as stated beside it; no other query shape or provider timing.`,
+      authority: `Live-query ARCHITECTURE.md, Identity and normative law 1: a joined QueryRef may read actual ancestor route context, and captured references retain their lexical binding under shadowing.`,
+      limits: `One inline include with an INNER-joined QueryRef whose filter, nested join and projection read the actual ancestor. Controlled eager and on-demand sources, two to four integer-keyed parents, and settled preload and probe remove/restore cuts. No arbitrary expression tree, nested include depth or asynchronous provider scheduling.`,
     },
     owns: [
       `src/collection/change-events.ts#createFilterFunctionFromExpression`,
@@ -4259,18 +4656,217 @@ describe(`joined subqueries reject captured sibling sources`, () => {
       `src/query/builder/index.ts`,
       `src/query/builder/query-ir.ts#getQueryIR`,
       `src/query/ir-stable-identity.ts#getQueryIdentity`,
+      `src/query/compiler/index.ts#compileCollectionQuery`,
+      `src/query/compiler/index.ts#compileQueryInternal`,
+      `src/query/compiler/joins.ts#processJoins`,
+      `src/query/compiler/joins.ts#processSource`,
       `src/query/live-query-collection.ts#createLiveQueryCollection`,
       `src/query/optimizer.ts#optimizeQuery`,
     ],
-    histories: joinedSubqueryAncestorCells,
-    label: ({ mode, alias }) =>
-      `${mode} joined subquery may capture an actual ancestor with inner alias ${alias}`,
-    resolve: (cell) => ({ ...cell }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(joinedSubqueryAncestorLaw, plan, observe, () =>
-        judgeJoinedSubqueryAncestor(plan),
+    histories: {
+      arbitrary: fc.record({
+        mode: fc.constantFrom(...modes),
+        alias: fc.constantFrom(...ancestorAliases),
+        id: fc.integer({ min: -100, max: 100 }),
+        width: fc.integer({ min: 2, max: 4 }),
+        omitLastProbe: fc.boolean(),
+      }),
+      runs: 20,
+      fixedSeeds: [2326],
+      states: ancestorStates,
+      fixed: ancestorShapes.map(({ mode, alias }) => ({
+        name: `${mode} joined subquery may capture an actual ancestor with inner alias ${alias}`,
+        history: { mode, alias, id: 1, width: 2, omitLastProbe: false },
+      })),
+      constructed: ancestorShapes.flatMap((shape) =>
+        Array.from({ length: 5 }, (_, index) => ({
+          name: `${ancestorState(shape)}/${index}`,
+          enters: [ancestorState(shape)],
+          build(sample: AncestorCapture) {
+            const history = { ...sample, ...shape }
+            requiredAncestorState.set(history, ancestorState(shape))
+            return history
+          },
+        })),
       ),
-    check: forwardAssertionJudgment,
+    },
+    resolve(history) {
+      const parentRows = Array.from({ length: history.width }, (_, index) => ({
+        id: history.id + index,
+      }))
+      return {
+        ...history,
+        parentRows,
+        mainRows: [...parentRows, { id: history.id + history.width }],
+        innerRows: [...parentRows, { id: history.id + history.width + 1 }],
+        probeRows: parentRows.slice(0, history.omitLastProbe ? -1 : undefined),
+        requiredState: requiredAncestorState.get(history),
+      }
+    },
+    model({ parentRows, mainRows, innerRows, probeRows, id }) {
+      // A parent owns a joined row exactly when the main, inner and probe
+      // relations all contain its ID. Alias text and compiler validation do
+      // not participate in this ordinary relational recomputation.
+      const rows = (probes: ReadonlyArray<Row>) =>
+        parentRows.map((parent) => ({
+          id: parent.id,
+          rows: mainRows.flatMap((main) =>
+            innerRows
+              .filter(
+                (inner) =>
+                  main.id === inner.id &&
+                  main.id === parent.id &&
+                  probes.some((probe) => probe.id === parent.id),
+              )
+              .map((inner) => ({
+                localId: main.id,
+                joinedId: inner.id,
+                ancestorId: parent.id,
+              })),
+          ),
+        }))
+      return {
+        preload: rows(probeRows),
+        probeRemoved: rows(probeRows.filter((probe) => probe.id !== id)),
+        probeRestored: rows(probeRows),
+      }
+    },
+    async driver(plan, observe) {
+      const { mode, alias } = plan
+      // Source fixture creation stays outside the admission observation. A
+      // broken fixture or cleanup is a harness error, not a scope verdict.
+      const parent = createScopedSource(
+        `ancestor-parent`,
+        plan.parentRows,
+        `eager`,
+      )
+      const main = createScopedSource(`ancestor-main`, plan.mainRows, mode)
+      const inner = createScopedSource(`ancestor-inner`, plan.innerRows, mode)
+      const probe = createScopedSource(`ancestor-probe`, plan.probeRows, mode)
+      const cleanups: Array<() => Promise<void>> = []
+      const capture = { authored: false }
+      await withHistoryCleanup(
+        async () => {
+          const construct = () =>
+            createLiveQueryCollection({
+              query: new Query()
+                .from({ issue: parent.collection })
+                .select(({ issue: ancestor }) => {
+                  const joinedQuery = new Query()
+                    .from({ [alias]: inner.collection })
+                    .where((context: Context) =>
+                      eq((context[alias] as Row).id, ancestor.id),
+                    )
+                    .innerJoin({ probe: probe.collection }, ({ probe: row }) =>
+                      eq(ancestor.id, row.id),
+                    )
+                    .select((context: Context) => ({
+                      id: (context[alias] as Row).id,
+                      ancestorId: ancestor.id,
+                    }))
+                  capture.authored = true
+                  return {
+                    id: ancestor.id,
+                    rows: toArray(
+                      new Query()
+                        .from({ local: main.collection })
+                        .innerJoin(
+                          { nested: joinedQuery },
+                          ({ local: row, nested }) => eq(row.id, nested.id),
+                        )
+                        .where(({ local: row }) => eq(row.id, ancestor.id))
+                        .select(({ local: row, nested }) => ({
+                          localId: row.id,
+                          joinedId: nested.id,
+                          ancestorId: nested.ancestorId,
+                        })),
+                    ),
+                  }
+                }),
+            })
+          let live: ReturnType<typeof construct>
+          // Construction and preload are public admission paths. Rejecting
+          // this legal capture violates the law before any row comparison.
+          try {
+            live = construct()
+            cleanups.push(() => live.cleanup())
+            await live.preload()
+          } catch (error) {
+            observe(`ancestor admission`, {
+              outcome: `rejected`,
+              error: error instanceof Error ? error.message : String(error),
+            })
+            return
+          }
+          observe(`ancestor admission`, { outcome: `ready` })
+          const read = () =>
+            live.toArray
+              .map(({ id, rows }) => ({
+                id,
+                rows: rows
+                  .map(({ localId, joinedId, ancestorId }) => ({
+                    localId,
+                    joinedId,
+                    ancestorId,
+                  }))
+                  .sort((left, right) => left.localId - right.localId),
+              }))
+              .sort((left, right) => left.id - right.id)
+          const initial = read()
+          if (capture.authored && initial.some(({ rows }) => rows.length > 0))
+            observe(`reach`, ancestorState(plan))
+          observe(`preload`, initial)
+          probe.remove(plan.id)
+          await flushPromises()
+          observe(`probeRemoved`, read())
+          probe.put({ id: plan.id })
+          await flushPromises()
+          observe(`probeRestored`, read())
+        },
+        () => [
+          ...cleanups,
+          ...[parent, main, inner, probe].map(
+            ({ collection }) =>
+              () =>
+                collection.cleanup(),
+          ),
+        ],
+      )
+    },
+    check(plan, trace, expected) {
+      for (const [checkpoint, wanted] of [
+        [`ancestor admission`, { outcome: `ready` }],
+        ...Object.entries(expected),
+        [`reach`, plan.requiredState ?? ancestorState(plan)],
+      ] as const) {
+        const actual = trace.find(
+          (entry) => entry.checkpoint === checkpoint,
+        )?.value
+        if (JSON.stringify(actual) !== JSON.stringify(wanted))
+          return violation(
+            checkpoint,
+            `A valid actual-ancestor capture was rejected or its joined rows lost their ancestor binding.`,
+            joinedSubqueryAncestorLaw,
+            { actual, expected: wanted },
+          )
+      }
+      return pass
+    },
+    calibrations: [
+      ...ancestorStates.map((state) => ({
+        name: `${state}: rejects missing generated reach`,
+        law: joinedSubqueryAncestorLaw,
+        history: { constructed: `${state}/0` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+      })),
+      {
+        name: `rejects a missing valid ancestor result`,
+        law: joinedSubqueryAncestorLaw,
+        history: { constructed: `${ancestorStates[0]}/0` },
+        corrupt: (trace) =>
+          trace.filter(({ checkpoint }) => checkpoint !== `preload`),
+      },
+    ],
   })
 })

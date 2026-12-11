@@ -26,7 +26,9 @@ import {
   mockSyncCollectionOptions,
   withOracleCleanup,
 } from '../utils.js'
+import { rejectAt } from '../oracle-assertion-adapter.js'
 import { virtualFieldNames } from './virtual-row-fields-support.js'
+import { returnsSourceRow } from './virtual-row-fields-grammar-oracle.js'
 import {
   authoredMetadataCollision,
   expectedMetadataInput,
@@ -164,23 +166,25 @@ function projectInput(
   const selected =
     shape === `functional-direct`
       ? base.fn.select((refs) => refs[alias]!)
-      : shape === `functional-spread`
-        ? base.fn.select((refs) => ({ ...refs[alias]!, ...overrides }))
-        : shape === `functional-projection`
-          ? base.fn.select((refs) => ({
-              id: refs[alias]!.id,
-              label: refs[alias]!.label,
-              optional: undefined,
-              ...overrides,
-            }))
-          : shape === `structured-spread`
-            ? base.select((refs) => ({ ...refs[alias]!, ...overrides }))
-            : base.select((refs) => ({
+      : shape === `structured-direct`
+        ? base.select((refs) => refs[alias]!)
+        : shape === `functional-spread`
+          ? base.fn.select((refs) => ({ ...refs[alias]!, ...overrides }))
+          : shape === `functional-projection`
+            ? base.fn.select((refs) => ({
                 id: refs[alias]!.id,
                 label: refs[alias]!.label,
-                hasPendingWrites: refs[alias]!.$hasPendingWrites,
+                optional: undefined,
                 ...overrides,
               }))
+            : shape === `structured-spread`
+              ? base.select((refs) => ({ ...refs[alias]!, ...overrides }))
+              : base.select((refs) => ({
+                  id: refs[alias]!.id,
+                  label: refs[alias]!.label,
+                  hasPendingWrites: refs[alias]!.$hasPendingWrites,
+                  ...overrides,
+                }))
   // Context erasure changes only TS's union of authoring forms. The production
   // query and exact runtime fields remain checked, without casting observations.
   return selected as unknown as QueryBuilder<ProjectionContext>
@@ -250,6 +254,7 @@ export async function runMetadataCallbackHistory(
     cut: CallbackInputCut
     callback: string
     input: MetadataInputSnapshot
+    exactSource?: boolean
   }> = []
   const project = (row: unknown, id: string | number) => {
     const observed = captureMetadataInput(row)
@@ -266,7 +271,25 @@ export async function runMetadataCallbackHistory(
         observed.symbols.push(...Object.getOwnPropertySymbols(selected))
       delete observed.ordinary.$selected
     }
-    captures.push({ cut, callback: enteredCallback, input: observed })
+    // A direct return, functional or structured, returns the authored source
+    // row, so any callback that receives its output receives that row itself:
+    // arguments keep their exact runtime identity (ARCHITECTURE.md, and
+    // row-identity-by-reference, 2026-12-08). Other shapes return new objects.
+    // A flat union HAVING input adds the documented $selected context, so it
+    // is a compiler object by construction and owes no authored identity.
+    const key = (row as { id?: string | number } | undefined)?.id
+    const authored =
+      key === undefined ? undefined : (first.get(key) ?? second.get(key))
+    const owesIdentity =
+      returnsSourceRow(description.shape) &&
+      authored !== undefined &&
+      !(union && enteredCallback === `having`)
+    captures.push({
+      cut,
+      callback: enteredCallback,
+      input: observed,
+      ...(owesIdentity ? { exactSource: Object.is(row, authored) } : {}),
+    })
     return { id, observed }
   }
   const makeSelectQuery = (parentId?: RefLeaf<string | number>) => {
@@ -539,7 +562,14 @@ export async function runMetadataCallbackHistory(
       (!selects ||
         !facts.some(accepts) ||
         current.some((capture) => capture.callback === `select`))
-    if (!callbacksEntered)
+    // A cut requires a callback only when it admits a positive contribution.
+    // A source exit retracts the departing row's retained output without
+    // invoking its callback (maintainer decision retained-output-retraction,
+    // 2026-12-08). The unmatched LEFT-join peer is a new joined row, so its
+    // exit still requires the callback. Every callback that does run is
+    // checked below at every cut.
+    const admitsContribution = cut !== `exit` || path === `joined-source`
+    if (admitsContribution && !callbacksEntered)
       report.violations.push({
         cut,
         kind: `callback not entered`,
@@ -557,6 +587,13 @@ export async function runMetadataCallbackHistory(
           kind,
           actual: capture.input,
           expected: permitted,
+        })
+      if (capture.exactSource === false)
+        report.violations.push({
+          cut,
+          kind: `callback input is not the authored source row`,
+          actual: capture.input,
+          expected: `the source Collection's row object`,
         })
     }
     const expected = facts.filter(accepts).map((fact) => ({
@@ -637,11 +674,31 @@ export async function runMetadataCallbackHistory(
       report.violations.push({ cut, kind, actual, expected })
     // Reach records the actual callback path and established source/output
     // boundary even when the law comparison is RED. It is not a passing count.
-    if (premise && callbacksEntered) reached(cut)
+    // A cut that admits no positive contribution owes no callback; its reach
+    // records that the cut was established and its outputs were compared.
+    if (premise && (callbacksEntered || !admitsContribution)) reached(cut)
   }
   let finish = async () => {}
   await withOracleCleanup(async () => {
-    if (live) await live.preload()
+    if (live) {
+      // Every generated query here is legal. Observe a rejected public preload
+      // as failed query completion, preserving its original diagnostic. Cleanup
+      // errors stay outside this comparison and retain their separate identity.
+      try {
+        await live.preload()
+      } catch (error) {
+        report.violations.push({
+          cut,
+          kind: `legal query preload rejected`,
+          actual: error,
+          expected: `successful initial readiness`,
+        })
+        rejectAt(
+          `${cut}: legal query completion`,
+          new MetadataCallbackOracleFailure(report),
+        )
+      }
+    }
     await check()
     cut = `held`
     const before = facts.map((fact) => expectedMetadataInput(fact, description))
@@ -752,7 +809,10 @@ export async function runMetadataCallbackHistory(
       else reached(cut)
     }
     if (report.violations.length)
-      throw new MetadataCallbackOracleFailure(report)
+      rejectAt(
+        `${cut}: callback metadata`,
+        new MetadataCallbackOracleFailure(report),
+      )
   }, [
     () => finish(),
     () => effect?.dispose(),

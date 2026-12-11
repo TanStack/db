@@ -62,6 +62,7 @@
  * observations. `checkWithCleanup` retains the primary mismatch as the cause
  * when Collection cleanup also fails and attempts every cleanup.
  */
+import { fc } from '@fast-check/vitest'
 import { afterAll, describe, expect, vi } from 'vitest'
 import {
   Query,
@@ -73,18 +74,26 @@ import {
   toArray,
 } from '../../src/query/index.js'
 import { createCollection } from '../../src/collection/index.js'
+import { localOnlyCollectionOptions } from '../../src/local-only.js'
 import { hasVirtualProps } from '../../src/virtual-props.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { mockSyncCollectionOptions } from '../utils.js'
-import { oracleProperty, oracleReplayRequested } from '../oracle-config.js'
+import {
+  oracleProperty,
+  oracleReplayRequested,
+  pass,
+  violation,
+} from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
 import {
   metadataCompositions,
   metadataProjectionShapes,
+  returnsSourceRow,
 } from './virtual-row-fields-grammar-oracle.js'
 import {
   checkWithCleanup,
@@ -113,6 +122,7 @@ import {
   sourceOwnsMetadata,
 } from './virtual-row-fields-model-oracle.js'
 import type { QueryBuilder } from '../../src/query/builder/index.js'
+import type { Observation } from '../oracle-config.js'
 import type {
   FacadeIntervals,
   MetadataFacade,
@@ -183,6 +193,7 @@ const metadataHistoriesByState = new Map<string, Set<number>>(
     `single-pending-source`,
     `colliding-projection`,
     `functional-direct`,
+    `structured-direct`,
     `query-ref-pending`,
     `union-pending`,
     `null-later-spread`,
@@ -400,16 +411,18 @@ async function judgeBoundaryPublication(
       .get(boundaryPublicationState(history, cut))!
       .add(boundaryPublicationHistory)
     try {
-      checkBoundaryPublication(
-        [...live.entries()],
-        expectedBoundaryPublication(
-          history,
-          parent,
-          children,
-          pending,
-          parents.id,
-          rows.id,
-          live.id,
+      oracleAssertion(`boundary publication rows at ${cut}`, () =>
+        checkBoundaryPublication(
+          [...live.entries()],
+          expectedBoundaryPublication(
+            history,
+            parent,
+            children,
+            pending,
+            parents.id,
+            rows.id,
+            live.id,
+          ),
         ),
       )
     } catch (error) {
@@ -524,7 +537,7 @@ oracleProperty({
 const projectionAttributionHistories = [false, true].flatMap((joined) =>
   collisionCases.flatMap(({ collision, authoredPending }) =>
     metadataProjectionShapes
-      .filter((shape) => shape !== `functional-direct` || collision === `none`)
+      .filter((shape) => !returnsSourceRow(shape) || collision === `none`)
       .flatMap((shape) =>
         metadataCompositions.flatMap((composition) =>
           [false, true].map((customKey) => ({
@@ -592,6 +605,8 @@ async function judgeProjectionAttribution({
       : q.from({ chosen: rows })
     if (shape === `functional-direct`)
       return base.fn.select(({ chosen }) => chosen)
+    if (shape === `structured-direct`)
+      return base.select(({ chosen }) => chosen)
     if (shape === `functional-spread`)
       return base.fn.select(({ chosen }) => ({ ...chosen, ...overrides }))
     if (shape === `functional-projection`)
@@ -682,18 +697,20 @@ async function judgeProjectionAttribution({
       customKey
         ? `projected-${id}`
         : clean.toArray.find((row) => `id` in row && row.id === id)!.$key
-    checkAttributedRows(
-      live.toArray,
-      expectedAttributedRows(
-        truth,
-        shape,
-        pendingKeys,
-        rows.id,
-        live.id,
-        outputKey,
-        joined || composition === `joined-query-ref`
-          ? (id) => (customKey ? id : (outputKey(id) as AttributionKey))
-          : (id) => id,
+    oracleAssertion(`projection attribution rows`, () =>
+      checkAttributedRows(
+        live.toArray,
+        expectedAttributedRows(
+          truth,
+          shape,
+          pendingKeys,
+          rows.id,
+          live.id,
+          outputKey,
+          joined || composition === `joined-query-ref`
+            ? (id) => (customKey ? id : (outputKey(id) as AttributionKey))
+            : (id) => id,
+        ),
       ),
     )
     if (customKey)
@@ -742,8 +759,8 @@ async function judgeProjectionAttribution({
       .add(metadataHistory)
     if (collision !== `none`)
       metadataHistoriesByState.get(`colliding-projection`)!.add(metadataHistory)
-    if (shape === `functional-direct`)
-      metadataHistoriesByState.get(`functional-direct`)!.add(metadataHistory)
+    if (returnsSourceRow(shape))
+      metadataHistoriesByState.get(shape)!.add(metadataHistory)
     if (composition.startsWith(`union`))
       metadataHistoriesByState.get(`union-pending`)!.add(metadataHistory)
     if (composition.endsWith(`query-ref`))
@@ -1066,10 +1083,12 @@ async function judgeLastSpread({
   const owner = matched && !reverse ? right : left
   const key = owner === right ? `right` : `left`
   const check = () =>
-    checkRootMetadata(live.toArray[0]!, {
-      ...owner.get(key)!,
-      $key: [...live.keys()][0],
-    })
+    oracleAssertion(`last spread root metadata`, () =>
+      checkRootMetadata(live.toArray[0]!, {
+        ...owner.get(key)!,
+        $key: [...live.keys()][0],
+      }),
+    )
   await checkWithCleanup(async () => {
     await live.preload()
     check()
@@ -1141,10 +1160,9 @@ const unionHistories = [false, true].flatMap((reverse) =>
           `functional-projection`,
           `functional-spread`,
           `functional-direct`,
+          `structured-direct`,
         ]
-          .filter(
-            (shape) => shape !== `functional-direct` || collision === `none`,
-          )
+          .filter((shape) => !returnsSourceRow(shape) || collision === `none`)
           .map((shape) => ({
             reverse,
             nested,
@@ -1230,6 +1248,8 @@ async function judgeUnionBranches({
     const base = new Query().from({ [alias]: source })
     if (shape === `functional-direct`)
       return base.fn.select((refs) => refs[alias]!)
+    if (shape === `structured-direct`)
+      return base.select((refs) => refs[alias]!)
     if (shape === `functional-spread`)
       return base.fn.select((refs) => ({ ...refs[alias]!, ...overrides }))
     if (shape === `functional-projection`)
@@ -1351,6 +1371,7 @@ oracleProperty({
   owns: [
     `src/collection/index.ts#createCollection`,
     `src/indexes/btree-index.ts`,
+    `src/query/compiler/index.ts#processUnionAll`,
     `src/query/live-query-collection.ts#createLiveQueryCollection`,
     `src/virtual-props.ts#hasVirtualProps`,
   ],
@@ -1364,6 +1385,184 @@ oracleProperty({
       judgeUnionBranches(plan.history),
     ),
   check: forwardAssertionJudgment,
+})
+
+/**
+ * Source-form union rows are namespaced projections. Their roots get the
+ * output Collection's attribution while the nested source rows keep theirs.
+ */
+const sourceUnionOrders = [`left first`, `right first`] as const
+const sourceUnionMetadataLaw = `An implicit source-form union uses output attribution on every namespaced root and retains source attribution on its nested row.`
+
+oracleProperty({
+  id: `virtual-row-fields.union-source-attribution`,
+  law: {
+    statement: sourceUnionMetadataLaw,
+    authority: `Live-query ARCHITECTURE.md, Reserved public row fields and the boundary-only metadata decision of 2026-11-05.`,
+    limits: `Two eager sources with one row each, an implicit namespaced union, and an ordinary update to one source.`,
+  },
+  owns: [
+    `src/query/compiler/index.ts#compileQueryInternal`,
+    `src/query/compiler/index.ts#processFromClause`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      first: fc.integer({ min: 1, max: 50 }),
+      order: fc.constantFrom(...sourceUnionOrders),
+    }),
+    runs: 8,
+    fixedSeeds: [2326],
+    states: sourceUnionOrders,
+    constructed: sourceUnionOrders.flatMap((order) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: index === 0 ? order : `${order}/${index}`,
+        enters: [order],
+        build: ({ first }: { first: number }) => ({ first, order }),
+      })),
+    ),
+  },
+  resolve: (history) => history,
+  model({ first, order }) {
+    const rows = (updated: boolean) =>
+      ([false, true] as const).map((right) => {
+        const id = first + Number(right)
+        return {
+          id,
+          namespace: right ? `right` : `left`,
+          label: updated && right === (order === `right first`) ? id + 100 : id,
+          root: `union-output-${first}`,
+          source: `union-${right ? `right` : `left`}-${first}`,
+        }
+      })
+    return { admission: `ready`, preload: rows(false), updated: rows(true) }
+  },
+  async driver({ first, order }, observe) {
+    const source = (side: `left` | `right`, id: number) =>
+      createCollection(
+        localOnlyCollectionOptions({
+          id: `union-${side}-${first}`,
+          getKey: (row) => row.id,
+          initialData: [{ id, label: id }],
+        }),
+      )
+    const left = source(`left`, first)
+    const right = source(`right`, first + 1)
+    const construct = () =>
+      createLiveQueryCollection({
+        id: `union-output-${first}`,
+        query: (q) =>
+          q.unionAll(
+            order === `left first` ? { left, right } : { right, left },
+          ),
+      })
+    let stop: (() => void) | undefined
+    let retire: (() => Promise<void>) | undefined
+    await checkWithCleanup(async () => {
+      let live: ReturnType<typeof construct>
+      // Valid implicit union rows must reach public preload. A compiler
+      // error here is a public admission outcome, not an absent snapshot.
+      // Source fixture creation and cleanup remain outside this boundary.
+      try {
+        live = construct()
+        retire = () => live.cleanup()
+        await live.preload()
+      } catch (error) {
+        observe(`admission`, {
+          error: error instanceof Error ? error.message : String(error),
+        })
+        return
+      }
+      observe(`admission`, `ready`)
+      const read = () =>
+        live.toArray
+          .map((row) => {
+            const side = row.left ? `left` : `right`
+            const nested = row[side]
+            return {
+              id: nested?.id ?? 0,
+              namespace: side,
+              label: nested?.label,
+              root: row.$collectionId,
+              source: nested?.$collectionId,
+            }
+          })
+          .sort((a, b) => a.id - b.id)
+      observe(`preload`, read())
+      const subscription = live.subscribeChanges(
+        () => observe(`publication`, read()),
+        { includeInitialState: false },
+      )
+      stop = () => subscription.unsubscribe()
+      const changed = order === `left first` ? left : right
+      const id = first + Number(order === `right first`)
+      changed.update(id, (row) => {
+        row.label += 100
+      })
+      if (changed.get(id)?.label === id + 100) observe(`reach`, order)
+      observe(`updated`, read())
+    }, [
+      async () => {
+        stop?.()
+        await retire?.()
+      },
+      () => right.cleanup(),
+      () => left.cleanup(),
+    ])
+  },
+  check({ order }, trace, expected) {
+    const admission = trace.find(
+      (event) => event.checkpoint === `admission`,
+    )?.value
+    if (admission !== expected.admission)
+      return violation(
+        `source union admission`,
+        `A valid implicit source union did not reach public preload.`,
+        sourceUnionMetadataLaw,
+        { actual: admission, expected: expected.admission },
+      )
+    if (
+      !trace.some(
+        ({ checkpoint, value }) => checkpoint === `reach` && value === order,
+      )
+    )
+      return violation(
+        `source update`,
+        `The selected source did not apply its update.`,
+        sourceUnionMetadataLaw,
+      )
+    for (const checkpoint of [`preload`, `publication`, `updated`] as const) {
+      const actual = trace
+        .filter((event) => event.checkpoint === checkpoint)
+        .map((event) => event.value)
+      const rows =
+        checkpoint === `preload` ? expected.preload : expected.updated
+      if (
+        !actual.length ||
+        actual.some(
+          (snapshot) => JSON.stringify(snapshot) !== JSON.stringify(rows),
+        )
+      )
+        return violation(
+          checkpoint,
+          `The namespaced row exposed the wrong Collection attribution.`,
+          sourceUnionMetadataLaw,
+          { actual, expected: rows },
+        )
+    }
+    return pass
+  },
+  calibrations: sourceUnionOrders.flatMap((order) =>
+    Array.from({ length: 5 }, (_, index) => ({
+      name:
+        index === 0
+          ? `rejects missing ${order} source update`
+          : `rejects missing ${order}/${index} source update`,
+      law: sourceUnionMetadataLaw,
+      history: { constructed: index === 0 ? order : `${order}/${index}` },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+  ),
 })
 
 /**
@@ -1382,7 +1581,7 @@ oracleProperty({
  * participates in this judgment.
  *
  * The finite histories cross join-key/membership topology changes, spread
- * order, five projection shapes, either settlement order and independent
+ * order, six projection shapes, either settlement order and independent
  * success/rejection with distinct caller errors. A held left write spans unmatched -> matched ->
  * unmatched -> matched. A right write then overlaps it and receives a queued
  * authoritative update. An untouched parent checks isolation. These bounds do
@@ -1392,6 +1591,7 @@ const metadataTimelineShapes = [
   `structured-spread`,
   `functional-spread`,
   `functional-direct`,
+  `structured-direct`,
   `structured-projection`,
   `functional-projection`,
 ] as const
@@ -1515,21 +1715,23 @@ async function judgeMetadataTimeline({
   const selected =
     shape === `functional-direct`
       ? baseQuery.fn.select(({ a }) => a)
-      : shape === `functional-spread`
-        ? baseQuery.fn.select(({ a, b }) =>
-            reverse ? { ...b, ...a } : { ...a, ...b },
-          )
-        : shape === `functional-projection`
-          ? baseQuery.fn.select(({ a }) => ({ id: a.id, label: a.label }))
-          : shape === `structured-projection`
-            ? baseQuery.select(({ a }) => ({
-                id: a.id,
-                label: a.label,
-                hasPendingWrites: a.$hasPendingWrites,
-              }))
-            : baseQuery.select(({ a, b }) =>
-                reverse ? { ...b, ...a } : { ...a, ...b },
-              )
+      : shape === `structured-direct`
+        ? baseQuery.select(({ a }) => a)
+        : shape === `functional-spread`
+          ? baseQuery.fn.select(({ a, b }) =>
+              reverse ? { ...b, ...a } : { ...a, ...b },
+            )
+          : shape === `functional-projection`
+            ? baseQuery.fn.select(({ a }) => ({ id: a.id, label: a.label }))
+            : shape === `structured-projection`
+              ? baseQuery.select(({ a }) => ({
+                  id: a.id,
+                  label: a.label,
+                  hasPendingWrites: a.$hasPendingWrites,
+                }))
+              : baseQuery.select(({ a, b }) =>
+                  reverse ? { ...b, ...a } : { ...a, ...b },
+                )
   const root = createLiveQueryCollection({
     query: () => selected as unknown as QueryBuilder<AttributionContext>,
     getKey: (row) =>
@@ -1799,7 +2001,7 @@ oracleProperty({
 const facadeMetadataHistories = collisionCases.flatMap(
   ({ collision, authoredPending }) =>
     metadataTimelineShapes
-      .filter((shape) => shape !== `functional-direct` || collision === `none`)
+      .filter((shape) => !returnsSourceRow(shape) || collision === `none`)
       .flatMap((shape) =>
         [false, true].flatMap((destinationPopulated) =>
           [false, true].map((reject) => ({
@@ -1919,38 +2121,40 @@ async function judgeFacadeMetadata({
         const selected =
           shape === `functional-direct`
             ? base.fn.select(({ child }) => child)
-            : shape === `functional-projection`
-              ? base.fn.select(({ child }) => ({
-                  id: child.id,
-                  label: child.label,
-                  ...overrides,
-                }))
-              : shape === `structured-projection`
-                ? base.select(({ child }) => ({
+            : shape === `structured-direct`
+              ? base.select(({ child }) => child)
+              : shape === `functional-projection`
+                ? base.fn.select(({ child }) => ({
                     id: child.id,
                     label: child.label,
-                    hasPendingWrites: child.$hasPendingWrites,
                     ...overrides,
                   }))
-                : // Explicit virtual reads make the inline selected shape independent of
-                  // whether source metadata properties happen to be enumerable.
-                  shape === `functional-spread`
-                  ? base.fn.select(({ child }) => ({
-                      ...child,
-                      $key: child.$key,
-                      $collectionId: child.$collectionId,
-                      $origin: child.$origin,
-                      $hasPendingWrites: child.$hasPendingWrites,
+                : shape === `structured-projection`
+                  ? base.select(({ child }) => ({
+                      id: child.id,
+                      label: child.label,
+                      hasPendingWrites: child.$hasPendingWrites,
                       ...overrides,
                     }))
-                  : base.select(({ child }) => ({
-                      ...child,
-                      $key: child.$key,
-                      $collectionId: child.$collectionId,
-                      $origin: child.$origin,
-                      $hasPendingWrites: child.$hasPendingWrites,
-                      ...overrides,
-                    }))
+                  : // Explicit virtual reads make the inline selected shape independent of
+                    // whether source metadata properties happen to be enumerable.
+                    shape === `functional-spread`
+                    ? base.fn.select(({ child }) => ({
+                        ...child,
+                        $key: child.$key,
+                        $collectionId: child.$collectionId,
+                        $origin: child.$origin,
+                        $hasPendingWrites: child.$hasPendingWrites,
+                        ...overrides,
+                      }))
+                    : base.select(({ child }) => ({
+                        ...child,
+                        $key: child.$key,
+                        $collectionId: child.$collectionId,
+                        $origin: child.$origin,
+                        $hasPendingWrites: child.$hasPendingWrites,
+                        ...overrides,
+                      }))
         return selected as unknown as QueryBuilder<AttributionContext>
       }
       return {
@@ -2237,4 +2441,152 @@ oracleProperty({
       judgeNullableFacade(plan.history),
     ),
   check: forwardAssertionJudgment,
+})
+
+/** A functional source return keeps source attribution; a newly constructed
+ * record gets output attribution. The lexical alias `undefined` is ordinary
+ * user text. It cannot turn an absent source-return match into that source.
+ * This generated receiver observes one eager row at preload and after an
+ * applied update. It makes no callback scheduling or framework claim. */
+const functionalAliasModes = [
+  `source/row`,
+  `copy/row`,
+  `source/undefined`,
+  `copy/undefined`,
+] as const
+type FunctionalAliasHistory = {
+  mode: (typeof functionalAliasModes)[number]
+  suffix: number
+  value: number
+}
+const requiredFunctionalAlias = new WeakMap<FunctionalAliasHistory, string>()
+const functionalAliasLaw = `A functional projection's source attribution follows its returned row identity independently of its lexical alias.`
+oracleProperty({
+  id: `virtual-row-fields.functional-alias-attribution`,
+  law: {
+    statement: functionalAliasLaw,
+    authority: `Live-query ARCHITECTURE.md, reserved public row fields and the functional source-return rule (maintainer decision, 2026-11-05).`,
+    limits: `One eager source row, a functional source return or new record, aliases row and undefined, and one applied source update.`,
+  },
+  owns: [`src/query/compiler/index.ts#compileQueryInternal`],
+  histories: {
+    arbitrary: fc.record({
+      mode: fc.constantFrom(...functionalAliasModes),
+      suffix: fc.integer({ min: 0, max: 100 }),
+      value: fc.integer({ min: -100, max: 100 }),
+    }),
+    runs: 20,
+    fixedSeeds: [2326],
+    states: functionalAliasModes,
+    constructed: functionalAliasModes.flatMap((mode) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: `${mode}/${index}`,
+        enters: [mode],
+        build: (sample: FunctionalAliasHistory) => {
+          const history = { ...sample, mode }
+          requiredFunctionalAlias.set(history, mode)
+          return history
+        },
+      })),
+    ),
+  },
+  resolve(history) {
+    return {
+      ...history,
+      requiredMode: requiredFunctionalAlias.get(history),
+      sourceId: `functional-alias-source-${history.suffix}`,
+      outputId: `functional-alias-output-${history.suffix}`,
+    }
+  },
+  model({ mode, sourceId, outputId, value }) {
+    return [value, value + 1].map((value) => [
+      {
+        id: 1,
+        value,
+        collectionId: mode.startsWith(`source/`) ? sourceId : outputId,
+      },
+    ])
+  },
+  async driver({ mode, sourceId, outputId, value }, observe) {
+    const source = createCollection(
+      mockSyncCollectionOptions({
+        id: sourceId,
+        getKey: (row: { id: number; value: number }) => row.id,
+        initialData: [{ id: 1, value }],
+      }),
+    )
+    const alias = mode.endsWith(`/undefined`) ? `undefined` : `row`
+    const construct = () =>
+      createLiveQueryCollection({
+        id: outputId,
+        query: (q) =>
+          q.from({ [alias]: source }).fn.select((context) => {
+            const row = context[alias]!
+            return mode.startsWith(`source/`)
+              ? row
+              : { id: row.id, value: row.value }
+          }),
+      })
+    let live: ReturnType<typeof construct> | undefined
+    await checkWithCleanup(async () => {
+      try {
+        live = construct()
+        await live.preload()
+        const read = () =>
+          live!.toArray.map((row) => ({
+            id: row.id,
+            value: row.value,
+            collectionId: row.$collectionId,
+          }))
+        observe(`rows`, read())
+        source.utils.begin()
+        source.utils.write({
+          type: `update`,
+          value: { id: 1, value: value + 1 },
+        })
+        await source.utils.commit()
+        observe(`rows`, read())
+        if (live.size === 1 && source.get(1)?.value === value + 1)
+          observe(`reach`, mode)
+      } catch (error) {
+        observe(
+          `query failure`,
+          error instanceof Error ? error.message : String(error),
+        )
+      }
+    }, [
+      async () => {
+        await live?.cleanup()
+      },
+      () => source.cleanup(),
+    ])
+  },
+  check({ mode, requiredMode }, trace, expected) {
+    const actual = trace
+      .filter(({ checkpoint }) => checkpoint === `rows`)
+      .map(({ value }) => value)
+    const failure = trace.find(
+      ({ checkpoint }) => checkpoint === `query failure`,
+    )
+    return !failure &&
+      JSON.stringify(actual) === JSON.stringify(expected) &&
+      trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === (requiredMode ?? mode),
+      )
+      ? pass
+      : violation(
+          `published attribution`,
+          `The functional result has the wrong Collection attribution.`,
+          functionalAliasLaw,
+          { actual: failure?.value ?? actual, expected },
+        )
+  },
+  calibrations: functionalAliasModes.map((mode) => ({
+    name: `${mode}: rejects missing source-update reach`,
+    law: functionalAliasLaw,
+    history: { constructed: `${mode}/0` },
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
 })

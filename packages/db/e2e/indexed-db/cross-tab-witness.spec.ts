@@ -12,181 +12,66 @@
  * after closing the receiver while its local handler is still pending.
  */
 import { expect, test } from '@playwright/test'
-import fc from 'fast-check'
 import {
-  OracleMismatch,
-  apply,
-  assertPublicationHistory,
   assertReplay,
   assertSnapshot,
-  assertStatuses,
 } from '../../tests/indexed-db/cross-tab-oracle'
 import { runCampaign } from '../../tests/indexed-db/campaign'
 import {
   oracleFixedSeed,
   oraclePropertyOptions,
   oracleReplayTest,
+  oracleRoute,
   oracleRuns,
 } from '../../tests/oracle-config'
-import { retainedDocument } from './browser-evidence-oracle'
 import {
-  awaitRestore,
-  closePages,
-  observe,
-  open,
-  withPages,
-} from './cross-tab-support'
+  nativeOrderedLocalUpdate,
+  nativeReceiverAbort,
+  nativeReloadReadiness,
+  nativeStartupPublications,
+  nativeUnversionedUpdate,
+  nativeWholeRowOmission,
+} from './cross-tab-native-publication-oracle'
+import {
+  nativeAdmittedWrite,
+  nativeHeldInsert,
+  nativeOverlap,
+  nativeRetirementKinds,
+  nativeRetirementReasons,
+} from './cross-tab-native-settlement-oracle'
+import {
+  nativeHistory,
+  nativeHistoryRun,
+} from './cross-tab-native-history-oracle'
+import { closePages, observe, open, withPages } from './cross-tab-support'
 import type { BrowserContext } from '@playwright/test'
-import type { BrowserEvidence } from './browser'
-import type { Change, OracleRow } from '../../tests/indexed-db/cross-tab-oracle'
 
-async function overlap(
-  context: BrowserContext,
-  events: Array<BrowserEvidence>,
-  database: string,
-  split: boolean,
-) {
-  const writer = await open(context, database, 'writer')
-  const before = [
-    { id: 1, name: 'old a', optional: 7 },
-    { id: 2, name: 'old b', optional: 8 },
-  ]
-  const after = [
-    { id: 1, name: 'new a' },
-    { id: 2, name: 'new b' },
-  ]
-  await writer.evaluate((rows) => window.crossTab!.import(rows), before)
-  const receiver = await open(context, database, 'receiver', split)
-  await receiver.evaluate(() => window.crossTab!.holdInsert())
-  const held = { id: 'held', name: 'unaccepted local intent' }
-  const initial = await observe(receiver)
-  assertSnapshot(
-    initial.rows,
-    [...before, held],
-    'held handler before native overlap',
-  )
-  await writer.evaluate(() => window.crossTab!.armWriteBarrier())
-  await writer.evaluate((rows) => window.crossTab!.repeatImport(rows), after)
-  await receiver.waitForFunction(
-    () =>
-      window.crossTab!.observe().reads.filter((status) => status === 'pending')
-        .length >= 2,
-  )
-  const pending = await observe(receiver)
-  expect(
-    pending.callbacks.started - pending.callbacks.completed,
-    'two native callbacks overlap',
-  ).toBe(2)
-  expect(pending.handlerStatus).toBe('pending')
-  await writer.evaluate(() => window.crossTab!.releaseBarrier())
-  await receiver.waitForFunction(() => {
-    const state = window.crossTab!.observe()
-    return (
-      state.callbacks.completed === 2 &&
-      state.reads.every((status) => status !== 'pending')
-    )
-  })
-  const finished = await observe(receiver)
-  assertSnapshot(
-    finished.rows,
-    [...after, held],
-    'native final rows including optimistic intent',
-  )
-  assertStatuses(
-    finished.statuses,
-    ['idle', 'loading', 'ready'],
-    'native receiver status',
-  )
-  expect(finished.failures).toEqual([])
-  const receipt = await receiver.evaluate(() =>
-    window.crossTab!.flushEvidence(),
-  )
-  expect(
-    receipt.handlerStatus,
-    'evidence transfer did not settle the handler',
-  ).toBe('pending')
-  const retained = retainedDocument(events, receipt)
-  const publications = retained
-    .filter(
-      (event) =>
-        event.sequence >= initial.sequence && event.type === 'publication',
-    )
-    .map((event) => {
-      if (event.type !== 'publication') throw new Error('not a publication')
-      return event.publication
-    })
-  // Destruction is real. All checking below uses runner-owned values.
-  await receiver.close()
-  expect(retainedDocument(events, receipt)).toEqual(retained)
-  expect(() =>
-    retainedDocument(
-      events.filter(
-        (event) => event.document !== receipt.document || event.sequence !== 0,
-      ),
-      receipt,
-    ),
-  ).toThrow('evidence capture at page destruction')
-  let failure: unknown
-  try {
-    assertPublicationHistory(
-      [...before, held],
-      publications,
-      [{ rows: [...after, held], deletes: [], replace: true }],
-      'native replacement',
-    )
-  } catch (error) {
-    failure = error
-  }
-  if (split) {
-    expect(finished.injected, 'schedule-dependent mutant reached').toBe(1)
-    expect(failure).toBeInstanceOf(OracleMismatch)
-    expect(failure).toMatchObject({
-      law: 'atomic publication',
-      checkpoint: 'native replacement publication 0',
-    })
-  } else if (failure !== undefined) throw failure
-  const restored = await open(context, database, 'restored')
-  assertSnapshot(
-    (await observe(restored)).rows,
-    after,
-    'fresh restore excludes unaccepted closed-page intent',
-  )
-  await restored.evaluate(() =>
-    window.crossTab!.write({ id: 'suffix', name: 'ordinary write' }),
-  )
-  assertSnapshot(
-    (await observe(restored)).rows,
-    [...after, { id: 'suffix', name: 'ordinary write' }],
-    'successful suffix after page close',
-  )
-  await writer.evaluate(() => window.crossTab!.cleanup())
-  await writer.close()
-  await restored.evaluate(() => window.crossTab!.cleanup())
-  await restored.close()
-  return {
-    inputReconstructed: true,
-    premiseReached:
-      pending.callbacks.started - pending.callbacks.completed === 2,
-    sameFailure:
-      failure instanceof OracleMismatch &&
-      failure.law === 'atomic publication' &&
-      failure.checkpoint === 'native replacement publication 0',
-  }
-}
-
+// Each routed test below receives one enumerated history of an owner in
+// tests/indexed-db/cross-tab-native-oracle.browser.test.ts. It runs that
+// owner's shared driver, whose authored rows and cross-tab-oracle.ts
+// comparisons judge the result, on this runner's own Playwright pages.
 test('native overlapping reads publish whole snapshots and retain evidence across page close', async ({
   context,
 }) => {
+  oracleRoute(`case`)
   await withPages(context, (events, database) =>
-    overlap(context, events, database, false).then(() => {}),
+    nativeOverlap(context, events, database, false).then(() => {}),
   )
 })
+// The split mutant is the settlement owner's calibration, received here with
+// a second replay that must reproduce the same law and checkpoint.
 test('replays the same schedule-dependent publication violation after evidence survives page close', async ({
   context,
 }) => {
+  oracleRoute(`calibration`)
   await withPages(context, async (events, database) => {
-    const first = await overlap(context, events, database, true)
-    const replay = await overlap(context, events, `${database}-replay`, true)
+    const first = await nativeOverlap(context, events, database, true)
+    const replay = await nativeOverlap(
+      context,
+      events,
+      `${database}-replay`,
+      true,
+    )
     assertReplay(first)
     assertReplay(replay)
     await test.info().attach('replay', {
@@ -200,125 +85,6 @@ test('replays the same schedule-dependent publication violation after evidence s
     })
   })
 })
-
-type NativeStep = {
-  kind: 'write' | 'clear' | 'import' | 'parallel' | 'reload'
-  tab: number
-  value: number
-  optional: boolean
-}
-const nativeHistory = fc.array(
-  fc.record({
-    kind: fc.constantFrom(
-      'write' as const,
-      'clear' as const,
-      'import' as const,
-      'parallel' as const,
-      'reload' as const,
-    ),
-    tab: fc.integer({ min: 0, max: 1 }),
-    value: fc.integer({ min: -2, max: 2 }),
-    optional: fc.boolean(),
-  }),
-  { maxLength: 8 },
-)
-
-async function nativeHistoryRun(
-  context: BrowserContext,
-  events: Array<BrowserEvidence>,
-  database: string,
-  steps: Array<NativeStep>,
-  reach: Set<string>,
-) {
-  const pages = [
-    await open(context, database, 'a'),
-    await open(context, database, 'b'),
-  ]
-  reach.add('native pages')
-  let expected: Array<OracleRow> = []
-  for (const [index, step] of steps.entries()) {
-    const tab = step.tab
-    if (step.kind === 'reload') {
-      const receipt = await pages[tab]!.evaluate(() =>
-        window.crossTab!.flushEvidence(),
-      )
-      retainedDocument(events, receipt)
-      await pages[tab]!.reload()
-      await awaitRestore(pages[tab]!)
-      retainedDocument(events, receipt)
-      assertSnapshot(
-        (await observe(pages[tab]!)).rows,
-        expected,
-        'generated reload restore',
-      )
-      continue
-    }
-    const before = await Promise.all(pages.map(observe))
-    const rows = [0, 1].map((owner) => ({
-      id: `${owner}:${index}`,
-      name: `value ${step.value}`,
-      ...(step.optional ? { optional: step.value } : {}),
-    }))
-    const changes: Array<Change> =
-      step.kind === 'parallel'
-        ? rows.map((row) => ({ rows: [row], deletes: [], replace: false }))
-        : [
-            {
-              rows: step.kind === 'clear' ? [] : [rows[tab]!],
-              deletes: [],
-              replace: step.kind === 'clear' || step.kind === 'import',
-            },
-          ]
-    if (step.kind === 'parallel')
-      await Promise.all(
-        pages.map((page, owner) =>
-          page.evaluate((row) => window.crossTab!.write(row), rows[owner]!),
-        ),
-      )
-    else if (step.kind === 'clear')
-      await pages[tab]!.evaluate(() => window.crossTab!.clear())
-    else if (step.kind === 'import')
-      await pages[tab]!.evaluate(
-        (items) => window.crossTab!.import(items),
-        rows,
-      )
-    else
-      await pages[tab]!.evaluate(
-        (row) => window.crossTab!.write(row),
-        rows[tab]!,
-      )
-    if (step.kind === 'import') changes[0]!.rows = rows
-    const written = await Promise.all(pages.map(observe))
-    for (const owner of [0, 1]) {
-      const count =
-        before[owner]!.callbacks.completed +
-        written[1 - owner]!.callbacks.posts -
-        before[1 - owner]!.callbacks.posts
-      await pages[owner]!.waitForFunction(
-        (target) => window.crossTab!.observe().callbacks.completed >= target,
-        count,
-      )
-    }
-    const next = changes.reduce(apply, expected)
-    for (const owner of [0, 1]) {
-      const actual = await observe(pages[owner]!)
-      assertSnapshot(actual.rows, next, `native generated ${index}`)
-      assertStatuses(
-        actual.statuses,
-        ['idle', 'loading', 'ready'],
-        `native generated ${index}`,
-      )
-      assertPublicationHistory(
-        expected,
-        actual.publications.slice(before[owner]!.publications.length),
-        changes,
-        `native generated ${index}`,
-      )
-      expect(actual.failures).toEqual([])
-    }
-    expected = next
-  }
-}
 
 // The fixed campaign stands aside during every path replay. A path replay of
 // `indexeddb.browser-native-history` runs only the fresh campaign, from its
@@ -387,44 +153,10 @@ oracleReplayTest(test, nativeHistoryProperty)(
 test('native ordered delete and reinsert removes omitted fields through an ordinary update', async ({
   context,
 }) => {
-  await withPages(context, async (events, database) => {
-    const writer = await open(context, database, 'writer')
-    const before = { id: 0, name: 'before', optional: 7 }
-    const after = { id: 0, name: 'after' }
-    await writer.evaluate((row) => window.crossTab!.write(row), before)
-    const receiver = await open(context, database, 'receiver')
-    const initial = await observe(receiver)
-    await writer.evaluate(() => window.crossTab!.armWriteBarrier())
-    await writer.evaluate((row) => window.crossTab!.omit(row), after)
-    await receiver.waitForFunction(
-      () => window.crossTab!.observe().callbacks.started === 2,
-    )
-    const pending = await observe(receiver)
-    expect(pending.callbacks.completed).toBe(0)
-    expect(pending.reads.filter((status) => status === 'pending')).toHaveLength(
-      2,
-    )
-    await writer.evaluate(() => window.crossTab!.releaseBarrier())
-    await receiver.waitForFunction(
-      () => window.crossTab!.observe().callbacks.completed === 2,
-    )
-    const received = await observe(receiver)
-    expect(received.syncWrites.slice(initial.syncWrites.length)).toEqual([
-      'update',
-    ])
-    expect(received.truncates).toBe(initial.truncates)
-    assertSnapshot(received.rows, [after], 'native omission')
-    assertPublicationHistory(
-      [before],
-      received.publications.slice(initial.publications.length),
-      [{ rows: [after], deletes: [], replace: false }],
-      'native omission',
-    )
-    retainedDocument(
-      events,
-      await receiver.evaluate(() => window.crossTab!.flushEvidence()),
-    )
-  })
+  oracleRoute(`case`)
+  await withPages(context, (events, database) =>
+    nativeWholeRowOmission(context, events, database),
+  )
 })
 
 for (const operation of ['upgrade', 'delete'] as const)
@@ -486,109 +218,19 @@ for (const obsolete of [false, true])
   test(`native receiver abort reports ${obsolete ? 'obsolete' : 'active'} Collection status`, async ({
     context,
   }) => {
-    await withPages(context, async (_events, database) => {
-      const writer = await open(context, database, 'writer')
-      const receiver = await open(context, database, 'receiver')
-      if (obsolete)
-        await writer.evaluate(() => window.crossTab!.armWriteBarrier())
-      else await receiver.evaluate(() => window.crossTab!.abortNextRead())
-      await writer.evaluate(() =>
-        window.crossTab!.write({ id: 1, name: 'durable' }),
-      )
-      await receiver.waitForFunction(
-        () => window.crossTab!.observe().callbacks.started === 1,
-      )
-      if (obsolete) {
-        expect((await observe(receiver)).callbacks.completed).toBe(0)
-        await receiver.evaluate(() => window.crossTab!.restart(true))
-        await writer.evaluate(() => window.crossTab!.releaseBarrier())
-        await receiver.evaluate(() => window.crossTab!.ready())
-      }
-      await receiver.waitForFunction(
-        () => window.crossTab!.observe().callbacks.completed === 1,
-      )
-      const state = await observe(receiver)
-      expect(state.reads).toContain('abort')
-      // After Collection readiness, an active receiver that misses a peer
-      // change stops syncing: the Collection's `error`, with its rows and
-      // status kept.
-      expect(state.status).toBe('ready')
-      if (obsolete) expect(state.syncError).toBeNull()
-      else expect(state.syncError).toEqual(expect.any(String))
-      if (obsolete)
-        assertStatuses(
-          state.statuses,
-          ['idle', 'loading', 'ready', 'cleaned-up'],
-          'obsolete native abort',
-        )
-      else expect(state.requestProgress).toBe(1)
-      assertSnapshot(
-        state.rows,
-        obsolete ? [{ id: 1, name: 'durable' }] : [],
-        'native abort rows',
-      )
-    })
+    oracleRoute(`case`)
+    await withPages(context, (_events, database) =>
+      nativeReceiverAbort(context, database, obsolete),
+    )
   })
 
 test('subscriptions acquired before and during native startup observe peer progress', async ({
   context,
 }) => {
-  await withPages(context, async (_events, database) => {
-    const writer = await open(context, database, 'writer')
-    const before = [{ id: 'before', name: 'before' }]
-    await writer.evaluate((rows) => window.crossTab!.import(rows), before)
-    const receiver = await open(
-      context,
-      database,
-      'receiver',
-      false,
-      '&hold=startup',
-    )
-    expect((await observe(receiver)).status).toBe('loading')
-    await receiver.evaluate(() => window.crossTab!.subscribe(false))
-    const changed = { id: 'peer', name: 'peer' }
-    const pending = writer.evaluate(
-      (row) => window.crossTab!.write(row),
-      changed,
-    )
-    void pending.catch(() => undefined)
-    await writer.waitForFunction(() =>
-      window.crossTab!.observe().writes.some((status) => status === 'pending'),
-    )
-    await receiver.evaluate(() => window.crossTab!.releaseBarrier())
-    await pending
-    await receiver.evaluate(() => window.crossTab!.ready())
-    await receiver.waitForFunction(
-      () => window.crossTab!.observe().callbacks.completed === 1,
-    )
-    await receiver.evaluate(() => window.crossTab!.subscribe(true))
-    const state = await observe(receiver)
-    const traces = await receiver.evaluate(() =>
-      window.crossTab!.subscriptions(),
-    )
-    const effects = [
-      { rows: before, deletes: [], replace: false },
-      { rows: [changed], deletes: [], replace: false },
-    ]
-    assertPublicationHistory([], state.publications, effects, 'native startup')
-    assertPublicationHistory(
-      [],
-      traces[0]!,
-      effects,
-      'subscription during startup',
-    )
-    assertPublicationHistory(
-      [],
-      traces[1]!,
-      [{ rows: [...before, changed], deletes: [], replace: false }],
-      'subscription after startup',
-    )
-    assertSnapshot(
-      (await observe(await open(context, database, 'fresh'))).rows,
-      [...before, changed],
-      'startup independent restore',
-    )
-  })
+  oracleRoute(`case`)
+  await withPages(context, (events, database) =>
+    nativeStartupPublications(context, events, database),
+  )
 })
 
 test('an unmanaged native blocker preserves pending deletion until it closes', async ({
@@ -673,83 +315,19 @@ for (const accept of [false, true])
   test(`a held native insert ${accept ? 'confirms' : 'rolls back'} after ordered peer persistence`, async ({
     context,
   }) => {
-    await withPages(context, async (_events, database) => {
-      const writer = await open(context, database, 'writer')
-      const receiver = await open(context, database, 'receiver')
-      await receiver.evaluate(() => window.crossTab!.holdInsert())
-      const peer = { id: 'held', name: 'accepted peer' }
-      const local = { id: 'held', name: 'unaccepted local intent' }
-      await writer.evaluate((row) => window.crossTab!.write(row), peer)
-      await receiver.waitForFunction(
-        () => window.crossTab!.observe().callbacks.completed === 1,
-      )
-      const pending = await observe(receiver)
-      expect(pending.handlerStatus).toBe('pending')
-      assertSnapshot(pending.rows, [local], 'native pending whole-row intent')
-      await receiver.evaluate(
-        (success) => window.crossTab!.settleInsert(success),
-        accept,
-      )
-      await receiver.waitForFunction(
-        () => window.crossTab!.observe().handlerStatus !== 'pending',
-      )
-      expect((await observe(receiver)).handlerStatus).toBe(
-        accept ? 'fulfilled' : 'rejected',
-      )
-      const expected = accept ? local : peer
-      assertSnapshot(
-        (await observe(receiver)).rows,
-        [expected],
-        'native settled intent',
-      )
-      if (accept)
-        await writer.waitForFunction(
-          () => window.crossTab!.observe().callbacks.completed === 1,
-        )
-      assertSnapshot(
-        (await observe(writer)).rows,
-        [expected],
-        'native settled peer',
-      )
-      assertSnapshot(
-        (await observe(await open(context, database, 'fresh'))).rows,
-        [expected],
-        'native settled restore',
-      )
-    })
+    oracleRoute(`case`)
+    await withPages(context, (_events, database) =>
+      nativeHeldInsert(context, database, accept),
+    )
   })
 
 test('native reload readiness waits for its establishing storage read', async ({
   context,
 }) => {
-  await withPages(context, async (events, database) => {
-    const page = await open(context, database, 'reloaded')
-    const rows = [{ id: 1, name: 'durable restore' }]
-    await page.evaluate((items) => window.crossTab!.import(items), rows)
-    const receipt = await page.evaluate(() => window.crossTab!.flushEvidence())
-    await page.goto(
-      `/e2e/indexed-db/browser.html?database=${database}&tab=reloaded&hold=startup`,
-    )
-    await page.waitForFunction(() => window.crossTab !== undefined)
-    retainedDocument(events, receipt)
-    const pending = await observe(page)
-    expect(pending.status).toBe('loading')
-    expect(pending.reads).toContain('pending')
-    expect(() =>
-      assertSnapshot(
-        pending.rows,
-        rows,
-        'reload before native restore completes',
-      ),
-    ).toThrow('public rows')
-    await page.evaluate(() => window.crossTab!.releaseBarrier())
-    await page.evaluate(() => window.crossTab!.ready())
-    assertSnapshot(
-      (await observe(page)).rows,
-      rows,
-      'reload after native restore completes',
-    )
-  })
+  oracleRoute(`case`)
+  await withPages(context, (events, database) =>
+    nativeReloadReadiness(context, events, database),
+  )
 })
 
 // Native administrative deletion witness. Hold only the old success callback;
@@ -788,38 +366,10 @@ test('late administrative deletion receipt preserves a recreated database snapsh
 test('persists a later local update after a held insert in mutation order', async ({
   context,
 }) => {
-  await withPages(context, async (_events, database) => {
-    const writer = await open(context, database, 'local-order')
-    await writer.evaluate(() => window.crossTab!.holdInsert())
-    const expected = [{ id: 'held', name: 'newer edit' }]
-    const later = writer.evaluate(
-      (row) => window.crossTab!.write(row),
-      expected[0]!,
-    )
-    await writer.waitForFunction(() =>
-      window.crossTab!.observe().rows.some((row) => row.name === 'newer edit'),
-    )
-    const before = await writer.evaluate(() => window.crossTab!.durable())
-    await writer.evaluate(() => window.crossTab!.settleInsert(true))
-    await later
-    assertSnapshot(before, [], 'native earlier handler held: durable')
-    assertSnapshot(
-      await writer.evaluate(() => window.crossTab!.durable()),
-      expected,
-      'native local order: durable',
-    )
-    assertSnapshot(
-      (await observe(writer)).rows,
-      expected,
-      'native local order: public',
-    )
-    const fresh = await open(context, database, 'local-order-restore')
-    assertSnapshot(
-      (await observe(fresh)).rows,
-      expected,
-      'native local order: restore',
-    )
-  })
+  oracleRoute(`case`)
+  await withPages(context, (_events, database) =>
+    nativeOrderedLocalUpdate(context, database),
+  )
 })
 
 // The browser supplies absent metadata, native reads and duplicate native
@@ -829,42 +379,10 @@ test('persists a later local update after a held insert in mutation order', asyn
 test('native invalidation reconciles rows without version metadata', async ({
   context,
 }) => {
-  await withPages(context, async (_events, database) => {
-    const writer = await open(context, database, 'raw-writer')
-    const initial = { id: 1, name: 'before', optional: 1 }
-    await writer.evaluate((row) => window.crossTab!.rawWrite(row), initial)
-    const receiver = await open(context, database, 'unversioned-receiver')
-    assertSnapshot(
-      (await observe(receiver)).rows,
-      [initial],
-      'native unversioned restore',
-    )
-    const before = await observe(receiver)
-    const current = { id: 1, name: 'after' }
-    await writer.evaluate((row) => window.crossTab!.rawWrite(row), current)
-    await receiver.waitForFunction(
-      (count) => window.crossTab!.observe().callbacks.completed >= count + 2,
-      before.callbacks.completed,
-    )
-    const after = await observe(receiver)
-    expect(after.status).toBe('ready')
-    assertSnapshot(
-      after.rows,
-      [current],
-      'native unversioned duplicate delivery',
-    )
-    assertSnapshot(
-      await receiver.evaluate(() => window.crossTab!.durable()),
-      [current],
-      'native unversioned durable',
-    )
-    const fresh = await open(context, database, 'unversioned-restore')
-    assertSnapshot(
-      (await observe(fresh)).rows,
-      [current],
-      'native unversioned fresh restore',
-    )
-  })
+  oracleRoute(`case`)
+  await withPages(context, (_events, database) =>
+    nativeUnversionedUpdate(context, database),
+  )
 })
 
 // A second native deletion supplies a new versionchange on recreated peers,
@@ -919,88 +437,16 @@ test('an old native deletion receipt cannot complete a newer blocked deletion', 
 // the owner explicitly closes). Success/abort, caller-time source rows, retained
 // crashed status, and raw storage are separate observations. The unmanaged read
 // connection keeps administrative deletion pending until those checks finish.
-for (const reason of ['explicit', 'upgrade', 'delete'] as const)
-  for (const kind of ['insert', 'update', 'delete', 'clear', 'import'] as const)
+for (const reason of nativeRetirementReasons)
+  for (const kind of nativeRetirementKinds)
     for (const abort of [false, true])
       test(`native admitted ${kind} ${abort ? 'aborts' : 'commits'} after ${reason} closure`, async ({
         context,
       }) => {
-        await withPages(context, async (_events, database) => {
-          const a = await open(context, database, 'owner')
-          const before = [{ id: 1, name: 'before' }]
-          await a.evaluate((rows) => window.crossTab!.import(rows), before)
-          const b = await open(context, database, 'administrator')
-          await a.evaluate(() => window.crossTab!.openBlocker())
-          await a.evaluate(() => window.crossTab!.holdStorage())
-          const writesBefore = (await observe(a)).writes.length
-          if (abort) await a.evaluate(() => window.crossTab!.abortNextWrite())
-          await a.evaluate(
-            (value) => window.crossTab!.startRetirementWrite(value),
-            kind,
-          )
-          await a.waitForFunction(
-            (count) => window.crossTab!.observe().writes.length === count + 1,
-            writesBefore,
-          )
-          expect((await observe(a)).retirement.outcome).toBe('pending')
-          if (reason === 'explicit')
-            await a.evaluate(() => window.crossTab!.closeDescriptor())
-          else {
-            await b.evaluate(
-              (value) => window.crossTab!.startSchema(value),
-              reason,
-            )
-            await a.waitForFunction(
-              () => window.crossTab!.observe().versionChanges === 1,
-            )
-          }
-          expect.soft((await observe(a)).status).toBe('crashed')
-          await a.evaluate(() => window.crossTab!.releaseBarrier())
-          await a.evaluate(() => window.crossTab!.retirementDone())
-          const after = await observe(a)
-          const expected = abort
-            ? before
-            : kind === 'insert'
-              ? [...before, { id: 2, name: 'inserted' }]
-              : kind === 'update'
-                ? [{ id: 1, name: 'updated' }]
-                : kind === 'import'
-                  ? [{ id: 2, name: 'replacement' }]
-                  : []
-          expect(after.retirement.outcome).toBe(
-            abort ? 'rejected' : 'fulfilled',
-          )
-          if (abort) {
-            expect(after.retirement.native.at(-1)).not.toBe('complete')
-            await a.waitForFunction(
-              () => window.crossTab!.observe().writes.at(-1) === 'abort',
-            )
-          } else expect(after.retirement.native.at(-1)).toBe('complete')
-          assertSnapshot(
-            after.retirement.rows,
-            expected,
-            'native source at caller settlement',
-          )
-          assertSnapshot(after.rows, expected, 'native retired public rows')
-          assertSnapshot(
-            await a.evaluate(() => window.crossTab!.blockerRows()),
-            expected,
-            'native retired disk rows',
-          )
-          expect(after.status).toBe('crashed')
-          const retiredAt = after.statuses.indexOf('crashed')
-          expect(retiredAt).toBeGreaterThanOrEqual(0)
-          expect(
-            after.statuses
-              .slice(retiredAt)
-              .every((status) => status === 'crashed'),
-          ).toBe(true)
-          await a.evaluate(() => window.crossTab!.closeBlocker())
-          if (reason !== 'explicit')
-            await b.waitForFunction(
-              () => window.crossTab!.observe().schema.status === 'complete',
-            )
-        })
+        oracleRoute(`case`)
+        await withPages(context, (_events, database) =>
+          nativeAdmittedWrite(context, database, { reason, kind, abort }),
+        )
       })
 
 // Chromium DevTools supplies actual abnormal closure, including native aborts;

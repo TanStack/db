@@ -6,7 +6,9 @@ import {
   isExpressionLike,
 } from '../ir.js'
 import { UnsafeAliasPathError } from '../../errors.js'
+import { compilerIdentity, deriveCompilerValue } from './compiler-provenance.js'
 import { compileExpression, isCaseWhenConditionTrue } from './evaluators.js'
+import type { ValueIdentity } from '../equality-value-identity.js'
 import type { BasicExpression, Select, SelectValueExpression } from '../ir.js'
 import type {
   KeyedStream,
@@ -23,14 +25,6 @@ type SelectOp = (
   owned: WeakSet<object>,
 ) => void
 
-/**
- * Unwraps any Value expressions
- */
-function unwrapVal(input: any): any {
-  if (input instanceof ValClass) return input.value
-  return input
-}
-
 const UNSAFE_ALIAS_SEGMENTS = new Set([`__proto__`, `prototype`, `constructor`])
 
 function assertSafeAliasSegments(segments: ReadonlyArray<string>): void {
@@ -46,7 +40,7 @@ function assertSafeAliasSegments(segments: ReadonlyArray<string>): void {
 function mergeSourceFields(target: object, source: object): void {
   for (const key of Reflect.ownKeys(source)) {
     if (!Object.prototype.propertyIsEnumerable.call(source, key)) continue
-    defineSelectField(target, key, unwrapVal(Reflect.get(source, key)))
+    defineSelectField(target, key, Reflect.get(source, key))
   }
 }
 
@@ -117,8 +111,12 @@ function destinationOp(
 ): SelectOp {
   return (row, result, owned) => {
     const target = ownedDestination(result, path.slice(0, -1), owned)
-    const value = compiled ? unwrapVal(compiled(row)) : {}
-    if (!compiled) owned.add(value)
+    if (compiled) {
+      defineSelectField(target, path[path.length - 1]!, compiled(row))
+      return
+    }
+    const value = {}
+    owned.add(value)
     defineSelectField(target, path[path.length - 1]!, value)
   }
 }
@@ -131,25 +129,52 @@ export function processSelect(
   pipeline: NamespacedAndKeyedStream,
   select: Select,
   _allInputs: Record<string, KeyedStream>,
+  identity: ValueIdentity,
 ): NamespacedAndKeyedStream {
-  if (!isNestedSelectObject(select)) {
-    const compiled = compileSelectValue(select as SelectValueExpression)
-    return pipeline.pipe(
-      map(([key, namespacedRow]) => [
-        key,
-        { ...namespacedRow, $selected: compiled(namespacedRow) },
-      ]),
-    ) as NamespacedAndKeyedStream
-  }
-
-  const compiled = compileSelectObject(select as Record<string, any>)
+  const compiled = isNestedSelectObject(select)
+    ? (compileReturnedSourceRow(select as Record<string, unknown>) ??
+      compileSelectObject(select as Record<string, any>))
+    : compileSelectValue(select as SelectValueExpression)
   return pipeline.pipe(
-    map(([key, namespacedRow]): [unknown, NamespacedRow] => {
+    map(([key, namespacedRow]) => {
       // Object selections evaluate before copying the namespace.
       const selectResults = compiled(namespacedRow)
-      return [key, { ...namespacedRow, $selected: selectResults }]
+      const result = { ...namespacedRow, $selected: selectResults }
+      return [
+        key,
+        deriveCompilerValue(
+          result,
+          compilerIdentity(namespacedRow, identity),
+          identity,
+        ),
+      ]
     }),
+  ) as NamespacedAndKeyedStream
+}
+
+// The builder spells a returned source alias, `select(({ c }) => c)`, as that
+// alias's spread with ID 0; authored spreads count from 1 (ref-proxy.ts). The
+// returned row passes through, as it does for `.fn.select(({ c }) => c)`, so a
+// downstream callback receives that exact row (maintainer decision,
+// 2026-12-09). The reference resolves through its lexical binding, so a
+// captured parent row stays the parent's when a child alias shadows it. An
+// absent row, such as an unmatched outer-join side, still selects an empty
+// object, as its spread does.
+function compileReturnedSourceRow(
+  select: Record<string, unknown>,
+): ((row: NamespacedRow) => unknown) | undefined {
+  const [returned, ...others] = Object.keys(select)
+  if (
+    others.length > 0 ||
+    !returned?.startsWith(`__SPREAD_SENTINEL__`) ||
+    !returned.endsWith(`__0`)
   )
+    return undefined
+  const source = compileExpression(select[returned] as PropRef)
+  return (row) => {
+    const value = source(row)
+    return value !== null && typeof value === `object` ? value : {}
+  }
 }
 
 function compileSelectObject(

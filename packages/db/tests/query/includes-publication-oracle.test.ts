@@ -17,12 +17,13 @@ import { BasicIndex } from '../../src/indexes/basic-index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { createEffect } from '../../src/query/effect.js'
 import { runTrace } from '../trace-runner.js'
-import { oracleProperty } from '../oracle-config.js'
+import { oracleProperty, pass, violation } from '../oracle-config.js'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
 import { flushPromises, withExpectedRejection } from '../utils.js'
 import { registerIncludesProperty } from './includes-registration-oracle.js'
 import { createControlledCollection } from './includes-oracle-helpers.js'
 import type { TraceDriver, TraceProjection } from '../trace-runner.js'
+import type { Calibration, Observation } from '../oracle-config.js'
 import type { SyncConfig } from '../../src/types.js'
 
 /**
@@ -273,16 +274,26 @@ type PublicationContext = {
 
 // This model uses only source Maps, equality, and the declared child order. It
 // does not read either live query or any materialization state.
-function recomputeRows(context: PublicationContext): Array<PublishedRow> {
-  return [...context.model.parents.values()]
+function sourceFacts({ model }: PublicationContext) {
+  return {
+    parents: [...model.parents.values()],
+    children: [...model.children.values()],
+    otherChildren: [...model.otherChildren.values()],
+  }
+}
+
+function recomputeRows(
+  source: ReturnType<typeof sourceFacts>,
+): Array<PublishedRow> {
+  return [...source.parents]
     .sort((left, right) => left.id - right.id)
     .map((parent) => ({
       item: { ...parent },
-      children: [...context.model.children.values()]
+      children: [...source.children]
         .filter((child) => child.parentGroup === parent.group)
         .sort((left, right) => left.id - right.id)
         .map((child) => ({ ...child })),
-      otherChildren: [...context.model.otherChildren.values()]
+      otherChildren: [...source.otherChildren]
         .filter((child) => child.parentGroup === parent.group)
         .sort((left, right) => left.id - right.id)
         .map((child) => ({ ...child })),
@@ -302,7 +313,7 @@ const publicationProjection: TraceProjection<
     callbackReachStart,
   }),
   recompute: (context) => {
-    const expected = recomputeRows(context)
+    const expected = recomputeRows(sourceFacts(context))
     return {
       q1: expected.map((row) => structuredClone(row)),
       q2: expected.map((row) => structuredClone(row)),
@@ -311,19 +322,20 @@ const publicationProjection: TraceProjection<
     }
   },
   assertEqual: (observed, expected) => {
-    oracleAssertion('includes publication-oracle comparison 314', () =>
-      expect(observed.q1).toEqual(expected.q1),
+    oracleAssertion(`Q1 installed rows`, () =>
+      expect(observed.q1, `Q1 installed rows`).toEqual(expected.q1),
     )
-    oracleAssertion('includes publication-oracle comparison 315', () =>
-      expect(observed.q2).toEqual(expected.q2),
+    oracleAssertion(`Q2 installed rows`, () =>
+      expect(observed.q2, `Q2 installed rows`).toEqual(expected.q2),
     )
     if (observed.callbackReachStart !== undefined) {
       for (const layer of [`q1`, `q2`] as const) {
-        oracleAssertion('includes publication-oracle comparison 318', () =>
+        oracleAssertion(`callback reach`, () =>
           expect(
             observed.callbacks
               .slice(observed.callbackReachStart)
               .some((callback) => callback.layer === layer),
+            `callback reach for ${layer}`,
           ).toBe(true),
         )
       }
@@ -331,14 +343,14 @@ const publicationProjection: TraceProjection<
     // Each layer's own callback must be coherent. This makes no claim that
     // Q2 has already advanced while Q1's earlier callback is running.
     for (const callback of observed.callbacks) {
-      oracleAssertion('includes publication-oracle comparison 328', () =>
-        expect(callback.rows).toEqual(callback.expected),
+      oracleAssertion(`callback rows`, () =>
+        expect(callback.rows, `callback rows`).toEqual(callback.expected),
       )
       // This grammar retains one parent key. A subscription's first delivery
       // inserts it; later callbacks update it from that layer's last delivery.
       // The stream starts empty even when the Collection already has a row.
       const previous = callback.previousDeliveredRows[0]
-      oracleAssertion('includes publication-oracle comparison 333', () =>
+      oracleAssertion(`callback changes`, () =>
         expect(
           callback.changes.map(({ type, key, value, previousValue }) => ({
             type,
@@ -346,6 +358,7 @@ const publicationProjection: TraceProjection<
             value,
             previousValue,
           })),
+          `callback changes`,
         ).toEqual([
           {
             type: previous ? `update` : `insert`,
@@ -439,7 +452,7 @@ function createPublicationDriver(
             layer,
             previousDeliveredRows: context.lastDeliveredRows[layer],
             rows,
-            expected: recomputeRows(context),
+            expected: recomputeRows(sourceFacts(context)),
             changes: stripVirtualProperties(
               changes,
             ) as CallbackObservation[`changes`],
@@ -553,7 +566,7 @@ function createPublicationDriver(
     },
     cleanup: async ({ queries, sources, unsubscribe }) => {
       await withHistoryCleanup(
-        async () => undefined,
+        () => Promise.resolve(),
         () => [
           ...unsubscribe,
           () => queries.q2.cleanup(),
@@ -616,226 +629,269 @@ const publicationShapeCells = q1Shapes.flatMap((q1Shape) =>
   q2Shapes.map((q2Shape) => ({ q1Shape, q2Shape })),
 )
 
-const plainWriteLaw = `Every plain source write reaches a callback from both query layers and its synchronous checkpoints before the write yields, and each checkpoint matches the recomputed rows.`
-const transientTearLaw = `A layered tear that exists only inside the write is rejected at the in-action checkpoint, though a settled-only observation misses it.`
-const callbackOnlyTearLaw = `The callback-time comparison rejects a corrupted callback capture and a missing change batch while installed reads still agree.`
-const confirmationSidesLaw = `The optimistic and confirmed checkpoints of a confirmation are both compared, so corrupting either one is rejected.`
-const missingCallbacksLaw = `The callback-reach check rejects a checkpoint whose optimistic or rollback callbacks are missing, even when the final reads agree.`
+const layeredPublicationLaw = `Every plain source write reaches a callback from both query layers and its synchronous checkpoints before the write yields, and each checkpoint matches the recomputed rows. Optimistic confirmation and rollback expose their own cuts, and the rows and callbacks at those cuts agree with the authored source facts.`
 const heldPublicationLaw = `A held ordered repair publishes the final row once against the last public snapshot: a layout notification without a value change when the final value equals it, and one update otherwise.`
 
-// The former per-shape case body, unchanged.
-async function judgePlainWriteCheckpoints(
-  q1Shape: (typeof q1Shapes)[number],
-  q2Shape: (typeof q2Shapes)[number],
-): Promise<void> {
-  const actions: Array<PublicationAction> = [
+type LayeredPublicationHistory = (typeof publicationShapeCells)[number] & {
+  kind: `writes` | `confirmation` | `rollback`
+}
+
+const layeredPublicationHistories: Array<LayeredPublicationHistory> = [
+  ...publicationShapeCells.flatMap((cell) => [
+    { ...cell, kind: `writes` as const },
+    { ...cell, kind: `confirmation` as const },
+  ]),
+  { q1Shape: `direct`, q2Shape: `passThrough`, kind: `rollback` },
+]
+
+const layeredPublicationLabel = ({
+  q1Shape,
+  q2Shape,
+  kind,
+}: LayeredPublicationHistory) => `${kind} through ${q1Shape}/${q2Shape}`
+
+type LayeredPublicationCut = {
+  source: ReturnType<typeof sourceFacts>
+  publication: PublicationObservation
+}
+
+function layeredActions(
+  kind: LayeredPublicationHistory[`kind`],
+): Array<PublicationAction> {
+  if (kind === `confirmation`) return [{ type: `optimisticConfirm`, value: 7 }]
+  if (kind === `rollback`) return [{ type: `optimisticRollback`, value: 7 }]
+  return [
     { type: `parentScalar`, value: 7 },
     { type: `childScalar`, value: 8 },
     { type: `parentRoute`, group: 20 },
     { type: `atomicReplace`, group: 30, value: 9 },
     { type: `parentThenChild`, parentValue: 10, childValue: 11 },
   ]
+}
+
+// These labels are the model's expected schedule. The driver separately
+// records whether the real driver reached each boundary before yielding.
+function layeredCheckpoints({
+  kind,
+}: LayeredPublicationHistory): Array<string> {
+  switch (kind) {
+    case `confirmation`:
+      return [`initial`, `optimistic`, `confirmed`]
+    case `rollback`:
+      return [`initial`, `optimistic`, `rollback`, `settled rollback`]
+    case `writes`:
+      return [
+        `initial`,
+        ...layeredActions(kind).flatMap(({ type }) => [
+          `${type} before yielding 1`,
+          ...(type === `parentThenChild` ? [`${type} before yielding 2`] : []),
+          `${type} settled`,
+        ]),
+      ]
+  }
+}
+
+async function driveLayeredPublication(
+  { q1Shape, q2Shape, kind }: LayeredPublicationHistory,
+  observe: (checkpoint: string, value: LayeredPublicationCut) => void,
+): Promise<void> {
   const driver = createPublicationDriver(q1Shape, q2Shape)
+  let cut = `initial`
   await runTrace({
-    steps: actions,
+    steps: layeredActions(kind),
     driver: {
       ...driver,
-      apply: (action, context, checkpoint) => {
+      apply: async (action, context, checkpoint) => {
         const beforeCallbacks = context.callbacks.length
-        let reached = 0
-        const result = driver.apply(action, context, () => {
-          reached++
+        context.callbackReachStart = undefined
+        let returning = false
+        let checkpoints = 0
+        const applied = driver.apply(action, context, () => {
+          checkpoints += 1
+          switch (kind) {
+            case `writes`:
+              cut = `${action.type} ${returning ? `after` : `before`} yielding ${checkpoints}`
+              break
+            case `confirmation`:
+            case `rollback`:
+              cut = returning ? `rollback` : `optimistic`
+              break
+          }
           return checkpoint()
         })
-        // Capture before awaiting the async action's returned Promise.
-        const synchronousCount = reached
-        return Promise.resolve(result).then(() => {
-          for (const layer of [`q1`, `q2`] as const) {
-            expect(
-              context.callbacks
-                .slice(beforeCallbacks)
-                .some((callback) => callback.layer === layer),
-            ).toBe(true)
-          }
-          expect(synchronousCount).toBe(
-            action.type === `parentThenChild` ? 2 : 1,
-          )
-        })
+        returning = true
+        await applied
+        switch (kind) {
+          case `writes`:
+            cut = `${action.type} settled`
+            context.callbackReachStart = beforeCallbacks
+            break
+          case `confirmation`:
+            cut = `confirmed`
+            break
+          case `rollback`:
+            cut = `settled rollback`
+            break
+        }
       },
     },
-    projection: publicationProjection,
+    projection: {
+      // Source facts come from the authored input ledger. Read each layer
+      // through its public Collection and snapshot the callbacks at this cut.
+      observe: (context) => ({
+        source: sourceFacts(context),
+        publication: publicationProjection.observe(context),
+      }),
+      recompute: () => undefined,
+      assertEqual: (observed) => {
+        observe(cut, observed)
+        return undefined
+      },
+    },
   })
 }
 
-// The former per-shape case body, unchanged.
-async function judgeTransientTear(
-  q1Shape: (typeof q1Shapes)[number],
-  q2Shape: (typeof q2Shapes)[number],
-): Promise<void> {
-  const run = (observeInsideAction: boolean) => {
-    let transient = false
-    const driver = createPublicationDriver(q1Shape, q2Shape)
-    return runTrace({
-      steps: [{ type: `parentScalar` as const, value: 7 }],
-      driver: {
-        ...driver,
-        apply: (action, context, checkpoint) => {
-          transient = true
-          queueMicrotask(() => {
-            transient = false
-          })
-          return driver.apply(
-            action,
-            context,
-            observeInsideAction ? checkpoint : () => undefined,
-          )
-        },
-      },
-      projection: {
-        ...publicationProjection,
-        observe: (context) => {
-          const observed = publicationProjection.observe(context)
-          if (transient) observed.q2[0]!.item.value = -999
-          return observed
-        },
-      },
-    })
-  }
-  // The old settled-only observation misses this test-owned fault.
-  await expect(run(false)).resolves.toBeUndefined()
-  await expect(run(true)).rejects.toMatchObject({
-    name: `TraceAssertionError`,
-    checkpoint: 1,
-  })
-}
-
-// The former per-shape case body, unchanged.
-async function judgeCallbackOnlyTear(
-  q1Shape: (typeof q1Shapes)[number],
-  q2Shape: (typeof q2Shapes)[number],
-): Promise<void> {
-  const driver = createPublicationDriver(q1Shape, q2Shape)
-  let reached = 0
-  const context = await driver.setup()
-  try {
-    await driver.start?.(context)
-    await driver.apply(
-      { type: `parentScalar`, value: 7 },
-      context,
-      () => undefined,
-    )
-    const callback = context.callbacks.find((entry) => entry.layer === `q2`)
-    expect(callback).toBeDefined()
-    callback!.rows[0]!.item.value = -999
-    reached++
-    // The installed final reads still agree. This fault corrupts only the
-    // captured callback and repairs it before the write returns.
-    const observed = publicationProjection.observe(context)
-    const expected = publicationProjection.recompute(context)
-    expect(observed.q1).toEqual(expected.q1)
-    expect(observed.q2).toEqual(expected.q2)
-    expect(() =>
-      publicationProjection.assertEqual(observed, expected),
-    ).toThrowError(expect.objectContaining({ name: `AssertionError` }))
-    // Repair the row capture, then remove the whole change batch. The
-    // same callback-time comparison must reject a missing public event.
-    callback!.rows = structuredClone(callback!.expected)
-    callback!.changes = []
-    expect(() =>
-      publicationProjection.assertEqual(
-        publicationProjection.observe(context),
-        expected,
-      ),
-    ).toThrowError(expect.objectContaining({ name: `AssertionError` }))
-    expect(reached).toBe(1)
-  } finally {
-    await driver.cleanup(context)
+function modelLayeredPublication(
+  history: LayeredPublicationHistory,
+  trace: ReadonlyArray<Observation>,
+) {
+  return {
+    checkpoints: layeredCheckpoints(history),
+    rows: trace.map(({ value }) =>
+      recomputeRows((value as LayeredPublicationCut).source),
+    ),
   }
 }
 
-// The former per-shape case body, unchanged.
-async function judgeConfirmationSides(
-  q1Shape: (typeof q1Shapes)[number],
-  q2Shape: (typeof q2Shapes)[number],
-): Promise<void> {
-  for (const fault of [`none`, `optimistic`, `confirmed`] as const) {
-    const driver = createPublicationDriver(q1Shape, q2Shape)
-    let phase: `initial` | `optimistic` | `confirmed` = `initial`
-    const seen: Array<string> = []
-    let hits = 0
-    const run = runTrace({
-      steps: [{ type: `optimisticConfirm` as const, value: 7 }],
-      driver: {
-        ...driver,
-        apply: async (action, context, checkpoint) => {
-          phase = `optimistic`
-          await driver.apply(action, context, checkpoint)
-          phase = `confirmed`
-        },
-      },
-      projection: {
-        ...publicationProjection,
-        observe: (context) => {
-          seen.push(phase)
-          const observed = publicationProjection.observe(context)
-          if (phase === fault) {
-            observed.q2[0]!.item.value = -999
-            hits++
-          }
-          return observed
-        },
-      },
-    })
-    if (fault === `none`) {
-      await run
-      expect(seen).toEqual([`initial`, `optimistic`, `confirmed`])
-      expect(hits).toBe(0)
-    } else {
-      await expect(run).rejects.toMatchObject({
-        name: `TraceAssertionError`,
+function checkLayeredPublication(
+  _history: LayeredPublicationHistory,
+  trace: ReadonlyArray<Observation>,
+  expected: ReturnType<typeof modelLayeredPublication>,
+) {
+  for (const [index, { checkpoint, value }] of trace.entries()) {
+    const { publication } = value as LayeredPublicationCut
+    const rows = expected.rows[index]!
+    try {
+      publicationProjection.assertEqual(publication, {
+        q1: rows,
+        q2: rows,
+        callbacks: [],
+        callbackReachStart: undefined,
       })
-      expect(hits).toBe(1)
+    } catch (error) {
+      if (!(error instanceof Error) || error.name !== `AssertionError`)
+        throw error
+      return {
+        ...violation(
+          checkpoint,
+          `${checkpoint}: ${error.message}`,
+          layeredPublicationLaw,
+        ),
+        cause: error,
+      }
     }
   }
+  const actualCheckpoints = trace.map(({ checkpoint }) => checkpoint)
+  if (actualCheckpoints.join(`|`) !== expected.checkpoints.join(`|`))
+    return violation(
+      `publication checkpoints`,
+      `expected ${expected.checkpoints.join(`, `)}, received ${actualCheckpoints.join(`, `)}`,
+      layeredPublicationLaw,
+    )
+  return pass
 }
 
-const missingCallbackCases = [
-  { phase: `optimistic`, cut: 0, checkpoint: 1 },
-  { phase: `rollback`, cut: 1, checkpoint: 2 },
-]
+type LayeredCalibration = Calibration<
+  LayeredPublicationHistory,
+  LayeredPublicationHistory
+>
 
-// The former case body, unchanged.
-async function judgeMissingCallbacks({
-  cut,
-  checkpoint: expectedCheckpoint,
-}: (typeof missingCallbackCases)[number]): Promise<void> {
-  const driver = createPublicationDriver(`direct`, `passThrough`)
-  let reachedCuts = 0
-  let previousCallbackCount = 0
-  const run = runTrace({
-    steps: [{ type: `optimisticRollback` as const, value: 7 }],
-    driver: {
-      ...driver,
-      apply: (action, context, checkpoint) =>
-        driver.apply(action, context, () => {
-          // Remove one phase's recorded public callbacks while preserving
-          // the final reads. The callback-reach check must reject it.
-          if (reachedCuts === cut) {
-            context.callbacks.splice(previousCallbackCount)
-          }
-          reachedCuts++
-          previousCallbackCount = context.callbacks.length
-          return checkpoint()
-        }),
+function corruptLayeredCut(
+  history: LayeredPublicationHistory,
+  checkpoint: string,
+  name: string,
+  difference: string,
+  corrupt: (publication: PublicationObservation) => void,
+): LayeredCalibration {
+  return {
+    name: `${name} through ${history.q1Shape}/${history.q2Shape}`,
+    law: layeredPublicationLaw,
+    difference: `${checkpoint}: ${difference}`,
+    history: { enumerated: layeredPublicationLabel(history) },
+    corrupt: (trace) => {
+      const cut = trace.find((entry) => entry.checkpoint === checkpoint)
+      if (!cut) return undefined
+      corrupt((cut.value as LayeredPublicationCut).publication)
+      return trace
     },
-    projection: publicationProjection,
-  })
-  await expect(run).rejects.toMatchObject({
-    name: `TraceAssertionError`,
-    checkpoint: expectedCheckpoint,
-  })
-  expect(reachedCuts).toBe(2)
+  }
 }
+
+const layeredPublicationCalibrations = layeredPublicationHistories.flatMap(
+  (history): Array<LayeredCalibration> => {
+    const wrongQ2Row = (publication: PublicationObservation) => {
+      publication.q2[0]!.item.value = -999
+    }
+    switch (history.kind) {
+      case `writes`: {
+        const cut = `parentScalar before yielding 1`
+        return [
+          corruptLayeredCut(
+            history,
+            cut,
+            `rejects a transient tear`,
+            `Q2 installed rows`,
+            wrongQ2Row,
+          ),
+          corruptLayeredCut(
+            history,
+            cut,
+            `rejects a torn callback row`,
+            `callback rows`,
+            (publication) => {
+              publication.callbacks.find(
+                (callback) => callback.layer === `q2`,
+              )!.rows[0]!.item.value = -999
+            },
+          ),
+          corruptLayeredCut(
+            history,
+            cut,
+            `rejects a missing change batch`,
+            `callback changes`,
+            (publication) => {
+              publication.callbacks.find(
+                (callback) => callback.layer === `q2`,
+              )!.changes = []
+            },
+          ),
+        ]
+      }
+      case `confirmation`:
+        return [`optimistic`, `confirmed`].map((cut) =>
+          corruptLayeredCut(
+            history,
+            cut,
+            `rejects wrong ${cut} rows`,
+            `Q2 installed rows`,
+            wrongQ2Row,
+          ),
+        )
+      case `rollback`:
+        return [`optimistic`, `rollback`].map((cut) =>
+          corruptLayeredCut(
+            history,
+            cut,
+            `rejects missing ${cut} callbacks`,
+            `callback reach`,
+            (publication) => {
+              publication.callbacks.splice(publication.callbackReachStart!)
+            },
+          ),
+        )
+    }
+  },
+)
 
 const heldPublicationCases = [
   { intermediate: `A`, final: `A` },
@@ -1152,9 +1208,9 @@ describe(`layered-query publication oracle`, () => {
   oracleProperty({
     id: `includes-publication.plain-write-checkpoints`,
     law: {
-      statement: plainWriteLaw,
+      statement: layeredPublicationLaw,
       authority: `ARCHITECTURE.md, "Coherent publication", "Atomic window publication", and normative laws 8–9, stated at the start of this owner.`,
-      limits: `The eight enumerated Q1 and Q2 shape cells over controlled source Collections.`,
+      limits: `Eight Q1 and Q2 shape cells over controlled source Collections for plain writes and confirmation, and the direct pass-through rollback cell.`,
     },
     owns: [
       `src/collection/index.ts#createCollection`,
@@ -1163,120 +1219,12 @@ describe(`layered-query publication oracle`, () => {
       `src/query/effect.ts#createEffect`,
       `src/query/live-query-collection.ts#createLiveQueryCollection`,
     ],
-    histories: publicationShapeCells,
-    label: ({ q1Shape, q2Shape }) =>
-      `observes every plain write before yielding through ${q1Shape}/${q2Shape}`,
-    resolve: (cell) => ({ ...cell }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(plainWriteLaw, plan, observe, () =>
-        judgePlainWriteCheckpoints(plan.q1Shape, plan.q2Shape),
-      ),
-    check: forwardAssertionJudgment,
-  })
-
-  oracleProperty({
-    id: `includes-publication.transient-tear`,
-    law: {
-      statement: transientTearLaw,
-      authority: `ARCHITECTURE.md, "Coherent publication", "Atomic window publication", and normative laws 8–9, stated at the start of this owner.`,
-      limits: `The eight enumerated Q1 and Q2 shape cells over controlled source Collections.`,
-    },
-    owns: [
-      `src/collection/index.ts#createCollection`,
-      `src/indexes/basic-index.ts`,
-      `src/indexes/btree-index.ts`,
-      `src/query/effect.ts#createEffect`,
-      `src/query/live-query-collection.ts#createLiveQueryCollection`,
-    ],
-    histories: publicationShapeCells,
-    label: ({ q1Shape, q2Shape }) =>
-      `rejects a transient layered tear through ${q1Shape}/${q2Shape}`,
-    resolve: (cell) => ({ ...cell }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(transientTearLaw, plan, observe, () =>
-        judgeTransientTear(plan.q1Shape, plan.q2Shape),
-      ),
-    check: forwardAssertionJudgment,
-  })
-
-  oracleProperty({
-    id: `includes-publication.callback-only-tear`,
-    law: {
-      statement: callbackOnlyTearLaw,
-      authority: `ARCHITECTURE.md, "Coherent publication", "Atomic window publication", and normative laws 8–9, stated at the start of this owner.`,
-      limits: `The eight enumerated Q1 and Q2 shape cells over controlled source Collections.`,
-    },
-    owns: [
-      `src/collection/index.ts#createCollection`,
-      `src/indexes/basic-index.ts`,
-      `src/indexes/btree-index.ts`,
-      `src/query/effect.ts#createEffect`,
-      `src/query/live-query-collection.ts#createLiveQueryCollection`,
-    ],
-    histories: publicationShapeCells,
-    label: ({ q1Shape, q2Shape }) =>
-      `rejects a callback-only tear before reads recover through ${q1Shape}/${q2Shape}`,
-    resolve: (cell) => ({ ...cell }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(callbackOnlyTearLaw, plan, observe, () =>
-        judgeCallbackOnlyTear(plan.q1Shape, plan.q2Shape),
-      ),
-    check: forwardAssertionJudgment,
-  })
-
-  oracleProperty({
-    id: `includes-publication.confirmation-sides`,
-    law: {
-      statement: confirmationSidesLaw,
-      authority: `ARCHITECTURE.md, "Coherent publication", "Atomic window publication", and normative laws 8–9, stated at the start of this owner.`,
-      limits: `The eight enumerated Q1 and Q2 shape cells over controlled source Collections.`,
-    },
-    owns: [
-      `src/collection/index.ts#createCollection`,
-      `src/indexes/basic-index.ts`,
-      `src/indexes/btree-index.ts`,
-      `src/query/effect.ts#createEffect`,
-      `src/query/live-query-collection.ts#createLiveQueryCollection`,
-    ],
-    histories: publicationShapeCells,
-    label: ({ q1Shape, q2Shape }) =>
-      `checks both sides of confirmation through ${q1Shape}/${q2Shape}`,
-    resolve: (cell) => ({ ...cell }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(confirmationSidesLaw, plan, observe, () =>
-        judgeConfirmationSides(plan.q1Shape, plan.q2Shape),
-      ),
-    check: forwardAssertionJudgment,
-  })
-
-  oracleProperty({
-    id: `includes-publication.missing-callbacks`,
-    law: {
-      statement: missingCallbacksLaw,
-      authority: `ARCHITECTURE.md, "Coherent publication", "Atomic window publication", and normative laws 8–9, stated at the start of this owner.`,
-      limits: `The two enumerated optimistic and rollback cuts in the direct pass-through shape.`,
-    },
-    owns: [
-      `src/collection/index.ts#createCollection`,
-      `src/indexes/basic-index.ts`,
-      `src/indexes/btree-index.ts`,
-      `src/query/effect.ts#createEffect`,
-      `src/query/live-query-collection.ts#createLiveQueryCollection`,
-    ],
-    histories: missingCallbackCases,
-    label: ({ phase }) =>
-      `rejects missing ${phase} callbacks at the public checkpoint`,
-    resolve: (missingCase) => ({ ...missingCase }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(missingCallbacksLaw, plan, observe, () =>
-        judgeMissingCallbacks(plan),
-      ),
-    check: forwardAssertionJudgment,
+    histories: layeredPublicationHistories,
+    label: layeredPublicationLabel,
+    model: modelLayeredPublication,
+    driver: driveLayeredPublication,
+    check: checkLayeredPublication,
+    calibrations: layeredPublicationCalibrations,
   })
 
   for (const campaign of publicationCampaigns(

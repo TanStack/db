@@ -40,7 +40,10 @@ import type { LoadSubsetOptions, SyncConfig } from '../src/types.js'
  * The cell witnesses live in collection-subscription-lifecycle-cells.test.ts.
  * Each case there declares the cells it may reach, and the coverage audit in
  * that file fails if a legal cell was never observed, and that file also
- * checks the size of the cell table and scenario grammar. This file keeps the
+ * checks the size of the cell table and scenario grammar. The start cells, a
+ * reentry inside the adapter's own loadSubset call, are generated histories
+ * of subscription-reentrancy.adapter-call-ownership in
+ * collection-subscription-reentrancy-oracle.test.ts. This file keeps the
  * model checks and the properties that run the scenario drivers. Counts, signals, errors, readiness, owners, and
  * rows are checked separately.
  *

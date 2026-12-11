@@ -1,9 +1,14 @@
 import { MultiSet } from '@tanstack/db-ivm'
 import { UnsupportedRootScalarSelectError } from '../../errors.js'
-import { normalizeOrderByPaths } from '../compiler/expressions.js'
 import { buildQuery, getQueryIR } from '../builder/index.js'
 import {
+  isProviderOrderPath,
+  resolveCompareOptions,
+} from '../compiler/order-by.js'
+import {
+  PropRef,
   collectCollectionSources,
+  followRef,
   isExpressionLike,
   requireCollectionSource,
 } from '../ir.js'
@@ -194,45 +199,30 @@ export function reconcileChangesForD2<
 }
 
 /**
- * Compute orderBy/limit subscription hints for an alias.
- * Returns normalised orderBy and effective limit suitable for passing to
- * `subscribeChanges`, or `undefined` values when the query's orderBy cannot
- * be scoped to the given alias (e.g. cross-collection refs or aggregates), or
- * when its resolved string collation is a local custom comparator.
+ * Compute a subscription order hint for a lexical source. The ordered loader
+ * owns prefix bounds because it can account for later query operators.
  */
 export function computeSubscriptionOrderByHints(
-  query: Pick<QueryIR, `orderBy` | `limit` | `offset`>,
-  alias: string,
+  query: QueryIR,
+  sourceId: string,
   queryCompareOptions: StringCollationConfig,
-): { orderBy: OrderBy | undefined; limit: number | undefined } {
-  const { orderBy, limit, offset } = query
-  const effectiveLimit = limit == null ? undefined : limit + (offset ?? 0)
-
-  const normalizedOrderBy = orderBy
-    ? normalizeOrderByPaths(orderBy, alias)
-    : undefined
-
-  const usesCustomLocalOrder =
-    normalizedOrderBy?.some(
-      (clause) =>
-        (clause.compareOptions.stringSort ?? queryCompareOptions.stringSort) ===
-        `custom`,
-    ) ?? false
-
-  // Only pass orderBy when it is scoped to this alias and uses simple refs,
-  // to avoid leaking cross-collection paths into backend-specific compilers.
-  const canPassOrderBy =
-    !usesCustomLocalOrder &&
-    (normalizedOrderBy?.every((clause) => {
-      const exp = clause.expression
-      if (exp.type !== `ref`) return false
-      const path = exp.path
-      return Array.isArray(path) && path.length === 1
-    }) ??
-      false)
-
-  return {
-    orderBy: canPassOrderBy ? normalizedOrderBy : undefined,
-    limit: canPassOrderBy ? effectiveLimit : undefined,
+): OrderBy | undefined {
+  const { orderBy } = query
+  if (!orderBy?.length) return
+  const providerOrder: OrderBy = []
+  for (const clause of orderBy) {
+    const { expression } = clause
+    const compareOptions = resolveCompareOptions(clause, queryCompareOptions)
+    if (expression.type !== `ref` || compareOptions.stringSort === `custom`)
+      return
+    const field = followRef(query, expression, undefined)
+    if (
+      field?.sourceId !== sourceId ||
+      field.path.length !== 1 ||
+      !isProviderOrderPath(field.path)
+    )
+      return
+    providerOrder.push({ compareOptions, expression: new PropRef(field.path) })
   }
+  return providerOrder
 }

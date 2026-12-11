@@ -1,10 +1,22 @@
 import { isDeepStrictEqual } from 'node:util'
+import { D2 } from '@tanstack/db-ivm'
 import fc from 'fast-check'
 import { Temporal } from 'temporal-polyfill'
 import { describe, expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
-import { and, createLiveQueryCollection, eq } from '../../src/query/index.js'
+import {
+  add,
+  and,
+  coalesce,
+  createLiveQueryCollection,
+  eq,
+  toArray,
+} from '../../src/query/index.js'
+import { Query, getQueryIR } from '../../src/query/builder/index.js'
+import { compileQuery } from '../../src/query/compiler/index.js'
+import { createEffect } from '../../src/query/effect.js'
+import { PropRef } from '../../src/query/ir.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -12,8 +24,13 @@ import {
   recordedAssertionJudgment,
   rejectAt,
 } from '../oracle-assertion-adapter.js'
-import { oracleProperty } from '../oracle-config.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
+import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
 import { runTrace } from '../trace-runner.js'
+import { flushPromises, withOracleCleanup } from '../utils.js'
+import { createControlledCollection } from './includes-oracle-helpers.js'
+import { createScopedSource } from './includes-scope-identity-oracle.js'
+import { countSourceWork } from './includes-work-counter-support.js'
 import {
   checkWithCleanup,
   createEqualitySource,
@@ -24,7 +41,11 @@ import type {
   EqualityRow,
   JoinPair,
 } from './cold-join-support.js'
+import type { BasicExpression } from '../../src/query/ir.js'
 import type { Collection } from '../../src/collection/index.js'
+import type { LazyCollectionCallbacks } from '../../src/query/compiler/joins.js'
+import type { RefLeaf } from '../../src/query/builder/types.js'
+import type { InitialQueryBuilder } from '../../src/query/index.js'
 import type {
   ChangeMessage,
   LoadSubsetOptions,
@@ -1166,4 +1187,1698 @@ describe(`compound join relational oracle`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+/** A windowed QueryRef contributes its already-windowed relation to a join.
+ * Running a keyed acquisition before an inner limit, offset, or findOne can
+ * replace a globally preceding row with a matching one. A transparent
+ * projection over that QueryRef cannot change this operator order.
+ */
+const coldJoinWindows = [`plain`, `limit`, `offset`, `findOne`] as const
+const coldJoinPlacements = [
+  `joined`,
+  `computed key`,
+  `join chain`,
+  `wrapped`,
+  `main`,
+  `wrapped main`,
+  `source union`,
+  `computed source union`,
+  `joined fallback in source union`,
+  `joined source union`,
+  `computed joined source union`,
+  `projected fallback joined source union`,
+  `wrapped joined source union`,
+  `result union`,
+  `result union with a raw operand`,
+] as const
+const coldJoinReceivers = [`Collection`, `Effect`] as const
+type ColdJoinWindow = (typeof coldJoinWindows)[number]
+type ColdJoinPlacement = (typeof coldJoinPlacements)[number]
+type ColdJoinReceiver = (typeof coldJoinReceivers)[number]
+type ColdJoinBoundaryHistory = {
+  window: ColdJoinWindow
+  placement: ColdJoinPlacement
+  receiver: ColdJoinReceiver
+  key: number
+  rank: number
+  descending: boolean
+  computedOrder: boolean
+  reverseEquality: boolean
+}
+type BoundaryCandidate = {
+  id: number
+  key: number
+  rank: number
+  fallbackKey?: number
+}
+const coldJoinBoundaries = coldJoinWindows.flatMap((window) =>
+  coldJoinPlacements.flatMap((placement) =>
+    coldJoinReceivers.map((receiver) => ({
+      window,
+      placement,
+      receiver,
+      state: `${window}/${placement}/${receiver}`,
+    })),
+  ),
+)
+const requiredColdJoinBoundary = new WeakMap<ColdJoinBoundaryHistory, string>()
+function requireColdJoinBoundary(
+  sample: ColdJoinBoundaryHistory,
+  {
+    window,
+    placement,
+    receiver,
+  }: Pick<ColdJoinBoundaryHistory, `window` | `placement` | `receiver`>,
+) {
+  const construction = { ...sample, window, placement, receiver }
+  requiredColdJoinBoundary.set(
+    construction,
+    `${window}/${placement}/${receiver}`,
+  )
+  return construction
+}
+
+function coldBoundaryCandidates(
+  key: number,
+  rank: number,
+  descending: boolean,
+): Array<BoundaryCandidate> {
+  const direction = descending ? -1 : 1
+  // The first ranked row can't join. Two rows share the wanted key, so an
+  // offset applied after keyed acquisition will wrongly drop one of them.
+  return [
+    { id: 4, key: key + 2, rank: rank + 3 * direction, fallbackKey: key + 2 },
+    { id: 2, key, rank: rank + direction, fallbackKey: key },
+    { id: 1, key: key + 1, rank },
+    { id: 3, key, rank: rank + 2 * direction, fallbackKey: key },
+  ]
+}
+
+function coldBoundarySource(
+  candidates: ReadonlyArray<BoundaryCandidate>,
+  requests: Array<Array<number>>,
+) {
+  const installed = new Set<number>()
+  return createCollection<BoundaryCandidate, number>({
+    getKey: (row) => row.id,
+    syncMode: `on-demand`,
+    autoIndex: `eager`,
+    defaultIndexType: BTreeIndex,
+    sync: {
+      sync({ begin, write, commit, markReady }) {
+        markReady()
+        return {
+          loadSubset({ where, orderBy, limit, offset, cursor }) {
+            const rows = candidates.filter(
+              (row) =>
+                (!where || evaluateReferenceExpression(where, row) === true) &&
+                (!cursor ||
+                  evaluateReferenceExpression(cursor.whereFrom, row) === true ||
+                  evaluateReferenceExpression(cursor.whereCurrent, row) ===
+                    true),
+            )
+            const matching = rows.map(({ id }) => id).sort()
+            for (const { expression, compareOptions } of [
+              ...(orderBy ?? []),
+            ].reverse()) {
+              const rank = (row: BoundaryCandidate) =>
+                Number(evaluateReferenceExpression(expression, row))
+              const sign = compareOptions.direction === `desc` ? -1 : 1
+              rows.sort((left, right) => sign * (rank(left) - rank(right)))
+            }
+            const start = cursor ? 0 : (offset ?? 0)
+            const loaded = rows.slice(
+              start,
+              limit === undefined ? undefined : start + limit,
+            )
+            requests.push(matching)
+            begin()
+            for (const row of loaded) {
+              if (installed.has(row.id)) continue
+              installed.add(row.id)
+              write({ type: `insert`, value: row })
+            }
+            return commit()
+          },
+          unloadSubset() {},
+        }
+      },
+    },
+  })
+}
+
+const coldJoinBoundaryLaw = `A cold join consumes a QueryRef after its authored window. A direct stored-field operand with an applicable index receives keyed acquisition. Keyed acquisition preserves the candidates for a source window and the matches of a computed join key with a fallback.`
+
+oracleProperty({
+  id: `cold-join.source-window-boundary`,
+  law: {
+    statement: coldJoinBoundaryLaw,
+    authority: `The live-query guide's Compound Join Conditions and Ordering and Pagination, plus live/ARCHITECTURE.md's QueryRef identity, initial readiness, and Physical planning and work contracts.`,
+    limits: `Four numeric cold candidate rows, one keyed eager anchor, and limit, offset, or findOne in stored-field or computed order at the start of a Collection or Effect. The QueryRef can be joined directly, below a projection, or over a source union, or used as the main side alone, below a projection, or in either union form. No replay, provider invalidation, or mutable window coverage.`,
+  },
+  owns: [
+    `src/query/compiler/joins.ts#processJoins`,
+    `src/query/compiler/joins.ts#getActiveSource`,
+    `src/query/compiler/lazy-targets.ts#getLazyLoadTargets`,
+    `src/query/compiler/lazy-targets.ts#hasResultWindow`,
+    `src/query/compiler/lazy-targets.ts#getTargetsFromQueryRef`,
+    `src/query/compiler/lazy-targets.ts#getTargetsFromExpression`,
+    `src/query/compiler/lazy-targets.ts#containsUnionFrom`,
+    `src/query/compiler/lazy-targets.ts#getTargetsFromPropRef`,
+    `src/query/compiler/lazy-targets.ts#getTargetsFromSource`,
+    `src/query/ir.ts#followRef`,
+  ],
+  histories: {
+    arbitrary: fc
+      .record({
+        window: fc.constantFrom(...coldJoinWindows),
+        placement: fc.constantFrom(...coldJoinPlacements),
+        receiver: fc.constantFrom(...coldJoinReceivers),
+        key: fc.integer({ min: -20, max: 20 }),
+        rank: fc.integer({ min: -100, max: 100 }),
+        descending: fc.boolean(),
+        computedOrder: fc.boolean(),
+        reverseEquality: fc.boolean(),
+      })
+      .map(
+        (sample) => requireColdJoinBoundary(sample, sample),
+        (sample) => sample as ColdJoinBoundaryHistory,
+      ),
+    runs: 20,
+    fixedSeeds: [2326],
+    states: coldJoinBoundaries.map(({ state }) => state),
+    constructed: coldJoinBoundaries.flatMap((boundary) =>
+      (boundary.window === `plain` ||
+      boundary.placement === `joined source union` ||
+      boundary.placement === `computed joined source union` ||
+      boundary.placement === `projected fallback joined source union` ||
+      boundary.placement === `wrapped joined source union`
+        ? [false]
+        : [false, true]
+      ).map((computedOrder) => ({
+        name: `${boundary.state}${computedOrder ? ` / computed order` : ``}`,
+        enters: [boundary.state],
+        build: (sample: ColdJoinBoundaryHistory) =>
+          requireColdJoinBoundary({ ...sample, computedOrder }, boundary),
+      })),
+    ),
+  },
+  resolve(sample) {
+    return {
+      ...sample,
+      candidates: coldBoundaryCandidates(
+        sample.key,
+        sample.rank,
+        sample.descending,
+      ),
+      required:
+        requiredColdJoinBoundary.get(sample) ??
+        `${sample.window}/${sample.placement}/${sample.receiver}`,
+    }
+  },
+  model({ candidates, key, rank, window, descending, placement }) {
+    const resultUnion =
+      placement === `result union` ||
+      placement === `result union with a raw operand`
+    const computedKey =
+      placement === `computed key` ||
+      placement === `computed source union` ||
+      placement === `joined fallback in source union` ||
+      placement === `computed joined source union` ||
+      placement === `projected fallback joined source union`
+    const alternate: BoundaryCandidate = {
+      id: 10,
+      key,
+      rank: rank + (descending ? -4 : 4),
+    }
+    const relation =
+      placement === `joined source union` ||
+      placement === `computed joined source union` ||
+      placement === `projected fallback joined source union` ||
+      placement === `wrapped joined source union`
+        ? [...candidates, alternate]
+        : [...candidates]
+    const ranked = relation.sort((left, right) =>
+      descending ? right.rank - left.rank : left.rank - right.rank,
+    )
+    const selected =
+      window === `offset`
+        ? ranked.slice(1)
+        : window === `plain`
+          ? ranked
+          : ranked.slice(0, 1)
+    // A union of already-windowed branches introduces the alternate after the
+    // candidate window. An outer window over the union considers both branches.
+    if (
+      placement === `source union` ||
+      placement === `computed source union` ||
+      placement === `joined fallback in source union` ||
+      resultUnion
+    )
+      selected.push(alternate)
+    const joined = selected
+      .filter((row) => {
+        const matches =
+          (computedKey ? (row.fallbackKey ?? key) : row.key) === key
+        return matches && (placement !== `join chain` || row.id === 2)
+      })
+      .map(({ id }) => id)
+    return {
+      ids:
+        joined.length === 0
+          ? [null]
+          : joined.sort((left, right) => left - right),
+      keyedCandidateIds:
+        window === `plain` && !computedKey && !resultUnion
+          ? candidates
+              .filter((row) => row.key === key)
+              .map(({ id }) => id)
+              .sort()
+          : undefined,
+    }
+  },
+  async driver(
+    {
+      window,
+      placement,
+      receiver,
+      candidates,
+      key,
+      rank,
+      descending,
+      computedOrder,
+      reverseEquality,
+    },
+    observe,
+  ) {
+    const requests: Array<Array<number>> = []
+    const source = coldBoundarySource(candidates, requests)
+    const anchor = createControlledCollection(`cold-join-window-anchor`, [
+      {
+        id: 10,
+        key,
+        targetId: placement === `joined fallback in source union` ? 1 : 2,
+        rank: rank + (descending ? -4 : 4),
+      },
+    ]).collection
+    const author = (q: InitialQueryBuilder) => {
+      const scoped = q.from({ candidate: source }).select(({ candidate }) => ({
+        joinedId: candidate.id,
+        joinKey: candidate.key,
+        fallbackKey: candidate.fallbackKey,
+      }))
+      const byRank = scoped.orderBy(
+        ({ candidate }) =>
+          computedOrder ? add(candidate.rank, 0) : candidate.rank,
+        descending ? `desc` : `asc`,
+      )
+      const operand: typeof scoped =
+        window === `limit`
+          ? byRank.limit(1)
+          : window === `offset`
+            ? byRank.offset(1)
+            : window === `findOne`
+              ? byRank.findOne()
+              : scoped
+      const compare = (left: RefLeaf<number>, right: RefLeaf<number | null>) =>
+        reverseEquality ? eq(right, left) : eq(left, right)
+      const compareComputed = (
+        left: RefLeaf<number>,
+        right: RefLeaf<number | undefined> | undefined,
+      ) =>
+        reverseEquality
+          ? eq(coalesce(right, key), left)
+          : eq(left, coalesce(right, key))
+      if (placement === `join chain`) {
+        const records = q.from({ candidate: source })
+        const orderedRecords = records.orderBy(
+          ({ candidate }) =>
+            computedOrder ? add(candidate.rank, 0) : candidate.rank,
+          descending ? `desc` : `asc`,
+        )
+        const firstOperand: typeof records =
+          window === `limit`
+            ? orderedRecords.limit(1)
+            : window === `offset`
+              ? orderedRecords.offset(1)
+              : window === `findOne`
+                ? orderedRecords.findOne()
+                : records
+        return q
+          .from({ left: anchor })
+          .leftJoin({ peer: firstOperand }, ({ left, peer }) =>
+            compare(left.key, peer.key),
+          )
+          .rightJoin({ right: anchor }, ({ peer, right }) =>
+            compare(right.targetId, peer.id),
+          )
+          .select(({ peer }) => ({ id: coalesce(peer.id, null) }))
+      }
+      if (
+        placement === `joined source union` ||
+        placement === `computed joined source union` ||
+        placement === `projected fallback joined source union` ||
+        placement === `wrapped joined source union`
+      ) {
+        const combined = q
+          .unionAll({ candidate: source, alternate: anchor })
+          .select(({ candidate, alternate }) => ({
+            joinedId: coalesce(candidate.id, alternate.id),
+            joinKey: coalesce(candidate.key, alternate.key),
+            fallbackKey: coalesce(candidate.fallbackKey, alternate.key),
+            fallback: key,
+          }))
+        const orderedUnion = combined.orderBy(
+          ({ candidate, alternate }) =>
+            coalesce(candidate.rank, alternate.rank),
+          descending ? `desc` : `asc`,
+        )
+        const unionOperand: typeof combined =
+          window === `limit`
+            ? orderedUnion.limit(1)
+            : window === `offset`
+              ? orderedUnion.offset(1)
+              : window === `findOne`
+                ? orderedUnion.findOne()
+                : combined
+        if (placement === `wrapped joined source union`) {
+          const wrapper = q
+            .from({ inner: unionOperand })
+            .select(({ inner }) => ({
+              joinedId: inner.joinedId,
+              joinKey: inner.joinKey,
+            }))
+          return q
+            .from({ anchor })
+            .leftJoin({ peer: wrapper }, ({ anchor: row, peer }) =>
+              compare(row.key, peer.joinKey),
+            )
+            .select(({ peer }) => ({ id: coalesce(peer.joinedId, null) }))
+        }
+        return q
+          .from({ anchor })
+          .leftJoin({ peer: unionOperand }, ({ anchor: row, peer }) => {
+            if (placement === `computed joined source union`)
+              return compareComputed(row.key, peer.fallbackKey)
+            if (placement === `projected fallback joined source union`) {
+              const mixed = coalesce(peer.fallbackKey, peer.fallback)
+              return reverseEquality ? eq(mixed, row.key) : eq(row.key, mixed)
+            }
+            return compare(row.key, peer.joinKey)
+          })
+          .select(({ peer }) => ({ id: coalesce(peer.joinedId, null) }))
+      }
+      if (
+        placement === `result union` ||
+        placement === `result union with a raw operand`
+      ) {
+        const alternate = q
+          .from({ alternate: anchor })
+          .select(({ alternate: row }) => ({
+            joinedId: row.id,
+            joinKey: row.key,
+          }))
+        return q
+          .unionAll(operand, alternate)
+          .rightJoin({ anchor }, ({ joinKey, anchor: row }) => {
+            if (placement === `result union`) return compare(row.key, joinKey)
+            // An explicit IR operand can name the same union input without
+            // the wildcard proxy's nominal qualification.
+            const field = new PropRef<number>([`joinKey`])
+            return reverseEquality ? eq(field, row.key) : eq(row.key, field)
+          })
+          .select(({ joinedId, anchor: row }) => ({
+            id: coalesce(joinedId, null),
+            // A raw UNION ALL join reads its input joinKey even when the
+            // final projection names an unrelated output joinKey.
+            joinKey: row.key,
+          }))
+      }
+      if (placement === `joined fallback in source union`)
+        return q
+          .unionAll({ candidate: operand, alternate: anchor })
+          .leftJoin(
+            { fallback: anchor },
+            ({ candidate, alternate, fallback }) =>
+              eq(coalesce(candidate.joinedId, alternate.id), fallback.targetId),
+          )
+          .rightJoin(
+            { anchor },
+            ({ candidate, alternate, fallback, anchor: row }) => {
+              const keyExpression = coalesce(
+                candidate.fallbackKey,
+                alternate.key,
+                fallback.key,
+              )
+              return reverseEquality
+                ? eq(keyExpression, row.key)
+                : eq(row.key, keyExpression)
+            },
+          )
+          .select(({ candidate, alternate }) => ({
+            id: coalesce(candidate.joinedId, alternate.id, null),
+          }))
+      if (placement === `source union` || placement === `computed source union`)
+        return q
+          .unionAll({ candidate: operand, alternate: anchor })
+          .rightJoin({ anchor }, ({ candidate, alternate, anchor: row }) => {
+            const keyExpression =
+              placement === `computed source union`
+                ? coalesce(candidate.fallbackKey, alternate.key, key)
+                : coalesce(candidate.joinKey, alternate.key)
+            return reverseEquality
+              ? eq(keyExpression, row.key)
+              : eq(row.key, keyExpression)
+          })
+          .select(({ candidate, alternate }) => ({
+            id: coalesce(candidate.joinedId, alternate.id, null),
+          }))
+      if (placement === `main`)
+        return q
+          .from({ peer: operand })
+          .rightJoin({ anchor }, ({ peer, anchor: row }) =>
+            compare(row.key, peer.joinKey),
+          )
+          .select(({ peer }) => ({ id: coalesce(peer.joinedId, null) }))
+      if (placement === `wrapped` || placement === `wrapped main`) {
+        const projected = q.from({ inner: operand }).select(({ inner }) => ({
+          joinedId: inner.joinedId,
+          joinKey: inner.joinKey,
+        }))
+        if (placement === `wrapped main`)
+          return q
+            .from({ peer: projected })
+            .rightJoin({ anchor }, ({ peer, anchor: row }) =>
+              compare(row.key, peer.joinKey),
+            )
+            .select(({ peer }) => ({ id: coalesce(peer.joinedId, null) }))
+        return q
+          .from({ anchor })
+          .leftJoin({ peer: projected }, ({ anchor: row, peer }) =>
+            compare(row.key, peer.joinKey),
+          )
+          .select(({ peer }) => ({ id: coalesce(peer.joinedId, null) }))
+      }
+      if (window === `plain`)
+        return q
+          .from({ anchor })
+          .leftJoin({ peer: source }, ({ anchor: row, peer }) =>
+            placement === `computed key`
+              ? compareComputed(row.key, peer.fallbackKey)
+              : compare(row.key, peer.key),
+          )
+          .select(({ peer }) => ({ id: coalesce(peer.id, null) }))
+      return q
+        .from({ anchor })
+        .leftJoin({ peer: operand }, ({ anchor: row, peer }) =>
+          placement === `computed key`
+            ? compareComputed(row.key, peer.fallbackKey)
+            : compare(row.key, peer.joinKey),
+        )
+        .select(({ peer }) => ({ id: coalesce(peer.joinedId, null) }))
+    }
+    const build = () => createLiveQueryCollection(author)
+    let live: ReturnType<typeof build> | undefined
+    let effect: ReturnType<typeof createEffect> | undefined
+    const effectRows = new Map<number | string, number | null>()
+    let outcome: string | undefined
+    await withOracleCleanup(async () => {
+      const cold = source.size === 0
+      try {
+        if (receiver === `Collection`) {
+          live = build()
+          await live.preload()
+        } else {
+          effect = createEffect<{ id: number | null }>({
+            query: author,
+            onBatch(events) {
+              for (const event of events) {
+                if (event.type === `exit`) effectRows.delete(event.key)
+                else effectRows.set(event.key, event.value.id)
+              }
+            },
+            onSourceError(error) {
+              outcome = error.message
+            },
+          })
+          await flushPromises()
+        }
+      } catch (error) {
+        outcome = error instanceof Error ? error.message : String(error)
+      }
+      const ids = live?.toArray.map(({ id }) => id) ?? [...effectRows.values()]
+      observe(
+        `cold join result`,
+        outcome ?? ids.sort((left, right) => (left ?? -1) - (right ?? -1)),
+      )
+      observe(`provider candidates`, requests)
+      if (cold && requests.length > 0)
+        observe(`reach`, `${window}/${placement}/${receiver}`)
+    }, [
+      () => live?.cleanup(),
+      () => effect?.dispose(),
+      () => anchor.cleanup(),
+      () => source.cleanup(),
+    ])
+  },
+  check({ required }, trace, expected) {
+    const at = (name: string) =>
+      trace.find(({ checkpoint }) => checkpoint === name)?.value
+    const acquisition = at(`provider candidates`) as
+      Array<Array<number>> | undefined
+    return (
+      differs(
+        `cold join result`,
+        coldJoinBoundaryLaw,
+        at(`cold join result`),
+        expected.ids,
+      ) ??
+      (expected.keyedCandidateIds === undefined
+        ? undefined
+        : differs(
+            `keyed acquisition`,
+            coldJoinBoundaryLaw,
+            acquisition?.[0],
+            expected.keyedCandidateIds,
+          )) ??
+      differs(
+        `cold source reach`,
+        coldJoinBoundaryLaw,
+        at(`reach`),
+        required,
+      ) ??
+      pass
+    )
+  },
+  calibrations: [
+    {
+      name: `rejects a captured provider call without cold source reach`,
+      law: coldJoinBoundaryLaw,
+      history: { constructed: `limit/joined/Collection` },
+      corrupt: (trace) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    },
+  ],
+})
+
+/** A lazy acquisition belongs to the set of still-matching active rows.
+ * Retraction of one of two contributors keeps coverage. A nullish row has no
+ * covering request, and the last retraction retires the existing coverage.
+ * The provider can keep installed rows after release, so observe leases and
+ * joined results separately.
+ */
+const joinDemandLaw = `Cold join demand covers every satisfiable active key, keeps that coverage while any row still needs it, and releases disjoint acquisitions.`
+type JoinDemandHistory = {
+  receiver: ColdJoinReceiver
+  group: number
+  absent: null | undefined
+}
+type JoinDemandLease = {
+  options: LoadSubsetOptions
+  groups: Array<number>
+  releases: number
+}
+const requiredJoinDemand = new WeakMap<JoinDemandHistory, ColdJoinReceiver>()
+
+function requireJoinDemand(
+  sample: JoinDemandHistory,
+  receiver: ColdJoinReceiver,
+) {
+  const result = { ...sample, receiver }
+  requiredJoinDemand.set(result, receiver)
+  return result
+}
+
+oracleProperty({
+  id: `cold-join.demand-ownership`,
+  law: {
+    statement: joinDemandLaw,
+    authority: `The live-query guide's Compound Join Conditions and live/ARCHITECTURE.md's Demand grouping and ownership, initial demand, and lazy-demand growth and contraction laws.`,
+    limits: `Four active-source identities, including duplicate and nullish keys, an indexed cold source, batched writes, and synchronous applied receipts through Collection and Effect. The source retains cached rows when a lease is released.`,
+  },
+  owns: [`src/query/compiler/joins.ts#processJoins`],
+  histories: {
+    arbitrary: fc
+      .record({
+        receiver: fc.constantFrom(...coldJoinReceivers),
+        group: fc.integer({ min: -40, max: 40 }),
+        absent: fc.constantFrom(null, undefined),
+      })
+      .map(
+        (sample) => requireJoinDemand(sample, sample.receiver),
+        (sample) => sample as JoinDemandHistory,
+      ),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: coldJoinReceivers,
+    constructed: coldJoinReceivers.map((receiver) => ({
+      name: receiver,
+      enters: [receiver],
+      build: (sample: JoinDemandHistory) => requireJoinDemand(sample, receiver),
+    })),
+  },
+  resolve(sample) {
+    const { receiver, group, absent } = sample
+    const first = { id: 1, group }
+    const duplicate = { id: 2, group }
+    const missing = { id: 3, group: absent }
+    const next = { id: 4, group: group + 1 }
+    return {
+      receiver,
+      required: requiredJoinDemand.get(sample) ?? receiver,
+      candidates: [group, group + 1].map((value, index) => ({
+        id: 10 + index,
+        group: value,
+      })),
+      frames: [
+        [missing],
+        [first, duplicate, missing],
+        [duplicate, missing],
+        [duplicate, missing, next],
+        [missing, next],
+        [missing],
+        [first, missing],
+        [],
+      ],
+    }
+  },
+  model({ candidates, frames }) {
+    return frames.map((rows) => ({
+      groups: new Set(
+        rows.flatMap(({ group }) => (group == null ? [] : [group])),
+      ),
+      rows: rows.map(({ id, group }) => ({
+        id,
+        peer: candidates.find((row) => row.group === group)?.id ?? null,
+      })),
+    }))
+  },
+  async driver({ receiver, candidates, frames }, observe) {
+    const active = createControlledCollection(`join-demand-active`, frames[0])
+    const leases: Array<JoinDemandLease> = []
+    const source = createCollection({
+      getKey: (row: (typeof candidates)[number]) => row.id,
+      syncMode: `on-demand`,
+      autoIndex: `eager`,
+      defaultIndexType: BTreeIndex,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          markReady()
+          return {
+            loadSubset(options) {
+              const matched = candidates.filter(
+                (row) =>
+                  !options.where ||
+                  evaluateReferenceExpression(options.where, row) === true,
+              )
+              leases.push({
+                options,
+                groups: matched.map(({ group }) => group),
+                releases: 0,
+              })
+              begin()
+              for (const value of matched)
+                if (!source.has(value.id)) write({ type: `insert`, value })
+              return commit()
+            },
+            unloadSubset(options) {
+              const lease = leases.find((entry) => entry.options === options)
+              if (!lease)
+                throw new Error(
+                  `Provider received an unknown join demand release`,
+                )
+              lease.releases++
+            },
+          }
+        },
+      },
+    })
+    const author = (q: InitialQueryBuilder) =>
+      q
+        .from({ active: active.collection })
+        .leftJoin({ cold: source }, ({ active: row, cold }) =>
+          eq(row.group, cold.group),
+        )
+        .select(({ active: row, cold }) => ({
+          id: row.id,
+          peer: coalesce(cold.id, null),
+        }))
+    const build = () => createLiveQueryCollection(author)
+    let live: ReturnType<typeof build> | undefined
+    let effect: ReturnType<typeof createEffect> | undefined
+    const events = new Map<
+      number | string,
+      { id: number; peer: number | null }
+    >()
+    await withOracleCleanup(async () => {
+      if (receiver === `Collection`) {
+        live = build()
+        await live.preload()
+      } else {
+        effect = createEffect<{ id: number; peer: number | null }>({
+          query: author,
+          onBatch(batch) {
+            for (const event of batch) {
+              if (event.type === `exit`) events.delete(event.key)
+              else events.set(event.key, event.value)
+            }
+          },
+        })
+      }
+      let before = frames[0]!
+      for (const [index, frame] of frames.entries()) {
+        if (index > 0) {
+          const removing = before.filter(
+            (row) => !frame.some(({ id }) => id === row.id),
+          )
+          const adding = frame.filter(
+            (row) => !before.some(({ id }) => id === row.id),
+          )
+          active.writeBatch([
+            ...removing.map((value) => ({ type: `delete` as const, value })),
+            ...adding.map((value) => ({ type: `insert` as const, value })),
+          ])
+        }
+        await flushPromises()
+        const rows = live?.toArray ?? [...events.values()]
+        observe(`settled/${index}`, {
+          rows: rows
+            .map(({ id, peer }) => ({ id, peer }))
+            .sort((left, right) => left.id - right.id),
+          leases: leases.map(({ groups, releases }) => ({ groups, releases })),
+        })
+        before = frame
+      }
+      if (leases.length > 0) observe(`reach`, receiver)
+    }, [
+      () => live?.cleanup(),
+      () => effect?.dispose(),
+      () => active.collection.cleanup(),
+      () => source.cleanup(),
+    ])
+  },
+  check({ required }, trace, expected) {
+    for (const [index, wanted] of expected.entries()) {
+      const checkpoint = `settled/${index}`
+      const received = trace.find((entry) => entry.checkpoint === checkpoint)
+        ?.value as
+        | {
+            rows: typeof wanted.rows
+            leases: Array<Omit<JoinDemandLease, `options`>>
+          }
+        | undefined
+      const rows = differs(
+        checkpoint,
+        joinDemandLaw,
+        received?.rows,
+        wanted.rows,
+      )
+      if (rows) return rows
+      const active = received!.leases.filter(({ releases }) => releases === 0)
+      const covers = [...wanted.groups].every((group) =>
+        active.some(({ groups }) => groups.includes(group)),
+      )
+      const respectsOwnership =
+        received!.leases.every(
+          ({ groups, releases }) => groups.length > 0 && releases <= 1,
+        ) &&
+        active.every(({ groups }) =>
+          groups.some((group) => wanted.groups.has(group)),
+        )
+      if (!covers || !respectsOwnership)
+        return violation(
+          checkpoint,
+          `Provider leases disagreed with the active join keys.`,
+          joinDemandLaw,
+          { expected: [...wanted.groups], actual: received!.leases },
+        )
+    }
+    return (
+      differs(
+        `demand history reach`,
+        joinDemandLaw,
+        trace.find(({ checkpoint }) => checkpoint === `reach`)?.value,
+        required,
+      ) ?? pass
+    )
+  },
+})
+
+/** Effect disposal retires every source, even if the first provider in a
+ * source-union demand calls dispose while that demand is being delivered.
+ * The second provider must never start work for the disposed Effect.
+ */
+const joinDemandDisposalLaw = `Disposing an Effect during one provider's lazy acquisition stops delivery to its remaining source targets.`
+const disposedDuringUnionDemand = `disposed inside the first source-union demand`
+
+oracleProperty({
+  id: `cold-join.demand-disposal`,
+  law: {
+    statement: joinDemandDisposalLaw,
+    authority: `Live-query ARCHITECTURE.md, Source cancellation and applied settlement, plus the Effect object's public dispose contract.`,
+    limits: `Two cold source-union operands using a direct coalesced stored key. Disposal is reentrant through synchronous loadSubset after Effect construction. No independent transport or asynchronous cleanup claim.`,
+  },
+  owns: [`src/query/compiler/joins.ts#processJoins`],
+  histories: {
+    arbitrary: fc.record({
+      group: fc.integer({ min: -40, max: 40 }),
+      reverseEquality: fc.boolean(),
+    }),
+    runs: 10,
+    fixedSeeds: [2326],
+    states: [disposedDuringUnionDemand],
+    constructed: [
+      {
+        name: disposedDuringUnionDemand,
+        enters: [disposedDuringUnionDemand],
+        build: (sample: { group: number; reverseEquality: boolean }) => ({
+          ...sample,
+        }),
+      },
+    ],
+  },
+  resolve: (sample) => ({ ...sample }),
+  model: () => ({
+    calls: 1,
+    stopped: true,
+    eventsAfterDisposal: 0,
+    errors: [],
+  }),
+  async driver({ group, reverseEquality }, observe) {
+    type Peer = { id: number; group: number }
+    const active = createControlledCollection<Peer>(
+      `join-demand-disposal-active`,
+    )
+    let effect: ReturnType<typeof createEffect> | undefined
+    let calls = 0
+    let stopped = false
+    let eventsAfterDisposal = 0
+    const errors: Array<string> = []
+    function makePeer() {
+      return createCollection<Peer, number>({
+        getKey: (row) => row.id,
+        syncMode: `on-demand`,
+        autoIndex: `eager`,
+        defaultIndexType: BTreeIndex,
+        sync: {
+          sync({ markReady }) {
+            markReady()
+            return {
+              loadSubset() {
+                calls++
+                if (!effect)
+                  throw new Error(`The Effect has not finished construction`)
+                effect.dispose()
+                stopped = true
+                return true
+              },
+            }
+          },
+        },
+      })
+    }
+    const first = makePeer()
+    const second = makePeer()
+    await withOracleCleanup(async () => {
+      effect = createEffect({
+        query: (q) =>
+          q
+            .unionAll({ first, second })
+            .rightJoin(
+              { active: active.collection },
+              ({ first: left, second: right, active: row }) => {
+                const unionKey = coalesce(left.group, right.group)
+                return reverseEquality
+                  ? eq(row.group, unionKey)
+                  : eq(unionKey, row.group)
+              },
+            )
+            .select(({ active: row }) => ({ id: row.id })),
+        onBatch(batch) {
+          if (stopped) eventsAfterDisposal += batch.length
+        },
+        onError(error) {
+          errors.push(String(error))
+        },
+        onSourceError(error) {
+          errors.push(error.message)
+        },
+      })
+      await flushPromises()
+      try {
+        active.write(`insert`, { id: 1, group })
+        await flushPromises()
+        active.write(`insert`, { id: 2, group: group + 1 })
+        await flushPromises()
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error))
+      }
+      observe(`Effect disposal`, {
+        calls,
+        stopped,
+        eventsAfterDisposal,
+        errors,
+      })
+      if (stopped) observe(`reach`, disposedDuringUnionDemand)
+    }, [
+      () => effect?.dispose(),
+      () => active.collection.cleanup(),
+      () => first.cleanup(),
+      () => second.cleanup(),
+    ])
+  },
+  check(_plan, trace, expected) {
+    return (
+      differs(
+        `Effect disposal`,
+        joinDemandDisposalLaw,
+        trace.find(({ checkpoint }) => checkpoint === `Effect disposal`)?.value,
+        expected,
+      ) ??
+      differs(
+        `disposal reach`,
+        joinDemandDisposalLaw,
+        trace.find(({ checkpoint }) => checkpoint === `reach`)?.value,
+        disposedDuringUnionDemand,
+      ) ??
+      pass
+    )
+  },
+})
+
+/** The compiler delivers one demand set for the currently supported groups.
+ * Retired groups must not add iteration work to future demand delivery. The
+ * driver counts demand records visited during a synchronous graph run. The
+ * reference only counts active group names from the applied source rows.
+ * A computed peer key has no stored-field demand plan. Its graph still joins
+ * rows, but no keyed demand exists whose entries a later turn needs to visit.
+ */
+const retiredJoinDemandState = `many retired groups with one active group`
+const noJoinDemandState = `join without a keyed-demand plan`
+const joinDemandWorkPlans = [`stored key`, `computed key`] as const
+const joinDemandWorkState = (plan: (typeof joinDemandWorkPlans)[number]) =>
+  plan === `stored key` ? retiredJoinDemandState : noJoinDemandState
+const retiredJoinDemandLaw = `Retired join groups add no demand keys or iteration over retained demand entries to a later graph step. A join without a keyed-demand plan visits no keyed-demand entries.`
+
+type JoinWorkHistory = {
+  base: number
+  churn: number
+  plan: (typeof joinDemandWorkPlans)[number]
+}
+const requiredJoinDemandWork = new WeakMap<JoinWorkHistory, string>()
+
+oracleProperty({
+  id: `cold-join.retired-demand-work`,
+  law: {
+    statement: retiredJoinDemandLaw,
+    authority: `Live-query ARCHITECTURE.md, Physical planning and work, and Demand grouping and ownership. Only currently active demand parameters are kept.`,
+    limits: `One LEFT join driven by its public compiler's D2 streams, with an indexed stored peer key or a computed peer key that admits no keyed-demand plan. Legal integer insertions and retractions vary the number of retired keys. The synchronous Map iteration counter recognizes the current demand records and makes no retained-heap, elapsed-time, or provider traffic claim.`,
+  },
+  owns: [`src/query/compiler/joins.ts#processJoins`],
+  histories: {
+    arbitrary: fc.record({
+      base: fc.integer({ min: -100, max: 100 }),
+      churn: fc.integer({ min: 3, max: 12 }),
+      plan: fc.constantFrom(...joinDemandWorkPlans),
+    }),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: [retiredJoinDemandState, noJoinDemandState],
+    constructed: joinDemandWorkPlans.flatMap((plan) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: `${joinDemandWorkState(plan)}/${index}`,
+        enters: [joinDemandWorkState(plan)],
+        build(sample: JoinWorkHistory) {
+          const history = { ...sample, plan }
+          requiredJoinDemandWork.set(history, joinDemandWorkState(plan))
+          return history
+        },
+      })),
+    ),
+  },
+  resolve: (sample) => ({
+    ...sample,
+    requiredState: requiredJoinDemandWork.get(sample),
+    groups: Array.from(
+      { length: sample.churn },
+      (_, index) => sample.base + index + 1,
+    ),
+  }),
+  model: ({ base, plan }) => ({
+    wanted: plan === `stored key` ? [base] : [],
+    plans: plan === `stored key` ? 1 : 0,
+    maxDemandEntries: plan === `stored key` ? 1 : 0,
+  }),
+  async driver({ base, groups, plan }, observe) {
+    type DemandRow = { id: number; group: number }
+    const active =
+      createControlledCollection<DemandRow>(`retired-join-active`).collection
+    const peer = createControlledCollection<DemandRow>(
+      `retired-join-peer`,
+      [],
+      { autoIndex: `eager` },
+    ).collection
+    await withOracleCleanup(() => {
+      const graph = new D2()
+      const input = graph.newInput<[number, DemandRow]>()
+      const peerInput = graph.newInput<[number, DemandRow]>()
+      const query = getQueryIR(
+        new Query()
+          .from({ active })
+          .leftJoin({ peer }, ({ active: row, peer: other }) =>
+            eq(
+              row.group,
+              plan === `stored key` ? other.group : add(other.group, 0),
+            ),
+          )
+          .select(({ active: row }) => ({ id: row.id })),
+      )
+      const callbacks: Record<string, LazyCollectionCallbacks> = {}
+      compileQuery(
+        query,
+        { active: input, peer: peerInput },
+        { [active.id]: active, [peer.id]: peer },
+        {},
+        callbacks,
+        new Set(),
+        {},
+        () => {},
+      )
+      const deliveries: Array<Array<unknown>> = []
+      const plans = Object.values(callbacks).flatMap(
+        (state) => state.plans ?? [],
+      ).length
+      for (const state of Object.values(callbacks))
+        state.setDemand = (_plan, keys) => {
+          deliveries.push([...keys])
+        }
+      graph.finalize()
+      const push = (row: DemandRow, weight: number) => {
+        input.sendData([[[row.id, row], weight]])
+        graph.run()
+      }
+      push({ id: 1, group: base }, 1)
+      for (const [index, group] of groups.entries()) {
+        const retired = { id: index + 2, group }
+        push(retired, 1)
+        push(retired, -1)
+      }
+      const sentinel = { id: groups.length + 2, group: base }
+      const keySpace = new Set([base, ...groups])
+      const values = Map.prototype.values
+      let seenDemandEntries = 0
+      try {
+        Map.prototype.values = function (this: Map<unknown, unknown>) {
+          const records = values.call(this)
+          for (const record of records)
+            if (
+              record &&
+              typeof record === `object` &&
+              `key` in record &&
+              typeof record.key === `number` &&
+              keySpace.has(record.key) &&
+              `weight` in record &&
+              typeof record.weight === `number`
+            )
+              seenDemandEntries++
+          return values.call(this)
+        }
+        deliveries.length = 0
+        push(sentinel, 1)
+      } finally {
+        Map.prototype.values = values
+      }
+      const delivered = deliveries.at(-1) ?? []
+      observe(`registered demand plans`, plans)
+      observe(`current demand`, delivered)
+      observe(`demand entries visited`, seenDemandEntries)
+      if (
+        groups.length >= 3 &&
+        (plan === `stored key` ? deliveries.length > 0 : plans === 0)
+      )
+        observe(`reach`, joinDemandWorkState(plan))
+    }, [() => active.cleanup(), () => peer.cleanup()])
+  },
+  check({ plan, requiredState }, trace, expected) {
+    const at = (name: string) =>
+      trace.find(({ checkpoint }) => checkpoint === name)?.value
+    const visitCount = at(`demand entries visited`)
+    return (
+      differs(
+        `registered demand plans`,
+        retiredJoinDemandLaw,
+        at(`registered demand plans`),
+        expected.plans,
+      ) ??
+      differs(
+        `current demand`,
+        retiredJoinDemandLaw,
+        at(`current demand`),
+        expected.wanted,
+      ) ??
+      (typeof visitCount !== `number` || visitCount > expected.maxDemandEntries
+        ? violation(
+            `demand entries visited`,
+            `Retired groups grew the cost of a later demand.`,
+            retiredJoinDemandLaw,
+            { expected: expected.maxDemandEntries, actual: visitCount },
+          )
+        : undefined) ??
+      differs(
+        `retirement reach`,
+        retiredJoinDemandLaw,
+        at(`reach`),
+        requiredState ?? joinDemandWorkState(plan),
+      ) ??
+      pass
+    )
+  },
+  calibrations: [
+    ...joinDemandWorkPlans.flatMap((plan) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: `${joinDemandWorkState(plan)}/${index} rejects missing constructed reach`,
+        law: retiredJoinDemandLaw,
+        history: { constructed: `${joinDemandWorkState(plan)}/${index}` },
+        corrupt: (
+          trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+        ) => trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+      })),
+    ),
+    ...joinDemandWorkPlans.map((plan) => ({
+      name: `${plan} rejects unrelated demand iteration`,
+      law: retiredJoinDemandLaw,
+      history: { constructed: `${joinDemandWorkState(plan)}/0` },
+      corrupt: (trace: ReadonlyArray<{ checkpoint: string; value: unknown }>) =>
+        trace.map((entry) =>
+          entry.checkpoint === `demand entries visited`
+            ? { ...entry, value: 2 }
+            : entry,
+        ),
+    })),
+  ],
+})
+
+/** An include's outer equality filters its source result. The source QueryRef
+ * already carries its own window. The parent route can parameterize that
+ * source, but cannot move the child equality across an authored window.
+ */
+const includeSourceWindowLaw = `An include correlates against the rows produced by its windowed source QueryRef.`
+const includeWindows = [`limit`, `offset`, `findOne`] as const
+type IncludeSourceWindowHistory = {
+  window: (typeof includeWindows)[number]
+  group: number
+  start: number
+  descending: boolean
+}
+const requiredIncludeSourceWindow = new WeakMap<
+  IncludeSourceWindowHistory,
+  (typeof includeWindows)[number]
+>()
+function requireIncludeSourceWindow(
+  sample: IncludeSourceWindowHistory,
+  window: (typeof includeWindows)[number],
+) {
+  const construction = { ...sample, window }
+  requiredIncludeSourceWindow.set(construction, window)
+  return construction
+}
+
+oracleProperty({
+  id: `cold-join.include-source-window`,
+  law: {
+    statement: includeSourceWindowLaw,
+    authority: `The live-query Guide's ordering and pagination and includes clauses, with live/ARCHITECTURE.md's QueryRef identity and parent-route ordering rules.`,
+    limits: `One parent, four numeric cold rows, and one source QueryRef consumed by an inline toArray include. One computed order, checked after applied preload. Parent context affects only the enclosing equality.`,
+  },
+  owns: [`src/query/compiler/lazy-targets.ts#getLazyLoadTargets`],
+  histories: {
+    arbitrary: fc
+      .record({
+        window: fc.constantFrom(...includeWindows),
+        group: fc.integer({ min: -40, max: 40 }),
+        start: fc.integer({ min: -100, max: 100 }),
+        descending: fc.boolean(),
+      })
+      .map(
+        (sample) => requireIncludeSourceWindow(sample, sample.window),
+        (sample) => sample as IncludeSourceWindowHistory,
+      ),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: includeWindows,
+    constructed: includeWindows.map((window) => ({
+      name: window,
+      enters: [window],
+      build: (sample: IncludeSourceWindowHistory) =>
+        requireIncludeSourceWindow(sample, window),
+    })),
+  },
+  resolve: (sample) => ({
+    ...sample,
+    candidates: coldBoundaryCandidates(
+      sample.group,
+      sample.start,
+      sample.descending,
+    ),
+    required: requiredIncludeSourceWindow.get(sample) ?? sample.window,
+  }),
+  model({ candidates, descending, window, group }) {
+    const compare = (left: BoundaryCandidate, right: BoundaryCandidate) =>
+      descending ? right.rank - left.rank : left.rank - right.rank
+    const ranked = [...candidates].sort(compare)
+    const visible = window === `offset` ? ranked.slice(1) : ranked.slice(0, 1)
+    return visible
+      .filter(({ key }) => key === group)
+      .map(({ id }) => id)
+      .sort((left, right) => left - right)
+  },
+  async driver({ candidates, descending, group, window }, observe) {
+    const requests: Array<Array<number>> = []
+    const source = coldBoundarySource(candidates, requests)
+    const parent = createControlledCollection(`include-window-parent`, [
+      { id: 1, group },
+    ]).collection
+    const build = () =>
+      createLiveQueryCollection((q) =>
+        q.from({ parent }).select(({ parent: row }) => {
+          const ranked = q
+            .from({ raw: source })
+            .orderBy(({ raw }) => add(raw.rank, 0), descending ? `desc` : `asc`)
+            .select(({ raw }) => ({ id: raw.id, group: raw.key }))
+          // findOne at a source boundary exports one row. The outer include
+          // remains an array, regardless of the inner QueryRef's singleton form.
+          const operand: typeof ranked =
+            window === `limit`
+              ? ranked.limit(1)
+              : window === `offset`
+                ? ranked.offset(1)
+                : ranked.findOne()
+          return {
+            id: row.id,
+            children: toArray(
+              q
+                .from({ shown: operand })
+                .where(({ shown }) => eq(shown.group, row.group))
+                .select(({ shown }) => ({ id: shown.id })),
+            ),
+          }
+        }),
+      )
+    let live: ReturnType<typeof build> | undefined
+    await withOracleCleanup(async () => {
+      const cold = source.size === 0
+      try {
+        live = build()
+        await live.preload()
+        observe(
+          `included children`,
+          live.toArray[0]?.children
+            .map(({ id }) => id)
+            .sort((left, right) => left - right),
+        )
+      } catch (error) {
+        observe(
+          `included children`,
+          error instanceof Error ? error.message : String(error),
+        )
+      }
+      if (cold && requests.length > 0) observe(`reach`, window)
+    }, [() => live?.cleanup(), () => parent.cleanup(), () => source.cleanup()])
+  },
+  check({ required }, trace, expected) {
+    return (
+      differs(
+        `included children`,
+        includeSourceWindowLaw,
+        trace.find(({ checkpoint }) => checkpoint === `included children`)
+          ?.value,
+        expected,
+      ) ??
+      differs(
+        `cold included source`,
+        includeSourceWindowLaw,
+        trace.find(({ checkpoint }) => checkpoint === `reach`)?.value,
+        required,
+      ) ??
+      pass
+    )
+  },
+})
+
+/**
+ * Unequal installed sizes have an established physical-plan promise:
+ * indexes.test.ts, "should use index of biggest collection when inner-joining
+ * collections", reads the smaller side and looks up its keys on the larger.
+ * This receiver makes that promise independent of a particular tie choice.
+ *
+ * The grammar warms either one row on the larger backend or both complete
+ * source Collections through lawful peer live queries. Installed sizes are
+ * then strictly unequal. Both skew directions use an applicable key index.
+ * Adding backend rows that can never match must not grow the larger side's
+ * requested candidate set or local examined/delivered rows. This is a partial
+ * cached-size planning law, not a guarantee of globally optimal transfer from
+ * partial cardinalities, correlated pushdown, tie direction, or wire bytes.
+ * Swapping the larger role rejects fixed-side choices; the two warmups
+ * distinguish uninstalled from resident fillers. Population two and growth
+ * one supply the smallest unequal case. Equal installed sizes are excluded.
+ */
+type InnerSizeHistory = {
+  larger: `main` | `joined`
+  warm: `one peer` | `complete peers`
+  population: number
+  extra: number
+  base: number
+  gap: number
+}
+const innerSizeCells = ([`main`, `joined`] as const).flatMap((larger) =>
+  ([`one peer`, `complete peers`] as const).map((warm) => ({ larger, warm })),
+)
+const innerSizeState = ({
+  larger,
+  warm,
+}: Pick<InnerSizeHistory, `larger` | `warm`>) =>
+  `${larger} has larger installed size after ${warm}`
+const innerSizeWarmSignature = (
+  { warm }: Pick<InnerSizeHistory, `warm`>,
+  population: number,
+) => ({
+  larger: warm === `one peer` ? 1 : population,
+  smaller: warm === `one peer` ? 0 : 1,
+})
+const requiredInnerSize = new WeakMap<InnerSizeHistory, string>()
+const innerSizeLaw = `An indexed inner join with unequal installed source sizes reads the smaller input and requests only its matching keys from the larger input; unrelated larger-side rows do not increase that local work.`
+type InnerSizeSample = {
+  rows: Array<{ main: number; joined: number }>
+  largerCandidates: Array<Array<number>>
+  work: { examined: number; delivered: number; prefiltered: number }
+  meter: boolean
+  before: { larger: number; smaller: number }
+  acquired: boolean
+}
+
+oracleProperty({
+  id: `cold-join.unequal-inner-input-work`,
+  law: {
+    statement: innerSizeLaw,
+    authority: `Established indexed inner-join planning contract in tests/query/indexes.test.ts: should use index of biggest collection when inner-joining collections. The guide's first-equality candidate loading uses the stored equality key.`,
+    limits: `Two on-demand sources, numeric stored equality keys with explicit BTree indexes, strictly unequal installed sizes, either skew direction, one matching pair and unmatched larger-side fillers; base population 2–64, growth 1–64, positive numeric IDs and key gaps 1–4. Peer warmups finish before measurement. Measures requested candidate cardinality and local examined/delivered rows, not backend scans, wire bytes, elapsed latency, ties, globally optimal choices from partial cardinalities, or correlated pushdown.`,
+  },
+  owns: [`src/query/compiler/joins.ts#processJoins`],
+  histories: {
+    arbitrary: fc.record({
+      larger: fc.constantFrom(`main` as const, `joined` as const),
+      warm: fc.constantFrom(`one peer` as const, `complete peers` as const),
+      population: fc.integer({ min: 2, max: 64 }),
+      extra: fc.integer({ min: 1, max: 64 }),
+      base: fc.integer({ min: 1, max: 100 }),
+      gap: fc.integer({ min: 1, max: 4 }),
+    }),
+    runs: 12,
+    fixedSeeds: [2326],
+    states: innerSizeCells.map(innerSizeState),
+    constructed: innerSizeCells.flatMap((cell) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: `${innerSizeState(cell)}/${index}`,
+        enters: [innerSizeState(cell)],
+        build(sample: InnerSizeHistory) {
+          const history = { ...sample, ...cell }
+          requiredInnerSize.set(history, innerSizeState(cell))
+          return history
+        },
+      })),
+    ),
+  },
+  resolve(history) {
+    return { ...history, requiredState: requiredInnerSize.get(history) }
+  },
+  model(history) {
+    const { base } = history
+    // Only the first key occurs on both sides. The rest of the larger source
+    // cannot contribute to the result or its candidate demands.
+    const main = [{ id: base, key: base }]
+    const joined = [{ id: base + 1000, key: base }]
+    return {
+      rows: main.flatMap((left) =>
+        joined
+          .filter((right) => left.key === right.key)
+          .map((right) => ({
+            main: left.id,
+            joined: right.id,
+          })),
+      ),
+      mainCandidates: [base],
+      joinedCandidates: [base + 1000],
+      signatures: [
+        innerSizeWarmSignature(history, history.population),
+        innerSizeWarmSignature(history, history.population + history.extra),
+      ],
+    }
+  },
+  async driver(history, observe) {
+    const run = async (population: number): Promise<InnerSizeSample> => {
+      const rows = (firstId: number, large: boolean) =>
+        Array.from({ length: large ? population : 1 }, (_, index) => ({
+          id: firstId + index,
+          key: history.base + index * history.gap,
+        }))
+      const mainRows = rows(history.base, history.larger === `main`)
+      const joinedRows = rows(history.base + 1000, history.larger === `joined`)
+      const main = createScopedSource(`inner-size-main`, mainRows, `onDemand`)
+      const joined = createScopedSource(
+        `inner-size-joined`,
+        joinedRows,
+        `onDemand`,
+      )
+      main.collection.createIndex((row) => row.key, { indexType: BTreeIndex })
+      joined.collection.createIndex((row) => row.key, { indexType: BTreeIndex })
+      const larger = history.larger === `main` ? main : joined
+      const smaller = history.larger === `main` ? joined : main
+      const largerRows = history.larger === `main` ? mainRows : joinedRows
+      let largerPeer: { cleanup: () => Promise<void> } | undefined
+      let smallerPeer: { cleanup: () => Promise<void> } | undefined
+      let live:
+        | {
+            cleanup: () => Promise<void>
+            toArray: Array<{ main: number; joined: number }>
+          }
+        | undefined
+      return withOracleCleanup(async () => {
+        const peer = createLiveQueryCollection((q) => {
+          const from = q.from({ row: larger.collection })
+          return history.warm === `one peer`
+            ? from.where(({ row }) => eq(row.id, largerRows[0]!.id))
+            : from
+        })
+        largerPeer = peer
+        await peer.preload()
+        if (history.warm === `complete peers`) {
+          const peer = createLiveQueryCollection((q) =>
+            q.from({ row: smaller.collection }),
+          )
+          smallerPeer = peer
+          await peer.preload()
+        }
+        const before = {
+          larger: larger.collection.size,
+          smaller: smaller.collection.size,
+        }
+        main.requests.length = 0
+        joined.requests.length = 0
+        // Stored-prefilter iteration bypasses public entries()/get(). Count
+        // each evaluated stored row as well, then calibrate that meter against
+        // an explicit complete traversal before the measured query starts.
+        const state = larger.collection._state
+        const entriesPassing = state.entriesPassing.bind(state)
+        let prefiltered = 0
+        state.entriesPassing = function* (predicate) {
+          yield* entriesPassing((row) => {
+            prefiltered++
+            return predicate(row)
+          })
+        }
+        for (const entry of state.entriesPassing(() => true)) void entry
+        const meter = prefiltered === before.larger
+        prefiltered = 0
+        const work = countSourceWork(larger.collection)
+        const query = createLiveQueryCollection((q) =>
+          q
+            .from({ main: main.collection })
+            .innerJoin({ joined: joined.collection }, ({ main, joined }) =>
+              eq(main.key, joined.key),
+            )
+            .select(({ main, joined }) => ({
+              main: main.id,
+              joined: joined.id,
+            })),
+        )
+        live = query
+        await query.preload()
+        // Interpret the adapter's actual predicates independently of the
+        // planner. These are candidate scopes, even for already installed rows.
+        const candidates = larger.requests.map((serialized) => {
+          const predicate = JSON.parse(serialized) as BasicExpression | null
+          return largerRows
+            .filter(
+              (row) =>
+                predicate === null ||
+                evaluateReferenceExpression(predicate, row) === true,
+            )
+            .map(({ id }) => id)
+        })
+        return {
+          rows: query.toArray.map(({ main, joined }) => ({ main, joined })),
+          largerCandidates: candidates,
+          work: { ...work(), prefiltered },
+          meter,
+          before,
+          acquired: main.requests.length > 0 && joined.requests.length > 0,
+        }
+      }, [
+        () => live?.cleanup(),
+        () => largerPeer?.cleanup(),
+        () => smallerPeer?.cleanup(),
+        () => main.collection.cleanup(),
+        () => joined.collection.cleanup(),
+      ])
+    }
+    const samples = [
+      await run(history.population),
+      await run(history.population + history.extra),
+    ]
+    observe(`unequal input samples`, samples)
+    if (
+      samples.every(
+        ({ before, acquired, meter }, index) =>
+          isDeepStrictEqual(
+            before,
+            innerSizeWarmSignature(
+              history,
+              history.population + (index === 0 ? 0 : history.extra),
+            ),
+          ) &&
+          acquired &&
+          meter,
+      )
+    )
+      observe(`reach`, innerSizeState(history))
+  },
+  check(history, trace, expected) {
+    const samples = trace.find(
+      ({ checkpoint }) => checkpoint === `unequal input samples`,
+    )?.value as Array<InnerSizeSample> | undefined
+    if (samples?.length !== 2)
+      return violation(
+        `unequal input samples`,
+        `The paired source observations are absent.`,
+        innerSizeLaw,
+      )
+    for (const [index, sample] of samples.entries()) {
+      const signatureMismatch = differs(
+        `peer warm signature`,
+        innerSizeLaw,
+        sample.before,
+        expected.signatures[index],
+      )
+      if (signatureMismatch) return signatureMismatch
+      if (!sample.meter)
+        return violation(
+          `stored row meter`,
+          `The stored-prefilter traversal did not count every installed row.`,
+          innerSizeLaw,
+        )
+      const rowMismatch = differs(
+        `joined rows`,
+        innerSizeLaw,
+        sample.rows,
+        expected.rows,
+      )
+      if (rowMismatch) return rowMismatch
+      const allowed =
+        history.larger === `main`
+          ? expected.mainCandidates
+          : expected.joinedCandidates
+      if (
+        sample.largerCandidates.some((request) =>
+          request.some((key) => !allowed.includes(key)),
+        )
+      )
+        return violation(
+          `larger source candidates`,
+          `An unequal-size inner join acquired an unrelated larger-side key.`,
+          innerSizeLaw,
+        )
+    }
+    return (
+      differs(
+        `larger local work`,
+        innerSizeLaw,
+        samples[1]!.work,
+        samples[0]!.work,
+      ) ??
+      differs(
+        `unequal input reach`,
+        innerSizeLaw,
+        trace.find(({ checkpoint }) => checkpoint === `reach`)?.value,
+        history.requiredState ?? innerSizeState(history),
+      ) ??
+      pass
+    )
+  },
+  calibrations: [
+    ...innerSizeCells.flatMap((cell) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: `${innerSizeState(cell)}/${index} rejects missing generated reach`,
+        law: innerSizeLaw,
+        history: { constructed: `${innerSizeState(cell)}/${index}` },
+        corrupt: (
+          trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+        ) => trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+      })),
+    ),
+    ...innerSizeCells.map((cell) => ({
+      name: `${innerSizeState(cell)} rejects an incomplete peer warm signature`,
+      law: innerSizeLaw,
+      history: { constructed: `${innerSizeState(cell)}/0` },
+      corrupt: (trace: ReadonlyArray<{ checkpoint: string; value: unknown }>) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `unequal input samples`) return entry
+          const samples = entry.value as Array<InnerSizeSample>
+          return {
+            ...entry,
+            value: samples.map((sample) => ({
+              ...sample,
+              before: {
+                ...sample.before,
+                smaller: cell.warm === `one peer` ? 1 : 0,
+              },
+            })),
+          }
+        }),
+    })),
+    ...innerSizeCells.map((cell) => ({
+      name: `${innerSizeState(cell)} rejects unrelated local work`,
+      law: innerSizeLaw,
+      history: { constructed: `${innerSizeState(cell)}/0` },
+      corrupt: (trace: ReadonlyArray<{ checkpoint: string; value: unknown }>) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `unequal input samples`) return entry
+          const samples = entry.value as Array<InnerSizeSample>
+          return {
+            ...entry,
+            value: samples.map((sample, index) =>
+              index === 0
+                ? sample
+                : {
+                    ...sample,
+                    work: {
+                      ...sample.work,
+                      examined: sample.work.examined + 1,
+                    },
+                  },
+            ),
+          }
+        }),
+    })),
+  ],
 })

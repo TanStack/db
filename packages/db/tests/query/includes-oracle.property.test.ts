@@ -2409,6 +2409,8 @@ describe(`includes recompute oracle`, () => {
       `src/collection/index.ts#createCollection`,
       `src/query/equality-value-identity.ts#createValueIdentity`,
       `src/query/live-query-collection.ts#createLiveQueryCollection`,
+      `src/query/live/materialized-pipeline.ts#materializeCompilation`,
+      `src/query/live/materialized-pipeline.ts#materializeRelation`,
       `src/query/live/public-key-reduction.ts#routeKey`,
       `src/query/query-once.ts#queryOnce`,
     ],

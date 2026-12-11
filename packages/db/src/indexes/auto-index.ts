@@ -3,37 +3,26 @@ import { indexableOperations } from '../query/builder/functions.js'
 import { hasVirtualPropPath } from '../virtual-props'
 import { findIndexForField } from '../utils/index-optimization.js'
 import { codedWarning, devBuild } from '../error-message.js'
-import { checkCollectionSizeForIndex, isDevModeEnabled } from './index-registry'
+import { checkCollectionSizeForIndex } from './index-registry'
 import type { CompareOptions } from '../query/builder/types'
 import type { BasicExpression } from '../query/ir'
 import type { CollectionImpl } from '../collection/index.js'
 import type { IndexReader } from './base-index.js'
 
-function shouldAutoIndex(collection: CollectionImpl<any, any, any, any, any>) {
-  // Only proceed if auto-indexing is enabled
-  // Note: autoIndex: 'eager' without defaultIndexType is caught at construction time
-  // in CollectionImpl, so we don't need to check for it here.
-  return collection.config.autoIndex === `eager`
-}
-
 export function ensureIndexForField<
   T extends Record<string, any>,
   TKey extends string | number,
 >(
-  fieldName: string,
   fieldPath: Array<string>,
   collection: CollectionImpl<T, TKey, any, any, any>,
   compareOptions?: CompareOptions,
   canUse?: (index: IndexReader<TKey>) => boolean,
 ) {
-  if (hasVirtualPropPath(fieldPath)) {
+  // Indexes retain stored rows, whereas predicates read exposed row roots.
+  // Their root identities differ; only field paths can serve these reads.
+  if (fieldPath.length === 0 || hasVirtualPropPath(fieldPath)) {
     return
   }
-  const autoIndex = shouldAutoIndex(collection)
-  if (!autoIndex && !isDevModeEnabled()) {
-    return
-  }
-
   const compareOpts = compareOptions ?? {
     ...DEFAULT_COMPARE_OPTIONS,
     ...collection.compareOptions,
@@ -51,7 +40,7 @@ export function ensureIndexForField<
     return // Index already exists
   }
 
-  if (!autoIndex) {
+  if (collection.config.autoIndex !== `eager`) {
     checkCollectionSizeForIndex(
       collection.id || `unknown`,
       collection.size,
@@ -95,62 +84,17 @@ export function ensureIndexForExpression<
   expression: BasicExpression,
   collection: CollectionImpl<T, TKey, any, any, any>,
 ): void {
-  if (!shouldAutoIndex(collection) && !isDevModeEnabled()) return
-
-  const indexableExpressions = extractIndexableExpressions(expression)
-
-  for (const { fieldName, fieldPath } of indexableExpressions) {
-    ensureIndexForField(fieldName, fieldPath, collection)
+  if (expression.type !== `func`) return
+  const { name, args } = expression
+  if (name === `and`) {
+    for (const arg of args) ensureIndexForExpression(arg, collection)
+    return
   }
-}
-
-/**
- * Extracts all indexable expressions from a where expression
- */
-function extractIndexableExpressions(
-  expression: BasicExpression,
-): Array<{ fieldName: string; fieldPath: Array<string> }> {
-  const results: Array<{ fieldName: string; fieldPath: Array<string> }> = []
-
-  function extractFromExpression(expr: BasicExpression): void {
-    if (expr.type !== `func`) {
-      return
-    }
-
-    const func = expr as any
-
-    // Handle 'and' expressions by recursively processing all arguments
-    if (func.name === `and`) {
-      for (const arg of func.args) {
-        extractFromExpression(arg)
-      }
-      return
-    }
-
-    // Check if this is a supported operation
-    if (!indexableOperations.includes(func.name)) {
-      return
-    }
-
-    // Check if the first argument is a property reference
-    if (func.args.length < 1 || func.args[0].type !== `ref`) {
-      return
-    }
-
-    const fieldRef = func.args[0]
-    const fieldPath = fieldRef.path
-
-    // Skip if the path is empty
-    if (fieldPath.length === 0) {
-      return
-    }
-
-    // For nested paths, use the full path joined with underscores as the field name
-    // For simple paths, use the first (and only) element
-    const fieldName = fieldPath.join(`_`)
-    results.push({ fieldName, fieldPath })
+  const field = args[0]!
+  if (
+    (indexableOperations as ReadonlyArray<string>).includes(name) &&
+    field.type === `ref`
+  ) {
+    ensureIndexForField(field.path, collection)
   }
-
-  extractFromExpression(expression)
-  return results
 }

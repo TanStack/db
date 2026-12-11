@@ -371,6 +371,11 @@ export async function createPersistedDriver(
       await started
     },
     consumerCheckpoint: `final`,
+    onTruncate: (callback) => collection.on(`truncate`, callback),
+    onChange: (callback) => {
+      const subscription = collection.subscribeChanges(callback)
+      return () => subscription.unsubscribe()
+    },
     storedMetadataTrace: reads || peers ? store.storedMetadataTrace : undefined,
     begin: () => {
       sync.begin()

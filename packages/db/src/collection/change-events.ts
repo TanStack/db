@@ -227,18 +227,16 @@ export function createFilterFunctionFromExpression<T extends object>(
 }
 
 /**
- * Creates a filtered callback that only calls the original callback with changes that match the where clause
- * @param originalCallback - The original callback to filter
+ * Creates a filter for changes that match the where clause.
  * @param options - The subscription options containing the where clause
- * @returns A filtered callback function
+ * @returns A function that selects and converts matching changes
  */
-export function createFilteredCallback<
+export function createChangeFilter<
   T extends object,
   TKey extends string | number = string | number,
 >(
-  originalCallback: (changes: Array<ChangeMessage<T>>) => void,
   options: SubscribeChangesOptions<T, TKey>,
-): (changes: Array<ChangeMessage<T>>) => boolean {
+): (changes: Array<ChangeMessage<T>>) => Array<ChangeMessage<T>> {
   const filterFn = createFilterFunctionFromExpression(options.whereExpression!)
 
   return (changes: Array<ChangeMessage<T>>) => {
@@ -247,8 +245,11 @@ export function createFilteredCallback<
     for (const change of changes) {
       const matches = filterFn(change.value)
       if (change.type !== `update`) {
+        // Inserts carry the new row; deletes carry the removed row.
+        // Both pass exactly when that row matches the predicate.
         if (matches) filteredChanges.push(change)
       } else {
+        // An update emits an insert or delete when it crosses the predicate.
         const previous = change.previousValue
         const matchedBefore = previous && filterFn(previous)
         if (matches) {
@@ -261,13 +262,7 @@ export function createFilteredCallback<
       }
     }
 
-    // Always call the original callback if we have filtered changes OR
-    // if the original changes array was empty (which indicates a ready signal)
-    if (filteredChanges.length > 0 || changes.length === 0) {
-      originalCallback(filteredChanges)
-      return true
-    }
-    return false
+    return filteredChanges
   }
 }
 
@@ -298,7 +293,6 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
 
       // Ensure index exists for this field
       ensureCollectionIndexForField(
-        fieldPath[0]!,
         fieldPath,
         collection as CollectionImpl<T, TKey>,
         compareOpts,
@@ -317,10 +311,7 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
         // Use index optimization
         const filterFn = (key: TKey): boolean => {
           const value = collection.get(key)
-          if (value === undefined) {
-            return false
-          }
-          return whereFilter?.(value) ?? true
+          return value !== undefined && (whereFilter?.(value) ?? true)
         }
 
         // Take the keys that match the filter and limit
@@ -353,6 +344,7 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
     terms: Array<unknown>
   }> = []
   const compare = (a: (typeof rows)[number], b: (typeof rows)[number]) => {
+    // Only the first differing order term decides the pair.
     for (let index = 0; index < clauses.length; index++) {
       const { extract, compare: compareValues } = clauses[index]!
       if (index === a.terms.length) a.terms.push(extract(a.value))
@@ -373,5 +365,6 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
   }
 
   rows.sort(compare)
+  // An absent slice end retains every row; map only the selected prefix.
   return rows.slice(0, limit).map(({ key }) => key)
 }

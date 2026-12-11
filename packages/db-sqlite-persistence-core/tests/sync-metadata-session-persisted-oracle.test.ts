@@ -282,6 +282,7 @@ const sessionProductionPaths: Array<{
       `peer write during an open insert`,
       `peer write during a hold`,
       `accepted update drops a field`,
+      `named notice beside a seed's unstored metadata`,
     ],
   },
   // The peer production path on demand: a reset is a source truncate that keeps the
@@ -472,6 +473,20 @@ const peerFullReplays: Array<[string, Array<SessionAction>]> = [
       { type: `upsert`, key: 1, metadata: false },
       { type: `commit` },
       { type: `peer`, key: 2, notice: `reload` },
+    ],
+  ],
+  // Found by the persisted-peers-full random campaign (seed -1003865903). A
+  // notice that names only row 2 must not hand row 1 the cached metadata
+  // that a bare seed replaced after the full reload read row 1 (decision 18).
+  [
+    `a named notice keeps a seed's unstored metadata of a row read after a full reload`,
+    [
+      { type: `begin` },
+      { type: `upsert`, key: 1, metadata: false },
+      { type: `commit` },
+      { type: `peer`, key: 2, notice: `reload` },
+      { type: `seed`, key: 1, narrow: false, bare: true },
+      { type: `peer`, key: 2, notice: `row`, keepsValue: true },
     ],
   ],
 ]

@@ -97,7 +97,7 @@ export function collectExternalRefsFromQuery(query: QueryIR): Array<PropRef> {
   for (const expression of query.groupBy ?? []) addExpression(expression)
   for (const having of query.having ?? []) addWhere(having)
   for (const { expression } of query.orderBy ?? []) addExpression(expression)
-  if (query.select) refs.push(...collectRefsFromSelectValue(query.select))
+  refs.push(...collectRefsFromSelectValue(query.select))
 
   if (query.from.type === `queryRef`) {
     refs.push(...collectExternalRefsFromQuery(query.from.query))
@@ -114,7 +114,8 @@ export function collectExternalRefsFromQuery(query: QueryIR): Array<PropRef> {
   }
 
   const seen = new Set<string>()
-  return refs.filter((ref) => {
+  const external: Array<PropRef> = []
+  for (const ref of refs) {
     // A single-segment ref with a binding ID is a whole source, including a
     // captured ancestor spread. An unbound single segment is ambiguous here.
     const alias =
@@ -124,17 +125,18 @@ export function collectExternalRefsFromQuery(query: QueryIR): Array<PropRef> {
     const path = JSON.stringify([ref.bindingId, ref.path])
     if (
       alias == null ||
-      alias === `$selected` ||
+      (alias === `$selected` && ref.bindingId === undefined) ||
       (ref.bindingId !== undefined
         ? localBindings.has(ref.bindingId)
         : localAliases.has(alias)) ||
       seen.has(path)
     ) {
-      return false
+      continue
     }
     seen.add(path)
-    return true
-  })
+    external.push(ref)
+  }
+  return external
 }
 
 function collectParentRefsFromQuery(

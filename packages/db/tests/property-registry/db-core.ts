@@ -31,6 +31,16 @@ export const properties: ReadonlyArray<string> = [
   `duration-query-equality.calendar-indexing`,
   `index-suggestion.collection-size`,
   `index-suggestion.ordered-diagnostic`,
+  `index-suggestion.ordered-path-eligibility`,
+  `index-suggestion.bounded-order-shapes`,
+  `index-suggestion.ordered-advice-boundaries`,
+  `index-suggestion.ordered-source-binding`,
+  `index-suggestion.ordered-settled-boundary`,
+  `index-suggestion.subscription-indexing`,
+  `index-suggestion.provider-order-refinement`,
+  `index-suggestion.provider-order-source-routing`,
+  `index-suggestion.joined-order-index-owner`,
+  `index-suggestion.shared-order-coverage`,
   `btree-map.split-comparator`,
   `btree-map.infinite-comparator`,
   `btree-map.long-campaign`,
@@ -65,6 +75,7 @@ export const properties: ReadonlyArray<string> = [
   `optimistic-history.publication-cases`,
   `production-errors.classes`,
   `production-errors.effect-console`,
+  `production-errors.effect-source-diagnostic`,
   `production-errors.sites`,
   `production-errors.generated-docs`,
   // IndexedDB and live-query observers
@@ -136,7 +147,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/index-suggestion-oracle.test.ts`,
     `index-suggestion`,
-    `collection-size ordered-diagnostic`,
+    `collection-size ordered-diagnostic ordered-path-eligibility bounded-order-shapes ordered-advice-boundaries ordered-source-binding ordered-settled-boundary subscription-indexing provider-order-refinement provider-order-source-routing joined-order-index-owner shared-order-coverage`,
   ],
   [
     `db/tests/btree-map-oracle.test.ts`,
@@ -182,7 +193,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/production-error-messages-oracle.test.ts`,
     `production-errors`,
-    `classes effect-console sites generated-docs`,
+    `classes effect-console effect-source-diagnostic sites generated-docs`,
   ],
   // IndexedDB and live-query observers
   [

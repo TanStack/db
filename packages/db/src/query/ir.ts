@@ -1,5 +1,9 @@
 import { codedMessage, devBuild } from '../error-message.js'
-import { isRefProxy } from './builder/ref-proxy-identity.js'
+import {
+  SELECTED_RESULT_SCOPE,
+  isRefProxy,
+  isSelectedResultRef,
+} from './builder/ref-proxy-identity.js'
 
 /*
 This is the intermediate representation of the query.
@@ -206,22 +210,27 @@ export class PropRef<T = any> extends BaseExpression<T> {
   public type = `ref` as const
   declare public readonly sourceAlias?: string
   declare public readonly bindingId?: string
+  /** @internal */
+  constructor(path: Array<string>, scope: typeof SELECTED_RESULT_SCOPE)
+  constructor(path: Array<string>, sourceAlias?: string, bindingId?: string)
   constructor(
     public path: Array<string>, // path to the property in the collection, with the alias as the first element
-    sourceAlias?: string,
+    sourceAlias?: string | typeof SELECTED_RESULT_SCOPE,
     bindingId?: string,
   ) {
     super()
+    if (sourceAlias === SELECTED_RESULT_SCOPE) {
+      // Keep the public alias while recording the distinct projection scope.
+      sourceAlias = path[0]
+      Object.defineProperty(this, SELECTED_RESULT_SCOPE, { value: true })
+    }
     // Present only when given, so unqualified refs keep their shape.
     if (sourceAlias !== undefined) {
       ;(this as { sourceAlias?: string }).sourceAlias = sourceAlias
     }
     if (bindingId !== undefined) {
       // Preserve structural IR equality and optional record compatibility.
-      Object.defineProperty(this, `bindingId`, {
-        value: bindingId,
-        enumerable: false,
-      })
+      Object.defineProperty(this, `bindingId`, { value: bindingId })
     }
   }
 }
@@ -482,98 +491,99 @@ function getRefFromAlias(
   }
 }
 
-/**
- * Follows the given reference in a query
- * until its finds the root field the reference points to.
- * @returns The collection, its alias, and the path to the root field in this collection.
- * `alias` is the alias under which the resolved collection is referenced in the
- * query it was reached from (when the ref crosses into a joined source). It is
- * left undefined when the ref simply resolves to a field on the passed-in
- * `collection`, in which case the caller already knows the alias.
- */
+/** Resolve a query reference to its storage source and lexical alias. */
 export function followRef(
   query: QueryIR,
   ref: PropRef<any>,
-  collection: Collection,
+  collection: Collection | undefined,
+  canReadQuery?: (query: QueryIR) => boolean,
+  onUnionOutput?: (queries: Array<QueryIR>, field: PropRef) => void,
 ): {
   collection: Collection
   path: Array<string>
   alias?: string
-  sourceId?: string
+  sourceId: string
 } | void {
-  const explicitAlias = getPropRefSourceAlias(ref)
-  if (explicitAlias !== undefined) {
-    const aliasRef = getRefFromAlias(query, explicitAlias, ref.bindingId)
-    if (!aliasRef) return
+  if (canReadQuery?.(query) === false) return
+  if (isSelectedResultRef(ref)) ref = new PropRef(ref.path.slice(1))
 
-    const propertyPath = getPropRefPropertyPath(ref)
-    if (aliasRef.type === `queryRef`) {
-      return followRef(aliasRef.query, new PropRef(propertyPath), collection)
-    }
-
-    return {
-      collection: requireCollectionSource(aliasRef),
-      path: propertyPath,
-      alias: explicitAlias,
-      sourceId: aliasRef.sourceId,
-    }
-  }
-
-  if (ref.path.length === 0) {
-    return
-  }
-
-  if (ref.path.length === 1) {
-    // This field should be part of this collection
-    const field = ref.path[0]!
-    // is it part of the select clause?
+  let explicitAlias = getPropRefSourceAlias(ref)
+  if (explicitAlias === undefined) {
+    // An unqualified path through a subquery reads the projected result.
+    if (query.fnSelect !== undefined || ref.path.length === 0) return
     if (query.select) {
-      const selectedField = query.select[field]
-      if (selectedField) {
-        // A computed projection has no source field that can satisfy a
-        // source-level lookup or ordered acquisition.
-        return selectedField.type === `ref`
-          ? followRef(query, selectedField, collection)
-          : undefined
+      let selected: SelectValueExpression | undefined = query.select
+      let consumed = 0
+      while (
+        consumed < ref.path.length &&
+        selected !== undefined &&
+        !(selected instanceof BaseExpression)
+      ) {
+        const field = ref.path[consumed]!
+        let key: string | undefined
+        let ambiguous = false
+        for (const name of Object.keys(selected)) {
+          if (name === field) {
+            key = name
+            ambiguous = false
+          } else if (name.startsWith(`__SPREAD_SENTINEL__`)) {
+            // A later spread may omit the field and leave an earlier value.
+            ambiguous ||= key !== undefined
+            key = name
+          }
+        }
+        if (key === undefined || ambiguous) return
+        selected = selected[key]
+        if (key !== field) break
+        consumed++
       }
+      if (!(selected instanceof PropRef)) return
+      ref =
+        consumed === ref.path.length
+          ? selected
+          : new PropRef(
+              [...selected.path, ...ref.path.slice(consumed)],
+              selected.sourceAlias,
+              selected.bindingId,
+            )
+      // This expression reads the input scope, even when a UNION ALL row's
+      // field has no alias. Do not resolve it as another output projection.
+      explicitAlias = getPropRefSourceAlias(ref)
     }
-
-    // Without a projection for this field, it belongs to the source row.
-    const from = getFromSources(query.from)[0]
-    if (from?.type === `queryRef`) {
-      return followRef(from.query, new PropRef([field]), collection)
-    }
-    if (from?.type !== `collectionRef`) return
-    return {
-      collection,
-      path: [field],
-      alias: from.alias,
-      sourceId: from.sourceId,
-    }
-  }
-
-  if (ref.path.length > 1) {
-    // This is a nested field
-    const [alias, ...rest] = ref.path
-    const aliasRef = getRefFromAlias(query, alias!, ref.bindingId)
-    if (!aliasRef) {
+    if (query.from.type === `unionAll` && onUnionOutput && !ref.bindingId) {
+      // The wildcard proxy may spell a union field like a source alias.
+      // A lexical binding distinguishes a joined source from that field.
+      onUnionOutput(query.from.queries, new PropRef(ref.path))
       return
     }
+  }
 
-    if (aliasRef.type === `queryRef`) {
-      return followRef(aliasRef.query, new PropRef(rest), collection)
-    } else {
-      // This is a reference to a collection
-      // we can't follow it further
-      // so the field must be on the collection itself.
-      // Report the alias too: when the ref crossed a join, this is the source
-      // that actually holds the field (which may differ from the from clause).
-      return {
-        collection: requireCollectionSource(aliasRef),
-        path: rest,
-        alias,
-        sourceId: aliasRef.sourceId,
-      }
-    }
+  let source: CollectionSourceRef | QueryRef | void
+  let path = ref.path
+  if (explicitAlias !== undefined) {
+    source = getRefFromAlias(query, explicitAlias, ref.bindingId)
+    path = getPropRefPropertyPath(ref)
+  } else if (path.length === 1) {
+    source = getFromSources(query.from)[0]
+    if (source?.type === `descriptorRef`) return
+  } else {
+    source = getRefFromAlias(query, path[0]!, ref.bindingId)
+    path = path.slice(1)
+  }
+  if (!source) return
+  if (source.type === `queryRef`) {
+    return followRef(
+      source.query,
+      new PropRef(path),
+      collection,
+      canReadQuery,
+      onUnionOutput,
+    )
+  }
+  return {
+    collection: requireCollectionSource(source),
+    path,
+    alias: source.alias,
+    sourceId: source.sourceId,
   }
 }

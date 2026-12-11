@@ -2,13 +2,20 @@
  * # Intermediate values keep authored fields until Collection publication.
  *
  * The shared input oracle states the maintainer's source/projection/inline law.
- * This finite receiver exhausts 1,155 root histories, 1,155 wrapped child
- * histories, 825 direct child histories and 1,155 real Effect histories.
+ * This finite receiver exhausts 1,190 root histories, 1,190 wrapped child
+ * histories, 850 direct child histories and 1,190 real Effect histories.
  * Each crosses select, where, having and predicate-with-select controls.
- * Another 198 inline value/rejection histories and 20 direct-source controls exercise neighboring
+ * Another 204 inline value/rejection histories and 20 direct-source controls exercise neighboring
  * boundaries. Effects also check exit, reentry, delivery continuity in both
  * callback channels, every delivered value/previousValue, and post-disposal
- * silence. Another 396 histories use the exported compiler across FROM, JOIN
+ * silence. A cut requires a callback entry only when it admits a positive
+ * contribution: a source exit retracts retained output without a callback
+ * (maintainer decision retained-output-retraction, 2026-12-08), except the
+ * unmatched LEFT-join peer that the exit creates. A direct return,
+ * `.fn.select(({ c }) => c)` or `.select(({ c }) => c)`, returns the authored
+ * source row, so every callback that receives its output must receive that
+ * exact Collection row object, on every path and receiver (maintainer
+ * decision, 2026-12-09). Another 408 histories use the exported compiler across FROM, JOIN
  * and union placement, both compilation orders and shared/separate caches at
  * initial graph drain. Optimizer cloning can prevent a placement from reusing
  * the original raw key; explicit counters distinguish that from cache reuse.
@@ -193,18 +200,20 @@ async function judgeCallbackMetadata(
   )
 }
 
-const callbackLaw = `Functional select, where, and having callbacks receive authored metadata before they derive ordinary values, at every receiver cut.`
+const callbackLaw = `Functional select, where, and having callbacks receive authored metadata before they derive ordinary values, at every receiver cut. A callback that receives a direct return of a source row, functional or structured, receives that exact authored row.`
 
 oracleProperty({
   id: `virtual-row-fields-input.callback`,
   law: {
     statement: callbackLaw,
-    authority: `Reserved public row fields and the boundary-only metadata rule (maintainer decision, 2026-11-05) in packages/db/src/query/live/ARCHITECTURE.md: callback inputs and inline values keep their authored values, stated at the start of this owner.`,
+    authority: `Reserved public row fields and the boundary-only metadata rule (maintainer decision, 2026-11-05) in packages/db/src/query/live/ARCHITECTURE.md: callback inputs and inline values keep their authored values, stated at the start of this owner. The same document's correlation-equality section: arbitrary function arguments keep their exact runtime identity; row-identity-by-reference (maintainer decision, 2026-12-08), and the returned-source-row paragraph after it (maintainer decision, 2026-12-09).`,
     limits: `The enumerated callback kind, receiver, path, shape, collision, and pending histories.`,
   },
   owns: [
     `src/collection/index.ts#createCollection`,
+    `src/query/builder/index.ts#buildNestedSelect`,
     `src/query/compiler/index.ts#compileQuery`,
+    `src/query/compiler/select.ts#compileReturnedSourceRow`,
     `src/query/effect.ts#createEffect`,
     `src/query/live-query-collection.ts#createLiveQueryCollection`,
   ],
@@ -249,13 +258,13 @@ async function judgeDirectSourceMetadata({
   expect(report.violations).toStrictEqual([])
 }
 
-const directSourceLaw = `A callback that returns its source row directly receives that row's genuine source metadata before deriving ordinary values.`
+const directSourceLaw = `A callback that returns its source row directly receives that exact authored row, with its genuine source metadata, before deriving ordinary values.`
 
 oracleProperty({
   id: `virtual-row-fields-input.direct-source`,
   law: {
     statement: directSourceLaw,
-    authority: `Reserved public row fields and the boundary-only metadata rule (maintainer decision, 2026-11-05) in packages/db/src/query/live/ARCHITECTURE.md: callback inputs and inline values keep their authored values, stated at the start of this owner.`,
+    authority: `Reserved public row fields and the boundary-only metadata rule (maintainer decision, 2026-11-05) in packages/db/src/query/live/ARCHITECTURE.md: callback inputs and inline values keep their authored values, stated at the start of this owner. The same document's correlation-equality section: arbitrary function arguments keep their exact runtime identity; row-identity-by-reference (maintainer decision, 2026-12-08).`,
     limits: `The enumerated callback kind and receiver cells over one functional-direct source.`,
   },
   owns: [

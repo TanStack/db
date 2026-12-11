@@ -20,6 +20,13 @@ import {
   recordedAssertionJudgment,
   rejectAt,
 } from '../oracle-assertion-adapter.js'
+import * as db from '../../src/index.js'
+import {
+  controlledIncludeProvider,
+  registerOrderedIncludeParticipants,
+  registerOrderedIncludePublication,
+} from './ordered-include-publication-oracle.js'
+import { registerOrderedIncludeAdmission } from './ordered-include-admission-oracle.js'
 import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
 
 /**
@@ -408,6 +415,29 @@ async function checkOrderedReplay(
   scenario: OrderedScenario = ordinaryOrderedScenario,
   recordReach: (state: ReplayDemandState) => void = () => {},
   recordFailureReach?: (state: OrderedFailureState) => void,
+  witnesses?: {
+    recordDecidingReplay?: (
+      state: 'first-failure-held' | 'rejection-decides' | 'throw-decides',
+    ) => void
+    recordInitialWindow?: (
+      state:
+        | 'keyed-before-retry'
+        | 'keyed-after-retry'
+        | 'keyed-without-move'
+        | 'keyed-after-failed-move'
+        | 'keyed-after-failed-change'
+        | 'first-ready'
+        | 'quiet-initial-window',
+    ) => void
+    recordInitialFailure?: (retiredKeyedAcquisition: boolean) => void
+    initialWindowWithoutRetry?: boolean
+    recordSiblingPublication?: (
+      state:
+        | 'late-include-holds'
+        | 'superseded-shared-replay'
+        | 'quiet-shared-recovery',
+    ) => void
+  },
 ): Promise<OrderedReach> {
   const sign = scenario.direction === `asc` ? 1 : -1
   let window = { offset: scenario.offset, limit: scenario.limit }
@@ -504,6 +534,8 @@ async function checkOrderedReplay(
     outcome: `pending` | `ok` | `failed`
     // The error this history injected when the load failed.
     error?: Error
+    threw?: boolean
+    applied?: boolean
     // Its source, the keys it asked for, and whether it is an ordered read.
     source?: BarrierSource
     // Publication is shared, but each subscription owns its replay verdict.
@@ -517,6 +549,14 @@ async function checkOrderedReplay(
   }
   const loads: Array<Load> = []
   const receiptOptions = new Map<Load, LoadSubsetOptions>()
+  const markerKeyedRoot = () =>
+    loads.find(
+      (load) =>
+        load.source === 'rows' &&
+        load.keys?.size === marked.size &&
+        [...marked].every((id) => load.keys?.has(id)) &&
+        !receiptOptions.get(load)?.signal?.aborted,
+    )
   // Retention model. Each source with an open or failed replay has a
   // barrier. `pending` holds the loads that still hold its publication: the
   // loads started while it is up, and work an older replay started. `own`
@@ -1081,6 +1121,7 @@ async function checkOrderedReplay(
                 subscription: options.subscription,
                 epoch: truncates,
                 outcome: `failed`,
+                threw: true,
                 source: `markers`,
                 keys: requestedKeys(`markers`, options),
               }
@@ -1281,6 +1322,7 @@ async function checkOrderedReplay(
               }
               await operations.commit()
               load.outcome = `ok`
+              load.applied = true
               // The load settles once its rows apply.
               settleParticipant(`markers`, load, options, true)
               recordLoaded(
@@ -1339,6 +1381,7 @@ async function checkOrderedReplay(
               keys: requestedKeys(`rows`, options),
               ordered: options.orderBy !== undefined,
             }
+            receiptOptions.set(load, options)
             loads.push(load)
             const participant = joinBarrier(`rows`, load, options)
             belongsToRecovery(options, truncates, truncating)
@@ -1426,6 +1469,7 @@ async function checkOrderedReplay(
             }
             await sync.commit()
             load.outcome = `ok`
+            load.applied = true
             // The load settles once its rows apply.
             settleParticipant(`rows`, load, options, true)
             // An ordered load covers the rows it selected; a keyed load, the
@@ -1554,8 +1598,8 @@ async function checkOrderedReplay(
         `${label}: request error for "${failure.load.error?.message}" on keys ${[...failure.keys].join()}`,
         () =>
           expect(
-            [live, peer].some((query) =>
-              query?.health.error?.errors.some(
+            [live, peer].some((view) =>
+              view?.health.error?.errors.some(
                 ({ cause }) => cause === failure.load.error,
               ),
             ),
@@ -1593,13 +1637,79 @@ async function checkOrderedReplay(
         later.outcome === `failed` ||
         !covers(later, earlier),
     )
+
+  // A source barrier is shared, but a waiting window can reject as soon as
+  // one subscription reaches its own failed verdict. At a drained command
+  // cut, a sibling with outstanding work cannot supply that verdict, even
+  // when it failed an earlier acquisition. Use only the authored settlement,
+  // adapter subscription token and logical retirement facts to select the
+  // Error. Inspect the window outcome only after selecting its expectation.
+  type WatchedMove = {
+    barrier: Barrier
+    window: ReturnType<typeof live.utils.getWindow>
+    rows: string
+    outcome?: { error?: unknown }
+  }
+  const watchedMoves = new Set<WatchedMove>()
+  const checkDecidingReplays = () => {
+    for (const receipt of watchedMoves) {
+      const { barrier } = receipt
+      if (barriers.get(`markers`) !== barrier) continue
+      const earliest = new Map<Load['subscription'], Load>()
+      for (const load of barrier.history) {
+        const options = barrier.failures.get(load)
+        if (
+          options &&
+          !options.signal?.aborted &&
+          !earliest.has(load.subscription)
+        )
+          earliest.set(load.subscription, load)
+      }
+      const loading = new Set(
+        [...barrier.pending].flatMap(([load, options]) =>
+          options.signal?.aborted ? [] : [load.subscription],
+        ),
+      )
+      const deciding = [...earliest.values()].filter(
+        (load) => !loading.has(load.subscription),
+      )
+      if (deciding.length === 0 && earliest.size > 0) {
+        witnesses?.recordDecidingReplay?.('first-failure-held')
+        oracleAssertion(
+          `window stays pending while its failed sibling still loads`,
+          () => expect(receipt.outcome).toBeUndefined(),
+        )
+      }
+      const own = deciding.length === 1 ? deciding[0] : undefined
+      if (!own?.error) continue
+      const olderSibling = barrier.history
+        .slice(0, barrier.history.indexOf(own))
+        .some(
+          (load) =>
+            loading.has(load.subscription) &&
+            earliest.get(load.subscription) === load,
+        )
+      if (!olderSibling) continue
+      witnesses?.recordDecidingReplay?.(
+        own.threw ? 'throw-decides' : 'rejection-decides',
+      )
+      oracleAssertion(`waiting window's own replay Error`, () =>
+        expect(receipt.outcome?.error).toBe(own.error),
+      )
+      oracleAssertion(`failed replay retains the settled window`, () => {
+        expect(live.utils.getWindow()).toEqual(receipt.window)
+        expect(JSON.stringify(live.toArray)).toBe(receipt.rows)
+      })
+      watchedMoves.delete(receipt)
+    }
+  }
   const checkReplayError = (
     move: number,
     error: Error,
     waitedReplays: Array<Barrier>,
   ) => {
-    const candidates = waitedReplays.filter(({ history }) =>
-      history.some((load) => load.error === error),
+    const candidates = waitedReplays.filter(({ history: replayLoads }) =>
+      replayLoads.some((load) => load.error === error),
     )
     if (candidates.length === 0) return
     reach.deferredMoveRejections++
@@ -1638,8 +1748,31 @@ async function checkOrderedReplay(
   // A history during preload starts with every load held, including the
   // loads that the first subscriber starts.
   holding = scenario.historyDuringPreload
+  const lateIncludeHold = () => {
+    const barrier = barriers.get('markers')
+    if (!barrier || !retainedAfterReady || retainedRows === undefined) return
+    const active = [...barrier.pending, ...barrier.failures].filter(
+      ([, options]) => !options.signal?.aborted,
+    )
+    return active.some(([load]) => load.newSiblingReplay)
+      ? retainedRows
+      : undefined
+  }
+  const siblingDeliveries: Array<{ previous: string; rows: string }> = []
   const subscriptions = [live, peer].flatMap((collection) =>
-    collection ? [collection.subscribeChanges(() => {})] : [],
+    collection
+      ? [
+          collection.subscribeChanges(() => {
+            if (!witnesses?.recordSiblingPublication) return
+            const previous = lateIncludeHold()
+            if (previous !== undefined)
+              siblingDeliveries.push({
+                previous,
+                rows: JSON.stringify(collection.toArray),
+              })
+          }),
+        ]
+      : [],
   )
   const swallow = (error: unknown) => {
     if (!(error instanceof Error && injected.has(error))) escaped ??= error
@@ -1751,7 +1884,41 @@ async function checkOrderedReplay(
   }
   // The history's commands can interleave with the initial loads.
   let preloadSettled = false
-  const preload = Promise.allSettled([live.preload(), peer?.preload()]).then(
+  const readInitialWindow = () => ({
+    rows: live.toArray,
+    window: live.utils.getWindow(),
+    ready: live.isReady(),
+  })
+  type InitialWindow = ReturnType<typeof readInitialWindow>
+  let firstReady: InitialWindow | undefined
+  let initialPreload: InitialWindow | undefined
+  let initialPreloadError: unknown
+  let failedRootWithoutKeyedWork: Load | undefined
+  let keyedWithoutMove: Load | undefined
+  let failedInitialMove: unknown
+  let firstReadyRootReceipts: Array<Load> | undefined
+  let markerRetry:
+    | {
+        requested: { offset: number; limit: number }
+        keyed: Load
+        receipt?: InitialWindow
+      }
+    | undefined
+  let supersededMarkerLoads: Array<Load> = []
+  if (witnesses?.recordInitialWindow || witnesses?.recordInitialFailure) {
+    live.onFirstReady(() => {
+      firstReady = readInitialWindow()
+      firstReadyRootReceipts = loads.filter((load) => load.source === 'rows')
+      witnesses.recordInitialWindow?.('first-ready')
+    })
+  }
+  const initialLoad = live.preload()
+  if (witnesses?.recordInitialWindow || witnesses?.recordInitialFailure)
+    void initialLoad.then(
+      () => (initialPreload = readInitialWindow()),
+      (error: unknown) => (initialPreloadError = error),
+    )
+  const preload = Promise.allSettled([initialLoad, peer?.preload()]).then(
     () => (preloadSettled = true),
   )
   try {
@@ -1808,6 +1975,43 @@ async function checkOrderedReplay(
               held.splice(held.indexOf(selected), 1)
               const receipt = heldReceipts.get(selected)!
               if (
+                witnesses?.recordInitialWindow &&
+                witnesses.initialWindowWithoutRetry &&
+                receipt.source === 'rows' &&
+                !command.ok
+              ) {
+                keyedWithoutMove = markerKeyedRoot()
+                if (keyedWithoutMove?.outcome === 'pending')
+                  witnesses.recordInitialWindow(
+                    latestMove === 0
+                      ? 'keyed-without-move'
+                      : history.some(
+                            (step) =>
+                              step.type === 'window' &&
+                              step.limit !== scenario.limit,
+                          )
+                        ? 'keyed-after-failed-change'
+                        : 'keyed-after-failed-move',
+                  )
+              }
+              if (
+                witnesses?.recordInitialFailure &&
+                receipt.source === 'rows' &&
+                !command.ok &&
+                !markerKeyedRoot()
+              ) {
+                failedRootWithoutKeyedWork = receipt
+                witnesses.recordInitialFailure(
+                  loads.some(
+                    (load) =>
+                      load.source === 'rows' &&
+                      load.outcome === 'pending' &&
+                      (load.keys?.size ?? 0) > 0 &&
+                      receiptOptions.get(load)?.signal?.aborted,
+                  ),
+                )
+              }
+              if (
                 receipt.source === `markers` &&
                 !markerSubscriptionsAtTruncate.has(receipt.subscription) &&
                 !loads.some(
@@ -1863,6 +2067,15 @@ async function checkOrderedReplay(
           case `truncateMarkers`: {
             if (!readsMarkers) break
             reach.markerTruncates++
+            if (witnesses?.recordSiblingPublication && markerTruncates === 1) {
+              supersededMarkerLoads = loads.filter(
+                (load) =>
+                  load.source === 'markers' &&
+                  load.markerTruncate === 1 &&
+                  load.outcome === 'pending' &&
+                  !receiptOptions.get(load)?.signal?.aborted,
+              )
+            }
             await truncateMarkers()
             break
           }
@@ -1875,6 +2088,18 @@ async function checkOrderedReplay(
             const requested = { offset: command.offset, limit: command.limit }
             reach.windowMoves++
             const move = ++latestMove
+            if (witnesses?.recordInitialWindow && move === 2) {
+              const first = loads.find((load) => load.source === 'rows')
+              const keyed = markerKeyedRoot()
+              if (first?.outcome === 'failed' && keyed) {
+                markerRetry = { requested, keyed }
+                if (keyed.applied)
+                  witnesses.recordInitialWindow('keyed-before-retry')
+                else if (keyed.outcome === 'pending')
+                  witnesses.recordInitialWindow('keyed-after-retry')
+              }
+            }
+            const retry = move === 2 ? markerRetry : undefined
             // A move that starts before a replay's verdict waits for it, and
             // for any replay that rises before it resumes. The identity law
             // judges a move that starts before any failure of the replays it
@@ -1892,6 +2117,19 @@ async function checkOrderedReplay(
               !scenario.peer &&
               waited.every(({ failures }) => failures.size === 0)
             const raisedBefore = raisedBarriers.length
+            const barrier = waited.length === 1 ? waited[0] : undefined
+            const receipt: WatchedMove | undefined =
+              witnesses?.recordDecidingReplay &&
+              judged &&
+              barrier &&
+              live.isReady()
+                ? {
+                    barrier,
+                    window: live.utils.getWindow(),
+                    rows: JSON.stringify(live.toArray),
+                  }
+                : undefined
+            if (receipt) watchedMoves.add(receipt)
             // A load that throws while it starts is a rejection
             // (ARCHITECTURE.md), so a move never throws: a throw here is an
             // escaped error.
@@ -1903,16 +2141,23 @@ async function checkOrderedReplay(
               throw error
             }
             if (settled === true) {
+              if (receipt) receipt.outcome = {}
+              if (retry) retry.receipt = readInitialWindow()
               settleMove(move)
               window = requested
               break
             }
             const applied = settled.then(
               () => {
+                if (receipt) receipt.outcome = {}
+                if (retry) retry.receipt = readInitialWindow()
                 settleMove(move)
                 if (!newerMoveResolved(move)) window = requested
               },
               (error: unknown) => {
+                if (witnesses?.initialWindowWithoutRetry && move === 1)
+                  failedInitialMove = error
+                if (receipt) receipt.outcome = { error }
                 settledMoves.add(move)
                 failedMoves.add(move)
                 // A release failure does not fail the move, so it must not
@@ -1947,8 +2192,65 @@ async function checkOrderedReplay(
         swallow(error)
       }
       await flushPromises()
+      if (failedRootWithoutKeyedWork && command.type === 'settle') {
+        oracleAssertion(
+          'root failure decides initial preload before the drain',
+          () => {
+            expect(failedRootWithoutKeyedWork?.error).toBeInstanceOf(Error)
+            expect(initialPreloadError).toBe(failedRootWithoutKeyedWork?.error)
+            expect(firstReady).toBeUndefined()
+          },
+        )
+      }
+      if (
+        witnesses?.recordSiblingPublication &&
+        command.type === 'truncateMarkers' &&
+        markerTruncates === 2
+      ) {
+        supersededMarkerLoads = supersededMarkerLoads.filter(
+          (load) =>
+            load.outcome === 'pending' &&
+            receiptOptions.get(load)?.signal?.aborted,
+        )
+        if (
+          supersededMarkerLoads.length > 0 &&
+          loads.some(
+            (load) =>
+              load.markerTruncate === 2 &&
+              load.outcome === 'pending' &&
+              !receiptOptions.get(load)?.signal?.aborted,
+          )
+        ) {
+          witnesses.recordSiblingPublication('superseded-shared-replay')
+        }
+      }
+      if (witnesses?.recordSiblingPublication && command.type === 'mark') {
+        const previous = lateIncludeHold()
+        if (previous !== undefined) {
+          const previousRanks = (JSON.parse(previous) as Array<OrderedRow>).map(
+            ({ rank }) => rank,
+          )
+          if (
+            JSON.stringify(previousRanks) !==
+            JSON.stringify(expectedRanks(window))
+          ) {
+            witnesses.recordSiblingPublication('late-include-holds')
+            oracleAssertion(
+              'late include retains the prior public window',
+              () => expect(JSON.stringify(live.toArray)).toBe(previous),
+            )
+          }
+        }
+      }
+      for (const { previous, rows } of siblingDeliveries.splice(0)) {
+        oracleAssertion(
+          'late include retains the prior window in subscriber callbacks',
+          () => expect(rows).toBe(previous),
+        )
+      }
       checkRetention(`retained publication after ${command.type}`)
       checkRequestErrors(`after ${command.type}`)
+      if (witnesses?.recordDecidingReplay) checkDecidingReplays()
       // Judge a terminal error at the history cut where it appears, before
       // final recovery can hide an incorrect transition.
       for (const shown of [live, peer]) {
@@ -1973,6 +2275,13 @@ async function checkOrderedReplay(
     // Initial readiness: once loading is quiet, the initial preload has
     // settled. It resolves when the first window is covered and rejects when
     // an initial load fails; it does not wait for a later truncate.
+    if (witnesses?.recordInitialFailure) {
+      oracleAssertion('root failure decides initial preload', () => {
+        expect(failedRootWithoutKeyedWork?.error).toBeInstanceOf(Error)
+        expect(initialPreloadError).toBe(failedRootWithoutKeyedWork?.error)
+        expect(firstReady).toBeUndefined()
+      })
+    }
     if (scenario.historyDuringPreload) {
       reach.preloadChecks++
       oracleAssertion(`initial preload settles`, () =>
@@ -1999,6 +2308,89 @@ async function checkOrderedReplay(
         new Error(`escaped error: only injected faults may surface`, {
           cause: escapedError(),
         }),
+      )
+    }
+    if (witnesses?.recordInitialWindow) {
+      oracleAssertion('surviving keyed root acquisition applied', () =>
+        expect((markerRetry?.keyed ?? keyedWithoutMove)?.applied).toBe(true),
+      )
+      const requested = markerRetry?.requested ?? {
+        offset: scenario.offset,
+        limit: scenario.limit,
+      }
+      const checkInitialWindow = (label: string, observed?: InitialWindow) => {
+        oracleAssertion(`${label}: reached`, () =>
+          expect(observed).toBeDefined(),
+        )
+        if (!observed) return
+        checkWindow(label, observed.rows, requested)
+        oracleAssertion(`${label}: settled window`, () =>
+          expect(observed.window).toEqual(requested),
+        )
+      }
+      checkInitialWindow('first-ready callback before recovery', firstReady)
+      oracleAssertion('first-ready callback reports readiness', () =>
+        expect(firstReady?.ready).toBe(true),
+      )
+      checkInitialWindow('initial preload receipt', initialPreload)
+      if (latestMove > 1)
+        checkInitialWindow('initial retry receipt', markerRetry?.receipt)
+      if (witnesses.initialWindowWithoutRetry) {
+        const broadRoot = loads.find((load) => load.source === 'rows')
+        oracleAssertion('first-ready uses the retained keyed acquisition', () =>
+          expect(firstReadyRootReceipts).toEqual([broadRoot, keyedWithoutMove]),
+        )
+        if (latestMove === 1)
+          oracleAssertion('failed initial move keeps its own Error', () =>
+            expect(failedInitialMove).toBe(broadRoot?.error),
+          )
+      }
+      oracleAssertion('quiet initial window is ready', () =>
+        expect(live.status).toBe('ready'),
+      )
+      checkInitialWindow(
+        'quiet initial window before recovery',
+        readInitialWindow(),
+      )
+      witnesses.recordInitialWindow('quiet-initial-window')
+    }
+    if (witnesses?.recordSiblingPublication && markerTruncates === 2) {
+      const applied = loads.filter(
+        (load) => load.markerTruncate === 2 && load.applied,
+      )
+      const receivers = new Set(applied.map(({ subscription }) => subscription))
+      if (
+        supersededMarkerLoads.length > 0 &&
+        supersededMarkerLoads.every((load) => load.outcome !== 'pending') &&
+        receivers.size === 2 &&
+        expectedRanks(window).length > 0
+      ) {
+        witnesses.recordSiblingPublication('quiet-shared-recovery')
+      }
+      // The successor alone must publish. The ordinary recovery below
+      // truncates both sources and revalidates the window, which could hide
+      // a replacement that had applied its coverage but never published.
+      checkWindow(
+        'quiet shared-source replay before rescue',
+        live.toArray,
+        window,
+      )
+      oracleAssertion(
+        'quiet shared-source replay clears its request error',
+        () => {
+          expect(live.status).toBe('ready')
+          expect(live.health.error).toBeNull()
+          expect(live.utils.getWindow()).toEqual(window)
+        },
+      )
+      oracleAssertion(
+        'quiet shared-source replay publishes the complete include',
+        () => {
+          for (const row of live.toArray)
+            expect('markers' in row ? row.markers : undefined).toEqual(
+              marked.has(row.id) ? [row.id] : [],
+            )
+        },
       )
     }
     checkRetention(`retained publication once loading is quiet`)
@@ -2764,6 +3156,153 @@ describe(`Ordered windows across truncate replays`, () => {
   // - two window moves that a pending source recovery defers (both resumed
   //   after recovery, the older one last, so it replaced the newer window).
   const orderedReplayRegressions: Array<OrderedReplayRegression> = [
+    {
+      name: `a late include still holds publication after the join replay settles`,
+      history: [
+        { type: `hold` },
+        { type: `truncateMarkers` },
+        { type: `settle`, ok: true, keepHolding: true, newest: false },
+        { type: `settle`, ok: false, newest: true, keepHolding: true },
+        { type: `settle`, ok: true, keepHolding: true, newest: false },
+        { type: `mark`, id: 1, on: false },
+        { type: `settle`, ok: true, keepHolding: false, newest: false },
+      ],
+      scenario: {
+        ...ordinaryOrderedScenario,
+        direction: `desc`,
+        offset: 1,
+        includes: true,
+        joined: `none`,
+        markerMode: `on-demand`,
+      },
+      reaches: `heldPublicationChecks`,
+    },
+    {
+      name: 'a replay rejection followed by a deciding include throw',
+      history: [
+        {
+          type: 'hold',
+        },
+        {
+          type: 'truncateMarkers',
+        },
+        {
+          type: 'window',
+          offset: 0,
+          limit: 1,
+        },
+        {
+          type: 'settle',
+          ok: false,
+          newest: true,
+        },
+        {
+          type: 'markerThrows',
+        },
+        {
+          type: 'move',
+          id: 4,
+          rank: 1,
+        },
+      ],
+      scenario: {
+        direction: 'desc',
+        offset: 0,
+        limit: 2,
+        ties: false,
+        peer: false,
+        joined: 'none',
+        markerMode: 'on-demand',
+        includes: true,
+        abortedMarkerLoads: 'resolve',
+        historyDuringPreload: false,
+      },
+    },
+    {
+      name: 'an include rejection decides before a failed sibling finishes',
+      history: [
+        {
+          type: 'hold',
+        },
+        {
+          type: 'truncateMarkers',
+        },
+        {
+          type: 'window',
+          offset: 0,
+          limit: 1,
+        },
+        {
+          type: 'settle',
+          ok: false,
+          newest: true,
+        },
+        {
+          type: 'settle',
+          ok: false,
+          keepHolding: false,
+          newest: false,
+        },
+      ],
+      scenario: {
+        direction: 'asc',
+        offset: 0,
+        limit: 1,
+        ties: false,
+        peer: false,
+        joined: 'none',
+        markerMode: 'on-demand',
+        includes: true,
+        abortedMarkerLoads: 'resolve',
+        historyDuringPreload: false,
+      },
+    },
+    {
+      name: 'a late failed include retains the complete window through a marker change',
+      history: [
+        {
+          type: 'hold',
+        },
+        {
+          type: 'truncateMarkers',
+        },
+        {
+          type: 'settle',
+          ok: true,
+          keepHolding: true,
+          newest: false,
+        },
+        {
+          type: 'settle',
+          ok: true,
+          keepHolding: true,
+          newest: false,
+        },
+        {
+          type: 'settle',
+          ok: false,
+          newest: true,
+          keepHolding: true,
+        },
+        {
+          type: 'mark',
+          id: 3,
+          on: false,
+        },
+      ],
+      scenario: {
+        direction: 'asc',
+        offset: 1,
+        limit: 1,
+        ties: false,
+        peer: false,
+        joined: 'none',
+        markerMode: 'on-demand',
+        includes: true,
+        abortedMarkerLoads: 'resolve',
+        historyDuringPreload: false,
+      },
+    },
     {
       name: `a release that throws after a successful repair`,
       history: [
@@ -4499,3 +5038,537 @@ async function runSuccessScopeMatrix(
       expect(count, state).toBeGreaterThanOrEqual(1),
     )
 }
+
+registerOrderedIncludePublication({
+  id: 'replay.ordered-include-publication',
+  owns: [
+    'src/query/compiler/index.ts#compileQueryInternal',
+    'src/query/compiler/joins.ts#registerLazyDemandPlan',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.beginDemand',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.maybeRunGraph',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.failDemand',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.trackOrderedLoadPromise',
+    'src/query/live/collection-subscriber.ts#CollectionSubscriber.setDemand',
+    'src/query/live/collection-subscriber.ts#CollectionSubscriber.truncateReplayPublicationControl',
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.clearRequestErrors',
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.setDemand',
+    'src/query/live/subset-demand-controller.ts#startSegment',
+  ],
+  provider: controlledIncludeProvider(db),
+  canTruncate: true,
+  db,
+})
+
+registerOrderedIncludeParticipants({
+  id: 'replay.ordered-include-participants',
+  owns: [
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.beginDemand',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+    'src/query/live/subset-demand-controller.ts#SubsetDemandController.setDemand',
+  ],
+  provider: controlledIncludeProvider(db),
+  db,
+})
+
+registerOrderedIncludeAdmission({
+  id: 'replay.ordered-include-admission',
+  owns: [
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.beginDemand',
+    'src/query/live/collection-subscriber.ts#CollectionSubscriber.setDemand',
+  ],
+  provider: controlledIncludeProvider(db),
+  canLoadSynchronously: true,
+  db,
+})
+
+// The released failure occurs while a late include holds publication. A
+// source marker change makes a different row
+// eligible, so retaining the window is visible both to reads and subscribers.
+const lateIncludeInput = fc.record({
+  id: fc.constantFrom(1, 3, 4, 5),
+  abortedMarkerLoads: fc.constantFrom('resolve' as const, 'reject' as const),
+  recover: fc.boolean(),
+})
+const sharedRecoveryStates = [
+  'superseded-shared-replay',
+  'quiet-shared-recovery',
+] as const
+oracleProperty({
+  id: 'replay.late-include-publication',
+  law: orderedReplayLaw,
+  owns: [
+    'src/collection/subscription.ts',
+    'src/query/live/collection-config-builder.ts',
+  ],
+  histories: {
+    arbitrary: lateIncludeInput,
+    runs: 8,
+    fixedSeeds: [2294],
+    states: ['late-include-holds', ...sharedRecoveryStates],
+    constructed: [
+      {
+        name: 'late include during a marker change',
+        enters: ['late-include-holds'],
+        build: (history) => ({ ...history, recover: false }),
+      },
+      {
+        name: 'quiet replacement of the shared-source replay',
+        enters: ['late-include-holds', ...sharedRecoveryStates],
+        build: (history) => ({ ...history, recover: true }),
+      },
+    ],
+  },
+  resolve: (input: GeneratedValue<typeof lateIncludeInput>) => input,
+  model: recordedAssertionJudgment,
+  driver: (input, observe) =>
+    recordAssertionJudgment(
+      'shared-source replay retains and replaces the public window',
+      input,
+      observe,
+      async () => {
+        const reached = new Set<string>()
+        await checkOrderedReplay(
+          [
+            { type: 'hold' },
+            { type: 'truncateMarkers' },
+            { type: 'settle', ok: true, keepHolding: true, newest: false },
+            { type: 'settle', ok: true, keepHolding: true, newest: false },
+            { type: 'settle', ok: false, keepHolding: true, newest: true },
+            { type: 'mark', id: input.id, on: false },
+            ...(input.recover ? [truncateMarkersCommand] : []),
+          ],
+          {
+            ...ordinaryOrderedScenario,
+            offset: 1,
+            limit: 1,
+            joined: 'none',
+            includes: true,
+            markerMode: 'on-demand',
+            abortedMarkerLoads: input.abortedMarkerLoads,
+          },
+          undefined,
+          undefined,
+          {
+            recordSiblingPublication: (state) => {
+              reached.add(state)
+              observe('reach', state)
+            },
+          },
+        )
+        oracleAssertion(
+          'the shared-source replay reaches its public comparison',
+          () =>
+            expect(reached).toEqual(
+              new Set([
+                'late-include-holds',
+                ...(input.recover ? sharedRecoveryStates : []),
+              ]),
+            ),
+        )
+      },
+    ),
+  check: forwardAssertionJudgment,
+})
+
+// Both #2315 histories reach the same overlap from different adapter
+// outcomes. Vary the subsequent rank move or the oldest rejection's hold
+// policy, leaving the earlier failure's subscription still loading.
+type DecidingReplayHistory = {
+  suffix: Array<OrderedCommand>
+  direction: OrderedScenario['direction']
+  limit: OrderedScenario['limit']
+}
+const decidingReplayHistories: Array<DecidingReplayHistory> = [
+  ...[1, 2, 3, 4].map((rank) => ({
+    suffix: [
+      { type: `markerThrows` },
+      { type: `move`, id: 4, rank },
+    ] satisfies Array<OrderedCommand>,
+    direction: `desc` as const,
+    limit: 2 as const,
+  })),
+  ...[false, true].map((keepHolding) => ({
+    suffix: [
+      { type: `settle`, ok: false, keepHolding, newest: false },
+    ] satisfies Array<OrderedCommand>,
+    direction: `asc` as const,
+    limit: 1 as const,
+  })),
+]
+const decidingReplayLabel = ({ direction, suffix }: DecidingReplayHistory) =>
+  `${direction} ${JSON.stringify(suffix)}`
+const decidingReplayStates = ['rejection-decides', 'throw-decides'] as const
+
+oracleProperty({
+  id: `replay.deciding-subscription`,
+  law: {
+    ...orderedReplayLaw,
+    statement: `A window waiting on a truncate replay rejects with the exact Error of the subscription whose replay decides it.`,
+    authority: `ARCHITECTURE.md, Atomic window publication and Replay participants and failure.`,
+  },
+  owns: [
+    'src/collection/subscription.ts',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+  ],
+  histories: {
+    arbitrary: fc.constantFrom(...decidingReplayHistories),
+    runs: 6,
+    fixedSeeds: [2315],
+    fixed: decidingReplayHistories.map((history) => ({
+      name: decidingReplayLabel(history),
+      history,
+    })),
+    states: [...decidingReplayStates, 'first-failure-held'],
+    constructed: decidingReplayStates.map((state) => ({
+      name: state,
+      enters: [state, 'first-failure-held'],
+      build: (input: DecidingReplayHistory) => {
+        const candidates = decidingReplayHistories.filter(
+          ({ direction }) =>
+            direction === (state === 'throw-decides' ? 'desc' : 'asc'),
+        )
+        const variation = decidingReplayHistories.indexOf(input)
+        return candidates[variation % candidates.length]!
+      },
+    })),
+  },
+  resolve: (history) => history,
+  model: recordedAssertionJudgment,
+  driver: (history, observe) =>
+    recordAssertionJudgment(
+      `the waiting window keeps its own replay verdict`,
+      history,
+      observe,
+      async () => {
+        const reached = new Set<string>()
+        await checkOrderedReplay(
+          [
+            { type: `hold` },
+            { type: `truncateMarkers` },
+            { type: `window`, offset: 0, limit: 1 },
+            { type: `settle`, ok: false, newest: true },
+            ...history.suffix,
+          ],
+          {
+            ...ordinaryOrderedScenario,
+            direction: history.direction,
+            limit: history.limit,
+            joined: `none`,
+            markerMode: `on-demand`,
+            includes: true,
+          },
+          undefined,
+          undefined,
+          {
+            recordDecidingReplay: (state) => {
+              reached.add(state)
+              observe('reach', state)
+            },
+          },
+        )
+        oracleAssertion(
+          'deciding replay history reaches its adapter and window checks',
+          () => {
+            expect(reached).toEqual(
+              new Set([
+                'first-failure-held',
+                history.direction === 'desc'
+                  ? 'throw-decides'
+                  : 'rejection-decides',
+              ]),
+            )
+          },
+        )
+      },
+    ),
+  check: forwardAssertionJudgment,
+})
+
+// A marker-first initial inner join starts keyed root work while the broad
+// initial acquisition is held. The broad acquisition fails, then the retry
+// and surviving keyed work apply. Compare before the ordinary rescue truncate,
+// with the keyed answer delivered before or after the retry begins.
+const markerFirstHistories = (['asc', 'desc'] as const).flatMap((direction) =>
+  ([1, 2] as const).flatMap((limit) =>
+    [false, true].map((early) => ({
+      direction,
+      limit,
+      early,
+      mode: 'retry' as const,
+    })),
+  ),
+)
+type MarkerFirstHistory = {
+  direction: 'asc' | 'desc'
+  limit: 1 | 2
+  early: boolean
+  mode: 'retry' | 'no-move' | 'failed-move' | 'failed-change'
+}
+const markerFirstLabel = ({ direction, limit, early }: MarkerFirstHistory) =>
+  `${direction} ${limit} keyed answer ${early ? 'before' : 'after'} retry`
+const keyedRetryStates = [
+  'keyed-before-retry',
+  'keyed-after-retry',
+  'keyed-without-move',
+  'keyed-after-failed-move',
+  'keyed-after-failed-change',
+] as const
+const initialWindowShape = {
+  direction: fc.constantFrom('asc' as const, 'desc' as const),
+  limit: fc.constantFrom(1 as const, 2 as const),
+}
+const rootFailureState = 'root-fails-before-keyed-work'
+const retiredKeyedState = 'root-fails-after-keyed-demand-retires'
+const initialWindowHistory = fc.record({
+  ...initialWindowShape,
+  explicitMove: fc.boolean(),
+  retireKeyedDemand: fc.boolean(),
+})
+
+// The initial root failure decides preload when there is no keyed acquisition
+// that can supply the first window. Losing every marker can retire a previously
+// active keyed acquisition before the ordered root fails.
+oracleProperty({
+  id: 'replay.root-first-initial-window-failure',
+  law: {
+    ...orderedReplayLaw,
+    statement:
+      'A failed initial ordered root with no alternative acquisition rejects preload with its Error.',
+    authority:
+      'ARCHITECTURE.md, Atomic window publication, Initial readiness and law 16.',
+  },
+  owns: [
+    'src/query/live/collection-subscriber.ts#CollectionSubscriber.subscribeToChanges',
+    'src/query/live/collection-subscriber.ts#CollectionSubscriber.setDemand',
+  ],
+  histories: {
+    arbitrary: initialWindowHistory,
+    runs: 8,
+    fixedSeeds: [20261030],
+    states: [
+      rootFailureState,
+      'root-fails-before-keyed-work-with-move',
+      retiredKeyedState,
+    ],
+    constructed: [
+      {
+        state: rootFailureState,
+        explicitMove: false,
+        retireKeyedDemand: false,
+      },
+      {
+        state: 'root-fails-before-keyed-work-with-move',
+        explicitMove: true,
+        retireKeyedDemand: false,
+      },
+      {
+        state: retiredKeyedState,
+        explicitMove: false,
+        retireKeyedDemand: true,
+      },
+    ].map(({ state, explicitMove, retireKeyedDemand }) => ({
+      name: state,
+      enters: [state],
+      build: (history: GeneratedValue<typeof initialWindowHistory>) => ({
+        ...history,
+        explicitMove,
+        retireKeyedDemand,
+      }),
+    })),
+  },
+  resolve: (history: GeneratedValue<typeof initialWindowHistory>) => history,
+  model: recordedAssertionJudgment,
+  driver: (history, observe) =>
+    recordAssertionJudgment(
+      'the unserved initial root fails preload',
+      history,
+      observe,
+      async () => {
+        await checkOrderedReplay(
+          [
+            ...(history.explicitMove
+              ? [{ type: 'window', offset: 0, limit: history.limit } as const]
+              : []),
+            ...(history.retireKeyedDemand
+              ? [
+                  {
+                    type: 'settle',
+                    ok: true,
+                    keepHolding: true,
+                    newest: true,
+                  } as const,
+                  ...(history.direction === 'asc'
+                    ? [1, 3, 4, 5]
+                    : [5, 4, 3, 1]
+                  ).map((id) => ({ type: 'mark' as const, id, on: false })),
+                ]
+              : []),
+            { type: 'settle', ok: false, keepHolding: true, newest: false },
+          ],
+          {
+            ...ordinaryOrderedScenario,
+            direction: history.direction,
+            limit: history.limit,
+            joined: 'inner',
+            markerMode: 'on-demand',
+            historyDuringPreload: true,
+          },
+          undefined,
+          undefined,
+          {
+            recordInitialFailure: (retiredKeyedAcquisition) => {
+              oracleAssertion(
+                'startup failure reached the authored keyed retirement',
+                () =>
+                  expect(retiredKeyedAcquisition).toBe(
+                    history.retireKeyedDemand,
+                  ),
+              )
+              observe(
+                'reach',
+                retiredKeyedAcquisition
+                  ? retiredKeyedState
+                  : history.explicitMove
+                    ? 'root-fails-before-keyed-work-with-move'
+                    : rootFailureState,
+              )
+            },
+          },
+        )
+      },
+    ),
+  check: forwardAssertionJudgment,
+})
+
+oracleProperty({
+  id: 'replay.marker-first-initial-window',
+  law: {
+    ...orderedReplayLaw,
+    statement:
+      'A successful initial-window retry publishes the complete window once required surviving work has applied.',
+    authority:
+      'ARCHITECTURE.md, Atomic window publication and Initial readiness.',
+  },
+  owns: [
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.updateLiveQueryStatus',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.trackOrderedLoadPromise',
+  ],
+  histories: {
+    arbitrary: fc.record({
+      ...initialWindowShape,
+      early: fc.boolean(),
+      mode: fc.constantFrom(
+        'retry' as const,
+        'no-move' as const,
+        'failed-move' as const,
+        'failed-change' as const,
+      ),
+    }),
+    runs: 8,
+    fixedSeeds: [20261030],
+    fixed: markerFirstHistories.map((history) => ({
+      name: markerFirstLabel(history),
+      history,
+    })),
+    states: [...keyedRetryStates, 'first-ready', 'quiet-initial-window'],
+    constructed: keyedRetryStates.map((state) => ({
+      name: state,
+      enters: [state, 'first-ready', 'quiet-initial-window'],
+      build: (history: MarkerFirstHistory): MarkerFirstHistory => ({
+        ...history,
+        early: state !== 'keyed-after-retry',
+        mode:
+          state === 'keyed-without-move'
+            ? 'no-move'
+            : state === 'keyed-after-failed-move'
+              ? 'failed-move'
+              : state === 'keyed-after-failed-change'
+                ? 'failed-change'
+                : 'retry',
+      }),
+    })),
+  },
+  resolve: (history) => history,
+  model: recordedAssertionJudgment,
+  driver: (history, observe) =>
+    recordAssertionJudgment(
+      'quiet marker-first initial window',
+      history,
+      observe,
+      async () => {
+        const reached = new Set<string>()
+        const window = {
+          type: 'window',
+          offset: 0,
+          limit: history.limit,
+        } as const
+        await checkOrderedReplay(
+          [
+            ...(history.mode === 'no-move'
+              ? []
+              : [
+                  history.mode === 'failed-change'
+                    ? ({
+                        ...window,
+                        limit: history.limit === 1 ? 2 : 1,
+                      } as const)
+                    : window,
+                ]),
+            { type: 'settle', ok: true, keepHolding: true, newest: true },
+            { type: 'settle', ok: false, keepHolding: false, newest: false },
+            ...(history.early || history.mode !== 'retry'
+              ? [
+                  {
+                    type: 'settle' as const,
+                    ok: true,
+                    keepHolding: false,
+                    newest: false,
+                  },
+                ]
+              : []),
+            ...(history.mode === 'retry' ? [window] : []),
+          ],
+          {
+            ...ordinaryOrderedScenario,
+            direction: history.direction,
+            limit: history.limit,
+            joined: 'inner',
+            markerMode: 'on-demand',
+            historyDuringPreload: true,
+          },
+          undefined,
+          undefined,
+          {
+            initialWindowWithoutRetry: history.mode !== 'retry',
+            recordInitialWindow: (state) => {
+              reached.add(state)
+              observe('reach', state)
+            },
+          },
+        )
+        oracleAssertion(
+          'marker-first history reaches the authored retry order',
+          () => {
+            expect(reached).toEqual(
+              new Set([
+                history.mode === 'retry'
+                  ? history.early
+                    ? 'keyed-before-retry'
+                    : 'keyed-after-retry'
+                  : history.mode === 'no-move'
+                    ? 'keyed-without-move'
+                    : history.mode === 'failed-change'
+                      ? 'keyed-after-failed-change'
+                      : 'keyed-after-failed-move',
+                'first-ready',
+                'quiet-initial-window',
+              ]),
+            )
+          },
+        )
+      },
+    ),
+  check: forwardAssertionJudgment,
+})

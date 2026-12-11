@@ -36,6 +36,8 @@
  *   `fixtures/error-site-messages.json`, with its code: the literal text and
  *   the interpolated expressions, independent of formatting. The same
  *   expressions in the same scope give the same message for every input.
+ *   A deleted error path keeps a retired catalog entry, with its reason, so
+ *   that code cannot be reused. Retired codes must be absent from active sites.
  *   Descriptor error 113 follows the same missing-client condition from source
  *   construction to query consumption; its new template is framework-neutral.
  *   Cache conflict 234 also names getKey/schema options after the maintainer's
@@ -72,6 +74,7 @@ import { dirname, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, vi } from 'vitest'
+import fc from 'fast-check'
 import * as Errors from '../src/index'
 import { codedWarning } from '../src/error-message'
 import { errorSampleArguments } from './error-sample-arguments'
@@ -82,6 +85,7 @@ import { oracleProperty, violation } from './oracle-config.js'
 import { flushPromises } from './utils.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from './oracle-assertion-adapter.js'
@@ -425,6 +429,7 @@ describe(`production error messages`, () => {
         template: string
         literals: Array<string>
         kind?: `warning`
+        retired?: string
       }
     > = JSON.parse(readFileSync(sitesPath, `utf8`))
 
@@ -452,7 +457,12 @@ describe(`production error messages`, () => {
         ]),
       )
       expect(sites.coded).toHaveLength(Object.keys(current).length)
-      expect(current).toEqual(frozen)
+      // A removed error path has no current message. Its catalog entry stays
+      // reserved: including that code again is an unexpected current site.
+      const active = Object.fromEntries(
+        Object.entries(frozen).filter(([, site]) => !site.retired),
+      )
+      expect(current).toEqual(active)
     }
 
     function expectShowableValuesPassed(): void {
@@ -564,7 +574,11 @@ describe(`production error messages`, () => {
     oracleProperty({
       id: `production-errors.sites`,
       law: errorMessagesLaw,
-      owns: [`src/errors.ts`, `src/error-message.ts`],
+      owns: [
+        `src/errors.ts`,
+        `src/error-message.ts`,
+        `src/query/compiler/index.ts`,
+      ],
       histories: siteChecks.map(([name]) => name),
       label: (name) => name,
       resolve: (name) => ({
@@ -573,7 +587,7 @@ describe(`production error messages`, () => {
       model: recordedAssertionJudgment,
       driver: (plan, observe) =>
         recordAssertionJudgment(`production-errors.sites`, plan, observe, () =>
-          plan.check(),
+          oracleAssertion(`source-site catalog`, () => plan.check()),
         ),
       check: forwardAssertionJudgment,
     })
@@ -685,6 +699,239 @@ describe(`production error messages`, () => {
             { actual, expected },
           )
     },
+  })
+
+  // A pending cleanup can end a newly constructed Effect before subscription
+  // admission. A source whose sync run already stopped supplies its status
+  // instead. The callback receives the catalog diagnostic at either boundary.
+  const sourceDiagnosticModes = [`development`, `production`] as const
+  const sourceDiagnosticStates = [
+    `cleanup pending`,
+    `loading error`,
+    `crashed`,
+    `ready`,
+  ] as const
+  type SourceDiagnosticHistory = {
+    mode: (typeof sourceDiagnosticModes)[number]
+    source: (typeof sourceDiagnosticStates)[number]
+    suffix: string
+    quoted: boolean
+  }
+  const sourceDiagnosticState = ({
+    mode,
+    source,
+  }: Pick<SourceDiagnosticHistory, 'mode' | 'source'>) => `${mode}/${source}`
+  const sourceDiagnosticCells = sourceDiagnosticModes.flatMap((mode) =>
+    sourceDiagnosticStates.map((source) => ({ mode, source })),
+  )
+  // Keep the builder's obligation separate from its resolved actions. The
+  // framework does not bind fresh constructed outputs in generated runs.
+  const requiredSourceDiagnostic = new WeakMap<
+    SourceDiagnosticHistory,
+    string
+  >()
+  const sourceDiagnosticConstruction = (
+    cell: Pick<SourceDiagnosticHistory, 'mode' | 'source'>,
+    index: number,
+  ) => `${sourceDiagnosticState(cell)}${index === 0 ? `` : `/${index}`}`
+  const sourceDiagnosticLaw = `Effect source termination delivers the documented Error for the current build mode, with the source Collection identity and its status when the sync run stopped.`
+  const diagnosticCollectionId = ({
+    suffix,
+    quoted,
+  }: SourceDiagnosticHistory) =>
+    quoted ? `source "\n${suffix}` : `source-${suffix}`
+  const admissionStatus = {
+    'cleanup pending': `ready`,
+    'loading error': `error`,
+    crashed: `crashed`,
+    ready: `ready`,
+  } as const
+
+  async function runSourceDiagnostic(
+    history: SourceDiagnosticHistory,
+    observe: (checkpoint: string, value: unknown) => void,
+  ): Promise<void> {
+    const fault = new Error(`The source sync run failed.`)
+    let releaseCleanup!: () => void
+    const cleanupGate = new Promise<void>((finish) => {
+      releaseCleanup = finish
+    })
+    const cleanupState = { adapterStarted: false, settled: false }
+    let failFirstLoad: ((error: Error) => void) | undefined
+    const collection = Errors.createCollection({
+      id: diagnosticCollectionId(history),
+      getKey: (row: { id: number }) => row.id,
+      sync: {
+        sync: ({ markReady, fail }) => {
+          failFirstLoad = fail
+          if (history.source !== `loading error`) markReady()
+          return () => {
+            cleanupState.adapterStarted = true
+            return cleanupGate
+          }
+        },
+      },
+    })
+    let cleanup: Promise<void> | undefined
+    let effect: ReturnType<typeof Errors.createEffect> | undefined
+    const received: Array<unknown> = []
+    vi.stubEnv(`NODE_ENV`, history.mode)
+    try {
+      collection.startSyncImmediate()
+      if (history.source === `cleanup pending`) {
+        cleanup = collection.cleanup().then(() => {
+          cleanupState.settled = true
+        })
+        await flushPromises()
+      } else if (history.source === `loading error`) {
+        failFirstLoad!(fault)
+      } else if (history.source === `crashed`) {
+        collection._lifecycle.crash(fault)
+      }
+      if (
+        collection.status === admissionStatus[history.source] &&
+        process.env.NODE_ENV === history.mode &&
+        (cleanupState.adapterStarted && !cleanupState.settled) ===
+          (history.source === `cleanup pending`)
+      ) {
+        observe(`reach`, sourceDiagnosticState(history))
+      }
+      effect = Errors.createEffect({
+        query: (q) => q.from({ row: collection }),
+        onSourceError: (error) => received.push(error),
+      })
+      await flushPromises()
+      observe(
+        `source diagnostic`,
+        received.map((error) =>
+          error instanceof Error
+            ? { name: error.name, isError: true, message: error.message }
+            : { isError: false },
+        ),
+      )
+    } finally {
+      releaseCleanup()
+      try {
+        await effect?.dispose()
+        await (cleanup ?? collection.cleanup())
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    }
+  }
+
+  oracleProperty({
+    id: `production-errors.effect-source-diagnostic`,
+    law: {
+      statement: sourceDiagnosticLaw,
+      authority: `EffectConfig.onSourceError, the diagnostics catalog in docs/errors.md (codes 134 and 135), and the production message decision stated above.`,
+      limits: `One controlled eager source per Effect, already stopped or still completing cleanup before subscription admission, with a ready control. The public onSourceError callback supplies the diagnostic. The model checks Node's development and production message modes.`,
+    },
+    owns: [
+      `src/query/effect.ts#EffectPipelineRunner.start`,
+      `src/query/effect.ts#stoppedSourceError`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        mode: fc.constantFrom(...sourceDiagnosticModes),
+        source: fc.constantFrom(...sourceDiagnosticStates),
+        suffix: fc.string({ minLength: 1, maxLength: 10 }),
+        quoted: fc.boolean(),
+      }),
+      runs: 8,
+      fixedSeeds: [2326],
+      states: sourceDiagnosticCells.map(sourceDiagnosticState),
+      // Preserve the original eight unit names and seed offsets, then append
+      // four more fresh builders for each state.
+      constructed: Array.from({ length: 5 }, (_, index) => index).flatMap(
+        (index) =>
+          sourceDiagnosticCells.map((cell) => ({
+            name: sourceDiagnosticConstruction(cell, index),
+            enters: [sourceDiagnosticState(cell)],
+            build(sample: SourceDiagnosticHistory) {
+              const history = { ...sample, ...cell }
+              requiredSourceDiagnostic.set(history, sourceDiagnosticState(cell))
+              return history
+            },
+          })),
+      ),
+    },
+    resolve: (history) => ({
+      ...history,
+      requiredState: requiredSourceDiagnostic.get(history),
+    }),
+    model(history) {
+      if (history.source === `ready`) return []
+      const code = history.source === `cleanup pending` ? 134 : 135
+      const collectionId = diagnosticCollectionId(history)
+      const status = admissionStatus[history.source]
+      let message: string
+      if (history.mode === `development`) {
+        message = effectConsoleSites[code]!.template.replace(
+          /\$\{(collectionId|status)\}/g,
+          (_placeholder, name: string) =>
+            name === `collectionId` ? collectionId : status,
+        )
+      } else {
+        const statusPart =
+          code === 135 ? `, status=${JSON.stringify(status)}` : ``
+        message = `TanStack DB error ${code} (collectionId=${JSON.stringify(collectionId)}${statusPart}): ${docsUrl}#error-${code}`
+      }
+      return [{ name: `Error`, isError: true, message }]
+    },
+    driver: runSourceDiagnostic,
+    check(history, observations, expected) {
+      const requiredState =
+        history.requiredState ?? sourceDiagnosticState(history)
+      if (
+        !observations.some(
+          ({ checkpoint, value }) =>
+            checkpoint === `reach` && value === requiredState,
+        )
+      ) {
+        return violation(
+          `source admission`,
+          `The source never reached the required admission state.`,
+          sourceDiagnosticLaw,
+        )
+      }
+      const actual = observations.find(
+        ({ checkpoint }) => checkpoint === `source diagnostic`,
+      )?.value
+      return isDeepStrictEqual(actual, expected)
+        ? { kind: `pass` }
+        : violation(
+            `source diagnostic`,
+            `The Effect callback received a different Error.`,
+            sourceDiagnosticLaw,
+            { actual, expected },
+          )
+    },
+    calibrations: [
+      ...Array.from({ length: 5 }, (_, index) => index).flatMap((index) =>
+        sourceDiagnosticCells.map((cell) => ({
+          name: `rejects missing ${sourceDiagnosticConstruction(cell, index)} admission state`,
+          law: sourceDiagnosticLaw,
+          history: { constructed: sourceDiagnosticConstruction(cell, index) },
+          corrupt: (
+            trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+          ) => trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+        })),
+      ),
+      {
+        name: `rejects a generated construction that changes its admission state`,
+        law: sourceDiagnosticLaw,
+        difference: `The source never reached the required admission state.`,
+        history: { constructed: `development/loading error` },
+        async driver(history, observe) {
+          // Simulate a fresh generated construction losing its original cell.
+          // Its new actions and diagnostics agree, but cannot discharge the
+          // builder's separately retained loading-error obligation.
+          history.source = `ready`
+          await runSourceDiagnostic(history, observe)
+        },
+      },
+    ],
   })
 
   oracleProperty({

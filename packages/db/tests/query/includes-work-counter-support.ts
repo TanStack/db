@@ -118,7 +118,9 @@ export function createSourceCollection<T extends { id: string }>(
 // Count both sides of the source boundary. Delivered rows show what enters the
 // dataflow graph. entries() visits capture scans and get() calls capture keyed
 // reads, so examined work cannot hide behind a filter.
-export function countSourceWork<T extends object>(collection: Collection<T>) {
+export function countSourceWork<T extends object, TKey extends string | number>(
+  collection: Pick<Collection<T, TKey>, `subscribeChanges` | `entries` | `get`>,
+) {
   let deliveredRows = 0
   let examinedRows = 0
   let readingEntry = false

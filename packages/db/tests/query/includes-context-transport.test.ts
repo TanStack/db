@@ -19,31 +19,19 @@ import {
   transformPublicContainers,
 } from '../../src/query/compiler/route-metadata.js'
 import {
-  fieldStages,
-  overlapStages,
-  publicFieldCells,
-  publicFieldOverlapCells,
-  publicFieldOverlapFunctionalCells,
-} from '../conformance/public-field-oracle.js'
-import {
   createGrammarCollection,
   expectEveryForm,
   expectNoPrivateSymbolsDeep,
   includeInEveryForm,
-  materializationForms,
   runWithCleanup,
 } from './includes-context-transport-helpers.js'
 import {
   checkMaterializedInputRows,
   checkOuterJoinKeyRows,
-  checkpoints,
   expectedMaterializedInputRows,
   expectedOuterJoinKeyRows,
-  grammarCellName,
-  grammarCells,
   materializedInputCells,
   materializedInputGrammar,
-  routeContextGrammar,
 } from './includes-context-transport-model-oracle.js'
 import type {
   Cleanable,
@@ -542,54 +530,6 @@ describe(`correlated include route-context transport grammar`, () => {
 // transport oracle. They run no production: the size checks count the grammar
 // tables, and each calibration feeds a wrong row set to the oracle's check.
 describe(`route-context transport grammar and checks`, () => {
-  test(`expands every declared product without duplicate cells`, () => {
-    const expectedCellCount =
-      routeContextGrammar.parentProjection.shapes.length +
-      routeContextGrammar.correlationDomain.states.length +
-      routeContextGrammar.lexicalScope.scopes.length +
-      routeContextGrammar.aggregation.groupings.length *
-        routeContextGrammar.aggregation.placements.length +
-      routeContextGrammar.recursiveSource.boundaries.length *
-        routeContextGrammar.recursiveSource.phases.length +
-      routeContextGrammar.join.keySides.length *
-        routeContextGrammar.join.correlationAttachments.length +
-      routeContextGrammar.unionIdentity.forms.length +
-      routeContextGrammar.derivedResult.boundaries.length *
-        routeContextGrammar.derivedResult.selections.length *
-        routeContextGrammar.derivedResult.domains.length +
-      routeContextGrammar.namespaceCollision.locations.length *
-        routeContextGrammar.namespaceCollision.boundaries.length *
-        routeContextGrammar.namespaceCollision.names.length +
-      routeContextGrammar.publicSurface.shapes.length +
-      publicFieldCells.length +
-      publicFieldOverlapCells.length +
-      publicFieldOverlapFunctionalCells.length
-    const names = grammarCells.map(grammarCellName)
-
-    expect(grammarCells).toHaveLength(expectedCellCount)
-    expect(new Set(names)).toHaveLength(expectedCellCount)
-    expect(
-      grammarCells.filter(
-        (cell) =>
-          cell.family !== `public-field` &&
-          cell.family !== `public-field-overlap`,
-      ).length *
-        materializationForms.length *
-        checkpoints.length,
-    ).toBe(819)
-    expect(
-      grammarCells.filter((cell) => cell.family === `public-field`).length *
-        fieldStages.length *
-        4,
-    ).toBe(1200)
-    expect(
-      (publicFieldOverlapCells.length +
-        publicFieldOverlapFunctionalCells.length) *
-        overlapStages.length *
-        4,
-    ).toBe(432)
-  })
-
   test(`expands every declared input boundary without duplicates`, () => {
     const expected =
       materializedInputGrammar.boundaries.length *

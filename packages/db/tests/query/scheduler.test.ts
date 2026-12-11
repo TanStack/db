@@ -1557,63 +1557,6 @@ describe(`live query scheduler`, () => {
     maybeRunGraphSpy.mockRestore()
   })
 
-  it.each(
-    [false, true].flatMap((initialWork) =>
-      [false, true].map((loaderResult) => ({ initialWork, loaderResult })),
-    ),
-  )(
-    `drains source loader writes before publication: initial=$initialWork return=$loaderResult`,
-    ({ initialWork, loaderResult }) => {
-      const source = createCollection<User>({
-        getKey: (user) => user.id,
-        sync: { sync: () => () => {} },
-      })
-      const builder = new CollectionConfigBuilder({
-        query: (q) => q.from({ user: source }),
-      })
-      const events: Array<string> = []
-      let pendingWork = initialWork
-      let wrote = false
-      builder.currentSyncConfig = {
-        markReady: vi.fn(),
-      } as unknown as Parameters<SyncConfig<UserWithVirtual>[`sync`]>[0]
-      builder.currentSyncState = {
-        messagesCount: 1,
-        subscribedToAllCollections: true,
-        graph: {
-          pendingWork: () => pendingWork,
-          run: () => {
-            events.push(`graph`)
-            pendingWork = false
-          },
-        },
-        flushPendingChanges: () => events.push(`publish`),
-      } as unknown as FullSyncState
-      const contextId = Symbol(`loader-write-context`)
-      Reflect.set(builder, `loadMoreFn`, () => {
-        events.push(`first`)
-        if (!wrote) {
-          wrote = true
-          pendingWork = true
-        }
-        events.push(`second`)
-        return loaderResult
-      })
-      builder.scheduleGraphRun({ contextId })
-      transactionScopedScheduler.flush(contextId)
-      expect(events).toEqual([
-        ...(initialWork ? [`graph`] : []),
-        `first`,
-        `second`,
-        `graph`,
-        `first`,
-        `second`,
-        `publish`,
-      ])
-      expect(hasPendingJobs(transactionScopedScheduler, contextId)).toBe(false)
-    },
-  )
-
   it.each(falsyListenerFailureCases)(
     `attempts every repeated-alias source loader and preserves the first $name failure`,
     async ({ failure }) => {

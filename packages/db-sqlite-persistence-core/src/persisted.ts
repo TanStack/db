@@ -1709,8 +1709,8 @@ class PersistedCollectionRuntime<
   // run's cache (decisions 9 and 11). A source truncate names no keys, so
   // after one every stored row may be this run's. A notice that requires a
   // full reload names none either, so every stored row may be a peer's write
-  // until this tab's source writes the key; a storage read records each row
-  // it finds changed as a source's write.
+  // until this tab's source writes the key or a storage read reads it; that
+  // read records each row it finds changed as a source's write.
   private runWrittenKeys = new Set<TKey>()
   // Row metadata is a separate object (D5). Its latest writer distinguishes
   // local metadata, which can exist only in this run for a missing row (D16),

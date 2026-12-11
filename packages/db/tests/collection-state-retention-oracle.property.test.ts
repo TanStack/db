@@ -1,13 +1,8 @@
 import { fc } from '@fast-check/vitest'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { expect } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { DuplicateKeySyncError } from '../src/errors.js'
-import {
-  isGeneratedOracleCampaign,
-  oracleProperty,
-  oracleReplayRequested,
-  oracleRoute,
-} from './oracle-config.js'
+import { oracleProperty, pass, violation } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -20,11 +15,16 @@ import {
   optimisticHistory,
   runOptimisticHistory,
 } from './optimistic-history-oracle.js'
+import type { Observation, Verdict } from './oracle-config.js'
 import type {
   RetainedRow,
   SyncActions,
 } from './collection-state-retention-fixture.js'
-import type { HistoryRow, OptimisticStep } from './optimistic-history-oracle.js'
+import type {
+  HistoryRow,
+  OptimisticHistory,
+  OptimisticStep,
+} from './optimistic-history-oracle.js'
 import type { Collection } from '../src/collection/index.js'
 
 /**
@@ -81,6 +81,23 @@ const retainedRowArbitrary = fc.record({
 
 type RetentionState = `sign-only-reinsert`
 
+// Unmappers preserve the existing random language and let fresh constructed
+// histories belong to that same language. Payload validity stays with the
+// underlying field arbitraries, rather than a copied runtime classifier.
+function actionOfType<T extends RetentionAction[`type`]>(
+  value: unknown,
+  type: T,
+): Extract<RetentionAction, { type: T }> {
+  if (
+    value === null ||
+    typeof value !== `object` ||
+    !(`type` in value) ||
+    value.type !== type
+  )
+    throw new Error(`Not a ${type} retention action`)
+  return value as Extract<RetentionAction, { type: T }>
+}
+
 function snapshotRetainedRow(row: RetainedRow): RetainedRow {
   return { id: row.id, value: row.value }
 }
@@ -88,23 +105,30 @@ function snapshotRetainedRow(row: RetainedRow): RetainedRow {
 const retentionActionArbitrary: fc.Arbitrary<RetentionAction> = fc.oneof(
   {
     weight: 4,
-    arbitrary: retainedRowArbitrary.map((row) => ({
-      type: `insert` as const,
-      row,
-    })),
+    arbitrary: retainedRowArbitrary.map(
+      (row) => ({
+        type: `insert` as const,
+        row,
+      }),
+      (value) => actionOfType(value, `insert`).row,
+    ),
   },
   {
     weight: 4,
-    arbitrary: retainedRowArbitrary.map((row) => ({
-      type: `update` as const,
-      row,
-    })),
+    arbitrary: retainedRowArbitrary.map(
+      (row) => ({
+        type: `update` as const,
+        row,
+      }),
+      (value) => actionOfType(value, `update`).row,
+    ),
   },
   {
     weight: 4,
-    arbitrary: fc
-      .integer({ min: 0, max: 3 })
-      .map((key) => ({ type: `delete` as const, key })),
+    arbitrary: fc.integer({ min: 0, max: 3 }).map(
+      (key) => ({ type: `delete` as const, key }),
+      (value) => actionOfType(value, `delete`).key,
+    ),
   },
   {
     weight: 2,
@@ -113,7 +137,10 @@ const retentionActionArbitrary: fc.Arbitrary<RetentionAction> = fc.oneof(
         selector: (row) => row.id,
         maxLength: 4,
       })
-      .map((rows) => ({ type: `replace` as const, rows })),
+      .map(
+        (rows) => ({ type: `replace` as const, rows }),
+        (value) => [...actionOfType(value, `replace`).rows],
+      ),
   },
   { weight: 1, arbitrary: fc.constant({ type: `restart` as const }) },
   {
@@ -124,11 +151,17 @@ const retentionActionArbitrary: fc.Arbitrary<RetentionAction> = fc.oneof(
         retainedRowArbitrary,
         fc.constantFrom(`insideListener` as const, `afterOldReturn` as const),
       )
-      .map(([row, commitPhase]) => ({
-        type: `reentrantRestart` as const,
-        row,
-        commitPhase,
-      })),
+      .map(
+        ([row, commitPhase]) => ({
+          type: `reentrantRestart` as const,
+          row,
+          commitPhase,
+        }),
+        (value) => {
+          const { row, commitPhase } = actionOfType(value, `reentrantRestart`)
+          return [row, commitPhase]
+        },
+      ),
   },
 )
 
@@ -549,75 +582,148 @@ oracleProperty({
 // random actions rarely put the two next to each other.
 const signFlipArbitrary = fc
   .record({ id: fc.integer({ min: 0, max: 3 }), zero: fc.constantFrom(0, -0) })
-  .map(({ id, zero }): Array<RetentionAction> => [
-    { type: `update`, row: { id, value: zero } },
-    { type: `insert`, row: { id, value: Object.is(zero, -0) ? 0 : -0 } },
-  ])
+  .map(
+    ({ id, zero }): Array<RetentionAction> => [
+      { type: `update`, row: { id, value: zero } },
+      { type: `insert`, row: { id, value: Object.is(zero, -0) ? 0 : -0 } },
+    ],
+    unmapSignFlip,
+  )
+
+function unmapSignFlip(value: unknown): { id: number; zero: 0 } {
+  if (!Array.isArray(value) || value.length !== 2)
+    throw new Error(`Not a sign-only reinsertion`)
+  const first = actionOfType(value[0], `update`).row
+  const last = actionOfType(value[1], `insert`).row
+  if (
+    first.id !== last.id ||
+    first.value !== 0 ||
+    last.value !== 0 ||
+    Object.is(first.value, last.value)
+  )
+    throw new Error(`Not a sign-only reinsertion`)
+  return { id: first.id, zero: first.value as 0 }
+}
 const retentionHistory = fc
   .array(
     fc.oneof(
-      { weight: 9, arbitrary: retentionActionArbitrary.map((a) => [a]) },
+      {
+        weight: 9,
+        arbitrary: retentionActionArbitrary.map(
+          (a) => [a],
+          (group: unknown) => {
+            if (!Array.isArray(group) || group.length !== 1)
+              throw new Error(`Not one retention action`)
+            return group[0] as RetentionAction
+          },
+        ),
+      },
       { weight: 1, arbitrary: signFlipArbitrary },
     ),
     { minLength: 1, maxLength: 20 },
   )
-  .map((elements) => elements.flat())
+  .map(
+    (elements) => elements.flat(),
+    (history: unknown) => {
+      if (!Array.isArray(history)) throw new Error(`Not a retention history`)
+      const groups: Array<Array<RetentionAction>> = []
+      for (let index = 0; index < history.length; index++) {
+        const pair = history.slice(index, index + 2)
+        try {
+          unmapSignFlip(pair)
+          groups.push(pair)
+          index++
+        } catch {
+          groups.push([history[index] as RetentionAction])
+        }
+      }
+      return groups
+    },
+  )
 
-// Keep the original per-history dedupe and five-history minimum for
-// sign-only reinsertion, independently in each generated campaign.
-describe(`retained state campaign reach`, () => {
-  let signOnlyReinserts = 0
-  beforeEach(() => {
-    signOnlyReinserts = 0
-  })
-  afterEach(({ task }) => {
-    if (
-      isGeneratedOracleCampaign(task.name) &&
-      task.result?.state !== `fail` &&
-      !oracleReplayRequested()
+// A source writes one zero and then inserts its opposite sign. The suffix
+// remains generated, and the existing source Map judges the duplicate.
+// Five fresh builders replace the old hook's five-history minimum in each
+// campaign. The unseeded and fixed-seed run budgets stay at 100.
+const requiredRetentionState = new WeakMap<
+  Array<RetentionAction>,
+  RetentionState
+>()
+const retentionReachLaw = `A constructed signed-zero reinsertion history must attempt an insert that differs from its held source row only by a zero's sign.`
+const retentionConstructions = Array.from({ length: 5 }, (_, index) => ({
+  name: `sign-only-reinsert/${index}`,
+  enters: [`sign-only-reinsert`],
+  build(sample: Array<RetentionAction>): Array<RetentionAction> {
+    const first = sample.find((action) => `row` in action)
+    const id = first && `row` in first ? first.row.id : index % 4
+    const zero =
+      first && `row` in first && Object.is(first.row.value, -0) ? -0 : 0
+    const history: Array<RetentionAction> = [
+      { type: `update`, row: { id, value: zero } },
+      { type: `insert`, row: { id, value: Object.is(zero, -0) ? 0 : -0 } },
+      ...sample.slice(0, 18),
+    ]
+    requiredRetentionState.set(history, `sign-only-reinsert`)
+    return history
+  },
+}))
+oracleProperty({
+  id: `collection-state.retention`,
+  law: {
+    statement: `Retained Collection state follows the independent source Map across source changes and sync-run cleanup and restart.`,
+    authority: `The Collection sync and cleanup contracts, including the signed-zero reinsertion decision stated above`,
+    limits: `The existing four-key source grammar and controlled restart callbacks; broader provider timing and concurrent local mutation histories remain outside this driver.`,
+  },
+  owns: [`src/collection/state.ts`, `src/collection/sync.ts`],
+  histories: {
+    arbitrary: retentionHistory,
+    runs: 100,
+    fixedSeeds: [1_902],
+    states: [`sign-only-reinsert`],
+    constructed: retentionConstructions,
+  },
+  resolve: (history) => ({
+    history,
+    requiredState: requiredRetentionState.get(history),
+  }),
+  model: recordedAssertionJudgment,
+  driver: (plan, observe) => {
+    const entered = new Set<RetentionState>()
+    return recordAssertionJudgment(
+      `collection-state.retention`,
+      plan,
+      observe,
+      () =>
+        runRetentionHistory(plan.history, (state) => {
+          if (!entered.has(state)) {
+            entered.add(state)
+            observe(`reach`, state)
+          }
+        }),
     )
-      expect(
-        signOnlyReinserts,
-        `sign-only-reinsert history minimum`,
-      ).toBeGreaterThanOrEqual(5)
-  })
-  oracleProperty({
-    id: `collection-state.retention`,
-    law: {
-      statement: `Retained Collection state follows the independent source Map across source changes and sync-run cleanup and restart.`,
-      authority: `The Collection sync and cleanup contracts, including the signed-zero reinsertion decision stated above`,
-      limits: `The existing four-key source grammar and controlled restart callbacks; broader provider timing and concurrent local mutation histories remain outside this driver.`,
-    },
-    // What this oracle owns: the gap report judges the retained Collection state,
-    // in state.ts and the sync writes that feed it in sync.ts, by this file's
-    // tests.
-    owns: [`src/collection/state.ts`, `src/collection/sync.ts`],
-    histories: {
-      arbitrary: retentionHistory,
-      runs: 100,
-      fixedSeeds: [1_902],
-      measured: [`sign-only-reinsert`],
-    },
-    resolve: (history) => ({ history }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) => {
-      const entered = new Set<RetentionState>()
-      return recordAssertionJudgment(
-        `collection-state.retention`,
-        plan,
-        observe,
-        () =>
-          runRetentionHistory(plan.history, (state) => {
-            if (!entered.has(state)) {
-              entered.add(state)
-              signOnlyReinserts++
-              observe(`reach`, state)
-            }
-          }),
+  },
+  check(plan, trace, judgment) {
+    const result = forwardAssertionJudgment(plan, trace, judgment)
+    if (result.kind === `violation`) return result
+    return plan.requiredState === undefined ||
+      trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === plan.requiredState,
       )
-    },
-    check: forwardAssertionJudgment,
-  })
+      ? pass
+      : violation(
+          `constructed retention reach`,
+          `The required signed-zero reinsertion did not run.`,
+          retentionReachLaw,
+        )
+  },
+  calibrations: retentionConstructions.map(({ name }) => ({
+    name: `${name}: rejects missing reach`,
+    law: retentionReachLaw,
+    history: { constructed: name },
+    corrupt: (trace: ReadonlyArray<Observation>) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
 })
 
 // The partial-update production path reuses those histories and marks source batches
@@ -634,9 +740,228 @@ const partialHistory = fc
     history: optimisticHistory,
     marks: fc.array(fc.boolean(), { minLength: 24, maxLength: 24 }),
   })
-  .map(({ history, marks }) => ({
-    initial: history.initial,
-    steps: history.steps.map((step, index) => markPartial(step, marks[index]!)),
+  .map(
+    ({ history, marks }) => ({
+      initial: history.initial,
+      steps: history.steps.map((step, index) =>
+        markPartial(step, marks[index]!),
+      ),
+    }),
+    (value: unknown) => {
+      if (
+        value === null ||
+        typeof value !== `object` ||
+        !(`initial` in value) ||
+        !(`steps` in value) ||
+        !Array.isArray(value.steps)
+      )
+        throw new Error(`Not a partial-update history`)
+      const history = value as OptimisticHistory
+      const marks = Array.from({ length: 24 }, () => false)
+      const steps = history.steps.map((step, index): OptimisticStep => {
+        if (step.type === `sync`) {
+          if (typeof step.partial !== `boolean`)
+            throw new Error(`Missing partial-update mark`)
+          const { partial, ...batch } = step
+          marks[index] = partial
+          return batch
+        }
+        if (
+          (step.type === `edit` || step.type === `delete`) &&
+          step.inHandler
+        ) {
+          if (typeof step.inHandler.partial !== `boolean`)
+            throw new Error(`Missing partial-update mark`)
+          const { partial, ...inHandler } = step.inHandler
+          marks[index] = partial
+          return { ...step, inHandler }
+        }
+        return step
+      })
+      return { history: { initial: history.initial, steps }, marks }
+    },
+  )
+
+type OptimisticReachState =
+  | `source-insert`
+  | `present-source-delete`
+  | `absent-source-delete`
+  | `zero-sign-edit-over-pending`
+  | `distinguishing-partial-update`
+// These project the shared production driver's original counters. A present
+// source delete names a key in the authored source history, independently of
+// whether an optimistic overlay currently shows that key. The zero-sign state
+// combines an in-flight optimistic owner with a second sign-only row change.
+type GeneratedOptimisticHistory = {
+  initial: Array<HistoryRow>
+  steps: Array<OptimisticStep>
+}
+const requiredOptimisticReach = new WeakMap<
+  OptimisticHistory,
+  ReadonlyArray<OptimisticReachState>
+>()
+const optimisticReachLaw = `Constructed optimistic histories must enter their required source-write, signed-zero or distinguishing partial-update states.`
+
+// These are randomized histories with a distinguishing prefix, not
+// fixed expected answers. The original shared model still judges every step.
+// The prefix fits the original value/key domains and leaves a generated suffix.
+function constructOptimisticReach(
+  sample: GeneratedOptimisticHistory,
+  kind: `source` | `zero` | `partial`,
+): GeneratedOptimisticHistory {
+  const id = sample.initial[0]?.id ?? 1
+  const row: HistoryRow = { id, a: 0, b: 0, c: kind === `partial` ? 1 : 0 }
+  const initial = sample.initial.filter((entry) => entry.id !== id)
+  let prefix: Array<OptimisticStep>
+  let states: Array<OptimisticReachState>
+  if (kind === `zero`) {
+    initial.push(row)
+    prefix = Array.from({ length: 2 }, () => ({
+      type: `edit` as const,
+      key: id,
+      fields: { a: 0, b: 0, c: 0 },
+      optimistic: true,
+      inHandler: undefined,
+      flipZeros: true,
+    }))
+    states = [`zero-sign-edit-over-pending`]
+  } else {
+    prefix = [
+      {
+        type: `sync`,
+        rows: [row],
+        deletes: [],
+        truncate: false,
+        copies: 1,
+        ...(kind === `partial` ? { partial: false } : {}),
+      },
+      {
+        type: `sync`,
+        rows: kind === `partial` ? [{ ...row, a: 1, c: -1 }] : [],
+        deletes: kind === `partial` ? [] : [id],
+        truncate: false,
+        copies: 1,
+        ...(kind === `partial` ? { partial: true } : {}),
+      },
+    ]
+    states =
+      kind === `partial`
+        ? [`distinguishing-partial-update`]
+        : [`source-insert`, `present-source-delete`, `absent-source-delete`]
+    if (kind === `source`)
+      prefix.push({
+        type: `sync`,
+        rows: [],
+        deletes: [id],
+        truncate: false,
+        copies: 1,
+      })
+  }
+  const history = {
+    initial,
+    steps: [...prefix, ...sample.steps.slice(0, 24 - prefix.length)],
+  }
+  requiredOptimisticReach.set(history, states)
+  return history
+}
+const optimisticConstructions = ([`source`, `zero`] as const).flatMap((kind) =>
+  Array.from({ length: 5 }, (_, index) => ({
+    name: `${kind}/${index}`,
+    enters:
+      kind === `source`
+        ? [`source-insert`, `present-source-delete`, `absent-source-delete`]
+        : [`zero-sign-edit-over-pending`],
+    build: (sample: GeneratedOptimisticHistory) =>
+      constructOptimisticReach(sample, kind),
+  })),
+)
+const partialConstructions = Array.from({ length: 5 }, (_, index) => ({
+  name: `partial/${index}`,
+  enters: [`distinguishing-partial-update`],
+  build: (sample: GeneratedOptimisticHistory) =>
+    constructOptimisticReach(sample, `partial`),
+}))
+function observeOptimisticReach(
+  counts: Awaited<ReturnType<typeof runOptimisticHistory>>,
+  observe: (checkpoint: string, value: unknown) => void,
+  allowed: ReadonlyArray<OptimisticReachState> = [
+    `source-insert`,
+    `present-source-delete`,
+    `absent-source-delete`,
+    `zero-sign-edit-over-pending`,
+  ],
+): void {
+  if (allowed.includes(`source-insert`) && counts.sourceInserts > 0)
+    observe(`reach`, `source-insert`)
+  if (
+    allowed.includes(`present-source-delete`) &&
+    counts.sourceDeletes > counts.absentSourceDeletes
+  )
+    observe(`reach`, `present-source-delete`)
+  if (
+    allowed.includes(`absent-source-delete`) &&
+    counts.absentSourceDeletes > 0
+  )
+    observe(`reach`, `absent-source-delete`)
+  if (
+    allowed.includes(`zero-sign-edit-over-pending`) &&
+    counts.zeroSignEditsOverPending > 0
+  )
+    observe(`reach`, `zero-sign-edit-over-pending`)
+  if (
+    allowed.includes(`distinguishing-partial-update`) &&
+    counts.distinguishingPartialUpdates > 0
+  )
+    observe(`reach`, `distinguishing-partial-update`)
+}
+function checkOptimisticReach(
+  plan: {
+    history: OptimisticHistory
+    requiredStates?: ReadonlyArray<OptimisticReachState>
+  },
+  trace: ReadonlyArray<Observation>,
+  judgment: Verdict,
+): Verdict {
+  const result = forwardAssertionJudgment(plan, trace, judgment)
+  if (result.kind === `violation`) return result
+  const missing =
+    plan.requiredStates?.filter(
+      (state) =>
+        !trace.some(
+          ({ checkpoint, value }) => checkpoint === `reach` && value === state,
+        ),
+    ) ?? []
+  return missing.length === 0
+    ? pass
+    : violation(
+        `constructed optimistic reach`,
+        `The constructed history missed ${missing.join(`, `)}.`,
+        optimisticReachLaw,
+      )
+}
+
+// Preserve the three original forty-history diagnostics as fixed inputs.
+// Reach is enforced independently by the randomized constructions above.
+const preservedOptimisticHistories = [
+  ...fc
+    .sample(optimisticHistory, { seed: 86103, numRuns: 40 })
+    .map((history, index) => ({
+      name: `preserved source-write history ${index}`,
+      history,
+    })),
+  ...fc
+    .sample(optimisticHistory, { seed: 86103, numRuns: 40 })
+    .map((history, index) => ({
+      name: `preserved zero-sign history ${index}`,
+      history,
+    })),
+]
+
+const preservedPartialHistories = fc
+  .sample(partialHistory, { seed: 86104, numRuns: 40 })
+  .map((history, index) => ({
+    name: `preserved partial-update history ${index}`,
+    history,
   }))
 
 // These are fixed histories for the same model and driver as randomized runs,
@@ -986,50 +1311,6 @@ oracleProperty({
       () => runSourceReinsertAttributionHistory(),
     ),
   check: forwardAssertionJudgment,
-})
-
-it(`writes source inserts and deletes in the fixed campaign`, async () => {
-  oracleRoute(`fixed seed`)
-  const histories = fc.sample(optimisticHistory, { seed: 86103, numRuns: 40 })
-  let inserts = 0
-  let deletes = 0
-  let absentDeletes = 0
-  for (const { initial, steps } of histories) {
-    const counts = await runOptimisticHistory(initial, steps)
-    inserts += counts.sourceInserts
-    deletes += counts.sourceDeletes
-    absentDeletes += counts.absentSourceDeletes
-  }
-  expect(inserts).toBeGreaterThan(0)
-  expect(deletes).toBeGreaterThan(absentDeletes)
-  expect(absentDeletes).toBeGreaterThan(0)
-})
-
-it(`writes distinguishing partial updates in the fixed partial campaign`, async () => {
-  oracleRoute(`fixed seed`)
-  const histories = fc.sample(partialHistory, { seed: 86104, numRuns: 40 })
-  let distinguishing = 0
-  for (const { initial, steps } of histories) {
-    const counts = await runOptimisticHistory(initial, steps, undefined, {
-      partialUpdates: true,
-    })
-    distinguishing += counts.distinguishingPartialUpdates
-  }
-  expect(distinguishing).toBeGreaterThan(0)
-})
-
-// Reach: an edit over an in-flight optimistic write that changes the
-// visible row only by a zero's sign. Neither the pending-writes flag nor
-// deep equality without signed zeros sees that change.
-it(`writes zero-sign edits over in-flight writes in the fixed campaign`, async () => {
-  oracleRoute(`fixed seed`)
-  const histories = fc.sample(optimisticHistory, { seed: 86103, numRuns: 40 })
-  let zeroSignEdits = 0
-  for (const { initial, steps } of histories) {
-    const counts = await runOptimisticHistory(initial, steps)
-    zeroSignEdits += counts.zeroSignEditsOverPending
-  }
-  expect(zeroSignEdits).toBeGreaterThan(0)
 })
 
 // Fixed histories for a source delete of a key the source never held. The
@@ -1718,8 +1999,19 @@ oracleProperty({
     arbitrary: optimisticHistory,
     runs: 100,
     fixedSeeds: [86103],
+    states: [
+      `source-insert`,
+      `present-source-delete`,
+      `absent-source-delete`,
+      `zero-sign-edit-over-pending`,
+    ],
+    constructed: optimisticConstructions,
+    fixed: preservedOptimisticHistories,
   },
-  resolve: (history) => ({ history }),
+  resolve: (history) => ({
+    history,
+    requiredStates: requiredOptimisticReach.get(history),
+  }),
   model: recordedAssertionJudgment,
   driver: (plan, observe) =>
     recordAssertionJudgment(
@@ -1728,10 +2020,24 @@ oracleProperty({
       observe,
       async () => {
         const { initial, steps } = plan.history
-        await runOptimisticHistory(initial, steps)
+        observeOptimisticReach(
+          await runOptimisticHistory(initial, steps),
+          observe,
+        )
       },
     ),
-  check: forwardAssertionJudgment,
+  check: checkOptimisticReach,
+  calibrations: optimisticConstructions.flatMap(({ name, enters }) =>
+    enters.map((state) => ({
+      name: `${name}: rejects missing ${state}`,
+      law: optimisticReachLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(
+          ({ checkpoint, value }) => checkpoint !== `reach` || value !== state,
+        ),
+    })),
+  ),
 })
 // An aborted open batch never applies, so the source's own rows must return
 // to their state before it. A later partial update then omits `c` again, and
@@ -1807,8 +2113,14 @@ oracleProperty({
     arbitrary: partialHistory,
     runs: 100,
     fixedSeeds: [86104],
+    states: [`distinguishing-partial-update`],
+    constructed: partialConstructions,
+    fixed: preservedPartialHistories,
   },
-  resolve: (history) => ({ history }),
+  resolve: (history) => ({
+    history,
+    requiredStates: requiredOptimisticReach.get(history),
+  }),
   model: recordedAssertionJudgment,
   driver: (plan, observe) =>
     recordAssertionJudgment(
@@ -1817,10 +2129,25 @@ oracleProperty({
       observe,
       async () => {
         const { initial, steps } = plan.history
-        await runOptimisticHistory(initial, steps, undefined, {
-          partialUpdates: true,
-        })
+        observeOptimisticReach(
+          await runOptimisticHistory(initial, steps, undefined, {
+            partialUpdates: true,
+          }),
+          observe,
+          [`distinguishing-partial-update`],
+        )
       },
     ),
-  check: forwardAssertionJudgment,
+  check: checkOptimisticReach,
+  calibrations: partialConstructions.flatMap(({ name, enters }) =>
+    enters.map((state) => ({
+      name: `${name}: rejects missing ${state}`,
+      law: optimisticReachLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(
+          ({ checkpoint, value }) => checkpoint !== `reach` || value !== state,
+        ),
+    })),
+  ),
 })

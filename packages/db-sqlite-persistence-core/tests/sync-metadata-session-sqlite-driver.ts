@@ -788,6 +788,11 @@ export async function createSQLiteDriver(
       return readReplayRowMetadata(latestRowVersion, txId)
     },
     consumerCheckpoint: `final`,
+    onTruncate: (callback) => collection.on(`truncate`, callback),
+    onChange: (callback) => {
+      const subscription = collection.subscribeChanges(callback)
+      return () => subscription.unsubscribe()
+    },
     begin: () => {
       currentSource().begin()
       depth++

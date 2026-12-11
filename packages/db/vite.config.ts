@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { transform } from 'esbuild'
 import { configDefaults, defineConfig, mergeConfig } from 'vitest/config'
 import { tanstackViteConfig } from '@tanstack/vite-config'
@@ -46,6 +47,13 @@ const config = defineConfig({
   plugins: [manglePrivateMembers()],
   test: {
     name: packageJson.name,
+    // Receiving drivers must exercise this source copy, as core tests do.
+    alias: [
+      {
+        find: /^@tanstack\/db$/,
+        replacement: fileURLToPath(new URL('./src/index.ts', import.meta.url)),
+      },
+    ],
     dir: `./tests`,
     exclude: [...configDefaults.exclude, `**/*.browser.test.ts`],
     environment: `jsdom`,

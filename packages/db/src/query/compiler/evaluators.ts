@@ -3,12 +3,16 @@ import {
   UnknownExpressionTypeError,
   UnknownFunctionError,
 } from '../../errors.js'
-import { getPropRefPropertyPath, getPropRefSourceAlias } from '../ir.js'
+import { readsAuthoredSelected } from '../builder/ref-proxy-identity.js'
+import { getPropRefPropertyPath } from '../ir.js'
 import {
   PARENT_PROJECTION_NOT_FOUND,
   getParentContextProjectedValue,
 } from '../equality-value-identity.js'
-import { getNamespacedRouteMetadata } from './route-metadata.js'
+import {
+  SELECTED_SOURCE_VALUE,
+  getNamespacedRouteMetadata,
+} from './route-metadata.js'
 import {
   getBuiltInFuncCompiler,
   isCaseWhenConditionTrue,
@@ -94,28 +98,32 @@ export function compileSingleRowExpression(
  * Compiles a reference expression into an optimized evaluator
  */
 function compileRef(ref: PropRef): CompiledExpression {
-  const explicitAlias = getPropRefSourceAlias(ref)
-  const [legacyNamespace, ...legacyPropertyPath] = ref.path
-  const namespace = explicitAlias ?? legacyNamespace
-  const propertyPath =
-    explicitAlias === undefined
-      ? legacyPropertyPath
-      : getPropRefPropertyPath(ref)
-  if (!namespace) {
+  const [namespace, ...propertyPath] = ref.path
+  if (namespace === undefined) {
     throw new EmptyReferencePathError()
   }
 
   const projectedBindingKey = ref.bindingId
     ? JSON.stringify([ref.bindingId, propertyPath])
     : undefined
+  // An authored source may be named $selected. SELECT keeps that source beside
+  // its result so captured bound refs and unbound result refs stay distinct.
+  const selectedSource = readsAuthoredSelected(ref)
+  const sourceValue = (row: NamespacedRow) =>
+    selectedSource && SELECTED_SOURCE_VALUE in row
+      ? (row as Record<PropertyKey, unknown>)[SELECTED_SOURCE_VALUE]
+      : row[namespace]
   const readFromRow: CompiledExpression = (namespacedRow) => {
-    const root = namespacedRow[namespace]
+    const root = sourceValue(namespacedRow)
     if (propertyPath.length === 0) return root
-    if (propertyPath.length === 1) return root?.[propertyPath[0]!]
+    if (propertyPath.length === 1)
+      return (root as Record<string, unknown> | null | undefined)?.[
+        propertyPath[0]!
+      ]
     return readPropertyPath(root, propertyPath)
   }
 
-  if (namespace === `$selected` || !projectedBindingKey) {
+  if (!projectedBindingKey) {
     return readFromRow
   }
 

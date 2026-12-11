@@ -59,11 +59,11 @@
       " orders virtual field \"",
       "\"; Collection indexes cannot cover virtual fields, so creating one will not enable ordered lazy loading.",
       "requires an index on \"",
-      "\" for efficient lazy loading. Consider collection.createIndex((row) => row.",
+      "\" for efficient lazy loading. Consider collection.createIndex((row) => ",
       ") or autoIndex: 'eager' with a defaultIndexType.",
       "found an index on \"",
       "\", but none uses the query's compareOptions (nulls: \"",
-      "). After importing BasicIndex from '@tanstack/db', use collection.createIndex((row) => row.",
+      "). After importing BasicIndex from '@tanstack/db', use collection.createIndex((row) => ",
       "\" } } }). Match the query's nulls and string collation, including any locale and localeOptions. The index direction may differ.",
       "found an index on \"",
       "\" with matching compareOptions, but none supports ordered lazy loading. Use an index with ordered range reads, one comparable value domain, and no custom comparator.",
@@ -77,7 +77,7 @@
       " Join requires an index on \"",
       "\" for efficient loading. ",
       "Falling back to scanning local data. ",
-      "Consider creating an index on the collection with collection.createIndex((row) => row.",
+      "Consider creating an index on the collection with collection.createIndex((row) => ",
       "or enable auto-indexing with autoIndex: 'eager' and a defaultIndexType."
     ]
   }

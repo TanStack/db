@@ -1,5 +1,6 @@
 import { fc } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
+import { D2 } from '@tanstack/db-ivm'
+import { describe, expect, vi } from 'vitest'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -9,7 +10,14 @@ import {
 } from '../oracle-assertion-adapter.js'
 import { createCollection } from '../../src/collection/index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { CollectionRef } from '../../src/query/ir.js'
+import { BaseQueryBuilder } from '../../src/query/builder/index.js'
+import { getQueryIR } from '../../src/query/builder/query-ir.js'
+import { includesRuntime } from '../../src/query/live/includes-runtime.js'
+import { materializeCompilation } from '../../src/query/live/materialized-pipeline.js'
 import {
+  Query,
+  compileQuery,
   concat,
   createLiveQueryCollection,
   eq,
@@ -19,7 +27,7 @@ import {
 } from '../../src/query/index.js'
 import { runTrace } from '../trace-runner.js'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
-import { oracleProperty } from '../oracle-config.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import { flushPromises, withExpectedRejection } from '../utils.js'
 import { registerIncludesProperty } from './includes-registration-oracle.js'
 import {
@@ -48,6 +56,7 @@ import type {
 } from './includes-collection-driver-oracle.js'
 import type { Collection } from '../../src/collection/index.js'
 import type { TraceDriver, TraceProjection } from '../trace-runner.js'
+import type { Observation } from '../oracle-config.js'
 import type { SyncConfig } from '../../src/types.js'
 import type {
   ChildRow,
@@ -431,6 +440,393 @@ const checkpointFailureLaw = `An optimistic insert or delete that fails at a che
 const heldOrderedRepairLaw = `A held ordered child repair publishes the final child row through the facade once, against the last public snapshot.`
 const rootEventObservationLaw = `Root event observations match the recomputed changed-row events exactly: a missing, repeated, or corrupt event is a comparison failure.`
 const rollbackRetainedChildLaw = `After an optimistic child insert rolls back, the published child rows match the recomputation without it.`
+
+/** Two projected paths can carry the same inherited relation. The nested
+ * Collection still represents one authored include and one active bucket.
+ * Its ordered rows, nested facade and later publications are observable
+ * through either path. The facade adapter attaches once to each authored edge.
+ * The model folds simple leaf rows and predicts the retained facade identity.
+ */
+const inheritedFacadeLaw = `Two projected paths to one inherited include retain one facade for its active bucket and deliver its ordered child changes once.`
+const inheritedFacadeStates = [`ascending facade`, `descending facade`] as const
+type InheritedFacadeHistory = {
+  id: number
+  value: number
+  direction: `asc` | `desc`
+}
+
+oracleProperty({
+  id: `includes-collection.inherited-facade-paths`,
+  law: {
+    statement: inheritedFacadeLaw,
+    authority: `Live-query ARCHITECTURE.md, Nested materialization, Nested propagation, and the Collection facade's active bucket identity.`,
+    limits: `One structured FROM QueryRef duplicates an inline array path that contains an ordered Collection-valued include with a nested facade. Eager sources, one parent, one child route, two leaf rows, and distinct value and layout updates. The adapter plan count observes this fixed topology.`,
+  },
+  owns: [
+    `src/query/live/materialized-pipeline.ts#materializeCompilation`,
+    `src/query/live/materialized-pipeline.ts#materializeRelation`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      id: fc.integer({ min: 1, max: 100 }),
+      value: fc.integer({ min: -50, max: 50 }),
+      direction: fc.constantFrom(`asc` as const, `desc` as const),
+    }),
+    runs: 20,
+    fixedSeeds: [1658101],
+    states: inheritedFacadeStates,
+    constructed: inheritedFacadeStates.map((state, index) => ({
+      name: state,
+      enters: [state],
+      build: (sample: InheritedFacadeHistory) => ({
+        ...sample,
+        direction: index === 0 ? (`asc` as const) : (`desc` as const),
+      }),
+    })),
+  },
+  resolve: (history) => history,
+  model({ id, value, direction }) {
+    const first = { id, value, tokens: [id] }
+    const second = { id: id + 1, value: value + 1, tokens: [id + 1] }
+    const updated = { ...second, value: value + 2 }
+    const order = (next: typeof second) =>
+      direction === `asc` ? [next, first] : [first, next]
+    const reordered = order(updated).reverse()
+    return {
+      construction: `accepted`,
+      preload: `fulfilled`,
+      edges: { registrations: 2, distinct: 2 },
+      initial: { same: true, left: order(second), right: order(second) },
+      update: {
+        same: true,
+        kept: true,
+        left: order(updated),
+        right: order(updated),
+        events: [[{ type: `update`, value: updated, previousValue: second }]],
+      },
+      reorder: {
+        left: reordered,
+        right: reordered,
+        events: [[]],
+      },
+    }
+  },
+  async driver({ id, value, direction }, observe) {
+    const parents = createControlledCollection(`inherited-facade-parents`, [
+      { id, group: id },
+    ])
+    const children = createControlledCollection(`inherited-facade-children`, [
+      { id, parentGroup: id },
+    ])
+    const first = { id, childId: id, rank: 1, value }
+    const second = { id: id + 1, childId: id, rank: 0, value: value + 1 }
+    const leaves = createControlledCollection(`inherited-facade-leaves`, [
+      first,
+      second,
+    ])
+    const tokens = createControlledCollection(`inherited-facade-tokens`, [
+      { id, leafId: id },
+      { id: id + 1, leafId: id + 1 },
+    ])
+    const inner = new Query()
+      .from({ parent: parents.collection })
+      .select(({ parent }) => ({
+        id: parent.id,
+        children: toArray(
+          new Query()
+            .from({ child: children.collection })
+            .where(({ child }) => eq(child.parentGroup, parent.group))
+            .select(({ child }) => ({
+              id: child.id,
+              leaves: include(
+                new Query()
+                  .from({ leaf: leaves.collection })
+                  .where(({ leaf }) => eq(leaf.childId, child.id))
+                  .orderBy(({ leaf }) => leaf.rank, direction)
+                  .select(({ leaf }) => ({
+                    id: leaf.id,
+                    value: leaf.value,
+                    tokens: include(
+                      new Query()
+                        .from({ token: tokens.collection })
+                        .where(({ token }) => eq(token.leafId, leaf.id))
+                        .select(({ token }) => ({ id: token.id })),
+                    ),
+                  })),
+              ),
+            })),
+        ),
+      }))
+    const createLive = () =>
+      createLiveQueryCollection((q) =>
+        q.from({ inner }).select(({ inner: row }) => ({
+          id: row.id,
+          left: row.children,
+          right: row.children,
+        })),
+      )
+    let live: ReturnType<typeof createLive> | undefined
+    let stop: (() => void) | undefined
+    const registrations: Array<string> = []
+    const createFacades = includesRuntime.createBucketFacades
+    const facadeAdapter = vi
+      .spyOn(includesRuntime, `createBucketFacades`)
+      .mockImplementation((...args) => {
+        registrations.push(...args[1].map(({ edgeId }) => edgeId))
+        return createFacades(...args)
+      })
+    const tokenIds = (
+      facade: { readonly toArray?: ReadonlyArray<{ id: number }> } | undefined,
+    ) => facade?.toArray?.map(({ id: key }) => key)
+    const read = () => {
+      const row = live?.toArray[0]
+      const left = Array.isArray(row?.left) ? row.left[0]?.leaves : undefined
+      const right = Array.isArray(row?.right) ? row.right[0]?.leaves : undefined
+      type Leaf = NonNullable<typeof left>[`toArray`][number]
+      const projectLeaf = ({
+        id: key,
+        value: label,
+        tokens: nested,
+      }: Leaf) => ({
+        id: key,
+        value: label,
+        tokens: tokenIds(nested),
+      })
+      const project = (facade: typeof left) => {
+        const rows = facade?.toArray
+        return Array.isArray(rows) ? rows.map(projectLeaf) : undefined
+      }
+      return {
+        facade: left,
+        projectLeaf,
+        snapshot: {
+          same: left !== undefined && left === right,
+          left: project(left),
+          right: project(right),
+        },
+      }
+    }
+    await withHistoryCleanup(
+      async () => {
+        try {
+          live = createLive()
+        } catch (error) {
+          observe(`construction`, String(error))
+          return
+        }
+        observe(`construction`, `accepted`)
+        try {
+          await live.preload()
+        } catch (error) {
+          observe(`preload`, String(error))
+          return
+        }
+        observe(`preload`, `fulfilled`)
+        observe(`edges`, {
+          registrations: registrations.length,
+          distinct: new Set(registrations).size,
+        })
+        const initial = read()
+        observe(`initial`, initial.snapshot)
+        if (!initial.facade || !initial.snapshot.left) return
+        const events: Array<unknown> = []
+        const listener = initial.facade.subscribeChanges(
+          (changes) => {
+            events.push(
+              changes.map(({ type, value: row, previousValue }) => ({
+                type,
+                value: initial.projectLeaf(row),
+                previousValue:
+                  previousValue && initial.projectLeaf(previousValue),
+              })),
+            )
+          },
+          { includeInitialState: false },
+        )
+        stop = () => listener.unsubscribe()
+        try {
+          leaves.write(`update`, { ...second, value: value + 2 })
+        } catch (error) {
+          observe(`update`, String(error))
+          return
+        }
+        const next = read()
+        observe(`update`, {
+          same: next.snapshot.same,
+          kept: next.facade === initial.facade,
+          left: next.snapshot.left,
+          right: next.snapshot.right,
+          events: [...events],
+        })
+        events.length = 0
+        leaves.write(`update`, { ...second, value: value + 2, rank: 2 })
+        const reordered = read()
+        observe(`reorder`, {
+          left: reordered.snapshot.left,
+          right: reordered.snapshot.right,
+          events,
+        })
+        if (
+          next.snapshot.left?.length === 2 &&
+          next.snapshot.right?.length === 2
+        )
+          observe(`reach`, inheritedFacadeStates[direction === `asc` ? 0 : 1])
+      },
+      () => [
+        () => stop?.(),
+        () => live?.cleanup(),
+        () => parents.collection.cleanup(),
+        () => children.collection.cleanup(),
+        () => leaves.collection.cleanup(),
+        () => tokens.collection.cleanup(),
+        () => facadeAdapter.mockRestore(),
+      ],
+    )
+  },
+  check({ direction }, trace, model) {
+    for (const [checkpoint, expected] of Object.entries(model)) {
+      const actual = trace.find(
+        (event) => event.checkpoint === checkpoint,
+      )?.value
+      if (JSON.stringify(actual) !== JSON.stringify(expected))
+        return violation(
+          checkpoint,
+          `The inherited facade diverged.`,
+          inheritedFacadeLaw,
+          { actual, expected },
+        )
+    }
+    const state = inheritedFacadeStates[direction === `asc` ? 0 : 1]
+    return trace.some(
+      ({ checkpoint, value }) => checkpoint === `reach` && value === state,
+    )
+      ? pass
+      : violation(
+          `inherited paths`,
+          `Both projected paths must receive the ordered facade.`,
+          inheritedFacadeLaw,
+        )
+  },
+  calibrations: inheritedFacadeStates.map((state) => ({
+    name: `rejects missing ${state} reach`,
+    history: { constructed: state },
+    law: inheritedFacadeLaw,
+    corrupt: (trace) =>
+      trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+  })),
+})
+
+/** The materializer's direct compilation boundary accepts a plain compiled
+ * relation and has no work to attach. Pipeline identity proves pass-through
+ * without inspecting D2 internals. The live-query builder also skips the
+ * materializer entirely when it cannot find an include descriptor.
+ */
+const passThroughLaw = `A compilation without includes keeps its pipeline and creates neither facades nor a value resolver.`
+const passThroughStates = [`includes absent`, `includes empty`] as const
+type PassThroughHistory = { id: number; keySelected: boolean; empty: boolean }
+
+oracleProperty({
+  id: `includes-collection.materializer-pass-through`,
+  law: {
+    statement: passThroughLaw,
+    authority: `ARCHITECTURE.md, Concrete implementation map, and the compiler's existing no-includes pass-through comparison.`,
+    limits: `Direct materialization of one compiled FROM Collection without includes. The descriptor is absent or an explicit empty array. Optional custom root key.`,
+  },
+  owns: [`src/query/live/materialized-pipeline.ts#materializeCompilation`],
+  histories: {
+    arbitrary: fc.record({
+      id: fc.integer({ min: 1, max: 100 }),
+      keySelected: fc.boolean(),
+      empty: fc.boolean(),
+    }),
+    runs: 10,
+    fixedSeeds: [1658101],
+    states: passThroughStates,
+    constructed: passThroughStates.map((state, index) => ({
+      name: state,
+      enters: [state],
+      build: (sample: PassThroughHistory) => ({
+        ...sample,
+        empty: index === 1,
+      }),
+    })),
+  },
+  resolve: (history) => history,
+  model({ empty }) {
+    return {
+      state: passThroughStates[empty ? 1 : 0],
+      materialized: {
+        samePipeline: true,
+        hasFacades: false,
+        hasResolver: false,
+      },
+    }
+  },
+  async driver({ id, keySelected, empty }, observe) {
+    const source = createControlledCollection(`materializer-pass-through`, [
+      { id },
+    ])
+    try {
+      const graph = new D2()
+      const input = graph.newInput<[number, { id: number }]>()
+      const compiled = compileQuery(
+        { from: new CollectionRef(source.collection, `row`) },
+        { row: input },
+        { row: source.collection },
+        {},
+        {},
+        new Set(),
+        {},
+        () => {},
+      )
+      const descriptor = empty ? { ...compiled, includes: [] } : compiled
+      const includes = descriptor.includes
+      if (includes === undefined) observe(`reach`, passThroughStates[0])
+      else if (includes.length === 0) observe(`reach`, passThroughStates[1])
+      const getKey = keySelected ? (row: { id: number }) => row.id : undefined
+      let actual: ReturnType<typeof materializeCompilation> | undefined
+      try {
+        actual = materializeCompilation(descriptor, getKey) as
+          ReturnType<typeof materializeCompilation> | undefined
+      } catch (error) {
+        observe(`materialized`, String(error))
+        return
+      }
+      const { pipeline, facades, resolve } = actual ?? {}
+      observe(`materialized`, {
+        samePipeline: pipeline === compiled.pipeline,
+        hasFacades: facades !== undefined,
+        hasResolver: resolve !== undefined,
+      })
+    } finally {
+      await source.collection.cleanup()
+    }
+  },
+  check(_history, trace, expected) {
+    if (
+      !trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === expected.state,
+      )
+    )
+      return violation(
+        `compiler descriptor`,
+        `The driver did not produce the required empty include descriptor.`,
+        passThroughLaw,
+      )
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `materialized`,
+    )?.value
+    return JSON.stringify(actual) === JSON.stringify(expected.materialized)
+      ? pass
+      : violation(
+          `materialized`,
+          `The plain compiled pipeline changed at materialization.`,
+          passThroughLaw,
+          { actual, expected: expected.materialized },
+        )
+  },
+})
 
 // Named fixed relationship histories, replayed through the shared Collection
 // driver and recomputation.
@@ -923,7 +1319,10 @@ async function judgeHeldTruncateReorder(): Promise<void> {
               for (const row of sourceRows.values()) {
                 sync.write({ type: `insert`, value: { ...row } })
               }
-              expect(sync.commit()).toBe(true)
+              oracleAssertion(
+                `held truncate facade judgeHeldTruncateReorder comparison at 1319`,
+                () => expect(sync.commit()).toBe(true),
+              )
             }
             return holdReplay
               ? new Promise<void>((resolve) => held.push(resolve))
@@ -963,8 +1362,12 @@ async function judgeHeldTruncateReorder(): Promise<void> {
       await live.preload()
       const facade = live.get(1)!.children
       const before = expectedRows()
-      expect(facade.toArray.map(({ id, value }) => ({ id, value }))).toEqual(
-        before,
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1359`,
+        () =>
+          expect(
+            facade.toArray.map(({ id, value }) => ({ id, value })),
+          ).toEqual(before),
       )
       const facadeSubscription = facade.subscribeChanges(
         (changes) => {
@@ -985,41 +1388,80 @@ async function judgeHeldTruncateReorder(): Promise<void> {
       holdReplay = true
       sync.begin()
       sync.truncate()
-      expect(sync.commit()).toBe(true)
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1381`,
+        () => expect(sync.commit()).toBe(true),
+      )
       await flushPromises()
-      expect(requests).toBe(2)
-      expect(held.length).toBeGreaterThan(0)
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1383`,
+        () => expect(requests).toBe(2),
+      )
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1384`,
+        () => expect(held.length).toBeGreaterThan(0),
+      )
       const write = (row: OrderedChild) => {
         sourceRows.set(row.id, { ...row })
         sync.begin()
         sync.write({ type: `update`, value: { ...row } })
-        expect(sync.commit()).toBe(true)
+        oracleAssertion(
+          `held truncate facade judgeHeldTruncateReorder comparison at 1389`,
+          () => expect(sync.commit()).toBe(true),
+        )
       }
       write({ id: 10, parentGroup: 1, rank: 2.5, value: `A` })
       write({ id: 10, parentGroup: 1, rank: 2.5, value: `B` })
       write({ id: 10, parentGroup: 1, rank: 2.5, value: `A` })
       await flushPromises()
-      expect(held.length).toBeGreaterThan(0)
-      expect(facade.toArray.map(({ id, value }) => ({ id, value }))).toEqual(
-        before,
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1395`,
+        () => expect(held.length).toBeGreaterThan(0),
       )
-      expect(callbacks).toEqual([])
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1396`,
+        () =>
+          expect(
+            facade.toArray.map(({ id, value }) => ({ id, value })),
+          ).toEqual(before),
+      )
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1399`,
+        () => expect(callbacks).toEqual([]),
+      )
 
       holdReplay = false
       for (const release of held.splice(0)) release()
       await flushPromises()
       const after = expectedRows()
-      expect(live.get(1)!.children).toBe(facade)
-      expect(facade.toArray.map(({ id, value }) => ({ id, value }))).toEqual(
-        after,
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1405`,
+        () => expect(live.get(1)!.children).toBe(facade),
+      )
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1406`,
+        () =>
+          expect(
+            facade.toArray.map(({ id, value }) => ({ id, value })),
+          ).toEqual(after),
       )
       const expectedCallbacks = [{ rows: after, changes: [] }]
-      expect(callbacks).toEqual(expectedCallbacks)
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1410`,
+        () => expect(callbacks).toEqual(expectedCallbacks),
+      )
       // A facade that omits its layout callback would pass the final read.
-      expect(() =>
-        expect(callbacks.slice(1)).toEqual(expectedCallbacks),
-      ).toThrow()
-      expect(rootCallbacks).toEqual([])
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1412`,
+        () =>
+          expect(() =>
+            expect(callbacks.slice(1)).toEqual(expectedCallbacks),
+          ).toThrow(),
+      )
+      oracleAssertion(
+        `held truncate facade judgeHeldTruncateReorder comparison at 1415`,
+        () => expect(rootCallbacks).toEqual([]),
+      )
     },
     () => [
       () => {
@@ -1430,6 +1872,8 @@ describe(`Collection-valued includes oracle`, () => {
         `src/collection/index.ts#createCollection`,
         `src/indexes/btree-index.ts`,
         `src/query/live-query-collection.ts#createLiveQueryCollection`,
+        `src/query/live/materialized-pipeline.ts#materializeCompilation`,
+        `src/query/live/materialized-pipeline.ts#materializeRelation`,
       ],
     },
     `keeps Collection, toArray, and materialize equivalent across fixed relationship histories`,
@@ -2012,4 +2456,212 @@ describe(`Collection-valued includes oracle`, () => {
       return runOptimisticChildHistory(...args)
     },
   )
+})
+
+/** compileQuery's exported include descriptor identifies the child's own
+ * ORDER BY clause. An absent or empty clause is unordered; ordering the parent
+ * does not order its child. This judges documented compiler output, independently
+ * of any order an unordered public Collection happens to expose.
+ *
+ * The authored modes below supply that truth. The production driver compiles
+ * one inline or Collection-valued include, then reads its public descriptor.
+ * It does not run D2 or infer clause presence from child rows or layout events.
+ */
+const includeOrderModes = [`absent`, `empty`, `ascending`, `multiple`] as const
+type IncludeOrderHistory = {
+  mode: (typeof includeOrderModes)[number]
+  array: boolean
+  parentOrdered: boolean
+}
+const includeOrderState = ({ mode }: IncludeOrderHistory) =>
+  `child order ${mode}`
+const requiredIncludeOrder = new WeakMap<IncludeOrderHistory, string>()
+const includeOrderConstructions = includeOrderModes.flatMap((mode) =>
+  Array.from({ length: 5 }, (_, index) => ({
+    name: `child order ${mode}/${index}`,
+    enters: [`child order ${mode}`],
+    build(sample: IncludeOrderHistory): IncludeOrderHistory {
+      const history = { ...sample, mode }
+      requiredIncludeOrder.set(history, includeOrderState(history))
+      return history
+    },
+  })),
+)
+const includeOrderLaw = `Each compiled include's hasOrderBy describes whether that child declares a nonempty ORDER BY clause.`
+const includeOrderReachLaw = `Every constructed include-order history compiles its declared child clause through the public compiler.`
+oracleProperty({
+  id: `includes-collection.order-descriptor`,
+  law: {
+    statement: includeOrderLaw,
+    authority: `compileQuery is exported from src/query/index.ts; its exported IncludesCompilationResult.hasOrderBy documents "Whether the child query has an ORDER BY clause".`,
+    limits: `One correlated child through toArray or include, with an absent, empty, one-term or two-term child order, and either parent order. This judges compiler metadata, not unordered row order, graph execution, or provider delivery.`,
+  },
+  owns: [`src/query/compiler/index.ts#compileQueryInternal`],
+  histories: {
+    arbitrary: fc.record({
+      mode: fc.constantFrom(...includeOrderModes),
+      array: fc.boolean(),
+      parentOrdered: fc.boolean(),
+    }),
+    runs: 16,
+    fixedSeeds: [1658104],
+    states: includeOrderModes.map((mode) => `child order ${mode}`),
+    constructed: includeOrderConstructions,
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredState:
+      requiredIncludeOrder.get(history) ?? includeOrderState(history),
+  }),
+  model({ mode }) {
+    return [
+      {
+        path: [`children`],
+        hasOrderBy: mode === `ascending` || mode === `multiple`,
+      },
+    ]
+  },
+  async driver(history, observe) {
+    const parents = createControlledCollection(`include-order-parent`, [
+      { id: 1 },
+    ])
+    const children = createControlledCollection(`include-order-child`, [
+      { id: 10, parentId: 1, rank: 2, value: `child` },
+    ])
+    await withHistoryCleanup(
+      () => {
+        const source = new Query().from({ parent: parents.collection })
+        const parentInput = history.parentOrdered
+          ? source.orderBy(({ parent }) => parent.id)
+          : source
+        const query = parentInput.select(({ parent }) => {
+          const childInput = new Query()
+            .from({ child: children.collection })
+            .where(({ child }) => eq(child.parentId, parent.id))
+          const ordered =
+            history.mode === `multiple`
+              ? childInput
+                  .orderBy(({ child }) => child.rank)
+                  .orderBy(({ child }) => child.id)
+              : history.mode === `ascending`
+                ? childInput.orderBy(({ child }) => child.rank)
+                : childInput
+          const selected = ordered.select(({ child }) => ({
+            id: child.id,
+            value: child.value,
+          }))
+          // Empty ORDER BY is valid typed IR. Build a fresh plan before submitting
+          // it, retaining the builder's source references and include runtime.
+          const received =
+            history.mode === `empty`
+              ? new BaseQueryBuilder({ ...getQueryIR(selected), orderBy: [] })
+              : selected
+          return {
+            id: parent.id,
+            children: history.array ? toArray(received) : include(received),
+          }
+        })
+        const graph = new D2()
+        try {
+          const compiled = compileQuery(
+            getQueryIR(query),
+            {
+              parent: graph.newInput<[number, { id: number }]>(),
+              child: graph.newInput<
+                [
+                  number,
+                  {
+                    id: number
+                    parentId: number
+                    rank: number
+                    value: string
+                  },
+                ]
+              >(),
+            },
+            {
+              [parents.collection.id]: parents.collection,
+              [children.collection.id]: children.collection,
+            },
+            {},
+            {},
+            new Set(),
+            {},
+            () => {},
+          )
+          observe(
+            `include order descriptor`,
+            compiled.includes?.map(({ resultPath, hasOrderBy }) => ({
+              path: resultPath,
+              hasOrderBy,
+            })),
+          )
+          if (compiled.includes?.length === 1)
+            observe(`reach`, includeOrderState(history))
+        } catch (error) {
+          observe(`include order descriptor`, {
+            error: error instanceof Error ? error.message : String(error),
+          })
+        }
+        return Promise.resolve()
+      },
+      () => [
+        () => parents.collection.cleanup(),
+        () => children.collection.cleanup(),
+      ],
+    )
+  },
+  check({ requiredState }, trace, expected) {
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `include order descriptor`,
+    )?.value
+    const mismatch = differs(
+      `include order descriptor`,
+      includeOrderLaw,
+      actual,
+      expected,
+    )
+    if (mismatch) return mismatch
+    return trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reach` && value === requiredState,
+    )
+      ? pass
+      : violation(
+          `include order reach`,
+          `The declared child order did not reach compilation.`,
+          includeOrderReachLaw,
+        )
+  },
+  calibrations: [
+    ...includeOrderConstructions.map(({ name }) => ({
+      name: `${name}: rejects missing descriptor reach`,
+      law: includeOrderReachLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    ...includeOrderModes.map((mode) => ({
+      name: `${mode}: rejects the opposite child order descriptor`,
+      law: includeOrderLaw,
+      history: { constructed: `child order ${mode}/0` },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((entry) =>
+          entry.checkpoint === `include order descriptor`
+            ? {
+                ...entry,
+                value: (
+                  entry.value as Array<{
+                    path: Array<string>
+                    hasOrderBy: boolean
+                  }>
+                ).map((descriptor) => ({
+                  ...descriptor,
+                  hasOrderBy: !descriptor.hasOrderBy,
+                })),
+              }
+            : entry,
+        ),
+    })),
+  ],
 })

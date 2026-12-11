@@ -1,6 +1,8 @@
+import { fc } from '@fast-check/vitest'
 import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { describe, expect } from 'vitest'
 import {
+  Query,
   count,
   createLiveQueryCollection,
   eq,
@@ -11,16 +13,26 @@ import {
 import { BaseQueryBuilder, buildQuery } from '../../src/query/builder/index.js'
 import { getQueryIR } from '../../src/query/builder/query-ir.js'
 import { compileQuery } from '../../src/query/compiler/index.js'
-import { PropRef, collectCollectionSources } from '../../src/query/ir.js'
+import {
+  CollectionRef,
+  Func,
+  PropRef,
+  QueryRef,
+  Value,
+  collectCollectionSources,
+} from '../../src/query/ir.js'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
-import { differs, oracleProperty, pass } from '../oracle-config.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
 import { stripVirtualProps } from '../utils.js'
 import { createControlledCollection } from './includes-oracle-helpers.js'
+import type { Observation } from '../oracle-config.js'
+import type { QueryIR } from '../../src/query/ir.js'
 
 /**
  * A QueryRef is a relational boundary: DISTINCT and aggregate results are
@@ -335,7 +347,11 @@ describe('subquery boundaries preserve operators and user rows', () => {
     const modelPeople = new Map(initialPeople.map((row) => [row.id, row]))
     const checkPublicSnapshot = (checkpoint: string) => {
       const expected = expectedAggregateJoinRows(modelItems, modelPeople)
-      expect(live.toArray.map(stripVirtualProps), checkpoint).toEqual(expected)
+      oracleAssertion(`joined aggregate public rows: ${checkpoint}`, () =>
+        expect(live.toArray.map(stripVirtualProps), checkpoint).toEqual(
+          expected,
+        ),
+      )
     }
 
     await withHistoryCleanup(
@@ -767,6 +783,462 @@ describe('subquery boundaries preserve operators and user rows', () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+/**
+ * A constant expression returns its authored payload. Reading a source field
+ * returns that field's value. Once either has produced data, a QueryRef transports
+ * that result; FROM, JOIN and a parent field do not interpret the data as another
+ * expression. The Value constant rule and the architecture's public-surface and
+ * reference-identity laws authorize this judgment, including explicit expression
+ * instances carried as literal or source-field data.
+ *
+ * The grammar constructs that payload before compilation. Expression-data cases
+ * contain one to four Value instances as ordinary payload objects; their depth is
+ * a data field path for the join, not an expected compiler unwrap count. Opaque
+ * instances and IR-shaped plain records are neighboring controls. The same model
+ * checks exported scalar/field results, plain FROM transport, JOIN projection and
+ * real public field/spread projections after insert, update, removal and reentry.
+ * Source spreads also carry a non-enumerable own field. Its omission follows
+ * JavaScript spread semantics and distinguishes copying every own property.
+ */
+const literalDataForms = [
+  `literal expression data`,
+  `source-field expression data`,
+  `opaque instance`,
+  `IR-shaped record`,
+] as const
+const literalDataReceivers = [
+  `exported scalar`,
+  `exported FROM`,
+  `exported JOIN field`,
+  `exported field`,
+  `public field`,
+  `exported source spread`,
+  `public source spread`,
+  `exported nested spread`,
+  `public nested spread`,
+] as const
+type LiteralDataHistory = {
+  form: (typeof literalDataForms)[number]
+  receiver: (typeof literalDataReceivers)[number]
+  depth: number
+  id: number
+  value: number
+}
+const literalDataState = ({
+  form,
+  receiver,
+  depth,
+}: Pick<LiteralDataHistory, `form` | `receiver` | `depth`>) =>
+  `${receiver}/${form}/${depth}`
+const literalDataShapes = literalDataForms.flatMap((form) =>
+  literalDataReceivers.flatMap((receiver) =>
+    (form === `literal expression data` && receiver.endsWith(`spread`)
+      ? []
+      : form.endsWith(`expression data`)
+        ? [1, 2, 3, 4]
+        : [1]
+    ).map((depth) => ({
+      form,
+      receiver,
+      depth,
+    })),
+  ),
+)
+const literalDataConstructions = literalDataShapes.flatMap((shape) =>
+  Array.from({ length: 5 }, (_, index) => ({
+    shape,
+    name: `${literalDataState(shape)}/${index}`,
+  })),
+)
+const requiredLiteralDataState = new WeakMap<LiteralDataHistory, string>()
+const literalDataLaw = `Constant expressions and source fields preserve their exact data payload through QueryRef transport and selected fields, without interpreting an expression instance carried as data. Source spreads copy own enumerable data only.`
+class OpaqueLiteralData {
+  constructor(
+    readonly id: number,
+    readonly value: number,
+  ) {}
+}
+
+oracleProperty({
+  id: `subquery-user-value.literal-transparency`,
+  law: {
+    statement: literalDataLaw,
+    authority: `The Value constant expression contract in src/query/compiler/evaluators.ts, the public scalar SELECT API in builder/index.ts, and Live-query ARCHITECTURE.md's public surface and exact runtime reference identity laws. QueryRef is the relational boundary described by this oracle owner.`,
+    limits: `One eager source row, a constant or one payload field, zero or one QueryRef boundary, one equijoin and one scalar or record projection. One to four explicit Value data objects, opaque class instances and IR-shaped plain records. Exported compiler drains and public field/spread projection Collections are checked at four settled source-write cuts; no includes, provider, framework or arbitrary callback schedule claim.`,
+  },
+  owns: [
+    `src/query/compiler/index.ts#compileQueryInternal`,
+    `src/query/compiler/joins.ts#processSource`,
+    `src/query/compiler/select.ts#processSelect`,
+    `src/query/compiler/select.ts#destinationOp`,
+    `src/query/compiler/select.ts#mergeSourceFields`,
+  ],
+  histories: {
+    arbitrary: fc
+      .record({
+        form: fc.constantFrom(...literalDataForms),
+        receiver: fc.constantFrom(...literalDataReceivers),
+        depth: fc.integer({ min: 1, max: 4 }),
+        id: fc.integer({ min: 1, max: 100 }),
+        value: fc.integer({ min: -100, max: 100 }),
+      })
+      .map(
+        (history): LiteralDataHistory => ({
+          ...history,
+          receiver:
+            history.form === `literal expression data` &&
+            history.receiver.endsWith(`spread`)
+              ? `exported scalar`
+              : history.receiver,
+          depth: history.form.endsWith(`expression data`) ? history.depth : 1,
+        }),
+        (history) => history as LiteralDataHistory,
+      ),
+    runs: 12,
+    fixedSeeds: [2326],
+    fixed: [
+      {
+        name: `a source-field expression object remains data through FROM`,
+        history: {
+          form: `source-field expression data`,
+          receiver: `exported FROM`,
+          depth: 1,
+          id: 1,
+          value: 2,
+        },
+      },
+    ],
+    states: literalDataShapes.map(literalDataState),
+    constructed: literalDataConstructions.map(({ shape, name }) => ({
+      name,
+      enters: [literalDataState(shape)],
+      build(sample: LiteralDataHistory) {
+        const history = { ...sample, ...shape }
+        requiredLiteralDataState.set(history, literalDataState(shape))
+        return history
+      },
+    })),
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredState: requiredLiteralDataState.get(history),
+  }),
+  // The payload identity is supplied by the history, never by a compiler
+  // classification. A source-field update changes its authored payload object;
+  // a constant keeps its original payload while source membership changes.
+  model: () =>
+    [1, 1, 0, 1].map((support) =>
+      support === 0 ? [] : [{ matches: true, count: support }],
+    ),
+  async driver(history, observe) {
+    const authoredPayload = (value: number): unknown => {
+      let result: unknown =
+        history.form === `IR-shaped record`
+          ? { id: history.id, type: `val`, value }
+          : new OpaqueLiteralData(history.id, value)
+      if (history.form.endsWith(`expression data`))
+        for (let index = 0; index < history.depth; index++)
+          result = new Value(result)
+      return result
+    }
+    const payload = authoredPayload(history.value)
+    let expectedPayload = payload
+    const literal = new Value(payload)
+    type SpreadData = { id: number; payload: unknown; hiddenPayload?: unknown }
+    const spreadData = (selected: unknown): SpreadData =>
+      Object.defineProperty(
+        { id: history.id, payload: selected },
+        `hiddenPayload`,
+        { value: selected, enumerable: false },
+      )
+    type LiteralSourceRow = {
+      id: number
+      version: number
+      payload: unknown
+      spread: SpreadData
+    }
+    const first: LiteralSourceRow = {
+      id: history.id,
+      version: 0,
+      payload,
+      spread: spreadData(payload),
+    }
+    const replacementPayload = authoredPayload(history.value + 1)
+    const second = {
+      ...first,
+      version: 1,
+      payload: replacementPayload,
+      spread: spreadData(replacementPayload),
+    }
+    const source = createControlledCollection(`literal-data`, [first])
+    const child = new Query()
+      .from({ row: source.collection })
+      .select(({ row }) =>
+        history.form === `source-field expression data` ? row.payload : literal,
+      )
+    const spread = new Query()
+      .from({ row: source.collection })
+      .select(({ row }) => row)
+    const nestedSpread = new Query()
+      .from({ row: source.collection })
+      .select(({ row }) => ({ ...row.spread }))
+    const field = new Query()
+      .from({ row: source.collection })
+      .select(({ row }) => ({
+        id: row.id,
+        selected:
+          history.form === `source-field expression data`
+            ? row.payload
+            : literal,
+      }))
+    let live:
+      | {
+          preload: () => Promise<void>
+          cleanup: () => Promise<void>
+          readonly toArray: ReadonlyArray<{
+            selected?: unknown
+            payload?: unknown
+          }>
+        }
+      | undefined
+    await withHistoryCleanup(
+      async () => {
+        // Keep support by actual payload identity. Collapsing all wrong values
+        // into one false bin could cancel +wrongA against -wrongB.
+        const counts = [new Map<unknown, number>(), new Map<unknown, number>()]
+        const readCounts = () =>
+          counts
+            .flatMap((partition, hidden) =>
+              [...partition]
+                .filter(([, support]) => support !== 0)
+                .map(([actual, support]) => ({
+                  matches: hidden === 0 && Object.is(actual, expectedPayload),
+                  count: support,
+                })),
+            )
+            .sort(
+              (left, right) =>
+                Number(left.matches) - Number(right.matches) ||
+                left.count - right.count,
+            )
+        let apply: (
+          before: LiteralSourceRow | undefined,
+          after: LiteralSourceRow | undefined,
+        ) => void = () => {}
+        try {
+          if (history.receiver.startsWith(`public`)) {
+            live = history.receiver.endsWith(`spread`)
+              ? history.receiver.includes(`nested`)
+                ? createLiveQueryCollection({ query: nestedSpread })
+                : createLiveQueryCollection({ query: spread })
+              : createLiveQueryCollection({ query: field })
+            await live.preload()
+          } else {
+            const graph = new D2()
+            const input = graph.newInput<[number, LiteralSourceRow]>()
+            const childIR = getQueryIR(child)
+            let query: QueryIR = childIR
+            if (history.receiver === `exported FROM`)
+              query = { from: new QueryRef(childIR, `wrapped`) }
+            else if (history.receiver === `exported field`)
+              query = getQueryIR(field)
+            else if (history.receiver === `exported source spread`)
+              query = getQueryIR(spread)
+            else if (history.receiver === `exported nested spread`)
+              query = getQueryIR(nestedSpread)
+            else if (history.receiver === `exported JOIN field`) {
+              const path = [
+                `joined`,
+                ...(history.form.endsWith(`expression data`)
+                  ? Array.from({ length: history.depth }, () => `value`)
+                  : []),
+                `id`,
+              ]
+              query = {
+                from: new CollectionRef(source.collection, `anchor`),
+                join: [
+                  {
+                    type: `inner`,
+                    from: new QueryRef(childIR, `joined`),
+                    on: new Func(`eq`, [
+                      new PropRef([`anchor`, `id`]),
+                      new PropRef(path),
+                    ]),
+                  },
+                ],
+                select: { selected: new PropRef([`joined`]) },
+              }
+            }
+            const inputs = Object.fromEntries(
+              collectCollectionSources(query).map((ref) => [
+                ref.sourceId,
+                input,
+              ]),
+            )
+            const compiled = compileQuery(
+              query,
+              inputs,
+              { [source.collection.id]: source.collection },
+              {},
+              {},
+              new Set(),
+              {},
+              () => {},
+            )
+            compiled.pipeline.pipe(
+              output((message) => {
+                for (const [[, [row]], weight] of message.getInner()) {
+                  const actual = history.receiver.endsWith(`field`)
+                    ? (row as { selected: unknown }).selected
+                    : history.receiver.endsWith(`spread`)
+                      ? (row as { payload: unknown }).payload
+                      : row
+                  const partition =
+                    counts[
+                      history.receiver.endsWith(`spread`) &&
+                      Object.hasOwn(row as object, `hiddenPayload`)
+                        ? 1
+                        : 0
+                    ]!
+                  partition.set(actual, (partition.get(actual) ?? 0) + weight)
+                }
+              }),
+            )
+            graph.finalize()
+            apply = (before, after) => {
+              const changes: Array<[[number, LiteralSourceRow], number]> = []
+              if (before) changes.push([[before.id, before], -1])
+              if (after) changes.push([[after.id, after], 1])
+              input.sendData(new MultiSet(changes))
+              graph.run()
+            }
+            apply(undefined, first)
+          }
+          const record = () =>
+            observe(
+              `payload`,
+              live
+                ? live.toArray.length === 0
+                  ? []
+                  : [
+                      {
+                        matches: live.toArray.every(
+                          (row) =>
+                            !(
+                              history.receiver.endsWith(`spread`) &&
+                              Object.hasOwn(row, `hiddenPayload`)
+                            ) &&
+                            Object.is(
+                              history.receiver.endsWith(`spread`)
+                                ? row.payload
+                                : row.selected,
+                              expectedPayload,
+                            ),
+                        ),
+                        count: live.toArray.length,
+                      },
+                    ]
+                : readCounts(),
+            )
+          record()
+          for (const [before, after] of [
+            [first, second],
+            [second, undefined],
+            [undefined, first],
+          ] as const) {
+            if (
+              history.form === `source-field expression data` ||
+              history.receiver.endsWith(`spread`)
+            )
+              expectedPayload = after?.payload
+            if (after) source.write(before ? `update` : `insert`, after)
+            else source.write(`delete`, before)
+            if (!live) apply(before, after)
+            record()
+          }
+          observe(`reach`, literalDataState(history))
+        } catch (error) {
+          observe(
+            `failure`,
+            error instanceof Error
+              ? { name: error.name, message: error.message }
+              : String(error),
+          )
+        }
+      },
+      () => [() => live?.cleanup(), () => source.collection.cleanup()],
+    )
+  },
+  check(history, trace, expected) {
+    const actual = trace
+      .filter(({ checkpoint }) => checkpoint === `payload`)
+      .map(({ value }) => value)
+    const failure = trace.find(({ checkpoint }) => checkpoint === `failure`)
+    if (failure || JSON.stringify(actual) !== JSON.stringify(expected))
+      return violation(
+        `data payload`,
+        `A literal or source-field result was reinterpreted or changed across its receiving boundary.`,
+        literalDataLaw,
+        {
+          expected: { payload: expected, failure: undefined },
+          actual: { payload: actual, failure: failure?.value },
+        },
+      )
+    return trace.some(
+      ({ checkpoint, value }) =>
+        checkpoint === `reach` &&
+        value === (history.requiredState ?? literalDataState(history)),
+    )
+      ? pass
+      : violation(
+          `receiving path`,
+          `The generated payload did not reach its declared receiver.`,
+          literalDataLaw,
+        )
+  },
+  calibrations: [
+    ...literalDataConstructions.map(({ name }) => ({
+      name: `${name}: rejects missing receiver reach`,
+      law: literalDataLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    {
+      name: `rejects an equal-shaped copied payload`,
+      law: literalDataLaw,
+      history: { constructed: `public field/opaque instance/1/0` },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((entry) =>
+          entry.checkpoint === `payload` &&
+          Array.isArray(entry.value) &&
+          entry.value.length > 0
+            ? { ...entry, value: [{ matches: false, count: 1 }] }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects distinct wrong payloads with opposite support`,
+      law: literalDataLaw,
+      history: { constructed: `exported scalar/opaque instance/1/0` },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((entry) =>
+          entry.checkpoint === `payload` &&
+          Array.isArray(entry.value) &&
+          entry.value.length === 0
+            ? {
+                ...entry,
+                value: [
+                  { matches: false, count: -1 },
+                  { matches: false, count: 1 },
+                ],
+              }
+            : entry,
+        ),
+    },
+  ],
 })
 
 // The public compiler's established routed signature filters by the
