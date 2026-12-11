@@ -1,5 +1,4 @@
 import { sameRowValue } from '../utils'
-import { codedWarning, devBuild } from '../error-message.js'
 import { SortedMap } from '../SortedMap'
 import { enrichRowWithVirtualProps } from '../virtual-props.js'
 import {
@@ -120,29 +119,6 @@ export function truncatesSourceKey<TKey extends string | number>(
     transaction.truncate === true &&
     (!kept || (transaction.sourceTruncate === true && !kept.has(key)))
   )
-}
-
-/**
- * Whether a synced row's visible value changed. The previous value is being
- * replaced, so a read of it that throws (an escaped Immer draft, a disposed
- * getter) warns, and the row counts as changed: its update still publishes.
- */
-function syncedRowChanged(
-  key: unknown,
-  previousValue: unknown,
-  value: unknown,
-): boolean {
-  try {
-    return !sameRowValue(previousValue, value)
-  } catch (error) {
-    console.warn(
-      devBuild() && process.env.NODE_ENV !== `production`
-        ? `Failed to compare the previous value of key ${key}; publishing it as changed:`
-        : codedWarning(266, { key }),
-      error,
-    )
-    return true
-  }
 }
 
 export type PendingMetadataWrite =
@@ -1514,7 +1490,7 @@ export class CollectionStateManager<
           previousVirtualProps.$hasPendingWrites !==
             nextVirtualProps.$hasPendingWrites ||
           previousVirtualProps.$origin !== nextVirtualProps.$origin ||
-          syncedRowChanged(key, previousVisibleValue, newVisibleValue)
+          !sameRowValue(previousVisibleValue, newVisibleValue)
         ) {
           events.push({
             type: `update`,
