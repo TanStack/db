@@ -63,9 +63,22 @@ export async function nativeHistoryRun(
       await pages[tab]!.reload()
       await awaitRestore(pages[tab]!)
       retainedDocument(events, receipt)
-      assertSnapshot(
-        (await observe(pages[tab]!)).rows,
-        expected,
+      // The replacement document starts empty, so its whole restore trace and
+      // status sequence are checked here; the next step's baseline starts
+      // after them and cannot see a wrong restore event.
+      const restored = await observe(pages[tab]!)
+      assertSnapshot(restored.rows, expected, 'generated reload restore')
+      assertStatuses(
+        restored.statuses,
+        ['idle', 'loading', 'ready'],
+        'generated reload restore',
+      )
+      assertPublicationHistory(
+        [],
+        restored.publications,
+        expected.length > 0
+          ? [{ rows: expected, deletes: [], replace: false }]
+          : [],
         'generated reload restore',
       )
       continue

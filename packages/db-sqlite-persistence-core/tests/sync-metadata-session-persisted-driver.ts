@@ -373,7 +373,11 @@ export async function createPersistedDriver(
     consumerCheckpoint: `final`,
     onTruncate: (callback) => collection.on(`truncate`, callback),
     onChange: (callback) => {
-      const subscription = collection.subscribeChanges(callback)
+      // The cached row exists before this subscription. Mark all state seen
+      // so its first update keeps previousValue and an unseen delete is kept.
+      const subscription = collection.subscribeChanges(callback, {
+        includeInitialState: false,
+      })
       return () => subscription.unsubscribe()
     },
     storedMetadataTrace: reads || peers ? store.storedMetadataTrace : undefined,

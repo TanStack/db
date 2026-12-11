@@ -1303,7 +1303,9 @@ oracleProperty({
       // Each original lease is released once and the superseded loader's
       // returned acquisition once. Every demand then acquires once for the
       // newest replay, right after its own lease is released, and the
-      // newest replay's completion waits for those acquisitions.
+      // newest replay's completion waits for those acquisitions and only
+      // those: it stays pending until the last one settles, and it does not
+      // wait for the superseded loader's acquisition.
       const demands = 2 + (Math.abs(id) % 3)
       const snapshot = (replay: string) => ({
         callbacks: 1,
@@ -1313,7 +1315,12 @@ oracleProperty({
         replay,
         interruptedHandoffs: [],
       })
-      return { held: snapshot(`pending`), settled: snapshot(`fulfilled`) }
+      return {
+        held: snapshot(`pending`),
+        currentPartlySettled: snapshot(`pending`),
+        currentSettled: snapshot(`fulfilled`),
+        settled: snapshot(`fulfilled`),
+      }
     }
     const retained = action === `retain` || action === `truncate from unload`
     const restarts = action === `restart after cleanup`
@@ -1363,6 +1370,10 @@ oracleProperty({
         : 2 * demandCount
     const transport = createDeferred<void>()
     const successorTransport = createDeferred<void>()
+    // The loader truncate settles each replay acquisition on its own; index 0
+    // is the superseded loader's acquisition, the rest belong to the newest
+    // replay.
+    const replayTransports: Array<ReturnType<typeof createDeferred<void>>> = []
     const loads: Array<LoadSubsetOptions> = []
     const unloads: Array<LoadSubsetOptions> = []
     // Adapter calls in order, so a release can be paired with the next
@@ -1393,6 +1404,8 @@ oracleProperty({
               loads.push(options)
               adapterCalls.push({ kind: `load`, options })
               if (loads.length <= demandCount) return true
+              const own = fromLoader ? createDeferred<void>() : undefined
+              if (own) replayTransports.push(own)
               if (
                 callbacks === 0 &&
                 action !== `truncate from unload` &&
@@ -1410,6 +1423,7 @@ oracleProperty({
                   cleanup = source.cleanup()
                 else if (fromLoader) void truncate()
               }
+              if (own) return own.promise
               return action === `restart after cleanup` && loads.length > 2
                 ? successorTransport.promise
                 : transport.promise
@@ -1516,6 +1530,16 @@ oracleProperty({
         observe(`settled`, restarted())
         return
       }
+      if (fromLoader) {
+        const [obsolete, ...current] = replayTransports
+        for (const acquisition of current.slice(0, -1)) acquisition.resolve()
+        await flush()
+        observe(`currentPartlySettled`, snapshot())
+        current.at(-1)?.resolve()
+        await flush()
+        observe(`currentSettled`, snapshot())
+        obsolete?.resolve()
+      }
       transport.resolve()
       await flush()
       observe(`settled`, snapshot())
@@ -1523,6 +1547,7 @@ oracleProperty({
       subscription.unsubscribe()
       transport.resolve()
       successorTransport.resolve()
+      for (const acquisition of replayTransports) acquisition.resolve()
       await cleanup
       await source.cleanup()
     }
@@ -1884,6 +1909,11 @@ oracleProperty({
           loads: previousLoads,
           status: `ready`,
         },
+        // A retired wait settles at its retirement, before any restart: it
+        // rejects, keeps no caller-signal listener, and starts no load.
+        ...(acquired
+          ? {}
+          : { retired: { outcome, listeners: 0, loads: previousLoads } }),
         resumed: {
           outcome: acquired ? `pending` : outcome,
           listeners: acquired ? 2 : 0,
@@ -2002,6 +2032,12 @@ oracleProperty({
           subscription.releaseSnapshot(requestedWhere)
         else if (action === `abort parked`) controller.abort()
         await flush()
+        if (action === `release parked` || action === `abort parked`)
+          observe(`retired/${cycle}`, {
+            outcome,
+            listeners: listeners.size,
+            loads,
+          })
         source.startSyncImmediate()
         await flush()
         observe(`resumed/${cycle}`, snapshot())

@@ -68,6 +68,7 @@ const checkpoints = [
   `initial readiness`,
   `failure announced`,
   `retry held`,
+  `retry rows applied`,
   `retry fulfilled`,
 ] as const
 
@@ -126,6 +127,9 @@ export const rootHealthListenerRetry = {
       'initial readiness': healthy,
       'failure announced': failed,
       'retry held': failed,
+      // Applied rows are not the retry's success: the error and the receipt
+      // wait for the held adapter Promise (laws 16 and 17, atomic window).
+      'retry rows applied': failed,
       'retry fulfilled': { ...healthy, retry: `fulfilled` },
     }
   },
@@ -289,6 +293,8 @@ export const rootHealthListenerRetry = {
           value: { id: plan.base + offset, tag: `${plan.tag}:retry` },
         })
       await params.commit()
+      await flushPromises()
+      observe(`retry rows applied`, cut())
       for (const request of pendingRetry) {
         request.outcome = `success`
         request.held.resolve()

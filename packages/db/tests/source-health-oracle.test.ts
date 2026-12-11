@@ -2550,10 +2550,15 @@ async function runHistory(
       } catch (error) {
         thrown = error
       }
-      await flushPromises()
-      expectHostSettlement()
-      globalThis.queueMicrotask = queueMicrotask
-      stopReadyCallback()
+      // Restore the host before a failed host check can leave this step's
+      // microtask wrapper or ready callback to later histories.
+      try {
+        await flushPromises()
+        expectHostSettlement()
+      } finally {
+        globalThis.queueMicrotask = queueMicrotask
+        stopReadyCallback()
+      }
 
       if (expected !== `ok`) {
         oracleAssertion(`runHistory:2384`, () =>
@@ -4028,9 +4033,15 @@ async function runOverlapHistory(history: OverlapHistory): Promise<void> {
     }
     // A load started after the failure clears it when it succeeds.
     if (model.failures.at(-1) !== null) {
-      void Promise.resolve(
-        query.utils.setWindow({ offset: 6, limit: 2 }),
-      ).catch(() => undefined)
+      let receipt: `pending` | `fulfilled` | `rejected` = `pending`
+      void Promise.resolve(query.utils.setWindow({ offset: 6, limit: 2 })).then(
+        () => {
+          receipt = `fulfilled`
+        },
+        () => {
+          receipt = `rejected`
+        },
+      )
       await flushPromises()
       // The loader may have started more loads while the two settled; a
       // load started before the failure clears nothing, so settle every
@@ -4046,6 +4057,12 @@ async function runOverlapHistory(history: OverlapHistory): Promise<void> {
         )
         expect(started).toBeGreaterThan(2)
       })
+      // The move's receipt settles with its successful load chain.
+      oracleAssertion(`later root window receipt`, () =>
+        expect(receipt, `after the window move's load succeeds`).toBe(
+          `fulfilled`,
+        ),
+      )
       oracleAssertion(`later root success clears request error`, () =>
         expect(
           query.health.error?.message ?? null,

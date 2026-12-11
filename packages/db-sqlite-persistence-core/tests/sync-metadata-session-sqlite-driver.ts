@@ -790,7 +790,11 @@ export async function createSQLiteDriver(
     consumerCheckpoint: `final`,
     onTruncate: (callback) => collection.on(`truncate`, callback),
     onChange: (callback) => {
-      const subscription = collection.subscribeChanges(callback)
+      // Rows can exist before this subscription. Mark all state seen so a
+      // first update keeps previousValue and an unseen delete is kept.
+      const subscription = collection.subscribeChanges(callback, {
+        includeInitialState: false,
+      })
       return () => subscription.unsubscribe()
     },
     begin: () => {

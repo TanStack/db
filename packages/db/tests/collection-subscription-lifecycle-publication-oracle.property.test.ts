@@ -3322,6 +3322,9 @@ oracleProperty({
       }))
     return {
       optimized: indexed ? rows : `unavailable`,
+      // The law forbids enumeration on the indexed path for either read. It
+      // states no scan count for an optimized-only read without an index.
+      ...(indexed ? { optimizedScans: 0 } : {}),
       fallback: rows,
       sourceScans: indexed ? 0 : 1,
     }
@@ -3420,10 +3423,18 @@ oracleProperty({
     const entries = vi.spyOn(source, `entries`)
     try {
       const optimized = read(true)
+      // An automatic index may be built by the first optimized read; that
+      // construction is excluded, so count a second optimized read instead.
+      if (automatic) {
+        entries.mockClear()
+        read(true)
+      }
+      const optimizedScans = entries.mock.calls.length
       entries.mockClear()
       const fallback = read(false)
       observe(`local order`, {
         optimized,
+        optimizedScans,
         fallback,
         sourceScans: entries.mock.calls.length,
       })
@@ -3445,9 +3456,14 @@ oracleProperty({
         `The constructed local snapshot path was not observed.`,
         localOrderReachLaw,
       )
-    const actual = trace.find(
+    const observed = trace.find(
       ({ checkpoint }) => checkpoint === `local order`,
-    )?.value
+    )?.value as Record<string, unknown> | undefined
+    // Compare the optimized-only scan count only where the model owes one.
+    const actual =
+      observed && !(`optimizedScans` in expected)
+        ? { ...observed, optimizedScans: undefined }
+        : observed
     return JSON.stringify(actual) === JSON.stringify(expected)
       ? pass
       : violation(
@@ -6504,8 +6520,12 @@ oracleProperty({
       previousValue?: ReturnType<typeof copyLimitedSnapshotRow>
     }> = []
     let nonemptyBatches = 0
+    // Count every callback at entry: an early empty batch is still a
+    // notification before the held publication is released.
+    let callbacks = 0
     const subscription = source.subscribeChanges(
       (changes) => {
+        callbacks++
         if (changes.length > 0) nonemptyBatches++
         for (const change of changes)
           events.push({
@@ -6534,6 +6554,7 @@ oracleProperty({
             : undefined
       events.length = 0
       nonemptyBatches = 0
+      callbacks = 0
       let heldCallbacks = 0
       let publicationError = false
       const held = source._deferPublication()
@@ -6561,7 +6582,7 @@ oracleProperty({
           await operations.commit()
           before = after
         }
-        heldCallbacks = events.length
+        heldCallbacks = callbacks
         held.publish()
       } catch {
         // Legal source transactions must publish without a filter failure.
@@ -6783,8 +6804,9 @@ oracleProperty({
     let apply = () => {}
     const calls: Array<string> = []
     const batches: Array<Array<unknown>> = []
-    const firstFailure = { listener: `first` }
-    const secondFailure = { listener: `second` }
+    // Every recipient throws its own object, so only the first thrown one
+    // can satisfy the first-failure check. Second recipients share a marker.
+    const secondFailures = new Set<unknown>()
     let firstThrown: unknown
     let armed = false
     const positions = new WeakMap<SenderRow, number>()
@@ -6833,7 +6855,11 @@ oracleProperty({
         if (!armed) return
         calls.push(second ? `layout second` : `layout first`)
         if (throws) {
-          const failure = second ? secondFailure : firstFailure
+          const failure = {
+            listener: second ? `second` : `first`,
+            layout: true,
+          }
+          if (second) secondFailures.add(failure)
           firstThrown ??= failure
           throw failure
         }
@@ -6866,7 +6892,8 @@ oracleProperty({
             })),
           )
           if (throws) {
-            const failure = second ? secondFailure : firstFailure
+            const failure = { listener: second ? `second` : `first` }
+            if (second) secondFailures.add(failure)
             firstThrown ??= failure
             throw failure
           }
@@ -6883,7 +6910,7 @@ oracleProperty({
         failure =
           error === firstThrown
             ? `first exact failure`
-            : error === secondFailure
+            : secondFailures.has(error)
               ? `second failure`
               : `other failure`
       }

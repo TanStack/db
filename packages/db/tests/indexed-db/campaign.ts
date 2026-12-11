@@ -49,11 +49,20 @@ export function createCampaignRecorder<T>(
   }
   const failures: Array<Failed> = []
   let original: Failed | undefined
+  // Every execution's input and reached premises, passing or failing, so a
+  // replay that does not fail again still reports what it ran and reached.
+  let executions = 0
+  let latest: { history: T; reach: Array<string> } | undefined
   const record = async (history: T): Promise<void> => {
     const receipt: CampaignReceipt = { reach: new Set() }
+    executions++
+    latest = { history: structuredClone(history), reach: [] }
+    const execution = latest
     try {
       await run(history, receipt)
+      execution.reach = [...receipt.reach]
     } catch (error) {
+      execution.reach = [...receipt.reach]
       const captured = {
         ...campaignFailure(error),
         history: structuredClone(history),
@@ -70,7 +79,14 @@ export function createCampaignRecorder<T>(
     }
   }
   const property = fc.asyncProperty(arbitrary, record)
-  function replayOnce(
+  // A direct replay checks its selected input as a synthetic example. Its
+  // original stream had only the caller's examples, so a reproduction check
+  // must sample that stream, not one with the selected input prepended.
+  const streamExamples = new WeakMap<
+    fc.RunDetails<[T]>,
+    Array<[T]> | undefined
+  >()
+  async function replayOnce(
     seed: number | undefined,
     path: string,
     unitExamples?: Array<[T]>,
@@ -86,12 +102,14 @@ export function createCampaignRecorder<T>(
       examples: unitExamples,
     })
     if (examples.length !== 1) throw new Error('Replay selected no history')
-    return fc.check(property, {
+    const details = await fc.check(property, {
       seed,
       examples,
       numRuns: 1,
       endOnFailure: true,
     })
+    streamExamples.set(details, unitExamples)
+    return details
   }
   return {
     run: record,
@@ -107,23 +125,26 @@ export function createCampaignRecorder<T>(
         | undefined
       if (result.failed) {
         const replayOffset = failures.length
+        const executionsBefore = executions
         // A native constructed unit supplies its authored bases as examples.
         // Its path indexes that same stream before it reaches generated draws.
         const replay = await replayOnce(
           result.seed,
           selectedPath!,
-          result.runConfiguration.examples,
+          streamExamples.has(result)
+            ? streamExamples.get(result)
+            : result.runConfiguration.examples,
         )
         const replayFailure = failures[replayOffset]
+        const replayed = executions > executionsBefore ? latest : undefined
         reproduction = {
-          inputReconstructed: equal(
-            result.counterexample,
-            replay.counterexample,
-          ),
+          inputReconstructed:
+            replayed !== undefined &&
+            equal(result.counterexample?.[0], replayed.history),
           premiseReached:
-            replayFailure !== undefined &&
+            replayed !== undefined &&
             original!.reach.every((premise) =>
-              replayFailure.reach.includes(premise),
+              replayed.reach.includes(premise),
             ),
           sameFailure:
             replay.failed &&

@@ -89,24 +89,36 @@ export async function withPages(
     engine: test.info().project.name,
     attach: test.info().attach.bind(test.info()),
   }
-  await evidence.attach('native-evidence', {
-    body: JSON.stringify({
-      engine: evidence.engine,
-      browserVersion: context.browser()!.version(),
-      events,
-      errors,
-      primary: String(primary ?? ''),
-      cleanup: cleanup.map(String),
-    }),
-    contentType: 'application/json',
-  })
+  // A failed evidence write must not replace the history's own failure.
+  let attachment: Array<unknown> = []
+  try {
+    await evidence.attach('native-evidence', {
+      body: JSON.stringify({
+        engine: evidence.engine,
+        browserVersion: context.browser()!.version(),
+        events,
+        errors,
+        primary: String(primary ?? ''),
+        cleanup: cleanup.map(String),
+      }),
+      contentType: 'application/json',
+    })
+  } catch (error) {
+    attachment = [error]
+  }
   if (primary !== undefined) {
-    if (cleanup.length)
-      throw new AggregateError(cleanup, 'Native oracle and cleanup failed', {
-        cause: primary,
-      })
+    const secondary = [...cleanup, ...attachment]
+    if (secondary.length)
+      throw new AggregateError(
+        secondary,
+        cleanup.length
+          ? 'Native oracle and cleanup failed'
+          : 'Native oracle failed and its evidence was not attached',
+        { cause: primary },
+      )
     throw primary
   }
+  if (attachment.length) throw attachment[0]
   expect(errors, 'unexpected page errors').toEqual([])
   expect(cleanup, 'cleanup failures').toEqual([])
 }

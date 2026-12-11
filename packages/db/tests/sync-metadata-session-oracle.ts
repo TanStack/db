@@ -1609,6 +1609,11 @@ export function historyRegimes(
   // After a notice that names no keys, this tab cannot tell who wrote a row
   // until it reads or writes it (decisions 13 and 15).
   let afterUnknownReload = false
+  // Rows whose held metadata a seed changed after the latest unknown reload,
+  // with no later source write or notice for that row. Only for these rows
+  // does a held/stored difference come from a seed's unstored metadata (D18);
+  // a source metadata write over a missing row also differs from storage.
+  const unstoredSeeds = new Set<SessionRowKey>()
   for (const [step, action] of history.entries()) {
     if (!isLegal(grammar, model, action)) continue
     if (action.type === `hold` && action.read === true) reading = true
@@ -1646,7 +1651,7 @@ export function historyRegimes(
         action.notice !== `reset` &&
         afterUnknownReload &&
         sessionRowKeys.some((key) => {
-          if (key === action.key) return false
+          if (key === action.key || !unstoredSeeds.has(key)) return false
           const held = model.observe().rowMetadata[key]
           const stored = model.storedRowMetadata()[key]
           return JSON.stringify(held) !== JSON.stringify(stored)
@@ -1662,7 +1667,29 @@ export function historyRegimes(
     }
     const prior =
       action.type === `upsert` ? model.sourceRow(action.key) : absent
+    const metadataBefore =
+      action.type === `seed`
+        ? JSON.stringify(model.observe().rowMetadata[action.key])
+        : undefined
     void planAction(model, action, { s: step })(modelOnly)
+    if (action.type === `seed`) {
+      if (
+        afterUnknownReload &&
+        JSON.stringify(model.observe().rowMetadata[action.key]) !==
+          metadataBefore
+      )
+        unstoredSeeds.add(action.key)
+    } else if (action.type === `truncate`) unstoredSeeds.clear()
+    else if (action.type === `peer`) {
+      if (action.notice === `reload` || action.notice === `reset`)
+        unstoredSeeds.clear()
+      else unstoredSeeds.delete(action.key)
+    } else if (
+      writesSource(action) &&
+      `key` in action &&
+      typeof action.key === `number`
+    )
+      unstoredSeeds.delete(action.key)
     const next = action.type === `upsert` ? model.sourceRow(action.key) : absent
     if (
       action.type === `upsert` &&

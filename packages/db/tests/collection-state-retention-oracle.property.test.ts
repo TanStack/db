@@ -942,20 +942,15 @@ function checkOptimisticReach(
 
 // Preserve the three original forty-history diagnostics as fixed inputs.
 // Reach is enforced independently by the randomized constructions above.
-const preservedOptimisticHistories = [
-  ...fc
-    .sample(optimisticHistory, { seed: 86103, numRuns: 40 })
-    .map((history, index) => ({
-      name: `preserved source-write history ${index}`,
-      history,
-    })),
-  ...fc
-    .sample(optimisticHistory, { seed: 86103, numRuns: 40 })
-    .map((history, index) => ({
-      name: `preserved zero-sign history ${index}`,
-      history,
-    })),
-]
+// The source-write and zero-sign diagnostics sampled the same forty
+// histories (seed 86103); with one shared driver and check, one batch keeps
+// both inputs.
+const preservedOptimisticHistories = fc
+  .sample(optimisticHistory, { seed: 86103, numRuns: 40 })
+  .map((history, index) => ({
+    name: `preserved source-write history ${index}`,
+    history,
+  }))
 
 const preservedPartialHistories = fc
   .sample(partialHistory, { seed: 86104, numRuns: 40 })

@@ -897,8 +897,22 @@ oracleProperty({
       original.metadata!.collection.set(`retired`, plan.value)
       armed = true
       const receipt: Receipt = { value: `pending`, kind: `absent` }
+      // A literal `true` receipt promises the transaction's writes and events
+      // are visible when commit returns, so read the source rows, source
+      // events and metadata before any later turn can apply deferred work.
+      // Replay and its replica keep the drained cut, as Promise receipts do.
+      let atReturn:
+        | Pick<
+            ReturnType<typeof snapshot>,
+            `rows` | `sourceEvents` | `metadata`
+          >
+        | undefined
       try {
         track(original.commit(), receipt)
+        if (receipt.kind === `true`) {
+          const { rows, sourceEvents, metadata } = snapshot()
+          atReturn = { rows, sourceEvents, metadata }
+        }
       } catch (error) {
         receipt.value = error instanceof Error ? error.name : String(error)
       } finally {
@@ -911,6 +925,7 @@ oracleProperty({
         receipt: receipt.value,
         receiptKind: receipt.kind,
         ...snapshot(),
+        ...atReturn,
       })
       cleanupGate.resolve()
       await cleanup

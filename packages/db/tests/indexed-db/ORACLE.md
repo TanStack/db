@@ -390,7 +390,7 @@ TANSTACK_DB_ORACLE_SEED=<seed> TANSTACK_DB_ORACLE_PATH=<path> TANSTACK_DB_ORACLE
 # Direct selected pending history; the fixed and other tests stand aside:
 TANSTACK_DB_ORACLE_SEED=<seed> TANSTACK_DB_ORACLE_PATH=<path> TANSTACK_DB_ORACLE_PROPERTY=indexeddb.pending-history TANSTACK_DB_ORACLE_UNIT='random seed: generated' pnpm test:indexed-db:oracles
 # This native Playwright receiving witness runs fast-check directly and needs no UNIT:
-TANSTACK_DB_ORACLE_SEED=<seed> TANSTACK_DB_ORACLE_PATH=<path> TANSTACK_DB_ORACLE_PROPERTY=indexeddb.browser-native-history pnpm test:indexed-db:browser --project=chromium
+TANSTACK_DB_ORACLE_SEED=<seed> TANSTACK_DB_ORACLE_PATH=<path> TANSTACK_DB_ORACLE_PROPERTY=indexeddb.browser-native-history pnpm exec playwright test --config playwright.indexed-db.config.ts --project=chromium
 ```
 
 ### Remaining boundaries

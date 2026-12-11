@@ -156,70 +156,80 @@ export const orderedReadRetirement = {
       },
     })
     const peerRows = new Map<number, string>()
-    const peer = source.subscribeChanges(
-      (changes) => {
-        for (const change of changes) {
-          if (change.type === `delete`) peerRows.delete(change.key)
-          else peerRows.set(change.key, change.value.tag)
-        }
-      },
-      { includeInitialState: true },
-    )
-    const index = source.createIndex((row) => row.rank, {
-      indexType: BTreeIndex,
-    })
-    const duringIndexRead = <T>(read: () => T): T => {
-      indexReadDepth++
-      try {
-        return read()
-      } finally {
-        indexReadDepth--
-      }
-    }
-    const take = index.take.bind(index)
-    const fromStart = index.takeFromStart.bind(index)
-    const takeSpy = vi
-      .spyOn(index, `take`)
-      .mockImplementation((...args) => duringIndexRead(() => take(...args)))
-    const startSpy = vi
-      .spyOn(index, `takeFromStart`)
-      .mockImplementation((...args) =>
-        duringIndexRead(() => fromStart(...args)),
-      )
-    const limitedSnapshot =
-      CollectionSubscription.prototype.requestLimitedSnapshot
-    const snapshotSpy = vi
-      .spyOn(CollectionSubscription.prototype, `requestLimitedSnapshot`)
-      .mockImplementation(function (this: CollectionSubscription, ...args) {
-        limitedSnapshotDepth++
-        try {
-          return limitedSnapshot.apply(this, args)
-        } finally {
-          limitedSnapshotDepth--
-        }
-      })
-    const query = createLiveQueryCollection((q) =>
-      q
-        .from({ row: source })
-        .where(({ row }) => eq(row.payload.selected, true))
-        .orderBy(({ row }) => row.rank)
-        .limit(1),
-    )
-    retire = () => {
-      void query.cleanup().then(
-        () => {
-          cleanup = `fulfilled`
-        },
-        (error: unknown) => {
-          cleanup = { rejected: errorName(error) }
-        },
-      )
-    }
-    const publications: Array<Array<number>> = []
+    // Register each restore as soon as its resource exists, so a setup step
+    // that throws cannot leave a prototype spy or the peer to later histories.
+    const restoreSpies: Array<() => void> = []
+    let peer: { unsubscribe: () => void } | undefined
+    let cleanupQuery: (() => Promise<void>) | undefined
+    let host: ReturnType<typeof captureHostRejections> | undefined
     let stopQuery: (() => void) | undefined
-    const host = captureHostRejections()
-    const ids = () => query.toArray.map((row) => row.id)
     try {
+      peer = source.subscribeChanges(
+        (changes) => {
+          for (const change of changes) {
+            if (change.type === `delete`) peerRows.delete(change.key)
+            else peerRows.set(change.key, change.value.tag)
+          }
+        },
+        { includeInitialState: true },
+      )
+      const index = source.createIndex((row) => row.rank, {
+        indexType: BTreeIndex,
+      })
+      const duringIndexRead = <T>(read: () => T): T => {
+        indexReadDepth++
+        try {
+          return read()
+        } finally {
+          indexReadDepth--
+        }
+      }
+      const take = index.take.bind(index)
+      const fromStart = index.takeFromStart.bind(index)
+      const takeSpy = vi
+        .spyOn(index, `take`)
+        .mockImplementation((...args) => duringIndexRead(() => take(...args)))
+      restoreSpies.push(() => takeSpy.mockRestore())
+      const startSpy = vi
+        .spyOn(index, `takeFromStart`)
+        .mockImplementation((...args) =>
+          duringIndexRead(() => fromStart(...args)),
+        )
+      restoreSpies.push(() => startSpy.mockRestore())
+      const limitedSnapshot =
+        CollectionSubscription.prototype.requestLimitedSnapshot
+      const snapshotSpy = vi
+        .spyOn(CollectionSubscription.prototype, `requestLimitedSnapshot`)
+        .mockImplementation(function (this: CollectionSubscription, ...args) {
+          limitedSnapshotDepth++
+          try {
+            return limitedSnapshot.apply(this, args)
+          } finally {
+            limitedSnapshotDepth--
+          }
+        })
+      restoreSpies.push(() => snapshotSpy.mockRestore())
+      const query = createLiveQueryCollection((q) =>
+        q
+          .from({ row: source })
+          .where(({ row }) => eq(row.payload.selected, true))
+          .orderBy(({ row }) => row.rank)
+          .limit(1),
+      )
+      cleanupQuery = () => query.cleanup()
+      retire = () => {
+        void query.cleanup().then(
+          () => {
+            cleanup = `fulfilled`
+          },
+          (error: unknown) => {
+            cleanup = { rejected: errorName(error) }
+          },
+        )
+      }
+      const publications: Array<Array<number>> = []
+      host = captureHostRejections()
+      const ids = () => query.toArray.map((row) => row.id)
       try {
         await query.preload()
       } catch (error) {
@@ -295,14 +305,12 @@ export const orderedReadRetirement = {
         hostErrors: host.errors.length,
       })
     } finally {
-      host.restore()
+      host?.restore()
       readState.armed = false
-      takeSpy.mockRestore()
-      startSpy.mockRestore()
-      snapshotSpy.mockRestore()
+      for (const restore of restoreSpies) restore()
       stopQuery?.()
-      peer.unsubscribe()
-      await query.cleanup()
+      peer?.unsubscribe()
+      await cleanupQuery?.()
       await source.cleanup()
     }
   },
