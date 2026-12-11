@@ -83,8 +83,8 @@ const movesLaw = {
   limits: `Eight authored histories per sync mode, against real Postgres and Electric. Only the rows that a history owns are compared; Electric's tags are not observed.`,
 }
 
-// The replay manifest reads each property id from this module, so the ids
-// are written out, one per sync mode.
+// One property id per sync mode, so a failure's printed replay line names
+// the mode that failed.
 const movesPropertyIds = {
   eager: `collection-e2e.moves.eager`,
   'on-demand': `collection-e2e.moves.on-demand`,

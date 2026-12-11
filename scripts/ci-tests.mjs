@@ -374,8 +374,8 @@ for (const entry of entries.filter((candidate) => candidate.file)) {
 // The DB package's type-level oracles each compile generated consumers, and
 // the framework's determinism test compiles its replayed histories again, so
 // one of them alone outlasts a shard's other files. They run in their own
-// group, db-3, and the two file shards run every other test file. With
-// db-replay, the groups run each DB test file exactly once.
+// group, db-3, and the two file shards run every other test file, so the
+// groups run each DB test file exactly once.
 const dbTypeOracles = [
   `tests/query/virtual-row-fields-types-oracle.test.ts`,
   `tests/mutation-handler-types-oracle.test.ts`,
@@ -494,7 +494,6 @@ const dbShards = {
   'db-1': `1/2`,
   'db-2': `2/2`,
   'db-3': undefined,
-  'db-replay': undefined,
 }
 const isDb = Object.hasOwn(dbShards, group)
 if (command === `check`) {
@@ -537,19 +536,14 @@ if (command === `check`) {
     )
 } else if (isDb) {
   const selection =
-    group === `db-replay`
-      ? [`tests/oracle-replay.test.ts`]
-      : group === `db-3`
-        ? dbTypeOracles
-        : [
-            `--exclude=**/oracle-replay.test.ts`,
-            // Vitest matches an exclusion by the file's own name; the
-            // names are unique in the package.
-            ...dbTypeOracles.map(
-              (file) => `--exclude=**/${file.split(`/`).pop()}`,
-            ),
-            `--shard=${dbShards[group]}`,
-          ]
+    group === `db-3`
+      ? dbTypeOracles
+      : [
+          // Vitest matches an exclusion by the file's own name; the names
+          // are unique in the package.
+          ...dbTypeOracles.map((file) => `--exclude=**/${file.split(`/`).pop()}`),
+          `--shard=${dbShards[group]}`,
+        ]
   execFileSync(
     `pnpm`,
     [

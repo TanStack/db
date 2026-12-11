@@ -7,7 +7,7 @@ import {
 } from '../../db/tests/oracle-config'
 
 type OfflineOracleConfigOptions = {
-  /** A property registered in packages/db/tests/oracle-config.ts. */
+  /** The id of the oracle property, unique within its test file. */
   property: string
   /** The random campaign's budget before TANSTACK_DB_ORACLE_RUNS_MULTIPLIER. */
   defaultRuns: number

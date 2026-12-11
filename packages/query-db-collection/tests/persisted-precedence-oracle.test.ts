@@ -12,6 +12,7 @@ import {
   pass,
   violation,
 } from '../../db/tests/oracle-property'
+import { oracleCellId } from '../../db/tests/oracle-config'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { createStartupHost } from '../../db-adapter-conformance/tests/persisted-startup-host'
 import { observePersistedPrecedence } from './persisted-precedence-driver'
@@ -143,7 +144,8 @@ for (const host of ['controlled', 'node-sqlite'] as const)
   describe('persisted precedence through ' + host, () => {
     let sequence = 0
     oracleProperty({
-      id: 'query.persisted-write-precedence',
+      // One law per storage host, each with its own cell id.
+      id: oracleCellId('query.persisted-write-precedence', host),
       law: {
         statement:
           'An older source result preserves accepted newer direct writes while removing omitted saved rows; a later fetch can replace them.',

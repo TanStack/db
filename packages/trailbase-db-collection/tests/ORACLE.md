@@ -232,12 +232,14 @@ For a failing random campaign, copy its reported unit, seed and shrink path.
 This example selects the generated unit:
 
 ```sh
-TANSTACK_DB_ORACLE_SEED=123 TANSTACK_DB_ORACLE_PATH=0 TANSTACK_DB_ORACLE_PROPERTY=trailbase.lifecycle TANSTACK_DB_ORACLE_UNIT='random seed: generated' node --import tsx ../db/tests/oracle-replay.ts tests/lifecycle-oracle.property.test.ts --coverage.enabled=false
+TANSTACK_DB_ORACLE_SEED=123 TANSTACK_DB_ORACLE_PATH=0 TANSTACK_DB_ORACLE_PROPERTY=trailbase.lifecycle TANSTACK_DB_ORACLE_UNIT='random seed: generated' pnpm exec oracle-replay packages/trailbase-db-collection/tests/lifecycle-oracle.property.test.ts -t '^trailbase\.lifecycle(?: | > )random seed: generated$'
 ```
 
-Use `TANSTACK_DB_ORACLE_PROPERTY=trailbase.page-event` for the page-event grammar.
-The manifest selects the native random campaign for the requested property;
-the unit selects its generated histories or one named construction.
+A failure prints this line with its own values and test-name pattern; paste it
+as printed. Use `TANSTACK_DB_ORACLE_PROPERTY=trailbase.page-event` for the
+page-event grammar. The property selects the campaign, and the unit selects its
+generated histories or one named construction. The command exits 0 only when
+that property ran in that file and passed.
 
 Replace the example unit/seed/path with the failure's values. Older recorded
 paths include a prefix of constructed histories and need the translation in the

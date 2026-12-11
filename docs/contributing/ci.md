@@ -10,9 +10,8 @@ line prefixed by its entry.
 
 | Group | Scope |
 | --- | --- |
-| `db-1`, `db-2` | Two Vitest file shards of DB, excluding the replay process suite and the type oracles |
+| `db-1`, `db-2` | Two Vitest file shards of DB, excluding the type oracles |
 | `db-3` | The DB type oracles |
-| `db-replay` | The complete `oracle-replay.test.ts` suite |
 | `ivm-offline` | IVM and offline transactions; explicit test-source typechecks and dependency version checks |
 | `sqlite-core` | SQLite persistence core |
 | `sqlite-adapters` | Browser, Node, Electron, Cloudflare, React Native, Expo, Capacitor, and Tauri persistence |

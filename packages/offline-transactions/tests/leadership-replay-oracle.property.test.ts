@@ -6,6 +6,7 @@ import { OutboxManager } from '../src/outbox/OutboxManager'
 import { OfflineExecutor } from '../src/OfflineExecutor'
 import { TransactionExecutor } from '../src/executor/TransactionExecutor'
 import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import { oracleCellId } from '../../db/tests/oracle-config'
 import {
   FakeStorageAdapter,
   createTestOfflineEnvironment,
@@ -183,7 +184,8 @@ describe.each([`construction`, `leadership`, `outbox read`, `retry hook`])(
   `disposed startup at %s`,
   (boundary) => {
     oracleProperty({
-      id: STARTUP_PROPERTY,
+      // One law per startup boundary, each with its own cell id.
+      id: oracleCellId(STARTUP_PROPERTY, boundary),
       law: {
         ...leadershipLaw,
         statement: `A disposed executor cannot revive during construction, election, replay read or retry hook; its durable rows remain unchanged.`,
@@ -333,7 +335,8 @@ describe.each(
   ),
 )(`serial work after $stop at $boundary`, ({ stop, boundary }) => {
   oracleProperty({
-    id: SERIAL_WORK_PROPERTY,
+    // One law per stop and boundary, each with its own cell id.
+    id: oracleCellId(SERIAL_WORK_PROPERTY, stop, boundary),
     law: {
       ...leadershipLaw,
       statement: `Leadership loss or disposal permits only the issued call to settle; retained serial work resumes once under its next owner.`,
@@ -562,7 +565,8 @@ describe.each([`provider`, `acknowledgment`])(
   `repeated reports at %s`,
   (boundary) => {
     oracleProperty({
-      id: REPORT_PROPERTY,
+      // One law per boundary, each with its own cell id.
+      id: oracleCellId(REPORT_PROPERTY, boundary),
       law: {
         ...leadershipLaw,
         statement: `Repeated leadership reports and reacquisition cannot replay an issued or durably removed ID twice.`,
@@ -1103,7 +1107,8 @@ describe.each([`keys`, `get`])(
   `storage initialization failure in %s`,
   (operation) => {
     oracleProperty({
-      id: STORAGE_FAILURE_PROPERTY,
+      // One law per storage operation, each with its own cell id.
+      id: oracleCellId(STORAGE_FAILURE_PROPERTY, operation),
       law: {
         ...leadershipLaw,
         statement: `An outbox read failure rejects initialization with the same error without running or losing stored work.`,
