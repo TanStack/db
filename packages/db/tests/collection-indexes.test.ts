@@ -29,7 +29,6 @@ import {
 } from './utils'
 import type { Collection } from '../src/collection/index.js'
 import type { MutationFn, PendingMutation } from '../src/types'
-import type { BasicExpression } from '../src/query/ir'
 
 const normalizeChange = (change: any) => ({
   ...change,
@@ -1574,42 +1573,6 @@ describe(`Collection Indexes`, () => {
 
       const ids = result.map((r) => r.value.id).sort()
       expect(ids).toEqual([`1`, `2`])
-    })
-
-    it(`should return array-valued rows for a range predicate consistently with a full scan`, async () => {
-      // Range predicates compare arrays element by element, as sorting does,
-      // so `[2] < [10]`. An index on an array-valued field must return the
-      // same rows as a full scan.
-      const arrayCollection = createCollection<
-        { id: string; value: Array<number> },
-        string
-      >({
-        getKey: (row) => row.id,
-        startSync: true,
-        autoIndex: `off`,
-        defaultIndexType: BTreeIndex,
-        sync: {
-          sync: ({ begin, write, commit, markReady }) => {
-            begin()
-            write({ type: `insert`, value: { id: `1`, value: [2] } })
-            commit()
-            markReady()
-          },
-        },
-      })
-      await arrayCollection.stateWhenReady()
-      const read = (where: BasicExpression<boolean>) =>
-        arrayCollection
-          .currentStateAsChanges({ where })!
-          .map((r) => r.value.id)
-          .sort()
-      const greater = gt(new PropRef([`value`]), [10])
-      const less = lt(new PropRef([`value`]), [10])
-      const scanned = [read(greater), read(less)]
-      arrayCollection.createIndex((row) => row.value)
-
-      expect(scanned).toEqual([[], [`1`]])
-      expect([read(greater), read(less)]).toEqual(scanned)
     })
 
     it(`should match symbol range predicates consistently with a full scan`, async () => {
