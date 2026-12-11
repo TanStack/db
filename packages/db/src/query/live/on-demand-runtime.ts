@@ -16,7 +16,8 @@ export function getLoadedOnDemandRuntime(): OnDemandRuntime | undefined {
 }
 
 /** The ordered snapshots of the loaded ordered loader, however it loaded. */
-export function getLoadedOrderedSnapshots(): typeof OrderedSnapshots | undefined {
+export function getLoadedOrderedSnapshots():
+  typeof OrderedSnapshots | undefined {
   return loadedOrderedSnapshots
 }
 

@@ -95,9 +95,7 @@ export function readOrderedSnapshot(
   // provider offset or cursor boundary. Excluding their keys is conservative
   // when an optimistic update hides a source row in the local ordered view.
   return Array.isArray(snapshot)
-    ? snapshot.filter(
-        ({ key }) => !host.source._hasOptimisticOverlay(key),
-      )
+    ? snapshot.filter(({ key }) => !host.source._hasOptimisticOverlay(key))
     : []
 }
 
@@ -117,14 +115,15 @@ export function readOrderedSnapshot(
 export function requestLimitedSnapshot(
   host: OrderedSnapshotHost,
   {
-  refetch,
-  orderBy,
-  limit,
-  minValues,
-  offset,
-  trackLoadSubsetPromise: shouldTrackLoadSubsetPromise = true,
-  onLoadSubsetResult,
-}: RequestLimitedSnapshotOptions) {
+    refetch,
+    orderBy,
+    limit,
+    minValues,
+    offset,
+    trackLoadSubsetPromise: shouldTrackLoadSubsetPromise = true,
+    onLoadSubsetResult,
+  }: RequestLimitedSnapshotOptions,
+) {
   // The subscription checks closure, the limit and the index before this.
   // Validate cursor input before local delivery changes sent keys or calls user code.
   const indexRuntime = host.runtime
@@ -148,9 +147,7 @@ export function requestLimitedSnapshot(
 
   const index = host.index!
   const where = host.config.whereExpression
-  const whereFilterFn = where
-    ? host.createFilter(where)
-    : undefined
+  const whereFilterFn = where ? host.createFilter(where) : undefined
 
   const filterFn = (key: string | number | undefined): boolean => {
     if (key !== undefined && host.sent.has(key)) {
@@ -243,7 +240,7 @@ export function requestLimitedSnapshot(
 
   host.publish(changes)
   // A subscriber callback can synchronously tear down this subscription.
-   
+
   if (host.isClosed()) return
 
   // Build cursor expressions for sync layer loadSubset
@@ -299,11 +296,7 @@ export function requestLimitedSnapshot(
     subscription: host.subscription,
   }
 
-  const {
-    demand,
-    result: syncResult,
-    started,
-  } = host.startDemand(loadOptions)
+  const { demand, result: syncResult, started } = host.startDemand(loadOptions)
   if (!host.isActive(demand)) return
 
   // Report the result synchronously, including a wait for an unavailable loader.

@@ -20,7 +20,6 @@ import type {
 import type { LoadSubsetOptions } from '../../src/types.js'
 
 describe(`OrderedSourceLoader`, () => {
-
   it(`settles a larger prefix after an older lease release throws`, async () => {
     const failure = new Error(`old prefix release failed`)
     const requests: Array<LoadSubsetOptions> = []
