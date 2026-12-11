@@ -2,10 +2,12 @@
  * holds control joined acquisition; observations include every publication and
  * the current public result at each cut. The owner supplies independent truth.
  */
+import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
 import { createCollection } from '../../src/collection/index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import {
   Query,
+  add,
   createLiveQueryCollection,
   eq,
   isUndefined,
@@ -26,19 +28,54 @@ export type OrderedJoinedPlanHistory = {
   blocker: `first` | `second`
 }
 export type OrderedPlanRow = { id: number; rank: number }
+export type JoinedWindowProbe = {
+  setup: `held-lazy` | `eager-marker` | `empty-lazy` | `eager-computed-marker`
+  requested: { offset: number; limit: number }
+}
 export type OrderedJoinedPlanObservation = {
-  cut: `initial` | `held` | `partial` | `settled`
+  cut:
+    | `initial`
+    | `held`
+    | `partial`
+    | `settled`
+    | `window-entry`
+    | `window-held`
+    | `window-settled`
   pending: number
   rows: Array<number>
   publications: Array<Array<number>>
+  window?: { offset: number; limit: number }
+  windowOperation?: {
+    outcome: `pending` | `fulfilled` | `rejected`
+    error?: unknown
+    rowsAtFulfillment?: Array<number>
+    windowAtFulfillment?: { offset: number; limit: number }
+  }
+  // These private-boundary facts certify reach only; the owner computes every
+  // expected row/window/outcome from its original plain join/sort/slice model.
+  windowPremises?: {
+    rootIsEager: boolean
+    markerIsEager: boolean
+    joinedFilterSources: number
+    rootParticipants: number
+    callbackRecords: number
+    plans: number
+    missingActiveDemands: number
+    pendingParticipants: number
+  }
 }
 export async function receiveOrderedJoinedPlanHistory(
   history: OrderedJoinedPlanHistory,
   check: (observation: OrderedJoinedPlanObservation) => void,
+  windowProbe?: JoinedWindowProbe,
 ) {
   type Marker = { id: number; rowId: number }
   let rowSync!: Parameters<SyncConfig<OrderedPlanRow, number>[`sync`]>[0]
   let holding = false
+  const eagerMarker =
+    windowProbe?.setup === `eager-marker` ||
+    windowProbe?.setup === `eager-computed-marker`
+  const computedJoinedKey = windowProbe?.setup === `eager-computed-marker`
   const held: Array<{
     source: `first` | `second`
     options: LoadSubsetOptions
@@ -49,16 +86,16 @@ export async function receiveOrderedJoinedPlanHistory(
     getKey: (row: OrderedPlanRow) => row.id,
     autoIndex: `eager`,
     defaultIndexType: BTreeIndex,
-    syncMode: `on-demand`,
+    syncMode: windowProbe ? `eager` : `on-demand`,
     sync: {
       sync: (operations) => {
         rowSync = operations
         operations.begin()
-        for (const id of [1, 2, 3])
+        for (const id of windowProbe?.setup === `empty-lazy` ? [] : [1, 2, 3])
           operations.write({ type: `insert`, value: { id, rank: id } })
         operations.commit()
         operations.markReady()
-        return { loadSubset: () => true }
+        return windowProbe ? undefined : { loadSubset: () => true }
       },
     },
   })
@@ -66,11 +103,19 @@ export async function receiveOrderedJoinedPlanHistory(
     const collection = createCollection({
       id: `ordered-plan-${source}`,
       getKey: (marker: Marker) => marker.id,
-      syncMode: `on-demand`,
+      syncMode: eagerMarker ? `eager` : `on-demand`,
       autoIndex: `eager`,
       defaultIndexType: BTreeIndex,
       sync: {
         sync: (operations) => {
+          if (eagerMarker) {
+            operations.begin()
+            for (const id of marked)
+              operations.write({ type: `insert`, value: { id, rowId: id } })
+            operations.commit()
+            operations.markReady()
+            return undefined
+          }
           operations.markReady()
           return {
             loadSubset: (options) => {
@@ -89,21 +134,29 @@ export async function receiveOrderedJoinedPlanHistory(
                     value,
                   })
                 }
-                operations.commit()
+                const receipt = operations.commit()
+                return windowProbe ? receipt : undefined
               }
               if (holding)
-                return new Promise<void>((resolve) =>
+                return new Promise<void>((resolve, reject) =>
                   held.push({
                     source,
                     options,
                     answer: () => {
-                      answer()
-                      resolve()
+                      if (windowProbe) {
+                        void Promise.resolve(answer()).then(
+                          () => resolve(),
+                          reject,
+                        )
+                      } else {
+                        answer()
+                        resolve()
+                      }
                     },
                   }),
                 )
-              answer()
-              return true
+              const receipt = answer()
+              return receipt ?? true
             },
           }
         },
@@ -122,7 +175,9 @@ export async function receiveOrderedJoinedPlanHistory(
   const inner = new Query()
     .from({ row: rows })
     .leftJoin({ first: firstSource }, ({ row, first }) =>
-      eq(row.id, first.rowId),
+      // Every marker ID is a finite integer. Adding zero preserves equality
+      // while naturally declining the compiler's PropRef-only lazy target.
+      eq(row.id, computedJoinedKey ? add(first.rowId, 0) : first.rowId),
     )
     .where(({ first }) =>
       history.filter === `none`
@@ -164,6 +219,12 @@ export async function receiveOrderedJoinedPlanHistory(
       .map(({ id }) => id)
   let cleanupReceiver: () => void | Promise<void> = () => {}
   let read = readEffect
+  let windowAt = (): { offset: number; limit: number } | undefined => undefined
+  let beginWindow: (() => void) | undefined
+  let premises:
+    | (() => NonNullable<OrderedJoinedPlanObservation[`windowPremises`]>)
+    | undefined
+  let windowOperation: OrderedJoinedPlanObservation[`windowOperation`]
   await withOracleCleanup(async () => {
     if (history.receiver === `collection`) {
       const live = createLiveQueryCollection(() => query)
@@ -176,6 +237,67 @@ export async function receiveOrderedJoinedPlanHistory(
         await live.cleanup()
       }
       await live.preload()
+      if (windowProbe) {
+        windowAt = () => live.utils.getWindow()
+        beginWindow = () => {
+          windowOperation = { outcome: `pending` }
+          const fulfilled = () => {
+            windowOperation = {
+              outcome: `fulfilled`,
+              rowsAtFulfillment: read(),
+              windowAtFulfillment: live.utils.getWindow(),
+            }
+          }
+          try {
+            const result = live.utils.setWindow(windowProbe.requested)
+            if (result === true) fulfilled()
+            else
+              void result.then(fulfilled, (error: unknown) => {
+                windowOperation = { outcome: `rejected`, error }
+              })
+          } catch (error) {
+            // A synchronous public-operation failure is an observed outcome,
+            // so it reaches the same judgment as a rejected operation Promise.
+            windowOperation = { outcome: `rejected`, error }
+          }
+        }
+        const builder = getBuilderFromConfig(live.config)!
+        const privateFacts = builder as unknown as {
+          pendingOrderedLoads: Set<Promise<unknown>>
+          activeDemands: Map<
+            string,
+            { participant?: { isPending: () => boolean } }
+          >
+        }
+        premises = () => {
+          const joinedIds = [
+            ...new Set(
+              Object.values(builder.optimizableOrderByCollections).flatMap(
+                (info) => info.joinedFilterSourceIds ?? [],
+              ),
+            ),
+          ]
+          const records = joinedIds.map(
+            (sourceId) => builder.lazySourcesCallbacks[sourceId],
+          )
+          const plans = records.flatMap((record) => record?.plans ?? [])
+          return {
+            rootIsEager: rows.config.syncMode === `eager`,
+            markerIsEager: firstSource.config.syncMode === `eager`,
+            joinedFilterSources: joinedIds.length,
+            rootParticipants: privateFacts.pendingOrderedLoads.size,
+            callbackRecords: records.filter((record) => record !== undefined)
+              .length,
+            plans: plans.length,
+            missingActiveDemands: plans.filter(
+              (plan) => !privateFacts.activeDemands.has(plan.id),
+            ).length,
+            pendingParticipants: plans.filter((plan) =>
+              privateFacts.activeDemands.get(plan.id)?.participant?.isPending(),
+            ).length,
+          }
+        }
+      }
     } else {
       const effect = createEffect<OrderedPlanRow>({
         query: () => query,
@@ -196,6 +318,13 @@ export async function receiveOrderedJoinedPlanHistory(
         rows: read(),
         pending: held.filter(({ options }) => !options.signal?.aborted).length,
         publications,
+        ...(windowProbe
+          ? {
+              window: windowAt(),
+              windowOperation: windowOperation && { ...windowOperation },
+              windowPremises: premises?.(),
+            }
+          : {}),
       })
       publications = []
     }
@@ -212,14 +341,29 @@ export async function receiveOrderedJoinedPlanHistory(
     }
     cut(`initial`)
     holding = true
-    rowSync.begin()
-    rowSync.write({
-      type: `insert`,
-      value: { id: 4, rank: history.direction === `asc` ? 0 : 4 },
-    })
-    rowSync.commit()
+    if (windowProbe?.setup !== `empty-lazy`) {
+      rowSync.begin()
+      rowSync.write({
+        type: `insert`,
+        value: { id: 4, rank: history.direction === `asc` ? 0 : 4 },
+      })
+      rowSync.commit()
+    }
     await flushPromises()
     cut(`held`)
+    if (windowProbe) {
+      if (!beginWindow)
+        throw new Error(`joined window probe requires Collection receiver`)
+      cut(`window-entry`)
+      beginWindow()
+      await flushPromises()
+      cut(`window-held`)
+      holding = false
+      await answer()
+      await flushPromises()
+      cut(`window-settled`)
+      return
+    }
     await answer(history.releaseFirst)
     cut(`partial`)
     holding = false

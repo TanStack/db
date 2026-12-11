@@ -297,10 +297,9 @@ export interface Subscription extends EventEmitter<SubscriptionEvents> {
  */
 export type CursorExpressions = {
   /**
-   * Expression for rows greater than (after) the cursor value.
-   * Core emits this predicate from the leading order column. Multi-column
-   * queries load the complete leading-value tie separately instead of
-   * constructing a composite cursor.
+   * Expression for rows strictly after the continuation boundary.
+   * Core uses the leading order column and separately acquires its tie group.
+   * Core does not construct a composite provider cursor.
    */
   whereFrom: BasicExpression<boolean>
   /**
@@ -328,12 +327,25 @@ export type CursorExpressions = {
  * Signal and subscription references stay fixed, but their lifecycle remains
  * live: aborting the signal or releasing the subscription is supported.
  *
- * An ordered request with `orderBy` serves a prefix: every matching row from
- * the start of the order through its boundary, the leading order value of the
- * last row the request returned, ties included. A request that returned no
- * rows served no prefix. The ordered loader treats every row in a served
- * prefix as loaded. See `LoadSubsetFn` for what a sync adapter owes after it
- * refetches.
+ * An ordered request with `orderBy` fulfills the filter, order, continuation
+ * and limit in these options. Each ordered on-demand sort expression has one
+ * supported non-nullish value type across its declared source domain; null
+ * and undefined may accompany it. Strings use the resolved string collation.
+ * The resolved sort comparison must define a consistent total preorder over
+ * that domain: comparison-zero is sort equivalence, strict comparison is
+ * transitive, and exactly one of less, equal or greater holds for each
+ * non-nullish pair. Sort-equivalent values compare with identical signs against
+ * every other domain value in
+ * either argument position. This SQL-style ordering precondition adds no
+ * runtime validation or fallback and changes no local-query comparison.
+ * Mixed numeric/textual values in one sort expression are unsupported.
+ *
+ * The ordered loader establishes its source prefix and separately acquires
+ * the leading tie group before continuing. An individual finite response need
+ * not expand beyond its limit to include that group. Core acquires any
+ * remaining rows needed to establish its ordered window before publication.
+ * A request that returned no rows establishes no boundary. See `LoadSubsetFn`
+ * for what a sync adapter owes after it refetches.
  */
 export type LoadSubsetOptions = {
   /**
@@ -390,10 +402,19 @@ export type LoadSubsetRequestResult = true | Promise<void>
  * `commit()` calls that establish the loaded subset. A result describes only
  * the exact `options` passed to this call.
  *
+ * Success means the requested subset is complete. For a finite ordered load,
+ * supply the requested limit or every remaining matching row when that scope
+ * is exhausted. A provider's smaller physical page does not fulfill a larger
+ * request: acquire the remaining pages before returning success. Unlimited
+ * loads must acquire the complete matching scope. Reject a failed load rather
+ * than fulfill with a partial result.
+ *
  * When a sync adapter refetches loaded subsets without a new `loadSubset`
  * call, it either keeps each served ordered prefix whole (see
- * `LoadSubsetOptions`), or calls `invalidateLoadedSubsets()` once the
- * refetched rows apply. Refetching each ordered page alone keeps neither
+ * `LoadSubsetOptions`), or calls `invalidateLoadedSubsets()` after the
+ * establishing sync transaction is accepted. Its rows may still await
+ * application; the report establishes no visible rows and does not settle
+ * the load. Refetching each ordered page alone keeps neither
  * promise: a row that now sorts between two served pages is in neither
  * result, and the loader receives no change that would request it.
  */
@@ -510,10 +531,13 @@ export interface SyncConfig<
     truncate: (options?: { markReady?: boolean }) => void
     /**
      * Report that rows this adapter serves for loaded subsets may have shifted
-     * between served pages, after a refetch that the adapter started on its
-     * own has applied. Each ordered live query then re-establishes its window
-     * with a bounded repair from the start of its order. Calls in one turn are
-     * coalesced. Do not call it for results that answer a `loadSubset` call.
+     * between served pages, after writes from an adapter-initiated refetch
+     * are accepted. They need not be visible yet. Each ordered live query
+     * then re-establishes its window with a bounded repair from the start.
+     * Calls while one notification is queued are coalesced; later replies in
+     * the same public refetch action may queue another notification. The
+     * report releases no applied-settlement or publication gate. Do not call
+     * it for results that answer a `loadSubset` call.
      */
     invalidateLoadedSubsets: () => void
     metadata?: SyncMetadataApi<TKey>

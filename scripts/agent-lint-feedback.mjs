@@ -18,6 +18,12 @@
  *                  oracle file, and the pre-commit hook the staged files it
  *                  passes as arguments
  *
+ * Every mode except `--all` also reports the unit-test ratchet
+ * (scripts/check-new-unit-tests.mjs): each test that the branch adds or
+ * changes in the edited, named, or changed files. No new unit tests are
+ * accepted, so the report sends the author to the oracle that owns the
+ * behavior. `pnpm lint:oracles` runs the check itself for the whole branch.
+ *
  * Every mode runs only the `oracle/` rules, and ignores inline directives.
  * The rules have no inline exception, and ESLint cannot protect one rule from
  * an `eslint-disable` comment, so this pass is where they are enforced. The
@@ -67,7 +73,14 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { failureLine, loadFailureLine } from './lint-load-failure.mjs'
@@ -183,14 +196,16 @@ const delegate =
  */
 async function loadLint() {
   try {
-    const [parser, eslint, plugin, rule, runBudgets] = await Promise.all([
-      import(`@typescript-eslint/parser`),
-      import(`eslint`),
-      import(`@tanstack/eslint-plugin-oracles`),
-      import(`@tanstack/eslint-plugin-oracles/rules/no-unit-test`),
-      // The run-budget module imports the parser too.
-      import(`./check-oracle-run-counts.mjs`),
-    ])
+    const [parser, eslint, plugin, rule, runBudgets, ratchet] =
+      await Promise.all([
+        import(`@typescript-eslint/parser`),
+        import(`eslint`),
+        import(`@tanstack/eslint-plugin-oracles`),
+        import(`@tanstack/eslint-plugin-oracles/rules/no-unit-test`),
+        // The run-budget and ratchet modules import the parser too.
+        import(`./check-oracle-run-counts.mjs`),
+        import(`./check-new-unit-tests.mjs`),
+      ])
     // The real path of the plugin that loaded.
     const pluginDirectory = dirname(
       fileURLToPath(
@@ -206,6 +221,7 @@ async function loadLint() {
       oraclePlugin: plugin.default,
       resolveImportedTestModule: rule.resolveImportedTestModule,
       ...runBudgets,
+      ...ratchet,
     }
   } catch (error) {
     return { unavailable: loadFailureLine(error, scriptRoot) }
@@ -225,6 +241,8 @@ const {
   mergeBase,
   outerPlugin,
   unavailable,
+  unitTestReportLine,
+  unitTestReports,
 } = delegate || failure !== undefined ? {} : await loadLint()
 
 function git(...args) {
@@ -232,8 +250,10 @@ function git(...args) {
 }
 
 function repositoryFiles(...outputs) {
+  // Git's NUL-separated output names each file as it is, where its default
+  // output quotes a name with a character outside ASCII.
   return outputs
-    .flatMap((output) => output.split(`\n`))
+    .flatMap((output) => output.split(`\0`))
     .filter(Boolean)
     .map((file) => join(root, file))
 }
@@ -247,7 +267,7 @@ function repositoryFiles(...outputs) {
  */
 function oracleFilesInTree() {
   return repositoryFiles(
-    git(`ls-files`, `--cached`, `--others`, `--exclude-standard`),
+    git(`ls-files`, `-z`, `--cached`, `--others`, `--exclude-standard`),
   ).filter((file) => isOracleFile(file))
 }
 
@@ -362,8 +382,8 @@ function affectedOracleFiles(files) {
 function changedFiles() {
   const base = mergeBase(root)
   return repositoryFiles(
-    git(`diff`, `--name-only`, `--diff-filter=ACMR`, base),
-    git(`ls-files`, `--others`, `--exclude-standard`),
+    git(`diff`, `--name-only`, `-z`, `--diff-filter=ACMR`, base),
+    git(`ls-files`, `-z`, `--others`, `--exclude-standard`),
   )
 }
 
@@ -400,8 +420,20 @@ function editedFiles(input) {
   }
   visit(input.tool_input ?? input.toolArgs ?? input)
   return [...found].map((file) =>
-    isAbsolute(file) ? file : resolve(base, file),
+    realSpelling(isAbsolute(file) ? file : resolve(base, file)),
   )
+}
+
+/**
+ * A path under its directory's real path. A harness can name a file through
+ * a symlink to the checkout, such as macOS's `/tmp`; the checkout's root and
+ * every file the scripts list use the real path.
+ */
+function realSpelling(file) {
+  const directory = dirname(file)
+  return existsSync(directory)
+    ? join(realpathSync(directory), basename(file))
+    : file
 }
 
 function createLinter() {
@@ -496,7 +528,7 @@ function respond(report, input, scope, notice) {
       : `Oracle lint reports in this branch's changed files. Fix them before finishing:`
   tellAgent(
     withNotice(
-      `${header}\n${report}\nSee "How oracle work is scored" in AGENTS.md.`,
+      `${header}\n${report}\nSee "Changing behavior in an oracle-owned area" in AGENTS.md.`,
     ),
     input,
     true,
@@ -560,16 +592,46 @@ function tellAgent(message, input, exitTwo) {
  */
 function selectFiles(input) {
   if (options.all) return { scope: `all`, files: oracleFilesInTree() }
-  if (positionals.length > 0) {
-    return {
-      scope: `named`,
-      files: affectedOracleFiles(positionals.map((file) => resolve(file))),
-    }
-  }
+  const select = (scope, touched) => ({
+    scope,
+    touched,
+    files: affectedOracleFiles(touched),
+  })
+  if (positionals.length > 0)
+    return select(
+      `named`,
+      positionals.map((file) => realSpelling(resolve(file))),
+    )
   const edited = options.event === `edit` && isHook ? editedFiles(input) : []
   return edited.length > 0
-    ? { scope: `edited`, files: affectedOracleFiles(edited) }
-    : { scope: `changed`, files: affectedOracleFiles(changedFiles()) }
+    ? select(`edited`, edited)
+    : select(`changed`, changedFiles())
+}
+
+/**
+ * The unit-test ratchet's reports for the named, edited, or changed files, as
+ * `{ text, failed }`. `--all` lints oracle files only; `pnpm lint:oracles`
+ * runs check-new-unit-tests.mjs for the whole branch. The ratchet compares
+ * with the merge-base. When it cannot, as without `main`, `text` is the one
+ * line that says why, and it joins the lint reports in place of its own, so
+ * those reports still reach the agent and the ratchet is not read as passed.
+ */
+function unitTestReport(scope, touched) {
+  if (scope === `all`) return { text: ``, failed: false }
+  try {
+    return {
+      // The named files are the pre-commit hook's: it judges them as staged.
+      text: unitTestReports(root, {
+        files: touched,
+        staged: scope === `named`,
+      })
+        .map(unitTestReportLine)
+        .join(`\n`),
+      failed: false,
+    }
+  } catch (error) {
+    return { text: failureLine(error), failed: true }
+  }
 }
 
 /**
@@ -603,14 +665,17 @@ if (failure !== undefined) {
   // A missing main branch, or an error thrown while linting, is reported in
   // one line, as a load failure is.
   try {
-    const { scope, files } = selectFiles(input)
-    const report = [
-      reportText(await lint(createLinter(), files)),
-      runBudgetReport(scope),
-    ]
-      .filter(Boolean)
-      .join(`\n`)
-    respond(report, input, scope, outerPlugin)
+    const { scope, touched, files } = selectFiles(input)
+    const lintReport = reportText(await lint(createLinter(), files))
+    const ratchet = unitTestReport(scope, touched)
+    if (ratchet.failed && lintReport === ``)
+      respond(ratchet.text, input, `unavailable`, outerPlugin)
+    else {
+      const report = [lintReport, ratchet.text, runBudgetReport(scope)]
+        .filter(Boolean)
+        .join(`\n`)
+      respond(report, input, scope, outerPlugin)
+    }
   } catch (error) {
     respond(failureLine(error), input, `unavailable`, outerPlugin)
   }

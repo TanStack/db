@@ -509,6 +509,34 @@ export function captureMicrotaskErrors(): {
   return { errors, restore: () => spy.mockRestore() }
 }
 
+/**
+ * Observe native Promise rejection events for an oracle that judges them.
+ * Reasons and Promise objects retain their identity. No reason is filtered by
+ * message, and this observer never attaches a rejection handler to the Promise.
+ * Vitest 5's worker handler defers to an installed user listener, so the oracle
+ * receives the event instead of losing the test to an unclassified host error.
+ * Restore in finally; the caller must compare every captured event with its law.
+ */
+export function captureUnhandledRejections(): {
+  events: Array<{ reason: unknown; promise: Promise<unknown> }>
+  restore: () => void
+} {
+  const events: Array<{ reason: unknown; promise: Promise<unknown> }> = []
+  const capture = (reason: unknown, promise: Promise<unknown>) => {
+    events.push({ reason, promise })
+  }
+  process.on(`unhandledRejection`, capture)
+  let restored = false
+  return {
+    events,
+    restore: () => {
+      if (restored) return
+      restored = true
+      process.removeListener(`unhandledRejection`, capture)
+    },
+  }
+}
+
 export const flushPromises = () =>
   new Promise((resolve) => setTimeout(resolve, 0))
 

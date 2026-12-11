@@ -301,27 +301,26 @@ presence of a preferred heading, class, comment template, or helper.
   cited laws depend on, and MUST fail when generated histories reach a declared
   state fewer times than its stated minimum. Declare the states with
   `histories.states` in `oracleProperty` and supply `histories.constructed`
-  builders that splice them into generated histories. The pinned API has no
-  numeric minimum option. Enforce a normal campaign minimum of N with at least
-  N randomized constructed builders that each list the state in `enters` and
-  reach it. With multiple builders in the pinned API, their results MUST have
-  distinct object identities or provably disjoint primitive values. Prefer a
-  fresh object or array from each invocation. A single primitive-valued builder
-  does not have this collision.
-  Repeated primitive values or shared objects can replace an earlier builder
-  in the framework's history-to-builder map and bypass its state checks. Each
-  normal campaign checks one seed-derived construction from every builder.
-  Confirm every builder's named state checks with missing-state controls, and
-  verify that the reported counts meet N. These checks enforce the minimum.
-  The pinned framework also invokes builders during generated runs, but it
-  does not associate their fresh objects with their `enters` obligations.
-  The property MUST separately check each builder's generated outputs against
-  its named states, using the same production driver and state observations.
-  A missing-state control MUST show that this check rejects a generated
-  construction that omits a required state. Printed counts and additional
-  random hits alone do not enforce either obligation.
-  Literal fixed histories do not count toward required reach. A passing run
-  count does not satisfy this requirement.
+  builders that enter those states. In the pinned API, each complete normal
+  campaign runs each construction over `bases` generated inputs (5 by default),
+  plus any configured `drawnBases` (0 by default). Each constructed base MUST
+  enter every state its builder lists in `enters`; the framework rejects a
+  missing entry. Enforce a stated normal campaign minimum of N by configuring
+  the bases and constructions so at least N built histories must enter each
+  required state. Preserve each base history's input and named state
+  obligations. Prefer a fresh object or array from each builder invocation.
+  Do not reuse a mutable result when later builds would change an earlier
+  history. Repeated immutable primitive results from one builder with the same
+  `enters` obligations do not require distinct identities.
+  Confirm every builder's named state checks with missing-state controls using
+  the same production driver and state observations, and verify that reported
+  counts meet N. A missing-state control MUST show that a construction omitting
+  a required state is rejected. The separate `generated` unit draws only from
+  the arbitrary; it does not invoke construction builders. Literal fixed
+  histories and incidental generated hits do not discharge the constructed
+  minimum. Printed counts and a passing run count alone do not enforce it.
+  A direct replay may run only its selected history or path and does not owe
+  the complete normal campaign's aggregate minimum.
   An enumerated source runs every history, so it declares its states with
   `histories: { enumerated, states }` and needs no constructed history. Its
   `reach` test fails when no enumerated history enters a declared state
@@ -441,8 +440,9 @@ histories. Each kind of oracle test has its place in the property:
 - A type-level law runs the type checker in the property's driver, over
   generated TypeScript inputs.
 
-Any other test is an ordinary test, even when it asserts a contract, and it
-belongs in an ordinary test file beside the oracle. That includes a test that
+Any other test is an ordinary test, even when it asserts a contract. An
+existing one belongs in an ordinary test file beside the oracle, and a branch
+adds no new one (the unit-test ratchet in AGENTS.md). That includes a test that
 compares production with a hand-written value, and a model-rule expectation
 that steps the model and checks one rule against its authority: it runs no
 production, so it can never kill a production mutant. A finite table of
@@ -480,8 +480,9 @@ CODEOWNERS (maintainer decision, 2026-11-10). The coverage map's oracle owner
 is a different concept: the file that owns a law's judgment.
 
 ORC-016 keeps ordinary unit tests and concrete type assertions out of oracle
-files. Fixed regressions run through the shared law; supplemental examples live
-in ordinary test files.
+files. Fixed regressions run through the shared law; existing supplemental
+examples live in ordinary test files, and the unit-test ratchet adds no new
+ones.
 
 An ordinary example or regression does not need this suffix merely because it
 asserts a contract. The same applies to concrete type assertions, fixtures,

@@ -16,5 +16,64 @@
   "labels": ["dependencies"],
   "rangeStrategy": "bump",
   "postUpdateOptions": ["pnpmDedupe"],
-  "ignoreDeps": ["@types/node", "node", "typescript"]
+  "ignoreDeps": ["@types/node", "node", "typescript"],
+  "minimumReleaseAge": "1 day",
+  "packageRules": [
+    {
+      "description": "Each Expo SDK pins React Native, React, and these native modules. Update them together with an Expo SDK upgrade, not in the non-major group (#2374).",
+      "matchFileNames": [
+        "examples/react-native/**",
+        "packages/expo-db-sqlite-persistence/e2e/expo-runtime-app/**",
+        "packages/offline-transactions/package.json"
+      ],
+      "matchPackageNames": [
+        "react",
+        "react-native",
+        "react-native-safe-area-context",
+        "react-native-screens",
+        "@react-native-async-storage/async-storage",
+        "@react-native-community/netinfo"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "Metro stays on the version that the Expo 53 examples use. The pnpm-workspace.yaml overrides pin it for the whole workspace.",
+      "matchPackageNames": ["metro", "metro-*"],
+      "enabled": false
+    },
+    {
+      "description": "Angular 20 requires zone.js ~0.15. Raise this limit with an Angular major upgrade (#2374).",
+      "matchPackageNames": ["zone.js"],
+      "allowedVersions": "<0.16.0"
+    },
+    {
+      "description": "Expo 55.0.32 and Expo SQLite 55.0.20 fail the pnpm trust policy, so the Expo 55 e2e app stays on Expo 55.0.8 and Expo SQLite 55.0.11.",
+      "matchFileNames": [
+        "packages/expo-db-sqlite-persistence/e2e/expo-runtime-app/**"
+      ],
+      "matchPackageNames": ["expo", "expo-sqlite"],
+      "enabled": false
+    },
+    {
+      "description": "Expo SQLite 57.0.4 fails the pnpm provenance policy, so the 57 alias stays on 57.0.3 (#2374).",
+      "matchDepNames": ["expo-sqlite-57"],
+      "enabled": false
+    },
+    {
+      "description": "@tanstack/vite-config 0.6.0 breaks re-exported declarations in React consumer typechecks (#2374).",
+      "matchPackageNames": ["@tanstack/vite-config"],
+      "allowedVersions": "<0.6.0"
+    },
+    {
+      "description": "@tanstack/eslint-config stays on 0.3.4 (#2374). 0.4.0 requires @eslint/js 10, and this repository uses ESLint 9. 0.5.0 applies a different assertion policy to existing code.",
+      "matchPackageNames": ["@tanstack/eslint-config"],
+      "allowedVersions": "<0.4.0"
+    },
+    {
+      "description": "Chokidar 4.0.2 and 4.0.3 fail the pnpm trust policy, so the pnpm-workspace.yaml override stays on 4.0.1 (#1530).",
+      "matchFileNames": ["pnpm-workspace.yaml"],
+      "matchPackageNames": ["chokidar"],
+      "enabled": false
+    }
+  ]
 }

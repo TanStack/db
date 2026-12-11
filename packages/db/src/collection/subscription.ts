@@ -2,17 +2,17 @@ import {
   ensureCollectionIndexForExpression,
   getIndexRuntimeFromReader,
 } from '../indexes/index-runtime.js'
-import { and } from '../query/builder/functions.js'
-import { PropRef, getPropRefPropertyPath } from '../query/ir.js'
-import { EventEmitter } from '../event-emitter.js'
+import { getLoadedOrderedSnapshots } from '../query/live/on-demand-runtime.js'
 import { compileExpression } from '../query/compiler/evaluators.js'
+import { codedMessage, devBuild } from '../error-message.js'
+import { and } from '../query/builder/functions.js'
+import { EventEmitter } from '../event-emitter.js'
 import { sameRowValue } from '../utils.js'
 import { normalizeError } from '../utils/error.js'
 import { reportUncaught, runAllCallbacks } from '../utils/callbacks.js'
 import { createDeferred } from '../deferred.js'
 import { LoadSubsetOperationAbortedError } from '../errors.js'
 import { isFailedStatus } from '../live-query-primitives.js'
-import { codedMessage, devBuild } from '../error-message.js'
 import {
   createFilterFunctionFromExpression,
   createFilteredCallback,
@@ -33,6 +33,8 @@ import type {
 } from '../types.js'
 import type { CollectionImpl } from './index.js'
 import type { Deferred } from '../deferred.js'
+import type * as OrderedSnapshots from './ordered-snapshots.js'
+import type { OrderedSnapshotHost } from './ordered-snapshots.js'
 
 type RequestSnapshotOptions = {
   refetch?: boolean
@@ -52,7 +54,7 @@ type RequestSnapshotOptions = {
   onUnoptimized?: () => void
 }
 
-type RequestLimitedSnapshotOptions = {
+export type RequestLimitedSnapshotOptions = {
   refetch?: boolean
   orderBy: OrderBy
   limit: number
@@ -74,7 +76,7 @@ type SubsetResultObserver = (
   release: ReleaseLoadSubset,
 ) => void
 
-type CollectionSubscriptionOptions = {
+export type CollectionSubscriptionOptions = {
   includeInitialState?: boolean
   /** Pre-compiled expression for filtering changes */
   whereExpression?: BasicExpression<boolean>
@@ -119,7 +121,7 @@ type SubsetAcquisitionRecord = {
   attempt?: TruncateReplayAttempt
 }
 
-type SubsetDemand = {
+export type SubsetDemand = {
   requestOptions: LoadSubsetOptions
   acquisition: SubsetAcquisitionRecord
   acquisitionState: `starting` | `active` | `detached`
@@ -1576,65 +1578,41 @@ export class CollectionSubscription
     this.options.truncateReplayPublication?.succeed()
   }
 
+  /**
+   * Count source rows within this subscription's predicate, in index order
+   * through a boundary value.
+   */
+  countSourceRows(boundaryValue: unknown, nullsFirst: boolean): number {
+    return this.orderedSnapshots().countSourceRows(
+      this.orderedSnapshotHost(),
+      boundaryValue,
+      nullsFirst,
+    )
+  }
+
   /** Read source-derived ordered rows without starting demand. */
   readOrderedSnapshot(
     options: LoadSubsetOptions,
   ): Array<ChangeMessage<Record<string, unknown>, string | number>> {
-    const predicates = [
-      this.options.whereExpression,
-      options.where,
-      options.cursor?.whereFrom,
-    ].filter((where) => where !== undefined)
-    const snapshot = this.collection.currentStateAsChanges({
-      orderBy: options.orderBy,
-      // The loader's prefix is offset + limit, and two valid window counts
-      // can sum past 2^63. Such a prefix holds every row.
-      limit: options.limit! < 2 ** 63 ? options.limit : undefined,
-      where:
-        predicates.length > 0
-          ? predicates.reduce((left, right) => and(left, right))
-          : undefined,
-    })
-    // Optimistic rows can fill the visible window but cannot establish a
-    // provider offset or cursor boundary. Excluding their keys is conservative
-    // when an optimistic update hides a source row in the local ordered view.
-    return Array.isArray(snapshot)
-      ? snapshot.filter(
-          ({ key }) => !this.collection._hasOptimisticOverlay(key),
-        )
-      : []
+    return this.orderedSnapshots().readOrderedSnapshot(
+      this.orderedSnapshotHost(),
+      options,
+    )
   }
 
   /**
-   * Sends a snapshot that fulfills the `where` clause and all rows are bigger or equal to the cursor.
-   * Requires a range index to be set with `setOrderByIndex` prior to calling this method.
-   * It uses that range index to load the items in the order of the index.
-   *
-   * Cursor requests use one minValue for the leading order term. For a
-   * multi-column order, a separate equality request loads the complete
-   * leading-value tie before local ordering applies the trailing terms.
-   *
-   * Note 1: it may load more rows than the provided LIMIT because it loads all values equal to the first cursor value + limit values greater.
-   *         This is needed to ensure that it does not accidentally skip duplicate values when the limit falls in the middle of some duplicated values.
-   * Note 2: it does not send keys that have already been sent before.
+   * Sends a snapshot of rows at or after the cursor that match the `where`
+   * clause, in the order of the index set with `setOrderByIndex`, and asks the
+   * sync layer for the matching subset. See `ordered-snapshots.ts`.
    */
-  requestLimitedSnapshot({
-    refetch,
-    orderBy,
-    limit,
-    minValues,
-    offset,
-    trackLoadSubsetPromise: shouldTrackLoadSubsetPromise = true,
-    onLoadSubsetResult,
-  }: RequestLimitedSnapshotOptions) {
+  requestLimitedSnapshot(options: RequestLimitedSnapshotOptions): void {
     if (this.unsubscribed) return
-    if (!limit)
+    if (!options.limit)
       throw new Error(
         devBuild() && process.env.NODE_ENV !== `production`
           ? `limit is required`
           : codedMessage(96),
       )
-
     if (!this.orderByIndex) {
       throw new Error(
         devBuild() && process.env.NODE_ENV !== `production`
@@ -1642,187 +1620,38 @@ export class CollectionSubscription
           : codedMessage(97),
       )
     }
-
-    // Validate cursor input before local delivery changes sent keys or calls user code.
-    const indexRuntime = getIndexRuntimeFromReader(this.orderByIndex)
-    if (minValues?.length && !indexRuntime)
-      throw new Error(
-        devBuild() && process.env.NODE_ENV !== `production`
-          ? `Missing cursor runtime`
-          : codedMessage(264),
-      )
-    const whereFromCursor = minValues
-      ? indexRuntime?.buildCursor(orderBy, minValues)
-      : undefined
-
-    // Check if minValues has a first element (regardless of its value)
-    // This distinguishes between "no min value provided" vs "min value is undefined"
-    const hasMinValue = minValues !== undefined && minValues.length > 0
-    // Derive first column value from minValues (used for local index operations)
-    const minValue = minValues?.[0]
-    // Cast for index operations (index expects string | number)
-    const minValueForIndex = minValue as string | number | undefined
-
-    const index = this.orderByIndex
-    const where = this.options.whereExpression
-    const whereFilterFn = where
-      ? createFilterFunctionFromExpression(where)
-      : undefined
-
-    const filterFn = (key: string | number | undefined): boolean => {
-      if (key !== undefined && this.sentKeys.has(key)) {
-        return false
-      }
-
-      const value = this.collection.get(key)
-      if (value === undefined) {
-        return false
-      }
-
-      return whereFilterFn?.(value) ?? true
-    }
-
-    let biggestObservedValue = minValueForIndex
-    const changes: Array<ChangeMessage<any, string | number>> = []
-
-    // If we have a minValue we need to handle the case
-    // where there might be duplicate values equal to minValue that we need to include
-    // because we can have data like this: [1, 2, 3, 3, 3, 4, 5]
-    // so if minValue is 3 then the previous snapshot may not have included all 3s
-    // e.g. if it was offset 0 and limit 3 it would only have loaded the first 3
-    //      so we load all rows equal to minValue first, to be sure we don't skip any duplicate values
-    let keys: Array<string | number>
-    if (hasMinValue) {
-      // First, the rows that tie minValue in the FIRST COLUMN's order. The
-      // index's comparator decides a tie, not WHERE equality: `2n` ties `2`
-      // in the order, so `eq` would leave it behind the cursor.
-      keys = [
-        ...index.rangeQuery({ from: minValueForIndex, to: minValueForIndex }),
-      ].filter(filterFn)
-
-      // Then get items greater than minValue
-      keys.push(...index.take(limit - keys.length, minValueForIndex!, filterFn))
-    } else {
-      // No min value provided, start from the beginning
-      keys = index.takeFromStart(limit, filterFn)
-    }
-
-    const valuesNeeded = () => Math.max(limit - changes.length, 0)
-    const collectionExhausted = () => keys.length === 0
-
-    // Create a value extractor for the orderBy field to properly track the biggest indexed value
-    const orderByExpression = orderBy[0]!.expression
-    const valueExtractor =
-      orderByExpression.type === `ref`
-        ? compileExpression(
-            new PropRef(getPropRefPropertyPath(orderByExpression)),
-            true,
-          )
-        : null
-
-    while (valuesNeeded() > 0 && !collectionExhausted()) {
-      for (const key of keys) {
-        const value = this.collection.get(key)!
-        changes.push({
-          type: `insert`,
-          key,
-          value,
-        })
-        // Extract the indexed value (e.g., salary) from the row, not the full row
-        // This is needed for index.take() to work correctly with the BTree comparator
-        biggestObservedValue = valueExtractor ? valueExtractor(value) : value
-      }
-
-      keys = index.take(valuesNeeded(), biggestObservedValue!, filterFn)
-    }
-
-    // Reserve rows before publication. A direct truncate replay keeps them in
-    // the private replacement, but repeated ordered snapshots must continue.
-    for (const change of changes) {
-      this.sentKeys.add(change.key)
-    }
-
-    this.publishSnapshot(changes)
-    // A subscriber callback can synchronously tear down this subscription.
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    if (this.unsubscribed) return
-
-    // Build cursor expressions for sync layer loadSubset
-    // The cursor expressions are separate from the main where clause
-    // so the sync layer can choose cursor-based or offset-based pagination.
-    // A local key is not an authoritative provider cursor: sparse source rows
-    // and callback reentry can leave lower-ranked provider rows unseen.
-    let cursorExpressions:
-      | {
-          whereFrom: BasicExpression<boolean>
-          whereCurrent: BasicExpression<boolean>
-        }
-      | undefined
-
-    if (whereFromCursor && minValues) {
-      const whereCurrentCursor = indexRuntime?.buildCursorCurrent(
-        orderBy,
-        minValues,
-      )
-      if (whereCurrentCursor) {
-        cursorExpressions = {
-          whereFrom: whereFromCursor,
-          whereCurrent: whereCurrentCursor,
-        }
-      }
-    }
-
-    // A cursor value does not bound how many provider rows precede it. When an
-    // adapter ignores cursor expressions and no offset was supplied, only a
-    // full-source request can reach an arbitrary cursor value. Otherwise,
-    // selected keys and optimistic overlays can each hide source rows from a
-    // local page. Their cardinalities bound how many extra provider rows the
-    // request may need to reach `limit` visible rows.
-    const overlaySize = this.collection._optimisticOverlaySize()
-    const providerLimit =
-      offset !== undefined
-        ? limit + overlaySize
-        : hasMinValue
-          ? undefined
-          : limit + this.sentKeys.size + overlaySize
-
-    // Request the sync layer to load more data
-    // don't await it, we will load the data into the collection when it comes in
-    // Note: `where` does NOT include cursor expressions - they are passed separately
-    // The sync layer can choose to use cursor-based or offset-based pagination
-    const loadOptions: LoadSubsetOptions = {
-      ...(refetch ? { refetch: true } : {}),
-      where, // Main filter only, no cursor
-      limit: providerLimit,
-      orderBy,
-      cursor: cursorExpressions, // Cursor expressions passed separately
-      offset: offset ?? 0,
-      subscription: this,
-    }
-
-    const {
-      demand,
-      result: syncResult,
-      started,
-    } = this.startSubsetDemand(loadOptions)
-    if (!this.isDemandActive(demand)) return
-
-    // Report the result synchronously, including a wait for an unavailable loader.
-    onLoadSubsetResult?.(
-      syncResult,
-      demand.acquisition.options,
-      (primaryFailure) => this.releaseDemand(demand, primaryFailure),
+    this.orderedSnapshots().requestLimitedSnapshot(
+      this.orderedSnapshotHost(),
+      options,
     )
-    if (!this.isDemandActive(demand)) return
-    if (started) {
-      this.observeLoadSubsetResult(
-        syncResult,
-        demand,
-        demand.acquisition.options,
-        shouldTrackLoadSubsetPromise,
-      )
+  }
+
+  // Ordered snapshots live with the index runtime and the ordered loader, the
+  // only code that reads through an order-by index, so an app that uses
+  // neither does not ship them. Each caller has one of them loaded.
+  private orderedSnapshots(): typeof OrderedSnapshots {
+    return (getIndexRuntimeFromReader(this.orderByIndex)?.orderedSnapshots ??
+      getLoadedOrderedSnapshots())!
+  }
+
+  private orderedSnapshotHost(): OrderedSnapshotHost {
+    return {
+      subscription: this,
+      source: this.collection,
+      config: this.options,
+      sent: this.sentKeys,
+      index: this.orderByIndex,
+      runtime: getIndexRuntimeFromReader(this.orderByIndex),
+      isClosed: () => this.unsubscribed,
+      publish: (changes) => this.publishSnapshot(changes),
+      startDemand: (options) => this.startSubsetDemand(options),
+      isActive: (demand) => this.isDemandActive(demand),
+      release: (demand, failure) => this.releaseDemand(demand, failure),
+      observe: (result, demand, options, track) =>
+        this.observeLoadSubsetResult(result, demand, options, track),
+      compileExpression,
+      createFilter: createFilterFunctionFromExpression,
     }
-    if (!this.isDemandActive(demand)) return
   }
 
   // TODO: also add similar test but that checks that it can also load it from the collection's loadSubset function

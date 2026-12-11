@@ -4,7 +4,7 @@
 import type { ConvertedOwnerGroup } from './index.js'
 
 // moves-oracle.suite.ts registers one enumerated property per sync mode.
-export const properties: ReadonlyArray<string> = [
+export const enumeratedProperties: ReadonlyArray<string> = [
   `collection-e2e.moves.eager`,
   `collection-e2e.moves.on-demand`,
   `collection-e2e.moves.progressive`,

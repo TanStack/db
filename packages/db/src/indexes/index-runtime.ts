@@ -18,6 +18,7 @@ import type { CollectionLike } from '../types.js'
 import type { CollectionIndexMetadata } from '../collection/events.js'
 import type {
   OptimizationResult,
+  countOrderedPrefixRows,
   findIndexForField,
   optimizeExpressionWithIndexes,
 } from '../utils/index-optimization.js'
@@ -27,6 +28,7 @@ import type {
 } from './auto-index.js'
 import type { buildCursor, buildCursorCurrent } from '../utils/cursor.js'
 import type { OrderedSourceLoader } from '../query/live/ordered-source-loader.js'
+import type * as OrderedSnapshots from '../collection/ordered-snapshots.js'
 
 export const INDEX_RUNTIME = Symbol(`tanstack_db_index_runtime`)
 
@@ -45,6 +47,7 @@ export const builtInIndexResolverNames = new WeakMap<object, string>()
 
 export interface IndexRuntime {
   findIndexForField: typeof findIndexForField
+  countOrderedPrefixRows: typeof countOrderedPrefixRows
   optimizeExpressionWithIndexes: typeof optimizeExpressionWithIndexes
   ensureIndexForField: typeof ensureIndexForField
   ensureIndexForExpression: typeof ensureIndexForExpression
@@ -61,6 +64,7 @@ export interface IndexRuntime {
   buildCursor: typeof buildCursor
   buildCursorCurrent: typeof buildCursorCurrent
   OrderedSourceLoader: typeof OrderedSourceLoader
+  orderedSnapshots: typeof OrderedSnapshots
 }
 
 export type IndexConstructorWithRuntime<

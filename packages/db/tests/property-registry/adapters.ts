@@ -3,7 +3,7 @@
 // (2026-11-11) added. See index.ts.
 import type { ConvertedOwnerGroup } from './index.js'
 
-export const properties: ReadonlyArray<string> = [
+export const enumeratedProperties: ReadonlyArray<string> = [
   // query-db-collection (refetch)
   `query-db.refetch-ordered-prefix-fixed`,
   `query-db.refetch-ordered-prefix-cases`,

@@ -1039,17 +1039,52 @@ replay barrier does not wait for them.
 
 ### Ordered requests, continuation, and recovery
 
+Each authored sort expression in ordered on-demand pagination has one supported
+non-nullish value type. Null and undefined may accompany that type. This is the
+declared source domain, not a property inferred from one acquired page. Existing
+configured string collation and supported value semantics remain.
+Its resolved sort comparison must define a consistent total preorder on that
+domain. Comparison-zero is sort equivalence, strict comparison is transitive,
+and exactly one of less, equal or greater holds for each non-nullish pair.
+Comparison-equal values therefore have identical comparison signs against every
+other domain value in either argument position. This follows the maintainer's
+[SQL ordering direction](../../../../../docs/contributing/oracle-reviews/2026-12-02-sql-sort-consistency.md),
+which maps PostgreSQL and SQLite's common comparison requirements. It imports
+no SQL type/coercion system, changes no fully loaded local-query behavior, and
+requires no runtime validator, rejection or fallback policy. The
+[November 30 contract decision](../../../../../docs/contributing/oracle-reviews/2026-11-30-ordered-pagination-contract.md)
+(`ordered-pagination-contract-2026-11-30`) establishes the homogeneous-source-domain
+precondition; it
+requires neither runtime homogeneity detection nor a new fallback policy.
+
 Core constructs cursors only from the leading order column. A direct
 `requestLimitedSnapshot()` call with a nonempty `minValues` must supply one
 leading value and at least one order term; multiple boundary values throw
 before local delivery or source acquisition. For a multi-column query, the
-provider still receives the complete order, while the continuation predicate
-selects rows after the leading value. A separate first-column equality request
-loads that complete tie before local ordering applies the trailing terms. This
-is a leading-column continuation plus tie expansion, not a composite cursor.
+provider still receives the complete order. A separate first-column equality
+request acquires the complete supported leading-value tie before strict forward
+continuation. The graph applies the later terms and stable public-key order to
+that acquired tie. Cursor expressibility and the existing collation fallback
+still apply. This remains leading-column continuation, not a composite provider
+cursor or an inclusive cross-type comparison.
+
+A leading tie can contain more source rows than one requested page or the
+output window. Those acquired rows count toward the confirmed source prefix
+when the loader computes its next offset. The count includes every source row
+through the settled leading boundary, rather than stopping at the visible
+window width. Unrelated later live rows do not advance that boundary.
 
 Successful settlement proves only that the exact request finished and that its
 writes were applied. It does not prove source exhaustion or broader coverage.
+The sync adapter must fulfill that exact request: a finite ordered load supplies
+the requested limit, or every remaining matching row when its scope is
+exhausted. A provider's physical page cap does not permit an incomplete
+successful subset load; the adapter acquires further pages before fulfillment.
+An unlimited load acquires the complete matching scope. Core may assume this
+collaborator contract and does not recover from an adapter falsely reporting
+completion. Adapter conformance owns that premise; pagination owns core's
+windows given a conforming adapter. See the
+[ordered-subset fulfillment decision](../../../../../docs/contributing/oracle-reviews/2026-11-24-ordered-subset-fulfillment.md).
 Ordered loading reaches a fixed point from public rows and exact request
 identity; it must not invent source extent from a requested limit. A local row
 seen before the first ordered source request proves neither a continuation
@@ -1118,11 +1153,15 @@ retirement pass. No copied rows or additional cursor history are retained.
 A visible delete or source-order change after an otherwise settled,
 expressible window uses a narrower authoritative path. So does a sync adapter's
 `invalidateLoadedSubsets()` report: after a refetch that the adapter started on
-its own has applied, served pages may have shifted so that a row now sorts
+its own has been accepted, served pages may have shifted so that a row now sorts
 between two of them and is in neither result. The adapter reports that instead
 of keeping each served prefix whole (the `LoadSubsetFn` rule). Core emits
 `loadedSubsets:invalidated` once per turn, and each ordered loader on the
-Collection runs this repair. A loader whose coverage is one full-source
+Collection runs this repair. Replies received while one notification is queued
+coalesce; a later qualifying reply may queue another notification after it
+fires, even during the same public refetch action. Reporting establishes no
+visible rows and releases no applied-settlement or publication hold. A loader
+whose coverage is one full-source
 acquisition, or a `requiresFullSource` plan, ignores the report: the refetch
 has already re-read that acquisition, and it has no page boundary to repair.
 A loader whose coverage is still its own first ordered request, of at least
@@ -1166,7 +1205,13 @@ chain stays pending until the replacement settles. A repeated prefix or
 page fixed point ends the repair when no more data is needed; it cannot leave a
 held repair without pending work.
 The finite prefix and tie acquisitions they replace retire after the whole
-replacement chain succeeds. That retirement can make the adapter remove rows
+replacement chain succeeds. This includes redundant smaller prefixes acquired
+by that chain. The chain retains the exact applied prefix acquisition's release
+and count for that retirement. A historical maximum count cannot establish
+the freshness of a newer acquisition after cursor reset or replay. Prefix
+application alone does not release repair leases: an unload can evict rows and
+reenter replay or publication before the complete replacement is established.
+That retirement can make the adapter remove rows
 only the replaced acquisitions held. The chain holds every row through its
 boundary, so such a removal is not a source-order change, and the repair keeps
 its boundary. A loader that discarded it would restart paging from the start
@@ -1377,11 +1422,19 @@ The ordered loader retains one settled loading boundary, independently of
 live rows sent to D2. It derives invalidation from the existing contribution
 rows rather than tracking a second largest-row cursor. New keys may reopen
 refinement, while duplicate delivery and order-equal updates do not. After a
-successful request, only a delete or a change that compares differently on the
-first provider order term for a row previously contributed to D2 starts the
-authoritative repair path. An unseen/new row clears continuation state so the
-graph may request more work, but does not invalidate settled prefix authority;
-a later-order-term-only update also does not take this repair path. After a
+successful request, a delete or a change under the leading source order for a
+row previously contributed to D2 can invalidate finite coverage and start
+authoritative repair. Within the supported homogeneous domain, the settled
+leading tie already holds every candidate whose later sort columns can move it
+across the window. A later-order-term-only change therefore needs no broader
+acquisition when that tie proves the replacement. Bounded repair remains
+available when needed under the
+[sort-column invalidation decision](../../../../../docs/contributing/oracle-reviews/2026-11-25-ordered-sort-invalidation.md)
+(`ordered-sort-invalidation-2026-11-25`). An unseen/new row clears request fixed
+point markers so the graph may request more work. It preserves still-current
+boundary and refill continuations and settled prefix authority. A change equal
+under the leading source order does not
+broaden demand. After a
 successful finite acquisition, it reads at
 most the requested limit within that request's filtered, ordered range. That
 range's last available row can advance the boundary; an unrelated live outlier
@@ -1402,8 +1455,9 @@ prefix smaller than a window widened during that request still requires
 acquisition. A full local window alone does not prove that the provider
 fulfilled a concurrent window change.
 
-A successful larger prefix retires settled smaller prefix acquisitions from
-the same ordered source plan, after the replacement has applied. It does not
+A successful prefix retires the settled prefix acquisitions it covers, those
+with a smaller or equal limit, from the same ordered source plan, after the
+replacement has applied (maintainer decision, 2026-12-09). It does not
 retire cursor suffixes, ties, unfinished work, or another subscription's leases.
 Adapter eviction must still preserve rows owned by the replacement or peers.
 A lease release reports an adapter's throwing `unloadSubset` uncaught, as

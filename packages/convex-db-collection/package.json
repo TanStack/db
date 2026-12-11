@@ -74,7 +74,7 @@
     }
   },
   "devDependencies": {
-    "@vitest/coverage-istanbul": "^5.1.0",
-    "convex": "^1.49.0"
+    "@vitest/coverage-istanbul": "^5.1.2",
+    "convex": "^1.51.2"
   }
 }

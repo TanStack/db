@@ -7,7 +7,7 @@ import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { createEffect } from '../../src/query/effect.js'
-import { getCollectionBuilder } from '../../src/query/live/collection-registry.js'
+import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
 import { Func, Value } from '../../src/query/ir.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
 import { eq, gte, isUndefined } from '../../src/query/builder/functions.js'
@@ -204,7 +204,7 @@ describe(`ordered source work oracle`, () => {
     })
     await withHistoryCleanup(
       () => {
-        const builder = getCollectionBuilder(live)!
+        const builder = getBuilderFromConfig(live.config)!
         expect(
           Object.values(builder.optimizableOrderByCollections).some(
             (info) => (info.joinedFilterSourceIds?.length ?? 0) > 0,

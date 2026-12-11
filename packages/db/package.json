@@ -28,6 +28,7 @@
     "bench:nested-includes": "vitest bench tests/query/includes-performance.bench.ts --run --coverage.enabled=false --reporter=verbose",
     "test:indexed-db:package": "pnpm --filter @tanstack/db... build && vitest run --config vitest.indexed-db.package.config.ts",
     "test:local-stores:browser": "vitest run --config vitest.local-stores.config.ts --maxWorkers=1",
+    "test:source-health:browser": "vitest run --config vitest.source-health-browser.config.ts --maxWorkers=1",
     "test:collection-gc:browser": "playwright test --config playwright.collection-gc.config.ts",
     "test:indexed-db:browser": "playwright test --config playwright.indexed-db.config.ts",
     "test:indexed-db:oracles": "vitest --run --coverage.enabled=false tests/indexed-db/*oracle*.test.ts"
@@ -69,14 +70,14 @@
     }
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.0",
+    "@playwright/test": "^1.65.2",
     "@tanstack/config": "^0.22.2",
-    "@tanstack/oracles": "0.0.4",
-    "@vitest/coverage-istanbul": "^5.1.0",
-    "arktype": "^2.2.9",
-    "fake-indexeddb": "^6.2.8",
+    "@tanstack/oracles": "0.0.6",
+    "@vitest/coverage-istanbul": "^5.1.2",
+    "arktype": "^2.2.10",
+    "fake-indexeddb": "^6.2.9",
     "mitt": "^3.0.1",
-    "superjson": "^2.2.6",
+    "superjson": "^2.2.7",
     "temporal-polyfill": "^0.3.2"
   }
 }
