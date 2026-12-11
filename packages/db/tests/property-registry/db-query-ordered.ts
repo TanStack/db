@@ -137,6 +137,9 @@ const otherProperties: ReadonlyArray<string> = [
   `pooled-live-query.publication-fixed`,
   `pooled-live-query.release-timing`,
   `ordered-source-loader.staged-window`,
+  `ordered-source-loader.joined-drain`,
+  `ordered-source-loader.synchronous-chain`,
+  `ordered-source-loader.joined-settlement`,
   `mixed-index-order.public-order`,
   `mixed-index-order.on-demand-window`,
   `derived-publication.queued-batches`,
@@ -209,6 +212,11 @@ const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
     `db/tests/query/ordered-source-loader-oracle.test.ts`,
     `ordered-source-loader`,
     `staged-window`,
+  ],
+  [
+    `db/tests/query/ordered-source-loader-drain-oracle.test.ts`,
+    `ordered-source-loader`,
+    `joined-drain synchronous-chain joined-settlement`,
   ],
   [
     `db/tests/query/mixed-index-order-oracle.test.ts`,
