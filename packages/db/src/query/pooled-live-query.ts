@@ -16,6 +16,7 @@ import { compileExpression, toBooleanPredicate } from './compiler/evaluators.js'
 import { buildCompareOptions } from './compiler/order-by.js'
 import { createLiveQueryCollection } from './live-query-collection.js'
 import { registerPooledSource } from './pooled-source.js'
+import { POOLED_LIVE_QUERIES } from './live/internal.js'
 import type { BasicExpression, OrderBy, QueryIR } from './ir.js'
 import type { BaseQueryBuilder } from './builder/index.js'
 import type { Collection, CollectionImpl } from '../collection/index.js'
@@ -893,5 +894,7 @@ export const pooledLiveQueries = {
   createPooledLiveQuery,
   getPooledQueryIdentity,
 }
+
+POOLED_LIVE_QUERIES.add(pooledLiveQueries)
 
 export type PooledLiveQueries = typeof pooledLiveQueries

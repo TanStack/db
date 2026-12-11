@@ -1315,6 +1315,11 @@ const ownerGroups: ReadonlyArray<
     `cache-option-admission`,
   ],
   [
+    `db/tests/live-query-pool-config-oracle.test.ts`,
+    `live-query`,
+    `pool-config.value pool-config.sharing`,
+  ],
+  [
     `db/tests/live-query-preload-indexing-oracle.test.ts`,
     `live-query`,
     `preload-indexing`,
@@ -3133,6 +3138,8 @@ const enumeratedProperties = new Set([
   `preact.bound-schema-options`,
   `live-query.cache-claim-lifecycle`,
   `live-query.cache-option-admission`,
+  `live-query.pool-config.value`,
+  `live-query.pool-config.sharing`,
   `live-query.preload-indexing`,
   `live-query.deferred-sibling`,
   `oracle-replay.enumerated-calibration`,

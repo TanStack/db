@@ -21,8 +21,8 @@ import {
   reactDriver,
 } from './conformance-driver'
 
-// Binding retention has no historical dependency-list ids to keep, so it runs
-// once, through the hook's one production path.
+// Binding retention and pooling have no historical dependency-list ids to
+// keep, so each runs once, through the hook's one production path.
 registerBindingRetentionOracle(reactDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })

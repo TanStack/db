@@ -259,6 +259,8 @@ const staticOracleProperties = [
   `framework.preact.pooling.group-switch`,
   `framework.preact.pooling.pool-option-boundary`,
   `framework.vue.pooling.pool-sharing`,
+  `live-query.pool-config.sharing`,
+  `live-query.pool-config.value`,
   `framework.vue.pooling.pooled-rows`,
   `framework.vue.pooling.group-switch`,
   `framework.vue.pooling.pool-option-boundary`,

@@ -2205,7 +2205,8 @@ function TodoRow({ listId }: { listId: string }) {
 Results are the same with or without pooling. Without `pool`, each query
 compiles its own live-query Collection, and the app does not bundle pooling.
 Suspense hooks and queries with a `DbClient` never pool. A pooled config can
-contain only `query`, `pool`, and `gcTime`. Any other option, including
+contain only `query`, `pool`, and `gcTime`, plus the hook's own `queryKey`.
+Any other option, including
 `autoIndex`, `defaultIndexType`, or an explicitly supplied `undefined` field,
 compiles its own Collection. Omit those fields when you want pooling.
 

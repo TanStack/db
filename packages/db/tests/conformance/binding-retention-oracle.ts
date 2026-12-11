@@ -108,6 +108,7 @@ import { oracleRuns } from '../oracle-config'
 import { differs, oracleProperty, pass, violation } from '../oracle-property'
 import { rethrowOracleFailure } from '../oracle-assertion-adapter'
 import { ScenarioLifetime } from './scenario-lifetime'
+import { corruptAt } from './trace-edits'
 import type { Calibration, Observation, Verdict } from '../oracle-property'
 import type {
   ControllableHandle,
@@ -1477,18 +1478,8 @@ const retentionHistories = {
   ]),
 }
 
-// Corrupt one observation of a constructed history so each check branch must
-// reject a plausible wrong adapter.
-const corruptAt =
-  (checkpoint: string, edit: (value: any) => unknown) =>
-  (trace: ReadonlyArray<Observation>): Array<Observation> | undefined =>
-    trace.some((entry) => entry.checkpoint === checkpoint)
-      ? trace.map((entry) =>
-          entry.checkpoint === checkpoint
-            ? { ...entry, value: edit(structuredClone(entry.value)) }
-            : entry,
-        )
-      : undefined
+// Each calibration corrupts one observation of a constructed history (see
+// trace-edits.ts), so each check branch must reject a plausible wrong adapter.
 const at = (constructed: string) => ({ constructed })
 const TRANSITIONS = `caller policies and every controllable transition`
 const ADAPTER_FORMS = `adapter-owned forms beside positive and non-finite caller policies`
