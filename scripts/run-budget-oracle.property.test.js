@@ -677,8 +677,13 @@ function recordStates(program, observe) {
       if (!budget.declaredAtBase && budget.declaredAtHead)
         states.add(`seed-declared-at-head`)
     }
-    if (budget.cellAtBase || budget.cellAtHead) states.add(`cell-id`)
-    if (!budget.cellAtBase && budget.cellAtHead) states.add(`id-became-cell`)
+    // A head cell id counts only where the checker reads it: a campaign that
+    // is deleted or moved into the ordinary file writes no tracked cell id.
+    const cellAtTrackedHead =
+      budget.cellAtHead &&
+      [`stay`, `swap`, `other-oracle`].includes(budget.fate)
+    if (budget.cellAtBase || cellAtTrackedHead) states.add(`cell-id`)
+    if (!budget.cellAtBase && cellAtTrackedHead) states.add(`id-became-cell`)
     if (budget.callAt === `support`) states.add(`campaign-in-support`)
     if (budget.callAt === `oracle` && budget.fate === `swap`) {
       states.add(`moved-into-support`)

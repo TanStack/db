@@ -4505,7 +4505,11 @@ Each shared adapter-window history property includes its production driver in
 its id: `framework.<driver>.window-history.<form>` (and its
 `window-history-fixed.<form>` examples), `framework.<driver>.pending-window-history`,
 or `framework.<driver>.publication-window-history`. The drivers are `react`,
-`react-dependency-list`, `preact`, `vue`, `solid`, `angular`, and `svelte`; the
+`react-dependency-list`, `react-Suspense`, `react-DbClient`,
+`react-Suspense-DbClient`, `preact`, `vue`, `solid`, `angular`, `svelte`, and
+`svelte-DbClient`. The Suspense and DbClient drivers are receiving modes with
+laws of their own, so `framework.react.publication-window-history` does not run
+the Suspense law. The
 form is the key policy and nesting, such as `changing-nested`. Each driver's
 conformance file registers its own properties, so a printed line names that
 file. A file that registers one law per cell (a `describe.each` row, a storage
