@@ -7,7 +7,6 @@ import {
   BaseIndex,
   builtInIndexResolverNames,
   readExactBucket,
-  warnRemovalFailure,
 } from './base-index.js'
 import type {
   IndexComparisonOptions,
@@ -75,16 +74,7 @@ export class BTreeIndex<
   }
 
   remove(key: TKey, item: any): void {
-    let value: any
-    try {
-      value = this.evaluateIndexExpression(item)
-    } catch (error) {
-      warnRemovalFailure(key, error)
-      // The removed row no longer yields its value, but the group that
-      // holds the key stored it, so the index still drops the key.
-      for (const group of this.valueMap.values())
-        if (group.keys.has(key)) value = group.keys.get(key)
-    }
+    const value = this.evaluateIndexExpression(item)
     const exact = normalizeValue(value)
     this.removeFromBucket(key, exact)
     this.removeRangeValue(value)

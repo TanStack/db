@@ -771,15 +771,6 @@
     "literals": ["Failed to create auto-index for field path \""],
     "kind": "warning"
   },
-  "216": {
-    "file": "indexes/base-index.ts",
-    "template": "Failed to evaluate index expression for key ${key} during removal:",
-    "literals": [
-      "Failed to evaluate index expression for key ",
-      " during removal:"
-    ],
-    "kind": "warning"
-  },
   "218": {
     "file": "local-storage.ts",
     "template": "[LocalStorageCollection] Error saving data to storage key \"${config.storageKey}\":",

@@ -2280,16 +2280,6 @@ Development builds show this message, with `${...}` replaced by values:
 ${collection.id ? `[${collection.id}] ` : ``}Failed to create auto-index for field path "${fieldPath.join(`.`)}":
 ```
 
-<a id="warning-216"></a>
-
-## Warning 216: `indexes/base-index.ts`
-
-Development builds show this message, with `${...}` replaced by values:
-
-```text
-Failed to evaluate index expression for key ${key} during removal:
-```
-
 <a id="error-218"></a>
 
 ## Error 218: `local-storage.ts`

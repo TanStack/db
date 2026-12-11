@@ -5,11 +5,7 @@ import {
   compareKeysReversed,
   findInsertPositionInArray,
 } from '../utils/array-utils.js'
-import {
-  BaseIndex,
-  builtInIndexResolverNames,
-  warnRemovalFailure,
-} from './base-index.js'
+import { BaseIndex, builtInIndexResolverNames } from './base-index.js'
 import type { IndexComparisonOptions, IndexOperation } from './base-index.js'
 import type { RangeQueryOptions } from './btree-index.js'
 
@@ -86,27 +82,7 @@ export class BasicIndex<
    * Removes a value from the index
    */
   remove(key: TKey, item: any): void {
-    let indexedValue: any
-    try {
-      indexedValue = this.evaluateIndexExpression(item)
-    } catch (error) {
-      warnRemovalFailure(key, error)
-      // The removed row no longer yields its value: drop the key from the
-      // value that holds it. Its domain count stays, which only makes range
-      // reads more cautious. A key the index lacks finds no value, and its
-      // removal changes nothing.
-      const at = this.sortedExactValues.findIndex((exact) =>
-        this.valueMap.get(exact)!.has(key),
-      )
-      this.removeFromBucket(
-        key,
-        this.sortedExactValues[at],
-        this.sortedValues[at],
-      )
-      this.indexedKeys.delete(key)
-      return
-    }
-
+    const indexedValue = this.evaluateIndexExpression(item)
     const normalizedValue = normalizeValue(indexedValue)
 
     this.removeFromBucket(key, normalizedValue, indexedValue)
