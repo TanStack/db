@@ -3,10 +3,13 @@
 This record covers the pooling slice of the move of the shared conformance
 suite to `oracleProperty` (#2541), on the branch
 `test/conformance-pooling-oracle`, and the review of its first head,
-`f4f56716c`. The evidence below comes from local runs on the branch's working
-tree after the review fixes. The corporate npm proxy could not install
-`main`'s lockfile on the laptop or on an Arclet, so CI is the first run on a
-fresh install.
+`f4f56716c`. The corporate npm proxy could not install `main`'s lockfile on
+the laptop or on an Arclet, so the local RED, GREEN, mutant and gap runs below
+used an earlier `@tanstack/oracles` build of the worktree, not the pinned
+0.0.6. CI on `8c598e063` is the GREEN on 0.0.6: the `frameworks`, `db-1` to
+`db-3`, `db-replay`, `lint-rules` and unit-test ratchet jobs pass. Kyle
+Mathews decided on 2026-12-11 that this CI GREEN is sufficient, and the local
+RED and mutant results stay as evidence from the earlier build.
 
 ## What changed
 
@@ -190,8 +193,14 @@ default, since only the key matters to the sharing rule.
 - Partition release timing and view materialization stay with the pooled
   live query oracle; disabled pooled queries, DbClient and Suspense with
   their owners.
-- The local runs used the worktree's earlier install of `@tanstack/oracles`;
-  CI runs the pinned 0.0.6.
+- RED, the mutants and the gap reports ran on an earlier `@tanstack/oracles`
+  build; only GREEN ran on 0.0.6, in CI.
+- CI on `8c598e063` failed one random-seed campaign outside this slice:
+  `query-db.refetch-ordered-prefix` in `query-db-collection` (seed
+  -944198835, path 5:1:1:6:8:2:13:14:15:20:20: "owed {"id":5,…}, got
+  undefined"). CI on `f4f56716c` failed `electric.process-grammar` in
+  `electric-db-collection` (seed 744935223, path
+  12:3:1:6:10:10:13:17:17:17). Neither package reads a pool.
 
 ## Gap reports
 
