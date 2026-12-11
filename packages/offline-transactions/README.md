@@ -323,8 +323,11 @@ callers while the original outbox still retains its copy.
 After `mutationFn` returns, the executor records a `deletion-pending` outbox
 phase before removing the row. If recording that phase or removing the row
 fails, `commit()`, `when('settled')`, and the per-ID completion waiter reject
-with the storage error. The executor stops: it does not retry the deletion,
-process queued peers, or admit new transactions. A fresh executor can remove a
+with the storage error. The executor stops: it does not process queued peers or
+admit new transactions. The next new commit retries the failed record and
+removal, without calling `mutationFn` again. Once that succeeds the executor
+resumes; while it still fails, the commit rejects with the storage error. Online
+notifications and timers do not retry it. A fresh executor can also remove a
 marked row without calling `mutationFn` again; `beforeRetry` only filters rows
 whose provider work is still pending. An unmarked row can replay after a crash
 or a failed phase write, so providers must honor the supplied `idempotencyKey`.
