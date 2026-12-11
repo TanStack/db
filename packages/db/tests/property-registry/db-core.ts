@@ -20,7 +20,7 @@ const windowHistoryDrivers = [
   [`svelte-DbClient`, `svelte-db/tests/conformance.svelte.test.ts`],
 ] as const
 
-export const properties: ReadonlyArray<string> = [
+export const enumeratedProperties: ReadonlyArray<string> = [
   // indexes and comparison
   `cursor.scalar-matrix`,
   `cursor.composite-width-matrix`,

@@ -1966,6 +1966,28 @@ const uniqueValues = createLiveQueryCollection((q) =>
 
 Use `orderBy`, `limit`, and `offset` to control the order and pagination of your results. Ordering is performed incrementally for optimal performance.
 
+For ordered on-demand pagination, each sort expression must have one supported
+non-nullish value type across its source domain. Null and undefined may
+accompany that type. For example, keep an ID column consistently numeric or
+consistently textual; numeric `2` and textual `"2"` in the same sort column are
+unsupported. String values use the configured string collation, including its
+tie behavior. This requirement does not change fully loaded local queries.
+Collection keys may still mix numeric and string values; this restriction
+applies to the authored sort expressions.
+
+The resolved sort comparison must also be consistent across the declared
+source domain, as in SQL sorting. Comparison-zero defines sort equivalence;
+strict comparison is transitive; and exactly one of less, equal or greater
+holds for every non-nullish pair.
+Two sort-equivalent values must compare with the same sign against any third
+value in either argument position. This applies to configured string collation
+and existing recursive comparison of supported Array values. It does not make
+sort equivalence the same as `eq`, adopt SQL's type/coercion rules, broaden
+supported value types, or change fully loaded local queries. No runtime scan,
+new rejection or automatic fallback is required. See the
+[SQL ordering decision](../contributing/oracle-reviews/2026-12-02-sql-sort-consistency.md)
+for the authority and bounded examples.
+
 ### Method Signatures
 
 ```ts

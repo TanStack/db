@@ -21,6 +21,16 @@ owners receiving the same applicable law.
 
 ## Oracle families
 
+The on-demand family owns ordered-subset fulfillment: a finite request receives
+its requested limit or every remaining matching row when the scope is exhausted;
+smaller provider pages must be drained before the subset load fulfills. The
+maintainer confirmed this boundary on 2026-11-24. The
+[decision and needed receiving witnesses](../../docs/contributing/oracle-reviews/2026-11-24-ordered-subset-fulfillment.md#conformance-ownership)
+connect this obligation to DEM-2, DEM-4 and DEM-18. Core pagination fixtures
+assume it. Existing stream ownership/settlement witnesses do not by themselves
+establish ordered fulfillment or physical page draining; those cells remain
+needed in this family.
+
 | Family                                | Status                                                                                               | Laws                                                                                                                 |
 | ------------------------------------- | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | Eager live source                     | Built (`src/eager-live-source-oracle.ts`)                                                            | READY-2/3/4/8/10, HEALTH-1/2/5, PUB-1/2/3/5/7/9, FID-1/4, LIFE-2/5/10, EVID-1/2/3, RETRY-1 (eager), RECON-1, RENEW-1 |

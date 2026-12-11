@@ -487,6 +487,11 @@ for (const file of dbFiles) {
   visit(sourceFile)
 }
 
+// A receiving test that imports this cache resolves each private member to
+// its build name through it, so its mentions of a source name are lookups
+// that stay correct after mangling, not reads of the unmangled name.
+const readsBuildNames = (text) => /mangle-cache\.json['"`]/.test(text)
+
 const otherFiles = readdirSync(path.join(root, 'packages'))
   .filter((pkg) => pkg !== 'db')
   .flatMap((pkg) =>
@@ -500,6 +505,7 @@ const otherFiles = readdirSync(path.join(root, 'packages'))
     }),
   )
   .map((file) => [file, readFileSync(file, 'utf8')])
+  .filter(([, text]) => !readsBuildNames(text))
 
 // Protect every test/script that imports the built packages/db/dist output.
 const distFacingRoots = [
@@ -530,7 +536,9 @@ function addDistFacingSource(file) {
   }
 }
 for (const file of distFacingRoots) addDistFacingSource(file)
-const distFacingFiles = [...distFacingSources]
+const distFacingFiles = [...distFacingSources].filter(
+  ([, text]) => !readsBuildNames(text),
+)
 
 for (const name of candidates) {
   if (unsafe.has(name)) continue

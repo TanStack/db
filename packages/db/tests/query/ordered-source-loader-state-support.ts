@@ -3,7 +3,11 @@
 // records each request. The deferred promise and the order-by info come from
 // ordered-source-loader-support.ts. The request-authority laws are owned by
 // ordered-source-loader-state-oracle.test.ts.
-import { createDeferred } from './ordered-source-loader-support.js'
+import {
+  createDeferred,
+  fakeOrderedLoaderSubscription,
+  withFakeOrderedCursor,
+} from './ordered-source-loader-support.js'
 import type {
   CollectionSubscription,
   ReleaseLoadSubset,
@@ -33,13 +37,17 @@ export function fakeSubscription(
   requests: Array<Observed>,
   releases: Array<LoadSubsetOptions>,
   onRelease: () => void = () => {},
-) {
+): CollectionSubscription {
   const request = (method: Observed[`method`], options: RequestOptions) => {
-    const acquisition: LoadSubsetOptions = {
-      orderBy: options.orderBy,
-      limit: options.limit,
-      where: options.where,
-    }
+    options = withFakeOrderedCursor(options, options)
+    const acquisition: LoadSubsetOptions = withFakeOrderedCursor(
+      {
+        orderBy: options.orderBy,
+        limit: options.limit,
+        where: options.where,
+      },
+      options,
+    )
     const deferred = createDeferred()
     requests.push({ method, options, acquisition, deferred })
     options.onLoadSubsetResult?.(deferred.promise, acquisition, () => {
@@ -47,11 +55,11 @@ export function fakeSubscription(
       onRelease()
     })
   }
-  return {
+  return fakeOrderedLoaderSubscription({
     readOrderedSnapshot: () => [],
     setOrderByIndex: () => {},
     requestLimitedSnapshot: (options: RequestOptions) =>
       request(`limited`, options),
     requestSnapshot: (options: RequestOptions) => request(`snapshot`, options),
-  } as unknown as CollectionSubscription
+  })
 }

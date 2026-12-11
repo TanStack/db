@@ -292,7 +292,7 @@ async function convex_lazy_workJudgment(
   reach: AssertionReach,
 ) {
   reach.beginHistory()
-  const rows = rowsFor(h, false)
+  let rows = rowsFor(h, false)
   const f = lazyFixture(rows, 4, h.descending)
   await withTestCleanup(
     async () => {
@@ -342,9 +342,9 @@ async function convex_lazy_workJudgment(
       )
       reach.reach(`finite-with-unread-tail`)
       const b = f.load({ limit: 6 })
-      await f.remote.pump(
-        (slot) => slot.opts.cursor !== null && slot.opts.endCursor == null,
-      )
+      const heldTail = (slot: (typeof f.remote.slots)[number]) =>
+        slot.opts.cursor !== null && slot.opts.endCursor == null
+      await f.remote.pump(heldTail)
       // Newly held deeper work must not make already applied shallow coverage
       // unavailable. This cut supplies no delayed cancellation premise.
       let shallow = false
@@ -357,6 +357,30 @@ async function convex_lazy_workJudgment(
         expect(shallow, `lazy shallow read blocked by deeper work`).toBe(true),
       )
       reach.reach(`shallow-read-during-growth`)
+      // A remote edit changes a published range while the deeper load still
+      // waits for its held tail. The SDK installs the edit in its caches before
+      // it notifies, and awaitSync reads those caches: the edit must be visible
+      // at once, and the deeper load must stay open until its scope arrives.
+      const edited = h.descending ? rows.at(-1)! : rows[0]!
+      rows = rows.map((row) =>
+        row.id === edited.id ? { ...row, text: `${row.text}:edited` } : row,
+      )
+      f.remote.change(rows)
+      f.remote.installCaches(heldTail)
+      await f.source.utils.awaitSync()
+      oracleAssertion(`lazy-paging-oracle.property.test.ts:325:toBe`, () =>
+        expect(
+          f.source.get(edited.id)?.text,
+          `lazy healthy peer: a published range change waited behind growth`,
+        ).toBe(`${edited.text}:edited`),
+      )
+      oracleAssertion(`lazy-paging-oracle.property.test.ts:331:toBe`, () =>
+        expect(
+          b.settled,
+          `lazy gap-free growth: a deeper load settled before its scope arrived`,
+        ).toBe(false),
+      )
+      reach.reach(`published-change-during-growth`)
       a.release()
       peer.release()
       await f.remote.pump()
@@ -385,6 +409,47 @@ async function convex_lazy_workJudgment(
     },
     () => f.source.cleanup(),
   )
+  // An insert can make a published range split. Until both halves arrive,
+  // the loaded prefix cannot contain that range, so the adapter keeps its
+  // last result: no loaded row disappears and the split is not a failure.
+  const splitRows = rowsFor(h, false).slice(0, 8)
+  const g = lazyFixture(splitRows, 2, h.descending, `recommended`)
+  await withTestCleanup(
+    async () => {
+      const first = g.load({ limit: 2 })
+      await g.remote.pump()
+      await first.complete()
+      const loaded = [...g.source.keys()]
+      const [x, y] = h.descending ? splitRows.slice(-2).reverse() : splitRows
+      const grown = [
+        ...splitRows,
+        { id: `split`, rank: (x!.rank + y!.rank) / 2, text: `split` },
+      ]
+      g.remote.change(grown)
+      g.remote.installCaches()
+      await g.source.utils.awaitSync()
+      oracleAssertion(`lazy-paging-oracle.property.test.ts:433:toEqual`, () =>
+        expect(
+          {
+            missing: loaded.filter((id) => !g.source.has(id)),
+            error: g.source.utils.getSyncError(),
+          },
+          `lazy healthy peer: a split published range lost rows`,
+        ).toEqual({ missing: [], error: undefined }),
+      )
+      reach.reach(`published-split-during-change`)
+      await g.remote.pump()
+      await first.complete()
+      assertLazyCoverage(
+        [...g.source.values()],
+        grown,
+        { limit: 2 },
+        h.descending,
+      )
+      first.release()
+    },
+    () => g.source.cleanup(),
+  )
 }
 
 oracleProperty({
@@ -405,6 +470,8 @@ oracleProperty({
       `finite-with-unread-tail`,
       `gap-free-growth-across-page`,
       `shallow-read-during-growth`,
+      `published-change-during-growth`,
+      `published-split-during-change`,
       `peer-survives-release`,
       `same-object-pending-attempts`,
     ] as const,
@@ -417,6 +484,8 @@ oracleProperty({
           `finite-with-unread-tail`,
           `gap-free-growth-across-page`,
           `shallow-read-during-growth`,
+          `published-change-during-growth`,
+          `published-split-during-change`,
           `peer-survives-release`,
           `same-object-pending-attempts`,
         ] as const,

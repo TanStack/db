@@ -39,10 +39,23 @@
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
+import {
+  createTransaction,
+  getActiveTransaction,
+} from '../../src/transactions.js'
+import { getActivePublicationContext } from '../../src/scheduler.js'
 import { Query, getQueryIR } from '../../src/query/builder/index.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
 import { createDeferred } from '../../src/deferred.js'
-import { LoadSubsetOperationAbortedError } from '../../src/errors.js'
+import {
+  LoadSubsetOperationAbortedError,
+  SetWindowFindOneLimitError,
+  SetWindowReentrancyError,
+  SetWindowRequiresOrderByError,
+} from '../../src/errors.js'
+import { eq, isUndefined, not } from '../../src/query/builder/functions.js'
+import { toArray } from '../../src/query/index.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { oracleProperty } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
@@ -62,6 +75,7 @@ import {
   postgresWindowCount,
 } from './pagination-model-oracle.js'
 import { runNumericWindowHistory } from './pagination-numeric-support.js'
+import { rowsForLoadSubset } from './pagination-fixtures.js'
 import type { Observation } from '../oracle-property.js'
 import type {
   NumericWindowHistory,
@@ -209,20 +223,44 @@ function settlement(operation: unknown) {
   return { receipt, observation, done }
 }
 
-// One second is a diagnostic budget for this controlled fixture, not a product
-// deadline. On expiry the named comparison reports pending and retains its trace;
-// a task-scheduled implementation may complete at any point within that budget.
+// Driver waits read no clock and yield no timer. A driver-controlled answer in
+// these histories settles on the microtask queue, so a bounded microtask loop
+// observes it. The budget is a non-termination guard for this fixture, not a
+// product bound. A production implementation that keeps scheduling microtasks
+// cannot starve the loop, because each turn is itself a queued microtask. Timer
+// adapters are outside these drivers and are recorded as limits.
+const microtaskBudget = 10_000
+async function flushMicrotasks(
+  settled: () => boolean = () => false,
+): Promise<void> {
+  for (let turn = 0; turn < microtaskBudget && !settled(); turn++)
+    await undefined
+}
+
+// Cleanup retires the sync run that a deferred window operation resumes under.
+// A query that never started has no run, so a stalled operation would resume
+// with nothing to retire; starting the idle query gives cleanup a run to end.
+// Started queries close exactly as before.
+async function retireLiveQuery(live: {
+  status: string
+  preload: () => Promise<void>
+  cleanup: () => Promise<void>
+}): Promise<void> {
+  if (live.status === `idle`) await live.preload()
+  await live.cleanup()
+}
+
+// Waiting is not a verdict. A controlled operation that is still pending at its
+// wait is a comparison failure, so a stalled implementation is a kill rather
+// than a timeout that the gap tool cannot count.
 async function waitForSettlement(
   outcome: ReturnType<typeof settlement>,
 ): Promise<void> {
-  if (outcome.done === undefined) return
-  const deadline = createDeferred<void>()
-  const timer = setTimeout(() => deadline.resolve(), 1000)
-  try {
-    await Promise.race([outcome.done, deadline.promise])
-  } finally {
-    clearTimeout(timer)
-  }
+  await flushMicrotasks(() => outcome.observation.value !== `pending`)
+  oracleAssertion(
+    `controlled operation settles within the microtask budget`,
+    () => expect(outcome.observation.value).not.toBe(`pending`),
+  )
 }
 
 function checkSettlement(
@@ -311,7 +349,7 @@ async function runHistory(
     for (const deferred of pending)
       if (error) deferred.reject(error)
       else deferred.resolve()
-    await flushPromises()
+    await flushMicrotasks()
   }
 
   await withHistoryCleanup(
@@ -367,13 +405,13 @@ async function runHistory(
             for (const row of rows)
               sync.write({ type: `insert`, value: { ...row } })
             sync.commit()
-            await flushPromises()
+            await flushMicrotasks()
           }
           expectedWindow = { offset: 6, limit: history.limit + 1 }
           operation = live.utils.setWindow(expectedWindow)
         }
         operationOutcome = settlement(operation)
-        await flushPromises()
+        await flushMicrotasks()
         if (hold) {
           oracleAssertion(`held acquisition premise`, () =>
             expect(pending.length, `held acquisition premise`).toBeGreaterThan(
@@ -430,7 +468,7 @@ async function runHistory(
               offset: field === `offset` ? judgment.value : options.offset!,
               limit: field === `limit` ? judgment.value : options.limit!,
             }
-          await flushPromises()
+          await flushMicrotasks()
           atOracleCheckpoint(
             `rejection preserves window`,
             `${path} next turn`,
@@ -673,12 +711,14 @@ async function runHistory(
       // A partial move detects an invisible mutation of requested bounds; then
       // a source change checks that rejection left the graph usable.
       expectedWindow = { offset: 1, limit: expectedWindow.limit }
-      await live.utils.setWindow({ offset: 1 })
+      const partialMove = settlement(live.utils.setWindow({ offset: 1 }))
+      await waitForSettlement(partialMove)
+      checkSettlement(partialMove)
       rows = rows.map((row) => (row.id === 1 ? { ...row, rank: -20 } : row))
       sync.begin()
       sync.write({ type: `update`, value: { ...rows[0]! } })
       sync.commit()
-      await flushPromises()
+      await flushMicrotasks()
       atOracleCheckpoint(`valid next use`, `${path} source update`, () => {
         oracleAssertion(`runHistory comparison 17`, () =>
           expect(live.utils.getWindow()).toEqual(expectedWindow),
@@ -693,7 +733,7 @@ async function runHistory(
       release,
       unsubscribeHealth,
       unsubscribe,
-      () => live.cleanup(),
+      () => retireLiveQuery(live),
       () => source.cleanup(),
     ],
   )
@@ -940,6 +980,3190 @@ export function registerLimitAdmissionOracle(options: {
       timeout: 30000,
     })
     registerNumericWindowReceivers(options)
+  })
+  registerWindowAdmissionAdjuncts()
+  registerWindowReentrancyAdjunct()
+  registerWindowContextDeferralAdjunct()
+  registerDeferredReplayOwnershipAdjunct()
+}
+
+/**
+ * # Window admission by query shape and synchronous context
+ *
+ * ARCHITECTURE.md, Physical planning and work, gives a findOne its compiled
+ * width (0 or 1), permits offset moves only with its own ordering, and gives
+ * an inner window no authority over its enclosing query's window. Ordered
+ * requests, continuation, and recovery rejects imperative reentry during an
+ * ordered acquisition or graph publication. Atomic window publication keeps
+ * an admitted operation and its public snapshot intact when another call is
+ * rejected. These are existing laws; these adjuncts add receiving histories.
+ *
+ * The model below is a compatibility judgment on authored query shape,
+ * requested bounds and synchronous context. It uses no builder or loader
+ * classifications. A rejected request is the identity transformation on the
+ * same public/demand observations as the sign-law owner above. Accepted
+ * ordered windows use that owner's independent absolute-rank selection.
+ * An unordered findOne is filtered to one candidate so its fixed-window law
+ * does not invent an ordering among several unordered rows.
+ */
+type AdmissionShape =
+  | `ordered-page`
+  | `ordered-find-one`
+  | `unordered-find-one`
+  | `unordered-root`
+  | `inner-from-window`
+  | `inner-join-window`
+type AdmissionPhase = `unstarted` | `ready` | `initial-pending`
+type AdmissionContext = {
+  shape: AdmissionShape
+  compiled: 0 | 1
+  phase: AdmissionPhase
+}
+type AdmissionOptions = { offset?: number; limit?: number }
+type OptionTags = {
+  offset: `omitted` | `zero` | `positive` | `negative`
+  limit: `omitted` | `equal` | `other` | `more` | `negative`
+}
+type WindowAdmissionHistory = {
+  context: AdmissionContext
+  ranks: Array<number>
+  distance: number
+  moves: Array<OptionTags>
+}
+type AdmissionEvent = {
+  type: `load` | `unload` | `abort`
+  options: LoadSubsetOptions
+}
+type AdmissionFault = `admit` | `wrong-error` | `changed-demand`
+type AdmissionErrorClass =
+  | typeof RangeError
+  | typeof SetWindowRequiresOrderByError
+  | typeof SetWindowFindOneLimitError
+  | typeof SetWindowReentrancyError
+
+const admissionContexts: Array<AdmissionContext> = (
+  [
+    `ordered-page`,
+    `ordered-find-one`,
+    `unordered-find-one`,
+    `unordered-root`,
+    `inner-from-window`,
+    `inner-join-window`,
+  ] as const
+).flatMap((shape) =>
+  // An authored limit requires ordering (QueryBuilder.limit; live-query
+  // guide). Only an ordered findOne can therefore compile explicit width0;
+  // the unordered form has its implicit fixed width1.
+  (shape === `ordered-find-one` ? ([0, 1] as const) : ([1] as const)).flatMap(
+    (compiled) =>
+      ([`unstarted`, `ready`] as const).map((phase) => ({
+        shape,
+        compiled,
+        phase,
+      })),
+  ),
+)
+// A zero-width query may need no acquisition. Do not label that synchronous
+// path as an actually held initial load. These three contexts do acquire.
+admissionContexts.push(
+  ...([`ordered-page`, `ordered-find-one`, `unordered-find-one`] as const).map(
+    (shape) => ({
+      shape,
+      compiled: 1 as const,
+      phase: `initial-pending` as const,
+    }),
+  ),
+)
+const admissionOptionTags = fc.record<OptionTags>({
+  offset: fc.constantFrom(`omitted`, `zero`, `positive`, `negative`),
+  limit: fc.constantFrom(`omitted`, `equal`, `other`, `more`, `negative`),
+})
+// The native runner reconstructs fixed/constructed histories and checks that
+// the grammar can take them back. Constant objects require reference identity;
+// primitive context indices plus this structural inverse admit all 17 contexts
+// after cloning or JSON reconstruction without broadening the legal language.
+const admissionContextArbitrary: fc.Arbitrary<AdmissionContext> = fc
+  .constantFrom(...admissionContexts.map((_, index) => index))
+  .map(
+    (index) => ({ ...admissionContexts[index]! }),
+    (value: unknown) => {
+      if (
+        typeof value !== `object` ||
+        value === null ||
+        Reflect.ownKeys(value).length !== 3 ||
+        Reflect.ownKeys(value).some(
+          (key) => key !== `shape` && key !== `compiled` && key !== `phase`,
+        ) ||
+        !(`shape` in value) ||
+        !(`compiled` in value) ||
+        !(`phase` in value)
+      )
+        throw new Error(`not an admission context`)
+      const index = admissionContexts.findIndex(
+        (context) =>
+          context.shape === value.shape &&
+          context.compiled === value.compiled &&
+          context.phase === value.phase,
+      )
+      if (index < 0) throw new Error(`not a legal admission context`)
+      return index
+    },
+  )
+const windowAdmissionArbitrary: fc.Arbitrary<WindowAdmissionHistory> =
+  fc.record(
+    {
+      context: admissionContextArbitrary,
+      ranks: fc.array(fc.integer({ min: -8, max: 8 }), {
+        minLength: 6,
+        maxLength: 8,
+      }),
+      distance: fc.integer({ min: 1, max: 3 }),
+      moves: fc.array(admissionOptionTags, { minLength: 0, maxLength: 4 }),
+    },
+    { noNullPrototype: true },
+  )
+const requiredAdmissionMoves: Array<OptionTags> = [
+  { offset: `omitted`, limit: `omitted` },
+  { offset: `omitted`, limit: `equal` },
+  { offset: `omitted`, limit: `other` },
+  { offset: `omitted`, limit: `more` },
+  { offset: `omitted`, limit: `negative` },
+  { offset: `zero`, limit: `omitted` },
+  { offset: `positive`, limit: `omitted` },
+  { offset: `negative`, limit: `omitted` },
+  { offset: `positive`, limit: `equal` },
+  { offset: `positive`, limit: `more` },
+  { offset: `negative`, limit: `negative` },
+]
+
+function hasOwnAdmissionWindow(shape: AdmissionShape): boolean {
+  return (
+    shape === `ordered-page` ||
+    shape === `ordered-find-one` ||
+    shape === `unordered-find-one`
+  )
+}
+function isFindOneAdmission(shape: AdmissionShape): boolean {
+  return shape === `ordered-find-one` || shape === `unordered-find-one`
+}
+function admissionName(context: AdmissionContext): string {
+  return `${context.shape} compiled ${context.compiled} ${context.phase}`
+}
+function admissionStates(context: AdmissionContext): Array<string> {
+  const name = admissionName(context)
+  return [
+    `${name}: actual context`,
+    `${name}: rejected call preserves public snapshot and demand`,
+    ...(hasOwnAdmissionWindow(context.shape)
+      ? [`${name}: accepted neighboring window`]
+      : []),
+    ...(context.phase === `initial-pending`
+      ? [`${name}: admitted initial load fulfills`]
+      : []),
+    `${name}: later source update`,
+  ]
+}
+function admissionOptions(
+  history: WindowAdmissionHistory,
+  tags: OptionTags,
+): AdmissionOptions {
+  const basis = isFindOneAdmission(history.context.shape)
+    ? history.context.compiled
+    : 2
+  return {
+    ...(tags.offset === `omitted`
+      ? {}
+      : {
+          offset:
+            tags.offset === `zero`
+              ? 0
+              : tags.offset === `positive`
+                ? history.distance
+                : -history.distance,
+        }),
+    ...(tags.limit === `omitted`
+      ? {}
+      : {
+          limit:
+            tags.limit === `equal`
+              ? basis
+              : tags.limit === `other`
+                ? basis === 0
+                  ? 1
+                  : 0
+                : tags.limit === `more`
+                  ? basis + history.distance
+                  : -history.distance,
+        }),
+  }
+}
+
+// Each violated compatibility constraint contributes its documented error.
+// A singly invalid input has exactly one possible error class. Compound
+// invalid inputs accept any applicable documented class; this oracle does
+// not invent an error-precedence law for them.
+function admissionErrors(
+  context: AdmissionContext,
+  options: AdmissionOptions,
+  reentered = false,
+): Array<AdmissionErrorClass> {
+  if (reentered) return [SetWindowReentrancyError]
+  const errors: Array<AdmissionErrorClass> = []
+  if (!hasOwnAdmissionWindow(context.shape))
+    errors.push(SetWindowRequiresOrderByError)
+  if (
+    context.shape === `unordered-find-one` &&
+    options.offset !== undefined &&
+    options.offset !== 0
+  )
+    errors.push(SetWindowRequiresOrderByError)
+  if (
+    isFindOneAdmission(context.shape) &&
+    options.limit !== undefined &&
+    options.limit !== context.compiled
+  )
+    errors.push(SetWindowFindOneLimitError)
+  // OFFSET follows the same PostgreSQL count admission as LIMIT
+  // (numericWindowExpectation in the pagination model).
+  if (
+    (options.limit !== undefined && !admitted(options.limit)) ||
+    (options.offset !== undefined && !admitted(options.offset))
+  )
+    errors.push(RangeError)
+  return errors
+}
+function demandObservations(events: ReadonlyArray<AdmissionEvent>) {
+  // Copy scalar request fields now: an AbortSignal can change later, and a
+  // retained reference would otherwise erase an illegal abort at admission.
+  return events.map(({ type, options }) => ({
+    type,
+    limit: options.limit,
+    offset: options.offset,
+    refetch: options.refetch === true,
+    cursor: options.cursor !== undefined,
+    aborted: options.signal?.aborted === true,
+  }))
+}
+function checkWindowAdmission<TState extends { demand: Array<unknown> }>(
+  errors: ReadonlyArray<AdmissionErrorClass>,
+  outcome: ReturnType<typeof attempt>,
+  before: TState,
+  after: TState,
+  fault?: AdmissionFault,
+): void {
+  // Checker controls corrupt a recorded answer only. They do not change the
+  // production driver, query shape, boundary or expected compatibility law.
+  const actualOutcome =
+    fault === `admit`
+      ? { threw: false as const, result: true as const }
+      : fault === `wrong-error`
+        ? { threw: true as const, error: new Error(`wrong admission error`) }
+        : outcome
+  const actualAfter =
+    fault === `changed-demand`
+      ? { ...after, demand: [...after.demand, { type: `spurious load` }] }
+      : after
+  oracleAssertion(`window admission outcome`, () => {
+    expect(actualOutcome.threw).toBe(errors.length > 0)
+    if (actualOutcome.threw)
+      expect(
+        errors.some((ErrorClass) => actualOutcome.error instanceof ErrorClass),
+      ).toBe(true)
+  })
+  if (errors.length > 0)
+    oracleAssertion(`rejected window is identity`, () =>
+      expect(actualAfter).toEqual(before),
+    )
+}
+
+async function judgeWindowAdmissionHistory(
+  history: WindowAdmissionHistory,
+  reached: (state: string) => void,
+  fault?: AdmissionFault,
+): Promise<void> {
+  const { context } = history
+  let rows = history.ranks.map((rank, index) => ({ id: index + 1, rank }))
+  const events: Array<AdmissionEvent> = []
+  const pending: Array<ReturnType<typeof createDeferred<void>>> = []
+  let hold = context.phase === `initial-pending`
+  let sync!: Parameters<SyncConfig<Row>[`sync`]>[0]
+  const source = createCollection<Row>({
+    getKey: (row) => row.id,
+    syncMode: `on-demand`,
+    autoIndex: `off`,
+    startSync: true,
+    sync: {
+      sync: (operations) => {
+        sync = operations
+        operations.begin()
+        for (const row of rows)
+          operations.write({ type: `insert`, value: { ...row } })
+        operations.commit()
+        operations.markReady()
+        return {
+          loadSubset: (options) => {
+            events.push({ type: `load`, options })
+            options.signal?.addEventListener(
+              `abort`,
+              () => events.push({ type: `abort`, options }),
+              { once: true },
+            )
+            if (!hold) return true
+            const deferred = createDeferred<void>()
+            pending.push(deferred)
+            return deferred.promise
+          },
+          unloadSubset: (options) => {
+            events.push({ type: `unload`, options })
+          },
+        }
+      },
+    },
+  })
+  const base = new Query().from({ row: source })
+  const ordered = base
+    .orderBy(({ row }) => row.rank)
+    .orderBy(({ row }) => row.id)
+  const page = ordered.limit(2).select(({ row }) => ({
+    id: row.id,
+    rank: row.rank,
+  }))
+  const inner = ordered.limit(3).select(({ row }) => ({
+    id: row.id,
+    rank: row.rank,
+  }))
+  const authored = (() => {
+    switch (context.shape) {
+      case `ordered-page`:
+        return page
+      case `ordered-find-one`:
+        return (context.compiled === 0 ? ordered.limit(0) : ordered)
+          .select(({ row }) => ({ id: row.id, rank: row.rank }))
+          .findOne() as unknown as typeof page
+      case `unordered-find-one`: {
+        const singleton = base.where(({ row }) => eq(row.id, 1))
+        return (context.compiled === 0 ? singleton.limit(0) : singleton)
+          .select(({ row }) => ({ id: row.id, rank: row.rank }))
+          .findOne() as unknown as typeof page
+      }
+      case `unordered-root`:
+        return base.select(({ row }) => ({ id: row.id, rank: row.rank }))
+      case `inner-from-window`:
+        return new Query().from({ inner }).select(({ inner: row }) => ({
+          id: row.id,
+          rank: row.rank,
+        })) as unknown as typeof page
+      case `inner-join-window`:
+        return base
+          .join({ inner }, ({ row, inner: bounded }) => eq(row.id, bounded.id))
+          .select(({ row }) => ({
+            id: row.id,
+            rank: row.rank,
+          })) as unknown as typeof page
+    }
+  })()
+  // The shared driver erases only type-level singleton/context differences:
+  // every selected public row is exactly {id, rank}. The independent model
+  // retains the authored shape and compiled width above.
+  const live = createLiveQueryCollection({ query: authored })
+  const authoredBounds = () => {
+    const ir = getQueryIR(authored)
+    return {
+      offset: ir.offset,
+      limit: ir.limit,
+      singleResult: ir.singleResult,
+      orderTerms: ir.orderBy?.length ?? 0,
+    }
+  }
+  const publications: Array<Array<Row>> = []
+  let unsubscribe = () => {}
+  let outer = settlement(true)
+  let chosen: Window | undefined = hasOwnAdmissionWindow(context.shape)
+    ? {
+        offset: 0,
+        limit: isFindOneAdmission(context.shape) ? context.compiled : 2,
+      }
+    : undefined
+  const publicRows = () =>
+    Array.from(live.values(), ({ id, rank }) => ({ id, rank }))
+  const observe = () => ({
+    rows: publicRows(),
+    // A window read may throw; the observation keeps that outcome as data.
+    window: attempt(() => live.utils.getWindow()),
+    status: live.status,
+    error: live.utils.lastSubsetError,
+    authored: authoredBounds(),
+    demand: demandObservations(events),
+    publications: publications.map((batch) => batch.map((row) => ({ ...row }))),
+    outer: { ...outer.observation },
+  })
+  const expectedRows = () => {
+    if (context.shape === `unordered-find-one`)
+      return context.compiled === 0 ? [] : [{ ...rows[0]! }]
+    if (chosen) return selected(rows, chosen)
+    // The public join API defaults to LEFT (live-queries.md, Joins). The
+    // subquery has unique keys and we select only the left row, so matched
+    // and unmatched left rows each contribute once; its inner window does
+    // not filter this enclosing query. A FROM subquery does select its rows.
+    if (
+      context.shape === `unordered-root` ||
+      context.shape === `inner-join-window`
+    )
+      return rows
+    return selected(rows, { offset: 0, limit: 3 })
+  }
+  const checkRows = () => {
+    const actual = publicRows()
+    const expected = expectedRows()
+    oracleAssertion(`admitted query rows`, () =>
+      expect(chosen ? actual : [...actual].sort((a, b) => a.id - b.id)).toEqual(
+        chosen ? expected : [...expected].sort((a, b) => a.id - b.id),
+      ),
+    )
+    // An unordered root has no window, so its model answer is undefined. A
+    // read that throws is an observed wrong answer, not a crash of the driver.
+    const window = attempt(() => live.utils.getWindow())
+    oracleAssertion(`admitted query window`, () =>
+      expect(window).toEqual({ threw: false, result: chosen }),
+    )
+  }
+  const release = async () => {
+    hold = false
+    for (const deferred of pending) deferred.resolve()
+    await flushMicrotasks()
+  }
+  let faultUsed = false
+  await withHistoryCleanup(
+    async () => {
+      if (context.phase !== `unstarted`) {
+        const subscription = live.subscribeChanges(() => {
+          publications.push(publicRows())
+        })
+        unsubscribe = () => subscription.unsubscribe()
+        outer = settlement(live.preload())
+        if (!hold) await waitForSettlement(outer)
+        await flushMicrotasks()
+      }
+      oracleAssertion(`actual admission context`, () => {
+        expect(live.status).toBe(
+          context.phase === `unstarted`
+            ? `idle`
+            : context.phase === `ready`
+              ? `ready`
+              : `loading`,
+        )
+        if (hold) {
+          expect(pending.length).toBeGreaterThan(0)
+          expect(outer.observation.value).toBe(`pending`)
+        } else checkSettlement(outer)
+      })
+      reached(`${admissionName(context)}: actual context`)
+      const moves = [...requiredAdmissionMoves, ...history.moves].map((tags) =>
+        admissionOptions(history, tags),
+      )
+      const rejected = moves.filter(
+        (options) => admissionErrors(context, options).length > 0,
+      )
+      const accepted = moves.filter(
+        (options) => admissionErrors(context, options).length === 0,
+      )
+      // Rejections happen first, while the declared initial operation is
+      // still held. Legal neighbors run only after that operation settles.
+      for (const options of rejected) {
+        const callerOwned = { ...options }
+        const before = observe()
+        const outcome = attempt(() => live.utils.setWindow(options))
+        const after = observe()
+        checkWindowAdmission(
+          admissionErrors(context, options),
+          outcome,
+          before,
+          after,
+          !faultUsed ? fault : undefined,
+        )
+        faultUsed = true
+        oracleAssertion(`rejection preserves caller options`, () =>
+          expect(options).toEqual(callerOwned),
+        )
+        await flushMicrotasks()
+        oracleAssertion(`rejection preserves next turn`, () =>
+          expect(observe()).toEqual(before),
+        )
+      }
+      reached(
+        `${admissionName(context)}: rejected call preserves public snapshot and demand`,
+      )
+      await release()
+      if (context.phase === `unstarted`) outer = settlement(live.preload())
+      await waitForSettlement(outer)
+      checkSettlement(outer)
+      checkRows()
+      if (context.phase === `initial-pending`)
+        reached(`${admissionName(context)}: admitted initial load fulfills`)
+      for (const options of accepted) {
+        const before = observe()
+        const outcome = attempt(() => live.utils.setWindow(options))
+        checkWindowAdmission([], outcome, before, observe())
+        if (outcome.threw) return
+        chosen = {
+          offset: options.offset ?? chosen!.offset,
+          limit: options.limit ?? chosen!.limit,
+        }
+        const candidate = settlement(outcome.result)
+        await waitForSettlement(candidate)
+        checkSettlement(candidate)
+        checkRows()
+      }
+      if (accepted.length > 0)
+        reached(`${admissionName(context)}: accepted neighboring window`)
+      // An omitted-limit move exposes corruption of private requested bounds;
+      // the subsequent source update proves rejected admission left it usable.
+      if (chosen) {
+        const offset =
+          context.shape === `unordered-find-one` ? 0 : history.distance
+        const partialMove = settlement(live.utils.setWindow({ offset }))
+        await waitForSettlement(partialMove)
+        checkSettlement(partialMove)
+        chosen = { ...chosen, offset }
+      }
+      rows = rows.map((row) =>
+        row.id === 1 ? { ...row, rank: -20 - history.distance } : row,
+      )
+      sync.begin()
+      sync.write({ type: `update`, value: { ...rows[0]! } })
+      await sync.commit()
+      await flushMicrotasks()
+      checkRows()
+      reached(`${admissionName(context)}: later source update`)
+    },
+    () => [
+      release,
+      unsubscribe,
+      () => retireLiveQuery(live),
+      () => source.cleanup(),
+    ],
+  )
+}
+
+function registerWindowAdmissionAdjuncts(): void {
+  const property = `pagination.window-shape-admission`
+  const constructions = admissionContexts.map((context) => ({
+    name: admissionName(context),
+    enters: admissionStates(context),
+    build: (history: WindowAdmissionHistory): WindowAdmissionHistory => ({
+      ...history,
+      context: { ...context },
+    }),
+  }))
+  const states = constructions.flatMap(({ enters }) => enters)
+  const calibrationContext = admissionContexts.find(
+    (context) =>
+      context.shape === `ordered-find-one` &&
+      context.compiled === 1 &&
+      context.phase === `ready`,
+  )!
+  oracleProperty({
+    id: property,
+    law: {
+      statement: `Window admission respects a query's own ordering and compiled singleton width; rejection changes neither its public snapshot, demand nor an admitted initial operation.`,
+      authority: `ARCHITECTURE.md: Physical planning and work; Ordered requests, continuation, and recovery; Atomic window publication.`,
+      limits: `Core Collection entry points with one numeric source, ordered findOne compiled0/1 and unordered findOne compiled1, an ordinary ordered/unordered root and from/join-only inner windows. Before start, ready and three actually held initial paths; no provider server, framework timing, source replay or error-precedence claim for compound invalid inputs.`,
+    },
+    owns: [
+      'src/query/live/collection-config-builder.ts',
+      'src/query/live-query-collection.ts',
+      'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
+      'src/collection/sync.ts',
+    ],
+    histories: {
+      arbitrary: windowAdmissionArbitrary,
+      runs: 20,
+      fixedSeeds: [20261130],
+      states,
+      constructed: constructions,
+      bases: 3,
+      fixed: [
+        {
+          name: `zero-width ordered findOne keeps its compiled width`,
+          history: {
+            context: { shape: `ordered-find-one`, compiled: 0, phase: `ready` },
+            ranks: [0, 1, 2, 3, 4, 5],
+            distance: 1,
+            moves: [],
+          },
+        },
+        {
+          name: `unordered findOne keeps its fixed window before start`,
+          history: {
+            context: {
+              shape: `unordered-find-one`,
+              compiled: 1,
+              phase: `unstarted`,
+            },
+            ranks: [5, 4, 3, 2, 1, 0],
+            distance: 2,
+            moves: [],
+          },
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan: { history: WindowAdmissionHistory }, observe) =>
+      recordAssertionJudgment(property, plan, observe, () =>
+        judgeWindowAdmissionHistory(plan.history, (state) =>
+          observe(`reach`, state),
+        ),
+      ),
+    check: (plan, observations, verdict) => {
+      if (verdict.kind === `violation`) return verdict
+      const missing = admissionStates(plan.history.context).find(
+        (state) =>
+          !observations.some(
+            ({ checkpoint, value }) =>
+              checkpoint === `reach` && value === state,
+          ),
+      )
+      return missing
+        ? {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: `actual window admission context`,
+            difference: `Missing ${missing}`,
+          }
+        : verdict
+    },
+    calibrations: [
+      ...constructions.flatMap(({ name, enters }) =>
+        enters.map((state) => ({
+          name: `rejects missing ${state}`,
+          history: { constructed: name },
+          law: `constructed reach`,
+          corrupt: (observations: ReadonlyArray<Observation>) =>
+            observations.filter(
+              ({ checkpoint, value }) =>
+                checkpoint !== `reach` || value !== state,
+            ),
+        })),
+      ),
+      ...([`admit`, `wrong-error`, `changed-demand`] as const).map((fault) => ({
+        name: `rejects ${fault} at the shared admission judgment`,
+        history: { constructed: admissionName(calibrationContext) },
+        law: property,
+        driver: (
+          plan: { history: WindowAdmissionHistory },
+          observe: (checkpoint: string, value: unknown) => void,
+        ) =>
+          recordAssertionJudgment(property, plan, observe, () =>
+            judgeWindowAdmissionHistory(
+              plan.history,
+              (state) => observe(`reach`, state),
+              fault,
+            ),
+          ),
+      })),
+    ],
+    timeout: 60_000,
+  })
+}
+
+// Native reentry is another input to the same compatibility/identity judgment.
+// Its histories reach a source callback or public graph publication; neither a
+// graph method nor a loader method is replaced to manufacture the boundary.
+type ReentryBoundary =
+  | `startup-first-request`
+  | `startup-refinement-after-promise`
+  | `move-request-after-write`
+  | `public-change-callback`
+type ReentryRow = Row & { revision: number }
+type ReentryHistory = {
+  boundary: ReentryBoundary
+  ranks: Array<number>
+  width: 1 | 2
+  distance: number
+}
+const reentryBoundaries = [
+  `startup-first-request`,
+  `startup-refinement-after-promise`,
+  `move-request-after-write`,
+  `public-change-callback`,
+] as const
+const reentryArbitrary: fc.Arbitrary<ReentryHistory> = fc.record(
+  {
+    boundary: fc.constantFrom(...reentryBoundaries),
+    ranks: fc.array(fc.integer({ min: -8, max: 8 }), {
+      minLength: 6,
+      maxLength: 8,
+    }),
+    width: fc.constantFrom(1 as const, 2 as const),
+    distance: fc.integer({ min: 1, max: 2 }),
+  },
+  { noNullPrototype: true },
+)
+function reentryStates(boundary: ReentryBoundary): Array<string> {
+  return [
+    `${boundary}: actual synchronous context`,
+    `${boundary}: rejected nested call preserves public snapshot and demand`,
+    `${boundary}: admitted outer operation fulfills`,
+    `${boundary}: later legal move`,
+  ]
+}
+
+async function judgeWindowReentryHistory(
+  history: ReentryHistory,
+  reached: (state: string) => void,
+  fault?: AdmissionFault,
+): Promise<void> {
+  const sentinelId = history.ranks.length + 1
+  // A distinct final order value cannot be fetched by the initial boundary
+  // tie, even when every generated rank ties. The larger move includes it,
+  // so this construction actually enters a new provider callback.
+  let truth: Array<ReentryRow> = [
+    ...history.ranks.map((rank, index) => ({
+      id: index + 1,
+      rank,
+      revision: 0,
+    })),
+    {
+      id: sentinelId,
+      rank: Math.max(...history.ranks) + 1,
+      revision: 0,
+    },
+  ]
+  const installed = new Map<number, ReentryRow>()
+  const events: Array<AdmissionEvent> = []
+  const publications: Array<Array<ReentryRow>> = []
+  const firstAnswer = createDeferred<void>()
+  let firstAnswerReleased = false
+  let requests = 0
+  let insideRequest = false
+  let insideExplicitMove = false
+  let insideSourceWrite = false
+  let armed = history.boundary.startsWith(`startup`)
+  let sync!: Parameters<SyncConfig<ReentryRow>[`sync`]>[0]
+  let outer = settlement(true)
+  const source = createCollection<ReentryRow>({
+    getKey: (row) => row.id,
+    syncMode: `on-demand`,
+    autoIndex: `eager`,
+    defaultIndexType: BTreeIndex,
+    startSync: true,
+    sync: {
+      sync: (operations) => {
+        sync = operations
+        operations.markReady()
+        return {
+          loadSubset: (options) => {
+            requests++
+            events.push({ type: `load`, options })
+            options.signal?.addEventListener(
+              `abort`,
+              () => events.push({ type: `abort`, options }),
+              { once: true },
+            )
+            insideRequest = true
+            try {
+              if (
+                armed &&
+                ((history.boundary === `startup-first-request` &&
+                  requests === 1) ||
+                  (history.boundary === `startup-refinement-after-promise` &&
+                    requests === 2))
+              )
+                recordNestedAttempt()
+              // This is the existing provider fixture's actual request
+              // interpretation, over the provider's independently sorted truth.
+              const requested = rowsForLoadSubset(
+                [...truth].sort((a, b) => a.rank - b.rank || a.id - b.id),
+                options,
+              )
+              operations.begin()
+              for (const row of requested) {
+                const previous = installed.get(row.id)
+                if (
+                  previous?.rank === row.rank &&
+                  previous.revision === row.revision
+                )
+                  continue
+                operations.write({
+                  type: previous ? `update` : `insert`,
+                  value: { ...row },
+                })
+                installed.set(row.id, { ...row })
+              }
+              const receipt = operations.commit(options.signal)
+              if (armed && history.boundary === `move-request-after-write`)
+                recordNestedAttempt()
+              if (
+                history.boundary === `startup-refinement-after-promise` &&
+                requests === 1
+              )
+                return receipt === true
+                  ? firstAnswer.promise
+                  : Promise.resolve(receipt).then(() => firstAnswer.promise)
+              return receipt
+            } finally {
+              insideRequest = false
+            }
+          },
+          unloadSubset: (options) => {
+            events.push({ type: `unload`, options })
+          },
+        }
+      },
+    },
+  })
+  const authored = new Query()
+    .from({ row: source })
+    .orderBy(({ row }) => row.rank)
+    .orderBy(({ row }) => row.id)
+    .limit(history.width)
+  const live = createLiveQueryCollection({ query: authored })
+  const publicRows = () =>
+    Array.from(live.values(), ({ id, rank, revision }) => ({
+      id,
+      rank,
+      revision,
+    }))
+  const observe = () => {
+    const ir = getQueryIR(authored)
+    return {
+      rows: publicRows(),
+      window: live.utils.getWindow(),
+      status: live.status,
+      error: live.utils.lastSubsetError,
+      authored: {
+        offset: ir.offset,
+        limit: ir.limit,
+        singleResult: ir.singleResult,
+      },
+      demand: demandObservations(events),
+      publications: publications.map((batch) =>
+        batch.map((row) => ({ ...row })),
+      ),
+      outer: { ...outer.observation },
+    }
+  }
+  type NestedRecord = {
+    request: number
+    insideRequest: boolean
+    insideExplicitMove: boolean
+    insideSourceWrite: boolean
+    firstAnswerReleased: boolean
+    before: ReturnType<typeof observe>
+    outcome: ReturnType<typeof attempt>
+    after: ReturnType<typeof observe>
+    options: AdmissionOptions
+    optionsAfter: AdmissionOptions
+  }
+  const nested: Array<NestedRecord> = []
+  function recordNestedAttempt(): void {
+    // A hostile missing guard must not turn a single attempt into recursion.
+    // This recorder owns only its one authored nested call, not core reentry.
+    armed = false
+    const options = { offset: history.distance, limit: history.width + 1 }
+    const context = {
+      request: requests,
+      insideRequest,
+      insideExplicitMove,
+      insideSourceWrite,
+      firstAnswerReleased,
+    }
+    const before = observe()
+    const outcome = attempt(() => live.utils.setWindow(options))
+    nested.push({
+      ...context,
+      before,
+      outcome,
+      after: observe(),
+      options: { offset: history.distance, limit: history.width + 1 },
+      optionsAfter: { ...options },
+    })
+  }
+  function checkNestedAdmission(): void {
+    oracleAssertion(`actual native reentry context`, () => {
+      expect(nested).toHaveLength(1)
+      const record = nested[0]!
+      if (history.boundary === `public-change-callback`) {
+        expect(record.insideSourceWrite).toBe(true)
+        expect(record.insideRequest).toBe(false)
+        expect(record.insideExplicitMove).toBe(false)
+      } else {
+        expect(record.insideRequest).toBe(true)
+        if (history.boundary === `startup-first-request`)
+          expect(record.request).toBe(1)
+        if (history.boundary === `startup-refinement-after-promise`) {
+          expect(record.request).toBe(2)
+          expect(record.firstAnswerReleased).toBe(true)
+        }
+        if (history.boundary === `move-request-after-write`)
+          expect(record.insideExplicitMove).toBe(true)
+      }
+    })
+    reached(`${history.boundary}: actual synchronous context`)
+    const record = nested[0]!
+    checkWindowAdmission(
+      admissionErrors(
+        { shape: `ordered-page`, compiled: 1, phase: `ready` },
+        record.options,
+        true,
+      ),
+      record.outcome,
+      record.before,
+      record.after,
+      fault,
+    )
+    oracleAssertion(`nested admission preserves caller options`, () =>
+      expect(record.optionsAfter).toEqual(record.options),
+    )
+    reached(
+      `${history.boundary}: rejected nested call preserves public snapshot and demand`,
+    )
+  }
+  let unsubscribe = () => {}
+  const release = async () => {
+    firstAnswerReleased = true
+    firstAnswer.resolve()
+    await flushMicrotasks()
+  }
+  let chosen: Window = { offset: 0, limit: history.width }
+  await withHistoryCleanup(
+    async () => {
+      const subscription = live.subscribeChanges(() => {
+        publications.push(publicRows())
+        if (armed && history.boundary === `public-change-callback`)
+          recordNestedAttempt()
+      })
+      unsubscribe = () => subscription.unsubscribe()
+      outer = settlement(live.preload())
+      if (history.boundary === `startup-refinement-after-promise`) {
+        await flushMicrotasks()
+        oracleAssertion(`actual earlier transport held`, () => {
+          expect(requests).toBe(1)
+          expect(outer.observation.value).toBe(`pending`)
+          expect(nested).toHaveLength(0)
+        })
+        await release()
+      }
+      if (history.boundary.startsWith(`startup`)) checkNestedAdmission()
+      await waitForSettlement(outer)
+      checkSettlement(outer)
+      if (history.boundary === `move-request-after-write`) {
+        oracleAssertion(`larger move still needs its final source row`, () =>
+          expect(installed.has(sentinelId)).toBe(false),
+        )
+        armed = true
+        insideExplicitMove = true
+        try {
+          chosen = { offset: 0, limit: truth.length }
+          outer = settlement(live.utils.setWindow(chosen))
+        } finally {
+          insideExplicitMove = false
+        }
+      } else if (history.boundary === `public-change-callback`) {
+        armed = true
+        insideSourceWrite = true
+        try {
+          const movedId = selected(truth, { offset: 0, limit: 1 })[0]!.id
+          const moved = truth.find((row) => row.id === movedId)!
+          // A projected value change preserves ordering. Moving a rank could
+          // instead start an asynchronous prefix repair, whose publication is
+          // legitimately later than this source commit's synchronous stack.
+          const replacement = { ...moved, revision: moved.revision + 1 }
+          truth = truth.map((row) => (row.id === moved.id ? replacement : row))
+          installed.set(moved.id, replacement)
+          sync.begin()
+          sync.write({ type: `update`, value: { ...replacement } })
+          outer = settlement(sync.commit())
+        } finally {
+          insideSourceWrite = false
+        }
+      }
+      await flushMicrotasks()
+      if (!history.boundary.startsWith(`startup`)) checkNestedAdmission()
+      await waitForSettlement(outer)
+      checkSettlement(outer)
+      oracleAssertion(`outer operation after rejected reentry`, () => {
+        expect(publicRows()).toEqual(selected(truth, chosen))
+        expect(live.utils.getWindow()).toEqual(chosen)
+      })
+      reached(`${history.boundary}: admitted outer operation fulfills`)
+      chosen = { offset: history.distance, limit: history.width + 1 }
+      const legal = settlement(live.utils.setWindow(chosen))
+      await waitForSettlement(legal)
+      checkSettlement(legal)
+      oracleAssertion(`legal move after rejected reentry`, () => {
+        expect(publicRows()).toEqual(selected(truth, chosen))
+        expect(live.utils.getWindow()).toEqual(chosen)
+      })
+      reached(`${history.boundary}: later legal move`)
+    },
+    () => [
+      release,
+      unsubscribe,
+      () => retireLiveQuery(live),
+      () => source.cleanup(),
+    ],
+  )
+}
+
+function registerWindowReentrancyAdjunct(): void {
+  const property = `pagination.window-reentrancy-admission`
+  const constructions = reentryBoundaries.map((boundary) => ({
+    name: boundary,
+    enters: reentryStates(boundary),
+    build: (history: ReentryHistory): ReentryHistory => ({
+      ...history,
+      boundary,
+    }),
+  }))
+  oracleProperty({
+    id: property,
+    law: {
+      statement: `Imperative window reentry during synchronous ordered acquisition or graph publication rejects without changing the window, demand or admitted outer operation.`,
+      authority: `ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
+      limits: `One real indexed numeric source with generated ties and one distinct final row, startup acquisition1, refinement acquisition2 after a held Promise, an explicit move's source callback after its write, and a public graph callback from a projected non-ordering update. No substituted graph/loader method, framework scheduling, provider server, replay or cleanup product.`,
+    },
+    owns: [
+      'src/query/live/collection-config-builder.ts',
+      'src/query/live/collection-subscriber.ts',
+      'src/query/live/ordered-source-loader.ts',
+      'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
+    ],
+    histories: {
+      arbitrary: reentryArbitrary,
+      runs: 20,
+      fixedSeeds: [20261130],
+      states: constructions.flatMap(({ enters }) => enters),
+      constructed: constructions,
+      bases: 3,
+      fixed: [
+        {
+          name: `refinement after an earlier Promise rejects nested admission`,
+          history: {
+            boundary: `startup-refinement-after-promise`,
+            ranks: [0, 1, 2, 3, 4, 5],
+            width: 1,
+            distance: 1,
+          },
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan: { history: ReentryHistory }, observe) =>
+      recordAssertionJudgment(property, plan, observe, () =>
+        judgeWindowReentryHistory(plan.history, (state) =>
+          observe(`reach`, state),
+        ),
+      ),
+    check: (plan, observations, verdict) => {
+      if (verdict.kind === `violation`) return verdict
+      const missing = reentryStates(plan.history.boundary).find(
+        (state) =>
+          !observations.some(
+            ({ checkpoint, value }) =>
+              checkpoint === `reach` && value === state,
+          ),
+      )
+      return missing
+        ? {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: `actual native window reentry`,
+            difference: `Missing ${missing}`,
+          }
+        : verdict
+    },
+    calibrations: [
+      ...constructions.flatMap(({ name, enters }) =>
+        enters.map((state) => ({
+          name: `rejects missing ${state}`,
+          history: { constructed: name },
+          law: `constructed reach`,
+          corrupt: (observations: ReadonlyArray<Observation>) =>
+            observations.filter(
+              ({ checkpoint, value }) =>
+                checkpoint !== `reach` || value !== state,
+            ),
+        })),
+      ),
+      ...([`admit`, `wrong-error`, `changed-demand`] as const).map((fault) => ({
+        name: `rejects ${fault} at the shared nested admission judgment`,
+        history: { constructed: `public-change-callback` },
+        law: property,
+        driver: (
+          plan: { history: ReentryHistory },
+          observe: (checkpoint: string, value: unknown) => void,
+        ) =>
+          recordAssertionJudgment(property, plan, observe, () =>
+            judgeWindowReentryHistory(
+              plan.history,
+              (state) => observe(`reach`, state),
+              fault,
+            ),
+          ),
+      })),
+    ],
+    timeout: 60_000,
+  })
+}
+
+/**
+ * # Window operations admitted from a different scheduling context
+ *
+ * Atomic window publication owes the chosen full window at fulfillment, not
+ * merely at a later graph drain. Partial calls inherit active requested bounds.
+ * Cleanup rejects a still-pending operation; an already completed operation is
+ * not canceled retroactively. These histories reuse selected(), the sign-law
+ * owner's independent full-sort window, and its settlement/checkpoint adapter.
+ * They add actual foreign Collection callbacks and actual transaction scopes.
+ * No scheduler, graph, Subscription or provider method is replaced.
+ */
+const windowContextKinds = [
+  `foreign-partial-ready`,
+  `foreign-partial-held`,
+  `foreign-cleanup-ready`,
+  `foreign-cleanup-held`,
+  `transaction-ready`,
+  `transaction-held`,
+  `foreign-projection-failure`,
+  `unstarted-foreign`,
+] as const
+
+type WindowContextHistory = {
+  kind: (typeof windowContextKinds)[number]
+  indexed: boolean
+  base: number
+  step: number
+  width: number
+  distance: number
+}
+const windowContextArbitrary = fc.record<WindowContextHistory>(
+  {
+    kind: fc.constantFrom(...windowContextKinds),
+    indexed: fc.boolean(),
+    base: fc.integer({ min: -20, max: 20 }),
+    step: fc.integer({ min: 1, max: 4 }),
+    width: fc.integer({ min: 1, max: 2 }),
+    distance: fc.integer({ min: 1, max: 2 }),
+  },
+  { noNullPrototype: true },
+)
+function windowContextStates(
+  history: Pick<WindowContextHistory, `kind` | `indexed`>,
+) {
+  const route = `${history.kind} ${history.indexed ? `indexed` : `unindexed`}`
+  return [
+    `${route}: actual native entry`,
+    `${route}: operation outcome and public window`,
+    `${route}: legal next use`,
+    ...(history.kind === `foreign-projection-failure`
+      ? [`${route}: failed operation resource checkpoint before cleanup`]
+      : []),
+  ]
+}
+
+type ContextOutcome = ReturnType<typeof settlement> & {
+  options: AdmissionOptions
+  returned: `true` | `promise` | `throw` | `invalid`
+  invalidAnswer?: { type: string; value: unknown }
+  snapshot?: { rows: Array<Row>; window: Window | undefined; status: string }
+}
+
+// The public return channel is an observation. Admit unknown runtime answers
+// before using their Promise protocol, so an invalid return cannot become a
+// recorder TypeError mislabeled as a synchronous throw from setWindow.
+function observeContextWindowAnswer(
+  outcome: ContextOutcome,
+  answer: unknown,
+  fulfilled: () => void,
+  rejected: (error: unknown) => void,
+): void {
+  if (answer === true) {
+    outcome.returned = `true`
+    fulfilled()
+  } else if (
+    answer !== null &&
+    (typeof answer === `object` || typeof answer === `function`) &&
+    `then` in answer &&
+    typeof answer.then === `function`
+  ) {
+    outcome.returned = `promise`
+    outcome.done = Promise.resolve(answer as PromiseLike<void>).then(
+      fulfilled,
+      rejected,
+    )
+  } else {
+    outcome.returned = `invalid`
+    outcome.invalidAnswer = { type: typeof answer, value: answer }
+    // A cleanup sentinel, not a public rejected Promise: there is no returned
+    // operation to await. The public-return comparison rejects this channel.
+    outcome.observation.value = `rejected`
+  }
+}
+
+function checkContextPublicReturnTypes(
+  calls: ReadonlyArray<ContextOutcome>,
+  corrupt = false,
+): void {
+  for (const [index, captured] of calls.entries()) {
+    // Corrupt only this observation. The real returned Promise is already
+    // observed, and cleanup still owns it if this calibration rejects early.
+    const actual =
+      corrupt && index === 0
+        ? {
+            ...captured,
+            returned: `invalid` as const,
+            invalidAnswer: { type: `undefined`, value: undefined },
+          }
+        : captured
+    oracleAssertion(`window public return type`, () => {
+      expect(
+        actual,
+        `setWindow must return true or a thenable, or itself throw`,
+      ).not.toMatchObject({ returned: `invalid` })
+    })
+  }
+}
+
+async function judgeWindowContextHistory(
+  history: WindowContextHistory,
+  reached: (state: string) => void,
+  observe: (checkpoint: string, value: unknown) => void,
+  fault?:
+    | `stale-fulfillment`
+    | `wrong-projection-error`
+    | `outstanding-operation`
+    | `invalid-public-return`,
+): Promise<void> {
+  // Strict ranks make a newly wider native ordinary acquisition necessary;
+  // tie overfetch cannot accidentally satisfy the held-participant premise.
+  const truth = Array.from({ length: 8 }, (_, index) => ({
+    id: index + 1,
+    rank: history.base + index * history.step,
+  }))
+  const initial: Window = { offset: 0, limit: history.width }
+  const bWindow: Window = {
+    offset: history.distance,
+    limit: history.width + 1,
+  }
+  const cWindow: Window = { ...bWindow, limit: history.width + 2 }
+  const held = history.kind.endsWith(`-held`)
+  const projectionCase = history.kind === `foreign-projection-failure`
+  const unstarted = history.kind === `unstarted-foreign`
+  const partial = history.kind.startsWith(`foreign-partial`)
+  const cleanupCase = history.kind.startsWith(`foreign-cleanup`)
+  const transactionCase = history.kind.startsWith(`transaction`)
+  const onDemand = held || projectionCase
+  const projectionError = new Error(`authored queued projection failed`)
+  let projectionArmed = false
+  let projectionThrows = 0
+  const projectionTarget = selected(truth, bWindow).at(-1)!.id
+  let holdLoads = false
+  const installed = new Set<number>()
+  const loadEvents: Array<{
+    gate: ReturnType<typeof createDeferred<void>>
+    applied: boolean
+    aborted: () => boolean
+  }> = []
+  const source = createCollection<Row>({
+    getKey: (row) => row.id,
+    syncMode: onDemand ? `on-demand` : `eager`,
+    startSync: true,
+    autoIndex: `off`,
+    sync: {
+      sync: (operations) => {
+        if (!onDemand) {
+          operations.begin()
+          for (const row of truth) {
+            operations.write({ type: `insert`, value: { ...row } })
+            installed.add(row.id)
+          }
+          operations.commit()
+        }
+        operations.markReady()
+        return {
+          loadSubset: (options) => {
+            operations.begin()
+            for (const row of rowsForLoadSubset(truth, options)) {
+              if (installed.has(row.id)) continue
+              operations.write({ type: `insert`, value: { ...row } })
+              installed.add(row.id)
+            }
+            const receipt = operations.commit(options.signal)
+            if (!holdLoads) return receipt
+            const entry = {
+              gate: createDeferred<void>(),
+              applied: receipt === true,
+              aborted: () => options.signal?.aborted === true,
+            }
+            loadEvents.push(entry)
+            return Promise.resolve(receipt).then(() => {
+              entry.applied = true
+              return entry.gate.promise
+            })
+          },
+        }
+      },
+    },
+  })
+  if (history.indexed)
+    source.createIndex((row) => row.rank, { indexType: BTreeIndex })
+  const query = new Query()
+    .from({ row: source })
+    .orderBy(({ row }) => row.rank)
+    .limit(initial.limit)
+    .fn.select(({ row }) => {
+      if (projectionArmed && row.id === projectionTarget) {
+        projectionArmed = false
+        projectionThrows++
+        throw projectionError
+      }
+      return { id: row.id, rank: row.rank }
+    })
+  const live = createLiveQueryCollection({ query })
+  const snapshot = () => ({
+    rows: Array.from(live.values(), ({ id, rank }) => ({ id, rank })),
+    window: live.utils.getWindow(),
+    status: live.status,
+  })
+  const calls: Array<ContextOutcome> = []
+  const publishedWindows: Array<Window | undefined> = []
+  const call = (options: AdmissionOptions): ContextOutcome => {
+    const outcome: ContextOutcome = {
+      options: { ...options },
+      receipt: `promise`,
+      returned: `promise`,
+      observation: { value: `pending` },
+      done: Promise.resolve(),
+    }
+    const fulfilled = () => {
+      outcome.observation.value = `fulfilled`
+      outcome.snapshot = snapshot()
+      observe(`context window fulfillment`, {
+        options: outcome.options,
+        returned: outcome.returned,
+        snapshot: outcome.snapshot,
+      })
+    }
+    const rejected = (error: unknown) => {
+      outcome.observation.value = `rejected`
+      outcome.observation.error = error
+      observe(`context window rejection`, {
+        options: outcome.options,
+        returned: outcome.returned,
+        name: error instanceof Error ? error.name : typeof error,
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+    calls.push(outcome)
+    let result: { answer: unknown } | { error: unknown }
+    try {
+      result = { answer: live.utils.setWindow(options) }
+    } catch (error) {
+      result = { error }
+    }
+    if (`error` in result) {
+      outcome.returned = `throw`
+      rejected(result.error)
+    } else
+      observeContextWindowAnswer(outcome, result.answer, fulfilled, rejected)
+    observe(`context literal window call`, {
+      options: outcome.options,
+      returned: outcome.returned,
+      invalidAnswer: outcome.invalidAnswer,
+    })
+    return outcome
+  }
+  const checkFulfillment = (outcome: ContextOutcome, chosen: Window) => {
+    checkContextPublicReturnTypes([outcome])
+    checkSettlement(outcome)
+    const actual =
+      fault === `stale-fulfillment` && outcome.snapshot
+        ? {
+            ...outcome.snapshot,
+            rows: selected(truth, initial),
+            window: initial,
+          }
+        : outcome.snapshot
+    oracleAssertion(
+      `context window fulfillment matches chosen public window`,
+      () => {
+        expect(actual?.rows).toEqual(selected(truth, chosen))
+        expect(actual?.window).toEqual(chosen)
+      },
+    )
+  }
+  const checkCurrent = (chosen: Window) =>
+    oracleAssertion(`context current public window`, () => {
+      expect(snapshot().rows).toEqual(selected(truth, chosen))
+      expect(snapshot().window).toEqual(chosen)
+      expect(live.status).toBe(`ready`)
+    })
+  const release = () => {
+    holdLoads = false
+    for (const entry of loadEvents) entry.gate.resolve()
+  }
+  let stopLive = () => {}
+  let stopForeign = () => {}
+  let closeTransaction = () => {}
+  let closeForeign: () => void | Promise<void> = () => {}
+  let cleanupPromise: Promise<void> | undefined
+  let initialPreload: ReturnType<typeof live.preload> | undefined
+  let stopOperationObservation = () => {}
+  // Model alignment: this is a representation of operation trackers, not
+  // source acquisitions or window leases. One real begin handle opens one
+  // tracker. In the current sync manager, before cleanup, it retires only
+  // through cancel or through true/settled wait. Promise settlement while
+  // waiting=false cannot retire it. The observer forwards every real call and
+  // preserves wait's exact true/Promise identity. It reads no private Set.
+  // If the manager gains automatic retirement, update this recorder's mapping;
+  // the model's zero orphan trackers after the caller's failure stays the same.
+  const operationTrackers = new Set<object>()
+  const operationEvents: Array<string> = []
+  let begunOperationTrackers = 0
+  await withHistoryCleanup(
+    async () => {
+      if (!unstarted) {
+        // The publication recorder keeps each window the public Collection
+        // exposed, so a superseded request that applies mid-turn is visible.
+        const subscription = live.subscribeChanges(() =>
+          publishedWindows.push(live.utils.getWindow()),
+        )
+        stopLive = () => subscription.unsubscribe()
+        await live.preload()
+        checkCurrent(initial)
+      } else {
+        oracleAssertion(`context unstarted entry has no query sync run`, () => {
+          expect(live.status).toBe(`idle`)
+          expect(snapshot().rows).toEqual([])
+          expect(snapshot().window).toEqual(initial)
+        })
+      }
+      let w1: ContextOutcome | undefined
+      if (held) {
+        holdLoads = true
+        w1 = call({ offset: 0, limit: history.width + 1 })
+        await flushMicrotasks()
+        checkContextPublicReturnTypes(calls)
+        oracleAssertion(
+          `context actual applied ordinary participant is held`,
+          () => {
+            expect(
+              loadEvents.some((entry) => entry.applied && !entry.aborted()),
+            ).toBe(true)
+            expect(w1!.observation.value).toBe(`pending`)
+            expect(snapshot().rows).toEqual(selected(truth, initial))
+            expect(snapshot().window).toEqual(initial)
+          },
+        )
+      }
+      if (projectionCase) {
+        oracleAssertion(`context projection target is not yet acquired`, () =>
+          expect(source.has(projectionTarget)).toBe(false),
+        )
+        projectionArmed = true
+        const manager = live._sync
+        const originalBegin = manager.beginLoadSubsetOperation
+        let observingOperations = true
+        manager.beginLoadSubsetOperation = () => {
+          const handle = originalBegin.call(manager)
+          const tracker = {}
+          begunOperationTrackers++
+          operationTrackers.add(tracker)
+          operationEvents.push(`begin`)
+          const close = (reason: string) => {
+            operationEvents.push(reason)
+            operationTrackers.delete(tracker)
+          }
+          return {
+            wait: () => {
+              const answer = handle.wait()
+              operationEvents.push(`wait`)
+              if (answer === true) close(`wait true`)
+              else
+                void answer.then(
+                  () => close(`wait fulfilled`),
+                  () => close(`wait rejected`),
+                )
+              return answer
+            },
+            cancel: () => {
+              handle.cancel()
+              close(`cancel`)
+            },
+          }
+        }
+        stopOperationObservation = () => {
+          if (!observingOperations) return
+          observingOperations = false
+          manager.beginLoadSubsetOperation = originalBegin
+        }
+      }
+      let b!: ContextOutcome
+      let c: ContextOutcome | undefined
+      const entryPending = { atC: false, atCleanup: false }
+      const entry = {
+        calls: 0,
+        insideCallback: false,
+        publication: false,
+        transaction: false,
+        receiptWasLiteral: false,
+      }
+      const invoke = () => {
+        entry.calls++
+        entry.publication = getActivePublicationContext() !== undefined
+        entry.transaction = getActiveTransaction() !== undefined
+        b = call(bWindow)
+        if (partial) {
+          entryPending.atC = b.observation.value === `pending`
+          c = call({ limit: cWindow.limit })
+        } else if (cleanupCase) {
+          entryPending.atCleanup = b.observation.value === `pending`
+          cleanupPromise = live.cleanup()
+        } else if (unstarted) {
+          // Starting this future initial sync run is valid next use. It is
+          // not cleanup of a ready operation's captured sync run.
+          initialPreload = live.preload()
+        }
+      }
+      let foreignError: unknown
+      if (transactionCase) {
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        closeTransaction = () => {
+          if (tx.state === `pending`) tx.rollback()
+        }
+        tx.mutate(() => {
+          entry.insideCallback = true
+          try {
+            invoke()
+          } finally {
+            entry.insideCallback = false
+          }
+        })
+      } else {
+        let foreignSync!: Parameters<SyncConfig<{ id: number }>[`sync`]>[0]
+        const foreign = createCollection<{ id: number }>({
+          getKey: (row) => row.id,
+          syncMode: `eager`,
+          startSync: true,
+          sync: {
+            sync: (operations) => {
+              foreignSync = operations
+              operations.markReady()
+            },
+          },
+        })
+        closeForeign = () => foreign.cleanup()
+        let insideCommit = false
+        const subscription = foreign.subscribeChanges(
+          () => {
+            entry.insideCallback = insideCommit
+            invoke()
+          },
+          { includeInitialState: false },
+        )
+        stopForeign = () => subscription.unsubscribe()
+        foreignSync.begin()
+        foreignSync.write({ type: `insert`, value: { id: 1 } })
+        insideCommit = true
+        try {
+          const receipt = foreignSync.commit()
+          entry.receiptWasLiteral = receipt === true
+          await receipt
+        } catch (error) {
+          foreignError = error
+        } finally {
+          insideCommit = false
+        }
+      }
+      observe(`context native entry`, {
+        ...entry,
+        kind: history.kind,
+        indexed: history.indexed,
+      })
+      oracleAssertion(`context actual native callback or transaction`, () => {
+        expect(entry.calls).toBe(1)
+        // entry.insideCallback is retained for foreign commits. For transaction
+        // entry the callback's own active transaction is the actual witness.
+        if (transactionCase) expect(entry.transaction).toBe(true)
+        else {
+          expect(entry.insideCallback).toBe(true)
+          expect(entry.publication).toBe(true)
+          if (!projectionCase) expect(entry.receiptWasLiteral).toBe(true)
+        }
+      })
+      reached(windowContextStates(history)[0]!)
+      checkContextPublicReturnTypes(calls, fault === `invalid-public-return`)
+      if (held)
+        oracleAssertion(
+          `context held participant forces pending operation`,
+          () => {
+            expect(
+              partial
+                ? entryPending.atC
+                : cleanupCase
+                  ? entryPending.atCleanup
+                  : b.observation.value === `pending`,
+            ).toBe(true)
+          },
+        )
+      if (cleanupCase) {
+        await cleanupPromise
+        await waitForSettlement(b)
+        if (entryPending.atCleanup) {
+          oracleAssertion(`context pending window aborts on cleanup`, () => {
+            expect(b.observation.value).toBe(`rejected`)
+            expect(b.observation.error).toBeInstanceOf(
+              LoadSubsetOperationAbortedError,
+            )
+            expect(b.snapshot).toBeUndefined()
+          })
+        } else checkFulfillment(b, bWindow)
+        reached(windowContextStates(history)[1]!)
+        release()
+        await live.preload()
+        await flushMicrotasks()
+        checkCurrent(initial)
+        if (entryPending.atCleanup)
+          oracleAssertion(
+            `context retired window never revives after restart`,
+            () => expect(b.observation.value).toBe(`rejected`),
+          )
+      } else if (projectionCase) {
+        release()
+        await waitForSettlement(b)
+        oracleAssertion(
+          `context queued projection retains original error`,
+          () => {
+            expect(projectionThrows).toBe(1)
+            expect(b.observation.value).toBe(`rejected`)
+            expect(
+              fault === `wrong-projection-error`
+                ? new Error(`wrong error`)
+                : b.observation.error,
+            ).toBe(projectionError)
+            expect(snapshot().rows).toEqual(selected(truth, initial))
+            expect(snapshot().window).toEqual(initial)
+            expect(live.status).toBe(`crashed`)
+            if (foreignError !== undefined)
+              expect(foreignError).toBe(projectionError)
+          },
+        )
+        reached(windowContextStates(history)[1]!)
+        const resourceObservation = {
+          begun: begunOperationTrackers,
+          outstanding:
+            fault === `outstanding-operation`
+              ? Math.max(1, operationTrackers.size)
+              : operationTrackers.size,
+          events: [...operationEvents],
+        }
+        observe(`context failed operation resources`, resourceObservation)
+        // The public verdict above has already observed B's rejection with
+        // its genuine error. This component-resource checkpoint precedes
+        // cleanup, which would otherwise hide the discarded tracker.
+        oracleAssertion(`context operation observer captured B handle`, () => {
+          expect(resourceObservation.begun).toBe(1)
+        })
+        reached(windowContextStates(history)[3]!)
+        oracleAssertion(`context failed operation retains no tracker`, () => {
+          expect(resourceObservation.outstanding).toBe(0)
+        })
+        stopOperationObservation()
+        await live.cleanup()
+        projectionArmed = false
+        await live.preload()
+        await flushMicrotasks()
+        checkCurrent(initial)
+      } else {
+        release()
+        if (initialPreload) await initialPreload
+        await waitForSettlement(b)
+        if (c) await waitForSettlement(c)
+        if (unstarted) {
+          checkSettlement(b)
+          // Pre-start window configuration owes bounds, not ready row visibility.
+          oracleAssertion(
+            `context pre-start bounds survive initial sync start`,
+            () => expect(b.snapshot?.window).toEqual(bWindow),
+          )
+        } else checkFulfillment(b, c && entryPending.atC ? cWindow : bWindow)
+        if (c) checkFulfillment(c, cWindow)
+        checkCurrent(c ? cWindow : bWindow)
+        // B was superseded before any graph work ran for it. ARCHITECTURE.md
+        // accepts a window only for its operation generation, so B's bounds
+        // never reach the public Collection once C is issued.
+        if (partial)
+          oracleAssertion(`context superseded window never publishes`, () => {
+            expect(publishedWindows).not.toContainEqual(bWindow)
+          })
+        reached(windowContextStates(history)[1]!)
+      }
+      const next: Window = { offset: 0, limit: history.width + 1 }
+      const later = call(next)
+      await waitForSettlement(later)
+      checkFulfillment(later, next)
+      checkCurrent(next)
+      reached(windowContextStates(history)[2]!)
+    },
+    () => [
+      release,
+      closeTransaction,
+      stopForeign,
+      stopLive,
+      stopOperationObservation,
+      closeForeign,
+      () => retireLiveQuery(live),
+      () => source.cleanup(),
+    ],
+  )
+}
+
+function registerWindowContextDeferralAdjunct(): void {
+  const axes = windowContextKinds.flatMap((kind) =>
+    [false, true].map((indexed) => ({ kind, indexed })),
+  )
+  const constructions = axes.map((axis) => ({
+    name: `${axis.kind} ${axis.indexed ? `indexed` : `unindexed`}`,
+    enters: windowContextStates(axis),
+    build: (drawn: WindowContextHistory): WindowContextHistory => ({
+      ...drawn,
+      ...axis,
+    }),
+  }))
+  const property = `pagination.window-context-deferral`
+  oracleProperty({
+    id: property,
+    law: {
+      statement: `A window admitted in an unrelated publication or transaction fulfills only with its chosen complete public window; a superseded window never publishes its bounds, pending supersession inherits active bounds, and cleanup aborts retired work. A rejected operation leaves no orphan operation tracker.`,
+      authority: `ARCHITECTURE.md: Atomic window publication, Coherent publication, graph failure and cleanup laws; the Query builder row of the loading handoffs table (accepts a window only for its operation generation); normative law13 Space (state scales with current retained and active work), applied here to discarded operation tracking.`,
+      limits: `One numeric ordered root with eight strict ranks. The superseded-window check observes publications: for an indexed source the scheduler coalesces a superseded window's application before publication, so only the unindexed kinds can expose it, and the indexed kinds record no public difference. Real eager ready/no-acquisition controls, actual applied held ordinary acquisitions for forced supersession/cleanup, pre-start configuration followed immediately by initial preload, and one native fn.select error through a newly acquired row. The projection-failure resource observation maps real sync-manager begin/wait/cancel handles to their current tracker lifetime before cleanup; it is a component-resource count, not a whole-heap claim or a required cancellation tactic. No source replay, provider server, joined source, framework host or async transaction callback. Driver waits are bounded microtask yields (10,000 turns); timer-based adapters are outside them.`,
+    },
+    owns: [
+      'src/query/live/collection-config-builder.ts',
+      'src/query/live/collection-subscriber.ts',
+      'src/query/live/graph-scheduler.ts',
+      'src/scheduler.ts',
+      'src/transactions.ts',
+      'src/collection/sync.ts',
+    ],
+    histories: {
+      arbitrary: windowContextArbitrary,
+      runs: 20,
+      fixedSeeds: [20261130],
+      states: constructions.flatMap(({ enters }) => enters),
+      constructed: constructions,
+      bases: 3,
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan: { history: WindowContextHistory }, observe) =>
+      recordAssertionJudgment(property, plan, observe, () =>
+        judgeWindowContextHistory(
+          plan.history,
+          (state) => observe(`reach`, state),
+          observe,
+        ),
+      ),
+    check: (plan, observations, verdict) => {
+      if (verdict.kind === `violation`) return verdict
+      const missing = windowContextStates(plan.history).find(
+        (state) =>
+          !observations.some(
+            (o) => o.checkpoint === `reach` && o.value === state,
+          ),
+      )
+      return missing
+        ? {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: `actual window scheduling context`,
+            difference: `Missing ${missing}`,
+          }
+        : verdict
+    },
+    calibrations: [
+      ...constructions.flatMap(({ name, enters }) =>
+        enters.map((state) => ({
+          name: `rejects missing ${state}`,
+          history: { constructed: name },
+          law: `constructed reach`,
+          corrupt: (observations: ReadonlyArray<Observation>) =>
+            observations.filter(
+              (o) => o.checkpoint !== `reach` || o.value !== state,
+            ),
+        })),
+      ),
+      ...(
+        [
+          [`stale-fulfillment`, `foreign-partial-ready indexed`],
+          [`wrong-projection-error`, `foreign-projection-failure indexed`],
+          [`outstanding-operation`, `foreign-projection-failure indexed`],
+          [`invalid-public-return`, `foreign-partial-ready indexed`],
+        ] as const
+      ).map(([fault, name]) => ({
+        name: `rejects ${fault} through the shared context judgment`,
+        history: { constructed: name },
+        law: property,
+        driver: (
+          plan: { history: WindowContextHistory },
+          observe: (checkpoint: string, value: unknown) => void,
+        ) =>
+          recordAssertionJudgment(property, plan, observe, () =>
+            judgeWindowContextHistory(
+              plan.history,
+              (state) => observe(`reach`, state),
+              observe,
+              fault,
+            ),
+          ),
+      })),
+    ],
+    timeout: 60_000,
+  })
+}
+
+/**
+ * # Deferred requested bounds across independent source replays
+ *
+ * Atomic window publication gives a pending request its normalized bounds;
+ * an older operation's rejection cannot replace them. A failed replay rejects
+ * a deferred move without advancing its settled window. Once no move is active,
+ * the next partial move inherits settled bounds. These histories keep the
+ * existing selected() full-sort model and settlement judgment. For error
+ * histories, the joined source has one marker per root, preserving that
+ * model. The reload kind uses an independent inline include instead:
+ * its demand supplies peer replay without holding the root ordered chain.
+ * The retire kind keeps the same inline include and root replay, but replaces
+ * the peer reload with a same-run peer truncate. Last-demand retirement then
+ * discards that replay with no sync-run change, so B applies its own bounds
+ * (ARCHITECTURE.md, Atomic window publication) instead of rejecting.
+ * The shared row observation projects id/rank and judges no include value.
+ *
+ * A root truncate would abort A's root acquisition. It cannot supply the first
+ * overlap below. Truncating the distinct marker Collection holds B without
+ * aborting A, so A can genuinely reject before partial C is admitted. The second
+ * history first applies and holds root replay work, then fails the marker
+ * replay. The failed marker acquisition must remain current through B's verdict;
+ * starting root replay after that failure could replace its joined demand.
+ *
+ * The reload history retains the same selected() model. B starts behind root
+ * replay R1. A distinct peer reload starts R2 in a new source sync run. After
+ * R1 succeeds, deleting every root row retires every include demand and
+ * discards R2's pending completion. A newer same-run truncate would only
+ * replace acquisition attempts and would NOT discard that pending completion.
+ * Adapter sync-entry counts, exact unload callbacks and cancellation signals
+ * witness the retirement without reading production generation fields. Root
+ * Subscription status must become ready while R2 and B still wait, before the
+ * deletes. Source truth is then restored in the same sync runs; a later partial
+ * C inherits settled bounds. Empty root transport gates alone prove none of
+ * these replay completion or demand retirement premises.
+ *
+ * Three further histories separate rollback clocks. A peer replay that fails
+ * AFTER deferred B admission must release B's requested offset. A real health
+ * callback can start a replacement peer replay and full C before older B's
+ * rejection catch runs; B cannot replace C's bounds, and partial D admitted
+ * while C still waits inherits C. An ordinary A started outside publication
+ * or transaction context has its own asynchronous rollback: after its actual
+ * root failure, partial B inherits the settled offset and authoritatively
+ * retries the source. All use the same full-sort and Error judgments above.
+ */
+const deferredReplayKinds = [
+  `older-root-rejection`,
+  `failed-peer-recovery`,
+  `reload-peer-discard`,
+  `retire-peer-discard`,
+  `deferred-peer-failure-rollback`,
+  `stale-deferred-failure-successor`,
+  `ordinary-root-failure-rollback`,
+] as const
+
+type DeferredReplayHistory = Omit<WindowContextHistory, `kind`> & {
+  kind: (typeof deferredReplayKinds)[number]
+}
+const deferredReplayArbitrary = fc.record<DeferredReplayHistory>(
+  {
+    kind: fc.constantFrom(...deferredReplayKinds),
+    indexed: fc.boolean(),
+    base: fc.integer({ min: -20, max: 20 }),
+    step: fc.integer({ min: 1, max: 4 }),
+    width: fc.integer({ min: 1, max: 2 }),
+    distance: fc.integer({ min: 1, max: 2 }),
+  },
+  { noNullPrototype: true },
+)
+function deferredReplayStates(
+  history: Pick<DeferredReplayHistory, `kind` | `indexed`>,
+) {
+  const route = `${history.kind} ${history.indexed ? `indexed` : `unindexed`}`
+  if (history.kind === `deferred-peer-failure-rollback`)
+    return [
+      `${route}: peer replay holds B after admission`,
+      `${route}: actual peer failure rejects B`,
+      `${route}: authoritative peer replacement succeeds`,
+      `${route}: partial C inherits settled offset`,
+      `${route}: legal next use`,
+    ]
+  if (history.kind === `stale-deferred-failure-successor`)
+    return [
+      `${route}: B waits for the first peer replay`,
+      `${route}: native health callback admits full C`,
+      `${route}: B rejects while C and replacement replay remain held`,
+      `${route}: partial D is admitted before replacement release`,
+      `${route}: C and D publish D's chosen window`,
+      `${route}: legal next use`,
+    ]
+  if (history.kind === `ordinary-root-failure-rollback`)
+    return [
+      `${route}: ordinary A starts outside a scheduling context`,
+      `${route}: applied ordinary A rejects without publication`,
+      `${route}: partial B starts authoritative full-source retry`,
+      `${route}: B inherits settled offset and publishes`,
+      `${route}: legal next use`,
+    ]
+  if (history.kind === `retire-peer-discard`)
+    return [
+      `${route}: root replay holds B at admission`,
+      `${route}: same-run peer truncate replay holds B`,
+      `${route}: root replay ends while peer replay holds B`,
+      `${route}: last peer demand retires without a new sync run`,
+      `${route}: B applies after its waited peer replay is discarded`,
+      `${route}: partial successor inherits applied bounds`,
+      `${route}: legal next use`,
+    ]
+  if (history.kind === `reload-peer-discard`)
+    return [
+      `${route}: root replay held at B admission`,
+      `${route}: peer reload starts a new sync run`,
+      `${route}: root replay ends while new peer replay holds B`,
+      `${route}: last peer demand retires without a new acquisition`,
+      `${route}: B rejects when waited peer replay has no demand`,
+      `${route}: partial successor inherits settled bounds`,
+      `${route}: legal next use`,
+    ]
+  return [
+    `${route}: independent replay acquisition held`,
+    `${route}: B remains pending behind replay`,
+    `${route}: required rejection and ownership overlap`,
+    `${route}: partial successor follows chosen bounds`,
+    `${route}: legal next use`,
+  ]
+}
+
+type DeferredReplayFault =
+  `wrong-partial-window` | `wrong-replay-error` | `wrong-reload-abort`
+
+async function judgeDeferredReplayHistory(
+  history: DeferredReplayHistory,
+  reached: (state: string) => void,
+  observe: (checkpoint: string, value: unknown) => void,
+  fault?: DeferredReplayFault,
+): Promise<void> {
+  let truth: Array<Row> = Array.from({ length: 10 }, (_, index) => ({
+    id: index + 1,
+    rank: history.base + index * history.step,
+  }))
+  const initial: Window = { offset: 0, limit: history.width }
+  const aWindow: Window = { offset: 0, limit: history.width + 1 }
+  const bWindow: Window = {
+    offset: history.distance,
+    limit: history.width + 2,
+  }
+  const cWindow: Window = {
+    offset:
+      history.kind === `older-root-rejection` ||
+      history.kind === `retire-peer-discard`
+        ? bWindow.offset
+        : 0,
+    limit: history.width + 3,
+  }
+  const sourceError = new Error(`authored ${history.kind} failure`)
+  const gates: Array<{
+    source: `root` | `peer`
+    syncRun: number
+    options: LoadSubsetOptions
+    applied: boolean
+    gate: ReturnType<typeof createDeferred<void>>
+  }> = []
+  const holding = { root: false, peer: false }
+  const truncates = { root: 0, peer: 0 }
+  // These are observations of actual adapter sync invocations. They do not
+  // read production generation fields or compute expected window rows.
+  const syncRunStarts = { root: 0, peer: 0 }
+  const reloads: Array<Promise<void>> = []
+  const callbackTasks: Array<Promise<void>> = []
+  const peerAcquisitions: Array<LoadSubsetOptions> = []
+  const peerUnloads: Array<LoadSubsetOptions> = []
+  const stopSourceEvents: Array<() => void> = []
+  const syncs = {} as Record<
+    `root` | `peer`,
+    Parameters<SyncConfig<Row>[`sync`]>[0]
+  >
+  const makeSource = (name: `root` | `peer`) => {
+    const collection = createCollection<Row>({
+      getKey: (row) => row.id,
+      syncMode: `on-demand`,
+      autoIndex: `off`,
+      startSync: true,
+      sync: {
+        sync: (operations) => {
+          const syncRun = ++syncRunStarts[name]
+          observe(`native source sync run started`, { source: name, syncRun })
+          syncs[name] = operations
+          operations.markReady()
+          return {
+            loadSubset: (options) => {
+              if (name === `peer`) peerAcquisitions.push(options)
+              if (options.signal?.aborted)
+                return Promise.reject(new LoadSubsetOperationAbortedError())
+              operations.begin()
+              for (const row of rowsForLoadSubset(truth, options))
+                operations.write({
+                  type: collection.has(row.id) ? `update` : `insert`,
+                  value: { ...row },
+                })
+              const receipt = operations.commit(options.signal)
+              if (!holding[name]) return receipt
+              const entry = {
+                source: name,
+                syncRun,
+                options,
+                applied: receipt === true,
+                gate: createDeferred<void>(),
+              }
+              gates.push(entry)
+              observe(`native held acquisition`, {
+                source: name,
+                syncRun,
+                truncate: truncates[name],
+                applied: entry.applied,
+                limit: options.limit,
+                offset: options.offset,
+              })
+              return Promise.resolve(receipt).then(() => {
+                entry.applied = true
+                return entry.gate.promise.then(() => {
+                  if (options.signal?.aborted)
+                    throw new LoadSubsetOperationAbortedError()
+                })
+              })
+            },
+            unloadSubset: (options) => {
+              if (name === `peer`) peerUnloads.push(options)
+              observe(`native acquisition unloaded`, {
+                source: name,
+                syncRun,
+                aborted: options.signal?.aborted,
+              })
+            },
+          }
+        },
+      },
+    })
+    stopSourceEvents.push(collection.on(`truncate`, () => truncates[name]++))
+    return collection
+  }
+  const root = makeSource(`root`)
+  const peer = makeSource(`peer`)
+  if (history.indexed)
+    root.createIndex((row) => row.rank, { indexType: BTreeIndex })
+  // The reload receiver uses independent include demand. A joined peer
+  // filter would keep the ordered root's own replay/continuation pending, so
+  // empty root transport gates would not establish completion of replay R1.
+  // The row judgment projects id/rank; include value correctness is owned by
+  // the includes oracles. Its actual demand supplies the second replay here.
+  const live =
+    history.kind === `reload-peer-discard` ||
+    history.kind === `retire-peer-discard`
+      ? createLiveQueryCollection((q) =>
+          q
+            .from({ row: root })
+            .orderBy(({ row }) => row.rank)
+            .limit(initial.limit)
+            .select(({ row }) => ({
+              id: row.id,
+              rank: row.rank,
+              markers: toArray(
+                q
+                  .from({ marker: peer })
+                  .where(({ marker }) => eq(marker.id, row.id))
+                  .select(({ marker }) => marker.id),
+              ),
+            })),
+        )
+      : createLiveQueryCollection({
+          query: new Query()
+            .from({ row: root })
+            .leftJoin({ marker: peer }, ({ row, marker }) =>
+              eq(row.id, marker.id),
+            )
+            .where(({ marker }) => not(isUndefined(marker.id)))
+            .orderBy(({ row }) => row.rank)
+            .limit(initial.limit)
+            .select(({ row }) => ({ id: row.id, rank: row.rank })),
+        })
+  const snapshot = () => ({
+    rows: Array.from(live.values(), ({ id, rank }) => ({ id, rank })),
+    window: live.utils.getWindow(),
+    status: live.status,
+  })
+  const calls: Array<ContextOutcome> = []
+  const call = (options: AdmissionOptions): ContextOutcome => {
+    const outcome: ContextOutcome = {
+      options: { ...options },
+      receipt: `promise`,
+      returned: `promise`,
+      observation: { value: `pending` },
+      done: Promise.resolve(),
+    }
+    calls.push(outcome)
+    const fulfilled = () => {
+      outcome.observation.value = `fulfilled`
+      outcome.snapshot = snapshot()
+      observe(`deferred replay fulfillment`, {
+        options: outcome.options,
+        returned: outcome.returned,
+        snapshot: outcome.snapshot,
+      })
+    }
+    const rejected = (error: unknown) => {
+      outcome.observation.value = `rejected`
+      outcome.observation.error = error
+      observe(`deferred replay rejection`, {
+        options: outcome.options,
+        returned: outcome.returned,
+        name: error instanceof Error ? error.name : typeof error,
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+    let result: { answer: unknown } | { error: unknown }
+    try {
+      result = { answer: live.utils.setWindow(options) }
+    } catch (error) {
+      result = { error }
+    }
+    if (`error` in result) {
+      outcome.returned = `throw`
+      rejected(result.error)
+    } else
+      observeContextWindowAnswer(outcome, result.answer, fulfilled, rejected)
+    observe(`deferred replay literal window call`, {
+      options: outcome.options,
+      returned: outcome.returned,
+      invalidAnswer: outcome.invalidAnswer,
+    })
+    return outcome
+  }
+  const checkCurrent = (chosen: Window) =>
+    oracleAssertion(`deferred replay complete public window`, () => {
+      expect(snapshot().rows).toEqual(selected(truth, chosen))
+      expect(snapshot().window).toEqual(chosen)
+      expect(live.status).toBe(`ready`)
+    })
+  const checkFulfilled = (outcome: ContextOutcome, chosen: Window) => {
+    checkContextPublicReturnTypes([outcome])
+    checkSettlement(outcome)
+    const wrong = {
+      ...chosen,
+      offset: chosen.offset === 0 ? history.distance : 0,
+    }
+    const actual =
+      fault === `wrong-partial-window`
+        ? { rows: selected(truth, wrong), window: wrong }
+        : outcome.snapshot
+    oracleAssertion(`deferred partial move inherits chosen bounds`, () => {
+      expect(actual?.rows).toEqual(selected(truth, chosen))
+      expect(actual?.window).toEqual(chosen)
+    })
+  }
+  const pending = (name: `root` | `peer`) =>
+    gates.filter((entry) => entry.source === name && entry.gate.isPending())
+  const heldApplied = (name: `root` | `peer`) =>
+    pending(name).some(
+      (entry) => entry.applied && entry.options.signal?.aborted !== true,
+    )
+  const finish = (name: `root` | `peer`, error?: Error) => {
+    holding[name] = false
+    for (const entry of pending(name)) {
+      if (error) entry.gate.reject(error)
+      else entry.gate.resolve()
+    }
+  }
+  const truncate = async (name: `root` | `peer`) => {
+    const operations = syncs[name]
+    operations.begin()
+    operations.truncate()
+    await operations.commit()
+    await flushMicrotasks()
+  }
+  const states = deferredReplayStates(history)
+  let stopLive = () => {}
+  await withHistoryCleanup(
+    async () => {
+      const subscription = live.subscribeChanges(() => {})
+      stopLive = () => subscription.unsubscribe()
+      await live.preload()
+      checkCurrent(initial)
+      if (
+        history.kind === `reload-peer-discard` ||
+        history.kind === `retire-peer-discard`
+      ) {
+        // B first waits for root replay R1. Reloading the distinct peer then
+        // creates R2 in a new sync run, without retiring the query's own run.
+        // Deleting every root row retires EVERY include demand. Unlike a
+        // newer same-run truncate, last-demand retirement discards the pending
+        // replay completion instead of only replacing an acquisition attempt.
+        const runsAtB = { ...syncRunStarts }
+        // Only a reload starts a new peer sync run. A same-run truncate replay
+        // is discarded by the same last-demand retirement without a run change.
+        const reloadsPeerRun = history.kind === `reload-peer-discard`
+        holding.root = true
+        await truncate(`root`)
+        // These are the real public Subscription handles that the adapter
+        // received in request data, not a builder generation or private flag.
+        const rootReplaySubscriptions = [
+          ...new Set(
+            pending(`root`)
+              .filter((entry) => entry.options.signal?.aborted === false)
+              .map((entry) => entry.options.subscription),
+          ),
+        ]
+        const rootReplayStatuses = () =>
+          rootReplaySubscriptions.map(
+            (rootSubscription) => rootSubscription?.status,
+          )
+        const b = call(bWindow)
+        await flushMicrotasks()
+        observe(`root replay receiving status at B admission`, {
+          subscriptions: rootReplaySubscriptions.length,
+          statuses: rootReplayStatuses(),
+        })
+        checkContextPublicReturnTypes(calls)
+        oracleAssertion(`reload ownership: root replay holds B`, () => {
+          expect(b.returned).toBe(`promise`)
+          expect(b.observation.value).toBe(`pending`)
+          expect(heldApplied(`root`)).toBe(true)
+          expect(rootReplaySubscriptions.length).toBeGreaterThan(0)
+          expect(
+            rootReplayStatuses().every((status) => status === `loadingSubset`),
+          ).toBe(true)
+          expect(syncRunStarts).toEqual(runsAtB)
+        })
+        checkCurrent(initial)
+        reached(states[0]!)
+
+        holding.peer = true
+        const peerStartsBefore = peerAcquisitions.length
+        // Keep the public reload Promise owned until cleanup. Awaiting it now
+        // could release the very overlap this history is meant to observe.
+        const reload = reloadsPeerRun ? peer.reload() : truncate(`peer`)
+        reloads.push(reload)
+        void reload.catch(() => {})
+        await flushMicrotasks()
+        const newPeerRun = runsAtB.peer + (reloadsPeerRun ? 1 : 0)
+        const r2 = pending(`peer`).filter(
+          (entry) =>
+            entry.syncRun === newPeerRun &&
+            entry.options.signal?.aborted === false,
+        )
+        observe(`peer reload receiving premise`, {
+          runsAtB,
+          syncRunStarts: { ...syncRunStarts },
+          peerStartsBefore,
+          peerStartsAfter: peerAcquisitions.length,
+          r2: r2.map((entry) => ({
+            syncRun: entry.syncRun,
+            applied: entry.applied,
+            aborted: entry.options.signal?.aborted,
+            held: entry.gate.isPending(),
+          })),
+        })
+        oracleAssertion(`reload ownership: actual new peer sync run`, () => {
+          expect(syncRunStarts.root).toBe(runsAtB.root)
+          expect(syncRunStarts.peer).toBe(newPeerRun)
+          expect(peerAcquisitions.length).toBeGreaterThan(peerStartsBefore)
+          expect(r2.length).toBeGreaterThan(0)
+          expect(r2.every((entry) => entry.applied)).toBe(true)
+          expect(r2.every((entry) => entry.gate.isPending())).toBe(true)
+          expect(b.observation.value).toBe(`pending`)
+        })
+        reached(states[1]!)
+
+        finish(`root`)
+        await flushMicrotasks()
+        observe(`root replay completion before peer discard`, {
+          rootSubscriptions: rootReplaySubscriptions.length,
+          rootStatuses: rootReplayStatuses(),
+          rootTransportGates: pending(`root`).length,
+          b: b.observation.value,
+          r2: r2.map((entry) => ({
+            syncRun: entry.syncRun,
+            applied: entry.applied,
+            aborted: entry.options.signal?.aborted,
+            held: entry.gate.isPending(),
+          })),
+        })
+        // An empty transport queue is insufficient: the ordered root can
+        // still owe joined work. Ready on its actual source Subscription is
+        // the positive witness that R1 ended before this history discards R2.
+        oracleAssertion(
+          `reload receiving premise: root replay completed before peer discard`,
+          () => {
+            expect(rootReplaySubscriptions.length).toBeGreaterThan(0)
+            expect(
+              rootReplayStatuses().every((status) => status === `ready`),
+            ).toBe(true)
+            expect(pending(`root`)).toHaveLength(0)
+            expect(b.observation.value).toBe(`pending`)
+            expect(r2.every((entry) => entry.gate.isPending())).toBe(true)
+            expect(r2.every((entry) => !entry.options.signal?.aborted)).toBe(
+              true,
+            )
+          },
+        )
+        checkCurrent(initial)
+        reached(states[2]!)
+
+        const peerTruncatesBefore = truncates.peer
+        const peerStartsBeforeRetirement = peerAcquisitions.length
+        const peerUnloadsBeforeRetirement = peerUnloads.length
+        const departing = truth
+        oracleAssertion(
+          `reload receiving premise: every root row can depart`,
+          () => {
+            expect(departing).toHaveLength(10)
+            expect(root.size).toBe(departing.length)
+            expect(departing.every((row) => root.has(row.id))).toBe(true)
+            expect(
+              pending(`peer`)
+                .filter((entry) => entry.options.signal?.aborted === false)
+                .every((entry) => r2.includes(entry)),
+            ).toBe(true)
+          },
+        )
+        // The existing row model takes the same authoritative delete action
+        // as the source. An empty outer result has no include demand. This
+        // changes no peer sync run or replay attempt and starts no new demand.
+        truth = []
+        const rootOperations = syncs.root
+        rootOperations.begin()
+        for (const row of departing)
+          rootOperations.write({ type: `delete`, value: { ...row } })
+        await rootOperations.commit()
+        await flushMicrotasks()
+        observe(`peer last-demand retirement receiving premise`, {
+          syncRunStarts: { ...syncRunStarts },
+          peerTruncatesBefore,
+          peerTruncatesAfter: truncates.peer,
+          peerStartsBefore: peerStartsBeforeRetirement,
+          peerStartsAfter: peerAcquisitions.length,
+          peerUnloadsBefore: peerUnloadsBeforeRetirement,
+          peerUnloadsAfter: peerUnloads.length,
+          rootStatuses: rootReplayStatuses(),
+          rootRows: root.size,
+          r2: r2.map((entry) => ({
+            syncRun: entry.syncRun,
+            aborted: entry.options.signal?.aborted,
+            held: entry.gate.isPending(),
+            unloaded: peerUnloads.includes(entry.options),
+          })),
+        })
+        oracleAssertion(
+          `reload receiving premise: all peer demand retired`,
+          () => {
+            expect(syncRunStarts.root).toBe(runsAtB.root)
+            expect(syncRunStarts.peer).toBe(newPeerRun)
+            expect(truncates.peer).toBe(peerTruncatesBefore)
+            expect(
+              rootReplayStatuses().every((status) => status === `ready`),
+            ).toBe(true)
+            expect(root.size).toBe(0)
+            expect(peerAcquisitions.length).toBe(peerStartsBeforeRetirement)
+            expect(peerUnloads.length).toBeGreaterThan(
+              peerUnloadsBeforeRetirement,
+            )
+            expect(r2.length).toBeGreaterThan(0)
+            expect(r2.every((entry) => entry.options.signal?.aborted)).toBe(
+              true,
+            )
+            expect(r2.every((entry) => entry.gate.isPending())).toBe(true)
+            expect(
+              r2.every((entry) => peerUnloads.includes(entry.options)),
+            ).toBe(true)
+          },
+        )
+        reached(states[3]!)
+
+        // Last-demand retirement rejects R2's pending completion. B compares
+        // that AbortError with its ORIGINAL sync-run vector, captured before
+        // peer.reload(). No replacement replay or provider answer is needed.
+        await waitForSettlement(b)
+        const actual =
+          fault === `wrong-reload-abort`
+            ? {
+                ...b,
+                observation: { value: `fulfilled` as const, error: undefined },
+              }
+            : b
+        observe(`reload ownership public B result after demand retirement`, {
+          state: actual.observation.value,
+          returned: actual.returned,
+          errorName:
+            actual.observation.error instanceof Error
+              ? actual.observation.error.name
+              : undefined,
+          retiredTransportGatesHeld: r2.every((entry) =>
+            entry.gate.isPending(),
+          ),
+          peerStarts: peerAcquisitions.length,
+          current: snapshot(),
+        })
+        oracleAssertion(
+          reloadsPeerRun
+            ? `reload ownership: B rejects after last peer demand retires`
+            : `retire ownership: B applies after last peer demand retires`,
+          () => {
+            expect(actual.returned).toBe(`promise`)
+            expect(actual.observation.value).toBe(
+              reloadsPeerRun ? `rejected` : `fulfilled`,
+            )
+            if (reloadsPeerRun) {
+              expect(actual.observation.error).toBeInstanceOf(Error)
+              expect((actual.observation.error as Error).name).toBe(
+                `AbortError`,
+              )
+            }
+            expect(r2.every((entry) => entry.gate.isPending())).toBe(true)
+            expect(peerAcquisitions.length).toBe(peerStartsBeforeRetirement)
+          },
+        )
+        // A reload's retained failure keeps settled bounds. A same-run discard
+        // lets B apply its own bounds to the now-empty root.
+        if (reloadsPeerRun) checkCurrent(initial)
+        else {
+          checkFulfilled(b, bWindow)
+          checkCurrent(bWindow)
+        }
+        reached(states[4]!)
+
+        // Restore the SAME source truth in the same root/peer sync runs. The
+        // revived include demand must create fresh current peer acquisitions;
+        // canceled R2 transport settlement cannot satisfy them.
+        truth = departing
+        const peerStartsBeforeRestore = peerAcquisitions.length
+        rootOperations.begin()
+        for (const row of truth)
+          rootOperations.write({ type: `insert`, value: { ...row } })
+        await rootOperations.commit()
+        await flushMicrotasks()
+        const freshPeer = pending(`peer`).filter(
+          (entry) =>
+            entry.syncRun === newPeerRun &&
+            entry.options.signal?.aborted === false &&
+            !r2.includes(entry),
+        )
+        observe(`peer fresh demand after root restoration`, {
+          syncRunStarts: { ...syncRunStarts },
+          peerStartsBefore: peerStartsBeforeRestore,
+          peerStartsAfter: peerAcquisitions.length,
+          fresh: freshPeer.map((entry) => ({
+            syncRun: entry.syncRun,
+            applied: entry.applied,
+            aborted: entry.options.signal?.aborted,
+            held: entry.gate.isPending(),
+          })),
+        })
+        oracleAssertion(
+          `reload receiving premise: restored roots request fresh peer demand`,
+          () => {
+            expect(syncRunStarts.root).toBe(runsAtB.root)
+            expect(syncRunStarts.peer).toBe(newPeerRun)
+            expect(truncates.peer).toBe(peerTruncatesBefore)
+            expect(peerAcquisitions.length).toBeGreaterThan(
+              peerStartsBeforeRestore,
+            )
+            expect(freshPeer.length).toBeGreaterThan(0)
+            expect(freshPeer.every((entry) => entry.applied)).toBe(true)
+            expect(freshPeer.every((entry) => entry.gate.isPending())).toBe(
+              true,
+            )
+            expect(b.observation.value).toBe(
+              reloadsPeerRun ? `rejected` : `fulfilled`,
+            )
+          },
+        )
+        // Release canceled old and current fresh gates. The adapter checks
+        // cancellation before old transports return. This is no replay retry.
+        finish(`peer`)
+        await reload
+        await flushMicrotasks()
+        checkCurrent(reloadsPeerRun ? initial : bWindow)
+        const c = call({ limit: cWindow.limit })
+        await waitForSettlement(c)
+        checkFulfilled(c, cWindow)
+        checkCurrent(cWindow)
+        reached(states[5]!)
+        const next: Window = { offset: 0, limit: history.width + 1 }
+        const d = call(next)
+        await waitForSettlement(d)
+        checkFulfilled(d, next)
+        checkCurrent(next)
+        reached(states[6]!)
+        return
+      }
+      let a: ContextOutcome | undefined
+      let failedPeer: Array<(typeof gates)[number]> = []
+      let peerAcquisitionsAtFailure = 0
+      const checkFailedPeer = (checkpoint: string) => {
+        observe(`failed peer replay premise`, {
+          checkpoint,
+          failed: failedPeer.length,
+          applied: failedPeer.every((entry) => entry.applied),
+          settled: failedPeer.every((entry) => !entry.gate.isPending()),
+          current: failedPeer.every(
+            (entry) => entry.options.signal?.aborted === false,
+          ),
+          acquisitionsAtFailure: peerAcquisitionsAtFailure,
+          acquisitionsNow: peerAcquisitions.length,
+          sameLastError: live.utils.lastSubsetError === sourceError,
+          sameCurrentError: live.health.error?.cause === sourceError,
+        })
+        oracleAssertion(
+          `failed peer demand remains current at ${checkpoint}`,
+          () => {
+            expect(failedPeer.length).toBeGreaterThan(0)
+            expect(failedPeer.every((entry) => entry.applied)).toBe(true)
+            expect(failedPeer.every((entry) => !entry.gate.isPending())).toBe(
+              true,
+            )
+            expect(
+              failedPeer.every(
+                (entry) => entry.options.signal?.aborted === false,
+              ),
+            ).toBe(true)
+            expect(peerAcquisitions.length).toBe(peerAcquisitionsAtFailure)
+            expect(live.utils.lastSubsetError).toBe(sourceError)
+            expect(live.health.error?.cause).toBe(sourceError)
+          },
+        )
+      }
+      // These additive histories use the same source truth, selected() row
+      // model, exact Error judgment and fulfillment snapshot as the old kinds.
+      // They differ in WHEN a real failure can roll back requested bounds.
+      const checkAuthoredFailure = (outcome: ContextOutcome, cut: string) => {
+        const actual =
+          fault === `wrong-replay-error`
+            ? {
+                ...outcome,
+                observation: {
+                  value: `rejected` as const,
+                  error: new Error(sourceError.message),
+                },
+              }
+            : outcome
+        observe(cut, {
+          returned: actual.returned,
+          state: actual.observation.value,
+          sameError: actual.observation.error === sourceError,
+          current: snapshot(),
+        })
+        checkSettlement(actual, sourceError)
+      }
+      const checkNextUse = async () => {
+        const next: Window = { offset: 0, limit: history.width + 1 }
+        const outcome = call(next)
+        await waitForSettlement(outcome)
+        checkContextPublicReturnTypes(calls)
+        checkFulfilled(outcome, next)
+        checkCurrent(next)
+      }
+      if (history.kind === `deferred-peer-failure-rollback`) {
+        holding.peer = true
+        await truncate(`peer`)
+        const b = call(bWindow)
+        await flushMicrotasks()
+        checkContextPublicReturnTypes(calls)
+        failedPeer = pending(`peer`).filter(
+          (entry) => entry.options.signal?.aborted === false,
+        )
+        peerAcquisitionsAtFailure = peerAcquisitions.length
+        oracleAssertion(
+          `deferred rollback: actual replay holds admitted B`,
+          () => {
+            expect(b.returned).toBe(`promise`)
+            expect(b.observation.value).toBe(`pending`)
+            expect(failedPeer.length).toBeGreaterThan(0)
+            expect(failedPeer.every((entry) => entry.applied)).toBe(true)
+            expect(failedPeer.every((entry) => entry.gate.isPending())).toBe(
+              true,
+            )
+            expect(heldApplied(`peer`)).toBe(true)
+          },
+        )
+        checkCurrent(initial)
+        reached(states[0]!)
+        // E occurs AFTER B was admitted, so B's deferred catch is the
+        // operation that must relinquish its unfulfilled requested offset.
+        finish(`peer`, sourceError)
+        await waitForSettlement(b)
+        await flushMicrotasks()
+        checkFailedPeer(`deferred B rejection`)
+        checkAuthoredFailure(b, `deferred rollback B rejects its replay Error`)
+        checkCurrent(initial)
+        reached(states[1]!)
+
+        const beforeRecovery = peerAcquisitions.length
+        await truncate(`peer`)
+        observe(`deferred rollback authoritative recovery`, {
+          beforeRecovery,
+          afterRecovery: peerAcquisitions.length,
+          peerPending: pending(`peer`).length,
+          currentError: live.health.error,
+          current: snapshot(),
+        })
+        oracleAssertion(
+          `deferred rollback: peer replacement really succeeds`,
+          () => {
+            expect(peerAcquisitions.length).toBeGreaterThan(beforeRecovery)
+            expect(pending(`peer`)).toHaveLength(0)
+            expect(live.health.error).toBe(null)
+          },
+        )
+        checkCurrent(initial)
+        reached(states[2]!)
+        const chosen: Window = {
+          offset: initial.offset,
+          limit: history.width + 3,
+        }
+        const c = call({ limit: chosen.limit })
+        await waitForSettlement(c)
+        checkContextPublicReturnTypes(calls)
+        checkFulfilled(c, chosen)
+        checkCurrent(chosen)
+        reached(states[3]!)
+        await checkNextUse()
+        reached(states[4]!)
+        return
+      }
+      if (history.kind === `stale-deferred-failure-successor`) {
+        holding.peer = true
+        await truncate(`peer`)
+        const b = call(bWindow)
+        await flushMicrotasks()
+        checkContextPublicReturnTypes(calls)
+        const r1 = pending(`peer`).filter(
+          (entry) => entry.options.signal?.aborted === false,
+        )
+        oracleAssertion(`stale rollback: B actually waits on peer R1`, () => {
+          expect(b.observation.value).toBe(`pending`)
+          expect(b.returned).toBe(`promise`)
+          expect(r1.length).toBeGreaterThan(0)
+          expect(
+            r1.every((entry) => entry.applied && entry.gate.isPending()),
+          ).toBe(true)
+        })
+        checkCurrent(initial)
+        reached(states[0]!)
+        const chosenC: Window = {
+          offset: history.distance + 1,
+          limit: history.width + 2,
+        }
+        const chosenD: Window = {
+          offset: chosenC.offset,
+          limit: history.width + 3,
+        }
+        let armed = true
+        let callbackCalls = 0
+        let c: ContextOutcome | undefined
+        const peerStartsBeforeFailure = peerAcquisitions.length
+        const stopHealth = live.on(`health:change`, () => {
+          if (!armed || live.health.error?.cause !== sourceError) return
+          armed = false
+          callbackCalls++
+          // This real callback runs synchronously while the failed replay's
+          // verdict is announced, before B's await catch can run. R2 and full
+          // C become current BEFORE the older deferred rejection rolls back.
+          observe(`stale rollback callback before C`, {
+            callbackCalls,
+            sameCurrentError: live.health.error.cause === sourceError,
+            sameLastError: live.utils.lastSubsetError === sourceError,
+            b: b.observation.value,
+            current: snapshot(),
+          })
+          holding.peer = true
+          const replacement = truncate(`peer`)
+          callbackTasks.push(replacement)
+          void replacement.catch(() => {})
+          c = call(chosenC)
+          // Record C's actual entry/outcome without requiring it to have the
+          // right private bounds here. D and the fulfillment snapshot must
+          // still expose a rollback that erroneously overwrites those bounds.
+          observe(`stale rollback callback admitted C`, {
+            callbackCalls,
+            cOptions: c.options,
+            cReturned: c.returned,
+            cState: c.observation.value,
+            cSnapshot: c.snapshot,
+            b: b.observation.value,
+            current: snapshot(),
+          })
+        })
+        stopSourceEvents.push(stopHealth)
+        finish(`peer`, sourceError)
+        await waitForSettlement(b)
+        await flushMicrotasks()
+        armed = false
+        const r2 = pending(`peer`).filter(
+          (entry) =>
+            entry.options.signal?.aborted === false && !r1.includes(entry),
+        )
+        observe(`stale rollback overlap after B rejection`, {
+          callbackCalls,
+          cEntered: c !== undefined,
+          cOptions: c?.options,
+          cReturned: c?.returned,
+          cState: c?.observation.value,
+          cSnapshot: c?.snapshot,
+          b: b.observation.value,
+          sameBError: b.observation.error === sourceError,
+          sameCurrentError: live.health.error?.cause === sourceError,
+          sameLastError: live.utils.lastSubsetError === sourceError,
+          peerStartsBefore: peerStartsBeforeFailure,
+          peerStartsAfter: peerAcquisitions.length,
+          r2: r2.map((entry) => ({
+            applied: entry.applied,
+            aborted: entry.options.signal?.aborted,
+            held: entry.gate.isPending(),
+          })),
+        })
+        oracleAssertion(
+          `stale rollback receiving premise: callback and R2 actually occur`,
+          () => {
+            expect(callbackCalls).toBe(1)
+            expect(c).toBeDefined()
+            expect(peerAcquisitions.length).toBeGreaterThan(
+              peerStartsBeforeFailure,
+            )
+            expect(r2.length).toBeGreaterThan(0)
+            expect(
+              r2.every((entry) => entry.applied && entry.gate.isPending()),
+            ).toBe(true)
+            expect(r2.every((entry) => !entry.options.signal?.aborted)).toBe(
+              true,
+            )
+            expect(live.health.error?.cause).toBe(sourceError)
+          },
+        )
+        reached(states[1]!)
+        checkAuthoredFailure(b, `stale rollback B keeps its own replay Error`)
+        // There is no comparison of C's requested offset before D's
+        // admission. A wrong rollback must survive to the public result check.
+        checkCurrent(initial)
+        reached(states[2]!)
+        const d = call({ limit: chosenD.limit })
+        await flushMicrotasks()
+        checkContextPublicReturnTypes(calls)
+        observe(`stale rollback partial D admitted while R2 held`, {
+          cOptions: c!.options,
+          cState: c!.observation.value,
+          dOptions: d.options,
+          dState: d.observation.value,
+          r2Held: r2.every((entry) => entry.gate.isPending()),
+          current: snapshot(),
+        })
+        oracleAssertion(
+          `stale rollback: partial calls wait for held replay`,
+          () => {
+            expect(c!.observation.value).toBe(`pending`)
+            expect(d.observation.value).toBe(`pending`)
+            expect(r2.every((entry) => entry.gate.isPending())).toBe(true)
+          },
+        )
+        reached(states[3]!)
+        finish(`peer`)
+        await Promise.allSettled(callbackTasks)
+        await waitForSettlement(c!)
+        await waitForSettlement(d)
+        checkFulfilled(c!, chosenD)
+        checkFulfilled(d, chosenD)
+        checkCurrent(chosenD)
+        reached(states[4]!)
+        await checkNextUse()
+        reached(states[5]!)
+        return
+      }
+      if (history.kind === `ordinary-root-failure-rollback`) {
+        const ordinaryWindow: Window = {
+          offset: history.distance,
+          limit: history.width + 1,
+        }
+        observe(`ordinary rollback admission context`, {
+          publicationContext: getActivePublicationContext() !== undefined,
+          transactionContext: getActiveTransaction() !== undefined,
+          chosen: ordinaryWindow,
+        })
+        oracleAssertion(
+          `ordinary rollback receiving premise: A starts outside contexts`,
+          () => {
+            expect(getActivePublicationContext()).toBeUndefined()
+            expect(getActiveTransaction()).toBeUndefined()
+          },
+        )
+        holding.root = true
+        const ordinary = call(ordinaryWindow)
+        await flushMicrotasks()
+        checkContextPublicReturnTypes(calls)
+        const ordinaryWork = pending(`root`).filter(
+          (entry) => entry.options.signal?.aborted === false,
+        )
+        oracleAssertion(
+          `ordinary rollback: actual applied ordinary A remains held`,
+          () => {
+            expect(ordinary.returned).toBe(`promise`)
+            expect(ordinary.observation.value).toBe(`pending`)
+            expect(ordinaryWork.length).toBeGreaterThan(0)
+            expect(ordinaryWork.every((entry) => entry.applied)).toBe(true)
+            expect(
+              ordinaryWork.some(
+                (entry) =>
+                  entry.options.orderBy !== undefined &&
+                  entry.options.limit !== undefined &&
+                  entry.options.refetch !== true,
+              ),
+            ).toBe(true)
+          },
+        )
+        checkCurrent(initial)
+        reached(states[0]!)
+        finish(`root`, sourceError)
+        await waitForSettlement(ordinary)
+        await flushMicrotasks()
+        checkAuthoredFailure(
+          ordinary,
+          `ordinary rollback A rejects its actual Error`,
+        )
+        checkCurrent(initial)
+        reached(states[1]!)
+
+        // The explicit retry is partial. The failed ordinary move no longer
+        // owns its offset, so B inherits the settled offset0, not A's offset.
+        const chosen: Window = {
+          offset: initial.offset,
+          limit: history.width + 2,
+        }
+        holding.root = true
+        const b = call({ limit: chosen.limit })
+        await flushMicrotasks()
+        checkContextPublicReturnTypes(calls)
+        const retry = pending(`root`).filter(
+          (entry) => entry.options.signal?.aborted === false,
+        )
+        observe(`ordinary rollback explicit full-source retry`, {
+          bOptions: b.options,
+          bReturned: b.returned,
+          bState: b.observation.value,
+          retry: retry.map((entry) => ({
+            applied: entry.applied,
+            held: entry.gate.isPending(),
+            aborted: entry.options.signal?.aborted,
+            where: entry.options.where,
+            orderBy: entry.options.orderBy,
+            limit: entry.options.limit,
+            offset: entry.options.offset,
+            cursor: entry.options.cursor,
+          })),
+          current: snapshot(),
+        })
+        oracleAssertion(
+          `ordinary rollback receiving premise: B retries full source`,
+          () => {
+            expect(b.returned).toBe(`promise`)
+            expect(b.observation.value).toBe(`pending`)
+            expect(retry.length).toBeGreaterThan(0)
+            expect(
+              retry.every((entry) => entry.applied && entry.gate.isPending()),
+            ).toBe(true)
+            expect(
+              retry.some(
+                (entry) =>
+                  entry.options.where === undefined &&
+                  entry.options.orderBy === undefined &&
+                  entry.options.limit === undefined &&
+                  entry.options.cursor === undefined,
+              ),
+            ).toBe(true)
+          },
+        )
+        checkCurrent(initial)
+        reached(states[2]!)
+        finish(`root`)
+        await waitForSettlement(b)
+        checkFulfilled(b, chosen)
+        checkCurrent(chosen)
+        reached(states[3]!)
+        await checkNextUse()
+        reached(states[4]!)
+        return
+      }
+      const replaySource =
+        history.kind === `older-root-rejection` ? `peer` : `root`
+      if (history.kind === `older-root-rejection`) {
+        holding.root = true
+        a = call(aWindow)
+        await flushMicrotasks()
+        checkContextPublicReturnTypes(calls)
+        oracleAssertion(`older actual root operation remains held`, () => {
+          expect(a!.returned).toBe(`promise`)
+          expect(a!.observation.value).toBe(`pending`)
+          expect(heldApplied(`root`)).toBe(true)
+        })
+        holding.peer = true
+        await truncate(`peer`)
+      } else {
+        // Let root replay install all its requested rows and stabilize joined
+        // demand before failing the peer. Its acquisition Promises stay held.
+        holding.root = true
+        await truncate(`root`)
+        oracleAssertion(`root replay writes apply before peer failure`, () => {
+          const rootWork = pending(`root`).filter(
+            (entry) => entry.options.signal?.aborted === false,
+          )
+          expect(rootWork.length).toBeGreaterThan(0)
+          expect(rootWork.every((entry) => entry.applied)).toBe(true)
+        })
+        holding.peer = true
+        await truncate(`peer`)
+        oracleAssertion(`first genuine peer replay is acquired`, () => {
+          expect(heldApplied(`peer`)).toBe(true)
+          expect(truncates.peer).toBe(1)
+        })
+        failedPeer = pending(`peer`).filter(
+          (entry) => entry.options.signal?.aborted === false,
+        )
+        peerAcquisitionsAtFailure = peerAcquisitions.length
+        finish(`peer`, sourceError)
+        await flushMicrotasks()
+        checkFailedPeer(`B admission`)
+      }
+      oracleAssertion(
+        `independent real replay acquisition remains held`,
+        () => {
+          expect(truncates[replaySource]).toBe(1)
+          expect(heldApplied(replaySource)).toBe(true)
+          if (a) {
+            expect(a.observation.value).toBe(`pending`)
+            expect(heldApplied(`root`)).toBe(true)
+          }
+        },
+      )
+      reached(states[0]!)
+      const b = call(bWindow)
+      await flushMicrotasks()
+      checkContextPublicReturnTypes(calls)
+      oracleAssertion(`move waits for independent source replay`, () => {
+        expect(b.returned).toBe(`promise`)
+        expect(b.observation.value).toBe(`pending`)
+        expect(heldApplied(replaySource)).toBe(true)
+      })
+      checkCurrent(initial)
+      reached(states[1]!)
+      let c: ContextOutcome
+      if (a) {
+        const liveA = pending(`root`).filter(
+          (entry) => entry.options.signal?.aborted !== true,
+        )
+        finish(`root`, sourceError)
+        await waitForSettlement(a)
+        checkSettlement(a, sourceError)
+        oracleAssertion(`A rejects without ending B's distinct replay`, () => {
+          expect(liveA.length).toBeGreaterThan(0)
+          expect(liveA.every((entry) => !entry.options.signal?.aborted)).toBe(
+            true,
+          )
+          expect(b.observation.value).toBe(`pending`)
+          expect(heldApplied(`peer`)).toBe(true)
+        })
+        c = call({ limit: cWindow.limit })
+        await flushMicrotasks()
+        checkContextPublicReturnTypes(calls)
+        oracleAssertion(`partial C remains behind the same replay`, () => {
+          expect(c.observation.value).toBe(`pending`)
+          expect(b.observation.value).toBe(`pending`)
+          expect(heldApplied(`peer`)).toBe(true)
+        })
+        reached(states[2]!)
+        finish(`peer`)
+        await waitForSettlement(b)
+        await waitForSettlement(c)
+        checkFulfilled(b, cWindow)
+      } else {
+        checkFailedPeer(`root replay release`)
+        finish(`root`)
+        await waitForSettlement(b)
+        // A retired/reacquired peer failure cannot decide B. Reject that fixture
+        // premise before judging the window outcome or requested-bound rollback.
+        checkFailedPeer(`B outcome`)
+        const actual =
+          fault === `wrong-replay-error`
+            ? {
+                ...b,
+                observation: {
+                  value: `rejected` as const,
+                  error: new Error(sourceError.message),
+                },
+              }
+            : b
+        checkSettlement(actual, sourceError)
+        checkCurrent(initial)
+        reached(states[2]!)
+        // Only a successful authoritative peer replay reopens its gate. No
+        // explicit intervening window may repair B's private requested bounds.
+        await truncate(`peer`)
+        checkCurrent(initial)
+        c = call({ limit: cWindow.limit })
+        await waitForSettlement(c)
+      }
+      checkFulfilled(c, cWindow)
+      checkCurrent(cWindow)
+      reached(states[3]!)
+      const next: Window = { offset: 0, limit: history.width + 1 }
+      const d = call(next)
+      await waitForSettlement(d)
+      checkFulfilled(d, next)
+      checkCurrent(next)
+      reached(states[4]!)
+    },
+    () => [
+      async () => {
+        finish(`root`)
+        finish(`peer`)
+        await flushMicrotasks()
+      },
+      stopLive,
+      () => retireLiveQuery(live),
+      () => Promise.allSettled(calls.map(({ done }) => done)),
+      () => Promise.allSettled(reloads),
+      () => Promise.allSettled(callbackTasks),
+      ...stopSourceEvents,
+      () => root.cleanup(),
+      () => peer.cleanup(),
+    ],
+  )
+}
+
+function registerDeferredReplayOwnershipAdjunct(): void {
+  const axes = deferredReplayKinds.flatMap((kind) =>
+    [false, true].map((indexed) => ({ kind, indexed })),
+  )
+  const constructions = axes.map((axis) => ({
+    name: `${axis.kind} ${axis.indexed ? `indexed` : `unindexed`}`,
+    enters: deferredReplayStates(axis),
+    build: (drawn: DeferredReplayHistory): DeferredReplayHistory => ({
+      ...drawn,
+      ...axis,
+    }),
+  }))
+  const property = `pagination.window-deferred-replay-ownership`
+  oracleProperty({
+    id: property,
+    law: {
+      statement: `An operation's failure releases its own requested bounds without replacing a newer request; deferred and ordinary failures preserve settled publication, and partial successors inherit the active newer request or otherwise the settled bounds. A waited replay that fails, or is discarded after a source sync-run change, rejects its waiting move; a waited replay discarded by last-demand retirement with unchanged sync runs lets the move apply.`,
+      authority: `ARCHITECTURE.md: Atomic window publication (a replay discarded by its last demand's retirement did not fail, and the move applies when sync runs are unchanged; a run change rejects it with AbortError, maintainer decision in that section); Replay participants and failure; normative laws 7, 9 and 16. Maintainer decision 2026-12-09 approves the microtask-counted waits in these drivers.`,
+      limits: `Two actual on-demand Collections, a direct root order, generated strict numeric ranks and both root index paths. The first two kinds use one LEFT joined marker per root: ordinary root failure overlaps a distinct peer replay, or failed peer replay overlaps held root work. The reload kind uses inline include demand, requires actual root Subscription readiness while peer replay holds B, then deletes every root row so last-demand retirement discards that waited replay; rows are restored in the same sync runs. The retire kind replaces the peer reload with a same-run peer truncate, so its discard changes no sync run and B applies. Additional kinds fail peer replay after B admission, start full C and replacement replay from one actual health callback before stale B rollback, or fail an ordinary context-free A then hold B's full-source retry. Row comparisons project id/rank; include values belong to the includes oracles. Driver waits are bounded microtask yields (10,000 turns, a non-termination guard, not a product bound): a controlled operation still pending after them is a comparison failure. Timer-based adapters and the 250 ms and 500 ms repair retries are outside these waits. No arbitrary microtask schedule, provider server, framework host, query reload, replay started by the same root as A or graph crash.`,
+    },
+    owns: [
+      'src/query/live/collection-config-builder.ts',
+      'src/query/live/collection-subscriber.ts',
+      'src/query/live/ordered-source-loader.ts',
+      'src/collection/subscription.ts',
+      'src/collection/ordered-snapshots.ts',
+      'src/collection/sync.ts',
+    ],
+    histories: {
+      arbitrary: deferredReplayArbitrary,
+      runs: 20,
+      fixedSeeds: [20261130],
+      states: constructions.flatMap(({ enters }) => enters),
+      constructed: constructions,
+      bases: 3,
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan: { history: DeferredReplayHistory }, observe) =>
+      recordAssertionJudgment(property, plan, observe, () =>
+        judgeDeferredReplayHistory(
+          plan.history,
+          (state) => observe(`reach`, state),
+          observe,
+        ),
+      ),
+    check: (plan, observations, verdict) => {
+      if (verdict.kind === `violation`) return verdict
+      const missing = deferredReplayStates(plan.history).find(
+        (state) =>
+          !observations.some(
+            (o) => o.checkpoint === `reach` && o.value === state,
+          ),
+      )
+      return missing
+        ? {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: `native deferred replay ownership`,
+            difference: `Missing ${missing}`,
+          }
+        : verdict
+    },
+    calibrations: [
+      ...constructions.flatMap(({ name, enters }) =>
+        enters.map((state) => ({
+          name: `rejects missing ${state}`,
+          history: { constructed: name },
+          law: `constructed reach`,
+          corrupt: (observations: ReadonlyArray<Observation>) =>
+            observations.filter(
+              (o) => o.checkpoint !== `reach` || o.value !== state,
+            ),
+        })),
+      ),
+      ...(
+        [
+          [`wrong-partial-window`, `older-root-rejection indexed`],
+          [`wrong-replay-error`, `failed-peer-recovery indexed`],
+          [`wrong-reload-abort`, `reload-peer-discard indexed`],
+          [`wrong-partial-window`, `deferred-peer-failure-rollback indexed`],
+          [`wrong-replay-error`, `deferred-peer-failure-rollback indexed`],
+          [`wrong-partial-window`, `stale-deferred-failure-successor indexed`],
+          [`wrong-replay-error`, `stale-deferred-failure-successor indexed`],
+          [`wrong-partial-window`, `ordinary-root-failure-rollback indexed`],
+          [`wrong-replay-error`, `ordinary-root-failure-rollback indexed`],
+        ] as const
+      ).map(([fault, name]) => ({
+        name: `rejects ${fault} through the shared replay judgment for ${name}`,
+        history: { constructed: name },
+        law: property,
+        driver: (
+          plan: { history: DeferredReplayHistory },
+          observe: (checkpoint: string, value: unknown) => void,
+        ) =>
+          recordAssertionJudgment(property, plan, observe, () =>
+            judgeDeferredReplayHistory(
+              plan.history,
+              (state) => observe(`reach`, state),
+              observe,
+              fault,
+            ),
+          ),
+      })),
+    ],
+    timeout: 60_000,
   })
 }
 

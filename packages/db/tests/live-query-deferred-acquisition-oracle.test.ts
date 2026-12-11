@@ -65,11 +65,13 @@ import { Query } from '../src/query/builder/index.js'
 import { createPooledLiveQuery } from '../src/query/pooled-live-query.js'
 import { expectedStartHandoff } from './collection-subscription-lifecycle-grammar-oracle.js'
 import { oracleProperty } from './oracle-property.js'
+import { withHistoryCleanup } from './optimistic-history-oracle.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
+  rejectAt,
 } from './oracle-assertion-adapter.js'
 import {
   EXPECTED_IDS,
@@ -211,6 +213,7 @@ type Expected = {
   readyAtCall: boolean
   ready: boolean | `unchecked`
   ids: Array<string> | `unchecked`
+  preloadOutcome: `fulfilled` | undefined
 }
 
 function initialModel(state: SourceState): ModelState {
@@ -283,6 +286,9 @@ function applyModel(
   return {
     next,
     expected: {
+      // These histories have healthy sources. Asking for initial data owes
+      // fulfillment, as well as the readiness and rows below.
+      preloadOutcome: command === `preload` ? `fulfilled` : undefined,
       startsAdded,
       acquisitions: firstSubscriberOrPreload && onDemand ? `some` : `none`,
       readyAtCall:
@@ -313,7 +319,10 @@ function applyModel(
  *
  * After every command the driver compares the source Collection's added
  * provider work, the synchronous readiness cut, and the settled status and
- * rows with the model. A failure names the source state, query shape, depth,
+ * rows with the model. A preload also compares the literal public call and
+ * its own Promise settlement with the healthy model's owed fulfillment. This
+ * observation catches neither setup/model/read/cleanup errors nor malformed
+ * return protocol as public rejections. A failure names the source state, query shape, depth,
  * history, and step.
  */
 async function runAcquisitionHistory(
@@ -331,91 +340,142 @@ async function runAcquisitionHistory(
   let peer: { unsubscribe: () => void } | undefined
   let model = initialModel(state)
   let subscription: ReturnType<typeof outer.subscribeChanges> | undefined
-  try {
-    for (const [step, command] of commands.entries()) {
-      const before = { ...counts }
-      let pending: Promise<void> | undefined
-      switch (command) {
-        case `start`:
-          outer.startSyncImmediate()
-          break
-        case `read`:
-          break
-        case `subscribe`:
-          subscription = outer.subscribeChanges(() => {}, {
-            includeInitialState: true,
-          })
-          break
-        case `defer-subscribe`:
-          subscription = outer.subscribeChanges(() => {}, {
-            includeInitialState: true,
-            deferAcquisition: true,
-          })
-          break
-        case `resume`:
-          subscription!.resumeDeferredAcquisition()
-          break
-        case `unsubscribe`:
-          subscription?.unsubscribe()
-          subscription = undefined
-          break
-        case `preload`:
-          pending = outer.preload()
-          break
-        case `cleanup`:
-          subscription?.unsubscribe()
-          subscription = undefined
-          pending = outer.cleanup()
-          break
-        case `peer`:
-          peer = source.subscribeChanges(() => {})
-          break
-        case `truncate`:
-          truncateSource()
-          break
-      }
-      const statusAtCall = outer.status
-      await pending
-      await settle()
-      const result = applyModel(state, shape, depth, model, command)
-      model = result.next
-      const { expected } = result
-      const where = `${command} at step ${step}`
+  await withHistoryCleanup(
+    async () => {
+      for (const [step, command] of commands.entries()) {
+        const before = { ...counts }
+        let pending: Promise<void> | undefined
+        let preloadOutcome:
+          | { kind: `fulfilled` }
+          | { kind: `threw` | `rejected`; error: unknown }
+          | undefined
+        switch (command) {
+          case `start`:
+            outer.startSyncImmediate()
+            break
+          case `read`:
+            break
+          case `subscribe`:
+            subscription = outer.subscribeChanges(() => {}, {
+              includeInitialState: true,
+            })
+            break
+          case `defer-subscribe`:
+            subscription = outer.subscribeChanges(() => {}, {
+              includeInitialState: true,
+              deferAcquisition: true,
+            })
+            break
+          case `resume`:
+            subscription!.resumeDeferredAcquisition()
+            break
+          case `unsubscribe`:
+            subscription?.unsubscribe()
+            subscription = undefined
+            break
+          case `preload`:
+            // Observe only this literal public call. Setup, model evaluation,
+            // return admission, reads and cleanup keep their driver-error path.
+            try {
+              pending = outer.preload()
+            } catch (error) {
+              preloadOutcome = { kind: `threw`, error }
+            }
+            break
+          case `cleanup`:
+            subscription?.unsubscribe()
+            subscription = undefined
+            pending = outer.cleanup()
+            break
+          case `peer`:
+            peer = source.subscribeChanges(() => {})
+            break
+          case `truncate`:
+            truncateSource()
+            break
+        }
+        const statusAtCall = outer.status
+        if (command === `preload` && preloadOutcome === undefined) {
+          // A malformed return or Promise protocol is a driver/admission error,
+          // rather than a public rejection manufactured by a broad catch.
+          if (!(pending instanceof Promise)) {
+            throw new Error(`Public preload did not return its Promise`)
+          }
+          preloadOutcome = await pending.then(
+            () => ({ kind: `fulfilled` as const }),
+            (error: unknown) => ({ kind: `rejected` as const, error }),
+          )
+        } else if (command !== `preload`) {
+          await pending
+        }
+        const result = applyModel(state, shape, depth, model, command)
+        model = result.next
+        const { expected } = result
+        const where = `${command} at step ${step}`
+        if (
+          expected.preloadOutcome === `fulfilled` &&
+          preloadOutcome?.kind !== `fulfilled`
+        ) {
+          // Keep the actual public Error object as cause. A healthy model owes
+          // fulfillment; no error-name classifier supplies that judgment.
+          rejectAt(
+            `live-query.deferred-acquisition ${where}: public preload outcome`,
+            new Error(
+              `expected public preload to fulfill; observed ${preloadOutcome?.kind}`,
+              {
+                cause:
+                  preloadOutcome?.kind === `threw` ||
+                  preloadOutcome?.kind === `rejected`
+                    ? preloadOutcome.error
+                    : undefined,
+              },
+            ),
+          )
+        }
+        await settle()
 
-      expect(
-        counts.starts - before.starts,
-        `${where}: source sync-run starts`,
-      ).toBe(expected.startsAdded)
-      const attempts = counts.acquisitions - before.acquisitions
-      if (expected.acquisitions === `none`) {
-        expect(attempts, `${where}: acquisition attempts`).toBe(0)
-      } else {
-        expect(attempts, `${where}: acquisition attempts`).toBeGreaterThan(0)
-      }
-      if (expected.readyAtCall) {
-        expect(statusAtCall, `${where}: ready before the call returns`).toBe(
-          `ready`,
-        )
-      }
-      if (expected.ready !== `unchecked`) {
         expect(
-          outer.status === `ready`,
-          `${where}: initial-query readiness (status ${outer.status})`,
-        ).toBe(expected.ready)
+          counts.starts - before.starts,
+          `${where}: source sync-run starts`,
+        ).toBe(expected.startsAdded)
+        const attempts = counts.acquisitions - before.acquisitions
+        if (expected.acquisitions === `none`) {
+          expect(attempts, `${where}: acquisition attempts`).toBe(0)
+        } else {
+          expect(attempts, `${where}: acquisition attempts`).toBeGreaterThan(0)
+        }
+        if (expected.readyAtCall) {
+          oracleAssertion(
+            `live-query.deferred-acquisition ${where}: ready before the call returns`,
+            () =>
+              expect(
+                statusAtCall,
+                `${where}: ready before the call returns`,
+              ).toBe(`ready`),
+          )
+        }
+        if (expected.ready !== `unchecked`) {
+          expect(
+            outer.status === `ready`,
+            `${where}: initial-query readiness (status ${outer.status})`,
+          ).toBe(expected.ready)
+        }
+        if (expected.ids !== `unchecked`) {
+          const actualRows = outer.toArray.map((row) => row.id)
+          oracleAssertion(
+            `live-query.deferred-acquisition ${where}: rows`,
+            () => expect(actualRows, `${where}: rows`).toEqual(expected.ids),
+          )
+        }
       }
-      if (expected.ids !== `unchecked`) {
-        expect(
-          outer.toArray.map((row) => row.id),
-          `${where}: rows`,
-        ).toEqual(expected.ids)
-      }
-    }
-  } finally {
-    subscription?.unsubscribe()
-    peer?.unsubscribe()
-    for (const collection of collections) await collection.cleanup()
-    await source.cleanup()
-  }
+    },
+    () => [
+      () => subscription?.unsubscribe(),
+      () => peer?.unsubscribe(),
+      ...collections.map((collection) => () => collection.cleanup()),
+      () => source.cleanup(),
+    ],
+  )
 }
 
 type AcquisitionCase = {
