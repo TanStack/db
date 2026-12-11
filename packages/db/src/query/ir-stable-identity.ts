@@ -942,7 +942,7 @@ function canonicalizeRuntimeValue(
 
   // A value class hashes by its serialized value. The tag keeps it apart from
   // a plain string or record equal to that serialization.
-  const serialized = serializedClassValue(value)
+  const serialized = serializedClassValue(value as object)
   if (serialized !== undefined) {
     return [`toJSON`, serialized]
   }
