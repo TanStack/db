@@ -15,6 +15,7 @@ import { MultiSet } from '../src/multiset.js'
 import { output as outputOperator } from '../src/operators/output.js'
 import { hash } from '../src/hashing/hash.js'
 import { distinct } from '../src/operators/distinct.js'
+import { map } from '../src/operators/map.js'
 import { oracleProperty } from '../../db/tests/oracle-property.js'
 import {
   DISTINCT_BUCKET_REACH_STATES,
@@ -71,7 +72,14 @@ function holders(source: Map<number, DistinctBucketRow>) {
   return slots
 }
 
-function drive(worlds: DistinctBucketHistory, split: boolean) {
+// A calibration's mutant operator rewrites each payload distinct shows.
+type ShownPayload = (row: DistinctBucketRow) => DistinctBucketRow
+
+function drive(
+  worlds: DistinctBucketHistory,
+  split: boolean,
+  shownPayload: ShownPayload = (row) => row,
+) {
   const graph = new D2()
   const input = graph.newInput<[number, DistinctBucketRow]>()
   const selected = new Set<number>()
@@ -85,6 +93,10 @@ function drive(worlds: DistinctBucketHistory, split: boolean) {
         // it preserves its model identity while changing every object reference.
         return structuredClone(family[row.member])
       }),
+      map(([key, row]): [number, DistinctBucketRow] => [
+        key,
+        shownPayload(row),
+      ]),
     )
     .connectReader()
   graph.finalize()
@@ -266,6 +278,38 @@ oracleProperty<
     driveDistinctChecked(() => drive(worlds, false), observe)
   },
   check: checkDistinctCampaign,
+  // Correct selected membership alone cannot authorize a payload: one that no
+  // source row holds, or holds no longer, must fail the contribution check.
+  calibrations: [
+    {
+      name: `shows a payload absent from source inputs`,
+      law: `distinct representative contribution`,
+      history: { enumerated: 0 },
+      driver: ({ worlds }, observe) => {
+        driveDistinctChecked(
+          () => drive(worlds, false, (row) => ({ ...row, variant: 999 })),
+          observe,
+        )
+      },
+    },
+    {
+      name: `keeps showing a payload no source row still holds`,
+      law: `distinct representative contribution`,
+      history: { enumerated: 0 },
+      driver: ({ worlds }, observe) => {
+        // The first payload shown for a selection, whatever retired it.
+        const first = new Map<number, DistinctBucketRow>()
+        driveDistinctChecked(
+          () =>
+            drive(worlds, false, (row) => {
+              if (!first.has(row.member)) first.set(row.member, row)
+              return first.get(row.member)!
+            }),
+          observe,
+        )
+      },
+    },
+  ],
 })
 
 // Input rows whose own digests collide share a support bucket. The family's
