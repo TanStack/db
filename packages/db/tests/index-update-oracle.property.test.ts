@@ -2901,58 +2901,63 @@ function expectBinaryValueMembership(
   }
 }
 
-describe.each(indexTypes)(`%s binary-value ownership`, (indexName, IndexType) => {
-  const runBinaryOwnership = () => {
-    const index = new IndexType(1, new PropRef([`value`]))
-    const rows = new Map<string, Uint8Array>()
-    const bytes = (value = 1) => new Uint8Array([value])
-    const check = () => expectBinaryValueMembership(index, rows, bytes)
+describe.each(indexTypes)(
+  `%s binary-value ownership`,
+  (indexName, IndexType) => {
+    const runBinaryOwnership = () => {
+      const index = new IndexType(1, new PropRef([`value`]))
+      const rows = new Map<string, Uint8Array>()
+      const bytes = (value = 1) => new Uint8Array([value])
+      const check = () => expectBinaryValueMembership(index, rows, bytes)
 
-    index.add(`a`, { value: bytes() })
-    rows.set(`a`, bytes())
-    check()
-    index.remove(`a`, { value: bytes() })
-    rows.delete(`a`)
-    check()
-    index.add(`b`, { value: bytes() })
-    rows.set(`b`, bytes())
-    check()
+      index.add(`a`, { value: bytes() })
+      rows.set(`a`, bytes())
+      check()
+      index.remove(`a`, { value: bytes() })
+      rows.delete(`a`)
+      check()
+      index.add(`b`, { value: bytes() })
+      rows.set(`b`, bytes())
+      check()
 
-    const oldBytes = bytes()
-    index.add(`c`, { value: bytes(2) })
-    rows.set(`c`, bytes(2))
-    index.add(`d`, { value: oldBytes })
-    rows.set(`d`, oldBytes)
-    check()
-    index.remove(`b`, { value: bytes() })
-    rows.delete(`b`)
-    check()
-    index.update(`d`, { value: oldBytes }, { value: bytes() })
-    rows.set(`d`, bytes())
-    check()
-  }
-  oracleProperty({
-    id: oracleCellId(`index-update.binary-ownership`, indexName),
-    law: {
-      statement: `Exact membership and both complete index reads of byte values agree with the source Map after each action.`,
-      authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
-      limits: `One fixed history of equal-content and distinct byte adds, removes and an update; byte order is not part of the law.`,
-    },
-    owns: [`src/indexes/basic-index.ts`, `src/indexes/btree-index.ts`],
-    histories: [`does not retain an ordered entry after equal-content removal`],
-    label: (name) => name,
-    resolve: (name) => ({ name }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(
-        `index-update.binary-ownership`,
-        plan,
-        observe,
-        runBinaryOwnership,
-      ),
-    check: forwardAssertionJudgment,
-  })
-})
+      const oldBytes = bytes()
+      index.add(`c`, { value: bytes(2) })
+      rows.set(`c`, bytes(2))
+      index.add(`d`, { value: oldBytes })
+      rows.set(`d`, oldBytes)
+      check()
+      index.remove(`b`, { value: bytes() })
+      rows.delete(`b`)
+      check()
+      index.update(`d`, { value: oldBytes }, { value: bytes() })
+      rows.set(`d`, bytes())
+      check()
+    }
+    oracleProperty({
+      id: oracleCellId(`index-update.binary-ownership`, indexName),
+      law: {
+        statement: `Exact membership and both complete index reads of byte values agree with the source Map after each action.`,
+        authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
+        limits: `One fixed history of equal-content and distinct byte adds, removes and an update; byte order is not part of the law.`,
+      },
+      owns: [`src/indexes/basic-index.ts`, `src/indexes/btree-index.ts`],
+      histories: [
+        `does not retain an ordered entry after equal-content removal`,
+      ],
+      label: (name) => name,
+      resolve: (name) => ({ name }),
+      model: recordedAssertionJudgment,
+      driver: (plan, observe) =>
+        recordAssertionJudgment(
+          `index-update.binary-ownership`,
+          plan,
+          observe,
+          runBinaryOwnership,
+        ),
+      check: forwardAssertionJudgment,
+    })
+  },
+)
 
 /**
  * Model for PlainMonthDay equality: the keys whose source value has the same

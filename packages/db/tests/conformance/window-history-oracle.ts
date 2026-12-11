@@ -722,7 +722,10 @@ export function registerWindowHistoryOracle(
             })
             oracleProperty({
               owns,
-              id: oracleCellId(windowHistoryProperty(driver, `window-history`), form),
+              id: oracleCellId(
+                windowHistoryProperty(driver, `window-history`),
+                form,
+              ),
               law: {
                 statement: `An adapter-owned outer page move retains its Collection; a changed plan replaces it, and source writes keep the current page live.`,
                 authority: `conformance/contract.ts query identity and committed-window laws; maintainer window decision 2026-10-30 and independent-output decision 2026-11-03.`,

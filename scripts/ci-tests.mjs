@@ -541,7 +541,9 @@ if (command === `check`) {
       : [
           // Vitest matches an exclusion by the file's own name; the names
           // are unique in the package.
-          ...dbTypeOracles.map((file) => `--exclude=**/${file.split(`/`).pop()}`),
+          ...dbTypeOracles.map(
+            (file) => `--exclude=**/${file.split(`/`).pop()}`,
+          ),
           `--shard=${dbShards[group]}`,
         ]
   execFileSync(
