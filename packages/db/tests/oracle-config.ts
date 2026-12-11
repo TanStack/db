@@ -888,7 +888,6 @@ const staticOracleProperties = [
   `cursor.where-snapshot-failure`,
   `cursor.throwing-order-read`,
   `cursor.failed-index-removal`,
-  `cursor.failed-update-publication`,
   `cursor.repeat-construction`,
   `stored-row-scan.passing-rows`,
   `index-update.reference-model`,

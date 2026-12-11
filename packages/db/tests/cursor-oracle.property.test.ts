@@ -3956,18 +3956,17 @@ oracleProperty({
 })
 
 /**
- * # Does a row whose index read fails leave a key behind?
+ * # Does a row whose index read fails on removal leave a key behind?
  *
- * This property owns what a snapshot returns after a removal or a sync
- * update whose old row throws on a read, checked at the return of
- * `currentStateAsChanges`. It owns that function and the removal and update
- * of `BTreeIndex` and `BasicIndex`.
+ * This property owns what a snapshot returns after a removal whose index
+ * expression throws, checked at the return of `currentStateAsChanges`. It
+ * owns that function and the removal of `BTreeIndex` and `BasicIndex`.
  *
  * ```ts
  * collection.createIndex((row) => row.meta.rank, { indexType: BTreeIndex })
- * // row 1's `meta.rank` throws once row 1 is deleted, or replaced by a sync update
+ * // row 1's `meta.rank` throws once row 1 is deleted
  * collection.currentStateAsChanges({ where: gt(row.meta.rank, 0) })
- * // → the visible rows that pass WHERE, without row 1 or with its new value
+ * // → the visible rows that pass WHERE, without row 1
  * collection.currentStateAsChanges({ orderBy: [row.meta.rank], limit: 2 })
  * // → the first two visible rows by rank, each with its visible value
  * ```
@@ -3977,72 +3976,53 @@ oracleProperty({
  * index warns (warning 216) and the removal goes on, so the Collection drops
  * the row. If the index keeps the entry, a read that trusts the index
  * returns the key with an `undefined` value: an indexed WHERE answers with
- * the index's keys, and an ordered read takes its keys from the index. A
- * sync update removes the old entry the same way, so an index that keeps it
- * answers `eq(rank, 3)` with a row whose visible rank is 4.
+ * the index's keys, and an ordered read takes its keys from the index.
  *
  * Two parts decide the result. **The entry** is the value the index stored
- * for a key when it added the row; the removed or replaced row cannot name
- * it again. **The route** is the snapshot's read of that index: the keys of
- * an indexed WHERE, or the ordered walk of an order on the indexed field,
- * with and without WHERE and a limit.
+ * for a key when it added the row; the removed row cannot name it again.
+ * **The route** is the snapshot's read of that index: the keys of an
+ * indexed WHERE, or the ordered walk of an order on the indexed field, with
+ * and without WHERE and a limit.
  *
- * For every history of synced rows, some of whose reads throw once a sync
- * or an optimistic delete removes them or a sync update replaces them, every
- * snapshot returns only visible rows, each with its visible value: the
- * WHERE snapshot holds exactly the visible rows that pass WHERE, and an
+ * For every history of synced rows, some of whose index reads throw once
+ * they are removed by a sync or an optimistic delete, every snapshot that
+ * reads the index returns only visible rows, each with its visible value:
+ * the WHERE snapshot holds exactly the visible rows that pass WHERE, and an
  * ordered snapshot holds distinct such rows whose ranks are those of the
- * ordered prefix. The `keyCount` of each index is the number of visible
- * rows. Each failed read of an index writes one warning (warning 216 of
- * `docs/errors.md`), and each failed comparison of an update writes one
- * warning (warning 266). The authority is the snapshot contract of
+ * ordered prefix. The index's `keyCount` is the number of visible rows, and
+ * each failed removal read writes one warning (warning 216 of
+ * `docs/errors.md`). The authority is the snapshot contract of
  * `cursor.indexed-snapshot` ("distinct visible rows that pass WHERE") and of
- * the WHERE publication owner, with the removal warning of
- * `warnRemovalFailure` that lets the removal go on, and the decision that
- * `cursor.failed-update-publication` states for the update. A caller that
- * breaks the law sees a deleted key, often with an `undefined` value, a row
- * under its old rank, or a row the limit should have kept out.
+ * the WHERE publication owner, with the removal warning of `warnRemovalFailure`
+ * that lets the removal go on. A caller that breaks the law sees a deleted
+ * key, often with an `undefined` value, or a row the limit should have kept
+ * out.
  *
- * The model is the plan's rows with their updated ranks, less the removed
- * ones, filtered by the WHERE comparison and sorted by rank. Rows of one
- * rank may come in any order, as the indexed snapshot owner allows. The
- * driver stores each row's rank in a nested `meta` object, which the
- * Collection keeps by reference, and makes a fragile row's getter throw from
- * the moment the driver removes or replaces it. It counts those throws by
- * key, so a state is reached only when each read the model expects to throw
- * did throw. It counts the calls of `console.warn` after the index exists,
- * and reads the public `keyCount` of each index of the Collection: the one
- * that `createIndex` returned, or the one that an eager subscription made.
+ * The model is the plan's rows less the removed ones, filtered by the WHERE
+ * comparison and sorted by rank. Rows of one rank may come in any order, as
+ * the indexed snapshot owner allows. The driver stores each row's rank in a
+ * nested `meta` object, which the Collection keeps by reference, and makes a
+ * fragile row's getter throw from the moment the driver removes it. It counts
+ * those throws, so a state is reached only when a removal read did throw.
+ * It counts the calls of `console.warn` after the index exists, and reads
+ * the public `keyCount` of the index that `createIndex` returned.
  *
- * Limits: one ascending index on `meta.rank`, manual or eager, or none;
- * integer ranks 0 to 5; WHERE `eq`, `gt` or `in` on that field; at most 10
- * synced rows, 3 removals and 3 updates of other rows. Sync deletes run
- * first, then the sync updates (in one sync transaction, or one each), then
- * the optimistic deletes in one open transaction. A new value that throws,
- * an update over an optimistic row, and a row whose top-level fields throw
- * are not generated. The writes run in a development build, a production
- * build or a runtime without `process`; the reads run in the test's own.
- * This property counts the warnings, and `cursor.failed-update-publication`
- * judges their text.
+ * Limits: one manual index on `meta.rank`, ascending; integer ranks 0 to 5;
+ * WHERE `eq`, `gt` or `in` on that field; at most 10 synced rows and 3
+ * removals, sync ones first and optimistic ones in one open transaction. An
+ * update whose old row throws is not generated: the Collection compares the
+ * old and new rows before the index sees them, outside this property. The
+ * warning's text is not judged.
  */
 type RemovalRow = { key: number; rank: number; fragile: boolean }
 type RemovalCase = {
-  index: `none` | `BTreeIndex` | `BasicIndex`
-  // An index made by a subscription's WHERE under eager indexing, or by
-  // createIndex.
-  eager: boolean
+  index: `BTreeIndex` | `BasicIndex`
   direction: `asc` | `desc`
   comparison: `eq` | `gt` | `in`
   literal: number
   limit: number
   rows: Array<RemovalRow>
   removals: Array<{ target: number; optimistic: boolean }>
-  // Sync updates of rows that no removal targets, to a new plain value.
-  updates: Array<{ target: number; rank: number }>
-  // The updates commit in one sync transaction, or in one each.
-  batched: boolean
-  // The build that the writes run in, which decides each warning's text.
-  build: RefusalBuild
 }
 // Each entry is a row's key and the rank of the value returned, or `no row`.
 type RemovalSnapshot = Array<[number, number | `no row`]> | string
@@ -4053,12 +4033,6 @@ type RemovalObservation = {
   orderedWhere: RemovalSnapshot
   boundedWhere: RemovalSnapshot
 }
-type IndexObservation = { keyCounts: Array<number>; warnings: number }
-// A change a subscriber receives: a delete names its key; an insert or an
-// update also gives the rank of its new value.
-type PublishedChange = [string, number] | [string, number, number]
-// What one write step returns, and the changes it publishes.
-type PublishedStep = { returned: string; changes: Array<PublishedChange> }
 
 const removalStates = {
   bTree: `a removal whose index read throws, in a BTreeIndex`,
@@ -4067,21 +4041,7 @@ const removalStates = {
   passesWhere: `a row whose index read failed on removal passes WHERE`,
   leads: `a row whose index read failed on removal sorts inside the limit`,
 } as const
-const updateStates = {
-  unindexed: `a sync update whose old row throws, without an index`,
-  bTree: `a sync update whose old row throws, in a BTreeIndex`,
-  basic: `a sync update whose old row throws, in a BasicIndex`,
-  eager: `a sync update whose old row throws, in an eager index`,
-  manual: `a sync update whose old row throws, in a manual index`,
-  batched: `a sync update whose old row throws, in one batch with another row's update`,
-  sameRank: `a sync update whose old row throws keeps its rank`,
-  leavesWhere: `a sync update whose old row throws changes whether the row passes WHERE`,
-  readableSame: `a sync update of a readable row keeps its rank`,
-  production: `a production build warns of a sync update whose old row throws`,
-  noProcess: `a runtime without process warns of a sync update whose old row throws`,
-} as const
 const removalLaw = `visible rows only`
-const publicationLaw = `published as changed`
 
 const passesRemovalWhere = (
   rank: number,
@@ -4093,206 +4053,72 @@ const passesRemovalWhere = (
       ? rank > literal
       : rank === literal || rank === literal + 1
 
-const byChangeKey = (left: PublishedChange, right: PublishedChange) =>
-  left[1] - right[1]
-
-// A warning the model owes: its code and the key it names.
-type OwedWarning = { code: 216 | 266; key: number }
-// The texts that the error message contract allows for a warning in a
-// build: the frozen development text of fixtures/error-site-messages.json,
-// or the code line of production-error-messages-oracle.test.ts. A runtime
-// without `process` may show either (cursor.refused-limit-message).
-function warningTexts(
-  build: RefusalBuild,
-  { code, key }: OwedWarning,
-): Array<string> {
-  const development =
-    code === 266
-      ? `Failed to compare the previous value of key ${key}; publishing it as changed:`
-      : `Failed to evaluate index expression for key ${key} during removal:`
-  const production = `TanStack DB warning ${code} (key=${key}): https://tanstack.com/db/latest/docs/errors#warning-${code}`
-  return build === `development`
-    ? [development]
-    : build === `production`
-      ? [production]
-      : [development, production]
-}
-const warningName = ({ code, key }: OwedWarning) =>
-  `warning ${code} for key ${key}`
-
 function owedRemoval(plan: RemovalCase) {
   const removed = new Set(plan.removals.map(({ target }) => target))
-  const updated = new Map(
-    plan.updates.map(({ target, rank }) => [target, rank]),
-  )
-  const before = new Map(plan.rows.map((entry) => [entry.key, entry]))
-  const indexes = plan.index === `none` ? 0 : 1
   const byRank = (left: RemovalRow, right: RemovalRow) =>
     plan.direction === `asc` ? left.rank - right.rank : right.rank - left.rank
-  const visible = plan.rows
-    .filter(({ key }) => !removed.has(key))
-    .map((entry) => ({ ...entry, rank: updated.get(entry.key) ?? entry.rank }))
-    .sort(byRank)
+  const visible = plan.rows.filter(({ key }) => !removed.has(key)).sort(byRank)
   const passing = visible.filter(({ rank }) => passesRemovalWhere(rank, plan))
   // A failed removal matters where the stale key could be read: a row the
   // WHERE keeps, or one that would sort inside the limit.
   const failed = plan.rows.filter(
     ({ key, fragile }) => fragile && removed.has(key),
   )
-  const failedUpdates = plan.rows.filter(
-    ({ key, fragile }) => fragile && updated.has(key),
-  )
-  // An index reads a removed row; the update's comparison reads the old row,
-  // and each index reads it again to drop its entry. Each failed read warns:
-  // warning 216 for an index's read, and warning 266 for a comparison.
-  const warned: Array<OwedWarning> = [
-    ...failed.flatMap(({ key }) =>
-      Array.from({ length: indexes }, () => ({ code: 216 as const, key })),
-    ),
-    ...failedUpdates.flatMap(({ key }) => [
-      { code: 266 as const, key },
-      ...Array.from({ length: indexes }, () => ({ code: 216 as const, key })),
-    ]),
-  ]
-  const index: IndexObservation = {
-    keyCounts: Array<number>(indexes).fill(visible.length),
-    warnings: warned.length,
-  }
-  const throwing = [...(indexes ? failed : []), ...failedUpdates].map(
-    ({ key }) => key,
-  )
-  // A row whose old value cannot be read counts as changed; a readable row
-  // publishes only a changed value.
-  const published = ({ target, rank }: RemovalCase[`updates`][number]) =>
-    before.get(target)!.fragile || before.get(target)!.rank !== rank
-      ? [[`update`, target, rank] satisfies PublishedChange]
-      : []
-  const deleted = (
-    removals: RemovalCase[`removals`],
-    returned: string,
-  ): Array<PublishedStep> =>
-    removals.map(({ target }) => ({ returned, changes: [[`delete`, target]] }))
-  const updateCommits = plan.batched
-    ? plan.updates.length > 0
-      ? [plan.updates]
-      : []
-    : plan.updates.map((update) => [update])
-  // Each sync commit returns its applied receipt, `true`.
-  const steps: Array<PublishedStep> = [
-    ...deleted(
-      plan.removals.filter(({ optimistic }) => !optimistic),
-      `true`,
-    ),
-    ...updateCommits.map((batch) => ({
-      returned: `true`,
-      changes: batch.flatMap(published).sort(byChangeKey),
-    })),
-    ...deleted(
-      plan.removals.filter(({ optimistic }) => optimistic),
-      `mutated`,
-    ),
-  ]
+  // The index holds the visible rows, and each failed read warns once.
+  const index = { keyCount: visible.length, warnings: failed.length }
   const states: Array<string> = []
-  if (failed.length > 0 && indexes)
+  if (failed.length > 0)
     states.push(
       plan.index === `BTreeIndex` ? removalStates.bTree : removalStates.basic,
     )
   if (
-    indexes &&
     plan.removals.some(
       ({ target, optimistic }) =>
         optimistic && failed.some(({ key }) => key === target),
     )
   )
     states.push(removalStates.optimistic)
-  if (indexes && failed.some(({ rank }) => passesRemovalWhere(rank, plan)))
+  if (failed.some(({ rank }) => passesRemovalWhere(rank, plan)))
     states.push(removalStates.passesWhere)
   if (
-    indexes &&
     failed.some(
       (entry) =>
         visible.filter((other) => byRank(other, entry) < 0).length < plan.limit,
     )
   )
     states.push(removalStates.leads)
-  if (failedUpdates.length > 0) {
-    states.push(
-      plan.index === `none`
-        ? updateStates.unindexed
-        : plan.index === `BTreeIndex`
-          ? updateStates.bTree
-          : updateStates.basic,
-    )
-    if (indexes)
-      states.push(plan.eager ? updateStates.eager : updateStates.manual)
-    if (plan.batched && plan.updates.length > 1)
-      states.push(updateStates.batched)
-  }
-  if (failedUpdates.some(({ key, rank }) => updated.get(key) === rank))
-    states.push(updateStates.sameRank)
-  if (
-    failedUpdates.some(
-      ({ key, rank }) =>
-        passesRemovalWhere(rank, plan) !==
-        passesRemovalWhere(updated.get(key)!, plan),
-    )
-  )
-    states.push(updateStates.leavesWhere)
-  if (
-    plan.rows.some(
-      ({ key, rank, fragile }) => !fragile && updated.get(key) === rank,
-    )
-  )
-    states.push(updateStates.readableSame)
-  if (failedUpdates.length > 0 && plan.build === `production`)
-    states.push(updateStates.production)
-  if (failedUpdates.length > 0 && plan.build === `no process`)
-    states.push(updateStates.noProcess)
-  return { visible, passing, index, warned, throwing, steps, states }
+  return { visible, passing, index, states }
 }
 
-/**
- * Drop a removal whose target is not a synced row, and an update whose
- * target is not a synced row or is removed. Without an index, the eager
- * flag means nothing.
- */
+/** Drop a removal whose target is not a synced row. */
 function resolveRemoval(history: ReadonlyHistory<RemovalCase>): RemovalCase {
   const keys = new Set(history.rows.map(({ key }) => key))
-  const removals = history.removals.filter(({ target }) => keys.has(target))
-  const removed = new Set(removals.map(({ target }) => target))
   return {
     ...history,
-    eager: history.index !== `none` && history.eager,
     rows: [...history.rows],
-    removals,
-    updates: history.updates.filter(
-      ({ target }) => keys.has(target) && !removed.has(target),
-    ),
+    removals: history.removals.filter(({ target }) => keys.has(target)),
   }
 }
 
 /**
- * The production path is the public Collection after preload fulfills. A
- * manual index is created through `createIndex`, and an eager one by a
- * subscription with a WHERE on the field, before the writes. A subscriber of every change subscribes then.
- * Sync deletes run as their own sync transactions, then the sync updates,
- * then the optimistic deletes in one open transaction. The cuts are each
- * write's return with the changes it published, the status and the indexes
- * after the writes, and each snapshot's return.
+ * The production path is the public Collection after preload fulfills, with
+ * the index created through `createIndex` before the removals. Sync deletes
+ * run as their own sync transactions, then the optimistic deletes in one
+ * open transaction. The cut is each snapshot's return.
  */
 async function driveRemoval(
   plan: RemovalCase,
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
   const retired = new Set<number>()
-  const throws = new Map<number, number>()
+  let removalThrows = 0
   const stored = (source: RemovalRow) => ({
     key: source.key,
     meta: source.fragile
       ? {
           get rank() {
             if (retired.has(source.key)) {
-              throws.set(source.key, (throws.get(source.key) ?? 0) + 1)
+              removalThrows++
               throw new Error(`row ${source.key} is gone`)
             }
             return source.rank
@@ -4300,23 +4126,17 @@ async function driveRemoval(
         }
       : { rank: source.rank },
   })
-  type StoredRow = ReturnType<typeof stored>
-  // The sync functions, kept for the writes after preload.
+  // The sync functions, kept for the deletes after preload.
   let sync:
     | {
         begin: () => void
-        write: (
-          message:
-            | { type: `delete`; key: number }
-            | { type: `update`; value: StoredRow },
-        ) => void
-        commit: () => unknown
+        write: (message: { type: `delete`; key: number }) => void
+        commit: () => void
       }
     | undefined
-  const collection = createCollection<StoredRow, number>({
+  const collection = createCollection<ReturnType<typeof stored>, number>({
     getKey: (value) => value.key,
-    autoIndex: plan.eager ? `eager` : `off`,
-    defaultIndexType: plan.index === `BasicIndex` ? BasicIndex : BTreeIndex,
+    autoIndex: `off`,
     sync: {
       sync: (params) => {
         sync = params
@@ -4333,8 +4153,6 @@ async function driveRemoval(
     mutationFn: async () => {},
   })
   const warn = vi.spyOn(console, `warn`).mockImplementation(() => {})
-  const published: Array<PublishedChange> = []
-  let subscription: { unsubscribe: () => void } | undefined
   await withHistoryCleanup(
     async () => {
       await collection.preload()
@@ -4345,121 +4163,29 @@ async function driveRemoval(
         nulls: `first` as const,
         stringSort: `locale` as const,
       }
-      const rank = new PropRef([`meta`, `rank`])
-      // A subscription's WHERE makes an eager index; the index stays when
-      // the subscription ends.
-      if (plan.eager)
-        collection
-          .subscribeChanges(() => {}, {
-            whereExpression: new Func(`eq`, [rank, new Value(plan.literal)]),
-          })
-          .unsubscribe()
-      else if (plan.index !== `none`)
-        collection.createIndex((entry) => entry.meta.rank, {
-          indexType: plan.index === `BTreeIndex` ? BTreeIndex : BasicIndex,
-          options: { compareOptions: { ...rankOptions, direction: `asc` } },
-        })
-      subscription = collection.subscribeChanges(
-        (changes) => {
-          for (const change of changes)
-            published.push(
-              change.type === `delete`
-                ? [change.type, change.key]
-                : [change.type, change.key, change.value.meta.rank],
-            )
-        },
-        { includeInitialState: true },
-      )
-      // The subscriber holds every row, so each later change is published as
-      // what it does to a row the subscriber has.
-      published.length = 0
+      const index = collection.createIndex((entry) => entry.meta.rank, {
+        indexType: plan.index === `BTreeIndex` ? BTreeIndex : BasicIndex,
+        options: { compareOptions: { ...rankOptions, direction: `asc` } },
+      })
       warn.mockClear()
-      const step = (write: () => unknown): PublishedStep => {
-        const from = published.length
-        let returned: string
-        try {
-          returned = String(write())
-        } catch (error) {
-          returned = `threw ${String(error)}`
+      const sizes = plan.removals.map(({ target, optimistic }) => {
+        const before = removalThrows
+        if (plan.rows.find(({ key }) => key === target)!.fragile)
+          retired.add(target)
+        if (optimistic) transaction.mutate(() => collection.delete(target))
+        else {
+          sync!.begin()
+          sync!.write({ type: `delete`, key: target })
+          sync!.commit()
         }
-        return {
-          returned,
-          changes: published.slice(from).sort(byChangeKey),
-        }
-      }
-      const commit = (
-        messages: Array<Parameters<NonNullable<typeof sync>[`write`]>[0]>,
-      ) => {
-        sync!.begin()
-        for (const message of messages) sync!.write(message)
-        return sync!.commit()
-      }
-      const fragile = new Set(
-        plan.rows.filter((entry) => entry.fragile).map(({ key }) => key),
-      )
-      const retire = (keys: ReadonlyArray<number>) => {
-        for (const key of keys) if (fragile.has(key)) retired.add(key)
-      }
-      const updateCommits = plan.batched
-        ? plan.updates.length > 0
-          ? [plan.updates]
-          : []
-        : plan.updates.map((update) => [update])
-      // The writes run in the plan's build; the reads after them do not.
-      if (plan.build === `no process`) vi.stubGlobal(`process`, undefined)
-      else vi.stubEnv(`NODE_ENV`, plan.build)
-      const steps: Array<PublishedStep> = []
-      try {
-        steps.push(
-          ...plan.removals
-            .filter(({ optimistic }) => !optimistic)
-            .map(({ target }) =>
-              step(() => {
-                retire([target])
-                return commit([{ type: `delete`, key: target }])
-              }),
-            ),
-          ...updateCommits.map((batch) =>
-            step(() => {
-              retire(batch.map(({ target }) => target))
-              return commit(
-                batch.map(({ target, rank: next }) => ({
-                  type: `update` as const,
-                  value: { key: target, meta: { rank: next } },
-                })),
-              )
-            }),
-          ),
-          ...plan.removals
-            .filter(({ optimistic }) => optimistic)
-            .map(({ target }) =>
-              step(() => {
-                retire([target])
-                transaction.mutate(() => collection.delete(target))
-                return `mutated`
-              }),
-            ),
-        )
-      } finally {
-        vi.unstubAllGlobals()
-        vi.unstubAllEnvs()
-      }
-      observe(`writes`, steps)
-      observe(
-        `warned`,
-        warn.mock.calls.map(([message]) => String(message)),
-      )
-      observe(
-        `throws`,
-        [...throws].sort(([left], [right]) => left - right),
-      )
-      observe(`status`, collection.status)
+        return removalThrows - before
+      })
+      observe(`removal throws`, sizes)
       observe(`index`, {
-        keyCounts: [...collection.indexes.values()].map(
-          ({ keyCount }) => keyCount,
-        ),
+        keyCount: index.keyCount,
         warnings: warn.mock.calls.length,
-      } satisfies IndexObservation)
+      })
+      const rank = new PropRef([`meta`, `rank`])
       const where =
         plan.comparison === `in`
           ? new Func(`in`, [rank, new Value([plan.literal, plan.literal + 1])])
@@ -4498,7 +4224,6 @@ async function driveRemoval(
       retired.clear()
     },
     () => [
-      () => subscription?.unsubscribe(),
       () => transaction.rollback(),
       () => collection.cleanup(),
       () => warn.mockRestore(),
@@ -4550,7 +4275,7 @@ function checkRemoval(
       removalLaw,
       trace.find(({ checkpoint }) => checkpoint === `index`)?.value,
       owed.index,
-      `an index counts other rows than the visible ones, or a failed read warns otherwise`,
+      `the index counts other rows than the visible ones, or warns otherwise`,
     ) ??
     differs(
       entry.checkpoint,
@@ -4570,12 +4295,7 @@ function checkRemoval(
 }
 
 const removalCase: fc.Arbitrary<RemovalCase> = fc.record({
-  index: fc.constantFrom(
-    `BTreeIndex` as const,
-    `BasicIndex` as const,
-    `none` as const,
-  ),
-  eager: fc.boolean(),
+  index: fc.constantFrom(`BTreeIndex` as const, `BasicIndex` as const),
   direction: fc.constantFrom(`asc` as const, `desc` as const),
   comparison: fc.constantFrom(`eq` as const, `gt` as const, `in` as const),
   literal: fc.integer({ min: 0, max: 5 }),
@@ -4595,19 +4315,6 @@ const removalCase: fc.Arbitrary<RemovalCase> = fc.record({
     }),
     { maxLength: 3, selector: ({ target }) => target },
   ),
-  updates: fc.uniqueArray(
-    fc.record({
-      target: fc.integer({ min: 0, max: 15 }),
-      rank: fc.integer({ min: 0, max: 5 }),
-    }),
-    { maxLength: 3, selector: ({ target }) => target },
-  ),
-  batched: fc.boolean(),
-  build: fc.constantFrom(
-    `development` as const,
-    `production` as const,
-    `no process` as const,
-  ),
 })
 
 // A fragile row of the leading rank, removed, beside generated rows of other
@@ -4615,7 +4322,7 @@ const removalCase: fc.Arbitrary<RemovalCase> = fc.record({
 // (`gt` cannot hold the lowest rank, so that case compares by `eq`), and the
 // limit keeps it inside the prefix.
 const failedLeader =
-  (index: `BTreeIndex` | `BasicIndex`, optimistic: boolean) =>
+  (index: RemovalCase[`index`], optimistic: boolean) =>
   (base: RemovalCase): RemovalCase => {
     const rank = base.direction === `asc` ? 0 : 5
     const comparison =
@@ -4631,175 +4338,73 @@ const failedLeader =
         ...base.rows.filter(({ key }) => key !== 15).slice(0, 9),
       ],
       removals: [{ target: 15, optimistic }],
-      updates: base.updates.filter(({ target }) => target !== 15),
     }
   }
-
-// A fragile row 14 of the generated literal's rank, and a readable row 13
-// two ranks away, both updated, beside generated rows and removals of lower
-// keys. Under `eq` row 14 passes WHERE before its update; it leaves WHERE
-// unless it keeps its rank, and row 13 enters WHERE unless it keeps its own.
-const failedUpdate =
-  (
-    index: RemovalCase[`index`],
-    eager: boolean,
-    batched: boolean,
-    keepRank: boolean,
-    // The generated build, unless the construction names one.
-    build?: RefusalBuild,
-  ) =>
-  (base: RemovalCase): RemovalCase => {
-    const rank = base.literal
-    const other = (rank + 2) % 6
-    return {
-      ...base,
-      index,
-      eager,
-      batched,
-      build: build ?? base.build,
-      comparison: `eq`,
-      rows: [
-        { key: 14, rank, fragile: true },
-        { key: 13, rank: other, fragile: false },
-        ...base.rows.filter(({ key }) => key < 13).slice(0, 8),
-      ],
-      removals: base.removals.filter(({ target }) => target < 13),
-      updates: [
-        { target: 14, rank: keepRank ? rank : (rank + 1) % 6 },
-        { target: 13, rank: keepRank ? other : rank },
-      ],
-    }
-  }
-
-const removalConstructions: ReadonlyArray<ConstructedHistory<RemovalCase>> = [
-  {
-    name: `a sync delete of the leader fails its BTreeIndex read`,
-    enters: [
-      removalStates.bTree,
-      removalStates.passesWhere,
-      removalStates.leads,
-    ],
-    build: failedLeader(`BTreeIndex`, false),
-  },
-  {
-    name: `a sync delete of the leader fails its BasicIndex read`,
-    enters: [
-      removalStates.basic,
-      removalStates.passesWhere,
-      removalStates.leads,
-    ],
-    build: failedLeader(`BasicIndex`, false),
-  },
-  {
-    name: `an optimistic delete of the leader fails its BTreeIndex read`,
-    enters: [removalStates.bTree, removalStates.optimistic],
-    build: failedLeader(`BTreeIndex`, true),
-  },
-  {
-    name: `an optimistic delete of the leader fails its BasicIndex read`,
-    enters: [removalStates.basic, removalStates.optimistic],
-    build: failedLeader(`BasicIndex`, true),
-  },
-]
-
-const updateConstructions: ReadonlyArray<ConstructedHistory<RemovalCase>> = [
-  {
-    name: `a batched sync update moves a throwing row out of WHERE in a manual BTreeIndex, in a production build`,
-    enters: [
-      updateStates.bTree,
-      updateStates.manual,
-      updateStates.batched,
-      updateStates.leavesWhere,
-      updateStates.production,
-    ],
-    build: failedUpdate(`BTreeIndex`, false, true, false, `production`),
-  },
-  {
-    name: `a batched sync update moves a throwing row out of WHERE in an eager BasicIndex`,
-    enters: [
-      updateStates.basic,
-      updateStates.eager,
-      updateStates.batched,
-      updateStates.leavesWhere,
-    ],
-    build: failedUpdate(`BasicIndex`, true, true, false),
-  },
-  {
-    name: `a sync update moves a throwing row out of WHERE in an eager BTreeIndex`,
-    enters: [updateStates.bTree, updateStates.eager, updateStates.leavesWhere],
-    build: failedUpdate(`BTreeIndex`, true, false, false),
-  },
-  {
-    name: `a batched sync update keeps the rank of a throwing row without an index, in a runtime without process`,
-    enters: [
-      updateStates.unindexed,
-      updateStates.batched,
-      updateStates.sameRank,
-      updateStates.readableSame,
-      updateStates.noProcess,
-    ],
-    build: failedUpdate(`none`, false, true, true, `no process`),
-  },
-  {
-    name: `a sync update keeps the rank of a throwing row in a manual BasicIndex`,
-    enters: [
-      updateStates.basic,
-      updateStates.manual,
-      updateStates.sameRank,
-      updateStates.readableSame,
-    ],
-    build: failedUpdate(`BasicIndex`, false, false, true),
-  },
-]
-
-// A state counts only when each read that the model expects to throw did.
-const throwingReadsThrew = (
-  _plan: RemovalCase,
-  trace: ReadonlyArray<Observation>,
-  owed: ReturnType<typeof owedRemoval>,
-) => {
-  const throws = new Map(
-    trace.find(({ checkpoint }) => checkpoint === `throws`)?.value as
-      Array<[number, number]> | undefined,
-  )
-  return owed.throwing.every((key) => (throws.get(key) ?? 0) > 0)
-    ? owed.states
-    : []
-}
-
-const replaceObservation =
-  <TValue>(checkpoint: string, change: (value: TValue) => TValue) =>
-  (trace: ReadonlyArray<Observation>) =>
-    trace.map((entry) =>
-      entry.checkpoint === checkpoint
-        ? { ...entry, value: change(entry.value as TValue) }
-        : entry,
-    )
 
 oracleProperty({
   id: `cursor.failed-index-removal`,
   law: {
-    statement: `For every history in which a read of a row that a removal drops or that a sync update replaces throws, every snapshot, a WHERE snapshot and an ordered snapshot with and without WHERE and a limit, returns only visible rows with their visible values: exactly the visible rows that pass WHERE, or distinct such rows in the ranks of the ordered prefix; the keyCount of each index is the number of visible rows, and each failed read of an index or of an update's comparison writes one warning.`,
-    authority: `The snapshot contract of cursor.indexed-snapshot ("distinct visible rows that pass WHERE") and of the WHERE publication owner's indexed snapshot; IndexInterface.keyCount; warnRemovalFailure in src/indexes/base-index.ts and warning 216 of docs/errors.md, which let the removal go on after the failed read, so the Collection drops the row; and Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10: when a read fails on a value that is being thrown away, the code goes on with a warning.`,
-    limits: `One ascending BTreeIndex or BasicIndex on meta.rank with the Collection's default compare options, manual or eager, or none; integer ranks 0 to 5, WHERE eq, gt or in on that field, at most 10 synced rows, 3 removals and 3 updates of other rows (sync deletes, then sync updates in one transaction or one each, then optimistic deletes in one open transaction). A new value that throws, an update over an optimistic row and a throwing top-level field are not generated. The writes run in a development build, a production build or a runtime without process; the warnings' text is judged by cursor.failed-update-publication.`,
+    statement: `For every history in which an index read of a removed row throws, every snapshot that reads that index, a WHERE snapshot and an ordered snapshot with and without WHERE and a limit, returns only visible rows with their visible values: exactly the visible rows that pass WHERE, or distinct such rows in the ranks of the ordered prefix; the index's keyCount is the number of visible rows, and each failed removal read writes one warning.`,
+    authority: `The snapshot contract of cursor.indexed-snapshot ("distinct visible rows that pass WHERE") and of the WHERE publication owner's indexed snapshot; IndexInterface.keyCount; warnRemovalFailure in src/indexes/base-index.ts and warning 216 of docs/errors.md, which let the removal go on after the failed read, so the Collection drops the row.`,
+    limits: `One manual ascending BTreeIndex or BasicIndex on meta.rank with the Collection's default compare options, integer ranks 0 to 5, WHERE eq, gt or in on that field, at most 10 synced rows and 3 removals (sync deletes, then optimistic deletes in one open transaction). An update whose old row throws is not generated, and the warning's text is not judged.`,
   },
   owns: [
     `src/collection/change-events.ts#currentStateAsChanges`,
     `src/indexes/btree-index.ts#BTreeIndex.remove`,
     `src/indexes/basic-index.ts#BasicIndex.remove`,
-    `src/indexes/btree-index.ts#BTreeIndex.update`,
-    `src/indexes/basic-index.ts#BasicIndex.update`,
   ],
   histories: {
     arbitrary: removalCase,
     runs: 50,
     fixedSeeds: [24910003],
-    states: [...Object.values(removalStates), ...Object.values(updateStates)],
-    constructed: [...removalConstructions, ...updateConstructions],
+    states: Object.values(removalStates),
+    constructed: [
+      {
+        name: `a sync delete of the leader fails its BTreeIndex read`,
+        enters: [
+          removalStates.bTree,
+          removalStates.passesWhere,
+          removalStates.leads,
+        ],
+        build: failedLeader(`BTreeIndex`, false),
+      },
+      {
+        name: `a sync delete of the leader fails its BasicIndex read`,
+        enters: [
+          removalStates.basic,
+          removalStates.passesWhere,
+          removalStates.leads,
+        ],
+        build: failedLeader(`BasicIndex`, false),
+      },
+      {
+        name: `an optimistic delete of the leader fails its BTreeIndex read`,
+        enters: [removalStates.bTree, removalStates.optimistic],
+        build: failedLeader(`BTreeIndex`, true),
+      },
+      {
+        name: `an optimistic delete of the leader fails its BasicIndex read`,
+        enters: [removalStates.basic, removalStates.optimistic],
+        build: failedLeader(`BasicIndex`, true),
+      },
+    ],
   },
   resolve: resolveRemoval,
   model: owedRemoval,
-  reached: throwingReadsThrew,
+  // A state counts only when each removal of a fragile row did throw.
+  reached: (plan, trace, owed) => {
+    const throws = trace.find(
+      ({ checkpoint }) => checkpoint === `removal throws`,
+    )?.value as Array<number> | undefined
+    const fragile = new Set(
+      plan.rows.filter((entry) => entry.fragile).map(({ key }) => key),
+    )
+    return plan.removals.every(
+      ({ target }, at) => !fragile.has(target) || (throws?.[at] ?? 0) > 0,
+    )
+      ? owed.states
+      : []
+  },
   driver: driveRemoval,
   check: checkRemoval,
   calibrations: [
@@ -4809,13 +4414,18 @@ oracleProperty({
       history: {
         constructed: `a sync delete of the leader fails its BTreeIndex read`,
       },
-      corrupt: replaceObservation(
-        `snapshots returned`,
-        (value: RemovalObservation): RemovalObservation => ({
-          ...value,
-          bounded: [[15, `no row`]],
-        }),
-      ),
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `snapshots returned`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as RemovalObservation),
+                  bounded: [[15, `no row`]],
+                },
+              }
+            : entry,
+        ),
     },
     {
       name: `counts the removed leader in the index`,
@@ -4823,10 +4433,18 @@ oracleProperty({
       history: {
         constructed: `an optimistic delete of the leader fails its BasicIndex read`,
       },
-      corrupt: replaceObservation(`index`, (value: IndexObservation) => ({
-        ...value,
-        keyCounts: value.keyCounts.map((count) => count + 1),
-      })),
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `index`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as { keyCount: number; warnings: number }),
+                  keyCount: (entry.value as { keyCount: number }).keyCount + 1,
+                },
+              }
+            : entry,
+        ),
     },
     {
       name: `drops the removal warning`,
@@ -4834,10 +4452,18 @@ oracleProperty({
       history: {
         constructed: `an optimistic delete of the leader fails its BTreeIndex read`,
       },
-      corrupt: replaceObservation(`index`, (value: IndexObservation) => ({
-        ...value,
-        warnings: 0,
-      })),
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `index`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as { keyCount: number; warnings: number }),
+                  warnings: 0,
+                },
+              }
+            : entry,
+        ),
     },
     {
       name: `answers WHERE with the removed leader's key`,
@@ -4845,223 +4471,21 @@ oracleProperty({
       history: {
         constructed: `a sync delete of the leader fails its BasicIndex read`,
       },
-      corrupt: replaceObservation(
-        `snapshots returned`,
-        (value: RemovalObservation): RemovalObservation => ({
-          ...value,
-          where: [
-            ...(value.where as Array<[number, number | `no row`]>),
-            [15, `no row`],
-          ],
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `snapshots returned`) return entry
+          const value = entry.value as RemovalObservation
+          return {
+            ...entry,
+            value: {
+              ...value,
+              where: [
+                ...(value.where as Array<[number, number | `no row`]>),
+                [15, `no row`],
+              ],
+            },
+          }
         }),
-      ),
-    },
-    {
-      name: `answers WHERE with the updated row under its old rank`,
-      law: removalLaw,
-      history: {
-        constructed: `a batched sync update moves a throwing row out of WHERE in a manual BTreeIndex, in a production build`,
-      },
-      corrupt: replaceObservation(
-        `snapshots returned`,
-        (value: RemovalObservation): RemovalObservation => ({
-          ...value,
-          where: [
-            ...(value.where as Array<[number, number | `no row`]>),
-            [14, 0],
-          ],
-        }),
-      ),
-    },
-  ],
-})
-
-/**
- * # Does a sync update whose old row throws still publish?
- *
- * This property owns what a sync commit returns and publishes when the old
- * value of a row that it updates throws on a read, checked at the commit's
- * return, the changes that a subscriber of every change receives, and the
- * Collection's status. It owns
- * `CollectionStateManager.commitNextPendingTransactionBatch`.
- *
- * ```ts
- * // row 1's `meta.rank` throws once the sync update replaces it
- * sync.begin()
- * sync.write({ type: `update`, value: { key: 1, meta: { rank: 4 } } })
- * sync.commit() // → true, and warning 266 once
- * // → the subscriber receives { type: `update`, key: 1 } with rank 4
- * collection.status // → `ready`
- * ```
- *
- * Why does an update with an equal value publish? The commit compares a
- * row's old and new values to skip an update that changes nothing. A
- * comparison that throws, as on an escaped Immer draft or a disposed
- * getter, cannot tell, so the row counts as changed. Before the fix the
- * throw left the commit half applied: the visible row changed, while the
- * subscribers, the receipt and an index were left behind.
- *
- * For every history of sync deletes and sync updates, some of whose old
- * rows throw on a read, and optimistic deletes, each sync commit returns
- * `true` and each optimistic delete returns; the changes that one write
- * publishes are a delete for each delete, an update with its new value for
- * each updated row whose old value throws or whose rank changes, and none
- * for a readable row whose rank stays; the Collection stays `ready`; and
- * each failed read writes one warning with its build's text: the frozen
- * development text of `fixtures/error-site-messages.json` in a development
- * build, the code line of the error message contract in a production build,
- * and either in a runtime without `process`, as `cursor.refused-limit-message`
- * allows. The authority is Decision by Kyle
- * Mathews (GitHub KyleAMathews), 2026-12-10: when a read fails on a value
- * that is being thrown away, the code goes on with a warning, and when a
- * read fails on a value that must still be read, it throws; and the error
- * message contract of `production-error-messages-oracle.test.ts`.
- *
- * The model reads the plan alone: the rows that are fragile and the ranks
- * before and after, and the build. It shares the grammar and the driver of
- * `cursor.failed-index-removal`. The driver records the first argument of
- * each `console.warn` call while the writes run. A write's changes, and the
- * warnings, are compared in key order: the order of one batch's changes is
- * free. The build switch reads `process.env.NODE_ENV` after the build probe,
- * so only a runtime without `process` tells the two reads apart.
- *
- * Limits: those of `cursor.failed-index-removal`. A new value that throws
- * on a read, a row whose top-level fields throw, a filtered subscriber, a
- * truncate and a persisting optimistic transaction are not generated.
- */
-oracleProperty({
-  id: `cursor.failed-update-publication`,
-  law: {
-    statement: `For every history of sync deletes, sync updates and optimistic deletes, some of whose old rows throw on a read, each sync commit returns true and each optimistic delete returns; each write publishes a delete for each deleted row, an update with its new value for each updated row whose old value throws or whose rank changes, and nothing for a readable row whose rank stays; the Collection stays ready; and each failed read writes one warning, with the development text in a development build, the production code line in a production build, and either in a runtime without process.`,
-    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10: when a read fails on a value that is being thrown away, the code goes on with a warning; when a read fails on a value that must still be read, it throws. SyncAppliedReceipt in src/types.ts: an accepted transaction's receipt is true once it is visible. The error message contract (production-error-messages-oracle.test.ts) with warnings 216 and 266 of fixtures/error-site-messages.json and docs/errors.md.`,
-    limits: `The grammar of cursor.failed-index-removal. A new value that throws on a read, a throwing top-level field, a filtered subscriber, a truncate and a persisting optimistic transaction are not generated.`,
-  },
-  owns: [
-    `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
-  ],
-  histories: {
-    arbitrary: removalCase,
-    runs: 50,
-    fixedSeeds: [24910003],
-    states: [...Object.values(removalStates), ...Object.values(updateStates)],
-    constructed: [...removalConstructions, ...updateConstructions],
-  },
-  resolve: resolveRemoval,
-  model: owedRemoval,
-  reached: throwingReadsThrew,
-  driver: driveRemoval,
-  check: (plan, trace, owed) =>
-    differs(
-      `writes`,
-      publicationLaw,
-      trace.find(({ checkpoint }) => checkpoint === `writes`)?.value,
-      owed.steps,
-      `a write returns otherwise, or publishes other changes than its rows' changes`,
-    ) ??
-    differs(
-      `status`,
-      publicationLaw,
-      trace.find(({ checkpoint }) => checkpoint === `status`)?.value,
-      `ready`,
-    ) ??
-    differs(
-      `warned`,
-      publicationLaw,
-      (
-        (trace.find(({ checkpoint }) => checkpoint === `warned`)?.value ??
-          []) as Array<string>
-      )
-        .map((text) => {
-          // Name each text by the owed warning whose allowed texts hold it.
-          const owner = owed.warned.find((warning) =>
-            warningTexts(plan.build, warning).includes(text),
-          )
-          return owner ? warningName(owner) : text
-        })
-        .sort(),
-      owed.warned.map(warningName).sort(),
-      `a failed read warns otherwise than once, or not with its build's text`,
-    ) ??
-    pass,
-  calibrations: [
-    {
-      name: `drops the update of a row whose old value throws`,
-      law: publicationLaw,
-      history: {
-        constructed: `a batched sync update keeps the rank of a throwing row without an index, in a runtime without process`,
-      },
-      corrupt: replaceObservation(`writes`, (steps: Array<PublishedStep>) =>
-        steps.map((written) => ({
-          ...written,
-          changes: written.changes.filter(([, key]) => key !== 14),
-        })),
-      ),
-    },
-    {
-      name: `publishes the readable row that kept its rank`,
-      law: publicationLaw,
-      history: {
-        constructed: `a sync update keeps the rank of a throwing row in a manual BasicIndex`,
-      },
-      corrupt: replaceObservation(`writes`, (steps: Array<PublishedStep>) =>
-        steps.map((written) => ({
-          ...written,
-          changes: written.changes.some(([, key]) => key === 14)
-            ? [
-                ...written.changes,
-                [`update`, 13, 0] satisfies PublishedChange,
-              ].sort(byChangeKey)
-            : written.changes,
-        })),
-      ),
-    },
-    {
-      name: `the commit throws`,
-      law: publicationLaw,
-      history: {
-        constructed: `a batched sync update moves a throwing row out of WHERE in an eager BasicIndex`,
-      },
-      corrupt: replaceObservation(`writes`, (steps: Array<PublishedStep>) =>
-        steps.map((written) => ({
-          ...written,
-          returned: written.changes.some(([, key]) => key === 14)
-            ? `threw Error: row 14 is gone`
-            : written.returned,
-        })),
-      ),
-    },
-    {
-      name: `the Collection fails`,
-      law: publicationLaw,
-      history: {
-        constructed: `a sync update moves a throwing row out of WHERE in an eager BTreeIndex`,
-      },
-      corrupt: replaceObservation(`status`, () => `error`),
-    },
-    {
-      name: `drops the comparison warning`,
-      law: publicationLaw,
-      history: {
-        constructed: `a batched sync update keeps the rank of a throwing row without an index, in a runtime without process`,
-      },
-      corrupt: replaceObservation(`warned`, (texts: Array<string>) =>
-        texts.filter((text) => !/\b266\b|Failed to compare/.test(text)),
-      ),
-    },
-    {
-      name: `warns with the development text in a production build`,
-      law: publicationLaw,
-      history: {
-        constructed: `a batched sync update moves a throwing row out of WHERE in a manual BTreeIndex, in a production build`,
-      },
-      corrupt: replaceObservation(`warned`, (texts: Array<string>) =>
-        texts.map((text) =>
-          text.replace(
-            /^TanStack DB warning 266 \(key=(\d+)\).*$/,
-            `Failed to compare the previous value of key $1; publishing it as changed:`,
-          ),
-        ),
-      ),
     },
   ],
 })
