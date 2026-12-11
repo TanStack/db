@@ -142,6 +142,7 @@ const otherProperties: ReadonlyArray<string> = [
   `trusted-provider-collation.group-key`,
   `trusted-provider-collation.predicate`,
   `trusted-provider-collation.hints`,
+  `trusted-provider-collation.identity`,
   `mixed-index-order.public-order`,
   `mixed-index-order.on-demand-window`,
   `derived-publication.queued-batches`,
@@ -218,7 +219,7 @@ const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/trusted-provider-collation-oracle.test.ts`,
     `trusted-provider-collation`,
-    `window predicate hints ties group-key`,
+    `window predicate hints ties group-key identity`,
   ],
   [
     `db/tests/query/mixed-index-order-oracle.test.ts`,

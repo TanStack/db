@@ -44,6 +44,7 @@ import {
   lte,
   max,
 } from '../../src/query/index.js'
+import { getLoadSubsetDemandKey } from '../../src/query/ir-stable-identity.js'
 import { PropRef } from '../../src/query/ir.js'
 import { computeSubscriptionOrderByHints } from '../../src/query/live/utils.js'
 import { buildCursor, canExpressCursorOrder } from '../../src/utils/cursor.js'
@@ -604,6 +605,44 @@ type CollatedGt = (
   collation: CustomStringCollation,
 ) => ReturnType<typeof gt>
 
+// A collation decides which rows a comparison selects, so a provider request
+// keyed without it could answer a differently collated one. The model compares
+// comparator references: an equal copy of a collation is the same order.
+const reversedLabels = (left: string, right: string) =>
+  compareLabels(right, left)
+const identityCollations = {
+  none: undefined,
+  trusted: trustedCollation,
+  'trusted copy': { ...trustedCollation },
+  reversed: { ...trustedCollation, compare: reversedLabels },
+} satisfies Record<string, CustomStringCollation | undefined>
+type IdentityCollation = keyof typeof identityCollations
+const identityNames = Object.keys(
+  identityCollations,
+) as Array<IdentityCollation>
+const identityCases = identityNames.flatMap((first) =>
+  identityNames.map((second) => ({ first, second })),
+)
+
+function runIdentityCell({
+  first,
+  second,
+}: (typeof identityCases)[number]): void {
+  const label = new PropRef([`label`])
+  const key = (name: IdentityCollation) =>
+    getLoadSubsetDemandKey({
+      where: (gt as never as CollatedGt)(
+        label,
+        `b`,
+        identityCollations[name] as CustomStringCollation,
+      ),
+      limit: 3,
+    })
+  expect(key(first) === key(second), `shared demand identity`).toBe(
+    identityCollations[first]?.compare === identityCollations[second]?.compare,
+  )
+}
+
 describe(`custom string collation trusted to the provider`, () => {
   oracleProperty({
     id: `trusted-provider-collation.group-key`,
@@ -620,6 +659,25 @@ describe(`custom string collation trusted to the provider`, () => {
     driver: (plan, observe) =>
       recordAssertionJudgment(`collated group key`, plan, observe, () =>
         runGroupKeyCell(plan.cell),
+      ),
+    check: forwardAssertionJudgment,
+  })
+
+  oracleProperty({
+    id: `trusted-provider-collation.identity`,
+    law: {
+      statement: `Two collated comparisons share a provider demand identity only when they carry the same comparator.`,
+      authority: `The collation parameter of gt, gte, lt and lte in query/builder/functions.ts, and the demand identity law in ir-stable-identity-oracle.test.ts.`,
+      limits: `One gt over no collation, a trusted collation, an equal copy of it and a reversed comparator, in every ordered pair.`,
+    },
+    owns: ['src/query/ir-stable-identity.ts#getLoadSubsetDemandKey'],
+    histories: identityCases,
+    label: ({ first, second }) => `${first} against ${second}`,
+    resolve: (cell) => ({ cell }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(`collated demand identity`, plan, observe, () =>
+        runIdentityCell(plan.cell),
       ),
     check: forwardAssertionJudgment,
   })
