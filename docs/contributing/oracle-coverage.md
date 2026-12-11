@@ -2518,38 +2518,45 @@ join rows and three synced updates, with no index, a BasicIndex or a
 BTreeIndex, compare scans before and after indexing, an ordered read (equal
 values in one run), a live-query `eq` filter, range filters against a record
 probe, an inner join, query identity, demand keys and `getStableValueHash`,
-including an unequal record and a nested query key. Every row and probe is a
+including an unequal record and a nested query key, and a text look-alike
+spelled exactly as the record's serialized value. Every row and probe is a
 fresh instance with its own `valueOf()`,
 and a constructed history replaces an indexed group's first instance with an
 equal one. Rows and join rows also hold Map, Set, ArrayBuffer and RegExp
 subclasses whose `toJSON()` spells a record reference; they keep their built-in rule and
 never match a record probe or join row, and a constructed history places one
-among equal records. Plain records and arrays hold a throwing `toJSON`
-accessor that must not be read. Array range filters compare captures with
+among equal records. A class instance without `toJSON()` that holds the
+spelling keeps reference semantics and has no value hash. Plain records and
+arrays hold a throwing `toJSON` accessor that must not be read. An `inArray`
+scan and live query against the probe and an unequal value of its kind follow
+the same relation. Array range filters compare captures with
 shared and distinct object leaves, and a row that holds the capture array
 itself. A constructed history replaces an indexed reference value with a
 deep-equal one before updating its row. Each stored built-in carrier is also a
 reference probe: a filtered subscription, a live query, a functional filter, a
-filter over a plain, ordered or joined projection, a join with a Collection
+filter over a plain, ordered or joined projection, an ordered window over the
+ID index, a join with a Collection
 holding the same instance, pooled views with attached and detached observers, and a fresh scan hold exactly
 the rows that store it when each commit returns, and an Effect does once it has
 run. An unfiltered subscriber and live query, ID filters and pooled ID views
 that stay matched, and an Effect receive a change only when a row's value
-changed, and a real update beside a replacement in one batch still reaches an
+changed, never an empty batch, detached observers of the source and of a query
+over it keep their snapshots through a deep-equal replacement, and a real update beside a replacement in one batch still reaches an
 Effect, and a `distinct` query shows an instance some row still holds, with
 at least one row and at most one per source row. A Date range bound and its
 timestamp have different query identities over a record row. It does
-not cover `inArray` (fixed tests in
-`ir-stable-identity.test.ts`), on-demand or persisted sources, exact-output
-identity, which keeps reference semantics, or throwing `toJSON()` methods.
+not cover `inArray` over a list a row holds, optimistic writes, on-demand or
+persisted sources, exact-output identity, which keeps reference semantics, or
+throwing `toJSON()` methods.
 Its second property (`serialized-value.array-order`) checks `gt`, `gte`, `lt`
 and `lte` over generated arrays that mix value classes, record-shaped
 `toJSON()` classes, plain objects, numbers, text (one numeric), nulls,
 PlainDates, symbols, a typed array subclass and self-referencing arrays
 against an independent order
 model, including the native operators' throws, with the right operand's
-objects given runtime identities first, and each value class instance
-serialized at most once. Every array orders element by element. Over every
+objects given runtime identities first, each value class instance
+serialized at most once, and no Set built to compare two values that are not
+arrays. Every array orders element by element. Over every
 pair and triple of a history's array operands it checks that opposite pairs
 have opposite signs and that the order is transitive, that range predicates
 agree with `ascComparator` wherever an independent sort model says sorting
@@ -2576,20 +2583,34 @@ rows by real updates or deep-equal replacements and may dispose the Effect,
 and the model gives the one batch. `serialized-value.pooled-residual-swap`
 applies batches of moves, real updates, deep-equal sort-field and tag
 replacements, and tag serialization changes behind the same enumerable fields
-to a pooled group with or without a residual reference filter, in key or
-sort-field order. It compares attached and detached readers with the rows that
+to a pooled group with or without a residual reference filter, in key order or
+by a Map or value-class sort field. It compares attached and detached readers,
+and an ordinary ordered live query over the same filter, with the rows that
 pass, in order, with their tag's serialization, and requires a batch of
 deep-equal replacements that leaves the group's order and the shown rows as
-they were to keep the attached snapshot and notify no subscriber. In a residual
-view, a replacement that moves a row only past rows the view filters out is
-outside that silence claim. The deep-equality owner's `utils.44` requires row
+they were to keep the attached snapshot and notify no subscriber. A wide group
+adds sixteen filler rows that one batch moves into the residual filter, so the
+ordered query's window takes them in one sorted merge by a value-class sort
+field, and an equal stamp keeps a row's place. Residual views mounted, read and
+unmounted without a cleanup must cost a later deep-equal replacement no field
+reads. In a residual view, a replacement that moves a row only past rows the
+view filters out is outside that silence claim. The deep-equality owner's `utils.44` requires row
 equality to tell apart value classes whose serialization differs behind equal
 enumerable fields, bare, in a record or in an array. The
 distinct representative oracle requires a shown payload to stay while the
-inputs that hold it do, and `ivm.distinct-support-collisions` adds and removes
+inputs that hold it do, and its fixed property calibrates the contribution
+check with mutant operators that show a payload no source row holds or holds
+no longer, and `ivm.distinct-support-collisions` adds and removes
 the four inputs of one verified digest family against a multiset model summed
 by output key and payload, with zero-weight inputs before a world's changes
 and self-referencing keys and payloads outside the selection.
+The [React receiver](https://github.com/TanStack/db/blob/main/packages/react-db/tests/value-class-query-identity-oracle.test.tsx)
+(`react.value-class-query-identity`) rerenders `useLiveQuery` with fresh
+value-class captures for `eq`, a ranked `gt` bound and an array `gte` with a
+shared or distinct plain object element, derived or keyed. A small model keeps
+the Collection exactly when the serialization is unchanged and gives the rows
+by text order. The hook compares an explicit `queryKey` structurally, so keys
+hold a record reference whose enumerable fields spell its serialization.
 
 The
 [Temporal index order tests](https://github.com/TanStack/db/blob/main/packages/db/tests/temporal-index-order.test.ts)
