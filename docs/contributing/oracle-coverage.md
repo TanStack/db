@@ -6182,6 +6182,9 @@ buffered source receipt share the same error when the row-key callback
 aborts application. Its successful control checks both receipts and
 the durable row. A partial update over a DbClient seed also preserves the
 fields the source did not write, including when SQLite had no seed row.
+`persistence.remote-subset-relations` checks that the remote subset wire
+admits a load with a relation hint and transports the same request as the
+load without it.
 
 The independent review adds controlled validation histories in which an
 unrelated notice refreshes a cache seed and a later DbClient chunk replaces

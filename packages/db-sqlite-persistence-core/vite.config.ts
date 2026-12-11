@@ -42,6 +42,7 @@ const config = defineConfig({
         `tests/persisted-optimistic-history-oracle.property.test.ts`,
         `tests/sync-metadata-missing-row-oracle.test.ts`,
         `tests/sync-metadata-recovery-oracle.test.ts`,
+        `tests/remote-subset-relations-oracle.test.ts`,
       ],
     },
   },
