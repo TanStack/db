@@ -113,7 +113,10 @@ filter without a WHERE, and the row's WHERE otherwise.
   without a row. (Correction, 2026-12-09: a removal whose index read throws
   only warned, and both built-in indexes kept the key. The review fixes in
   the [filtered, bounded scan record](2026-12-08-filtered-bounded-scan.md#review-fixes-2026-12-09)
-  make the indexes drop it, and `cursor.failed-index-removal` judges it.) On the code before the change, the mutant that never takes
+  make the indexes drop it, and `cursor.failed-index-removal` judges it.
+  Superseded on 2026-12-11: such a removal now throws its read's error and
+  the Collection crashes, and `cursor.failed-index-removal` is retired; see
+  [Warning 216 removed](2026-12-08-filtered-bounded-scan.md#warning-216-removed-decided-2026-12-11).) On the code before the change, the mutant that never takes
   the guard passed every history of `cursor.indexed-snapshot`, with optimistic
   inserts, updates and deletes under a manual and an eager index.
 - Each index treats a missing filter as "accept"

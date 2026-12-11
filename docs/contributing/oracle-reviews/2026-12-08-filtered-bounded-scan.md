@@ -701,6 +701,11 @@ the fix; the A1 mutants are also the RED of the strengthened driver of
 | A4: a later cursor page misses a tie of another numeric type | `comparison.mixed-kind-order.limited-snapshot`, its driver extended with a later page from the last row's value (state "a bounded read that ends inside a group of tied rows"); its limits no longer exclude later pages | the page after `2` never loads `2n`, and the random campaign found `Date(-2)` beside `-2n` | the boundary ties come from the index's comparator group, `index.rangeQuery({ from: v, to: v })`, instead of `eq` | the `eq` tie load: 4 units fail under `mixed-kind order` |
 | A6: a zero limit scans and sorts every row | work only; `cursor.filtered-bounded-scan-host` reads `limit: 0` in every history under the framework's work bound | none: the answer was right | `getOrderedKeys` returns `[]` for a limit of zero or less after the `optimizedOnly` check, and a scan keeps `limit ?? Infinity` rows | see the gap runs below |
 
+A1 is superseded on 2026-12-11: see "Warning 216 removed: decided
+(2026-12-11)" below. A removal whose read throws now throws that error, the
+property `cursor.failed-index-removal` is retired, and the fix of
+`c15ded3b6` is gone with the warning. The row above is kept as it was.
+
 ### A4 through a public live query
 
 The reviewer's history reproduces. A source of numbers `0, 4, 0, 1, 4` has
@@ -801,6 +806,9 @@ Arca. Keys are compared with the baseline runs at `752bd4d40`.
   mutant applied); `values()` → `undefined` throws a TypeError out of the
   sync write. This is a gap-runner problem with this source set, which
   predates these fixes; it is reported here, not closed.
+  (Superseded on 2026-12-11: the lines these six mutants changed are
+  gone, with `warnRemovalFailure`; see "Warning 216 removed: decided
+  (2026-12-11)".)
 - `CollectionSubscription.requestLimitedSnapshot` alone, with its 17
   owners (the eight above and the nine oracle files that own
   `src/collection/subscription.ts`), `--source src/collection/subscription.ts
@@ -913,6 +921,8 @@ wrapper taken out and each mutant switched on in turn, the
 (M30) fails 10 units with a TypeError out of the sync write. With no mutant
 switched on, all 21 units pass. This is the same judgment the gap report
 would make once the runner is fixed, but it is not a gap-report kill.
+(Superseded on 2026-12-11: the code these mutants changed was removed;
+see "Warning 216 removed: decided (2026-12-11)".)
 
 ### A sync update whose old row throws: a law question (2026-12-09)
 
@@ -1052,6 +1062,8 @@ errors." The maintainer then chose to remove the old-value warning too. So:
    comparison is the unguarded `!sameRowValue(...)` of `3518567a8`. Warning
    266 leaves `docs/errors.md` and the error-site fixture; it was never
    released. Warning 216 (`warnRemovalFailure`, on main) stays.
+   (Superseded the same day: warning 216 is removed too; see "Warning 216
+   removed: decided (2026-12-11)".)
 2. A new value's nested read throws: core does nothing. With an index the
    commit still crashes the Collection; without one the update publishes.
 3. A top-level field that throws in `write` is cheap to detect, so `write`
@@ -1082,6 +1094,9 @@ the Collection still holds the row. Under ROW-READ that row is unreadable
 while held, so the dimension is outside core's contract by the same
 decision. It judges warning 216 and the drop by key (`c15ded3b6`), and
 warning 216 is on main, so it stays until the maintainer decides.
+(Superseded the same day: the maintainer decided, and the dimension is
+retired with the whole property; see "Warning 216 removed: decided
+(2026-12-11)".)
 `cursor.throwing-order-read` (decision of 2026-12-09: a snapshot whose
 `orderBy` read throws throws that error) also writes synced rows whose
 nested getter always throws, beside optimistic ones; it is unchanged too.
@@ -1240,6 +1255,137 @@ removes `syncedRowChanged` and moves one existing statement in `write`; the
 +4 Brotli bytes of the package bundle come from compressing the smaller
 output, with no new code.
 
+### Warning 216 removed: decided (2026-12-11)
+
+Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-11, the rule of
+"Unreadable sync rows: decided" above: "for weird errors that are bugs in
+sync sources we should either do nothing in core & just enforce proper
+behavior using the adapter conformance oracles or if it's cheap to detect,
+throw errors." For warning 216 (`warnRemovalFailure`, on main), the same
+day: "change in this PR but let's skip further mutation runs."
+
+So a row that an index cannot read while it removes or updates the row is
+outside core's contract, and ROW-READ judges the source that wrote it.
+Core does nothing for it: the read's error propagates.
+
+**Removed** (`4251a9177`). `warnRemovalFailure` and warning 216 leave
+`src/indexes/base-index.ts`, `docs/errors.md` and
+`tests/fixtures/error-site-messages.json`; nothing else emitted or named it.
+`BTreeIndex.remove` and `BasicIndex.remove` lose their `catch`: each now
+reads the removed row's value once, as `add` does, and a throw leaves the
+index unchanged. Gone with the catch are the recovery of `c15ded3b6`, the
+search of every BTree group and of every BasicIndex sorted value for the
+key, and BasicIndex's drop of the key from `indexedKeys` alone, which is on
+main. The two index types were the only callers: no other class extends
+`BaseIndex`, and `ReverseIndex` is an `IndexReader` with no write methods.
+
+**Design.** Removal still reads. Dropping a key without a read needs the
+key's value: `BTreeIndex` keeps it only inside the group, which a key
+cannot find without a search of every group, and `BasicIndex` does not keep
+it at all. Either way needs a scan per removal or a new map from key to
+value, which is new state. Letting the throw propagate deletes the most
+code and every branch of the old path.
+
+**Update.** `BTreeIndex.update` and `BasicIndex.update` are unchanged.
+When a read throws they fall back to `remove` and then `add`. A failed read
+of the old row now throws from `remove`, before the index changes. A
+failed read of the new row still removes the old entry and throws error 99
+from `add` (`index-update-short-circuit.test.ts` keeps that).
+`updateIndexes` crashes the Collection on either throw, as for any failed
+index update (`index-update.collection-boundary`).
+
+**Retired** (`a7cf57b60`). `cursor.failed-index-removal` with its law, its
+five declared states, its four constructions, its four calibrations, its
+budget (`runs: 50`, fixed seed 24910003), its entry in
+`staticOracleProperties` and its replay suffix. Its histories wrote synced
+rows whose `meta.rank` throws once the driver removes them, while the
+Collection still holds them: under ROW-READ such a row is outside core's
+contract. Without them the property judged only removals of readable rows,
+which the owners below already judge, so nothing of it is left to judge.
+The retirement is allowed because the production code that it judged
+changed: the warning, the recovery and their mutants are gone. The 21
+units that it registered go with it: `cursor-oracle.property.test.ts`
+passes 353 units, where it passed 374. The unit test "indexes a key again
+after its removal read failed" in `index-update-short-circuit.test.ts`,
+which pinned the old recovery, is removed too. `pnpm lint:changed` reports
+no removed budget, because it compares with `origin/main`, where the
+property never existed. `cursor.throwing-order-read` is unchanged: it is a
+throw law, and its read's error propagates.
+
+**The law that is left.** For readable rows, a removal drops exactly the
+removed key from a `BTreeIndex` or a `BasicIndex`. These existing owners
+judge it, each for both index types:
+
+- `index-update.reference-model` (`index-update-oracle.property.test.ts`):
+  direct `remove` in generated put, delete and build histories, against a
+  source Map, on key count, membership, equality and range lookups and full
+  ordered reads after each action. It owns both index files.
+- `collection-state.eager-index-history` and
+  `collection-state.eager-index-replacement`
+  (`change-event-history-oracle.test.ts`): deletes through a Collection
+  with an eager index.
+- `where-predicate.publication`
+  (`where-predicate-publication-oracle.property.test.ts`): sync deletes
+  through a Collection with a manual index, compared at each snapshot.
+
+GREEN at `4251a9177`, `TANSTACK_DB_ORACLE_SEED=24910003`: the three files
+pass 512, 753 and 29 units, and `cursor-oracle.property.test.ts` 353. The
+whole `pnpm --filter @tanstack/db test:oracles` passes 44800 units in 94
+files (on a warm-pool Arclet).
+
+**Mutants** (hand mutants of the new removal code, each on top of
+`4251a9177`, same seed): `BTreeIndex.remove` without its
+`removeFromBucket` call, and `BasicIndex.remove` without its
+`removeFromBucket` call, so the removal skips the key. Each fails 37 units
+of `index-update-oracle.property.test.ts` (first under
+`index-update.reference-model`: "expected [ 'new' ] to deeply equal []" at
+the delete of the required prefix, then `exact-identity`,
+`custom-comparator`, `mixed-key-deletion`, `mixed-key-history`,
+`temporal-key-owners`, `binary-ownership` and
+`rejected-comparator-writes`), 4 of `change-event-history-oracle.test.ts`
+(the eager history in both campaigns and both replacement histories) and 5
+of `where-predicate.publication` (both campaigns and three calibrations
+whose clean run fails).
+
+**Gap runs: waived.** The maintainer's "let's skip further mutation runs"
+is the allowance for the gaps of the changed functions,
+`BTreeIndex.remove` and `BasicIndex.remove`, and for the deleted
+`warnRemovalFailure`. No gap report was run for this change.
+
+**Code weight.** `pnpm size:compare --packages db` against the merge-base
+with origin/main (`16ce7c0e5`): db 110820 → 110577 gzip (−243), −258
+Brotli; `app` eager 82866 → 82686 gzip (−180), 73622 → 73494 Brotli
+(−128). Against `7256c9663` (`--base 7256c9663 --exact-base --files`): db
+110648 → 110577 gzip (−71), −135 Brotli (`base-index.js` −49,
+`btree-index.js` −96, `basic-index.js` −160 minified bytes); every
+scenario, `app` included, is unchanged, because none of them ships a
+`BTreeIndex` or a `BasicIndex`.
+
+**Limits.**
+
+- `cursor.indexed-snapshot` does not kill the `BTreeIndex` mutant: all 353
+  units of `cursor-oracle.property.test.ts` pass with it, although its
+  histories include an optimistic delete of the index's leader. Why that
+  history does not see the stale key was not investigated, so that owner
+  is not named above.
+- A row that the application writes (an optimistic insert, `initialData`)
+  and that becomes unreadable is not a sync-source bug, and ROW-READ does
+  not judge it. Core does nothing for it either: its removal now throws and
+  crashes the Collection, where on main it warned and kept a stale entry.
+  No oracle generates such a row.
+- `BasicIndex.update` skips a same-value update only when `indexedKeys`
+  holds the key (`8ee783d7a`). That conjunct repaired a key that main's
+  failed removal had dropped from `indexedKeys` alone. A failed removal now
+  changes nothing, so every path that puts a key in a bucket also puts it
+  in `indexedKeys`, and the conjunct may decide nothing. It is not removed
+  here: that is a further production change, and its gaps would need the
+  mutation runs that were skipped.
+- A commit that throws partway can leave `isCommittingSyncTransactions`
+  set. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: "Leave
+  it." In `commitNextPendingTransactionBatch` the flag is reset before
+  `updateIndexes` runs, so a removal that throws there does not leave it
+  set.
+
 ### Open
 
 - The law question above: a sync update whose old row throws on a read.
@@ -1249,11 +1395,15 @@ output, with no new code.
 - The kept delete dimension of `cursor.failed-index-removal` and the synced
   rows of `cursor.throwing-order-read` write rows that are unreadable while
   the Collection holds them, which the 2026-12-11 decision puts outside
-  core's contract. They stay for the maintainer's decision.
+  core's contract. They stay for the maintainer's decision. Decided on
+  2026-12-11: `cursor.failed-index-removal` is retired with warning 216,
+  and `cursor.throwing-order-read` stays as a throw law; see "Warning 216
+  removed: decided (2026-12-11)".
 - The `hasMinValue` → `true` survivor of `requestLimitedSnapshot` above.
   Closed on 2026-12-10; see "Second review fixes".
 - The six `BTreeIndex.remove` mutants that no gap report judges until the
-  runner defects above are fixed upstream.
+  runner defects above are fixed upstream. Closed on 2026-12-11: the code
+  they changed was removed with warning 216.
 - The 37 older gaps in `requestLimitedSnapshot` (24 surviving, 11 blocked
   by owners that fail in the gap runner, 2 timeouts; runs `14c60f10a3aa` and
   `9e4feacd34f2`). This branch changed the function, so the ratchet owes a

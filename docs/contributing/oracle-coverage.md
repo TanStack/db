@@ -11036,46 +11036,35 @@ equality or comparison on another field. A WHERE that reads the throwing path,
 `optimizedOnly`, a manual index, a failing index write, and a subscription's
 snapshot request are outside.
 
-### An index read that fails on removal (2026-12-09)
+### An index read that fails on removal (retired 2026-12-11)
 
-`cursor.failed-index-removal` owns what a snapshot returns after a delete
-whose index expression throws on the removed row: `BTreeIndex` and
-`BasicIndex` warn (warning 216) and must still drop the key, so that an
-indexed WHERE snapshot holds exactly the visible rows that pass WHERE and an
-ordered snapshot, with and without WHERE and a limit, holds distinct such
-rows in the ranks of the ordered prefix. The index's public `keyCount` is
-the number of visible rows, and each failed removal read writes one warning.
-The authority is the snapshot contract of `cursor.indexed-snapshot`,
-`IndexInterface.keyCount`, and the removal warning of `warnRemovalFailure`,
-which lets the removal go on. The model is the plan's
-rows less the removed ones, filtered and sorted by rank. The driver stores
-each rank in a nested getter that throws once its row is removed, by a sync
-delete or an optimistic delete, and counts the throws, so a state is reached
-only when a removal read threw. Both index types, both delete kinds, a
-failed row inside WHERE and inside the limit are declared states with
-constructed histories in both campaigns. Before the fix both indexes kept
-the key and the snapshots returned it without a row. The
-[review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#review-fixes-2026-12-09)
-holds the evidence.
+`cursor.failed-index-removal` is retired. It judged what a snapshot
+returned after a delete whose index expression threw on the removed row:
+warning 216 and the drop of the key by `BTreeIndex.remove` and
+`BasicIndex.remove`. Decision by Kyle Mathews (GitHub KyleAMathews),
+2026-12-11: a row that a sync source writes and cannot read in full while
+the Collection holds it is a bug in that source, which the adapter
+conformance law ROW-READ judges, and core does nothing for it; and for
+warning 216, "change in this PR but let's skip further mutation runs". So
+an index removal or update whose read of the row throws now throws that
+error, the index is unchanged, and `updateIndexes` crashes the Collection.
+Warning 216 and `warnRemovalFailure` are gone, and gap runs for the changed
+functions are waived by that decision
+([the record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#warning-216-removed-decided-2026-12-11)).
 
-Limits: one manual ascending index on `meta.rank` with the Collection's
-default compare options, integer ranks, WHERE `eq`, `gt` or `in` on that
-field, at most 10 rows and 3 deletes. An update whose old row throws is not
-generated. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: a row
-that a sync source writes and cannot read in full is a bug in that source,
-which the adapter conformance law ROW-READ judges, and core does nothing for
-it ([the record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#unreadable-sync-rows-decided-2026-12-11)).
-The update dimension of 2026-12-10 and `cursor.failed-update-publication`
-were retired with it. Open: a fragile row of this property is written by a
-sync source and throws once it is removed, while the Collection still holds
-it, so under the same decision this dimension also lies outside core's
-contract. It is kept as it was, because it judges warning 216 and the drop
-by key in code on main, until the maintainer decides it. The warning's text
-is not judged. The gap runner cannot
-judge the `BTreeIndex.remove` mutants yet: its instrumented `btree-index.ts`
-fails every BTreeIndex owner at baseline
-([cause and upstream reproduction](oracle-reviews/2026-12-08-filtered-bounded-scan.md#why-the-gap-runner-fails-these-owners-at-baseline-2026-12-09)),
-so those gaps stay open.
+Removal of readable rows stays judged, for both index types:
+`index-update.reference-model` on direct removal against a source Map,
+`collection-state.eager-index-history` and
+`collection-state.eager-index-replacement` through an eager index, and
+`where-predicate.publication` through a manual index. A removal that skips
+the key fails all three. `cursor.indexed-snapshot` does not kill that
+mutant. `cursor.throwing-order-read` is unchanged: a snapshot whose order
+read throws throws that error.
+
+Limits: an application-written row (an optimistic insert or `initialData`)
+that becomes unreadable is not judged by ROW-READ, and core also does
+nothing for it. The update fallback of both index types still removes the
+old entry before error 99 when only the new row's read throws.
 
 ### A sync write that throws (2026-12-11)
 
