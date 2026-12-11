@@ -26,11 +26,7 @@ import {
   target,
 } from './db-client-hydration-authority-model-oracle.js'
 import type { Collection, SyncConfig, Transaction } from '../src'
-import type {
-  Observation,
-  ReadonlyHistory,
-  Verdict,
-} from './oracle-property'
+import type { Observation, ReadonlyHistory, Verdict } from './oracle-property'
 import type { ChangeMessage } from '../src/types'
 import type {
   AdapterAction,
@@ -1302,13 +1298,7 @@ type RefusalStep =
   | { kind: `rollback` | `persist` | `release` }
 type RefusalHistory = {
   // Key 0 always holds a row; keys 1 to 4 may start empty.
-  initial: [
-    number,
-    number | null,
-    number | null,
-    number | null,
-    number | null,
-  ]
+  initial: [number, number | null, number | null, number | null, number | null]
   steps: Array<RefusalStep>
 }
 type RefusalPlan = {
@@ -1368,8 +1358,9 @@ function foldRefusalWrites(
  * last step's rows are the whole fold.
  */
 function resolveRefusal(history: ReadonlyHistory<RefusalHistory>): RefusalPlan {
-  const initial = history.initial.flatMap((rank, key): Array<[number, number]> =>
-    rank === null ? [] : [[key, rank]],
+  const initial = history.initial.flatMap(
+    (rank, key): Array<[number, number]> =>
+      rank === null ? [] : [[key, rank]],
   )
   const session = new Set(initial.map(([key]) => key))
   let open = false
@@ -1807,10 +1798,7 @@ oracleProperty<RefusalHistory, ReturnType<typeof owedRefusal>, RefusalPlan>({
         name: `a refused write of an absent key carries metadata`,
         enters: [refusalStates.absent, refusalStates.metadata],
         build: refusalPrefix(
-          [
-            { kind: `refuse`, key: 4, metadata: true },
-            { kind: `commit` },
-          ],
+          [{ kind: `refuse`, key: 4, metadata: true }, { kind: `commit` }],
           4,
         ),
       },

@@ -420,8 +420,7 @@ function reached(history: History): Array<string> {
         inside.has(a) &&
         pool.some(
           (b) =>
-            !inside.has(b) &&
-            compareClauses(history, rows[a]!, rows[b]!) === 0,
+            !inside.has(b) && compareClauses(history, rows[a]!, rows[b]!) === 0,
         ),
     )
   const order = ordered(history, byStorageKey)
@@ -500,9 +499,7 @@ function reached(history: History): Array<string> {
     states.tiedObjects,
   )
   add(
-    tiedPairs.some(
-      ([left, right]) => typeof left.key !== typeof right.key,
-    ),
+    tiedPairs.some(([left, right]) => typeof left.key !== typeof right.key),
     states.tiedKeyKinds,
   )
   add(
@@ -630,7 +627,10 @@ const wholeRead = { route: `window`, offset: 0, limit: undefined } as const
 // A wrong tie rule's answer in place of the returned keys.
 const answerWith =
   (tie: TieRule) =>
-  (trace: ReadonlyArray<{ checkpoint: string; value: unknown }>, history: History) =>
+  (
+    trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+    history: History,
+  ) =>
     trace.map((entry) =>
       entry.checkpoint === `loaded`
         ? { ...entry, value: { keys: owedKeys(history, tie) } }
