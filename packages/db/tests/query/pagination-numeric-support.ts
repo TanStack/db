@@ -540,25 +540,44 @@ export async function runNumericWindowHistory(
       // An optimistic delete of a row that the source delivered departs the
       // live query's sent rows. The window is valid, so the delete returns;
       // rollback then restores the result. The departure reads the local
-      // ordered prefix up to offset + limit, which can pass 2^63.
+      // ordered prefix up to offset + limit, which can pass 2^63; the driver
+      // records the limit of each ordered read of the source while the
+      // delete is pending, so the overflow state counts only when the
+      // departure read the source without a limit.
       const departed = rows.find((row) => delivered.has(row.id))
       if (departed) {
         const transaction = createTransaction({
           autoCommit: false,
           mutationFn: async () => {},
         })
-        try {
-          transaction.mutate(() => source.delete(departed.id))
-          observe(`optimistic departure`, { threw: false })
-        } catch (error) {
-          rethrowOracleFailure(error)
-          observe(`optimistic departure`, outcome(error))
+        const readLimits: Array<number | undefined> = []
+        const read = source.currentStateAsChanges.bind(source)
+        source.currentStateAsChanges = (options) => {
+          if (options?.orderBy) readLimits.push(options.limit)
+          return read(options)
         }
-        transaction.rollback()
+        // The rollback runs even when an observation fails, and an
+        // observation's failure is never recorded as the delete's outcome.
+        try {
+          let departure: unknown = { threw: false }
+          try {
+            transaction.mutate(() => source.delete(departed.id))
+          } catch (error) {
+            rethrowOracleFailure(error)
+            departure = outcome(error)
+          }
+          observe(`optimistic departure`, departure)
+        } finally {
+          Reflect.deleteProperty(source, `currentStateAsChanges`)
+          transaction.rollback()
+        }
         await flushPromises()
         observe(`departure restored`, snapshot())
         const window = live.utils.getWindow()!
-        if (window.offset + window.limit >= 2 ** 63)
+        if (
+          window.offset + window.limit >= 2 ** 63 &&
+          readLimits.includes(undefined)
+        )
           observe(`reach`, `optimistic departure past bigint`)
       }
     }
