@@ -53,7 +53,7 @@
  * leader's own save while its removal is decided, replace the executor of a
  * removal that then yields, fail the readmission read after a failed
  * removal, and fail the read of an outcome record before a rejection or of
- * the rejection itself.
+ * the rejection itself. One more moves the clock while a lost success waits.
  *
  * Production driver: real executors over one shared storage adapter, with a
  * controlled leader election, online detector and BroadcastChannel.
@@ -78,10 +78,15 @@
  * or the rejection until the write settles, and a removed write is never
  * sent again.
  *
+ * Retention: a leader's replay prunes rejection records older than seven
+ * days, as the guide documents, so a write saved longer ago than that whose
+ * row left with no record keeps waiting rather than read the absence as
+ * success. An action moves the clock by an even number of days while such a
+ * write waits, then hands leadership back to its writer.
+ *
  * Known omissions: a reloaded follower does not show another tab's pending
- * writes optimistically; rejection records of writers that never return are
- * pruned after seven days, which moves the clock and is checked in
- * outcome-retention.test.ts instead; and no real browser contexts.
+ * writes optimistically; the clock moves only in even days, so a span of
+ * exactly seven days is not judged; and no real browser contexts.
  */
 import fc from 'fast-check'
 import { expect, vi } from 'vitest'
@@ -330,6 +335,14 @@ const reachStates = [
   // A failing read of the only rejection kept its writer waiting, and the
   // check ran again on connectivity.
   `failing-rejection-read-retried`,
+  // A write whose row left with no record, saved more than seven days
+  // earlier, kept waiting; one saved less than seven days earlier completed.
+  `aged-lost-success-kept-waiting`,
+  `recent-lost-success-completed`,
+  // A leader's replay pruned a rejection record older than seven days and
+  // kept a younger one that the clock had moved past.
+  `aged-record-pruned`,
+  `recent-record-kept`,
 ] as const
 type ReachState = (typeof reachStates)[number]
 
@@ -420,7 +433,11 @@ type SharedActionType =
   | `failed-readmission`
   | `failing-outcome-read-before-rejection`
   | `failing-rejection-read`
-type Action = { type: TabActionType; tab: number } | { type: SharedActionType }
+type Action =
+  | { type: TabActionType; tab: number }
+  | { type: SharedActionType }
+  // The clock moves this many days while a lost settlement waits.
+  | { type: `retention-elapses`; days: number }
 type Mode = `durable` | `online`
 type History = { mode: Mode; actions: Array<Action> }
 
@@ -533,6 +550,14 @@ const actionArbitrary: fc.Arbitrary<Action> = fc.oneof(
   { weight: 1, arbitrary: sharedAction(`replace-writer`) },
   { weight: 1, arbitrary: sharedAction(`replace-rejected-writer`) },
   { weight: 1, arbitrary: tabAction(`remove-running`) },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      type: fc.constant(`retention-elapses` as const),
+      // Even, so no span between two moves is exactly seven days.
+      days: fc.constantFrom(2, 4, 6, 8, 10),
+    }),
+  },
 )
 const historyArbitrary: fc.Arbitrary<History> = fc.record({
   mode: fc.constantFrom<Mode>(`durable`, `durable`, `durable`, `online`),
@@ -634,7 +659,8 @@ const spliced = (
           action.type !== `failed-readmission` &&
           action.type !== `failing-outcome-read-before-rejection` &&
           action.type !== `failing-rejection-read` &&
-          action.type !== `remove-running`,
+          action.type !== `remove-running` &&
+          action.type !== `retention-elapses`,
       )
       .slice(0, MAX_ACTIONS - prefix.length),
   ],
@@ -1037,6 +1063,9 @@ function controlledChannels() {
   }
 }
 
+const DAY = 24 * 60 * 60 * 1000
+const realNow = Date.now
+
 const settle = async () => {
   for (let turn = 0; turn < 12; turn++) {
     await new Promise((resolve) => setTimeout(resolve, 0))
@@ -1074,6 +1103,10 @@ type Write = {
   recordRetried?: boolean
   // Another leader settled it in the default mode; its tab cannot tell how.
   unresolved?: boolean
+  // The day its rejection record was known to have landed, by the oracle's
+  // clock, and whether a replay then pruned that record as too old.
+  recordedDay?: number
+  pruned?: boolean
   // It fails with this error rather than a rejection from the server.
   failure?: string
   outcome?: `completed` | `failed`
@@ -1118,6 +1151,9 @@ async function runHistory(
   let sessions = 0
   // The next server call waits for this before it answers.
   let callGate: Promise<void> | null = null
+  // Days the clock has moved, read by the executors through Date.now.
+  let elapsed = 0
+  let clock: { mockRestore: () => void } | undefined
 
   const openTab = async (
     index: number,
@@ -1225,6 +1261,16 @@ async function runHistory(
   }
   const isUnsent = (write: Write) =>
     write.deliverable && !calls.includes(write.id)
+  // A durable write's rejection that no writer has read stays recorded until
+  // a replay prunes it as older than seven days.
+  const keepsRecord = (write: Write) =>
+    durable &&
+    !write.preInit &&
+    (write.excluded ||
+      write.removed ||
+      (write.deliverable && write.rejected)) &&
+    write.outcome === undefined &&
+    !write.pruned
   const leaderIndex = () =>
     tabs.findIndex((tab) => tab && tab.election === election.holder)
   const openSessions = () => new Set(tabs.flatMap((tab) => tab?.session ?? []))
@@ -4144,11 +4190,85 @@ async function runHistory(
           reach(`clear-kept-later-write`)
           break
         }
+        case `retention-elapses`: {
+          // The leader saves its own write offline and hands over; the next
+          // leader sends it and the settlement message is lost, so the row
+          // leaves with no record. The clock then moves on and leadership
+          // returns to the writer, so each leader's replay prunes the records
+          // older than seven days.
+          const leader = leaderIndex()
+          const sessionsOpen = openSessions()
+          if (
+            !durable ||
+            leader < 0 ||
+            tabs.filter(Boolean).length < 2 ||
+            // No open writer still waits for a record this could prune.
+            writes.some(
+              (write) =>
+                sessionsOpen.has(write.session) &&
+                write.outcome === undefined &&
+                !write.unresolved,
+            ) ||
+            !(await quiet())
+          )
+            break
+          for (const write of writes)
+            if (keepsRecord(write)) write.recordedDay ??= elapsed
+          online.set(false)
+          const write = await doWrite(leader, `write`)
+          if (!write) break
+          channels.state.loseSettlement = true
+          const original = tabs[leader]!.election
+          original.releaseLeadership()
+          await settle()
+          await original.requestLeadership()
+          online.set(true)
+          await settle()
+          expect(calls, `${write.id} sent by another leader`).toContain(
+            write.id,
+          )
+          expect(
+            channels.state.lostIds,
+            `${write.id}'s settlement is lost`,
+          ).toContain(write.transactionId)
+          expect(write.outcome, `${write.id} waits for a check`).toBe(undefined)
+          elapsed += action.days
+          clock ??= vi
+            .spyOn(Date, `now`)
+            .mockImplementation(() => realNow() + elapsed * DAY)
+          await rotateTo(original)
+          for (let round = 0; round < 4; round++) await settle()
+          // A pruned rejection would also leave no record, so a write saved
+          // more than seven days ago cannot read its absence as success.
+          const aged = action.days > 7
+          expect(write.outcome, `${write.id} after ${action.days} days`).toBe(
+            aged ? undefined : `completed`,
+          )
+          if (aged) {
+            write.unresolved = true
+            reach(`aged-lost-success-kept-waiting`)
+          } else reach(`recent-lost-success-completed`)
+          for (const orphan of writes) {
+            if (orphan.recordedDay === undefined || !keepsRecord(orphan))
+              continue
+            const expired = elapsed - orphan.recordedDay > 7
+            expect(
+              (await outcomesOf(orphan.transactionId!)).length > 0,
+              `${orphan.id}'s record after ${elapsed - orphan.recordedDay} days`,
+            ).toBe(!expired)
+            if (expired) {
+              orphan.pruned = true
+              reach(`aged-record-pruned`)
+            } else if (elapsed > orphan.recordedDay) reach(`recent-record-kept`)
+          }
+          break
+        }
         case `fail-outbox-check`: {
           const sessionsOpen = openSessions()
           const pending = writes.filter(
             (write) =>
               write.outcome === undefined &&
+              !write.unresolved &&
               write.deliverable &&
               !write.preInit &&
               sessionsOpen.has(write.session),
@@ -4183,6 +4303,7 @@ async function runHistory(
     const waitingAfterLoss = writes.filter(
       (write) =>
         write.transactionId !== undefined &&
+        !write.unresolved &&
         channels.state.lostIds.includes(write.transactionId) &&
         openSessions().has(write.session) &&
         write.outcome === undefined,
@@ -4209,6 +4330,7 @@ async function runHistory(
     const lostWrites = writes.filter(
       (write) =>
         write.transactionId !== undefined &&
+        !write.unresolved &&
         channels.state.lostIds.includes(write.transactionId),
     )
     if (lostWrites.length > 0) {
@@ -4303,15 +4425,7 @@ async function runHistory(
       .map((key) => decodeURIComponent(key.split(`:`)[1]!))
       .filter((id, index, ids) => ids.indexOf(id) === index)
       .sort()
-    const orphans = writes.filter(
-      (write) =>
-        durable &&
-        !write.preInit &&
-        (write.excluded ||
-          write.removed ||
-          (write.deliverable && write.rejected)) &&
-        write.outcome === undefined,
-    )
+    const orphans = writes.filter(keepsRecord)
     expect(outcomes, `outcome records`).toEqual(
       orphans.map((write) => write.transactionId).sort(),
     )
@@ -4377,6 +4491,7 @@ async function runHistory(
     }
   } finally {
     for (const tab of tabs) tab?.env.executor.dispose()
+    clock?.mockRestore()
     warn.mockRestore()
     consoleError.mockRestore()
     vi.unstubAllGlobals()
@@ -4387,13 +4502,14 @@ const write = (tab: number): Action => ({ type: `write`, tab })
 const close = (tab: number): Action => ({ type: `close`, tab })
 const offline: Action = { type: `offline` }
 const loseSettlement: Action = { type: `lose-settlement` }
+const elapse = (days: number): Action => ({ type: `retention-elapses`, days })
 
 oracleProperty({
   id: property,
   law: {
-    statement: `With followerWrites 'durable', a write from an initialized tab stays pending until the leading tab sends it to the server exactly once while online, whether or not its tab stayed open, and its open tab's transaction settles with the server's outcome, also when the settlement message is lost. A leader that could not read a saved write sends it once connectivity changes, a row it cannot decode is reported, a failed row removal after a successful send is not reported as the outcome, and a follower's failed outbox check runs again on connectivity. An admission read across a change of leadership schedules nothing, and a write excluded by beforeRetry fails its writer even when the message is lost; if its rejection record fails, the leader retries the cleanup and nothing sends it meanwhile. Removing or clearing an unsent write fails its writer at once, a write removed while it is saved never runs, an outbox load from an earlier leadership term schedules nothing, and a tab that only observes a write leaves its writer's record. A follower's removal goes to the leader, which alone knows whether the call started; an exclusion cleanup stops when its leadership ends; and a replacement executor over the same collections settles its predecessor's saved writes against the outbox they were saved to. A removal or exclusion is recorded as a decision beside its row before anything else, so a later leader settles the row as decided rather than send it, a decision that lands late never recreates a row, and a writer reads a rejection only once its decision committed. A row whose call already settled keeps that outcome when removed, and a removal that yields at a handover is made by the next leader. A successor's adopted decision outlives the first recorder withdrawing its own, a committed removal keeps the write out of direct admission, and a call issued by an intermediate replacement keeps its write pending. A removal of a write whose call is running waits for that call, which keeps the server's outcome, also when it is the leader's own or two removals overlap, and the row stays until then; a durable replacement does not read a default-mode predecessor's missing record as success; an unreadable saved row keeps its writer waiting, each removal settles by its own deletion, and a cleanup that failed after its term ended is not retried. A failed replay runs again on connectivity before a refused admission, a replay that outlives its term leaves admission to the newer one, an unreadable record or decision never hides or blocks a rejection, and a removed running write whose call fails retryably fails its writer with the removal error, recorded before its row goes, also when that record fails and its leader then stops leading. No admission sends an unsent write while its removal is being decided, a removal that cannot read a row's phase reports that and keeps the row, a failed outbox check that a connectivity change overlapped runs again, and an unreadable decision never replaces a readable decision's error. A removed running write whose call fails retryably is never sent again, also when the removal's deletion fails, and no check reads it as sent while the removal's records land. A save that acknowledges while its removal is decided follows that decision, a replacement sends a write whose retired executor's removal yielded, a failed readmission is retried on connectivity, and a failed outcome read neither hides a later rejection nor reads as success. In the default mode, a write another leader settled stays pending in its former leader, which cannot tell the outcome. Stale and duplicate messages change nothing. A write made before its tab initializes, and the default mode, keep the online path.`,
+    statement: `With followerWrites 'durable', a write from an initialized tab stays pending until the leading tab sends it to the server exactly once while online, whether or not its tab stayed open, and its open tab's transaction settles with the server's outcome, also when the settlement message is lost. A leader that could not read a saved write sends it once connectivity changes, a row it cannot decode is reported, a failed row removal after a successful send is not reported as the outcome, and a follower's failed outbox check runs again on connectivity. An admission read across a change of leadership schedules nothing, and a write excluded by beforeRetry fails its writer even when the message is lost; if its rejection record fails, the leader retries the cleanup and nothing sends it meanwhile. Removing or clearing an unsent write fails its writer at once, a write removed while it is saved never runs, an outbox load from an earlier leadership term schedules nothing, and a tab that only observes a write leaves its writer's record. A follower's removal goes to the leader, which alone knows whether the call started; an exclusion cleanup stops when its leadership ends; and a replacement executor over the same collections settles its predecessor's saved writes against the outbox they were saved to. A removal or exclusion is recorded as a decision beside its row before anything else, so a later leader settles the row as decided rather than send it, a decision that lands late never recreates a row, and a writer reads a rejection only once its decision committed. A row whose call already settled keeps that outcome when removed, and a removal that yields at a handover is made by the next leader. A successor's adopted decision outlives the first recorder withdrawing its own, a committed removal keeps the write out of direct admission, and a call issued by an intermediate replacement keeps its write pending. A removal of a write whose call is running waits for that call, which keeps the server's outcome, also when it is the leader's own or two removals overlap, and the row stays until then; a durable replacement does not read a default-mode predecessor's missing record as success; an unreadable saved row keeps its writer waiting, each removal settles by its own deletion, and a cleanup that failed after its term ended is not retried. A failed replay runs again on connectivity before a refused admission, a replay that outlives its term leaves admission to the newer one, an unreadable record or decision never hides or blocks a rejection, and a removed running write whose call fails retryably fails its writer with the removal error, recorded before its row goes, also when that record fails and its leader then stops leading. No admission sends an unsent write while its removal is being decided, a removal that cannot read a row's phase reports that and keeps the row, a failed outbox check that a connectivity change overlapped runs again, and an unreadable decision never replaces a readable decision's error. A removed running write whose call fails retryably is never sent again, also when the removal's deletion fails, and no check reads it as sent while the removal's records land. A save that acknowledges while its removal is decided follows that decision, a replacement sends a write whose retired executor's removal yielded, a failed readmission is retried on connectivity, and a failed outcome read neither hides a later rejection nor reads as success. A leader's replay prunes rejection records older than seven days and keeps younger ones, and a write saved more than seven days before its row left with no record keeps waiting, while a younger one completes. In the default mode, a write another leader settled stays pending in its former leader, which cannot tell the outcome. Stale and duplicate messages change nothing. A write made before its tab initializes, and the default mode, keep the online path.`,
     authority: `Issue #2464 and the followerWrites option in docs/guides/offline-transactions.md.`,
-    limits: `Three tabs over one storage adapter with controlled election, connectivity and BroadcastChannel; up to twelve actions; no real browser contexts; rejection records of writers that never return are kept, and none is ever expired.`,
+    limits: `Three tabs over one storage adapter with controlled election, connectivity and BroadcastChannel; up to twelve actions; no real browser contexts; the clock moves only in even days, so a span of exactly seven days is not judged.`,
   },
   owns: [
     `src/OfflineExecutor.ts`,
@@ -4607,6 +4723,30 @@ oracleProperty({
             `durable`,
             true,
           ),
+      },
+      {
+        name: `a lost success saved over seven days ago keeps waiting`,
+        enters: [`aged-lost-success-kept-waiting`],
+        build: (generated: History): History =>
+          spliced(generated, [elapse(10)]),
+      },
+      {
+        name: `a lost success saved under seven days ago completes`,
+        enters: [`recent-lost-success-completed`],
+        build: (generated: History): History => spliced(generated, [elapse(6)]),
+      },
+      {
+        name: `a replay keeps a young rejection record, then prunes it`,
+        enters: [`recent-record-kept`, `aged-record-pruned`],
+        build: (generated: History): History =>
+          spliced(generated, [
+            offline,
+            { type: `write-rejected`, tab: 1 },
+            close(1),
+            { type: `online` },
+            elapse(4),
+            elapse(4),
+          ]),
       },
       {
         name: `an exclusion in the default mode keeps no record`,

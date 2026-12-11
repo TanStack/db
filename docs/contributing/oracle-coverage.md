@@ -4375,8 +4375,12 @@ The post-merge review added three missing domains to existing owners:
   the row, then whose deletion fails. It also covers a leader's save that
   acknowledges while its removal is decided, a replacement over a removal
   that yields after its executor was disposed, a failed readmission after a
-  failed removal, and failed reads of outcome records. It does not cover real
-  browser contexts.
+  failed removal, and failed reads of outcome records. It moves the clock in
+  even days to check that a leader's replay prunes rejection records older
+  than seven days and keeps younger ones, and that a write saved more than
+  seven days before its row left with no record keeps waiting while a younger
+  one completes; a span of exactly seven days is not judged. It does not cover
+  real browser contexts.
 - Settlement-time drop of optimistic state is owned by the
   [optimistic history model](https://github.com/TanStack/db/blob/main/packages/db/tests/optimistic-history-oracle.ts)
   and
