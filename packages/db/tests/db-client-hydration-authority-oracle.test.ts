@@ -7,6 +7,8 @@ import {
   InvalidKeyError,
   SyncRowReusedWithoutPreviousValueError,
   collectionOptions,
+  createCollection,
+  createTransaction,
   syncWriteNamesWholeRow,
 } from '../src'
 import { differs, oracleProperty, pass, violation } from './oracle-property'
@@ -23,7 +25,12 @@ import {
   referenceRows,
   target,
 } from './db-client-hydration-authority-model-oracle.js'
-import type { Collection, SyncConfig } from '../src'
+import type { Collection, SyncConfig, Transaction } from '../src'
+import type {
+  Observation,
+  ReadonlyHistory,
+  Verdict,
+} from './oracle-property'
 import type { ChangeMessage } from '../src/types'
 import type {
   AdapterAction,
@@ -1209,4 +1216,686 @@ oracleProperty<WriteAdmission, unknown>({
       )?.value,
       expected,
     ) ?? pass,
+})
+
+/**
+ * # Does a sync write that throws leave anything behind?
+ *
+ * This property owns what a sync source's `write` does with a row that it
+ * cannot read: the write throws and holds nothing. It is checked after each
+ * call of the source and of an optimistic transaction. It owns
+ * `src/collection/sync.ts#write`.
+ *
+ * ```ts
+ * begin()
+ * write({ type: 'update', value: { id: 1, rank: 7 } }) // → returns
+ * write({ type: 'update', value: rowWhoseRankThrows }) // → throws that read's error
+ * commit() // → true: row 1 has rank 7, and subscribers receive it
+ * optimisticTransaction.rollback() // → the optimistic row goes back to the synced row
+ * ```
+ *
+ * Why can a write's throw outlive the call? A partial update merges over the
+ * row before it, so `write` reads each top-level field of the new value, and
+ * a field whose getter throws makes `write` throw. If the open transaction
+ * keeps the operation anyway, its commit reads the value again. That commit
+ * throws after the rows before it have changed but before any event
+ * publishes. The Collection then stops recomputing optimistic state, so a
+ * later `rollback()` leaves its optimistic row in view. A persisting
+ * optimistic transaction that holds the commit rejects with the sync
+ * source's error.
+ *
+ * Three parts decide the result. **The open transaction** holds the
+ * source's writes until `commit()`. **The refused write** is a write whose
+ * row the write cannot read. **The hold** is a persisting optimistic
+ * transaction: it keeps each committed sync transaction until it settles.
+ *
+ * For every history of readable sync writes, refused writes, commits and
+ * optimistic transactions on one row, each refused write throws its read's
+ * error. Every other call then behaves as if the refused write never
+ * happened. A write returns, and a commit returns `true`, or a receipt
+ * that resolves once the hold settles. The optimistic transaction's
+ * calls return, and a persisted one resolves. The rows, and a subscriber's
+ * view built from the change events it receives, equal the readable
+ * writes folded in commit order under the optimistic row. The source reads
+ * the metadata of the readable writes only, and the Collection stays
+ * `ready`. The earlier writes of the open transaction stay in it, as they
+ * do after a duplicate-key insert. Decision by Kyle Mathews (GitHub
+ * KyleAMathews), 2026-12-11: a bug in a sync source that is cheap to
+ * detect throws, and a top-level field that throws in `write` is cheap to
+ * detect, so the write throws and holds nothing. A caller that sees the
+ * law break gets a commit that throws, a row that changed with no event,
+ * or an optimistic row that a rollback does not remove.
+ *
+ * The model folds the plan. Rows and metadata are key maps. A commit
+ * applies the open transaction's readable writes, or queues them behind
+ * the hold, and a refused write changes nothing. An insert or update sets
+ * the row and the metadata it carries, and a delete removes both. The
+ * optimistic row of key 0 shows over the synced row until a rollback, or
+ * until the hold settles. The driver uses the public Collection and a
+ * manual optimistic transaction whose mutation function waits on a promise
+ * that the history releases. After each step it records the call's
+ * outcome, the rows, a subscriber's view, the status, and what the
+ * source's `metadata.row.get` returns for each key.
+ *
+ * Limits: one Collection in the default partial row update mode, keys 0 to
+ * 4, at most twelve steps and one optimistic transaction at a time, on key
+ * 0, which no sync write deletes. Synced ranks are 0 to 9 and optimistic
+ * ranks 10 to 19, so each optimistic update holds a mutation. The refused
+ * value is an update whose top-level `rank` getter throws. A full-mode update or an insert reads no
+ * field in `write`, a nested field that throws reads only at commit, and
+ * a value that changes after `write` returns are each outside this law,
+ * by the same decision: core does nothing for them, and the adapter
+ * conformance law that every written row can be read in full judges the
+ * source instead. A truncate, a nested `begin()`, a reload and a hydration
+ * seed are not generated.
+ */
+type RefusalStep =
+  | {
+      kind: `write`
+      op: `insert` | `update` | `delete`
+      key: number
+      rank: number
+    }
+  | { kind: `refuse`; key: number; metadata: boolean }
+  | { kind: `commit` }
+  | { kind: `mutate`; rank: number }
+  | { kind: `rollback` | `persist` | `release` }
+type RefusalHistory = {
+  // Key 0 always holds a row; keys 1 to 4 may start empty.
+  initial: [
+    number,
+    number | null,
+    number | null,
+    number | null,
+    number | null,
+  ]
+  steps: Array<RefusalStep>
+}
+type RefusalPlan = {
+  initial: Array<[number, number]>
+  steps: Array<RefusalStep>
+}
+type RefusalWrite = {
+  op: `insert` | `update` | `delete`
+  key: number
+  rank: number
+  step: number
+}
+type RefusalObservation = {
+  outcome: unknown
+  rows: Array<[number, number]>
+  view: Array<[number, number]>
+  status: string
+  metadata: Array<[number, unknown]>
+}
+
+const refusalStates = {
+  earlier: `a refused write's transaction commits an earlier readable write`,
+  retried: `a refused write is retried readable in its open transaction`,
+  rollback: `an optimistic rollback follows a refused write's commit`,
+  held: `a persisting optimistic transaction holds a refused write's commit`,
+  absent: `a refused write names a key that no row holds`,
+  metadata: `a refused write carries metadata`,
+} as const
+const refusalLaw = `a refused sync write holds nothing`
+const refusedError = (key: number) => `row ${key} cannot be read`
+
+/** Apply readable writes to rows and metadata, in order. */
+function foldRefusalWrites(
+  rows: Map<number, number>,
+  metadata: Map<number, unknown>,
+  writes: ReadonlyArray<RefusalWrite>,
+): void {
+  for (const { op, key, rank, step } of writes) {
+    if (op === `delete`) {
+      rows.delete(key)
+      metadata.delete(key)
+    } else {
+      rows.set(key, rank)
+      metadata.set(key, { step })
+    }
+  }
+}
+
+/**
+ * Legality, folded over the session the source sees: the applied rows, the
+ * held commits and the open transaction. An insert of a key that the session
+ * holds becomes an update, and an update of a key it does not hold an
+ * insert, so no write is a duplicate. A delete needs a row, and key 0 is
+ * never deleted. Each optimistic step needs the phase before it, and a
+ * commit an open transaction. The plan then settles the hold, rolls back an
+ * open optimistic transaction and commits an open sync transaction, so the
+ * last step's rows are the whole fold.
+ */
+function resolveRefusal(history: ReadonlyHistory<RefusalHistory>): RefusalPlan {
+  const initial = history.initial.flatMap((rank, key): Array<[number, number]> =>
+    rank === null ? [] : [[key, rank]],
+  )
+  const session = new Set(initial.map(([key]) => key))
+  let open = false
+  let phase: `none` | `open` | `persisting` = `none`
+  const steps: Array<RefusalStep> = []
+  for (const step of history.steps) {
+    if (step.kind === `write`) {
+      if (step.op === `delete` && (step.key === 0 || !session.has(step.key)))
+        continue
+      const op =
+        step.op === `delete`
+          ? `delete`
+          : session.has(step.key)
+            ? `update`
+            : `insert`
+      if (op === `delete`) session.delete(step.key)
+      else session.add(step.key)
+      open = true
+      steps.push({ ...step, op })
+    } else if (step.kind === `refuse`) {
+      open = true
+      steps.push({ ...step })
+    } else if (step.kind === `commit`) {
+      if (!open) continue
+      open = false
+      steps.push({ ...step })
+    } else if (step.kind === `mutate`) {
+      if (phase !== `none`) continue
+      phase = `open`
+      steps.push({ ...step })
+    } else if (step.kind === `release`) {
+      if (phase !== `persisting`) continue
+      phase = `none`
+      steps.push({ ...step })
+    } else {
+      if (phase !== `open`) continue
+      phase = step.kind === `persist` ? `persisting` : `none`
+      steps.push({ ...step })
+    }
+  }
+  if (phase === `persisting`) steps.push({ kind: `release` })
+  if (phase === `open`) steps.push({ kind: `rollback` })
+  if (open) steps.push({ kind: `commit` })
+  return { initial, steps }
+}
+
+/** What each step owes: its outcome and the rows, view and metadata after it. */
+function owedRefusal(plan: RefusalPlan) {
+  const rows = new Map(plan.initial)
+  const metadata = new Map<number, unknown>()
+  const held: Array<Array<RefusalWrite>> = []
+  let open: Array<RefusalWrite> = []
+  // Each refused write since the open transaction began, by key.
+  let refusedInOpen = new Set<number>()
+  let optimistic: { phase: `open` | `persisting`; rank: number } | undefined
+  const states = new Set<string>()
+  let committedRefusal = false
+  const steps = plan.steps.map((step, at): RefusalObservation => {
+    let outcome: unknown = `returned`
+    // The session: applied rows, then the held commits, then the open writes.
+    const sessionRows = () => {
+      const view = new Map(rows)
+      for (const writes of held) foldRefusalWrites(view, new Map(), writes)
+      foldRefusalWrites(view, new Map(), open)
+      return view
+    }
+    if (step.kind === `write`) {
+      if (refusedInOpen.has(step.key)) states.add(refusalStates.retried)
+      open.push({ ...step, step: at })
+    } else if (step.kind === `refuse`) {
+      outcome = `threw ${refusedError(step.key)}`
+      if (!sessionRows().has(step.key)) states.add(refusalStates.absent)
+      if (step.metadata) states.add(refusalStates.metadata)
+      if (open.length > 0) states.add(refusalStates.earlier)
+      refusedInOpen.add(step.key)
+    } else if (step.kind === `commit`) {
+      if (refusedInOpen.size > 0) committedRefusal = true
+      if (optimistic?.phase === `persisting`) {
+        if (refusedInOpen.size > 0) states.add(refusalStates.held)
+        held.push(open)
+        outcome = `held`
+      } else {
+        foldRefusalWrites(rows, metadata, open)
+        outcome = `true`
+      }
+      open = []
+      refusedInOpen = new Set()
+    } else if (step.kind === `mutate`) {
+      optimistic = { phase: `open`, rank: step.rank }
+    } else if (step.kind === `rollback`) {
+      if (committedRefusal) states.add(refusalStates.rollback)
+      optimistic = undefined
+    } else if (step.kind === `persist`) {
+      optimistic = { phase: `persisting`, rank: optimistic!.rank }
+    } else {
+      outcome = {
+        transaction: `persisted`,
+        // SyncAppliedReceipt is `true | Promise<void>`: a held receipt
+        // resolves, with no value, once its writes are visible.
+        receipts: held.map(() => `resolved`),
+      }
+      for (const writes of held) foldRefusalWrites(rows, metadata, writes)
+      held.length = 0
+      optimistic = undefined
+    }
+    // A step's earlier states hold only while their refused writes stay
+    // refused: the earlier-write state needs a commit, so it is checked at
+    // the end.
+    const visible = new Map(rows)
+    if (optimistic) visible.set(0, optimistic.rank)
+    const sessionMetadata = new Map(metadata)
+    for (const writes of [...held, open])
+      foldRefusalWrites(new Map(), sessionMetadata, writes)
+    const sorted = [...visible].sort(([left], [right]) => left - right)
+    return {
+      outcome,
+      rows: sorted,
+      view: sorted,
+      status: `ready`,
+      metadata: [...sessionMetadata].sort(([left], [right]) => left - right),
+    }
+  })
+  return { steps, states: [...states] }
+}
+
+/**
+ * The production path is the public Collection after preload fulfills, with
+ * a subscriber that includes the initial state. Each write or refused write
+ * begins a sync transaction when none is open. A refused value is a plain
+ * object whose own enumerable `rank` getter throws that key's error.
+ */
+async function driveRefusal(
+  plan: RefusalPlan,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  type RefusalRow = { id: number; rank: number }
+  let source!: Parameters<SyncConfig<RefusalRow, number>[`sync`]>[0]
+  const collection = createCollection<RefusalRow, number>({
+    getKey: (row) => row.id,
+    sync: {
+      sync: (controls) => {
+        source = controls
+        controls.begin()
+        for (const [id, rank] of plan.initial)
+          controls.write({ type: `insert`, value: { id, rank } })
+        controls.commit()
+        controls.markReady()
+      },
+    },
+  })
+  await collection.preload()
+  const view = new Map<number, number>()
+  const subscription = collection.subscribeChanges(
+    (changes) => {
+      for (const change of changes) {
+        if (change.type === `delete`) view.delete(change.key)
+        else view.set(change.key, change.value.rank)
+      }
+    },
+    { includeInitialState: true },
+  )
+  let open = false
+  let optimistic: Transaction | undefined
+  let release: (() => void) | undefined
+  let persisted: Promise<string> | undefined
+  // Each held receipt's settlement, recorded as it arrives.
+  let receipts: Array<string> = []
+  const begin = () => {
+    if (!open) source.begin()
+    open = true
+  }
+  const message = (error: unknown) =>
+    error instanceof Error ? error.message : String(error)
+  const perform = async (step: RefusalStep, at: number): Promise<unknown> => {
+    switch (step.kind) {
+      case `write`:
+        begin()
+        if (step.op === `delete`)
+          source.write({ type: `delete`, key: step.key })
+        else
+          source.write({
+            type: step.op,
+            value: { id: step.key, rank: step.rank },
+            metadata: { step: at },
+          })
+        return `returned`
+      case `refuse`: {
+        begin()
+        const value = Object.defineProperty({ id: step.key }, `rank`, {
+          enumerable: true,
+          get(): number {
+            throw new Error(refusedError(step.key))
+          },
+        }) as RefusalRow
+        source.write({
+          type: `update`,
+          value,
+          ...(step.metadata ? { metadata: { refused: at } } : {}),
+        })
+        return `returned`
+      }
+      case `commit`: {
+        open = false
+        const receipt = source.commit()
+        if (receipt === true) return `true`
+        if (!(receipt instanceof Promise)) return String(receipt)
+        const slot = receipts.length
+        receipts.push(`pending`)
+        void receipt.then(
+          () => (receipts[slot] = `resolved`),
+          (error: unknown) => (receipts[slot] = `rejected ${message(error)}`),
+        )
+        return `held`
+      }
+      case `mutate`:
+        optimistic = createTransaction({
+          autoCommit: false,
+          mutationFn: () =>
+            new Promise<void>((resolve) => {
+              release = resolve
+            }),
+        })
+        optimistic.mutate(() =>
+          collection.update(0, (draft) => {
+            draft.rank = step.rank
+          }),
+        )
+        return `returned`
+      case `rollback`:
+        optimistic!.rollback()
+        optimistic = undefined
+        return `returned`
+      case `persist`:
+        persisted = optimistic!.commit().then(
+          () => `persisted`,
+          (error: unknown) => `rejected ${message(error)}`,
+        )
+        return `returned`
+      case `release`: {
+        // The mutation function starts once commit runs it, after the
+        // current turn. A transaction whose update changed nothing holds no
+        // mutation, runs none and is already complete.
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        release?.()
+        const transaction = await persisted!
+        // Held receipts settle as the held commits apply, in the same turn.
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        const settled = { transaction, receipts }
+        optimistic = undefined
+        release = undefined
+        receipts = []
+        return settled
+      }
+    }
+  }
+  try {
+    for (const [at, step] of plan.steps.entries()) {
+      let outcome: unknown
+      try {
+        outcome = await perform(step, at)
+      } catch (error) {
+        outcome = `threw ${message(error)}`
+      }
+      const sorted = (entries: Iterable<[number, number]>) =>
+        [...entries].sort(([left], [right]) => left - right)
+      observe(`step ${at}`, {
+        outcome,
+        rows: sorted(
+          [...collection.state].map(([key, row]): [number, number] => [
+            key,
+            row.rank,
+          ]),
+        ),
+        view: sorted(view),
+        status: collection.status,
+        metadata: [0, 1, 2, 3, 4].flatMap((key): Array<[number, unknown]> => {
+          const value = source.metadata?.row.get(key)
+          return value === undefined ? [] : [[key, value]]
+        }),
+      } satisfies RefusalObservation)
+    }
+  } finally {
+    subscription.unsubscribe()
+    if (optimistic?.state === `pending`) optimistic.rollback()
+    release?.()
+    await collection.cleanup()
+  }
+}
+
+function checkRefusal(
+  plan: RefusalPlan,
+  trace: ReadonlyArray<Observation>,
+  owed: ReturnType<typeof owedRefusal>,
+): Verdict {
+  for (const [at, expected] of owed.steps.entries()) {
+    const checkpoint = `step ${at}`
+    const verdict = differs(
+      checkpoint,
+      refusalLaw,
+      trace.find((entry) => entry.checkpoint === checkpoint)?.value,
+      expected,
+      `after ${plan.steps[at]!.kind}`,
+    )
+    if (verdict) return verdict
+  }
+  return pass
+}
+
+const refusalRank = fc.integer({ min: 0, max: 9 })
+const refusalKey = fc.integer({ min: 0, max: 4 })
+const refusalStep: fc.Arbitrary<RefusalStep> = fc.oneof(
+  {
+    arbitrary: fc.record({
+      kind: fc.constant(`write` as const),
+      op: fc.constantFrom(
+        `insert` as const,
+        `update` as const,
+        `delete` as const,
+      ),
+      key: refusalKey,
+      rank: refusalRank,
+    }),
+    weight: 4,
+  },
+  {
+    arbitrary: fc.record({
+      kind: fc.constant(`refuse` as const),
+      key: refusalKey,
+      metadata: fc.boolean(),
+    }),
+    weight: 2,
+  },
+  { arbitrary: fc.record({ kind: fc.constant(`commit` as const) }), weight: 3 },
+  {
+    // Above every synced rank, so the optimistic update always changes the
+    // row and holds a mutation.
+    arbitrary: fc.record({
+      kind: fc.constant(`mutate` as const),
+      rank: fc.integer({ min: 10, max: 19 }),
+    }),
+    weight: 1,
+  },
+  {
+    arbitrary: fc.record({
+      kind: fc.constantFrom(
+        `rollback` as const,
+        `persist` as const,
+        `release` as const,
+      ),
+    }),
+    weight: 2,
+  },
+)
+const refusalHistory: fc.Arbitrary<RefusalHistory> = fc.record({
+  initial: fc.tuple(
+    refusalRank,
+    fc.option(refusalRank),
+    fc.option(refusalRank),
+    fc.option(refusalRank),
+    fc.option(refusalRank),
+  ),
+  steps: fc.array(refusalStep, { maxLength: 12 }),
+})
+
+// Each construction puts its prefix before the generated steps, where no
+// transaction is open, and keeps the steps within the arbitrary's twelve.
+const refusalPrefix =
+  (prefix: ReadonlyArray<RefusalStep>, absent?: number) =>
+  (base: RefusalHistory): RefusalHistory => ({
+    initial:
+      absent === undefined
+        ? base.initial
+        : (base.initial.map((rank, key) =>
+            key === absent ? null : rank,
+          ) as RefusalHistory[`initial`]),
+    steps: [...prefix, ...base.steps].slice(0, 12),
+  })
+
+oracleProperty<RefusalHistory, ReturnType<typeof owedRefusal>, RefusalPlan>({
+  id: `db-client-hydration.refused-sync-write`,
+  law: {
+    statement: `For every history of readable sync writes, refused writes (a partial update whose top-level field throws), commits and optimistic transactions, each refused write throws its read's error and every other call behaves as if it never happened: each write returns, each commit returns true or a receipt that resolves once a persisting optimistic transaction settles, the optimistic calls return and a persisted one resolves, the rows and a subscriber's view equal the readable writes folded in commit order under the optimistic row, the source reads the metadata of the readable writes only, and the Collection stays ready.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: "for weird errors that are bugs in sync sources we should either do nothing in core & just enforce proper behavior using the adapter conformance oracles or if it's cheap to detect, throw errors"; a top-level field that throws in write is cheap to detect, so write throws and holds nothing, and the open transaction's earlier writes stay, as after a duplicate-key insert. SyncAppliedReceipt in src/types.ts (true | Promise<void>; the commit's JSDoc: true when its writes are visible, or a receipt that resolves when they become visible, while an optimistic transaction is persisting once that transaction settles). Transaction.rollback() and a persisting transaction's hold of sync commits in src/transactions.ts.`,
+    limits: `One Collection in partial row update mode, keys 0 to 4, at most twelve generated steps and one optimistic transaction at a time, on key 0, which no sync write deletes; synced ranks 0 to 9 and optimistic ranks 10 to 19, so each optimistic update holds a mutation. The refused value is an update whose top-level rank getter throws. A full-mode update or an insert whose field throws, a nested field that throws, a value that changes after write returns, a truncate, a nested begin, a reload and a hydration seed are not generated.`,
+  },
+  owns: [`src/collection/sync.ts#write`],
+  histories: {
+    arbitrary: refusalHistory,
+    runs: 50,
+    fixedSeeds: [24910003],
+    states: Object.values(refusalStates),
+    constructed: [
+      {
+        name: `a refused write commits with an earlier readable write`,
+        enters: [refusalStates.earlier],
+        build: refusalPrefix([
+          { kind: `write`, op: `update`, key: 1, rank: 7 },
+          { kind: `refuse`, key: 1, metadata: false },
+          { kind: `commit` },
+        ]),
+      },
+      {
+        name: `a refused write is retried in its open transaction`,
+        enters: [refusalStates.retried],
+        build: refusalPrefix([
+          { kind: `refuse`, key: 2, metadata: false },
+          { kind: `write`, op: `update`, key: 2, rank: 5 },
+          { kind: `commit` },
+        ]),
+      },
+      {
+        name: `an optimistic rollback follows a refused write's commit`,
+        enters: [refusalStates.earlier, refusalStates.rollback],
+        build: refusalPrefix([
+          { kind: `mutate`, rank: 18 },
+          { kind: `write`, op: `update`, key: 0, rank: 3 },
+          { kind: `refuse`, key: 0, metadata: false },
+          { kind: `commit` },
+          { kind: `rollback` },
+        ]),
+      },
+      {
+        name: `a persisting optimistic transaction holds a refused write's commit`,
+        enters: [refusalStates.earlier, refusalStates.held],
+        build: refusalPrefix([
+          { kind: `mutate`, rank: 18 },
+          { kind: `persist` },
+          { kind: `write`, op: `update`, key: 1, rank: 6 },
+          { kind: `refuse`, key: 1, metadata: false },
+          { kind: `commit` },
+          { kind: `release` },
+        ]),
+      },
+      {
+        name: `a refused write of an absent key carries metadata`,
+        enters: [refusalStates.absent, refusalStates.metadata],
+        build: refusalPrefix(
+          [
+            { kind: `refuse`, key: 4, metadata: true },
+            { kind: `commit` },
+          ],
+          4,
+        ),
+      },
+    ],
+  },
+  resolve: resolveRefusal,
+  model: owedRefusal,
+  // A state counts only when each refused write did throw.
+  reached: (plan, trace, owed) =>
+    plan.steps.every(
+      (step, at) =>
+        step.kind !== `refuse` ||
+        String(
+          (
+            trace.find(({ checkpoint }) => checkpoint === `step ${at}`)
+              ?.value as RefusalObservation | undefined
+          )?.outcome,
+        ).startsWith(`threw`),
+    )
+      ? owed.states
+      : [],
+  driver: driveRefusal,
+  check: checkRefusal,
+  calibrations: [
+    {
+      name: `the commit of a refused write's transaction throws`,
+      law: refusalLaw,
+      history: {
+        constructed: `a refused write commits with an earlier readable write`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `step 2`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as RefusalObservation),
+                  outcome: `threw ${refusedError(1)}`,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `the earlier readable write changes the row without an event`,
+      law: refusalLaw,
+      history: {
+        constructed: `a refused write commits with an earlier readable write`,
+      },
+      corrupt: (trace, plan) =>
+        trace.map((entry) =>
+          entry.checkpoint === `step 2`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as RefusalObservation),
+                  view: (entry.value as RefusalObservation).view.map(
+                    ([key, rank]): [number, number] =>
+                      key === 1
+                        ? [key, plan.initial.find(([k]) => k === 1)?.[1] ?? 0]
+                        : [key, rank],
+                  ),
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `the open transaction holds the refused write as a readable one`,
+      law: refusalLaw,
+      history: {
+        constructed: `a refused write of an absent key carries metadata`,
+      },
+      driver: (plan, observe) =>
+        driveRefusal(
+          {
+            ...plan,
+            steps: plan.steps.map((step) =>
+              step.kind === `refuse`
+                ? { kind: `write`, op: `insert`, key: step.key, rank: 9 }
+                : step,
+            ),
+          },
+          observe,
+        ),
+    },
+  ],
 })
