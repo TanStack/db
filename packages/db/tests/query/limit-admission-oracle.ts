@@ -24,6 +24,11 @@
  * shape law: ordinary OFFSET, including authored null converted to zero, needs
  * orderBy. An unordered findOne accepts offset zero and its fixed compiled cap,
  * including zero after rounding a positive fraction below one half.
+ * An admitted window keeps the source's mutations valid. On the on-demand
+ * scan and indexed receivers, an optimistic delete of a delivered row makes
+ * the live query read its local ordered prefix of offset + limit rows. Two
+ * valid counts can sum past 2^63, a prefix that holds every row: the delete
+ * must return, and rollback must restore the result.
  * A ready on-demand receiver begins with the provider's exact prefix and end
  * tie. Resetting its finite LIMIT to null must acquire the remaining source;
  * an offset-only next move then inherits unlimited. The same source-row model
@@ -4454,7 +4459,7 @@ function registerNumericWindowReceivers(options: {
     oracleProperty({
       id: `pagination.numeric-${registeredReceiver.replace(` `, `-`)}`,
       law: {
-        statement: `Public windows use independent PostgreSQL bigint conversion before query or demand mutation, retain omitted move fields, apply SQL null resets, preserve the separate query-shape admission rule, and publish the canonical result. Controller page-size options accept positive integers below MAX_SAFE_INTEGER and use twenty for omitted or invalid sizes, independently of PostgreSQL count rounding.`,
+        statement: `Public windows use independent PostgreSQL bigint conversion before query or demand mutation, retain omitted move fields, apply SQL null resets, preserve the separate query-shape admission rule, and publish the canonical result; an admitted window keeps an optimistic source delete valid, even where offset + limit passes 2^63. Controller page-size options accept positive integers below MAX_SAFE_INTEGER and use twenty for omitted or invalid sizes, independently of PostgreSQL count rounding.`,
         authority: `The maintainer's 2026-12-01 instruction to follow PostgreSQL LIMIT/OFFSET numeric and SQL NULL semantics; ARCHITECTURE.md atomic window publication and controller baseline restoration; CreateLiveQueryWindowControllerOptions.pageSize documents the default and invalid-value fallback, exercised by the shared infinite-query invalid-page-size conformance witness.`,
         limits: `Twelve finite rows, ordered roots and a nested source, unordered SQL-null and singleton roots, both numeric fields, public builder/live/compiler/controller seams including authored ordinary and single-result builder constructors, and controlled immediate provider responses; no backend parser or framework scheduling claim.`,
       },
@@ -4467,6 +4472,9 @@ function registerNumericWindowReceivers(options: {
           ...numericConstructions.map((entry) => entry.state),
           ...(registeredReceiver === `controller`
             ? controllerPageSizeConstructions.map((entry) => entry.name)
+            : []),
+          ...(registeredReceiver === `scan` || registeredReceiver === `indexed`
+            ? [`optimistic departure past bigint`]
             : []),
           ...(registeredReceiver === `ready`
             ? [
@@ -4491,6 +4499,29 @@ function registerNumericWindowReceivers(options: {
             : []),
         ],
         constructed: [
+          ...(registeredReceiver === `scan` || registeredReceiver === `indexed`
+            ? [
+                {
+                  // Each bound is 2^62 or the largest double below 2^63, by
+                  // the generated base, so offset + limit reaches 2^63.
+                  name: `an optimistic delete under a window past bigint`,
+                  enters: [`optimistic departure past bigint`],
+                  build: (
+                    base: NumericWindowHistory,
+                  ): NumericWindowHistory => ({
+                    ...base,
+                    imperativeReceiver: undefined,
+                    readyDemandReset: undefined,
+                    controllerOptions: undefined,
+                    bounds: {
+                      offset:
+                        base.initialOffset === 1 ? 2 ** 62 : 2 ** 63 - 1024,
+                      limit: base.ranks[0]! > 0 ? 2 ** 62 : 2 ** 63 - 1024,
+                    },
+                  }),
+                },
+              ]
+            : []),
           ...(registeredReceiver === `controller`
             ? controllerPageSizeConstructions.map((entry) => ({
                 name: entry.name,
@@ -5072,6 +5103,23 @@ function registerNumericWindowReceivers(options: {
           rows: rows(),
         })
         if (result) return result
+        // A source row reaches the live query whenever the window holds a
+        // row, and its optimistic delete is a valid mutation: it returns, and
+        // rollback restores the result, even where offset + limit passes 2^63.
+        if (
+          (receiver === `scan` || receiver === `indexed`) &&
+          window.limit > 0
+        ) {
+          const departure =
+            mismatch(`optimistic departure`, value(`optimistic departure`), {
+              threw: false,
+            }) ??
+            mismatch(`departure restored`, value(`departure restored`), {
+              window,
+              rows: rows(),
+            })
+          if (departure) return departure
+        }
         if (!construct) {
           const next = mismatch(`next use`, value(`next use`), {
             window,

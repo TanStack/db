@@ -1458,7 +1458,12 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/cursor-oracle.property.test.ts`,
     `cursor`,
-    `scalar-continuation exact-width exact-local-order partial-width partial-local-order repeat-construction`,
+    `scalar-continuation exact-width exact-local-order partial-width partial-local-order filtered-bounded-scan filtered-bounded-scan-host indexed-snapshot refused-limit-message where-snapshot-failure throwing-order-read repeat-construction`,
+  ],
+  [
+    `db/tests/stored-row-scan-oracle.property.test.ts`,
+    `stored-row-scan`,
+    `passing-rows`,
   ],
   [
     `db/tests/optimistic-history-outcomes-oracle.test.ts`,
@@ -2253,6 +2258,11 @@ const ownerGroups: ReadonlyArray<
     `sqlite-persistence`,
     `boolean-arity`,
   ],
+  [
+    `db-sqlite-persistence-core/tests/sqlite-mixed-kind-order-oracle.test.ts`,
+    `sqlite-persistence`,
+    `mixed-kind-order`,
+  ],
   [`db/tests/btree-map-oracle.test.ts`, `btree-map`, `history`],
   [
     `db/tests/indexed-db/persistence-oracle.test.ts`,
@@ -2263,7 +2273,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/db-client-hydration-authority-oracle.test.ts`,
     `db-client-hydration`,
-    `held-metadata-authority queued-truncate-authority open-write-intent sync-write-admission`,
+    `held-metadata-authority queued-truncate-authority open-write-intent sync-write-admission refused-sync-write`,
   ],
   [
     `db/tests/collection-index-value-oracle.test.ts`,

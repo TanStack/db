@@ -113,17 +113,18 @@ export function getIndexRuntimeFromConstructor<
 export function getCollectionIndexRuntime<
   TKey extends string | number = string | number,
 >(collection: CollectionLike<any, TKey>): IndexRuntime | undefined {
-  if (collection.indexes.size > 0) {
-    const first = collection.indexes.values().next().value as
-      IndexWithRuntime<TKey> | undefined
-    if (first?.[INDEX_RUNTIME]) return first[INDEX_RUNTIME]
-  }
-  const defaultType = (
-    collection as {
-      config?: { defaultIndexType?: IndexConstructorWithRuntime<TKey> }
-    }
-  ).config?.defaultIndexType
-  return defaultType?.[INDEX_RUNTIME]
+  // The first index supplies the runtime; a collection without one uses its
+  // default index type.
+  const first = collection.indexes.values().next().value as
+    IndexWithRuntime<TKey> | undefined
+  return (
+    first?.[INDEX_RUNTIME] ??
+    (
+      collection as {
+        config?: { defaultIndexType?: IndexConstructorWithRuntime<TKey> }
+      }
+    ).config?.defaultIndexType?.[INDEX_RUNTIME]
+  )
 }
 
 export function findCollectionIndex<TKey extends string | number>(
@@ -145,14 +146,14 @@ export function optimizeCollectionExpression<TKey extends string | number>(
   expression: BasicExpression<boolean>,
   collection: CollectionLike<any, TKey>,
 ): OptimizationResult<TKey> {
-  if (collection.indexes.size === 0) {
-    return { canOptimize: false, matchingKeys: new Set(), isExact: false }
-  }
+  // A collection without an index, or without an index runtime, optimizes
+  // nothing.
   return (
-    getCollectionIndexRuntime(collection)?.optimizeExpressionWithIndexes(
-      expression,
-      collection,
-    ) ?? { canOptimize: false, matchingKeys: new Set(), isExact: false }
+    (collection.indexes.size > 0 &&
+      getCollectionIndexRuntime(collection)?.optimizeExpressionWithIndexes(
+        expression,
+        collection,
+      )) || { canOptimize: false, matchingKeys: new Set(), isExact: false }
   )
 }
 
@@ -204,7 +205,7 @@ function adviseIndexForExpression<
       return
     const first = func.args[0]
     if (first?.type !== `ref` || first.path.length === 0) return
-    ensureCollectionIndexForField(first.path.join(`_`), first.path, collection)
+    ensureCollectionIndexForField(first.path, collection)
   }
   visit(expression)
 }
@@ -213,7 +214,6 @@ export function ensureCollectionIndexForField<
   T extends Record<string, any>,
   TKey extends string | number,
 >(
-  fieldName: string,
   fieldPath: Array<string>,
   collection: CollectionImpl<T, TKey, any, any, any>,
   compareOptions?: CompareOptions,
@@ -221,7 +221,6 @@ export function ensureCollectionIndexForField<
 ): void {
   if (collection.config.autoIndex === `eager`) {
     getCollectionIndexRuntime(collection)?.ensureIndexForField(
-      fieldName,
       fieldPath,
       collection,
       compareOptions,

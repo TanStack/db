@@ -10,7 +10,7 @@ import {
   makeComparator,
   normalizeValue,
 } from '../utils/comparison.js'
-import { codedMessage, codedWarning, devBuild } from '../error-message.js'
+import { codedMessage, devBuild } from '../error-message.js'
 import {
   countOrderedPrefixRows,
   findIndexForField,
@@ -459,13 +459,3 @@ export type IndexConstructor<TKey extends string | number = string | number> =
     name?: string,
     options?: any,
   ) => BaseIndex<TKey>
-
-/** A row being removed whose expression throws: warn, and skip the row. */
-export function warnRemovalFailure(key: unknown, error: unknown): void {
-  console.warn(
-    devBuild() && process.env.NODE_ENV !== `production`
-      ? `Failed to evaluate index expression for key ${key} during removal:`
-      : codedWarning(216, { key }),
-    error,
-  )
-}

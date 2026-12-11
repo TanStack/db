@@ -3,8 +3,8 @@
 // those modules import this file, so an app without indexes or ordered
 // loading does not ship it. The subscription forwards each call with a host
 // object that exposes exactly the members these functions read.
-import { and, eq } from '../query/builder/functions.js'
-import { PropRef, Value, getPropRefPropertyPath } from '../query/ir.js'
+import { and } from '../query/builder/functions.js'
+import { PropRef, getPropRefPropertyPath } from '../query/ir.js'
 import { codedMessage, devBuild } from '../error-message.js'
 import type { BasicExpression } from '../query/ir.js'
 import type { compileExpression } from '../query/compiler/evaluators.js'
@@ -85,7 +85,9 @@ export function readOrderedSnapshot(
   ].filter((where) => where !== undefined)
   const snapshot = host.source.currentStateAsChanges({
     orderBy: options.orderBy,
-    limit: options.limit,
+    // The loader's prefix is offset + limit, and two valid window counts
+    // can sum past 2^63. Such a prefix holds every row.
+    limit: options.limit! < 2 ** 63 ? options.limit : undefined,
     where:
       predicates.length > 0
         ? predicates.reduce((left, right) => and(left, right))
@@ -171,33 +173,17 @@ export function requestLimitedSnapshot(
   // so if minValue is 3 then the previous snapshot may not have included all 3s
   // e.g. if it was offset 0 and limit 3 it would only have loaded the first 3
   //      so we load all rows equal to minValue first, to be sure we don't skip any duplicate values
-  let keys: Array<string | number> = []
+  let keys: Array<string | number>
   if (hasMinValue) {
-    // First, get all items with the same FIRST COLUMN value as minValue
-    // This provides wide bounds for the local index
-    const { expression } = orderBy[0]!
-    const allRowsWithMinValue = host.source.currentStateAsChanges({
-      where: eq(expression, new Value(minValueForIndex)),
-    })
+    // First, the rows that tie minValue in the FIRST COLUMN's order. The
+    // index's comparator decides a tie, not WHERE equality: `2n` ties `2`
+    // in the order, so `eq` would leave it behind the cursor.
+    keys = [
+      ...index.rangeQuery({ from: minValueForIndex, to: minValueForIndex }),
+    ].filter(filterFn)
 
-    if (allRowsWithMinValue) {
-      const keysWithMinValue = allRowsWithMinValue
-        .map((change) => change.key)
-        .filter(filterFn)
-
-      // Add items with the minValue first
-      keys.push(...keysWithMinValue)
-
-      // Then get items greater than minValue
-      const keysGreaterThanMin = index.take(
-        limit - keys.length,
-        minValueForIndex!,
-        filterFn,
-      )
-      keys.push(...keysGreaterThanMin)
-    } else {
-      keys = index.take(limit, minValueForIndex!, filterFn)
-    }
+    // Then get items greater than minValue
+    keys.push(...index.take(limit - keys.length, minValueForIndex!, filterFn))
   } else {
     // No min value provided, start from the beginning
     keys = index.takeFromStart(limit, filterFn)

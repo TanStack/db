@@ -7,7 +7,6 @@ import {
   BaseIndex,
   builtInIndexResolverNames,
   readExactBucket,
-  warnRemovalFailure,
 } from './base-index.js'
 import type {
   IndexComparisonOptions,
@@ -75,13 +74,7 @@ export class BTreeIndex<
   }
 
   remove(key: TKey, item: any): void {
-    let value: any
-    try {
-      value = this.evaluateIndexExpression(item)
-    } catch (error) {
-      warnRemovalFailure(key, error)
-      return
-    }
+    const value = this.evaluateIndexExpression(item)
     const exact = normalizeValue(value)
     this.removeFromBucket(key, exact)
     this.removeRangeValue(value)

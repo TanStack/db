@@ -985,7 +985,14 @@ const staticOracleProperties = [
   `cursor.exact-local-order`,
   `cursor.partial-width`,
   `cursor.partial-local-order`,
+  `cursor.filtered-bounded-scan`,
+  `cursor.filtered-bounded-scan-host`,
+  `cursor.indexed-snapshot`,
+  `cursor.refused-limit-message`,
+  `cursor.where-snapshot-failure`,
+  `cursor.throwing-order-read`,
   `cursor.repeat-construction`,
+  `stored-row-scan.passing-rows`,
   `index-update.reference-model`,
   `index-update.nullish-membership`,
   `index-update.exact-identity`,
@@ -1033,6 +1040,7 @@ const staticOracleProperties = [
   `db-client-hydration.queued-truncate-authority`,
   `db-client-hydration.open-write-intent`,
   `db-client-hydration.sync-write-admission`,
+  `db-client-hydration.refused-sync-write`,
   `sync-metadata-session.flat`,
   `sync-metadata-session.nested`,
   `sync-metadata-session.seeds`,
@@ -1252,6 +1260,7 @@ const staticOracleProperties = [
   `opfs.request-order`,
   `opfs.terminal-event`,
   `sqlite-persistence.boolean-arity`,
+  `sqlite-persistence.mixed-kind-order`,
 ] as const
 
 const publicationProperties = [

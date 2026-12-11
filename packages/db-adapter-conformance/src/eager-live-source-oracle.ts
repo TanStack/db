@@ -40,6 +40,17 @@
  *   must round-trip the same way on both paths. The law set parameterizes FID-1 by each
  *   adapter's `valueDomain`; a driver declares the kinds of it this oracle
  *   generates.
+ * - **ROW-READ.** Every row value an adapter writes can be read in full:
+ *   every enumerable own field, and every Map and Set entry, recursively,
+ *   without a throw. It stays readable while the Collection holds it. A
+ *   getter that throws or a revoked Proxy anywhere in a row breaks it, also
+ *   in a field that no other law reads. Decision by Kyle Mathews (GitHub
+ *   KyleAMathews), 2026-12-11: such a row is a bug in the sync source, which
+ *   this oracle judges; core does nothing for it. The law is not part of law
+ *   set v18. The walk (`src/readable-row.ts`) reads each row the Collection
+ *   holds at every comparison, each published value, and the rows at
+ *   `status:ready`, through the driver's observed view, before any other
+ *   observation of that checkpoint.
  * - **PUB-7** (capability `complete-snapshot`). A later complete delivery
  *   replaces the rows: keys it omits are gone.
  * - **LIFE-2, LIFE-5.** Cleanup releases the provider subscription. A restart
@@ -147,6 +158,7 @@
  */
 import * as fc from 'fast-check'
 import { describeOracleCleanupError } from './cleanup-diagnostics'
+import { unreadableRead } from './readable-row'
 import type { ChangeMessage, HealthNode } from '@tanstack/db'
 
 // ---------------------------------------------------------------------------
@@ -1723,6 +1735,24 @@ function rowMap(rows: ReadonlyArray<ConformanceRow>): Map<number, string> {
   return new Map(rows.map((row) => [row.id, modelValue(row)]))
 }
 
+/**
+ * ROW-READ: the first read that throws when each row the Collection holds is
+ * read in full, or `undefined`. Listing the rows is itself a read.
+ */
+function unreadableRows(collection: ObservedCollection): string | undefined {
+  let rows: Array<ConformanceRow>
+  try {
+    rows = [...collection.values()]
+  } catch (error) {
+    return `collection.values() threw ${describeOracleCleanupError(error)}`
+  }
+  for (const row of rows) {
+    const read = unreadableRead(row)
+    if (read) return read
+  }
+  return undefined
+}
+
 /** The rows a Collection holds, as the model compares them. */
 function observedRows(collection: ObservedCollection): RowState {
   return rowState(
@@ -2711,9 +2741,13 @@ export async function checkEagerLiveSourceHistory(
   const syncWaits: Array<{ current: Settlement }> = []
   // READY-3, READY-10: the rows at the moment status becomes `ready`.
   let readyRows: RowState | undefined
+  // ROW-READ at the moment status becomes `ready`.
+  let unreadableWhenReady: string | undefined
   const watchReady = () =>
     collection.on(`status:ready`, () => {
-      readyRows = observedRows(collection)
+      const read = unreadableRows(collection)
+      unreadableWhenReady ??= read
+      if (read === undefined) readyRows = observedRows(collection)
     })
   watchReady()
   let preload = recordSettlement(collection.preload())
@@ -2818,6 +2852,30 @@ export async function checkEagerLiveSourceHistory(
   ) => {
     await settle()
     await fixture.settle?.()
+    // ROW-READ comes first: every later observation reads the rows.
+    const unreadableNow = unreadableRows(collection)
+    if (unreadableNow !== undefined)
+      throw violation(
+        `ROW-READ (rows)`,
+        stepIndex,
+        `every row read in full`,
+        unreadableNow,
+      )
+    const unreadablePublished = events.unreadable()
+    if (unreadablePublished !== undefined)
+      throw violation(
+        `ROW-READ (publication)`,
+        stepIndex,
+        `every row read in full`,
+        unreadablePublished,
+      )
+    if (unreadableWhenReady !== undefined)
+      throw violation(
+        `ROW-READ (rows when ready)`,
+        stepIndex,
+        `every row read in full`,
+        unreadableWhenReady,
+      )
     const expected = expectedObservation(state)
     const rows = observedRows(collection)
     const check = (name: string, ok: boolean, want: unknown, got: unknown) => {
@@ -3551,24 +3609,30 @@ function foldChanges(collection: ObservedCollection) {
   const rows = new Map<number, string>()
   let inconsistent = false
   let publications: Array<RowState | `empty`> = []
+  // ROW-READ: the first published value that a read walk could not finish.
+  let unreadable: string | undefined
   const subscription = collection.subscribeChanges((changes) => {
     if (changes.length === 0) {
       publications.push(`empty`)
       return
     }
     for (const change of changes) {
+      // Every published value is read, a delete's included.
+      const read = unreadableRead(change.value, `published row ${change.key}`)
+      unreadable ??= read
       if (change.type === `delete`) {
         if (!rows.delete(change.key)) inconsistent = true
       } else {
         // An insert of a held key, or an update of a key not held.
         if ((change.type === `insert`) === rows.has(change.key))
           inconsistent = true
-        rows.set(change.key, rowValue(change.value))
+        rows.set(change.key, read ? `unreadable` : rowValue(change.value))
       }
     }
     publications.push(rowState(rows))
   })
   return {
+    unreadable: () => unreadable,
     rows: (): RowState =>
       inconsistent ? [[-1, `inconsistent change events`]] : rowState(rows),
     /** The publications since the last call. */

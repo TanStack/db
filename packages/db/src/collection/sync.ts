@@ -361,11 +361,13 @@ export class CollectionSyncManager<
             } as OptimisticChangeMessage<TOutput, TKey> & {
               originalSyncType?: `insert` | `update`
             }
-            pendingTransaction.operations.push(message)
+            // Staging reads the row that a partial update merges over. A read
+            // that throws refuses this write before the transaction holds it.
             this.state.stagePendingSyncOperation(
               message,
               pendingTransaction.preserveHydrationSeedKeys?.has(key),
             )
+            pendingTransaction.operations.push(message)
 
             const metadataWrite = automaticRowMetadataWrite(message)
             if (metadataWrite) {

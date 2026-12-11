@@ -1,3 +1,4 @@
+import { normalizeWindowCount } from '@tanstack/db-ivm'
 import { compileSingleRowExpression } from '../query/compiler/public-evaluators.js'
 import { toBooleanPredicate } from '../query/compiler/evaluators.js'
 import {
@@ -7,7 +8,7 @@ import {
   supportsOrderedIndexStructure,
   supportsOrderedRange,
 } from '../indexes/index-runtime.js'
-import { getPropRefPropertyPath } from '../query/ir.js'
+import { PropRef, getPropRefPropertyPath } from '../query/ir.js'
 import {
   equalityConjunct,
   equalityKey,
@@ -15,7 +16,7 @@ import {
 } from '../query/equality-conjunct.js'
 import { makeComparator } from '../utils/comparison.js'
 import { buildCompareOptions } from '../query/compiler/order-by'
-import { codedMessage, codedWarning, devBuild } from '../error-message.js'
+import { codedMessage, devBuild } from '../error-message.js'
 import type {
   ChangeMessage,
   CollectionLike,
@@ -27,12 +28,26 @@ import type { BasicExpression, OrderBy } from '../query/ir.js'
 import type { WithVirtualProps } from '../virtual-props.js'
 
 /**
- * Yields visible entries, enriched with virtual properties, whose stored row
+ * Visits visible entries, enriched with virtual properties, whose stored row
  * passes `prefilter`.
  */
 export type StoredRowScan<T extends object, TKey extends string | number> = (
   prefilter: (row: object) => boolean,
-) => Iterable<[TKey, WithVirtualProps<T, TKey>]>
+  visit: RowVisitor<T, TKey>,
+) => void
+
+type RowVisitor<T extends object, TKey extends string | number> = (
+  key: TKey,
+  value: WithVirtualProps<T, TKey>,
+) => void
+
+/**
+ * Visits the visible rows that pass `filterFn`, or every row without one.
+ */
+type RowScan<T extends object, TKey extends string | number> = (
+  filterFn: ((value: WithVirtualProps<T, TKey>) => boolean) | undefined,
+  visit: RowVisitor<T, TKey>,
+) => void
 
 /**
  * A test on a stored row that is false only when `expression` must be false
@@ -98,43 +113,42 @@ export function currentStateAsChanges<
   options: CurrentStateAsChangesOptions = {},
   scanStoredRows?: StoredRowScan<T, TKey>,
 ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> | void {
-  // Helper function to collect filtered results
-  const collectFilteredResults = (
-    filterFn?: (value: WithVirtualProps<T, TKey>) => boolean,
-  ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> => {
-    const result: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
+  const scanRows: RowScan<T, TKey> = (filterFn, visit) => {
+    const accept: RowVisitor<T, TKey> = (key, value) => {
+      // If no filter function is provided, include all items
+      if (filterFn?.(value) ?? true) visit(key, value)
+    }
     // Reject rows by a stored field before enriching them; survivors still
     // pass through the full predicate.
     const prefilter =
-      filterFn && scanStoredRows && options.where
+      scanStoredRows && options.where
         ? compileStoredRowPrefilter(options.where)
         : undefined
-    const rows = prefilter ? scanStoredRows!(prefilter) : collection.entries()
-    for (const [key, value] of rows) {
-      // If no filter function is provided, include all items
-      if (filterFn?.(value) ?? true) {
-        result.push({
-          type: `insert`,
-          key,
-          value,
-        })
-      }
-    }
-    return result
+    if (prefilter) scanStoredRows!(prefilter, accept)
+    else for (const [key, value] of collection.entries()) accept(key, value)
   }
 
-  const collectByKeys = (
-    keys: Iterable<TKey>,
-    filter?: (value: WithVirtualProps<T, TKey>) => boolean,
-  ) => {
-    const changes: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
-    for (const key of keys) {
-      const value = collection.get(key)
-      if (value !== undefined && (filter?.(value) ?? true)) {
-        changes.push({ type: `insert`, key, value })
+  // Collects the rows of one scan as inserts.
+  const collect = (
+    filterFn?: (value: WithVirtualProps<T, TKey>) => boolean,
+    keys?: Iterable<TKey>,
+  ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> => {
+    const result: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
+    if (keys) {
+      // A loop of its own: an indexed read pays no call per row. The keys
+      // come from an index or from a scan of the visible rows, and an index
+      // holds exactly the visible keys, so each key has a row.
+      for (const key of keys) {
+        const value = collection.get(key)!
+        if (filterFn?.(value) ?? true)
+          result.push({ type: `insert`, key, value })
       }
+    } else {
+      scanRows(filterFn, (key, value) => {
+        result.push({ type: `insert`, key, value })
+      })
     }
-    return changes
+    return result
   }
 
   // Validate that limit without orderBy doesn't happen
@@ -153,55 +167,45 @@ export function currentStateAsChanges<
       ? createFilterFunctionFromExpression(options.where)
       : undefined
 
-    // Get ordered keys using index optimization when possible
+    // Get ordered keys using index optimization when possible. A limit is a
+    // PostgreSQL window count: it rounds, and an invalid one throws before
+    // any index or row is read.
     const orderedKeys = getOrderedKeys(
       collection,
       options.orderBy,
-      options.limit,
+      normalizeWindowCount(options.limit),
       whereFilter,
       options.optimizedOnly,
+      scanRows,
     )
 
-    return orderedKeys && collectByKeys(orderedKeys)
+    return orderedKeys && collect(undefined, orderedKeys)
   }
 
   // If no orderBy OR orderBy optimization failed, use where clause optimization
   if (!options.where) {
     // No filtering, return all items
-    return collectFilteredResults()
+    return collect()
   }
 
   const expression = options.where
-  const scan = () =>
-    collectFilteredResults(createFilterFunctionFromExpression(expression))
-  try {
-    // Try to optimize the query using indexes
-    const optimizationResult = optimizeCollectionExpression(
-      expression,
-      collection,
-    )
+  // Try to optimize the query using indexes
+  const optimizationResult = optimizeCollectionExpression(
+    expression,
+    collection,
+  )
 
-    if (optimizationResult.canOptimize) {
-      // Use index optimization. When the index lookup is inexact, the keys
-      // are a superset of the true result (some conditions could not be
-      // served by an index), so re-check each row against the full expression.
-      const filterFn = optimizationResult.isExact
-        ? undefined
-        : createFilterFunctionFromExpression(expression)
-      return collectByKeys(optimizationResult.matchingKeys, filterFn)
-    }
-    if (!options.optimizedOnly) return scan()
-  } catch (error) {
-    // If anything goes wrong with the where clause, fall back to full scan
-    console.warn(
-      devBuild() && process.env.NODE_ENV !== `production`
-        ? `${collection.id ? `[${collection.id}] ` : ``}Error processing where clause, falling back to full scan:`
-        : codedWarning(213, { id: collection.id }),
-      error,
-    )
-    const filter = createFilterFunctionFromExpression(expression)
-    if (!options.optimizedOnly) return collectFilteredResults(filter)
+  if (optimizationResult.canOptimize) {
+    // Use index optimization. When the index lookup is inexact, the keys
+    // are a superset of the true result (some conditions could not be
+    // served by an index), so re-check each row against the full expression.
+    const filterFn = optimizationResult.isExact
+      ? undefined
+      : createFilterFunctionFromExpression(expression)
+    return collect(filterFn, optimizationResult.matchingKeys)
   }
+  if (!options.optimizedOnly)
+    return collect(createFilterFunctionFromExpression(expression))
 }
 
 /**
@@ -277,14 +281,19 @@ export function createFilteredCallback<
  * @param orderBy - The order by clause
  * @param limit - Optional limit on number of keys to return
  * @param whereFilter - Optional filter function to apply while traversing
- * @returns Array of keys in sorted order
+ * @param optimizedOnly - Return `undefined` instead of scanning when no index
+ *   answers the order
+ * @param scanRows - Visits the rows that pass a filter, for a scan
+ * @returns Array of keys in sorted order, or `undefined` when
+ *   `optimizedOnly` is set and no index answers the order
  */
 function getOrderedKeys<T extends object, TKey extends string | number>(
-  collection: CollectionLike<T, TKey>,
+  collection: CollectionLike<WithVirtualProps<T, TKey>, TKey>,
   orderBy: OrderBy,
-  limit?: number,
-  whereFilter?: (item: T) => boolean,
-  optimizedOnly?: boolean,
+  limit: number | undefined,
+  whereFilter: ((item: WithVirtualProps<T, TKey>) => boolean) | undefined,
+  optimizedOnly: boolean | undefined,
+  scanRows: RowScan<T, TKey>,
 ): Array<TKey> | undefined {
   // For single-column orderBy on a ref expression, try index optimization
   if (orderBy.length === 1) {
@@ -298,7 +307,6 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
 
       // Ensure index exists for this field
       ensureCollectionIndexForField(
-        fieldPath[0]!,
         fieldPath,
         collection as CollectionImpl<T, TKey>,
         compareOpts,
@@ -314,19 +322,14 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
       )
 
       if (index) {
-        // Use index optimization
-        const filterFn = (key: TKey): boolean => {
-          const value = collection.get(key)
-          if (value === undefined) {
-            return false
-          }
-          return whereFilter?.(value) ?? true
-        }
-
-        // Take the keys that match the filter and limit
-        // if no limit is provided `index.keyCount` is used,
-        // i.e. we will take all keys that match the filter
-        return index.takeFromStart(limit ?? index.keyCount, filterFn)
+        // Use index optimization: take the keys that match the filter and
+        // limit. If no limit is provided `index.keyCount` is used, i.e. we
+        // will take all keys that match the filter. An index holds exactly
+        // the visible keys, so each key it returns has a row.
+        return index.takeFromStart(
+          limit ?? index.keyCount,
+          whereFilter && ((key) => whereFilter(collection.get(key)!)),
+        )
       }
     }
   }
@@ -334,16 +337,18 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
   if (optimizedOnly) {
     return
   }
+  // A limit of zero returns no row, so it reads none.
+  if (limit === 0) return []
 
   // Evaluate each ordering term only when a comparison needs it.
   const clauses = orderBy.map((clause) => {
     const { expression } = clause
     return {
-      extract:
-        expression.type === `ref`
-          ? (row: Record<string, unknown>) =>
-              readPath(row, expression.path, true)
-          : compileSingleRowExpression(expression),
+      // A field reference reads its whole path in the row, as the index path
+      // above does.
+      extract: compileSingleRowExpression(
+        expression.type === `ref` ? new PropRef(expression.path) : expression,
+      ),
       compare: makeComparator(buildCompareOptions(clause, collection)),
     }
   })
@@ -363,14 +368,22 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
     return 0
   }
 
-  for (const [key, value] of collection.entries()) {
-    if (whereFilter?.(value) === false) continue
-    rows.push({
-      key,
-      value: value as Record<string, unknown>,
-      terms: [],
-    })
-  }
+  // A bounded scan holds at most twice its limit. At that size it keeps only
+  // the ordered prefix, and a later row enters only when it sorts before the
+  // last row of that prefix: a row that ties it stays behind it. Without a
+  // limit it keeps every row.
+  const keep = limit ?? Infinity
+  let last: (typeof rows)[number] | undefined
+  scanRows(whereFilter, (key, value) => {
+    const row = { key, value: value as Record<string, unknown>, terms: [] }
+    if (last && compare(row, last) >= 0) return
+    rows.push(row)
+    if (rows.length >= 2 * keep) {
+      rows.sort(compare)
+      rows.splice(keep)
+      last = rows[rows.length - 1]
+    }
+  })
 
   rows.sort(compare)
   return rows.slice(0, limit).map(({ key }) => key)
