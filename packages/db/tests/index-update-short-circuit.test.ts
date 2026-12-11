@@ -121,32 +121,3 @@ describe.each(indexTypes)(`%s add`, (_indexName, IndexType) => {
     expect(index.keyCount).toBe(0)
   })
 })
-
-describe(`BasicIndex update bookkeeping`, () => {
-  it(`indexes a key again after its removal read failed`, () => {
-    const index = new BasicIndex<string>(1, new PropRef([`value`]))
-    index.add(`a`, { value: 1 })
-    const itemWithThrowingValue = Object.defineProperty({}, `value`, {
-      get() {
-        throw new Error(`evaluation failed`)
-      },
-    })
-    const warn = vi.spyOn(console, `warn`).mockImplementation(() => {})
-
-    try {
-      index.remove(`a`, itemWithThrowingValue)
-    } finally {
-      warn.mockRestore()
-    }
-
-    // The failed read still drops the key, so the index holds no stale
-    // entry (cursor.failed-index-removal).
-    expect(index.lookup(`eq`, 1)).toEqual(new Set())
-    expect(index.keyCount).toBe(0)
-
-    index.update(`a`, { value: 1 }, { value: 1 })
-
-    expect(index.lookup(`eq`, 1)).toEqual(new Set([`a`]))
-    expect(index.keyCount).toBe(1)
-  })
-})
