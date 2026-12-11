@@ -11311,8 +11311,9 @@ campaigns and the fixed matching-row history.
 The cursor oracle's `cursor.filtered-bounded-scan` property extends its
 public-snapshot law. An unindexed `Collection.currentStateAsChanges` returns
 the stable ordered prefix of the visible rows that pass WHERE. A snapshot with
-limit `k` over `m` passing rows makes at most `m * (1 + 2 * ceil(log2(2k)))`
-order comparisons. A limit without an order is refused. The comparison bound
+limit `k >= 1` over `m` passing rows makes at most
+`m * (1 + 2 * ceil(log2(2k)))` order comparisons; a limit of 0 returns no row
+and reads none. A limit without an order is refused. The comparison bound
 is the #2491 slice 3 work target for index mode `none`; it admits a heap, a
 sorted buffer or periodic truncation, and rejects a full sort.
 
@@ -11502,7 +11503,9 @@ the Collection holds it is a bug in that source, which the adapter
 conformance law ROW-READ judges, and core does nothing for it; and for
 warning 216, "change in this PR but let's skip further mutation runs". So
 an index removal or update whose read of the row throws now throws that
-error, the index is unchanged, and `updateIndexes` crashes the Collection.
+error with the index unchanged, except that an update whose new row's read
+throws removes the old entry before error 99 (see the limits below); either
+way `updateIndexes` crashes the Collection.
 Warning 216 and `warnRemovalFailure` are gone, and gap runs for the changed
 functions are waived by that decision
 ([the record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#warning-216-removed-decided-2026-12-11)).

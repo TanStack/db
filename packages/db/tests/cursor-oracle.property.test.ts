@@ -828,7 +828,7 @@ describe(`buildCursor properties`, () => {
  * // → the first k rows that pass `where`, in `orderBy` order
  * // → rows equal on every order term keep the Collection's iteration order
  * // → without `orderBy` and `limit`: every row that passes `where`
- * // → at most m * (1 + 2 * ceil(log2(2k))) order comparisons, for m passing rows
+ * // → at most m * (1 + 2 * ceil(log2(2k))) order comparisons, for m passing rows and k >= 1
  * collection.currentStateAsChanges({ orderBy, limit: 2.5 })
  * // → the first 3 rows: a count rounds to the nearest integer, halves away from zero
  * collection.currentStateAsChanges({ orderBy, limit: -0.25 })
