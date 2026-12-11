@@ -1,5 +1,13 @@
 # @tanstack/convex-db-collection
 
+## 1.0.0-rc.1.9
+
+### Patch Changes
+
+- Updated dependencies [[`3249a92`](https://github.com/TanStack/db/commit/3249a92ae9d3bba30891c8f1ab4a83892645e1c2)]:
+  - @tanstack/db@1.0.0-rc.1.9
+  - @tanstack/offline-transactions@1.2.1
+
 ## 1.0.0-rc.1.8
 
 ### Patch Changes

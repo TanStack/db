@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/supabase-db-collection",
-  "version": "1.0.0-rc.1.1",
+  "version": "1.0.0-rc.1.2",
   "description": "Supabase collection for TanStack DB",
   "author": "Supabase <support@supabase.com>",
   "license": "MIT",

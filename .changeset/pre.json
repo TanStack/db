@@ -72,6 +72,7 @@
     "gc-waits-for-persisting-transactions",
     "hold-effect-truncate-replay",
     "keep-live-query-through-failed-replay",
+    "live-query-health-any-construction",
     "live-query-output-indexing",
     "observer-restart-rewrite",
     "observer-row-container-sharing",
