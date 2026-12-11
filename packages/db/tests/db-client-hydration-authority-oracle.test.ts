@@ -1278,8 +1278,10 @@ oracleProperty<WriteAdmission, unknown>({
  * 0, which no sync write deletes. Synced ranks are 0 to 9 and optimistic
  * ranks 10 to 19, so each optimistic update holds a mutation. The refused
  * value is an update whose top-level `rank` getter throws. A full-mode update or an insert reads no
- * field in `write`, a nested field that throws reads only at commit, and
- * a value that changes after `write` returns are each outside this law,
+ * field in `write`; a nested field that throws is not read by `write`,
+ * whose merge copies top-level fields, and throws only where an index, the
+ * row comparison or a subscriber reads it, at commit or later; and a value
+ * that changes after `write` returns. Each is outside this law,
  * by the same decision: core does nothing for them, and the adapter
  * conformance law that every written row can be read in full judges the
  * source instead. A truncate, a nested `begin()`, a reload and a hydration
@@ -1528,6 +1530,10 @@ async function driveRefusal(
   let persisted: Promise<string> | undefined
   // Each held receipt's settlement, recorded as it arrives.
   let receipts: Array<string> = []
+  // The error object that the current refused write's getter throws. A
+  // refused write owes that object; a copy with the same message is recorded
+  // apart from it.
+  let refusal: Error | undefined
   const begin = () => {
     if (!open) source.begin()
     open = true
@@ -1549,10 +1555,12 @@ async function driveRefusal(
         return `returned`
       case `refuse`: {
         begin()
+        const error = new Error(refusedError(step.key))
+        refusal = error
         const value = Object.defineProperty({ id: step.key }, `rank`, {
           enumerable: true,
           get(): number {
-            throw new Error(refusedError(step.key))
+            throw error
           },
         }) as RefusalRow
         source.write({
@@ -1622,7 +1630,10 @@ async function driveRefusal(
       try {
         outcome = await perform(step, at)
       } catch (error) {
-        outcome = `threw ${message(error)}`
+        outcome =
+          step.kind === `refuse` && error !== refusal
+            ? `threw a copy of ${message(error)}`
+            : `threw ${message(error)}`
       }
       const sorted = (entries: Iterable<[number, number]>) =>
         [...entries].sort(([left], [right]) => left - right)
@@ -1823,6 +1834,26 @@ oracleProperty<RefusalHistory, ReturnType<typeof owedRefusal>, RefusalPlan>({
   driver: driveRefusal,
   check: checkRefusal,
   calibrations: [
+    {
+      // The same message from a new Error: the source loses its own error.
+      name: `a refused write throws a copy of its read's error`,
+      law: refusalLaw,
+      history: {
+        constructed: `a refused write commits with an earlier readable write`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `step 1`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as RefusalObservation),
+                  outcome: `threw a copy of ${refusedError(1)}`,
+                },
+              }
+            : entry,
+        ),
+    },
     {
       name: `the commit of a refused write's transaction throws`,
       law: refusalLaw,

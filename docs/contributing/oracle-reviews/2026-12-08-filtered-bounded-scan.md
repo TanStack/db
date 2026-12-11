@@ -1158,8 +1158,9 @@ which also throws before the push.
   (which no sync write deletes), with optimistic ranks above the synced ones
   so that each optimistic update holds a mutation. A full-mode update or an
   insert whose field throws reads no field in `write`; a nested field that
-  throws is read only at commit; a value that changes after `write`
-  returns. Core does nothing for these, and ROW-READ judges the source. A
+  throws is not read by `write`, whose merge copies top-level fields, and
+  throws only where an index, the row comparison or a subscriber reads it,
+  at commit or later; a value that changes after `write` returns. Core does nothing for these, and ROW-READ judges the source. A
   truncate, a nested `begin()`, a reload and a hydration seed are not
   generated.
 

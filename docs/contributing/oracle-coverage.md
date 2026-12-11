@@ -11552,8 +11552,10 @@ Limits: one Collection in partial row update mode, keys 0 to 4, at most
 twelve generated steps and one optimistic transaction at a time, on key 0,
 which no sync write deletes; optimistic ranks lie outside the synced ones,
 so each optimistic update holds a mutation. A full-mode update or an insert
-whose field throws reads no field in `write`, a nested field that throws
-reads only at commit, and a value that changes after `write` returns; core
+whose field throws reads no field in `write`; a nested field that throws
+is not read by `write`, whose merge copies top-level fields, and throws only
+where an index, the row comparison or a subscriber reads it, at commit or
+later; and a value that changes after `write` returns. Core
 does nothing for these (same decision), and ROW-READ judges the source. A
 truncate, a nested `begin()`, a reload and a hydration seed are not
 generated.
