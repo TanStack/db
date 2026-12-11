@@ -2031,7 +2031,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/db-client-hydration-authority-oracle.test.ts`,
     `db-client-hydration`,
-    `held-metadata-authority queued-truncate-authority open-write-intent sync-write-admission`,
+    `held-metadata-authority queued-truncate-authority retired-truncate-authority open-write-intent sync-write-admission`,
   ],
   [
     `db/tests/collection-index-value-oracle.test.ts`,

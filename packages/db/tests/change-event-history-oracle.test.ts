@@ -80,6 +80,12 @@ import type { ChangeMessage, SyncConfig } from '../src/types'
  * model. Whether a throwing subscriber may stop a later subscriber of the same
  * publication is not decided here; the throwing subscriber is always last.
  *
+ * A subscriber registered before the mirror may also reload while one
+ * operation publishes. The reload keeps the rows, so it does not retire the
+ * publication in flight: the mirror, a later recipient of the same batch,
+ * still receives that operation's changes and agrees with the fold. Only a
+ * cleanup, which clears the rows, ends delivery to later recipients.
+ *
  * A reload may end a history. A local-only Collection has no backend: its
  * rows are the only copy of the user's writes, so a reload keeps them
  * (maintainer decision; `initialData` loads only into a Collection that
@@ -108,6 +114,8 @@ type GeneratedHistory = {
   throwOn?: number
   /** The history ends with a reload. */
   reload?: boolean
+  /** The operation whose publication an earlier recipient reloads from. */
+  reloadOn?: number
 }
 
 type GeneratedStep = { key: Key; deleteWhenPresent: boolean }
@@ -257,6 +265,7 @@ async function runHistory(
   indexType?: IndexType,
   throwOn?: number,
   reload = false,
+  reloadOn?: number,
 ): Promise<void> {
   const initialRows = [...expectedRowsAfter(initialKeys, [])].map(
     ([, row]) => row,
@@ -333,6 +342,22 @@ async function runHistory(
         mirrorRows: mirrorRows(mirror),
       })
     }
+    // An earlier recipient of the same publication reloads from its
+    // callback. It is registered before the mirror, so the mirror is the
+    // later recipient whose delivery the reload must not cancel.
+    let reloadArmed = false
+    const reloads: Array<Promise<void>> = []
+    const reloading =
+      reloadOn === undefined
+        ? undefined
+        : collection.subscribeChanges(
+            () => {
+              if (!reloadArmed) return
+              reloadArmed = false
+              reloads.push(collection.reload())
+            },
+            { includeInitialState: false },
+          )
     subscription =
       initialKeys.length > 0
         ? collection.subscribeChanges(onChanges, { includeInitialState: false })
@@ -356,6 +381,22 @@ async function runHistory(
     const { created, restore: restoreCreate } =
       captureCreatedTransactions(collection)
     const applyAt = (op: Op, operationIndex: number) => {
+      if (operationIndex === reloadOn) {
+        reloadArmed = true
+        try {
+          return applyWithThrow(op, operationIndex)
+        } finally {
+          oracleAssertion(`operation ${operationIndex} reloads`, () =>
+            expect(reloadArmed, `operation ${operationIndex} reloads`).toBe(
+              false,
+            ),
+          )
+          reloadArmed = false
+        }
+      }
+      return applyWithThrow(op, operationIndex)
+    }
+    const applyWithThrow = (op: Op, operationIndex: number) => {
       if (operationIndex !== throwOn) return applyOp(collection, op)
       armed = true
       const before = created.length
@@ -397,6 +438,7 @@ async function runHistory(
         return transaction
       })
       await Promise.all(transactions.map(settle))
+      await Promise.all(reloads)
       const expected = expectedRowsAfter(initialKeys, sequence)
       assertFinalAgreement(collection, mirror, expected)
       if (index) assertIndexAgreement(index, expected)
@@ -404,6 +446,7 @@ async function runHistory(
       const settled: Array<Op> = []
       for (const [operationIndex, op] of sequence.entries()) {
         await settle(applyAt(op, operationIndex))
+        await Promise.all(reloads)
         settled.push(op)
         const expected = expectedRowsAfter(initialKeys, settled)
         assertFinalAgreement(collection, mirror, expected)
@@ -446,6 +489,7 @@ async function runHistory(
       )
     }
     throwing?.unsubscribe()
+    reloading?.unsubscribe()
     restoreCreate()
     oracleAssertion(`change-message protocol`, () =>
       expect(protocolViolations, `change-message protocol`).toEqual([]),
@@ -487,6 +531,7 @@ async function verifyGeneratedHistory({
   mode,
   throwOn,
   reload,
+  reloadOn,
 }: GeneratedHistory): Promise<void> {
   await runHistory(
     sequence,
@@ -496,6 +541,7 @@ async function verifyGeneratedHistory({
     undefined,
     throwOn === undefined ? undefined : throwOn % sequence.length,
     reload,
+    reloadOn === undefined ? undefined : reloadOn % sequence.length,
   )
 }
 
@@ -765,10 +811,13 @@ describe(`change-event history oracle`, () => {
       // four reaches the operation it throws on.
       throwOn: fc.option(fc.nat(19), { nil: undefined, freq: 2 }),
       reload: fc.boolean(),
+      // About two histories in three reload from an earlier recipient during
+      // one operation's publication.
+      reloadOn: fc.option(fc.nat(19), { nil: undefined, freq: 2 }),
     })
-    .map(({ initialKeys, steps, mode, throwOn, reload }) => {
+    .map(({ initialKeys, steps, mode, throwOn, reload, reloadOn }) => {
       const sequence = opsFromPresence(initialKeys, steps, 1)
-      return { initialKeys, sequence, mode, throwOn, reload }
+      return { initialKeys, sequence, mode, throwOn, reload, reloadOn }
     })
 
   // The fixed prefix forces reused keys through an already-built index.
@@ -909,6 +958,44 @@ describe(`change-event history oracle`, () => {
           undefined,
           true,
         ),
+      ),
+    check: forwardAssertionJudgment,
+  })
+
+  // Every bounded history again, with an earlier recipient reloading during
+  // each operation's publication in turn.
+  const reloadDuringCases = cases.flatMap((entry) =>
+    entry.sequence.map((_op, reloadOn) => ({ ...entry, reloadOn })),
+  )
+  oracleProperty({
+    id: `collection-state.change-event-reload-during-publication`,
+    law: {
+      statement: `A reload from an earlier recipient's callback keeps the local-only rows and cancels no later recipient's delivery of the batch in flight: every mirror agrees with the fold.`,
+      authority: `Collection change-message contract and the maintainer reload decision stated above`,
+      limits: `The bounded enumeration of collection-state.change-event-cases, with one reload from the first recipient during each operation's publication in turn.`,
+    },
+    owns: [`src/collection/changes.ts`, `src/local-only.ts`],
+    histories: reloadDuringCases,
+    label: ({ id, label, reloadOn }) =>
+      `${id}: ${label} with a reload during operation ${reloadOn} reconstructs every public row`,
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `change-event reload during publication`,
+        plan,
+        observe,
+        () =>
+          runHistory(
+            plan.history.sequence,
+            plan.history.initialKeys,
+            plan.history.mode,
+            `history-oracle-reload-during-${plan.history.id}-${plan.history.reloadOn}`,
+            undefined,
+            undefined,
+            false,
+            plan.history.reloadOn,
+          ),
       ),
     check: forwardAssertionJudgment,
   })

@@ -12386,6 +12386,16 @@ citing that rule; `main`'s production broke the rule there too. Ten other
 failures were test harness drift: a stale grammar count, a fake receipt
 without its signal, a retained-state witness and a queued-microtask count.
 
+### CodeRabbit review 6285213404 (core findings, December 10)
+
+| Law | Oracle owner | Status |
+|---|---|---|
+| A seed is judged when it arrives against surviving source writes: after cleanup from a source truncate's public listener, the same chunk supplies every object inside that listener and after the commit returns; a surviving truncate still closes every key at both cuts | `packages/db/tests/db-client-hydration-authority-oracle.test.ts` (`db-client-hydration.retired-truncate-authority`, four constructed states) | Enforced. RED on 1e2f653e6 at `cleanup truncate, seed at truncate callback` only; repaired by clearing the applying batch in `CollectionStateManager.cleanup` |
+| A reload from an earlier recipient's callback keeps the rows and cancels no later recipient's delivery of the batch in flight; only cleanup, which clears the rows, ends it | `packages/db/tests/change-event-history-oracle.test.ts` (`collection-state.change-event-reload-during-publication`, every bounded case crossed with each operation; `reloadOn` in the generated grammar) | Enforced. RED on 1e2f653e6: 877 of the enumerated histories and 3 generated runs. The guard now reads the cleanup generation. The removed-guard mutant fails 50 units of `collection-subscription-lifecycle-publication-oracle` |
+| The DbClient authority record holds keys written since the latest source truncate, plus the seeds a schema reset kept | none (work count only) | Restored the merge-base clearing. 100 full snapshots of 1,000 disjoint keys hold 1,000 entries, not 100,000. Every authority owner passes with the clearing (322 db, 522 persisted and SQLite). **Open:** no history has a later schema reset that keeps a key an earlier full truncate did not keep, the one history where the entries differ. Needed witness: that history in the persisted session grammar |
+| **Decision needed:** a committed batch whose drain throws before it applies is not surviving source work | proposed `drain throws` ending of `db-client-hydration.retired-truncate-authority` | Reproduced on 1e2f653e6 (a getter on a stored row throws while the delete prefix is copied; the unseen-key seed is rejected). The proposed `finally` release passes. `isCommittingSyncTransactions` also stays set after the throw, on `main` too; not yet judged |
+| **Decision needed:** an ordered local read whose authored reads edit the Collection on every pass terminates | `collection-cleanup-ordered-read-oracle.ts` states no general getter policy | Reproduced on 1e2f653e6: a predicate getter that writes a non-matching row on each read loops without bound (stopped at 500 writes); the merge base wrote twice |
+
 ### Cold Query DB and ordered loader startup
 
 - **Law.** An acquisition retired before runtime delivery settles as an abort

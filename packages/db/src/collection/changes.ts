@@ -261,8 +261,8 @@ export class CollectionChangesManager<
     if (rawEvents.length === 0 && !layoutChanged) {
       return
     }
-    // Capture before authored getters can retire the run during enrichment.
-    const syncRunGeneration = this.sync.getSyncRunGeneration()
+    // Capture before authored getters can clean up during enrichment.
+    const cleanupGeneration = this.state.getCleanupGeneration()
 
     // Enrich all change messages with virtual properties
     // This uses the "add-if-missing" pattern to preserve pass-through semantics
@@ -284,8 +284,9 @@ export class CollectionChangesManager<
       try {
         runAllCallbacks(
           callbacks.map((callback) => () => {
-            // An earlier recipient can clean up and synchronously restart.
-            if (syncRunGeneration === this.sync.getSyncRunGeneration())
+            // An earlier recipient can clean up, which clears the rows this
+            // batch describes. A reload keeps them, so delivery continues.
+            if (cleanupGeneration === this.state.getCleanupGeneration())
               callback()
           }),
         )

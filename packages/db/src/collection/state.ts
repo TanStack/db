@@ -1320,6 +1320,7 @@ export class CollectionStateManager<
               this.hydrationSeedKeys,
               this.hydratedKeys,
               this.bareHydratedMetadataKeys ?? new Set<TKey>(),
+              this.appliedAdapterKeys ?? new Set<TKey>(),
             ])
               for (const key of keys.keys())
                 if (!kept?.has(key)) keys.delete(key)
@@ -1712,6 +1713,11 @@ export class CollectionStateManager<
     this.recomputeOptimisticState(false)
   }
 
+  /** Cleanup bumps this; a reload, which keeps the rows, does not. */
+  getCleanupGeneration(): number {
+    return this.syncRunGeneration
+  }
+
   /**
    * Clean up the collection by stopping sync and clearing data
    * This can be called manually or automatically by garbage collection
@@ -1740,6 +1746,9 @@ export class CollectionStateManager<
     this.localOnlyDirectWrite = undefined
     this.size = 0
     this.pendingSyncedTransactions = []
+    // A truncate callback can clean up mid-batch; the retired batch is no
+    // longer committed work of any run that a later seed is judged against.
+    this.applyingSyncedTransactions = []
     this.refreshPendingSyncedProjection()
     this.preSyncVisibleState.clear()
     this.preSyncVirtualState.clear()

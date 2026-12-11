@@ -77,6 +77,7 @@ export const properties: ReadonlyArray<string> = [
   `collection-state.eager-index-replacement`,
   `collection-state.change-event-cases`,
   `collection-state.change-event-reload-cases`,
+  `collection-state.change-event-reload-during-publication`,
   `row-metadata-composition.nested`,
   `row-metadata-composition.held-window`,
   `row-metadata-composition.production-path`,
@@ -177,7 +178,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/change-event-history-oracle.test.ts`,
     `collection-state`,
-    `duration-field-change deferred-causal-messages eager-index-replacement change-event-cases change-event-reload-cases`,
+    `duration-field-change deferred-causal-messages eager-index-replacement change-event-cases change-event-reload-cases change-event-reload-during-publication`,
   ],
   [
     `db/tests/collection-row-metadata-composition-oracle.test.ts`,

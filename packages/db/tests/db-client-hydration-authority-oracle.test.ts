@@ -20,6 +20,7 @@ import {
   cases,
   hydrationRows,
   initialRows,
+  newKey,
   referenceRows,
   target,
 } from './db-client-hydration-authority-model-oracle.js'
@@ -849,6 +850,186 @@ oracleProperty<
     trace.flatMap(({ checkpoint, value }) =>
       checkpoint === `seed after truncate acceptance` ? [value as string] : [],
     ),
+})
+
+/**
+ * A source truncate closes keys to later seeds only while it survives. A
+ * public `truncate` listener can clean up the Collection, which ends the sync
+ * run with its rows, its source writes and that truncate, and then hydrate in
+ * the same callback. The glossary judges a seed when it arrives, against the
+ * surviving source writes: after cleanup none survives, so the seed supplies
+ * every object, exactly as the same chunk does after the commit returns. A
+ * truncate that applies and survives still closes every key, whether its own
+ * listener or a later caller delivers the seed.
+ */
+const retiredTruncateEndings = [`applied`, `cleanup`] as const
+const retiredTruncateSeedCuts = [`truncate callback`, `after commit`] as const
+type RetiredTruncate = {
+  ending: (typeof retiredTruncateEndings)[number]
+  seedAt: (typeof retiredTruncateSeedCuts)[number]
+  value: number
+}
+const retiredTruncateState = ({
+  ending,
+  seedAt,
+}: Omit<RetiredTruncate, `value`>) => `${ending} truncate, seed at ${seedAt}`
+const retiredTruncateCases = retiredTruncateEndings.flatMap((ending) =>
+  retiredTruncateSeedCuts.map((seedAt) => ({ ending, seedAt })),
+)
+const retiredTruncateLaw = `only a surviving source truncate closes keys to a seed`
+
+oracleProperty<
+  RetiredTruncate,
+  ReadonlyArray<ObservedRow>,
+  { history: RetiredTruncate; seeds: ReadonlyArray<SeedRow> }
+>({
+  id: `db-client-hydration.retired-truncate-authority`,
+  law: {
+    statement: `A seed that arrives after cleanup has retired a source truncate supplies every object, whether it arrives inside that truncate's public callback or after the commit returns. A surviving truncate still closes every key at both cuts.`,
+    authority: `The glossary's hydration seed entry (judged when it arrives, against surviving source writes), sync metadata session decision D5, and the glossary's cleanup law: cleanup ends the current sync run.`,
+    limits: `One source-written key and one unseen key, one source truncate, cleanup from its public truncate listener or none, and one seed chunk inside that listener or after the commit returns. No persisted wrapper, schema reset or kept seed keys.`,
+  },
+  owns: [
+    `src/client.ts#createAdapterAuthorityLookups`,
+    `src/collection/state.ts#CollectionStateManager.cleanup`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      ending: fc.constantFrom(...retiredTruncateEndings),
+      seedAt: fc.constantFrom(...retiredTruncateSeedCuts),
+      value: fc.integer({ min: -20, max: 20 }),
+    }),
+    fixedSeeds: [2_220_053],
+    runs: 8,
+    states: retiredTruncateCases.map(retiredTruncateState),
+    constructed: retiredTruncateCases.map((entry) => ({
+      name: retiredTruncateState(entry),
+      enters: [retiredTruncateState(entry)],
+      build: ({ value }) => ({ ...entry, value }),
+    })),
+  },
+  resolve: (history) => ({
+    history,
+    seeds: [target, newKey].map((id) => ({
+      value: { id, name: `seed-${history.value}` },
+      metadata: { source: `seed-${history.value}` },
+    })),
+  }),
+  // Cleanup ends the sync run: neither its source write nor its truncate
+  // survives, so the fold starts from the seed alone.
+  model: ({ history, seeds }) =>
+    referenceRows(
+      [],
+      history.ending === `cleanup`
+        ? [{ kind: `hydrate`, rows: seeds }]
+        : [
+            adapterAction(`insert`),
+            { kind: `adapter`, op: `truncate` },
+            { kind: `hydrate`, rows: seeds },
+          ],
+      `partial`,
+    ).map((entry) => ({ ...entry, row: rowData(entry.row) })),
+  driver: async ({ history, seeds }, observe) => {
+    let sync!: SyncActions
+    const client = new DbClient()
+    const descriptor = collectionOptions<Row, string>({
+      id: `retired-truncate-authority`,
+      getKey: (row) => row.id,
+      sync: {
+        sync: (actions) => {
+          sync = actions
+          actions.markReady()
+        },
+      },
+    })
+    const collection = client.collection(descriptor, {})
+    const seed = () =>
+      client.applyCollectionChunk({
+        collectionId: descriptor.id,
+        rows: seeds.map(({ value, metadata }) => ({
+          key: value.id,
+          value,
+          metadata,
+        })),
+      })
+    let cleanup: Promise<void> | undefined
+    // Set by the truncate listener, which control-flow narrowing does not see.
+    let entered = false as boolean
+    try {
+      await collection.preload()
+      await applyAdapterAction(sync, adapterAction(`insert`))
+      const stop = collection.on(`truncate`, () => {
+        if (entered) return
+        entered = true
+        if (history.ending === `cleanup`) cleanup = collection.cleanup()
+        if (history.seedAt === `truncate callback`) seed()
+      })
+      let receipt: ReturnType<SyncActions[`commit`]> | undefined
+      try {
+        receipt = applyAdapterAction(sync, {
+          kind: `adapter`,
+          op: `truncate`,
+        })
+      } finally {
+        stop()
+      }
+      if (history.seedAt === `after commit`) seed()
+      // Cleanup may reject the retired truncate's receipt.
+      await Promise.resolve(receipt).catch(() => undefined)
+      await cleanup
+      // A cleaned-up Collection restarts on demand; a new run writes nothing.
+      await collection.preload()
+      if (entered) observe(`reached history`, retiredTruncateState(history))
+      observe(`settled rows`, dehydratedRows(client, descriptor.id))
+    } finally {
+      await client.cleanup()
+    }
+  },
+  check: (_plan, trace, expected) => {
+    const actual = trace.find(
+      ({ checkpoint }) => checkpoint === `settled rows`,
+    )?.value
+    if (actual === undefined)
+      return violation(
+        `settled rows`,
+        `the truncate never entered its public callback`,
+        retiredTruncateLaw,
+      )
+    return isDeepStrictEqual(actual, expected)
+      ? pass
+      : violation(
+          `settled rows`,
+          `a seed was judged against a truncate that did not survive`,
+          retiredTruncateLaw,
+          { actual, expected },
+        )
+  },
+  reached: (_plan, trace) =>
+    trace.flatMap(({ checkpoint, value }) =>
+      checkpoint === `reached history` ? [value as string] : [],
+    ),
+  calibrations: [
+    {
+      name: `rejects a surviving truncate that lets a seed through`,
+      law: retiredTruncateLaw,
+      history: { constructed: `applied truncate, seed at after commit` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `settled rows`
+            ? {
+                ...entry,
+                value: [
+                  {
+                    id: newKey,
+                    row: { id: newKey, name: `seed-0`, seeded: undefined },
+                    metadata: { source: `seed-0` },
+                  },
+                ],
+              }
+            : entry,
+        ),
+    },
+  ],
 })
 
 // Replaying an open transaction must preserve an already judged whole-row
