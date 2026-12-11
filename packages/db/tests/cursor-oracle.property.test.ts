@@ -2167,10 +2167,12 @@ function expectedIndexedScan(
       )
     )
       reached.push(indexedStates.hiddenLeader)
+    // The page itself, not only the input, holds both kinds of rows.
+    const page = ordered.slice(0, limit)
     if (
       term.nulls === `last` &&
-      passing.some(({ rank }) => rank == null) &&
-      passing.some(({ rank }) => rank != null)
+      page.some(({ rank }) => rank == null) &&
+      page.some(({ rank }) => rank != null)
     )
       reached.push(indexedStates.nullsLastPage)
     const requested = history.requestedLimit
@@ -2590,8 +2592,8 @@ const indexedConstructions: ReadonlyArray<ConstructedHistory<IndexedScanCase>> =
       },
     },
     {
-      // Ranked rows lead and the nullish rows trail, so the first page owes
-      // ranked rows before any nullish one.
+      // Two ranked rows lead and the nullish rows trail, so a page of three
+      // owes both ranked rows and then one nullish row.
       name: `a first subscription page from an index with nulls last`,
       enters: [indexedStates.nullsLastPage],
       build: (history): IndexedScanCase => ({
@@ -2601,9 +2603,8 @@ const indexedConstructions: ReadonlyArray<ConstructedHistory<IndexedScanCase>> =
         then: `none`,
         computed: false,
         changes: [],
-        rows: [null, 5, undefined, 3, 9].map((rank, key) =>
-          passingRow(key, rank),
-        ),
+        limit: 3,
+        rows: [null, 5, undefined, 3].map((rank, key) => passingRow(key, rank)),
       }),
     },
     {
@@ -2963,7 +2964,8 @@ oracleProperty({
  * sees rows and a warning where the error is owed.
  *
  * The model reads only the fault of the plan and names the error that the
- * caller is owed: the text that the driver's index throws, or the text of
+ * caller is owed: the error object that the driver's index throws, which
+ * the driver tells from a copy with the same message, or the text of
  * `UnknownFunctionError`. The driver builds a public Collection with one
  * index on `rank`. Its index type is a `BTreeIndex` whose value reads or
  * whose field match throw, or a plain `BTreeIndex` under a predicate that
@@ -3003,6 +3005,8 @@ const owedFailure = ({ fault }: ReadonlyHistory<FailureCase>) =>
 type FailureSnapshot = {
   // Sorted keys, the text of what the snapshot threw, or `no result`.
   outcome: Array<number> | string
+  // Whether the snapshot threw the very error object that the index threw.
+  indexError: boolean
   warnings: number
   indexThrows: number
 }
@@ -3014,12 +3018,18 @@ type FailureObservation = {
 /**
  * A `BTreeIndex` with one failing reader. The value reads are `lookup` and
  * `rangeQuery`; the field match is `matchesField`. Writes to the index keep
- * the inherited behavior, so the Collection builds it without error.
+ * the inherited behavior, so the Collection builds it without error. Every
+ * read throws the one `failure` object, so the driver can tell that error
+ * from another with the same message.
  */
-function failingIndexType(fault: SnapshotFault, onThrow: () => void) {
+function failingIndexType(
+  fault: SnapshotFault,
+  failure: Error,
+  onThrow: () => void,
+) {
   const fail = (): never => {
     onThrow()
-    throw new Error(indexFailure)
+    throw failure
   }
   if (fault === `index value read`)
     return class extends BTreeIndex<number> {
@@ -3070,6 +3080,7 @@ async function driveFailure(
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
   let indexThrows = 0
+  const failure = new Error(indexFailure)
   const collection = createCollection<{ key: number; rank: number }, number>({
     getKey: (value) => value.key,
     autoIndex: `off`,
@@ -3088,13 +3099,18 @@ async function driveFailure(
     async () => {
       await collection.preload()
       collection.createIndex((entry) => entry.rank, {
-        indexType: failingIndexType(history.fault, () => indexThrows++),
+        indexType: failingIndexType(
+          history.fault,
+          failure,
+          () => indexThrows++,
+        ),
       })
       const where = failureWhere(history)
       const snapshot = (optimizedOnly: boolean): FailureSnapshot => {
         indexThrows = 0
         warn.mockClear()
         let outcome: FailureSnapshot[`outcome`]
+        let indexError = false
         try {
           outcome =
             collection
@@ -3103,8 +3119,14 @@ async function driveFailure(
               .sort((left, right) => left - right) ?? `no result`
         } catch (error) {
           outcome = `threw ${String(error)}`
+          indexError = error === failure
         }
-        return { outcome, warnings: warn.mock.calls.length, indexThrows }
+        return {
+          outcome,
+          indexError,
+          warnings: warn.mock.calls.length,
+          indexThrows,
+        }
       }
       const observation: FailureObservation = {
         scanning: snapshot(false),
@@ -3134,9 +3156,15 @@ function checkFailure(
   if (!entry)
     return violation(`snapshots returned`, `no snapshot returned`, law)
   const actual = entry.value as FailureObservation
-  const owed = { outcome: owedFailure(history), warnings: 0 }
-  const seen = ({ outcome, warnings }: FailureSnapshot) => ({
+  // An index fault owes the index's own error object, not a copy of it.
+  const owed = {
+    outcome: owedFailure(history),
+    indexError: history.fault !== `predicate compilation`,
+    warnings: 0,
+  }
+  const seen = ({ outcome, indexError, warnings }: FailureSnapshot) => ({
     outcome,
+    indexError,
     warnings,
   })
   return (
@@ -3235,6 +3263,19 @@ oracleProperty({
         constructed: `the generated snapshot with a failing predicate compilation`,
       },
       corrupt: corruptFailure((snapshot) => ({ ...snapshot, warnings: 1 })),
+    },
+    {
+      // The same message from a new Error: the caller loses the index's own
+      // error object, its stack and any fields it carries.
+      name: `throws a copy of the index error`,
+      law: `failure propagates`,
+      history: {
+        constructed: `the generated snapshot with a failing index value read`,
+      },
+      corrupt: corruptFailure((snapshot) => ({
+        ...snapshot,
+        indexError: false,
+      })),
     },
   ],
 })
