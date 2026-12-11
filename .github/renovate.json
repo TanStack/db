@@ -17,7 +17,7 @@
   "rangeStrategy": "bump",
   "postUpdateOptions": ["pnpmDedupe"],
   "ignoreDeps": ["@types/node", "node", "typescript"],
-  "minimumReleaseAge": "1 day",
+  "minimumReleaseAge": "7 days",
   "packageRules": [
     {
       "description": "Each Expo SDK pins React Native, React, and these native modules. Update them together with an Expo SDK upgrade, not in the non-major group (#2374).",
