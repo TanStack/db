@@ -8945,7 +8945,27 @@ READY-2/3/4, HEALTH-1, PUB-1/2/3/7, FID-4, LIFE-2/5/10, HEALTH-5, EVID-1/2/3
 (`capability-renewal`), READY-8/10 with PUB-5/9 for batches committed
 during the initial fetch (`listen-before-fetch`), FID-1 removal of an
 optional field, and FID-1 typed values per declared `valueKinds` on the
-initial load and live changes. Its reference driver is also the generated
+initial load and live changes. ROW-READ (2026-12-11, not part of law set
+v18) states that every row value an adapter writes can be read in full,
+every enumerable own field and every Map and Set entry, recursively, and
+stays readable while the Collection holds it. Decision by Kyle Mathews
+(GitHub KyleAMathews), 2026-12-11: such a row is a bug in the sync source,
+which these oracles judge, and core does nothing for it. The walk
+(`src/readable-row.ts`, conformance code that production never runs) reads
+each row the Collection holds at every comparison, each published value,
+and the rows at `status:ready`, through the driver's observed view, before
+any other observation of that checkpoint. Every receiver that registers
+through the shared checker runs it. The reference mutants
+`unreadable-getter` (a nested getter that throws) and `unreadable-proxy` (a
+nested revoked Proxy) keep every field the other laws read. On the checker
+before ROW-READ, the 600-history seed-2118 search finds no readability
+violation for either; the only law it reports is `FID-1 (values)`, in
+histories where a later update makes core's row comparison throw on the
+unreadable old row. Both now fail `ROW-READ (rows)` at the first checkpoint
+after the load. A
+top-level getter that throws is read by core itself and comes out of the
+adapter's write or commit before any checkpoint, so it is not a calibration
+of this law. Its reference driver is also the generated
 witness for core's synced commit change detection with `-0` and `0`
 (maintainer decision 2026-10-29: distinct row values; `sameRowValue`).
 The revert owner's numeric and floating typed-array tokens now retain the
@@ -11038,60 +11058,61 @@ the key and the snapshots returned it without a row. The
 [review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#review-fixes-2026-12-09)
 holds the evidence.
 
-The property also generates sync updates whose old row throws on a read
-(2026-12-10): without an index, or in a manual or eager `BTreeIndex` or
-`BasicIndex`, alone or in one sync transaction with another row's update.
-Each index must then drop the old entry by key and hold the new value, so
-the snapshots after the update hold the row only under its new rank. A
-failed comparison of the update writes one warning (warning 266), and each
-index writes one more (warning 216) when it drops the entry. It owns
-`BTreeIndex.update` and `BasicIndex.update` too.
-
-Limits: one ascending index on `meta.rank` with the Collection's default
-compare options, manual or eager, or none; integer ranks, WHERE `eq`, `gt`
-or `in` on that field, at most 10 rows, 3 deletes and 3 updates of other
-rows. A new value that throws, an update over an optimistic row and a row
-whose top-level fields throw are not generated. The warnings' text is not
-judged. The gap runner cannot judge the `BTreeIndex.remove` mutants yet: its
-instrumented `btree-index.ts` fails every BTreeIndex owner at baseline
+Limits: one manual ascending index on `meta.rank` with the Collection's
+default compare options, integer ranks, WHERE `eq`, `gt` or `in` on that
+field, at most 10 rows and 3 deletes. An update whose old row throws is not
+generated. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: a row
+that a sync source writes and cannot read in full is a bug in that source,
+which the adapter conformance law ROW-READ judges, and core does nothing for
+it ([the record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#unreadable-sync-rows-decided-2026-12-11)).
+The update dimension of 2026-12-10 and `cursor.failed-update-publication`
+were retired with it. Open: a fragile row of this property is written by a
+sync source and throws once it is removed, while the Collection still holds
+it, so under the same decision this dimension also lies outside core's
+contract. It is kept as it was, because it judges warning 216 and the drop
+by key in code on main, until the maintainer decides it. The warning's text
+is not judged. The gap runner cannot
+judge the `BTreeIndex.remove` mutants yet: its instrumented `btree-index.ts`
+fails every BTreeIndex owner at baseline
 ([cause and upstream reproduction](oracle-reviews/2026-12-08-filtered-bounded-scan.md#why-the-gap-runner-fails-these-owners-at-baseline-2026-12-09)),
 so those gaps stay open.
 
-### A sync update whose old row throws (2026-12-10)
+### A sync write that throws (2026-12-11)
 
-`cursor.failed-update-publication` owns what a sync commit returns and
-publishes when the old value of a row that it updates throws on a read. It
-shares the grammar and the driver of `cursor.failed-index-removal`, and it
-owns `CollectionStateManager.commitNextPendingTransactionBatch` beside the
-state owners. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10:
-when a read fails on a value that is being thrown away, the code goes on
-with a warning; when a read fails on a value that must still be read, it
-throws. So each sync commit returns `true`, a subscriber of every change
-receives a delete for each delete and an update with the new value for each
-updated row whose old value throws or whose rank changes, and nothing for a
-readable row whose rank stays, the Collection stays `ready`, and each failed
-read writes one warning. The commit cannot compare a row whose old value
-throws, so it counts the row as changed and warns (warning 266,
-`syncedRowChanged` in `src/collection/state.ts`). Before the fix the commit
-threw after the visible row changed and before the indexes, the events and
-the receipts. Nine states, among them an update without an index, in each
-index type and mode, in one batch, one that keeps its rank and a readable
-update that keeps its rank, have constructed histories in both campaigns.
-The
-[review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#a-sync-update-whose-old-row-throws-decided-2026-12-10)
+`db-client-hydration.refused-sync-write`, in
+`packages/db/tests/db-client-hydration-authority-oracle.test.ts` beside
+`db-client-hydration.sync-write-admission`, owns
+`src/collection/sync.ts#write` for a write whose row it cannot read: a
+partial update whose top-level field throws. Decision by Kyle Mathews
+(GitHub KyleAMathews), 2026-12-11: a bug in a sync source that is cheap to
+detect throws. So `write` throws that read's error and holds nothing; the
+open transaction keeps its earlier writes, as after a duplicate-key insert.
+Every other call then behaves as if the write never happened: commits
+return `true`, or a receipt that resolves once a persisting optimistic
+transaction settles; optimistic calls return and a persisted transaction
+resolves; the rows and a subscriber's view equal the readable writes folded
+in commit order under the optimistic row; the source's
+`metadata.row.get` returns only the readable writes' metadata; the
+Collection stays `ready`. Before the fix, `write` pushed the operation into
+the open transaction before staging it: the commit then threw after the
+rows before it changed and before any event, a later `rollback()` left its
+optimistic row in view, and a persisting optimistic transaction that held
+the commit rejected with the source's error. Six declared states (an
+earlier readable write, a readable retry, a rollback after the commit, a
+persisting hold, an absent key, refused metadata) each have a constructed
+history in both campaigns. The
+[review record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#unreadable-sync-rows-decided-2026-12-11)
 holds the evidence.
 
-Limits: the grammar of `cursor.failed-index-removal`. A new value whose
-nested read throws is not generated, and the code does not yet keep the
-decision for it: the comparison cannot tell which value threw, so without
-an index such a commit returns `true`, publishes the update and warns
-(warning 266), while the decision owes a throw. With an index, the index's
-read of the new value crashes the Collection and the commit throws. A top-level field
-of either value is read by the sync merge (the spread in
-`applyPendingSyncOperation` and in `commitNextPendingTransactionBatch`), so
-a throwing one throws out of `write` or `commit`; a single update leaves
-the visible row as it was. A filtered subscriber, a truncate, a reload and a persisting
-optimistic transaction are not generated.
+Limits: one Collection in partial row update mode, keys 0 to 4, at most
+twelve generated steps and one optimistic transaction at a time, on key 0,
+which no sync write deletes; optimistic ranks lie outside the synced ones,
+so each optimistic update holds a mutation. A full-mode update or an insert
+whose field throws reads no field in `write`, a nested field that throws
+reads only at commit, and a value that changes after `write` returns; core
+does nothing for these (same decision), and ROW-READ judges the source. A
+truncate, a nested `begin()`, a reload and a hydration seed are not
+generated.
 
 ### A WHERE snapshot's failed read (2026-12-09)
 

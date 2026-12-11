@@ -964,6 +964,9 @@ production changes for it.
 
 ### A sync update whose old row throws: decided (2026-12-10)
 
+Superseded on 2026-12-11: see "Unreadable sync rows: decided (2026-12-11)"
+below. The text of this section is kept as it was.
+
 Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10 ("ok warn"):
 when a read fails on a value that is being thrown away, the code goes on
 with a warning; when a read fails on a value that must still be read, it
@@ -1036,11 +1039,217 @@ one throws out of `write` or `commit`, and a single update leaves the
 visible row as it was. A filtered subscriber, a truncate, a reload and a
 persisting optimistic transaction are not generated.
 
+### Unreadable sync rows: decided (2026-12-11)
+
+Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-11, superseding the
+"ok warn" decision of 2026-12-10: "for weird errors that are bugs in sync
+sources we should either do nothing in core & just enforce proper behavior
+using the adapter conformance oracles or if it's cheap to detect, throw
+errors." The maintainer then chose to remove the old-value warning too. So:
+
+1. The old row of a sync update throws on a read: core does nothing.
+   `syncedRowChanged` and warning 266 are gone (`7eff8da14`), and the
+   comparison is the unguarded `!sameRowValue(...)` of `3518567a8`. Warning
+   266 leaves `docs/errors.md` and the error-site fixture; it was never
+   released. Warning 216 (`warnRemovalFailure`, on main) stays.
+2. A new value's nested read throws: core does nothing. With an index the
+   commit still crashes the Collection; without one the update publishes.
+3. A top-level field that throws in `write` is cheap to detect, so `write`
+   throws and holds nothing (law below).
+4. Every row value an adapter writes can be read in full, and stays
+   readable while the Collection holds it: the conformance law ROW-READ
+   (below).
+
+**Retired from the core grammar** (`265354052`). The update dimension of
+`cursor.failed-index-removal` and the whole of
+`cursor.failed-update-publication` generated sync updates whose old row
+throws, which are now outside core's contract. `cursor-oracle.property.test.ts`,
+`oracle-config.ts` and `oracle-replay-manifest.ts` are again exactly as at
+`3518567a8`: every law, statement, declared state, budget and calibration of
+that commit is back, and the file passes 374 units with
+`TANSTACK_DB_ORACLE_SEED=24910003` on `8e92cc8cf` and on the branch. A
+search of every oracle file for throwing getters and revoked Proxies finds
+no other core oracle that generates sync updates of unreadable rows. Two
+others write unreadable rows in another way (next paragraph), and
+`pooled-live-query-oracle.property.test.ts` puts a throwing nested getter in
+`initialData`, which the application writes, not a sync source.
+
+**Not retired, for the maintainer.** The kept delete dimension of
+`cursor.failed-index-removal` writes its fragile rows through the sync
+source, and a fragile row's `meta.rank` throws from the moment the driver
+removes it, before the sync delete or the optimistic delete applies, while
+the Collection still holds the row. Under ROW-READ that row is unreadable
+while held, so the dimension is outside core's contract by the same
+decision. It judges warning 216 and the drop by key (`c15ded3b6`), and
+warning 216 is on main, so it stays until the maintainer decides.
+`cursor.throwing-order-read` (decision of 2026-12-09: a snapshot whose
+`orderBy` read throws throws that error) also writes synced rows whose
+nested getter always throws, beside optimistic ones; it is unchanged too.
+
+**The refused write: law.** `db-client-hydration.refused-sync-write`, beside
+`db-client-hydration.sync-write-admission`, owns
+`src/collection/sync.ts#write`. For every history of readable sync writes,
+refused writes (a partial update whose top-level `rank` getter throws),
+commits, readable retries and one optimistic transaction on key 0 that
+rolls back or persists and holds the sync commits, each refused write
+throws its read's error, and every other call behaves as if it never
+happened. Writes return. A commit returns `true`, or a receipt that
+resolves once the hold settles (`SyncAppliedReceipt` is
+`true | Promise<void>`). The optimistic calls return and a persisted
+transaction resolves. The rows and a subscriber's view built from its
+change events equal the readable writes folded in commit order under the
+optimistic row. The source's `metadata.row.get` returns only the readable
+writes' metadata, and the Collection stays `ready`.
+
+What the throw leaves, read from the code. `write` runs `getKey`, the key
+assertion, the duplicate check and the reuse check before it builds the
+operation; none of these keeps anything. On `8e92cc8cf` it then pushed the
+operation into the open transaction and staged it: the merge spread in
+`applyPendingSyncOperation` threw after the push, so the operation stayed
+queued, and the automatic metadata write after the stage did not run. The
+throw left no metadata, and the queued projection was unchanged, because
+the spread threw before `projection.states.set`. `739e8baa4` stages first:
+the stage throws before `operations.push` and before the metadata write,
+so the write holds nothing. The open transaction stays open with its
+earlier writes, which apply at its commit, as after a duplicate-key insert,
+which also throws before the push.
+
+- **Reach.** Six states, each with its own construction, in the fixed-seed
+  and the random campaign (5 of 5 bases each), and generated histories also
+  enter five of them (seed 24910003: earlier readable write 10, metadata 13,
+  absent key 5, rollback 3, retry 2; the persisting hold only by
+  construction). A state counts only when each refused write threw.
+- **RED** on `87d7bf7f6`, whose `sync.ts` is `8e92cc8cf`'s (`state.ts` there
+  differs only by the removed warning), and again with `8e92cc8cf`'s
+  `sync.ts` and `state.ts` both: `TANSTACK_DB_ORACLE_SEED=24910003 vitest run
+  tests/db-client-hydration-authority-oracle.test.ts` fails 15 of 167 units,
+  all in the new property (every construction and the generated unit in both
+  campaigns, and the three calibrations, whose clean run is red); the other
+  152 pass. Each counterexample shrinks to one refused write of key 0 and the
+  closing commit: the commit returns `threw row 0 cannot be read` where `true`
+  is owed.
+- **GREEN** at `739e8baa4`: the same command passes 167 of 167.
+- **Mutants** (each applied on top of the fix, same command): the original
+  order, push before stage (the RED above, 15 units); the metadata write
+  moved before the stage (9 units: the source reads `{ refused: … }` for a
+  refused write that carries metadata); a stage whose throw is swallowed so
+  `write` returns (15 units: the refused write returns where it owes a
+  throw). Two of them are also authored mutants of the gap runs below.
+- **Calibrations.** A commit that throws, an earlier write that changes the
+  row without an event, and a driver whose open transaction holds the
+  refused write as a readable insert each fail the law.
+- **Limits.** One Collection in partial row update mode, keys 0 to 4, at
+  most twelve generated steps, one optimistic transaction at a time on key 0
+  (which no sync write deletes), with optimistic ranks above the synced ones
+  so that each optimistic update holds a mutation. A full-mode update or an
+  insert whose field throws reads no field in `write`; a nested field that
+  throws is read only at commit; a value that changes after `write`
+  returns. Core does nothing for these, and ROW-READ judges the source. A
+  truncate, a nested `begin()`, a reload and a hydration seed are not
+  generated.
+
+**ROW-READ: law.** Every row value an adapter writes can be read in full:
+every enumerable own field, string or symbol, and every Map and Set entry,
+recursively, without a throw, and it stays readable while the Collection
+holds it. The walk (`packages/db-adapter-conformance/src/readable-row.ts`)
+is conformance code, which production never runs. The shared checker
+`checkEagerLiveSourceHistory` reads each row the Collection holds at every
+comparison, each published value in its change fold, and the rows when
+status becomes `ready`, through the driver's observed view, before any other
+observation of that checkpoint. Its violations are `ROW-READ (rows)`,
+`ROW-READ (publication)` and `ROW-READ (rows when ready)`. Every receiver
+that registers through the shared checker runs it. The law is not part of
+law set v18.
+
+- **RED.** A test-only law has no production RED. Its RED is the two new
+  reference mutants on the checker before the walk:
+  `vitest run tests/reference-adapter-calibration.test.ts -t unreadable`
+  with `src/eager-live-source-oracle.ts` of `739e8baa4`. `unreadable-getter` (a
+  loaded row holds a nested object whose getter throws) and
+  `unreadable-proxy` (a loaded row holds a revoked Proxy) keep every field
+  that the other laws read. No history of the 600-candidate seed-2118 search
+  rejects either under a readability law; the only law reported is
+  `FID-1 (values)`, in histories where a later update makes core's row
+  comparison throw on the unreadable old row.
+- **GREEN.** With the walk, both searches reject their mutant with
+  `ROW-READ (rows)`, and the native calibrations of
+  `adapter-conformance.eager-live-source.reference` name the same law.
+  Every receiver, at `bc296768b` on warm-pool Arclets, passes with the
+  walk in place, with no ROW-READ violation: the reference oracle (994 units)
+  and its 50 calibration searches, RxDB (146), Electric (325), Convex (540,
+  and its lifecycle receiver 129), PowerSync (106), PowerSync Direct (174),
+  TrailBase (272, and the SDK receiver 136), Supabase Node (110), and the
+  browser receivers Supabase Chromium (271), Electric cross-adapter (659)
+  and TrailBase over browser SQLite persistence (136). The Neon receivers
+  are outside the default run because their vendored adapter is expected to
+  fail laws: Neon Node fails 19 of 538 units with the walk and 20 without it
+  (random-seed units differ from run to run), and Neon Chromium 18 of 413.
+  Every failure in these runs names EVID-1 or EVID-2; none names ROW-READ.
+  The persisted-demand suites (185 and 24 units) also pass.
+- **Limits.** The walk reads the row through each driver's observed view,
+  so a mapping that copies the row reads its top-level fields there. A
+  top-level getter that throws is read by core itself and comes out of the
+  adapter's `write` or `commit` before any checkpoint, so it is no
+  calibration of this law: a third mutant of that form threw out of the
+  adapter instead. Only the eager live-source suite runs the walk; the
+  on-demand, persisted and reload suites do not.
+
+**Gap runs.** Seed 24910003, `--pool forks`, four contexts, the oracles pin
+`3091a9e`, each on a warm-pool Arclet. All are provisional for the same reason
+as the before-reports: three `virtual-row-fields` owners fail outside their
+tests at baseline ("Digest already called", TanStack/oracles#188).
+
+- `CollectionStateManager.commitNextPendingTransactionBatch`, `--source
+  src/collection/state.ts --only` the same four shards of 242 mutants as the
+  `3518567a8` before-reports (runs `2a13c8056a4d`, `16c342719f06`,
+  `8911b3337800`, `de0772e13574`). `state.ts` at the branch is byte for byte
+  that of `3518567a8`, so the mutant ids are the same. After: runs
+  `c9768dbf635f`, `f0482a0046b6`, `b3a87c316cc2`, `ebdf0b46f30a` at
+  `739e8baa4`. All 242 keys are shared: 231 killed before and after, and the
+  same 11 survive in both (M578, M582, M620, M627, M630, M666, M688, M689,
+  M798, M815, M816). No kill is lost. No line of this function changed
+  against `3518567a8`.
+- `src/collection/sync.ts#write`, its 36 operator mutants (M133 to M168, the
+  same ids before and after): run `3347bf2e9e98` at `3518567a8` and run
+  `78802d4f5dc6` at `739e8baa4`, 36 of 36 killed in each. 35 keys are
+  shared. The 36th is the field-drop of the whole `write` closure, whose key
+  quotes its text, which the reorder changed; it is killed in both. The two
+  changed lines are killed: the stage call (M161) by
+  `row-metadata-composition.nested`, the push (M164) by
+  `collection-cleanup.subscriber-admission`. Two authored mutants, run `a4da138e69ce` at
+  `739e8baa4` (`--mutants`, `--only authored:…`), are killed by the new
+  law `a refused sync write holds nothing`: `write-push-before-stage`, the
+  original order, by "a refused write commits with an earlier readable
+  write", and `write-metadata-before-stage` by "a refused write is retried
+  in its open transaction". The runner has no operator that reorders two
+  statements, so the original defect is judged only as an authored mutant.
+- Kills that only the old-value work had, at `8e92cc8cf`: the 11 mutants of
+  `syncedRowChanged` (all killed there) went away with the function. The
+  comparison's `if` in `commitNextPendingTransactionBatch` quotes the
+  comparison in its key, so its mutants have new keys at the branch; all 7
+  of them are killed. The 8e92cc8cf reports covered another subset of the
+  function's mutants, so no other key comparison with them is meaningful.
+
+**Code weight.** `pnpm size:compare --packages db`, against the merge-base
+with origin/main (`16ce7c0e5`): db 110820 → 110648 gzip (−172), −123 Brotli;
+`app` eager 82866 → 82686 gzip (−180), 73622 → 73494 Brotli (−128). Against
+`8e92cc8cf` (`--base 8e92cc8cf --exact-base`): db 110702 → 110648 gzip (−54),
++4 Brotli; `app` eager 82724 → 82686 gzip (−38), 73671 → 73494 Brotli
+(−177), 251379 → 251230 raw (−149). The production diff against `8e92cc8cf`
+removes `syncedRowChanged` and moves one existing statement in `write`; the
++4 Brotli bytes of the package bundle come from compressing the smaller
+output, with no new code.
+
 ### Open
 
 - The law question above: a sync update whose old row throws on a read.
-  Decided and fixed on 2026-12-10; see "A sync update whose old row throws:
-  decided". A new value whose nested read throws stays open there.
+  Decided and fixed on 2026-12-10, then superseded on 2026-12-11: core does
+  nothing, and ROW-READ judges the source. See "Unreadable sync rows:
+  decided (2026-12-11)".
+- The kept delete dimension of `cursor.failed-index-removal` and the synced
+  rows of `cursor.throwing-order-read` write rows that are unreadable while
+  the Collection holds them, which the 2026-12-11 decision puts outside
+  core's contract. They stay for the maintainer's decision.
 - The `hasMinValue` → `true` survivor of `requestLimitedSnapshot` above.
   Closed on 2026-12-10; see "Second review fixes".
 - The six `BTreeIndex.remove` mutants that no gap report judges until the
