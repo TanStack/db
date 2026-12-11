@@ -61,7 +61,9 @@
  * The check compares that sequence with the owed one.
  *
  * Limits: one value shape for each kind, from an integer from -3 to 3, with
- * single-digit strings; at most one Temporal type in a history, because two
+ * single-digit strings for lexical order and the letters a, B, c, D, e, F, g
+ * for locale order, whose code-unit order is not their English order (`B`
+ * before `a`); at most one Temporal type in a history, because two
  * Temporal types have no scan order. Binary values, invalid Dates, symbols
  * and other Temporal types are not stored with their kind, so they are not
  * generated. Keys are integers from -12 to 12, `-0`, -2.5, 0.5, 1e21, and
@@ -239,6 +241,14 @@ function model(history: History): Owed {
   return { keys: owedKeys(history, byStorageKey) }
 }
 
+// A string's value. Lexical strings are digits, whose code-unit order is the
+// integer's. Locale strings alternate case, so English collation keeps the
+// integer's order (a, B, c, …) where code units do not (B before a): an
+// adapter that ignores `stringSort: 'locale'` returns another order.
+const localeLetters = [`a`, `B`, `c`, `D`, `e`, `F`, `g`]
+const stringValue = (mode: History[`mode`], at: number) =>
+  mode === `locale` ? localeLetters[at + 3]! : String(at + 3)
+
 // The value that the driver stores for a row. The model reads only the kind
 // and the integer.
 function rowValue(history: History, { kind, at }: Row): unknown {
@@ -266,7 +276,7 @@ function rowValue(history: History, { kind, at }: Row): unknown {
         ? Temporal.Instant.fromEpochMilliseconds(at)
         : Temporal.PlainDate.from({ year: 2020, month: 1, day: at + 4 })
     case `string`:
-      return String(at + 3)
+      return stringValue(history.mode, at)
     case `null`:
       return null
     case `missing`:
@@ -283,14 +293,16 @@ const secondClause: IR.OrderByClause = {
   compareOptions: { direction: `asc`, nulls: `first`, stringSort: `lexical` },
 }
 
-function request(history: History): LoadSubsetOptions {
+// `mode` is the string sort that the request names: the history's own, or
+// another one for a calibration.
+function request(history: History, mode = history.mode): LoadSubsetOptions {
   const orderBy: IR.OrderBy = [
     {
       expression: orderedValue,
       compareOptions: {
         direction: history.direction,
         nulls: history.nulls,
-        ...(history.mode === `locale`
+        ...(mode === `locale`
           ? { stringSort: `locale`, locale: `en` }
           : { stringSort: `lexical` }),
       },
@@ -313,6 +325,7 @@ const target = { kind: `eager`, collectionId: `mixed-kind-order` } as const
 async function driver(
   history: History,
   observe: (checkpoint: string, value: unknown) => void,
+  mode = history.mode,
 ): Promise<void> {
   const database = new DatabaseSync(`:memory:`)
   try {
@@ -337,7 +350,7 @@ async function driver(
       }),
     })
     try {
-      const rows = await adapter.loadSubset(target, request(history))
+      const rows = await adapter.loadSubset(target, request(history, mode))
       observe(`loaded`, { keys: rows.map(({ key }) => keyLabel(key)) })
     } catch (error) {
       observe(`loaded`, {
@@ -378,10 +391,17 @@ const states = {
   tiedKeyKinds: `a number key and a string key on two tied rows`,
   tiedNumberText: `two tied number keys whose decimal text and value disagree`,
   tiedCodeUnits: `two tied string keys whose UTF-16 and UTF-8 order disagree`,
+  localeOrder: `two locale strings whose code-unit order is not their locale order`,
 } as const
-const measured = {
-  locale: `locale strings beside another string`,
-} as const
+
+// Whether two string rows of a locale history order one way by English
+// collation (their integers) and the other way by code units.
+const localeDisagrees = (history: History, left: Row, right: Row) =>
+  history.mode === `locale` &&
+  left.kind === `string` &&
+  right.kind === `string` &&
+  left.at < right.at &&
+  stringValue(`locale`, left.at) > stringValue(`locale`, right.at)
 
 // Whether two strings order differently by UTF-16 code units and by code
 // points, which is the UTF-8 byte order that SQLite's `key` column uses.
@@ -522,9 +542,10 @@ function reached(history: History): Array<string> {
     states.tiedCodeUnits,
   )
   add(
-    history.mode === `locale` &&
-      rows.filter(({ kind }) => kind === `string`).length > 1,
-    measured.locale,
+    rows.some((left) =>
+      rows.some((right) => localeDisagrees(history, left, right)),
+    ),
+    states.localeOrder,
   )
   return reachedStates
 }
@@ -644,7 +665,7 @@ oracleProperty({
   law: {
     statement: `For every set of rows stored through SQLite persistence under string or number keys, whose ordered values are numbers, bigints, booleans, Dates, NaN, the infinities, arrays, plain objects, one Temporal type, strings, nulls or missing fields, loadSubset returns the rows of its offset window, or its cursor page (every whereCurrent row and the first limit whereFrom rows), in the core mixed-kind order: numeric, array, plain object, Temporal, string, with the numeric class by value, a Date as its timestamp and NaN after Infinity, and two plain objects tied; nulls first or last as requested in either direction; descending reverses the other places; a second clause orders the rows that the first ties; and rows tied on every clause come in storage-key order, in either direction: every number key before every string key, a number key by its decimal text with -0 as -0, and text by UTF-16 code units.`,
     authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the SQLite persistence path follows the core mixed-kind order, which comparison.mixed-kind-order in packages/db/tests/comparison-oracle.property.test.ts states. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10: "Stable ordering is good": rows that a subset read ties come back in storage-key order, so offset pages neither repeat nor skip a tied row. CompareOptions.nulls places nulls; an OrderBy compares its clauses in turn; LoadSubsetOptions documents offset and cursor as alternatives, and CursorExpressions the whereCurrent tie and the whereFrom rows.`,
-    limits: `One value shape for each kind, built from an integer from -3 to 3; single-digit strings; at most one Temporal type in a history; one in-memory node:sqlite database without reopen. Keys are integers from -12 to 12, -0, -2.5, 0.5, 1e21, and strings of at most two characters from a, B, 0, -, é, U+FFFD and an emoji; no lone surrogates. Binary values, invalid Dates, symbols and Temporal types other than Instant and PlainDate are not stored with their kind and are not generated. The WHERE prefilter and the cursor predicates belong to the boolean-arity and cursor owners. A read without an orderBy owes no order and is not generated.`,
+    limits: `One value shape for each kind, built from an integer from -3 to 3; single-digit strings for lexical order, and for locale order the letters a, B, c, D, e, F, g, whose code-unit order differs from their English order; at most one Temporal type in a history; one in-memory node:sqlite database without reopen. Keys are integers from -12 to 12, -0, -2.5, 0.5, 1e21, and strings of at most two characters from a, B, 0, -, é, U+FFFD and an emoji; no lone surrogates. Binary values, invalid Dates, symbols and Temporal types other than Instant and PlainDate are not stored with their kind and are not generated. The WHERE prefilter and the cursor predicates belong to the boolean-arity and cursor owners. A read without an orderBy owes no order and is not generated.`,
   },
   owns: [`src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`],
   histories: {
@@ -652,7 +673,6 @@ oracleProperty({
     runs: 50,
     fixedSeeds: [25500001],
     states: Object.values(states),
-    measured: Object.values(measured),
     constructed: [
       {
         name: `a Date below a number`,
@@ -825,6 +845,19 @@ oracleProperty({
           ...wholeRead,
         }),
       },
+      {
+        // `a` and `B`: English collation puts `a` first, code units `B`.
+        name: `locale strings a and B`,
+        enters: [states.localeOrder],
+        build: (base): History => ({
+          ...withRows(base, [
+            { kind: `string`, at: -3 },
+            { kind: `string`, at: -2 },
+          ]),
+          ...wholeRead,
+          mode: `locale`,
+        }),
+      },
     ],
   },
   model,
@@ -907,6 +940,13 @@ oracleProperty({
             : byStorageKey(history, left, right)
           : byStorageKey(history, left, right)
       }),
+    },
+    {
+      name: `ignores stringSort locale`,
+      law,
+      history: { constructed: `locale strings a and B` },
+      // An adapter that compares every string by code units.
+      driver: (history, observe) => driver(history, observe, `lexical`),
     },
     {
       name: `orders two plain objects by write order`,
