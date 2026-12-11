@@ -1207,6 +1207,14 @@ export class OfflineExecutor {
     const yielded: Array<string> = []
     // Each id settles by its own deletion.
     const removeOne = async (id: string) => {
+      // Without recorded outcomes no other tab reads the row, so a running
+      // call's row goes at once and the call keeps the provider's outcome.
+      if (!this.recordsOutcomes && this.callRunning(id, this)) {
+        await outbox.remove(id).catch((removalError: unknown) => {
+          failures.push(removalError)
+        })
+        return
+      }
       // Off the queue and out of admission and replay before any await, so
       // nothing starts the write again until its removal is decided.
       this.scheduler.removePendingTransactions([id])
