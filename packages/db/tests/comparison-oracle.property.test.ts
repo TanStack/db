@@ -2902,9 +2902,11 @@ const indexResult = (result: KindSeen) =>
  * boolean and number out as one class does exactly that, because `function`
  * sorts between `boolean` and `number`.
  *
- * For every three values, the signs of their six ordered pairs must be those
- * of one total preorder: each reversed pair has the opposite sign, and two
- * steps that do not descend end where they did not descend. Functions, null
+ * For every three values, the signs of their nine ordered pairs must be those
+ * of one total preorder: a value ties itself, each reversed pair has the
+ * opposite sign, and two steps that do not descend end where they did not
+ * descend. A result that is not a sign, such as NaN, breaks the law even
+ * where a throw is allowed. Functions, null
  * and undefined join the kinds of the mixed-kind law here, because the law
  * of consistency needs no place for them in the list.
  *
@@ -2968,6 +2970,7 @@ const tripleStates = {
   functionAmongNumeric: `a function beside two numeric values of different types`,
   nullishAmongKinds: `null or undefined beside two values of other kinds`,
   laterTypeNames: `a symbol, a string and an object`,
+  twoTemporalTypes: `two Temporal values of different types`,
 } as const
 
 function reachedTripleStates({ kinds: three }: TripleHistory): Array<string> {
@@ -2986,6 +2989,10 @@ function reachedTripleStates({ kinds: three }: TripleHistory): Array<string> {
     three.some((kind) => plainObjectKinds.includes(kind as never))
   )
     reached.push(tripleStates.laterTypeNames)
+  const temporal = three.filter(
+    (kind) => kind !== `function` && isTemporalKind(kind as Kind),
+  )
+  if (new Set(temporal).size >= 2) reached.push(tripleStates.twoTemporalTypes)
   return reached
 }
 
@@ -3041,7 +3048,9 @@ function driveTriple(
   } satisfies TripleObservation)
 }
 
-// The first pair, or chain of two pairs, that no total preorder allows.
+// The first pair, or chain of two pairs, that no total preorder allows. A
+// value ties itself, and only a throw that `mayThrow` allows stands in for a
+// sign: a result that is not a sign, such as NaN, never does.
 function totalOrderBreak(
   signs: ReadonlyArray<ReadonlyArray<KindSeen>>,
   mayThrow: (left: number, right: number) => boolean,
@@ -3049,12 +3058,15 @@ function totalOrderBreak(
   const order = [0, 1, 2]
   for (const left of order)
     for (const right of order) {
-      if (left === right) continue
       const forward = signs[left]![right]!
       const reverse = signs[right]![left]!
       if (typeof forward !== `number`) {
-        if (!mayThrow(left, right))
+        if (!forward.startsWith(`threw`) || !mayThrow(left, right))
           return `${left} against ${right}: ${forward}`
+        continue
+      }
+      if (left === right) {
+        if (forward !== 0) return `${left} against itself is ${forward}`
         continue
       }
       if (typeof reverse === `number` && forward !== -reverse)
@@ -3754,6 +3766,28 @@ describe(`order across kinds`, () => {
             kinds: [`Object`, `symbol`, `string`],
           }),
         },
+        {
+          name: `an Instant and a PlainDate beside a number`,
+          enters: [tripleStates.twoTemporalTypes],
+          build: (base): TripleHistory => ({
+            ...base,
+            kinds: [`Temporal.Instant`, `Temporal.PlainDate`, `number`],
+          }),
+        },
+        {
+          // A scan throws on this pair without relativeTo, so only a throw
+          // stands in for its sign.
+          name: `a calendar Duration and a clock Duration beside a number`,
+          enters: [tripleStates.twoTemporalTypes],
+          build: (base): TripleHistory => ({
+            ...base,
+            kinds: [
+              `calendar Temporal.Duration`,
+              `Temporal.Duration`,
+              `number`,
+            ],
+          }),
+        },
       ],
     },
     model: owedTriple,
@@ -3790,6 +3824,25 @@ describe(`order across kinds`, () => {
         law: `total order`,
         history: { constructed: `undefined beside a function and a symbol` },
         corrupt: wrongTriple(`index`, [[0, 2, `threw TypeError`]]),
+      },
+      {
+        // A scan may throw on two Temporal types, but NaN is no sign.
+        name: `returns NaN for two Temporal types in a scan`,
+        law: `total order`,
+        history: { constructed: `an Instant and a PlainDate beside a number` },
+        corrupt: wrongTriple(`values`, [[0, 1, `not a sign: NaN`]]),
+      },
+      {
+        name: `orders a function after itself in a scan`,
+        law: `total order`,
+        history: { constructed: `a function beside a boolean and a number` },
+        corrupt: wrongTriple(`values`, [[1, 1, 1]]),
+      },
+      {
+        name: `orders a symbol before itself in an index`,
+        law: `total order`,
+        history: { constructed: `undefined beside a function and a symbol` },
+        corrupt: wrongTriple(`index`, [[0, 0, -1]]),
       },
     ],
   })
