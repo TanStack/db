@@ -341,24 +341,27 @@ async function runRelationCell(cell: RelationCase): Promise<void> {
 // answer current with. The change moves a root row into or out of the window.
 // A `tied` root ranks every row alike and has four sparse passing owners, so
 // the window ends on a tie. A `held` root is unindexed, and its second load is
-// still pending when the local write lands.
-type JoinedChangeShape = `ranked` | `tied` | `held`
+// still pending when the local write lands. An `unindexed` root has settled
+// every load when it lands. The first load after a local write asks for at
+// least as many rows as the source delivered before it, so an adapter that
+// ignores the hint answers with the same boundary.
+type JoinedChangeShape = `ranked` | `tied` | `held` | `unindexed`
 type JoinedWrite = `local write` | `local write before load` | `synced change`
-const joinedChangeCases = ([`ranked`, `tied`, `held`] as const).flatMap(
-  (shape) =>
-    (shape === `ranked`
-      ? ([`local write`, `local write before load`, `synced change`] as const)
-      : ([`local write`] as const)
-    ).flatMap((write: JoinedWrite) =>
-      ([`enters`, `leaves`] as const).flatMap((move) =>
-        [true, false].map((applied) => ({
-          write,
-          move,
-          applied,
-          shape: shape as JoinedChangeShape,
-        })),
-      ),
+const joinedChangeShapes = [`ranked`, `tied`, `held`, `unindexed`] as const
+const joinedChangeCases = joinedChangeShapes.flatMap((shape) =>
+  (shape === `ranked`
+    ? ([`local write`, `local write before load`, `synced change`] as const)
+    : ([`local write`] as const)
+  ).flatMap((write: JoinedWrite) =>
+    ([`enters`, `leaves`] as const).flatMap((move) =>
+      [true, false].map((applied) => ({
+        write,
+        move,
+        applied,
+        shape: shape as JoinedChangeShape,
+      })),
     ),
+  ),
 )
 type JoinedChangeCase = (typeof joinedChangeCases)[number]
 const tiedSeeks: Array<Seek> = seeks.map((seek) => ({ ...seek, rank: 1 }))
@@ -384,6 +387,7 @@ async function runJoinedChangeCell(cell: JoinedChangeCase): Promise<void> {
   )
   let provided: ReadonlyArray<Owner> = ownerRows
   let pendingWrite = false
+  let writtenAfter: { served: number; delivered: number } | undefined
   const hintedDuringWrite: Array<OptionsWithRelations> = []
   const served: Array<OptionsWithRelations> = []
   const delivered = new Set<number>()
@@ -422,7 +426,8 @@ async function runJoinedChangeCell(cell: JoinedChangeCase): Promise<void> {
     getKey: (row) => row.id,
     syncMode: `on-demand`,
     startSync: true,
-    autoIndex: cell.shape === `held` ? `off` : `eager`,
+    autoIndex:
+      cell.shape === `held` || cell.shape === `unindexed` ? `off` : `eager`,
     defaultIndexType: BTreeIndex,
     sync: {
       sync: (params) => {
@@ -486,6 +491,7 @@ async function runJoinedChangeCell(cell: JoinedChangeCase): Promise<void> {
       rootSync.commit()
     } else {
       pendingWrite = true
+      writtenAfter = { served: served.length, delivered: delivered.size }
       joined.update(changed.id, (draft) => {
         draft.active = changed.active
       })
@@ -529,6 +535,14 @@ async function runJoinedChangeCell(cell: JoinedChangeCase): Promise<void> {
       hintedDuringWrite,
       `no hint while a joined row has a local write`,
     ).toEqual([])
+    if (cell.write === `local write`) {
+      const reread = served[writtenAfter!.served]
+      expect(reread, `a load after the local write`).toBeDefined()
+      expect(
+        reread!.limit ?? Infinity,
+        `the first load after the local write covers the delivered rows`,
+      ).toBeGreaterThanOrEqual(writtenAfter!.delivered)
+    }
   } finally {
     await live.cleanup()
     await root.cleanup()
@@ -761,9 +775,9 @@ describe(`loadSubset relation hints`, () => {
   oracleProperty({
     id: `load-subset-relations.joined-change`,
     law: {
-      statement: `After a joined row changes, a joined-filter window publishes the window local evaluation gives, and no load sent while a joined row has a local write carries a relation hint.`,
+      statement: `After a joined row changes, a joined-filter window publishes the window local evaluation gives, and no load sent while a joined row has a local write carries a relation hint. The first load after a local write asks for at least as many rows as the source delivered before it.`,
       authority: `Issue #2124: an adapter must never drop a root row that passes; query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery.`,
-      limits: `One changed owner that moves a root row into or out of one window, by a local write before or after the load or a synced change, with an applying or ignoring adapter. A local write also lands on a window that ends on a tie, and on an unindexed root while its second load is pending.`,
+      limits: `One changed owner that moves a root row into or out of one window, by a local write before or after the load or a synced change, with an applying or ignoring adapter. A local write also lands on a window that ends on a tie, and on an unindexed root while its second load is pending or after its loads settle.`,
     },
     owns: [
       'src/query/live/collection-subscriber.ts#subscribeToOrderedChanges',

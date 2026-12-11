@@ -346,7 +346,9 @@ export class OrderedSourceLoader {
       this.prefixReread =
         this.settledSourceBoundary === undefined
           ? 0
-          : this.countAcquiredRows()
+          : this.info.index
+            ? this.countAcquiredRows()
+            : this.countSettledPrefixRows()
       this.invalidateCursor()
       // A hinted tie read can have left out tied rows too.
       this.lastBoundary = undefined
@@ -899,6 +901,18 @@ export class OrderedSourceLoader {
       this.info.valueExtractorForRawRow(this.settledSourceBoundary!),
       this.info.orderBy[0]!.compareOptions.nulls === `first`,
     )
+  }
+
+  // An unindexed source has no index to count through, so it reads the prefix.
+  private countSettledPrefixRows(): number {
+    return this.subscription
+      .readOrderedSnapshot({
+        orderBy: normalizeOrderByPaths(this.info.orderBy, this.alias),
+      })
+      .filter(
+        ({ value }) =>
+          this.info.comparator(value, this.settledSourceBoundary) <= 0,
+      ).length
   }
 
   private loadPage(

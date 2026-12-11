@@ -141,7 +141,6 @@ export function getLoadSubsetDemandKey(
           relation.where,
           `loadSubset.relations[${index}].where`,
           seen,
-          `exact-output`,
         ),
       }),
     }))
