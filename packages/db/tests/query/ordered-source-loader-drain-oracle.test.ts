@@ -73,8 +73,8 @@ import { flushPromises } from '../utils.js'
 import {
   createDeferred,
   createOrderByInfo,
+  fakeOrderedLoaderSubscription,
 } from './ordered-source-loader-support.js'
-import type { CollectionSubscription } from '../../src/collection/subscription.js'
 import type { Observation, Verdict } from '../oracle-config.js'
 import type { RequestOptions } from './ordered-source-loader-support.js'
 
@@ -146,7 +146,7 @@ async function runDrainCell(
   let tieReturned = false
   let refillsAtTieReturn = 0
   let inputAdvanced = false
-  const subscription = {
+  const subscription = fakeOrderedLoaderSubscription({
     setOrderByIndex: () => {},
     readOrderedSnapshot: () => [{ value: { rank: 1 } }],
     requestLimitedSnapshot: (options: RequestOptions) => {
@@ -160,10 +160,10 @@ async function runDrainCell(
       if (cell.tieWritesInput) graphInputRevision++
       options.onLoadSubsetResult?.(true, options, () => {})
     },
-  }
+  })
   const loader = new OrderedSourceLoader(
     createOrderByInfo({ joinedFilterSourceIds: [`joined`] }),
-    subscription as unknown as CollectionSubscription,
+    subscription,
     `row`,
     () => {},
     () => false,
@@ -235,7 +235,7 @@ function runSynchronousChain(
   let rank = 0
   let inStart = false
   let answeredInStart = 0
-  const subscription = {
+  const subscription = fakeOrderedLoaderSubscription({
     setOrderByIndex: () => {},
     readOrderedSnapshot: () => [{ value: { rank } }],
     requestLimitedSnapshot: (options: RequestOptions) => {
@@ -248,10 +248,10 @@ function runSynchronousChain(
     requestSnapshot: (options: RequestOptions) => {
       options.onLoadSubsetResult?.(true, options, () => {})
     },
-  }
+  })
   const loader = new OrderedSourceLoader(
     createOrderByInfo(),
-    subscription as unknown as CollectionSubscription,
+    subscription,
     `row`,
     () => {},
     () => false,
