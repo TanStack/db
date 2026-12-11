@@ -67,8 +67,8 @@ importers:
         specifier: 0.0.1
         version: 0.0.1(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))
       '@tanstack/oracles':
-        specifier: 0.0.6
-        version: 0.0.6(fast-check@4.11.0)(vitest@5.1.2)
+        specifier: 0.0.7
+        version: 0.0.7(fast-check@4.11.0)(vitest@5.1.2)
       '@tanstack/typedoc-config':
         specifier: 0.3.5
         version: 0.3.5(typescript@5.9.3)
@@ -1319,8 +1319,8 @@ importers:
         specifier: ^0.22.2
         version: 0.22.2(@types/node@25.2.2)(@typescript-eslint/utils@8.75.0(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))(supports-color@10.2.2)(typescript@5.9.3))(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))(rollup@4.64.12)(supports-color@10.2.2)(typescript@5.9.3)(vite@8.4.2(@types/node@25.2.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))
       '@tanstack/oracles':
-        specifier: 0.0.6
-        version: 0.0.6(fast-check@4.11.0)(vitest@5.1.2)
+        specifier: 0.0.7
+        version: 0.0.7(fast-check@4.11.0)(vitest@5.1.2)
       '@vitest/coverage-istanbul':
         specifier: ^5.1.2
         version: 5.1.2(vitest@5.1.2)
@@ -6608,8 +6608,8 @@ packages:
     resolution: {integrity: sha512-w1+YvwmTkwt5n8yUqEH3IWZ9DsmorCZW/EQ3KYHnqEgIkOZpH54NvW6/Epq3Dzb8H0ifIeYX8PExvrNLIH5FIA==}
     engines: {node: '>=20.19'}
 
-  '@tanstack/oracles@0.0.6':
-    resolution: {integrity: sha512-Wi6AFxDtRBTmOqwtgiuQEgpzREd0PL+QpGgnXJbATimMYM5UIWufh0ObbPo0lbQFSZjUSGDclsFanoQLpKbugA==}
+  '@tanstack/oracles@0.0.7':
+    resolution: {integrity: sha512-50AswcGeqU695++Rse0XB++MUJAzAJ2yukWU0ZGwJ/8EM4IuwEjF8dNvra1fWfcYsilI8GUKMEX2Zj26fi29Tw==}
     engines: {node: '>=20'}
     hasBin: true
     peerDependencies:
@@ -19030,7 +19030,7 @@ snapshots:
 
   '@tanstack/history@1.162.5': {}
 
-  '@tanstack/oracles@0.0.6(fast-check@4.11.0)(vitest@5.1.2)':
+  '@tanstack/oracles@0.0.7(fast-check@4.11.0)(vitest@5.1.2)':
     dependencies:
       fast-check: 4.11.0
       vitest: 5.1.2(@types/node@25.2.2)(@vitest/coverage-istanbul@5.1.2)(@vitest/ui@5.1.2)(jsdom@27.4.0(supports-color@10.2.2))(vite@8.4.2(@types/node@25.2.2)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.2)(tsx@4.23.15)(yaml@2.9.1))

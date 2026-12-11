@@ -19,7 +19,12 @@
  * unchanged Chromium receiver supplies its separate real OPFS witness.
  */
 import { describe } from 'vitest'
-import { oracleProperty, pass, violation } from '../../db/tests/oracle-config'
+import {
+  oracleCellId,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-config'
 import {
   expectedPersistedStartup,
   expectedStartupFallback,
@@ -394,7 +399,8 @@ export function registerPersistedStartupConformance<
         }
 
       oracleProperty({
-        id: property,
+        // One law per storage host, each with its own cell id.
+        id: oracleCellId(property, host),
         owns,
         law: {
           statement: `A complete eager source result replaces its persisted baseline and is durable before later refresh; network-first fallback preserves the saved snapshot. Opted-in receivers preserve ordinary startup commits without a full replacement.`,

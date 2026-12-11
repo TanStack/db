@@ -232,21 +232,23 @@ For a failing random campaign, copy its reported unit, seed and shrink path.
 This example selects the generated unit:
 
 ```sh
-TANSTACK_DB_ORACLE_SEED=123 TANSTACK_DB_ORACLE_PATH=0 TANSTACK_DB_ORACLE_PROPERTY=trailbase.lifecycle TANSTACK_DB_ORACLE_UNIT='random seed: generated' node --import tsx ../db/tests/oracle-replay.ts tests/lifecycle-oracle.property.test.ts --coverage.enabled=false
+TANSTACK_DB_ORACLE_SEED=123 TANSTACK_DB_ORACLE_PATH=0 TANSTACK_DB_ORACLE_PROPERTY=trailbase.lifecycle TANSTACK_DB_ORACLE_UNIT='random seed: generated' pnpm exec oracle-replay packages/trailbase-db-collection/tests/lifecycle-oracle.property.test.ts -t '^trailbase\.lifecycle(?: | > )random seed: generated$'
 ```
 
-Use `TANSTACK_DB_ORACLE_PROPERTY=trailbase.page-event` for the page-event grammar.
-The manifest selects the native random campaign for the requested property;
-the unit selects its generated histories or one named construction.
+A failure prints this line with its own values and test-name pattern; paste it
+as printed. A page-event failure prints `trailbase.page-event` in both the
+`TANSTACK_DB_ORACLE_PROPERTY` value and the `-t` pattern; changing only one of
+them selects nothing. The property selects the campaign, and the unit selects
+its generated histories or one named construction. The command exits 0 only
+when that property ran in that file at that seed and path and passed; a
+wrong property, a wrong pattern, or a run that selects nothing exits nonzero
+with `never ran`. A direct Vitest run with these variables has no such guard:
+a mistyped property skips every test and exits 0.
 
-Replace the example unit/seed/path with the failure's values. Older recorded
-paths include a prefix of constructed histories and need the translation in the
+Older recorded paths include a prefix of constructed histories and need the
+translation in the
 [coverage map](../../../docs/contributing/oracle-coverage.md#oracle-campaign-unit-migration-2026-11-12).
-The guarded runner
-requires a witness that the named property executed with this seed and path;
-wrong-property and zero-reach commands fail. Direct Vitest commands do not supply
-that guard. Shared configuration lives in `packages/db/tests/oracle-config.ts`;
-do not copy its replay parser.
+Shared configuration lives in `packages/db/tests/oracle-config.ts`.
 
 ## Evidence against false greens
 

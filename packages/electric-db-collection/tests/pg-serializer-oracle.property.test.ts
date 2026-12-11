@@ -22,7 +22,7 @@ type ArrayControl = { name: string; input: Array<FiniteArrayValue | undefined> }
 // TANSTACK_DB_ORACLE_PROPERTY=<property name>. Example:
 // TANSTACK_DB_ORACLE_SEED=1 TANSTACK_DB_ORACLE_PATH=0 \
 // TANSTACK_DB_ORACLE_PROPERTY=pg-serializer.mixed-array-contents \
-// pnpm exec vitest run tests/pg-serializer-oracle.property.test.ts
+// pnpm exec oracle-replay packages/electric-db-collection/tests/pg-serializer-oracle.property.test.ts -t '<printed pattern>'
 
 /**
  * # Does PostgreSQL text serialization preserve the supported value domain?

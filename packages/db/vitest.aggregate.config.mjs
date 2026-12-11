@@ -14,10 +14,7 @@ export default {
   test: {
     environment: `jsdom`,
     setupFiles: [path(`./tests/test-setup.ts`)],
-    include: [
-      `tests/query/aggregate-select-oracle.property.test.ts`,
-      `tests/oracle-replay.test.ts`,
-    ],
+    include: [`tests/query/aggregate-select-oracle.property.test.ts`],
     maxWorkers: 1,
     minWorkers: 1,
     coverage: { enabled: false },

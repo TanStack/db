@@ -33,7 +33,7 @@ import {
   windowRows,
 } from '../../db/tests/conformance/window-history-oracle'
 import { ScenarioLifetime } from '../../db/tests/conformance/scenario-lifetime'
-import { oracleProperty } from '../../db/tests/oracle-config'
+import { oracleCellId, oracleProperty } from '../../db/tests/oracle-config'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -412,7 +412,14 @@ describe(`client page identity`, () => {
         for (const move of [`offset`, `limit`, `both`] as const)
           describe(`${keyed ? `keyed` : `derived`}/${suspense ? `suspense` : `ordinary`}/${clientMode}/${move}`, () => {
             oracleProperty({
-              id: `react.client-window`,
+              // One law per path, each with its own cell id.
+              id: oracleCellId(
+                `react.client-window`,
+                keyed ? `keyed` : `derived`,
+                suspense ? `suspense` : `ordinary`,
+                clientMode,
+                move,
+              ),
               law: {
                 statement: `Client-backed windows retain independent committed pages and transported views; an abandoned move cannot replace the committed seed.`,
                 authority: `packages/db/tests/conformance/window-history-oracle.ts and client-window-history-oracle.ts; SSR guide preload/hydration identity law and maintainer independent-output decision 2026-11-03.`,

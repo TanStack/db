@@ -1,7 +1,10 @@
 import { setImmediate } from 'node:timers/promises'
 import { fc } from '@fast-check/vitest'
 import { afterEach, beforeEach, describe, expect } from 'vitest'
-import { isGeneratedOracleCampaign } from '../../db/tests/oracle-config.js'
+import {
+  isGeneratedOracleCampaign,
+  oracleCellId,
+} from '../../db/tests/oracle-config.js'
 import {
   consolidate,
   groupBy,
@@ -241,7 +244,8 @@ function registerIncrementalization<T>(
         reach.expectBothDeliveries()
     })
     oracleProperty<T, Array<Array<[string, number]>>>({
-      id: `ivm.incrementalization-law`,
+      // Each named cell is its own law, with its own cell id.
+      id: oracleCellId(`ivm.incrementalization-law`, name),
       law: {
         statement: name,
         authority: `The existing DBSP accumulation/difference law and direct evaluators documented above.`,

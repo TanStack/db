@@ -8,6 +8,7 @@ import {
   pass,
   violation,
 } from '../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../db/tests/oracle-config.js'
 import { createCursorPager } from '../src/index.js'
 import { createBackend } from './cursor-pagination/backend.js'
 import { expectedRows } from './cursor-pagination/model-oracle.js'
@@ -136,7 +137,12 @@ describe(`cursor cache publication`, () => {
     `force refresh cancellation=$cancel sharedPager=$sharedPager`,
     ({ cancel, sharedPager }) => {
       oracleProperty({
-        id: `cursor-pagination.refresh-publication`,
+        // One law per cancellation and pager setting, each with its own cell id.
+        id: oracleCellId(
+          `cursor-pagination.refresh-publication`,
+          cancel ? `cancel` : `no-cancel`,
+          sharedPager ? `shared-pager` : `own-pager`,
+        ),
         law: {
           ...publicationLaw,
           statement: `A canceled growth cannot publish over a forced refresh; retained uncanceled growth demonstrates the stale-publication control.`,
@@ -311,7 +317,8 @@ describe(`cursor cache publication`, () => {
     `malformed final continuation during %s`,
     (phase) => {
       oracleProperty({
-        id: `cursor-pagination.protocol-publication`,
+        // One law per phase, each with its own cell id.
+        id: oracleCellId(`cursor-pagination.protocol-publication`, phase),
         law: {
           ...publicationLaw,
           statement: `Malformed repeated continuations reject every joined reader, preserve the prior cache, and permit a healthy next read.`,

@@ -8,7 +8,7 @@ import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { eq } from '../src/query/builder/functions.js'
 import { PropRef } from '../src/query/ir.js'
 import { mockSyncCollectionOptions } from './utils'
-import { oracleProperty } from './oracle-config'
+import { oracleCellId, oracleProperty } from './oracle-config'
 import { expectExactIdentities } from './index-identity-oracle'
 import {
   forwardAssertionJudgment,
@@ -248,7 +248,13 @@ function expectCustomGroups(
   }
 }
 
-describe.each(indexTypes)(`%s update properties`, (_indexName, IndexType) => {
+// Each describe.each block below registers its laws once per index type, and
+// the invalid-comparator laws once per comparator and probe as well. An
+// oracleProperty id names one law in its file, so every id in these blocks is
+// a cell id (oracleCellId) that names its index type, for example
+// `index-update.reference-model.btree-index`, and, where they apply, its
+// comparator and probe. A printed replay line then names the cell that failed.
+describe.each(indexTypes)(`%s update properties`, (indexName, IndexType) => {
   const runIndexReferenceModel = async (actions: Array<IndexAction>) => {
     const index = new IndexType(1, new PropRef([`value`]))
     const rows = new Map<string, IndexValue>()
@@ -297,7 +303,7 @@ describe.each(indexTypes)(`%s update properties`, (_indexName, IndexType) => {
   }
 
   oracleProperty({
-    id: `index-update.reference-model`,
+    id: oracleCellId(`index-update.reference-model`, indexName),
     law: {
       statement: `Each direct index action refines an independent source Map across lookups, traversal and rebuild.`,
       authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -552,7 +558,7 @@ describe.each(indexTypes)(`%s update properties`, (_indexName, IndexType) => {
   // reconstruct their map context for native fixed-history admission, so one
   // enumerated property replays them through the same independent helper.
   oracleProperty({
-    id: `index-update.reference-model-fixed`,
+    id: oracleCellId(`index-update.reference-model-fixed`, indexName),
     law: {
       statement: `Each direct index action refines an independent source Map across lookups, traversal and rebuild.`,
       authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -904,7 +910,7 @@ function applyNullishAction(
 
 describe.each(indexTypes)(
   `%s nullish direct index refinement`,
-  (_indexName, IndexType) => {
+  (indexName, IndexType) => {
     const runNullishMembership = async (actions: Array<NullishIndexAction>) => {
       const index = new IndexType(1, new PropRef([`value`]))
       const rows = new Map<string, NullishIndexValue>()
@@ -915,7 +921,7 @@ describe.each(indexTypes)(
     }
 
     oracleProperty({
-      id: `index-update.nullish-membership`,
+      id: oracleCellId(`index-update.nullish-membership`, indexName),
       law: {
         statement: `Null and undefined preserve exact membership and ordered-read semantics after each direct index action.`,
         authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -1509,7 +1515,7 @@ describe.each(indexTypes)(
       for (const action of actions) applyNullishAction(index, rows, action)
     }
     oracleProperty({
-      id: `index-update.nullish-fixed`,
+      id: oracleCellId(`index-update.nullish-fixed`, indexName),
       law: {
         statement: `Null and undefined preserve exact membership and ordered-read semantics after each direct index action.`,
         authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -1689,7 +1695,7 @@ describe.each(indexTypes)(
       }
     }
     oracleProperty({
-      id: `index-update.nullish-string-owners`,
+      id: oracleCellId(`index-update.nullish-string-owners`, indexName),
       law: {
         statement: `Exact and IN lookups find every undefined owner beside distinct string values after each add.`,
         authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -1740,7 +1746,7 @@ function expectComparatorStepRefines(
 
 describe.each(indexTypes)(
   `%s invalid comparator results`,
-  (_name, IndexType) => {
+  (indexName, IndexType) => {
     const comparators: Array<{
       name: string
       compare: (left: any, right: any) => unknown
@@ -1811,8 +1817,8 @@ describe.each(indexTypes)(
     }
     describe.each(comparators)(
       `$name comparator`,
-      ({ compare, ordersNumbers }) => {
-        describe.each(probes)(`$name`, ({ run, atomic }) => {
+      ({ name: comparator, compare, ordersNumbers }) => {
+        describe.each(probes)(`$name`, ({ name: probe, run, atomic }) => {
           const runInvalidComparator = (size: number) => {
             const { index, step } = createRecordedIndex(compare)
             const rows = new Map<string, IndexValue>()
@@ -1824,7 +1830,12 @@ describe.each(indexTypes)(
               expectIndexMatchesModel(index, rows)
           }
           oracleProperty({
-            id: `index-update.invalid-comparator`,
+            id: oracleCellId(
+              `index-update.invalid-comparator`,
+              indexName,
+              comparator,
+              probe,
+            ),
             law: {
               statement: `An index operation throws a comparator TypeError exactly when its comparator returned an invalid result, and an atomic rejected write leaves the numeric model intact.`,
               authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -1880,7 +1891,7 @@ describe.each(indexTypes)(
       } else throw new Error(`unknown rejected comparator history: ${name}`)
     }
     oracleProperty({
-      id: `index-update.rejected-comparator-writes`,
+      id: oracleCellId(`index-update.rejected-comparator-writes`, indexName),
       law: {
         statement: `A write that receives an invalid comparator result throws, and a rejected remove leaves its row and the other exact values indexed.`,
         authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -1940,7 +1951,7 @@ describe.each([
   [`BTreeIndex`, BTreeIndex],
 ] as const)(
   `%s invalid comparator at the Collection boundary`,
-  (_name, IndexType) => {
+  (indexName, IndexType) => {
     type Row = { id: number; name: string }
     const writePaths: Array<{
       name: string
@@ -2017,7 +2028,7 @@ describe.each([
       })
     }
     oracleProperty({
-      id: `index-update.collection-boundary`,
+      id: oracleCellId(`index-update.collection-boundary`, indexName),
       law: {
         statement: `An index throw during a Collection write crashes the Collection instead of publishing partial success: published keys equal live keys until the throw, then the status is crashed and the next mutation throws.`,
         authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -2072,7 +2083,7 @@ function expectStringMembershipMatches<Value extends string>(
   }
 }
 
-describe.each(indexTypes)(`%s comparator groups`, (_indexName, IndexType) => {
+describe.each(indexTypes)(`%s comparator groups`, (indexName, IndexType) => {
   const runComparatorEqualUpdate = () => {
     // The input facts put A/a in one order group and B/b in another. The
     // comparator implements that order, but the expected exact memberships
@@ -2154,7 +2165,7 @@ describe.each(indexTypes)(`%s comparator groups`, (_indexName, IndexType) => {
     }
   }
   oracleProperty({
-    id: `index-update.comparator-equal-update`,
+    id: oracleCellId(`index-update.comparator-equal-update`, indexName),
     law: {
       statement: `Exact string membership follows the source value across comparator-equal updates, while a range over a comparator group returns every key of that group.`,
       authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -2308,7 +2319,7 @@ describe.each(indexTypes)(`%s comparator groups`, (_indexName, IndexType) => {
   }
 
   oracleProperty({
-    id: `index-update.exact-identity`,
+    id: oracleCellId(`index-update.exact-identity`, indexName),
     law: {
       statement: `Comparator-equal values retain exact identity lookup membership through retirement, update and rebuild.`,
       authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -2494,7 +2505,7 @@ describe.each(indexTypes)(`%s comparator groups`, (_indexName, IndexType) => {
   }
 
   oracleProperty({
-    id: `index-update.custom-comparator`,
+    id: oracleCellId(`index-update.custom-comparator`, indexName),
     law: {
       statement: `A custom comparator determines group order while live source identities determine exact membership.`,
       authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -2640,7 +2651,7 @@ function expectConservedIndexKeys(
 
 describe.each(indexTypes)(
   `%s mixed-value key conservation`,
-  (_indexName, IndexType) => {
+  (indexName, IndexType) => {
     const runMixedKeyDeletion = (removed: (typeof mixedRows)[number]) => {
       const index = new IndexType(1, new PropRef([`value`]))
       const rows = new Map<string, number | string>()
@@ -2654,7 +2665,7 @@ describe.each(indexTypes)(
       expectConservedIndexKeys(index, rows)
     }
     oracleProperty({
-      id: `index-update.mixed-key-deletion`,
+      id: oracleCellId(`index-update.mixed-key-deletion`, indexName),
       law: {
         statement: `A full ordered read of a mixed number/string index returns each live source key once after each add and a deletion.`,
         authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -2696,7 +2707,7 @@ describe.each(indexTypes)(
       add(`a`, `2`)
     }
     oracleProperty({
-      id: `index-update.mixed-key-history`,
+      id: oracleCellId(`index-update.mixed-key-history`, indexName),
       law: {
         statement: `A full ordered read of a mixed number/string index returns each live source key once after each action.`,
         authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -2756,7 +2767,7 @@ describe.each(indexTypes)(
       expectConservedIndexKeys(index, rows)
     }
     oracleProperty({
-      id: `index-update.temporal-key-owners`,
+      id: oracleCellId(`index-update.temporal-key-owners`, indexName),
       law: {
         statement: `A full ordered read returns each live source key once when Temporal values share an index with an ordinary string that imitates their encoding.`,
         authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -2785,7 +2796,7 @@ describe.each(indexTypes)(
 describe.each([
   [`BasicIndex`, BasicIndex],
   [`BTreeIndex`, BTreeIndex],
-] as const)(`%s mixed-value public snapshot`, (_indexName, IndexType) => {
+] as const)(`%s mixed-value public snapshot`, (indexName, IndexType) => {
   const runMixedPublicSnapshot = async () => {
     const options = mockSyncCollectionOptions<{
       id: string
@@ -2831,7 +2842,7 @@ describe.each([
     })
   }
   oracleProperty({
-    id: `index-update.mixed-public-snapshot`,
+    id: oracleCellId(`index-update.mixed-public-snapshot`, indexName),
     law: {
       statement: `A complete bounded indexed public snapshot returns each surviving source key once after a source deletion.`,
       authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
@@ -2890,58 +2901,63 @@ function expectBinaryValueMembership(
   }
 }
 
-describe.each(indexTypes)(`%s binary-value ownership`, (_name, IndexType) => {
-  const runBinaryOwnership = () => {
-    const index = new IndexType(1, new PropRef([`value`]))
-    const rows = new Map<string, Uint8Array>()
-    const bytes = (value = 1) => new Uint8Array([value])
-    const check = () => expectBinaryValueMembership(index, rows, bytes)
+describe.each(indexTypes)(
+  `%s binary-value ownership`,
+  (indexName, IndexType) => {
+    const runBinaryOwnership = () => {
+      const index = new IndexType(1, new PropRef([`value`]))
+      const rows = new Map<string, Uint8Array>()
+      const bytes = (value = 1) => new Uint8Array([value])
+      const check = () => expectBinaryValueMembership(index, rows, bytes)
 
-    index.add(`a`, { value: bytes() })
-    rows.set(`a`, bytes())
-    check()
-    index.remove(`a`, { value: bytes() })
-    rows.delete(`a`)
-    check()
-    index.add(`b`, { value: bytes() })
-    rows.set(`b`, bytes())
-    check()
+      index.add(`a`, { value: bytes() })
+      rows.set(`a`, bytes())
+      check()
+      index.remove(`a`, { value: bytes() })
+      rows.delete(`a`)
+      check()
+      index.add(`b`, { value: bytes() })
+      rows.set(`b`, bytes())
+      check()
 
-    const oldBytes = bytes()
-    index.add(`c`, { value: bytes(2) })
-    rows.set(`c`, bytes(2))
-    index.add(`d`, { value: oldBytes })
-    rows.set(`d`, oldBytes)
-    check()
-    index.remove(`b`, { value: bytes() })
-    rows.delete(`b`)
-    check()
-    index.update(`d`, { value: oldBytes }, { value: bytes() })
-    rows.set(`d`, bytes())
-    check()
-  }
-  oracleProperty({
-    id: `index-update.binary-ownership`,
-    law: {
-      statement: `Exact membership and both complete index reads of byte values agree with the source Map after each action.`,
-      authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
-      limits: `One fixed history of equal-content and distinct byte adds, removes and an update; byte order is not part of the law.`,
-    },
-    owns: [`src/indexes/basic-index.ts`, `src/indexes/btree-index.ts`],
-    histories: [`does not retain an ordered entry after equal-content removal`],
-    label: (name) => name,
-    resolve: (name) => ({ name }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(
-        `index-update.binary-ownership`,
-        plan,
-        observe,
-        runBinaryOwnership,
-      ),
-    check: forwardAssertionJudgment,
-  })
-})
+      const oldBytes = bytes()
+      index.add(`c`, { value: bytes(2) })
+      rows.set(`c`, bytes(2))
+      index.add(`d`, { value: oldBytes })
+      rows.set(`d`, oldBytes)
+      check()
+      index.remove(`b`, { value: bytes() })
+      rows.delete(`b`)
+      check()
+      index.update(`d`, { value: oldBytes }, { value: bytes() })
+      rows.set(`d`, bytes())
+      check()
+    }
+    oracleProperty({
+      id: oracleCellId(`index-update.binary-ownership`, indexName),
+      law: {
+        statement: `Exact membership and both complete index reads of byte values agree with the source Map after each action.`,
+        authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,
+        limits: `One fixed history of equal-content and distinct byte adds, removes and an update; byte order is not part of the law.`,
+      },
+      owns: [`src/indexes/basic-index.ts`, `src/indexes/btree-index.ts`],
+      histories: [
+        `does not retain an ordered entry after equal-content removal`,
+      ],
+      label: (name) => name,
+      resolve: (name) => ({ name }),
+      model: recordedAssertionJudgment,
+      driver: (plan, observe) =>
+        recordAssertionJudgment(
+          `index-update.binary-ownership`,
+          plan,
+          observe,
+          runBinaryOwnership,
+        ),
+      check: forwardAssertionJudgment,
+    })
+  },
+)
 
 /**
  * Model for PlainMonthDay equality: the keys whose source value has the same
@@ -2970,7 +2986,7 @@ function predictMonthDayOwners(
  */
 describe.each(indexTypes)(
   `%s unordered Temporal equality`,
-  (_name, IndexType) => {
+  (indexName, IndexType) => {
     const runMonthDayEquality = async () => {
       const rows = [
         { id: `jan`, value: Temporal.PlainMonthDay.from(`--01-01`) },
@@ -3007,7 +3023,7 @@ describe.each(indexTypes)(
       })
     }
     oracleProperty({
-      id: `index-update.month-day-equality`,
+      id: oracleCellId(`index-update.month-day-equality`, indexName),
       law: {
         statement: `Exact lookup and public eq reads of PlainMonthDay values return the source keys with the same month code and day, before and after index creation.`,
         authority: `IndexInterface and Collection ordered-read/createIndex contracts stated above`,

@@ -359,52 +359,6 @@ it(`selects exactly one alias property and shrink path for replay`, () => {
   ).toMatchObject({ numRuns: 1, seed: 271828, path: `0:1` })
 })
 
-it.each([
-  {
-    name: `path without seed`,
-    environment: { TANSTACK_DB_ORACLE_PATH: `0` },
-  },
-  {
-    name: `property without seed`,
-    environment: {
-      TANSTACK_DB_ORACLE_PROPERTY: `op-sqlite.write-marker-aliases`,
-    },
-  },
-  {
-    name: `seed and path without property`,
-    environment: {
-      TANSTACK_DB_ORACLE_SEED: `1`,
-      TANSTACK_DB_ORACLE_PATH: `0`,
-    },
-  },
-  {
-    name: `non-integer seed`,
-    environment: {
-      TANSTACK_DB_ORACLE_SEED: `1.5`,
-      TANSTACK_DB_ORACLE_PATH: `0`,
-      TANSTACK_DB_ORACLE_PROPERTY: `op-sqlite.write-marker-aliases`,
-    },
-  },
-  {
-    name: `invalid shrink path`,
-    environment: {
-      TANSTACK_DB_ORACLE_SEED: `1`,
-      TANSTACK_DB_ORACLE_PATH: `first`,
-      TANSTACK_DB_ORACLE_PROPERTY: `op-sqlite.write-marker-aliases`,
-    },
-  },
-  {
-    name: `unknown property`,
-    environment: {
-      TANSTACK_DB_ORACLE_SEED: `1`,
-      TANSTACK_DB_ORACLE_PATH: `0`,
-      TANSTACK_DB_ORACLE_PROPERTY: `unknown`,
-    },
-  },
-])(`rejects incomplete alias replay coordinates: $name`, ({ environment }) => {
-  expect(() => readOracleRunConfig(environment)).toThrow()
-})
-
 it(`rejects a non-integer alias run budget`, () => {
   expect(() =>
     readAliasOracleRuns({ TANSTACK_DB_OP_SQLITE_ORACLE_RUNS: `1.5` }),

@@ -844,7 +844,7 @@ that test identifiers must copy production's private data structures.
 | Structural values and ordered primitives | Complete | Structural hashing, deep equality, comparison, cursor denotation, index refinement, and query-identity output equivalence are literate. MultiSet consolidation (`ivm.multiset-consolidate`, [owner](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/multiset-consolidate-oracle.property.test.ts)) keeps one record per identity under the keyed, primitive, or structural rule, with the first record and the summed multiplicity, and leaves its input unchanged. Six declared states are production probes (`db-ivm#...` in `packages/db-ivm/src/multiset.ts`): the three rules, `records merged`, `join tuples merged`, and `only pairs without a key`. The model predicts each one from the history alone, and reach counts a state only where the probe and the prediction agree (`reach agreement`). Each state has a constructed history, so every campaign enters it; the grammar modes are generator dimensions, not reach. Sixteen mutants are killed, each by both campaigns: wrong identity rules, merge sums, retained records, zero-sum output, -0 handling, input mutation, and wrong or missing probe placements. Limits: output order is not part of the law; structural identity finds candidates by a 32-bit digest and confirms each hit with `equalHashValues`, so two records of different structure with one digest stay separate (`digestCollision` mode: a pair found by birthday search under the real digest, plus an anchor; state `digest collision`; a digest-keyed merge fails `merge`); no injectivity of the digest itself is claimed; the probes are development-only behind each function's `probing` constant (the production bundle equals the bare-guard bundle, which drops every probe, up to identifier names), and they show where production enters a state while the check judges the output. The empty multiset takes rule 1 by the law's vacuous "every record" reading, which no output depends on. |
 | Mixed-kind ordered prefixes | Bounded | Eager BasicIndex and BTreeIndex paths compare ascending and descending direct and live-query windows with an unindexed scan across mixed value kinds and paired source changes. One retained on-demand BTree history checks settled windows after a number/bigint transition, a finite request for a missing row, and a cursor request after index eligibility changes. Other provider paging histories remain open. |
 | Boundary refinements | Complete | Cleanup/restart admission, metadata publication, retained state, acquisition cells, D2 source reconciliation, top-K support windows, and nested Query work bounds are literate. |
-| Small structures and test mechanics | Complete | SortedMap, cleanup appointments, and guarded replay are literate. |
+| Small structures and test mechanics | Complete | SortedMap and cleanup appointments are literate. Guarded replay moved to the @tanstack/oracles `oracle-replay` command. |
 
 ### Guide-audit boundary handoffs
 
@@ -1742,10 +1742,11 @@ generated settlement property. The
 [deletion-settlement review record](oracle-reviews/2026-09-30-offline-deletion-settlement.md)
 preserves its earlier executable revision. The
 [fail-stop follow-up](oracle-reviews/2026-09-30-offline-fail-stop-followup.md)
-records the revised storage-failure law, RED/GREEN witnesses, and limits. The
-guarded replay owner (`packages/db/tests/oracle-replay.test.ts`) now checks that
-named pagination and index campaigns execute only the requested replay campaign.
-An unrelated failing fixed campaign no longer runs first. The
+records the revised storage-failure law, RED/GREEN witnesses, and limits. A
+replay of a named pagination or index campaign executes only the requested
+replay campaign; an unrelated failing fixed campaign no longer runs first. The
+framework's `oracle-replay` command now owns that check (TanStack/oracles
+`packages/oracles/tests/oracle-replay-command.test.ts`). The
 [prep-PR review record](oracle-reviews/2026-09-30-prep-pr-followup.md) records
 these four review repairs at their exact executable revision.
 
@@ -2065,7 +2066,7 @@ keeps its separate class/plain equivalence, and built-in/typed-array comparison
 policies remain unchanged. Original equality fails both receiving comparisons.
 This lane does not cover arbitrary built-in subclasses, descriptors, cyclic
 payloads, optimistic draft assignments, or framework/provider scheduling.
-The guarded replay manifest selects each property's random campaign directly.
+A replay of each property selects its random campaign directly.
 Cleanup/reset may discard a row revision and is outside its sharing law.
 Existing hydration and observer/layout witnesses retain their scopes. These core-only lanes add no new
 framework scheduling promise. The independent Angular PR projects observer
@@ -2397,7 +2398,7 @@ generic visitor behavior outside the named collectors.
 | Index suggestions | [index suggestion oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/index-suggestion-oracle.test.ts) | A public filtered live-query Collection checks manual/default, eager, threshold, matching-index, and unrelated-index cases against the documented collection-size suggestion policy. A bounded ordered-query decision table separately classifies no field index, a null-placement mismatch, matching but order-ineligible indexes, and usable candidates in either registration order. It compares the development warning after preload; the matching-index selection owner below checks the chosen reader and ordered request. Two cyclic locale-options cells require the diagnostic to preserve valid query construction with or without a field index, and a custom-collation cell requires remediation to preserve comparator reference identity. The original manual-silence/eager-noise implementation failed two expected observations. The issue #2190 baseline failed four diagnostic cells, including a first-unusable/second-usable candidate order; the first formatter draft failed all three non-JSON-safe remediation cells. The owner does not judge repeated-query warning volume, slow-query timing, production-build suppression, every comparison-option mismatch, or every query shape. It runs in `@tanstack/db`'s `test:oracles` campaign. |
 | Minified DB public API | [consumer bundle check](https://github.com/TanStack/db/blob/main/scripts/test-minified-db.mjs) | CI builds `@tanstack/db`, then bundles its built `dist` entry with db-ivm inlined through esbuild `minify: true`. The build renames TypeScript-private members from `packages/db/mangle-cache.json`, so this grammar runs against the renamed output that consumers install. It rejects a `dist` that is older than `src`, the cache, or the package's build configuration. `pnpm --filter @tanstack/db test:dist` also runs five db test files against the built `dist`, chosen for coverage of the modules with the most renamed members. `pnpm check:mangle` fails when a cached name is used other than as a private member in db src, is read by another package, appears as a string, or has a short name that collides with a source identifier ([private-member mangling review](oracle-reviews/code-weight-private-member-mangling.md)). It checks every exported error class's current public `name`, the built-in `BasicIndex` resolver name in index metadata and its event, complete query rows (after removing the four documented virtual fields) against an independent array filter/sort/projection, and one live update. The `new.target.name`, public-member mangle, and extra-output-field calibration modes fail at the intended observations. This fixed slice does not replace the unminified generated oracles, exercise framework adapters, or establish stable names for custom index resolvers. |
 | Boundary refinements | [cleanup/restart](https://github.com/TanStack/db/blob/main/packages/db/tests/collection-cleanup-restart-oracle.test.ts), [idle cleanup](https://github.com/TanStack/db/blob/main/packages/db/tests/collection-idle-cleanup.test.ts), [issue #1891 async-cleanup review](oracle-reviews/issue-1891-async-cleanup.md), [issue #1891 cleanup-start follow-up](oracle-reviews/issue-1891-cleanup-start-followup.md), [metadata publication](https://github.com/TanStack/db/blob/main/packages/db/tests/collection-metadata-publication-oracle.property.test.ts), [row metadata composition](https://github.com/TanStack/db/blob/main/packages/db/tests/collection-row-metadata-composition-oracle.test.ts), [nested-begin metadata rebuild review](oracle-reviews/2026-10-06-nested-begin-metadata-rebuild.md), [state mutation round 4](oracle-reviews/2026-10-06-state-mutation-round-4.md), [state retention](https://github.com/TanStack/db/blob/main/packages/db/tests/collection-state-retention-oracle.property.test.ts), [acquisition cells](https://github.com/TanStack/db/blob/main/packages/db/tests/collection-subscription-lifecycle-cells.test.ts) (fixed tests; no oracle owner (tracked in #2264)), [D2 source reconciliation](https://github.com/TanStack/db/blob/main/packages/db/tests/d2-source-reconciliation-oracle.property.test.ts), [top-K support windows](https://github.com/TanStack/db/blob/main/packages/db-ivm/tests/operators/topk-support-window-oracle.test.ts), [nested Query work](https://github.com/TanStack/db/blob/main/packages/query-db-collection/tests/includes-work-counter-oracle.test.ts) | Explicit lifecycle products, independent source maps and weighted relations, exact publication cuts, support/multiplicity, and value-plus-work observations. These refine the larger subsystem models; they do not replace them. The cleanup/restart owner's failing-dependents product crosses every ordered pair of resolving, throwing, rejecting, held, and pooled-throwing dependent ends with synchronous, held, and rejecting adapter cleanup and both release orders, with declared reach; it rejects a cleanup that stops at a throwing dependent, settles with `Promise.all`, or waits only for its dependents. Effects and nested live-query chains with failing ends are not generated. |
-| Small structures and test mechanics | [SortedMap](https://github.com/TanStack/db/blob/main/packages/db/tests/SortedMap-oracle.test.ts), [cleanup queue](https://github.com/TanStack/db/blob/main/packages/db/tests/cleanup-queue-oracle.property.test.ts), [live-query GC clock](https://github.com/TanStack/db/blob/main/packages/db/tests/collection-gc-clock.test.ts), [guarded replay](https://github.com/TanStack/db/blob/main/packages/db/tests/oracle-replay.test.ts) | Map/full-sort and elapsed appointment-list models with executed target/seed/path checks. SortedMap promises what Collection state uses, not full Map parity (maintainer decision). Keys are strings or numbers: `sync.write` and mutations throw `InvalidKeyError` or `UndefinedKeyError` for any other key, and grouped live queries key nullish, boolean, and bigint group values with strings (maintainer decision, 2026-10-27). The model is a Map of numbers plus a full sort; production stores row objects so the driver can change one in place. Keys include `NaN`, which a grouped live query uses for a `NaN` group; it is one key that key order places after every other number. Generated histories mix deferred and immediate sets and deletes, clear, deferred bursts of 17 to 41 keys, prunes that delete entries with deferOrder while iterating, and in-place changes of a deferred or a placed row. A prune must yield the order it began with. A row changed before restore sorts by its current value; once a placed row changes in place, comparator order downgrades to membership (each key once, current value) for the rest of the history, and a later write or delete affects only its own key. At each ordered read with a comparator, restoring k deferred keys among n others makes at most k * (ceil(log2 k) + ceil(log2 (n + 1)) + 2) comparator calls, and none with nothing deferred. Declared reach (minimum 5, per campaign of 100): burst restorations, an entry yielded after a prune deleted one, a placed `NaN` key written without deferral (7 to 16), a restore whose bound is below n (19 to 30), a changed placed row later written (11 to 20), and a deferred row changed before restore (11 to 19). Mutants that re-sort every key (108 calls against a bound of 7), re-sort the kept keys with the dirty keys appended (34 against 7), re-sort clean scans, drop the scan fallback for a changed row, match slots by `===` (a placed `NaN` key then removes the last key), keep dirty slots, apply deferred deletes immediately, or place a deferred row by its value at the write each fail. Supplemental examples in `SortedMap.test.ts` fix splice movement at scale, a key iterator opened before a deferred restore, scan reuse, and public single-transaction and queued-transaction Collection sync paths. Not promised: other mutation during iteration (immediate writes, clear), the order of rows once a placed row changed in place, keys outside the key type, `-0` keys, a comparator that throws, and the work of key order without a comparator, which the public API cannot observe. `forEach` was removed; SortedMap is not exported. Wall-clock steps do not move due times, and a focused public witness checks source subscription release. Callback-reentrant scheduling, OS suspend/resume, environments without `performance.now()`, and fake/real Performance clock replacement while GC is pending remain outside this coverage. Tests must drain or reset pending GC before switching timer providers. |
+| Small structures and test mechanics | [SortedMap](https://github.com/TanStack/db/blob/main/packages/db/tests/SortedMap-oracle.test.ts), [cleanup queue](https://github.com/TanStack/db/blob/main/packages/db/tests/cleanup-queue-oracle.property.test.ts), [live-query GC clock](https://github.com/TanStack/db/blob/main/packages/db/tests/collection-gc-clock.test.ts) | Map/full-sort and elapsed appointment-list models with executed target/seed/path checks. SortedMap promises what Collection state uses, not full Map parity (maintainer decision). Keys are strings or numbers: `sync.write` and mutations throw `InvalidKeyError` or `UndefinedKeyError` for any other key, and grouped live queries key nullish, boolean, and bigint group values with strings (maintainer decision, 2026-10-27). The model is a Map of numbers plus a full sort; production stores row objects so the driver can change one in place. Keys include `NaN`, which a grouped live query uses for a `NaN` group; it is one key that key order places after every other number. Generated histories mix deferred and immediate sets and deletes, clear, deferred bursts of 17 to 41 keys, prunes that delete entries with deferOrder while iterating, and in-place changes of a deferred or a placed row. A prune must yield the order it began with. A row changed before restore sorts by its current value; once a placed row changes in place, comparator order downgrades to membership (each key once, current value) for the rest of the history, and a later write or delete affects only its own key. At each ordered read with a comparator, restoring k deferred keys among n others makes at most k * (ceil(log2 k) + ceil(log2 (n + 1)) + 2) comparator calls, and none with nothing deferred. Declared reach (minimum 5, per campaign of 100): burst restorations, an entry yielded after a prune deleted one, a placed `NaN` key written without deferral (7 to 16), a restore whose bound is below n (19 to 30), a changed placed row later written (11 to 20), and a deferred row changed before restore (11 to 19). Mutants that re-sort every key (108 calls against a bound of 7), re-sort the kept keys with the dirty keys appended (34 against 7), re-sort clean scans, drop the scan fallback for a changed row, match slots by `===` (a placed `NaN` key then removes the last key), keep dirty slots, apply deferred deletes immediately, or place a deferred row by its value at the write each fail. Supplemental examples in `SortedMap.test.ts` fix splice movement at scale, a key iterator opened before a deferred restore, scan reuse, and public single-transaction and queued-transaction Collection sync paths. Not promised: other mutation during iteration (immediate writes, clear), the order of rows once a placed row changed in place, keys outside the key type, `-0` keys, a comparator that throws, and the work of key order without a comparator, which the public API cannot observe. `forEach` was removed; SortedMap is not exported. Wall-clock steps do not move due times, and a focused public witness checks source subscription release. Callback-reentrant scheduling, OS suspend/resume, environments without `performance.now()`, and fake/real Performance clock replacement while GC is pending remain outside this coverage. Tests must drain or reset pending GC before switching timer providers. |
 
 The index-suggestion oracle's PR #2196 extension checks a matching local
 custom-collation index against the full-source request and retained warning,
@@ -4441,7 +4442,7 @@ Issue #2071 adds two focused checks to this acceptance map:
 | Public observations        | Reads, exact event payloads and reconstructed state, observer eligibility, downstream includes, lifecycle and ownership checks                                              | Count/work budgets are separate from row truth and only fix established promises.            |
 | Meaningful async histories | Applied receipts, truncate/replay, cleanup/restart, pending optimistic work, held provider completion, leadership loss                                                      | Control real causes; unsupported SDK traces receive no coverage credit.                      |
 | Checker sensitivity        | Faulty output controls, missing/duplicate events, stale completion/ownership controls, forced collisions and pre-fix runtime witnesses                                      | Setup failures and timeouts are recorded separately from assertion kills.                    |
-| Executed reach and replay  | Named manifest with guarded replay, finite boundary products, fixed histories, fixed/random campaigns and explicit stress runs                                              | Root `test:oracles` is a selected core/Query DB campaign, not all repository oracles.        |
+| Executed reach and replay  | The `oracle-replay` command of @tanstack/oracles, finite boundary products, fixed histories, fixed/random campaigns and explicit stress runs                                              | Root `test:oracles` is a selected core/Query DB campaign, not all repository oracles.        |
 | Contract and scope records | Guide, companion case notes, this map, suite-local law/domain comments and architecture                                                                                     | This is an executable testing method, not a completeness proof or new product specification. |
 
 ## Running and replaying
@@ -4465,34 +4466,57 @@ pnpm --dir packages/db-ivm exec vitest run --coverage.enabled=false --maxWorkers
 pnpm --dir packages/offline-transactions exec vitest run --maxWorkers=2
 ```
 
-Core guarded replay is run from `packages/db`, for example:
+Every oracle failure prints the command that replays it. A campaign unit's
+`Replay:` line sets the seed, shrink path, property, and unit before the
+command; every other failure (an enumerated history, a fixed history, a
+fixed-seed unit) prints a `Rerun:` line without them:
 
-```sh
-TANSTACK_DB_ORACLE_SEED=1813 TANSTACK_DB_ORACLE_PATH=0 \
-TANSTACK_DB_ORACLE_PROPERTY=live-query-observer.granular-history \
-node --import tsx tests/oracle-replay.ts \
-  tests/live-query-observer-history-oracle.property.test.ts \
-  -t 'granular listeners follow the eligibility ledger with a random or replayed seed' \
-  --coverage.enabled=false --typecheck.enabled=false
+```text
+Replay: TANSTACK_DB_ORACLE_SEED=1522821491 TANSTACK_DB_ORACLE_PATH=4:4:5:6:6 TANSTACK_DB_ORACLE_PROPERTY='cleanup-queue.history' TANSTACK_DB_ORACLE_UNIT='random seed: generated' pnpm exec oracle-replay packages/db/tests/cleanup-queue-oracle.property.test.ts -t '^cleanup-queue\.history(?: | > )random seed: generated$'
+Rerun: pnpm exec oracle-replay packages/db/tests/cleanup-queue-oracle.property.test.ts -t '^cleanup-queue\.history(?: | > )fixed seed 20260913: generated$'
 ```
 
-Use the failure's actual seed/path for a reproduction. The example establishes
-target execution, not reproduction of a particular bug. Local IVM and offline
+Run the command that follows `Replay:` or `Rerun:` as printed, from the
+repository root or from a package directory. The command comes from `@tanstack/oracles`. It finds the nearest
+Vitest config that includes the file, and it exits 0 only when that law ran in
+that file and passed. A rerun exits 0 only when a test that the pattern selects
+ran in that file and passed. A replay that selects nothing (a mistyped, renamed,
+or moved id, or a law under another config) exits nonzero with `never ran`.
+So TanStack DB keeps no list of its property ids and no replay manifest. A
+direct Vitest run with the same variables has no such guard: an unknown
+property makes every test stand aside, and Vitest exits 0 with all tests
+skipped. Use direct Vitest commands to run tests, never to replay.
+
+The command searches a test file's directory and its parents for config files,
+`vite.config.*` before `vitest.config.*` in one directory, and takes the first
+that includes the file. So a config that runs no tests claims none: the build
+configs of `query-db-collection` and `offline-transactions`, whose tests run
+under their `vitest.config.ts`, and the Playwright page servers
+`packages/db/vite.indexed-db.browser.config.ts` and
+`packages/browser-db-sqlite-persistence/vite.opfs.config.ts`, each set
+`test: { include: [] }`. A new Vite config that runs no tests does the same;
+without it, a printed command can run the file under the wrong config. An
+`oracleProperty` id is unique within its file; two files may share one. Use the
+failure's actual seed and path for a reproduction. Local IVM and offline
 properties have separate environment variables; inspect their test headers.
 Do not assume the core multiplier reaches them.
 
-The adapter-window properties have named fixed history routes in
-`packages/db/tests/oracle-replay-manifest.ts`. Each shared history property
-includes its production driver: `framework.<driver>.window-history`,
-`framework.<driver>.pending-window-history`, or
-`framework.<driver>.publication-window-history`. The drivers are `react`,
-`react-dependency-list`, `preact`, `vue`, `solid`, `angular`, and `svelte`.
-Each route selects its own conformance file and names the shared model module
-as its source. React and Preact render witnesses, all twelve React SSR
-runtime/path cells, and the IVM numeric-window grammar retain their own routes.
-Selectors choose only the fresh or random campaign. The earlier three shared
-`framework.*` names are retired because they lost the failing driver's identity.
-The [replay review](oracle-reviews/2026-10-30-adapter-page-window-replay.md)
+Each shared adapter-window history property includes its production driver in
+its id: `framework.<driver>.window-history.<form>` (and its
+`window-history-fixed.<form>` examples), `framework.<driver>.pending-window-history`,
+or `framework.<driver>.publication-window-history`. The drivers are `react`,
+`react-dependency-list`, `react-Suspense`, `react-DbClient`,
+`react-Suspense-DbClient`, `preact`, `vue`, `solid`, `angular`, `svelte`, and
+`svelte-DbClient`. The Suspense and DbClient drivers are receiving modes with
+laws of their own, so `framework.react.publication-window-history` does not run
+the Suspense law. The
+form is the key policy and nesting, such as `changing-nested`. Each driver's
+conformance file registers its own properties, so a printed line names that
+file. A file that registers one law per cell (a `describe.each` row, a storage
+host, or a helper's named case) gives each cell its own id with `oracleCellId`
+in `packages/db/tests/oracle-config.ts`, because an id names one law in its
+file. The earlier three shared `framework.*` names are retired
+because they lost the failing driver's identity. The [replay review](oracle-reviews/2026-10-30-adapter-page-window-replay.md)
 records the 21 driver/history witnesses and correction of the earlier canonical
 React routing claim in the preparation record.
 
@@ -4502,8 +4526,10 @@ requested seed and shrink path:
 
 ```sh
 TANSTACK_DB_ORACLE_SEED=1659005 TANSTACK_DB_ORACLE_PATH=0 \
-TANSTACK_DB_ORACLE_PROPERTY=sqlite-persistence.expression-index \
-pnpm --filter @tanstack/node-db-sqlite-persistence test:oracles
+TANSTACK_DB_ORACLE_PROPERTY='sqlite-persistence.expression-index' \
+TANSTACK_DB_ORACLE_UNIT='random seed: generated' \
+pnpm exec oracle-replay packages/node-db-sqlite-persistence/tests/expression-index-oracle.test.ts \
+-t '^SQLite expression-index oracle(?: | > )sqlite-persistence\.expression-index(?: | > )random seed: generated$'
 ```
 
 Stress runs need an explicit file list, run budget, seed policy, runtime, exit
@@ -4987,18 +5013,15 @@ forbids clock readings in a trace. Its waits sit at least 20 ms clear of the
 model's deadline. It runs only where PostgreSQL and Electric run, in CI's
 E2E (browser) job.
 
-`packages/db/tests/oracle-replay.test.ts` checks every replay manifest owner:
-from its cwd, the command's files exist, its target is the owner, and a Vitest
-config applies. An enumerated `oracleProperty` has status `enumerated-campaign`
-and a direct Vitest command selecting its finite cases, calibrations and
-determinism check. The command clears inherited replay coordinates because the
-cases have no campaign seed or shrink path. The guarded
-seed/path runner rejects that status before starting a child and supplies the
-direct command. A two-case receiving fixture verifies that the advertised
-command runs the selected property, excludes a similarly named neighbor and
-rejects a wrong value through the finite comparison. This does not add guarded
-execution witnesses or seed/path semantics to enumerated histories. Generated
-properties retain their existing guarded replay contract.
+An enumerated `oracleProperty` failure prints a `Rerun:` line without seed or
+path variables, because its cases have no campaign seed or shrink path. The
+framework's `oracle-replay` command passes that rerun only when a test that its
+pattern selects ran in that file and passed; TanStack/oracles
+`packages/oracles/tests/oracle-replay-command.test.ts` owns that law. Before
+@tanstack/oracles 0.0.7, TanStack DB kept a replay manifest with a direct
+command for each enumerated property and its own guarded runner; both were
+removed when the framework took over these checks. Generated properties keep
+the seed-and-path replay contract, now through the same command.
 
 ## Reusable-law backlog
 
@@ -7929,9 +7952,9 @@ finite case and comparison cut remains. Authored assertion failures retain their
 original error, while setup and cleanup failures remain driver errors.
 The older standalone
 `recordOracleReplay` comment promises never to throw, but a real RunDetails plus
-a directory channel throws EISDIR (P03). Its owner is the guarded replay/
-standalone recorder checks in `packages/db/tests/oracle-replay.test.ts`; the
-needed witness is an explicit writer-failure policy comparison for that older
+a directory channel throws EISDIR (P03). `recordOracleReplay` is a
+@tanstack/oracles export, so its owner is the framework's replay-witness
+tests in TanStack/oracles; the needed witness is an explicit writer-failure policy comparison for that older
 API. The finite wrapper's guarantee does not settle that policy conflict.
 
 The lint observation owner was
@@ -8753,8 +8776,9 @@ fixed/random campaign reaches all eight declared states in 101 histories
 (one example and 100 generated). Restoring relative slicing, the old size rule
 or the old leading-count start separately fails the corresponding observation.
 Each property `ivm.topk-negative-window-array`,
-`ivm.topk-negative-window-grouped` and `ivm.topk-negative-window-orderBy` has a
-guarded generated RED on the original code at seed 2316, path `1`, and a GREEN
+`ivm.topk-negative-window-grouped` and `ivm.topk-negative-window-orderBy` (now
+registered once per receiver as `ivm.topk-negative-window-orderBy.ordered` and
+`.grouped-ordered`) has a guarded generated RED on the original code at seed 2316, path `1`, and a GREEN
 on the repair. This closes the recorded negative-window defects within the
 declared grammar, D2 paths and graph-drain cuts. Exact original/reduced traces,
 declared reach, receiving cuts, calibrations and independent review outcomes
@@ -8764,9 +8788,10 @@ records completed GREEN reach, isolated mutants and the rejected intermediate
 Angular pooling regression. The earlier page-window oracle-first qualification
 remains unchanged.
 
-**Open test-mechanics gap from the repair run:** the guarded replay owner
-(`packages/db/tests/oracle-replay.test.ts`, Small structures and test mechanics)
-does not enforce singleton execution for a successful shrink-chain path.
+**Open test-mechanics gap from the repair run:** the replay owner, now the
+framework's `oracle-replay` command (TanStack/oracles
+`packages/oracles/tests/oracle-replay-command.test.ts`; DB's own guarded runner
+was removed at @tanstack/oracles 0.0.7), does not enforce singleton execution for a successful shrink-chain path.
 With seed 2316 on the repaired code, `framework.angular.result-shape` at
 `28:0:0:0:0:0:0` reports one registration but two histories, and each
 `ivm.topk-negative-window-*` at `1:0:0:0` reports one registration but eight

@@ -1,6 +1,6 @@
 # PR CI
 
-The PR workflow runs seventeen test jobs independently. Each job builds its
+The PR workflow runs nineteen test jobs independently. Each job builds its
 selected packages and their workspace dependencies before running tests.
 Builds retain pnpm's dependency order; package tests run without that
 ordering. The DB jobs run one Vitest process with two workers. A package job
@@ -10,9 +10,8 @@ line prefixed by its entry.
 
 | Group | Scope |
 | --- | --- |
-| `db-1`, `db-2` | Two Vitest file shards of DB, excluding the replay process suite and the type oracles |
+| `db-1`, `db-2` | Two Vitest file shards of DB, excluding the type oracles |
 | `db-3` | The DB type oracles |
-| `db-replay` | The complete `oracle-replay.test.ts` suite |
 | `ivm-offline` | IVM and offline transactions; explicit test-source typechecks and dependency version checks |
 | `sqlite-core` | SQLite persistence core |
 | `sqlite-adapters` | Browser, Node, Electron, Cloudflare, React Native, Expo, Capacitor, and Tauri persistence |

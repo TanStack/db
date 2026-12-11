@@ -2,6 +2,7 @@ import { describe } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { hash } from '../src/hashing/hash'
 import { oracleProperty } from '../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../db/tests/oracle-config.js'
 import {
   arbitraryNonIndexEntries,
   checkHashComparisons,
@@ -52,15 +53,11 @@ const arbitrarySimpleArray = fc.array(fc.integer(), { maxLength: 10 })
 // equivalent constructors; each cell records its original pair of results.
 
 // The reusable value laws run with identical generators and checks in a
-// fixed campaign and a random campaign. A path replay of `ivm.hash-value`
-// selects only its reported random unit. For a current replay, copy all printed
-// Replay: coordinates, including TANSTACK_DB_ORACLE_UNIT. The following example
-// preserves the original pre-unit coordinates; no constructions preceded this
-// generated stream, so add UNIT='random seed: generated' without shifting its
-// path when replaying that source revision:
-// TANSTACK_DB_ORACLE_SEED=123 TANSTACK_DB_ORACLE_PATH=0:1 \
-//   TANSTACK_DB_ORACLE_PROPERTY=ivm.hash-value \
-//   pnpm exec vitest --run tests/hash-oracle.property.test.ts -t 'cloned arrays have same hash'
+// fixed campaign and a random campaign. Each named cell is its own law, with
+// the cell id `ivm.hash-value.<name in kebab case>` (oracleCellId), for
+// example `ivm.hash-value.cloned-arrays-have-same-hash`. A failure prints the
+// command that replays its cell: run the command on its Replay: line as
+// printed, including TANSTACK_DB_ORACLE_UNIT.
 function hashProp<Ts extends [unknown, ...Array<unknown>]>(arbitraries: {
   [K in keyof Ts]: Arbitrary<Ts[K]>
 }) {
@@ -70,7 +67,7 @@ function hashProp<Ts extends [unknown, ...Array<unknown>]>(arbitraries: {
   ): void => {
     describe(name, () => {
       oracleProperty<Ts, Array<unknown>>({
-        id: `ivm.hash-value`,
+        id: oracleCellId(`ivm.hash-value`, name),
         law: {
           statement: name,
           authority: `The existing deterministic fingerprint and equal-constructor laws documented above.`,

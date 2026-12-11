@@ -604,8 +604,8 @@ const states = [
   `mutable-fields`,
 ] as const
 
-// Each receiver has its own registered replay property. The names are written
-// out so the replay manifest can find them.
+// Each receiver has its own replay property, so a failure's printed replay
+// line names the receiver that failed.
 const typeProperties = {
   core: `persisted-options.types.core`,
   browser: `persisted-options.types.browser`,
