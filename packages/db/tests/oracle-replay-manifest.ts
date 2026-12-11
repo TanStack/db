@@ -1152,6 +1152,11 @@ const ownerGroups: ReadonlyArray<
     `angular`,
     `inject-input.injection-context inject-input.invalid-input`,
   ],
+  [
+    `react-db/tests/value-class-query-identity-oracle.test.tsx`,
+    `react`,
+    `value-class-query-identity`,
+  ],
   ...[
     [`react`, `react-db/tests/conformance-oracle.test.tsx`],
     [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
@@ -3156,6 +3161,7 @@ const enumeratedProperties = new Set([
 // Their old hand-written campaign titles no longer select the random replay.
 const nativeReactProperties = new Set([
   `react.client-window`,
+  `react.value-class-query-identity`,
   `react.window-render`,
   `react.window-retry-ownership`,
   `react.suspense-retry-history`,

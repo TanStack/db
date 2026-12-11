@@ -336,6 +336,7 @@ const staticOracleProperties = [
   `framework.svelte-DbClient.immutable-key-history`,
   `react.window-render`,
   `react.window-retry-ownership`,
+  `react.value-class-query-identity`,
   `preact.bound-options`,
   `preact.bound-schema-options`,
   `react.bound-schema-options.live`,
