@@ -1,6 +1,6 @@
 # PR CI
 
-The PR workflow runs seventeen test jobs independently. Each job builds its
+The PR workflow runs nineteen test jobs independently. Each job builds its
 selected packages and their workspace dependencies before running tests.
 Builds retain pnpm's dependency order; package tests run without that
 ordering. The DB jobs run one Vitest process with two workers. A package job

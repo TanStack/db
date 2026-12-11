@@ -4482,7 +4482,20 @@ Vitest config that includes the file, and it exits 0 only when that law ran in
 that file and passed. A rerun exits 0 only when a test that the pattern selects
 ran in that file and passed. A replay that selects nothing (a mistyped, renamed,
 or moved id, or a law under another config) exits nonzero with `never ran`.
-So TanStack DB keeps no list of its property ids and no replay manifest. An
+So TanStack DB keeps no list of its property ids and no replay manifest. A
+direct Vitest run with the same variables has no such guard: an unknown
+property makes every test stand aside, and Vitest exits 0 with all tests
+skipped. Use direct Vitest commands to run tests, never to replay.
+
+The command searches a test file's directory and its parents for config files,
+`vite.config.*` before `vitest.config.*` in one directory, and takes the first
+that includes the file. So a config that runs no tests claims none: the build
+configs of `query-db-collection` and `offline-transactions`, whose tests run
+under their `vitest.config.ts`, and the Playwright page servers
+`packages/db/vite.indexed-db.browser.config.ts` and
+`packages/browser-db-sqlite-persistence/vite.opfs.config.ts`, each set
+`test: { include: [] }`. A new Vite config that runs no tests does the same;
+without it, a printed command can run the file under the wrong config. An
 `oracleProperty` id is unique within its file; two files may share one. Use the
 failure's actual seed and path for a reproduction. Local IVM and offline
 properties have separate environment variables; inspect their test headers.
@@ -4509,8 +4522,10 @@ requested seed and shrink path:
 
 ```sh
 TANSTACK_DB_ORACLE_SEED=1659005 TANSTACK_DB_ORACLE_PATH=0 \
-TANSTACK_DB_ORACLE_PROPERTY=sqlite-persistence.expression-index \
-pnpm --filter @tanstack/node-db-sqlite-persistence test:oracles
+TANSTACK_DB_ORACLE_PROPERTY='sqlite-persistence.expression-index' \
+TANSTACK_DB_ORACLE_UNIT='random seed: generated' \
+pnpm exec oracle-replay packages/node-db-sqlite-persistence/tests/expression-index-oracle.test.ts \
+-t '^SQLite expression-index oracle(?: | > )sqlite-persistence\.expression-index(?: | > )random seed: generated$'
 ```
 
 Stress runs need an explicit file list, run budget, seed policy, runtime, exit
@@ -8757,8 +8772,9 @@ fixed/random campaign reaches all eight declared states in 101 histories
 (one example and 100 generated). Restoring relative slicing, the old size rule
 or the old leading-count start separately fails the corresponding observation.
 Each property `ivm.topk-negative-window-array`,
-`ivm.topk-negative-window-grouped` and `ivm.topk-negative-window-orderBy` has a
-guarded generated RED on the original code at seed 2316, path `1`, and a GREEN
+`ivm.topk-negative-window-grouped` and `ivm.topk-negative-window-orderBy` (now
+registered once per receiver as `ivm.topk-negative-window-orderBy.ordered` and
+`.grouped-ordered`) has a guarded generated RED on the original code at seed 2316, path `1`, and a GREEN
 on the repair. This closes the recorded negative-window defects within the
 declared grammar, D2 paths and graph-drain cuts. Exact original/reduced traces,
 declared reach, receiving cuts, calibrations and independent review outcomes

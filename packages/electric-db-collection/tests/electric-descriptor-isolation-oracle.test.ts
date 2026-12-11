@@ -452,7 +452,7 @@ oracleProperty({
 // TANSTACK_DB_ORACLE_UNIT='<reported random unit>'
 // TANSTACK_DB_ORACLE_PROPERTY=electric.persisted-tag-history
 // TANSTACK_DB_ORACLE_SEED=<seed> TANSTACK_DB_ORACLE_PATH=<path>
-// pnpm exec vitest run tests/electric-descriptor-isolation-oracle.test.ts
+// pnpm exec oracle-replay packages/electric-db-collection/tests/electric-descriptor-isolation-oracle.test.ts -t '<printed pattern>'
 oracleProperty({
   id: `electric.persisted-tag-history`,
   law: {
