@@ -631,12 +631,14 @@ async function runParentProjectionCell({
 }
 
 // Law: a child correlates with a parent only when both correlation values are
-// equal and non-null; a null value on either side matches no child.
+// equal and non-null; a null, undefined or absent value on either side matches
+// no child.
 function expectedCorrelatedIds(
-  parents: ControlledCollection<{ id: number; group: number | null }>,
+  parents: ControlledCollection<{ id: number; group?: number | null }>,
   children: ControlledCollection<{ id: number; parentGroup: number | null }>,
+  parentId = 1,
 ) {
-  const parentGroup = parents.collection.get(1)!.group
+  const parentGroup = parents.collection.get(parentId)!.group
   return children.collection.toArray
     .filter(
       (child) =>
@@ -649,33 +651,86 @@ function expectedCorrelatedIds(
 
 async function runCorrelationDomainCell({
   state,
+  boundary,
 }: CorrelationDomainCell): Promise<void> {
-  type ParentRow = { id: number; group: number | null }
+  type ParentRow = { id: number; group?: number | null }
   type ChildRow = { id: number; parentGroup: number | null }
-  const parents = createGrammarCollection<ParentRow>(
-    `correlation-${state}-parents`,
-    [{ id: 1, group: state === `null` ? null : 999 }],
-  )
-  const children = createGrammarCollection<ChildRow>(
-    `correlation-${state}-children`,
-    [
-      { id: 10, parentGroup: null },
-      { id: 20, parentGroup: 1 },
-    ],
-  )
+  const name = `correlation-${boundary}-${state}`
+  const parentInState = (): ParentRow =>
+    state === `absent`
+      ? { id: 1 }
+      : {
+          id: 1,
+          group:
+            state === `null` ? null : state === `undefined` ? undefined : 999,
+        }
+  // The matched sibling admits a child row while parent 1's route is in the
+  // selected state, so a recursive source crosses that row with both routes.
+  const parents = createGrammarCollection<ParentRow>(`${name}-parents`, [
+    parentInState(),
+    { id: 2, group: 1 },
+  ])
+  const children = createGrammarCollection<ChildRow>(`${name}-children`, [
+    { id: 10, parentGroup: null },
+    { id: 20, parentGroup: 1 },
+  ])
   const live = createLiveQueryCollection((q) =>
     q.from({ parent: parents.collection }).select(({ parent }) => {
-      const rows = q
-        .from({ child: children.collection })
-        .where(({ child }) => eq(child.parentGroup, parent.group))
-        .orderBy(({ child }) => child.id)
-        .select(({ child }) => ({ id: child.id }))
+      const direct = () =>
+        q
+          .from({ child: children.collection })
+          .where(({ child }) => eq(child.parentGroup, parent.group))
+          .orderBy(({ child }) => child.id)
+          .select(({ child }) => ({ id: child.id }))
+      // The QueryRef exposes every child; the enclosing correlation filter
+      // selects the parent's group after the source boundary.
+      const queryRef = () =>
+        q
+          .from({
+            ref: q
+              .from({ child: children.collection })
+              .select(({ child }) => ({
+                id: child.id,
+                parentGroup: child.parentGroup,
+              })),
+          })
+          .where(({ ref }) => eq(ref.parentGroup, parent.group))
+          .orderBy(({ ref }) => ref.id)
+          .select(({ ref }) => ({ id: ref.id }))
+      // One grouped row per child group, identified by that group's value.
+      const groupedQueryRef = () =>
+        q
+          .from({
+            grouped: q
+              .from({ child: children.collection })
+              .groupBy(({ child }) => child.parentGroup)
+              .select(({ child }) => ({
+                parentGroup: child.parentGroup,
+                count: count(child.id),
+              })),
+          })
+          .where(({ grouped }) => eq(grouped.parentGroup, parent.group))
+          .select(({ grouped }) => ({ id: grouped.parentGroup }))
+      const rows =
+        boundary === `direct`
+          ? direct()
+          : boundary === `query-ref`
+            ? queryRef()
+            : groupedQueryRef()
       return { id: parent.id, ...includeInEveryForm(rows) }
     }),
   )
 
-  const assertResult = () =>
-    expectEveryForm(live.get(1)!, ids, expectedCorrelatedIds(parents, children))
+  // A grouped source has one row per child group, named by its group value.
+  const expected = (parentId: number) => {
+    const childIds = expectedCorrelatedIds(parents, children, parentId)
+    if (boundary !== `grouped-query-ref`) return childIds
+    return childIds.length > 0 ? [parents.collection.get(parentId)!.group] : []
+  }
+  const assertResult = () => {
+    for (const parentId of [1, 2])
+      expectEveryForm(live.get(parentId)!, ids, expected(parentId))
+  }
 
   await runWithCleanup(live, [parents, children], async () => {
     await live.preload()
@@ -685,6 +740,11 @@ async function runCorrelationDomainCell({
     assertResult()
 
     children.write(`insert`, { id: 30, parentGroup: 1 })
+    assertResult()
+
+    // Returning to the selected state retires parent 1's matched route while
+    // the sibling keeps its own.
+    parents.write(`update`, parentInState())
     assertResult()
   })
 }
@@ -3434,6 +3494,7 @@ describe(`correlated include route-context transport grammar`, () => {
         `union-from overlapping source keys`,
         `union-all overlapping source keys`,
         `union-from-query-refs overlapping source keys`,
+        `grouped QueryRef undefined correlation`,
       ],
     },
     label: (name) =>
@@ -3448,6 +3509,15 @@ describe(`correlated include route-context transport grammar`, () => {
           plan.cell.keyDomain === `overlapping`
         )
           observe(`reach`, `${plan.cell.form} overlapping source keys`)
+        // A grouped QueryRef receives each parent route before grouping, so an
+        // undefined or absent parent field reaches grouping as a route whose
+        // correlation key is undefined.
+        if (
+          plan.cell.family === `correlation-domain` &&
+          plan.cell.boundary === `grouped-query-ref` &&
+          (plan.cell.state === `undefined` || plan.cell.state === `absent`)
+        )
+          observe(`reach`, `grouped QueryRef undefined correlation`)
       }),
     check: forwardAssertionJudgment,
   })

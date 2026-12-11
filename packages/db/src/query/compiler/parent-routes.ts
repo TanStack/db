@@ -18,6 +18,9 @@ export function opaqueParentRouteInput(
   parentContexts = false,
 ): KeyedStream {
   return input.pipe(
+    // A nullish correlation key matches no row under query equality. Its route
+    // still activates the parent's empty bucket, but it crosses no source row.
+    filter(([key]) => !parentContexts || key != null),
     map(([key, value, metadata]: [unknown, unknown, unknown?]) => [
       identity.exact(key),
       opaqueCompilerValue([key, value, metadata], identity, [

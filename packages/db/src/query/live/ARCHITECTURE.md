@@ -365,7 +365,8 @@ joined subquery, or union branch transports the same context.
 The executable oracle factors that product into valid compiler sub-grammars:
 
 - parent field projection by whole-row projection;
-- unmatched correlation values by null correlation values;
+- unmatched, null, undefined and absent correlation values by direct, `QueryRef`
+  and grouped `QueryRef` sources;
 - lexical scope, including nested outer and inner materialization forms;
 - grouping mode by aggregate-expression placement;
 - recursive source boundary by evaluation phase; and
@@ -893,8 +894,9 @@ Replay replaces acquisition leases sequentially: detach and release the old leas
 then acquire a fresh one only if the logical demand and replay are still current.
 A truncate wins over every earlier replay at once (maintainer decision,
 2026-12-09): a replay attempt that a newer truncate supersedes during its setup
-releases and acquires no further lease, and the newest replay performs each
-remaining handoff, so a released lease is next reacquired for its own demand.
+releases only the acquisition that its in-flight loader returns, and it hands
+off and acquires no further lease. The newest replay performs each remaining
+handoff, so a released lease is next reacquired for its own demand.
 A load throw leaves the logical demand detached; a later authoritative replay
 can reacquire it. Neither path restores an already released lease. A sole adapter
 resource may stop and restart in this gap; adapters must not tear down resources
@@ -1381,7 +1383,8 @@ that Collection's downstream default only; it does not change the source query's
 ordering semantics or provider hint admission.
 
 A direct unbounded query over one source preserves its stored-column order in
-the exact provider demand. Two such demands with different orders remain
+the exact provider demand, unless an order term uses a custom string comparator,
+which omits the order as stated above. Two such demands with different orders remain
 distinct. The ordered loader owns prefix bounds because the query's other
 operators can remove a provider's leading rows before the public window is
 selected.

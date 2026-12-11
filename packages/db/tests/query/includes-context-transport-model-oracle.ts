@@ -41,8 +41,13 @@ export const routeContextGrammar = {
   parentProjection: {
     shapes: [`field`, `whole-row`] as const,
   },
+  // SQL equality never matches a nullish operand, whichever nullish form the
+  // parent field takes. Recursive sources receive parent routes before the
+  // correlation filter, so each state also crosses QueryRef and grouped
+  // QueryRef sources.
   correlationDomain: {
-    states: [`unmatched`, `null`] as const,
+    states: [`unmatched`, `null`, `undefined`, `absent`] as const,
+    boundaries: [`direct`, `query-ref`, `grouped-query-ref`] as const,
   },
   lexicalScope: {
     scopes: [`immediate-parent`, `lexical-ancestor`] as const,
@@ -108,6 +113,7 @@ export type ParentProjectionCell = {
 export type CorrelationDomainCell = {
   family: `correlation-domain`
   state: (typeof routeContextGrammar.correlationDomain.states)[number]
+  boundary: (typeof routeContextGrammar.correlationDomain.boundaries)[number]
 }
 
 export type LexicalScopeCell = {
@@ -181,11 +187,14 @@ export const grammarCells: Array<GrammarCell> = [
       shape,
     }),
   ),
-  ...routeContextGrammar.correlationDomain.states.map(
-    (state): CorrelationDomainCell => ({
-      family: `correlation-domain`,
-      state,
-    }),
+  ...routeContextGrammar.correlationDomain.boundaries.flatMap((boundary) =>
+    routeContextGrammar.correlationDomain.states.map(
+      (state): CorrelationDomainCell => ({
+        family: `correlation-domain`,
+        state,
+        boundary,
+      }),
+    ),
   ),
   ...routeContextGrammar.lexicalScope.scopes.map((scope): LexicalScopeCell => ({
     family: `lexical-scope`,
@@ -264,7 +273,9 @@ export function grammarCellName(cell: GrammarCell): string {
     case `parent-projection`:
       return `${cell.family} / ${cell.shape}`
     case `correlation-domain`:
-      return `${cell.family} / ${cell.state}`
+      return cell.boundary === `direct`
+        ? `${cell.family} / ${cell.state}`
+        : `${cell.family} / ${cell.boundary} / ${cell.state}`
     case `lexical-scope`:
       return `${cell.family} / ${cell.scope}`
     case `aggregation`:
