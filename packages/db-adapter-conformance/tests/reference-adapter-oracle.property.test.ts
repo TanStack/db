@@ -103,6 +103,8 @@ describe(`eager live-source oracle campaigns`, () => {
       [`drops-nulls`, `FID-1 (values)`],
       [`loses-negative-zero`, `FID-1 (values)`],
       [`typed-booleans-as-numbers`, `FID-1 (values)`],
+      [`unreadable-getter`, `ROW-READ (rows)`],
+      [`unreadable-proxy`, `ROW-READ (rows)`],
       [`commits-malformed-prefix`, `PUB-4 (rows)`],
       [`ignores-malformed`, `PUB-4 (status)`],
       [`relabels-inserts`, `PUB-2 (change events)`],

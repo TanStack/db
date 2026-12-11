@@ -114,6 +114,10 @@ export type ReferenceMutant =
   | `loses-negative-zero`
   /** FID-1: a live change stores a typed boolean field as a number. */
   | `typed-booleans-as-numbers`
+  /** ROW-READ: a loaded row holds a nested object whose getter throws. */
+  | `unreadable-getter`
+  /** ROW-READ: a loaded row holds a revoked Proxy. */
+  | `unreadable-proxy`
   /** PUB-4: a rejected delivery commits the rows written before the failure. */
   | `commits-malformed-prefix`
   /** PUB-4: a duplicate key is skipped and the delivery applies. */
@@ -220,6 +224,25 @@ function storedRow(
   mutant: ReferenceMutant | undefined,
 ): ConformanceRow {
   const { value } = row
+  // Each unreadable mutant keeps every field the other laws read, so only
+  // the read walk can see it. The unreadable part is nested: core reads a
+  // row's top-level fields itself, so a top-level getter that throws comes
+  // out of the adapter's own write or commit before any checkpoint.
+  if (mutant === `unreadable-getter` && path === `load`) {
+    return {
+      ...row,
+      meta: {
+        get detail(): string {
+          throw new Error(`row ${row.id} is gone`)
+        },
+      },
+    } as ConformanceRow
+  }
+  if (mutant === `unreadable-proxy` && path === `load`) {
+    const { proxy, revoke } = Proxy.revocable({}, {})
+    revoke()
+    return { ...row, meta: proxy } as ConformanceRow
+  }
   if (
     mutant === `dates-as-strings` &&
     path === `change` &&
