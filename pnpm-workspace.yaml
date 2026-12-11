@@ -28,6 +28,10 @@ overrides:
   '@fast-check/vitest>fast-check': '^4.11.0'
   # Chokidar 4.0.2 and 4.0.3 fail the trust policy; 4.0.1 satisfies v4 consumers.
   'chokidar@^4.0.0': '4.0.1'
+  # typescript-eslint 8.75 reports type assertions that change inference as
+  # unnecessary, and its fixes break typechecks. @tanstack/eslint-config stays
+  # on 0.3.4 to keep the assertion policy (#2374), so its rules stay on 8.47.
+  '@tanstack/eslint-config>typescript-eslint': '8.47.0'
   # UUID 13.0.2 includes the security fix and retains trusted publishing evidence.
   'trailbase>uuid': '13.0.2'
   metro: '0.82.5'
