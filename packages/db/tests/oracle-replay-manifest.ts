@@ -2154,6 +2154,11 @@ const ownerGroups: ReadonlyArray<
     `broadcast-channel-leader`,
   ],
   [
+    `offline-transactions/tests/web-locks-failover-oracle.property.test.ts`,
+    `offline`,
+    `web-locks-failover`,
+  ],
+  [
     `offline-transactions/tests/transaction-serializer-oracle.property.test.ts`,
     `offline`,
     `serializer.mutation-wire serializer.date-marker serializer.version-two`,

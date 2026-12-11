@@ -4352,6 +4352,12 @@ The post-merge review added three missing domains to existing owners:
   one tab against a timeline model, including a listener that releases, or
   releases and requests again, when told its tab leads. It does not cover peer
   tabs or a real BroadcastChannel.
+- [Web Locks failover](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/web-locks-failover-oracle.property.test.ts)
+  checks three executors over one storage and one Web Locks lock: after the
+  leader is disposed, the first live waiter leads, reports the gain once and
+  sends the stored outbox in creation order, also when its `onLeadershipChange`
+  throws, and a disposed waiter never leads. Providers answer or never settle.
+  It does not cover real browser contexts.
 - [Leadership replay](https://github.com/TanStack/db/blob/main/packages/offline-transactions/tests/leadership-replay-oracle.property.test.ts)
   holds real storage-read delivery across successful and permanently rejected
   durable removals, with bounded scans, concurrent loads, and unfinished peers.

@@ -568,6 +568,7 @@ const staticOracleProperties = [
   `offline.leadership.storage-failure`,
   `offline.web-locks-leader`,
   `offline.broadcast-channel-leader`,
+  `offline.web-locks-failover`,
   `offline.serializer.mutation-wire`,
   `offline.serializer.date-marker`,
   `offline.serializer.version-two`,
