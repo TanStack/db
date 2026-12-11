@@ -1,12 +1,13 @@
-import { beforeAll, describe, expect, test } from 'vitest'
+import { describe, expect, test } from 'vitest'
+import { unaryOperator } from '../../src/unary-operator.js'
 import { D2 } from '../../src/d2.js'
 import { MultiSet } from '../../src/multiset.js'
 import {
+  GroupedTopKWithFractionalIndexOperator,
+  TopKWithFractionalIndexOperator,
   orderByWithFractionalIndex,
   output,
 } from '../../src/operators/index.js'
-import { orderByWithFractionalIndexBTree } from '../../src/operators/orderByBTree.js'
-import { loadBTree } from '../../src/operators/topKWithFractionalIndexBTree.js'
 import { MessageTracker, compareFractionalIndex } from '../test-utils.js'
 import type { KeyValue } from '../../src/types.js'
 
@@ -20,15 +21,9 @@ const stripFractionalIndexWithoutMultiplicity = (
   r: [string, [{ id: number; value: string }, string]],
 ) => [r[0], r[1][0]]
 
-beforeAll(async () => {
-  await loadBTree()
-})
-
 describe(`Operators`, () => {
-  describe.each([
-    [`with array`, { orderBy: orderByWithFractionalIndex }],
-    [`with B+ tree`, { orderBy: orderByWithFractionalIndexBTree }],
-  ])(`OrderByWithFractionalIndex operator %s`, (_, { orderBy }) => {
+  describe(`OrderByWithFractionalIndex operator`, () => {
+    const orderBy = orderByWithFractionalIndex
     test(`initial results with default comparator`, () => {
       const graph = new D2()
       const input = graph.newInput<
@@ -371,7 +366,7 @@ describe(`Operators`, () => {
       const initialResult = tracker.getResult(compareFractionalIndex)
       // Should have the top 3 items by value
       expect(initialResult.sortedResults.length).toBe(3)
-      expect(initialResult.messageCount).toBeLessThanOrEqual(4) // Should be efficient
+      expect(initialResult.deltaCount).toBeLessThanOrEqual(4) // Should be efficient
 
       expect(
         initialResult.sortedResults.map(
@@ -395,10 +390,10 @@ describe(`Operators`, () => {
 
       const updateResult = tracker.getResult(compareFractionalIndex)
 
-      // The incremental messages should tell us that key1 is no longer in the top K
+      // The incremental weighted deltas should tell us that key1 is no longer in the top K
       // and that key4 entered the top K
-      expect(updateResult.messages.length).toBe(2)
-      const sortedKeysAndMultiplicities = updateResult.messages
+      expect(updateResult.weightedDeltas.length).toBe(2)
+      const sortedKeysAndMultiplicities = updateResult.weightedDeltas
         .map(([[key, _v], multiplicity]) => [key, multiplicity])
         .sort((a, b) => (a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0))
       expect(sortedKeysAndMultiplicities).toEqual([
@@ -453,7 +448,7 @@ describe(`Operators`, () => {
         [`key3`, { id: 3, value: `b` }],
         [`key2`, { id: 2, value: `c` }],
       ])
-      expect(initialResult.messageCount).toBeLessThanOrEqual(4) // Should be efficient
+      expect(initialResult.deltaCount).toBeLessThanOrEqual(4) // Should be efficient
 
       tracker.reset()
 
@@ -468,13 +463,13 @@ describe(`Operators`, () => {
 
       const updateResult = tracker.getResult(compareFractionalIndex)
       // Should have efficient incremental update
-      expect(updateResult.messageCount).toBeLessThanOrEqual(6) // Should be incremental (modify operation)
-      expect(updateResult.messageCount).toBeGreaterThan(0) // Should have changes
+      expect(updateResult.deltaCount).toBeLessThanOrEqual(6) // Should be incremental (modify operation)
+      expect(updateResult.deltaCount).toBeGreaterThan(0) // Should have changes
 
-      // The incremental messages should tell us that key2 is no longer in the top K
+      // The incremental weighted deltas should tell us that key2 is no longer in the top K
       // and that key4 entered the top K
-      expect(updateResult.messages.length).toBe(2)
-      const sortedKeysAndMultiplicities = updateResult.messages
+      expect(updateResult.weightedDeltas.length).toBe(2)
+      const sortedKeysAndMultiplicities = updateResult.weightedDeltas
         .map(([[key, _v], multiplicity]) => [key, multiplicity])
         .sort((a, b) => (a[0]! < b[0]! ? -1 : a[0]! > b[0]! ? 1 : 0))
       expect(sortedKeysAndMultiplicities).toEqual([
@@ -484,7 +479,7 @@ describe(`Operators`, () => {
     })
   })
 
-  describe(`OrderByWithFractionalIndex operator with array`, () => {
+  describe(`OrderByWithFractionalIndex window moves`, () => {
     test(`should support moving orderBy window past current window using setWindowFn callback`, () => {
       const graph = new D2()
       const input = graph.newInput<
@@ -501,7 +496,7 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        | ((options: { offset?: number; limit?: number }) => void)
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
         | undefined
 
       input.pipe(
@@ -535,7 +530,7 @@ describe(`Operators`, () => {
       // Initial result should have first 3 elements (a, b, c)
       const initialResult = tracker.getResult(compareFractionalIndex)
       expect(initialResult.sortedResults.length).toBe(3)
-      expect(initialResult.messageCount).toBeLessThanOrEqual(6)
+      expect(initialResult.deltaCount).toBeLessThanOrEqual(6)
 
       // Verify initial order
       const initialSortedValues = initialResult.sortedResults.map(
@@ -575,7 +570,7 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        | ((options: { offset?: number; limit?: number }) => void)
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
         | undefined
 
       input.pipe(
@@ -609,7 +604,7 @@ describe(`Operators`, () => {
       // Initial result should have elements d, e, f
       const initialResult = tracker.getResult(compareFractionalIndex)
       expect(initialResult.sortedResults.length).toBe(3)
-      expect(initialResult.messageCount).toBeLessThanOrEqual(6)
+      expect(initialResult.deltaCount).toBeLessThanOrEqual(6)
 
       // Verify initial order
       const initialSortedValues = initialResult.sortedResults.map(
@@ -649,7 +644,7 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        | ((options: { offset?: number; limit?: number }) => void)
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
         | null = null
 
       input.pipe(
@@ -738,7 +733,7 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        | ((options: { offset?: number; limit?: number }) => void)
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
         | null = null
 
       input.pipe(
@@ -817,7 +812,7 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        | ((options: { offset?: number; limit?: number }) => void)
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
         | null = null
 
       input.pipe(
@@ -876,8 +871,8 @@ describe(`Operators`, () => {
       )
       expect(moveSortedValues2).toEqual([]) // No elements available at offset 5
 
-      // Move to a negative offset and limit (should show no elements)
-      windowFn!({ offset: -5, limit: 2 })
+      // A rejected negative offset keeps the prior empty window.
+      expect(() => windowFn!({ offset: -5, limit: 2 })).toThrow(RangeError)
       graph.run()
 
       const moveResult3 = tracker.getResult(compareFractionalIndex)
@@ -929,3 +924,88 @@ function sortByKeyAndIndex(results: Array<any>) {
       },
     )
 }
+
+test(`captures supported inherited ordering options without reading unrelated getters`, () => {
+  const graph = new D2()
+  const input = graph.newInput<[number, number]>()
+  const values: Array<number> = []
+  const options = Object.create({ limit: 1 }) as { limit: number }
+  Object.defineProperty(options, `unrelated`, {
+    enumerable: true,
+    get() {
+      throw new Error(`unrelated option read`)
+    },
+  })
+  const order = orderByWithFractionalIndex<[number, number], number>(
+    (value) => value,
+    options,
+  )
+  // Stable authored values leave the option capture phase free.
+  input.pipe(
+    order,
+    output((message) => {
+      for (const [[, [value]]] of message.getInner()) values.push(value)
+    }),
+  )
+  graph.finalize()
+  input.sendData(
+    new MultiSet([
+      [[1, 2], 1],
+      [[2, 1], 1],
+    ]),
+  )
+  graph.run()
+  expect(values).toEqual([1])
+})
+
+test(`dispatches consolidated input through a subclass's processElement override`, () => {
+  const graph = new D2()
+  const input = graph.newInput<[number, number]>()
+  const weights: Array<number> = []
+  class ObservedTopK extends TopKWithFractionalIndexOperator<number, number> {
+    override processElement(
+      ...args: Parameters<
+        TopKWithFractionalIndexOperator<number, number>['processElement']
+      >
+    ): void {
+      weights.push(args[2])
+      super.processElement(...args)
+    }
+  }
+  input.pipe(unaryOperator(ObservedTopK, (a: number, b: number) => a - b, {}))
+  graph.finalize()
+  input.sendData(
+    new MultiSet([
+      [[1, 2], 1],
+      [[1, 2], 1],
+    ]),
+  )
+  graph.run()
+  expect(weights).toEqual([2])
+})
+
+test(`keeps the ungrouped processElement hook out of grouped execution`, () => {
+  const graph = new D2()
+  const input = graph.newInput<[number, number]>()
+  const values: Array<number> = []
+  class GroupedTopK extends GroupedTopKWithFractionalIndexOperator<
+    number,
+    number
+  > {
+    processElement() {
+      throw new Error(`grouped operator dispatched the ungrouped hook`)
+    }
+  }
+  input.pipe(
+    unaryOperator(GroupedTopK, (a: number, b: number) => a - b, {
+      groupKeyFn: () => 0,
+    }),
+    output((message) => {
+      for (const [[, [value]]] of message.getInner()) values.push(value)
+    }),
+  )
+  graph.finalize()
+  input.sendData(new MultiSet([[[1, 2], 1]]))
+  graph.run()
+  expect(values).toEqual([2])
+})

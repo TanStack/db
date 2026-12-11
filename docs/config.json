@@ -27,12 +27,28 @@
       "label": "Guides",
       "children": [
         {
+          "label": "Migrate to the 1.0 RC",
+          "to": "guides/migrate-to-1-0-rc"
+        },
+        {
           "label": "Live Queries",
           "to": "guides/live-queries"
         },
         {
+          "label": "SSR and Hydration",
+          "to": "guides/ssr"
+        },
+        {
           "label": "Mutations",
           "to": "guides/mutations"
+        },
+        {
+          "label": "SQLite Persistence",
+          "to": "guides/sqlite-persistence"
+        },
+        {
+          "label": "Offline Transactions",
+          "to": "guides/offline-transactions"
         },
         {
           "label": "Schemas",
@@ -41,6 +57,10 @@
         {
           "label": "Error Handling",
           "to": "guides/error-handling"
+        },
+        {
+          "label": "Error Codes",
+          "to": "errors"
         },
         {
           "label": "Creating Collection Options Creators",
@@ -56,20 +76,40 @@
           "to": "collections/query-collection"
         },
         {
+          "label": "Neon Realtime Collection",
+          "to": "collections/neon-realtime-collection"
+        },
+        {
           "label": "Electric Collection",
           "to": "collections/electric-collection"
+        },
+        {
+          "label": "Convex Collection",
+          "to": "collections/convex-collection"
         },
         {
           "label": "TrailBase Collection",
           "to": "collections/trailbase-collection"
         },
         {
+          "label": "Supabase Collection",
+          "to": "collections/supabase-collection"
+        },
+        {
           "label": "RxDB Collection",
           "to": "collections/rxdb-collection"
         },
         {
-          "label": "PowerSync Collection",
+          "label": "PowerSync SQLite Collection",
           "to": "collections/powersync-collection"
+        },
+        {
+          "label": "PowerSync In-Memory Collection",
+          "to": "collections/powersync-direct-collection"
+        },
+        {
+          "label": "IndexedDB Collection",
+          "to": "collections/indexed-db-collection"
         },
         {
           "label": "LocalStorage Collection",
@@ -87,6 +127,10 @@
         {
           "label": "React",
           "to": "framework/react/overview"
+        },
+        {
+          "label": "Preact",
+          "to": "framework/preact/overview"
         },
         {
           "label": "Vue",
@@ -171,12 +215,32 @@
           "to": "reference/rxdb-db-collection/functions/rxdbCollectionOptions"
         },
         {
-          "label": "PowerSync Collection",
+          "label": "PowerSync SQLite Collection",
           "to": "reference/powersync-db-collection/index"
         },
         {
           "label": "powerSyncCollectionOptions",
           "to": "reference/powersync-db-collection/functions/powerSyncCollectionOptions"
+        },
+        {
+          "label": "createIndexedDB",
+          "to": "reference/functions/createIndexedDB"
+        },
+        {
+          "label": "indexedDBCollectionOptions",
+          "to": "reference/functions/indexedDBCollectionOptions"
+        },
+        {
+          "label": "Supabase DB Collection",
+          "to": "reference/supabase-db-collection/index"
+        },
+        {
+          "label": "supabaseCollectionOptions",
+          "to": "reference/supabase-db-collection/functions/supabaseCollectionOptions"
+        },
+        {
+          "label": "experimental_queryOnce",
+          "to": "reference/supabase-db-collection/functions/experimental_queryOnce"
         }
       ],
       "frameworks": [
@@ -190,6 +254,23 @@
             {
               "label": "useLiveQuery",
               "to": "framework/react/reference/functions/useLiveQuery"
+            }
+          ]
+        },
+        {
+          "label": "preact",
+          "children": [
+            {
+              "label": "Preact Hooks",
+              "to": "framework/preact/reference/index"
+            },
+            {
+              "label": "useLiveQuery",
+              "to": "framework/preact/reference/functions/useLiveQuery"
+            },
+            {
+              "label": "useLiveInfiniteQuery",
+              "to": "framework/preact/reference/functions/useLiveInfiniteQuery"
             }
           ]
         },

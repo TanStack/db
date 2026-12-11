@@ -1,0 +1,67 @@
+{
+  "name": "@tanstack/react-router-with-db",
+  "version": "1.0.0-rc.1",
+  "description": "TanStack Router SSR integration for TanStack DB",
+  "author": "Kyle Mathews",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TanStack/db.git",
+    "directory": "packages/react-router-with-db"
+  },
+  "homepage": "https://tanstack.com/db",
+  "keywords": [
+    "database",
+    "react",
+    "router",
+    "ssr",
+    "streaming",
+    "tanstack"
+  ],
+  "scripts": {
+    "build": "vite build",
+    "build:minified": "vite build --minify",
+    "test:build": "node ../../scripts/check-built-package.mjs",
+    "dev": "vite build --watch",
+    "lint": "eslint . --fix",
+    "test": "vitest --run"
+  },
+  "type": "module",
+  "main": "dist/cjs/index.cjs",
+  "module": "dist/esm/index.js",
+  "types": "dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.cts",
+        "default": "./dist/cjs/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "src"
+  ],
+  "peerDependencies": {
+    "@tanstack/react-db": ">=1.0.0-rc.1",
+    "@tanstack/react-router": ">=1.43.2",
+    "@tanstack/router-core": ">=1.127.0",
+    "react": ">=18.0.0",
+    "react-dom": ">=18.0.0"
+  },
+  "devDependencies": {
+    "@tanstack/react-db": "workspace:*",
+    "@tanstack/react-router": "^1.171.0",
+    "@tanstack/router-core": "^1.172.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "@vitest/coverage-istanbul": "^5.1.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}

@@ -5,29 +5,45 @@ import {
   createResource,
   createSignal,
   onCleanup,
+  untrack,
 } from 'solid-js'
 import { ReactiveMap } from '@solid-primitives/map'
 import {
-  BaseQueryBuilder,
-  CollectionImpl,
-  createLiveQueryCollection,
+  createLiveQueryObserver,
+  getLiveQueryStatusFlags,
+  getPublicCollection,
+  isCollection,
+  isSingleResultCollection,
+  prepareLiveQueryValue,
+  resolveLiveQueryValue,
+  toBoundaryError,
 } from '@tanstack/db'
 import { createStore, reconcile } from 'solid-js/store'
+import { createRowStore, createStoreReadView } from './store-materialization'
 import type { Accessor } from 'solid-js'
 import type {
   ChangeMessage,
   Collection,
-  CollectionConfigSingleRowOption,
   CollectionStatus,
   Context,
   GetResult,
+  HealthNode,
   InferResultType,
   InitialQueryBuilder,
-  LiveQueryCollectionConfig,
+  LiveQueryHookConfig,
+  LiveQueryObserver,
+  LiveQueryStatusFlags,
   NonSingleResult,
   QueryBuilder,
   SingleResult,
 } from '@tanstack/db'
+
+const DEFAULT_GC_TIME_MS = 1
+
+type InferConditionalResultType<TContext extends Context> =
+  TContext extends SingleResult
+    ? InferResultType<TContext> | []
+    : InferResultType<TContext>
 
 /**
  * Create a live query using a query function
@@ -73,7 +89,7 @@ import type {
  *     <Match when={todosQuery.isLoading}>
  *       <div>Loading...</div>
  *     </Match>
- *     <Match when={todosQuery.isError}>
+ *     <Match when={todosQuery.isLoadingError}>
  *       <div>Error: {todosQuery.status}</div>
  *     </Match>
  *     <Match when={todosQuery.isReady}>
@@ -98,45 +114,26 @@ import type {
  *   </Suspense>
  * )
  */
+
 // Overload 1: Accept query function that always returns QueryBuilder
 export function useLiveQuery<TContext extends Context>(
   queryFn: (q: InitialQueryBuilder) => QueryBuilder<TContext>,
 ): Accessor<InferResultType<TContext>> & {
-  /**
-   * @deprecated use function result instead
-   * query.data -> query()
-   */
-  data: InferResultType<TContext>
   state: ReactiveMap<string | number, GetResult<TContext>>
   collection: Collection<GetResult<TContext>, string | number, {}>
   status: CollectionStatus
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
-}
+} & LiveQueryStatusFlags
 
 // Overload 1b: Accept query function that can return undefined/null
 export function useLiveQuery<TContext extends Context>(
   queryFn: (
     q: InitialQueryBuilder,
   ) => QueryBuilder<TContext> | undefined | null,
-): Accessor<InferResultType<TContext>> & {
-  /**
-   * @deprecated use function result instead
-   * query.data -> query()
-   */
-  data: InferResultType<TContext>
+): Accessor<InferConditionalResultType<TContext>> & {
   state: ReactiveMap<string | number, GetResult<TContext>>
   collection: Collection<GetResult<TContext>, string | number, {}> | null
   status: CollectionStatus | `disabled`
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
-}
+} & LiveQueryStatusFlags
 
 /**
  * Create a live query using configuration object
@@ -169,7 +166,7 @@ export function useLiveQuery<TContext extends Context>(
  *     <Match when={itemsQuery.isLoading}>
  *       <div>Loading...</div>
  *     </Match>
- *     <Match when={itemsQuery.isError}>
+ *     <Match when={itemsQuery.isLoadingError}>
  *       <div>Something went wrong</div>
  *     </Match>
  *     <Match when={!itemsQuery.isReady}>
@@ -180,22 +177,12 @@ export function useLiveQuery<TContext extends Context>(
  */
 // Overload 2: Accept config object
 export function useLiveQuery<TContext extends Context>(
-  config: Accessor<LiveQueryCollectionConfig<TContext>>,
+  config: Accessor<LiveQueryHookConfig<TContext>>,
 ): Accessor<InferResultType<TContext>> & {
-  /**
-   * @deprecated use function result instead
-   * query.data -> query()
-   */
-  data: InferResultType<TContext>
   state: ReactiveMap<string | number, GetResult<TContext>>
   collection: Collection<GetResult<TContext>, string | number, {}>
   status: CollectionStatus
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
-}
+} & LiveQueryStatusFlags
 
 /**
  * Subscribe to an existing live query collection
@@ -226,7 +213,7 @@ export function useLiveQuery<TContext extends Context>(
  *    <Match when={sharedQuery.isLoading}>
  *      <div>Loading...</div>
  *    </Match>
- *    <Match when={sharedQuery.isError}>
+ *    <Match when={sharedQuery.isLoadingError}>
  *      <div>Error loading data</div>
  *    </Match>
  *  </Switch>
@@ -242,20 +229,10 @@ export function useLiveQuery<
     Collection<TResult, TKey, TUtils> & NonSingleResult
   >,
 ): Accessor<Array<TResult>> & {
-  /**
-   * @deprecated use function result instead
-   * query.data -> query()
-   */
-  data: Array<TResult>
   state: ReactiveMap<TKey, TResult>
   collection: Collection<TResult, TKey, TUtils>
   status: CollectionStatus
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
-}
+} & LiveQueryStatusFlags
 
 // Overload 3b: Accept pre-created live query collection with singleResult: true
 export function useLiveQuery<
@@ -267,58 +244,38 @@ export function useLiveQuery<
     Collection<TResult, TKey, TUtils> & SingleResult
   >,
 ): Accessor<TResult | undefined> & {
-  /**
-   * @deprecated use function result instead
-   * query.data -> query()
-   */
-  data: TResult | undefined
   state: ReactiveMap<TKey, TResult>
   collection: Collection<TResult, TKey, TUtils> & SingleResult
   status: CollectionStatus
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
-}
+} & LiveQueryStatusFlags
 
 // Implementation - use function overloads to infer the actual collection type
 export function useLiveQuery(
   configOrQueryOrCollection: (queryFn?: any) => any,
 ) {
+  let previousCollection: ReturnType<typeof resolveLiveQueryValue> = null
+  const resolveNext = (value: unknown) =>
+    (previousCollection = resolveLiveQueryValue(value, {
+      gcTime: DEFAULT_GC_TIME_MS,
+      previousCollection,
+      windowOwner: resolveNext,
+    }))
   const collection = createMemo(
     () => {
-      if (configOrQueryOrCollection.length === 1) {
-        // This is a query function - check if it returns null/undefined
-        const queryBuilder = new BaseQueryBuilder() as InitialQueryBuilder
-        const result = configOrQueryOrCollection(queryBuilder)
-
-        if (result === undefined || result === null) {
-          // Disabled query - return null
-          return null
+      const value =
+        configOrQueryOrCollection.length === 1
+          ? configOrQueryOrCollection
+          : configOrQueryOrCollection()
+      // Query-input reads define binding dependencies. Compilation can drain
+      // source rows synchronously; those reads belong to the result instead.
+      const prepared = prepareLiveQueryValue(value, undefined)
+      return untrack(() => {
+        if (isCollection(prepared)) {
+          prepared.startSyncImmediate()
+          previousCollection = null
+          return prepared as Collection
         }
-
-        return createLiveQueryCollection({
-          query: configOrQueryOrCollection,
-          startSync: true,
-        })
-      }
-
-      const innerCollection = configOrQueryOrCollection()
-
-      if (innerCollection === undefined || innerCollection === null) {
-        // Disabled query - return null
-        return null
-      }
-
-      if (innerCollection instanceof CollectionImpl) {
-        innerCollection.startSyncImmediate()
-        return innerCollection as Collection
-      }
-
-      return createLiveQueryCollection({
-        ...innerCollection,
-        startSync: true,
+        return resolveNext(prepared)
       })
     },
     undefined,
@@ -328,10 +285,19 @@ export function useLiveQuery(
   // Reactive state that gets updated granularly through change events
   const state = new ReactiveMap<string | number, any>()
 
-  // Reactive data array that maintains sorted order
+  // Keep the live Collection's result keys private while preserving one stable
+  // Solid store per logical row. A row's public $key can belong to an upstream
+  // Collection and is therefore not necessarily unique in this result.
+  const rowsByKey = new Map<
+    string | number,
+    { value: any; update: (value: any) => void }
+  >()
+  let rowsCollection: Collection<any, any, any> | undefined
   const [data, setData] = createStore<Array<any>>([], {
     name: `TanstackDBData`,
   })
+
+  const readData = createStoreReadView(data)
 
   // Track collection status reactively
   const [status, setStatus] = createSignal(
@@ -340,37 +306,127 @@ export function useLiveQuery(
       name: `TanstackDBStatus`,
     },
   )
+  const [health, setHealth] = createSignal<HealthNode | undefined>(undefined)
+  const syncStatus = (view: {
+    status: CollectionStatus | `disabled`
+    health: HealthNode | undefined
+  }) => {
+    setStatus(view.status)
+    setHealth(view.health)
+  }
+  const syncState = (entries: Iterable<[string | number, any]>) => {
+    state.clear()
+    for (const [key, value] of entries) state.set(key, value)
+  }
+  // Every status flag comes from the shared rule; a disabled query is ready.
+  const flags = createMemo(() =>
+    getLiveQueryStatusFlags(status() as CollectionStatus, health()),
+  )
 
   // Helper to sync data array from collection in correct order
   const syncDataFromCollection = (
     currentCollection: Collection<any, any, any>,
   ) => {
-    setData((prev) =>
-      reconcile(Array.from(currentCollection.values()))(prev).filter(Boolean),
-    )
+    const nextRows: Array<any> = []
+    const retainedKeys = new Set<string | number>()
+
+    for (const [key, value] of currentCollection.entries()) {
+      retainedKeys.add(key)
+
+      const existing = rowsByKey.get(key)
+      if (existing) {
+        existing.update(value)
+        nextRows.push(existing.value)
+      } else {
+        const row = createRowStore(value)
+        rowsByKey.set(key, row)
+        nextRows.push(row.value)
+      }
+    }
+
+    for (const key of rowsByKey.keys()) {
+      if (!retainedKeys.has(key)) rowsByKey.delete(key)
+    }
+
+    setData((previous) => reconcile(nextRows, { key: null })(previous))
   }
+
+  // Generation guard for the resource's async continuations: Solid discards a
+  // superseded fetch's *return value*, but the writes below are side effects
+  // into hook-scoped state and would still run — resurrecting rows/status from
+  // a collection that has already been replaced.
+  let resourceGeneration = 0
+  let localWait:
+    | {
+        observer: LiveQueryObserver<any, any>
+        collection: Collection<any, any, any>
+        ready: boolean
+      }
+    | undefined
+  let subscribedCollection: Collection<any, any, any> | undefined
+  const releaseLocalWait = () => {
+    localWait?.observer.dispose()
+    localWait = undefined
+  }
+  onCleanup(() => {
+    resourceGeneration++
+    releaseLocalWait()
+  })
 
   const [getDataResource] = createResource(
     () => ({ currentCollection: collection() }),
     async ({ currentCollection }) => {
+      const generation = ++resourceGeneration
+      releaseLocalWait()
       if (!currentCollection) {
         return []
       }
-      setStatus(currentCollection.status)
+      syncStatus(currentCollection)
       try {
-        await currentCollection.toArrayWhenReady()
+        const observer = createLiveQueryObserver(currentCollection)
+        localWait = {
+          observer,
+          collection: currentCollection,
+          ready: false,
+        }
+        try {
+          await observer.preload()
+        } catch (error) {
+          if (generation === resourceGeneration) releaseLocalWait()
+          throw error
+        }
+        if (generation !== resourceGeneration) return data
+        localWait.ready = true
+        // `preload` waits for readiness but does not itself
+        // retain the Collection after it settles. Hold one observer
+        // subscription across Solid's ready-before-commit Suspense gap.
+        observer.subscribe(() => {})
+        // Solid disposes a provisional effect only after the resource settles
+        // and Suspense re-evaluates the branch. Check on the next turn: a real
+        // commit still owns the Collection, while a suspended branch keeps the
+        // preload observer until its later commit or root cleanup.
+        setTimeout(() => {
+          if (
+            localWait?.observer === observer &&
+            subscribedCollection === currentCollection
+          ) {
+            releaseLocalWait()
+          }
+        }, 0)
       } catch (error) {
-        setStatus(`error`)
-        throw error
+        if (generation !== resourceGeneration) return data
+        // A crashed Collection also rejects preload; keep its crash visible.
+        setStatus(currentCollection.status === `crashed` ? `crashed` : `error`)
+        throw toBoundaryError(error)
+      }
+      if (generation !== resourceGeneration) {
+        return data
       }
       // Initialize state with current collection data
       batch(() => {
-        state.clear()
-        for (const [key, value] of currentCollection.entries()) {
-          state.set(key, value)
-        }
+        syncState(currentCollection.entries())
         syncDataFromCollection(currentCollection)
-        setStatus(currentCollection.status)
+        syncStatus(currentCollection)
       })
       return data
     },
@@ -385,14 +441,30 @@ export function useLiveQuery(
     const currentCollection = collection()
     if (!currentCollection) {
       setStatus(`disabled` as const)
+      setHealth(undefined)
       state.clear()
+      rowsByKey.clear()
+      rowsCollection = undefined
       setData([])
       return
     }
-    const subscription = currentCollection.subscribeChanges(
-      (changes: Array<ChangeMessage<any>>) => {
-        // Apply each change individually to the reactive state
-        batch(() => {
+
+    if (rowsCollection !== currentCollection) {
+      rowsByKey.clear()
+      rowsCollection = currentCollection
+    }
+
+    // The shared observer owns subscription, the ready-race, and status; Solid
+    // materializes into its keyed ReactiveMap (granular) + reconciled store.
+    const observer = createLiveQueryObserver(currentCollection)
+    // Clear any keys carried over from a previous collection before the new
+    // observer re-seeds via `includeInitialState` (which only inserts current
+    // rows, never deletes stale ones). Without this, switching collections
+    // leaves the dropped keys in `state` until the async resource reconciles.
+    state.clear()
+    observer.subscribe((changes: Array<ChangeMessage<any>> | undefined) => {
+      batch(() => {
+        if (changes) {
           for (const change of changes) {
             switch (change.type) {
               case `insert`:
@@ -404,45 +476,48 @@ export function useLiveQuery(
                 break
             }
           }
-
-          syncDataFromCollection(currentCollection)
-
-          // Update status ref on every change
-          setStatus(currentCollection.status)
-        })
-      },
-      {
-        // Include initial state to ensure immediate population for pre-created collections
-        includeInitialState: true,
-      },
-    )
+        } else {
+          // Cleanup and other status-only publications carry no row deltas.
+          // Rebuild the keyed view so it cannot diverge from ordered data.
+          syncState(observer.getSnapshot().state ?? [])
+        }
+        syncDataFromCollection(currentCollection)
+        syncStatus(observer.getSnapshot())
+      })
+    })
+    subscribedCollection = currentCollection
+    if (localWait?.ready && localWait.collection === currentCollection) {
+      releaseLocalWait()
+    }
+    // An already-ready empty collection produces no initial row batch. Bring
+    // ordered data and status in line synchronously instead of waiting for the
+    // resource continuation to correct the previous collection's rows.
+    batch(() => {
+      syncDataFromCollection(currentCollection)
+      syncStatus(observer.getSnapshot())
+    })
 
     onCleanup(() => {
-      subscription.unsubscribe()
+      if (subscribedCollection === currentCollection) {
+        subscribedCollection = undefined
+      }
+      observer.dispose()
     })
   })
 
   // We have to remove getters from the resource function so we wrap it
   function getData() {
     const currentCollection = collection()
-    if (currentCollection) {
-      const config: CollectionConfigSingleRowOption<any, any, any> =
-        currentCollection.config
-      if (config.singleResult) {
-        // Force resource tracking so Suspense works
-        getDataResource()
-        return data[0]
-      }
+    if (currentCollection && isSingleResultCollection(currentCollection)) {
+      // Force resource tracking so Suspense works
+      getDataResource()
+      return readData[0]
     }
-    return getDataResource()
+    const result = getDataResource()
+    return result === data ? readData : result
   }
 
   Object.defineProperties(getData, {
-    data: {
-      get() {
-        return getData()
-      },
-    },
     status: {
       get() {
         return status()
@@ -450,7 +525,7 @@ export function useLiveQuery(
     },
     collection: {
       get() {
-        return collection()
+        return getPublicCollection(collection())
       },
     },
     state: {
@@ -460,27 +535,42 @@ export function useLiveQuery(
     },
     isLoading: {
       get() {
-        return status() === `loading`
+        return flags().isLoading
       },
     },
     isReady: {
       get() {
-        return status() === `ready` || status() === `disabled`
+        return flags().isReady || status() === `disabled`
       },
     },
     isIdle: {
       get() {
-        return status() === `idle`
+        return flags().isIdle
       },
     },
-    isError: {
+    isLoadingError: {
       get() {
-        return status() === `error`
+        return flags().isLoadingError
+      },
+    },
+    isCrashed: {
+      get() {
+        return flags().isCrashed
       },
     },
     isCleanedUp: {
       get() {
-        return status() === `cleaned-up`
+        return flags().isCleanedUp
+      },
+    },
+    isSyncError: {
+      get() {
+        return flags().isSyncError
+      },
+    },
+    health: {
+      get() {
+        return health()
       },
     },
   })

@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/db-sqlite-persistence-core",
-  "version": "0.1.9",
+  "version": "1.0.0-rc.1.8",
   "description": "SQLite persisted collection core for TanStack DB",
   "author": "TanStack Team",
   "license": "MIT",
@@ -18,9 +18,11 @@
   ],
   "scripts": {
     "build": "vite build",
+    "test:build": "node ../../scripts/check-built-package.mjs --profile node16",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
-    "test": "vitest --run"
+    "test": "vitest --run",
+    "test:oracles": "vitest --run --coverage.enabled=false tests/persisted-options.test.ts"
   },
   "type": "module",
   "main": "dist/cjs/index.cjs",
@@ -37,6 +39,16 @@
         "default": "./dist/cjs/index.cjs"
       }
     },
+    "./broadcast-coordinator": {
+      "import": {
+        "types": "./dist/esm/broadcast-coordinator.d.ts",
+        "default": "./dist/esm/broadcast-coordinator.js"
+      },
+      "require": {
+        "types": "./dist/cjs/broadcast-coordinator.d.cts",
+        "default": "./dist/cjs/broadcast-coordinator.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "sideEffects": false,
@@ -51,7 +63,13 @@
   "peerDependencies": {
     "typescript": ">=4.7"
   },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
+  },
   "devDependencies": {
-    "@vitest/coverage-istanbul": "^3.2.4"
+    "@vitest/coverage-istanbul": "^5.1.2",
+    "temporal-polyfill": "^0.3.2"
   }
 }

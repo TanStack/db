@@ -1,0 +1,368 @@
+import { describe, expect } from 'vitest'
+import fc from 'fast-check'
+import { oracleProperty, oracleReplayRequested } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import { runOptimisticHistory } from './optimistic-history-oracle.js'
+import type { OptimisticStep } from './optimistic-history-oracle.js'
+
+/**
+ * # Do callers observe the exact optimistic request outcome?
+ *
+ * Row correctness is not enough. A request may remain pending, fulfill with a
+ * specific value, reject with the original reason, or roll back while an
+ * independent peer survives. This driver crosses those outcomes with existing
+ * or absent rows, optimistic visibility, queued source work, and peer
+ * settlement, then delegates row and event truth to the history model.
+ *
+ * The second group calibrates the outcome observer itself. It proves premature
+ * success, copied values, replaced errors, and missing errors are detectable,
+ * and that a shrunk failure can be replayed by seed and path.
+ */
+
+// What this oracle owns: the gap report judges the request-outcome paths of
+// transactions (src/transactions.ts) by this file's outcome matrix, its
+// generated failed-request histories, and its completion histories. The
+// outcome-observer calibrations are in
+// optimistic-history-outcomes-calibration.test.ts.
+
+type Scenario = {
+  existing: boolean
+  optimistic: boolean
+  failure: `rollback` | `reject`
+  queued: boolean
+  settlePeer: boolean
+  a: number
+  b: number
+}
+
+async function runOutcomeScenario(scenario: Scenario) {
+  const { existing, optimistic, failure, queued, settlePeer, a, b } = scenario
+  const initial = existing ? [{ id: 1, a: 0, b: 0, c: 0 }] : []
+  const steps: Array<OptimisticStep> = [
+    { type: `edit`, key: 1, fields: { a }, optimistic },
+    { type: `edit`, key: 2, fields: { b }, optimistic: true },
+    ...(queued
+      ? [
+          {
+            type: `sync` as const,
+            rows: [{ id: 3, a, b, c: 0 }],
+            truncate: false,
+            copies: 1,
+          },
+        ]
+      : []),
+    { type: `settle`, slot: 0, success: false, cascade: true, failure },
+    ...(settlePeer
+      ? [{ type: `settle` as const, slot: 0, success: true, cascade: false }]
+      : []),
+  ]
+  // The existing independent history model judges rows, immutable requests,
+  // downstream state and every outcome. These inputs cannot become no-op edits.
+  const counts = await runOptimisticHistory(initial, steps)
+  oracleAssertion('runOutcomeScenario', () =>
+    expect(counts).toMatchObject({
+      edits: 2,
+      failures: 1,
+      settlements: settlePeer ? 2 : 1,
+      queued: queued ? 1 : 0,
+    }),
+  )
+}
+
+const outcomesLaw = {
+  statement: `Each failed optimistic request exposes its exact outcome while independently modeled peer and source work survives.`,
+  authority: `The optimistic snapshot and request settlement laws in optimistic-history-oracle.ts`,
+  limits: `The existing bounded two-request grammar with controlled sync work; provider timing and arbitrary overlapping request histories remain outside this driver.`,
+}
+
+describe(`Optimistic request outcome histories`, () => {
+  const cells = [false, true].flatMap((existing) =>
+    [false, true].flatMap((optimistic) =>
+      ([`rollback`, `reject`] as const).map((failure) => ({
+        existing,
+        optimistic,
+        failure,
+      })),
+    ),
+  )
+  oracleProperty({
+    id: `collection-state.optimistic-outcome-cells`,
+    law: outcomesLaw,
+    owns: [`src/transactions.ts`],
+    histories: cells,
+    label: (cell) => `observes exact request outcomes: ${JSON.stringify(cell)}`,
+    resolve: (cell) => ({ cell }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `collection-state.optimistic-outcomes`,
+        plan,
+        observe,
+        async () => {
+          for (const queued of [false, true]) {
+            for (const settlePeer of [false, true]) {
+              await runOutcomeScenario({
+                ...plan.cell,
+                queued,
+                settlePeer,
+                a: 2,
+                b: 3,
+              })
+            }
+          }
+        },
+      ),
+    check: forwardAssertionJudgment,
+  })
+  oracleProperty({
+    id: `collection-state.optimistic-outcomes`,
+    law: outcomesLaw,
+    owns: [`src/transactions.ts`],
+    histories: {
+      arbitrary: fc.record({
+        existing: fc.boolean(),
+        optimistic: fc.boolean(),
+        failure: fc.constantFrom(`rollback` as const, `reject` as const),
+        queued: fc.boolean(),
+        settlePeer: fc.boolean(),
+        a: fc.integer({ min: 1, max: 20 }),
+        b: fc.integer({ min: 1, max: 20 }),
+      }),
+      runs: 100,
+      fixedSeeds: [851203],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `collection-state.optimistic-outcomes`,
+        plan,
+        observe,
+        () => runOutcomeScenario(plan.history),
+      ),
+    check: forwardAssertionJudgment,
+  })
+})
+
+// A failed persisting edit cancels a pending same-key manual transaction when
+// rollback cascades. A secondary rollback or a distinct key leaves that peer
+// pending, and its later commit must still settle its own request.
+const pendingPeerCases = [true, false].flatMap((sameKey) =>
+  [
+    { failure: `rollback` as const, cascade: true },
+    { failure: `rollback` as const, cascade: false },
+    { failure: `reject` as const, cascade: false },
+  ].map((decision) => ({ sameKey, ...decision })),
+)
+async function settlePendingPeer({
+  sameKey,
+  failure,
+  cascade,
+}: (typeof pendingPeerCases)[number]): Promise<void> {
+  const peerSurvives = !sameKey || (failure === `rollback` && !cascade)
+  const counts = await runOptimisticHistory(
+    [],
+    [
+      {
+        type: `edit`,
+        key: 1,
+        fields: { a: 1 },
+        optimistic: true,
+        pending: true,
+      },
+      {
+        type: `edit`,
+        key: sameKey ? 1 : 2,
+        fields: { b: 2 },
+        optimistic: true,
+      },
+      { type: `settle`, slot: 1, success: false, cascade, failure },
+      ...(peerSurvives
+        ? [
+            {
+              type: `settle` as const,
+              slot: 0,
+              success: true,
+              cascade: false,
+            },
+          ]
+        : []),
+    ],
+  )
+  expect(counts).toMatchObject({
+    edits: 2,
+    settlements: peerSurvives ? 2 : 1,
+    failures: 1,
+  })
+}
+
+oracleProperty({
+  id: `collection-state.pending-peer-settlement`,
+  law: {
+    statement: `A failed persisting edit cancels a pending same-key manual peer only when rollback cascades; otherwise the peer stays pending and its later commit settles its own request.`,
+    authority: `The optimistic snapshot and request settlement laws in optimistic-history-oracle.ts`,
+    limits: `Same and distinct keys crossed with a cascading rollback, a secondary rollback and a rejection, through runOptimisticHistory.`,
+  },
+  owns: [`src/transactions.ts`],
+  histories: pendingPeerCases,
+  label: ({ sameKey, failure, cascade }) =>
+    `settles a pending manual peer after failure, sameKey=${sameKey} failure=${failure} cascade=${cascade}`,
+  resolve: (history) => ({ history }),
+  model: recordedAssertionJudgment,
+  driver: (plan, observe) =>
+    recordAssertionJudgment(
+      `collection-state.pending-peer-settlement`,
+      plan,
+      observe,
+      () => settlePendingPeer(plan.history),
+    ),
+  check: forwardAssertionJudgment,
+})
+
+/** External completion shares the primary optimistic model. The finite grammar
+ * crosses each admission state with independent pending/persisting peers and
+ * source transactions on the target key, another key, or a truncate. These
+ * histories distinguish rejecting an inadmissible completion from preserving
+ * the peer, queued source work and the later usable Collection.
+ *
+ * State, immutable requests, rows, metadata, public callbacks, downstream rows
+ * and request verdicts are compared by runOptimisticHistory after every action.
+ * Only pending target work admits its first completion; all repeated or other
+ * state attempts reject. A same-key persisting peer holds accepted source work
+ * through the admitted completion, so fulfillment alone cannot prove publication.
+ */
+const completionStates = [
+  `pending`,
+  `persisting`,
+  `completed`,
+  `failed`,
+] as const
+const completionPeers = [
+  `none`,
+  `pending-same`,
+  `pending-other`,
+  `persisting-same`,
+  `persisting-other`,
+] as const
+const completionSources = [`none`, `same`, `other`, `truncate`] as const
+const completionHistories = completionStates.flatMap((state) =>
+  completionPeers.flatMap((peer) =>
+    (peer.endsWith(`other`)
+      ? [...completionSources, `peer` as const]
+      : completionSources
+    ).flatMap((source) =>
+      [1, 2, 3].map((attempts) => ({ state, peer, source, attempts })),
+    ),
+  ),
+)
+
+async function runCompletionHistory({
+  state,
+  peer,
+  source,
+  attempts,
+}: (typeof completionHistories)[number]): Promise<void> {
+  const reachStates = [`attempts-compared`, `later-source-compared`] as const
+  const reached = new Set<(typeof reachStates)[number]>()
+  const steps: Array<OptimisticStep> = [
+    {
+      type: `edit`,
+      key: 1,
+      fields: { a: 1 },
+      optimistic: true,
+      pending: state === `pending`,
+    },
+  ]
+  if (peer !== `none`)
+    steps.push({
+      type: `edit`,
+      key: peer.endsWith(`same`) ? 1 : 2,
+      fields: { b: 2 },
+      optimistic: true,
+      pending: peer.startsWith(`pending`),
+    })
+  if (state === `completed` || state === `failed`)
+    steps.push({
+      type: `settle`,
+      slot: 0,
+      success: state === `completed`,
+      cascade: false,
+    })
+  if (source !== `none`)
+    steps.push({
+      type: `sync`,
+      rows: [
+        {
+          id: source === `other` ? 3 : source === `peer` ? 2 : 1,
+          a: 7,
+          b: 8,
+          c: 9,
+        },
+      ],
+      truncate: source === `truncate`,
+      copies: 1,
+    })
+  for (let i = 0; i < attempts; i++) steps.push({ type: `complete`, slot: 0 })
+  // Drain each still-active request by its own explicit success. Target
+  // and peer are independently held; an accepted completion removes only
+  // the pending target from this active ordering.
+  if (state === `persisting`)
+    steps.push({ type: `settle`, slot: 0, success: true, cascade: false })
+  if (peer !== `none`)
+    steps.push({ type: `settle`, slot: 0, success: true, cascade: false })
+  steps.push({
+    type: `sync`,
+    rows: [
+      { id: 1, a: 11, b: 12, c: 13 },
+      { id: 2, a: 21, b: 22, c: 23 },
+    ],
+    truncate: false,
+    copies: 1,
+  })
+  const counts = await runOptimisticHistory(
+    [{ id: 1, a: 0, b: 0, c: 0 }],
+    steps,
+  )
+  expect(counts.edits).toBe(peer === `none` ? 1 : 2)
+  expect(counts.completionAttempts).toBe(attempts)
+  expect(counts.completionRejections).toBe(
+    attempts - (state === `pending` ? 1 : 0),
+  )
+  reached.add(`attempts-compared`)
+  reached.add(`later-source-compared`)
+  if (!oracleReplayRequested())
+    for (const reachedState of reachStates)
+      expect(reached.has(reachedState), `${reachedState} history minimum`).toBe(
+        true,
+      )
+}
+
+describe(`external completion with peers and source work`, () => {
+  oracleProperty({
+    id: `collection-state.external-completion`,
+    law: {
+      statement: `Only pending target work admits its first external completion; every repeated or other-state attempt rejects, while independent peers, queued source work and the later usable Collection are preserved.`,
+      authority: `The optimistic snapshot and request settlement laws in optimistic-history-oracle.ts`,
+      limits: `The finite grammar above: four admission states, five peers, the source transactions, and one to three attempts, through runOptimisticHistory.`,
+    },
+    owns: [`src/transactions.ts`],
+    histories: completionHistories,
+    label: (history) =>
+      `preserves completion admission and independent work: ${JSON.stringify(history)}`,
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `collection-state.external-completion`,
+        plan,
+        observe,
+        () => runCompletionHistory(plan.history),
+      ),
+    check: forwardAssertionJudgment,
+  })
+})

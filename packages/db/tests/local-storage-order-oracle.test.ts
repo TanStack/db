@@ -1,0 +1,320 @@
+/**
+ * LocalStorage automatic writes preserve mutation order within one Collection.
+ * The public LocalStorage guide promises direct mutations that persist, while
+ * Collection settlement promises that a fulfilled `when('settled')` reflects the
+ * accepted mutation. A later authored update must not be replaced by an older
+ * handler that happens to finish later. This law says nothing about concurrent
+ * writers in different Collections or browser tabs.
+ *
+ * The independent model folds accepted whole-row updates in author order. It
+ * does not model handlers, optimistic overlays, storage caches, or sync queues.
+ * Every short history of automatic updates and deletes, with every handler
+ * completion order and decision, runs as the `local-storage.write-order`
+ * property in `local-storage-write-order-oracle.test.ts`. That property checks
+ * the held-handler law after each handler finishes, and the settled law at the
+ * end. The witnesses below cover the histories that it excludes.
+ * A handler may admit a nested automatic mutation without awaiting it. Awaiting
+ * that mutation's persistence or a later manual acceptance from the earlier
+ * handler would form a cycle under the order law; the guide excludes both.
+ * With no earlier write or handler, a direct mutation reaches synchronous
+ * Storage before its method returns, including after a held queue drains. A failed later handler releases its own
+ * optimistic state promptly, even while an earlier accepted handler is held.
+ * An automatic write enters this order when its mutation is submitted; a
+ * manual write enters when `acceptMutations` is called. The mixed grammar
+ * varies same/disjoint keys and the earlier handler's decision. Its manual
+ * receipt and durable effect wait behind that handler; otherwise the older
+ * automatic value could replace a later accepted value.
+ * Manual acceptance always returns a Promise, including when a synchronous
+ * Storage write fails. The caller can attach a rejection handler to that
+ * Promise before either an immediate or queued write reports failure. A manual
+ * transaction's persistence receipt also waits for every acceptance called
+ * in mutationFn, even if mutationFn does not await those Promises. This law
+ * covers direct and queued success and Storage failure; it does not make
+ * several distinct storage keys one atomic transaction.
+ */
+import { expect } from 'vitest'
+import { createCollection } from '../src/collection/index'
+import { DbClient, collectionOptions } from '../src/client'
+import { createDeferred } from '../src/deferred'
+import { localStorageCollectionOptions } from '../src/local-storage'
+import { createTransaction } from '../src/transactions'
+import { oracleProperty } from './oracle-config'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter'
+import {
+  observeHistoryPromise,
+  withHistoryCleanup,
+} from './optimistic-history-oracle'
+import {
+  initial,
+  makeSeededStorage,
+  sortedRows,
+  storedRows,
+} from './local-storage-fixtures'
+import type { Row } from './local-storage-fixtures'
+
+type Edit = { id: string; value: number }
+
+// Whole-row replacement is the documented Collection update effect in this
+// scalar domain. A rejected application decision contributes no effect.
+function expectedRows(
+  edits: ReadonlyArray<Edit>,
+  accepted: ReadonlyArray<boolean>,
+) {
+  const rows = new Map(initial.map((row) => [row.id, { ...row }]))
+  edits.forEach((edit, index) => {
+    if (accepted[index]) rows.set(edit.id, { ...edit })
+  })
+  return [...rows.values()].sort((a, b) => a.id.localeCompare(b.id))
+}
+
+// The outer handler admits a nested write while it is held. The independent
+// authored fold expects the outer row before the inner row. The storage trace
+// checks that order, while the held checkpoint rules out early inner persistence.
+async function persistNestedFireAndForgetWrite(): Promise<void> {
+  const storage = makeSeededStorage()
+  const snapshots: Array<Array<Row>> = []
+  const setItem = storage.setItem
+  storage.setItem = (key, value) => {
+    setItem(key, value)
+    snapshots.push(storedRows(value))
+  }
+  const entered = createDeferred<void>()
+  const release = createDeferred<void>()
+  let nestedReceipt: Promise<unknown> | undefined
+  const collection = createCollection(
+    localStorageCollectionOptions<Row>({
+      storageKey: 'rows',
+      storage,
+      storageEventApi: { addEventListener() {}, removeEventListener() {} },
+      getKey: (row) => row.id,
+      onInsert: async ({ transaction }) => {
+        if (transaction.mutations[0].modified.id === 'outer') {
+          nestedReceipt = collection
+            .insert({ id: 'inner', value: 2 })
+            .when(`settled`)
+          entered.resolve()
+          await release.promise
+        }
+      },
+    }),
+  )
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      const outer = collection.insert({ id: 'outer', value: 1 })
+      await entered.promise
+      expect(nestedReceipt, 'nested mutation was admitted').toBeDefined()
+      expect(snapshots, 'no write before the outer handler returns').toEqual([])
+      release.resolve()
+      await Promise.all([outer.when(`settled`), nestedReceipt])
+      expect(snapshots).toEqual([
+        expectedRows([{ id: 'outer', value: 1 }], [true]),
+        expectedRows(
+          [
+            { id: 'outer', value: 1 },
+            { id: 'inner', value: 2 },
+          ],
+          [true, true],
+        ),
+      ])
+      expect(sortedRows(collection.values())).toEqual(snapshots[1])
+    },
+    () => [() => release.resolve(), () => collection.cleanup()],
+  )
+}
+
+/** A DbClient descriptor materializes a fresh Collection from module-level
+ * LocalStorage options. The authored order is automatic update 1, then manual
+ * update 2. Calling the module-level acceptance utility must enter the actual
+ * Collection's storage order: while the first handler is held, durable state
+ * stays at 0; after both receipts it is 2. The materialized Collection and a
+ * fresh restore are the public observations. */
+async function orderModuleLevelManualAcceptance(): Promise<void> {
+  const storage = makeSeededStorage()
+  const entered = createDeferred<void>()
+  const release = createDeferred<void>()
+  const settings = localStorageCollectionOptions<Row>({
+    id: 'client-rows',
+    storageKey: 'rows',
+    storage,
+    storageEventApi: { addEventListener() {}, removeEventListener() {} },
+    getKey: (row) => row.id,
+    onUpdate: async () => {
+      entered.resolve()
+      await release.promise
+    },
+  })
+  const client = new DbClient()
+  const collection = client.collection(collectionOptions(settings))
+  let cleanupReopened: (() => Promise<void>) | undefined
+  const manualEntered = createDeferred<void>()
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      const automatic = collection.update('a', (draft) => {
+        draft.value = 1
+      })
+      await entered.promise
+      const manual = createTransaction({
+        autoCommit: false,
+        mutationFn: ({ transaction: pending }) => {
+          void settings.utils.acceptMutations(pending)
+          manualEntered.resolve()
+          return Promise.resolve()
+        },
+      })
+      manual.mutate(() => {
+        collection.update('a', (draft) => {
+          draft.value = 2
+        })
+      })
+      const receipt = observeHistoryPromise(manual.when(`settled`))
+      const commit = observeHistoryPromise(manual.commit())
+      await manualEntered.promise
+      // The receipt check must occur after mutationFn registers its write.
+      // Otherwise an unrelated pending commit can make this check false green.
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(storedRows(storage.getItem('rows')), 'held durable order').toEqual(
+        initial,
+      )
+      expect(receipt.read().status, 'held manual receipt').toBe('pending')
+      release.resolve()
+      await Promise.all([
+        automatic.when(`settled`),
+        receipt.settled,
+        commit.settled,
+      ])
+      const expected = expectedRows(
+        [
+          { id: 'a', value: 1 },
+          { id: 'a', value: 2 },
+        ],
+        [true, true],
+      )
+      expect(
+        storedRows(storage.getItem('rows')),
+        'settled durable order',
+      ).toEqual(expected)
+      expect(
+        sortedRows(collection.values()),
+        'materialized public rows',
+      ).toEqual(expected)
+      const reopened = createCollection(
+        localStorageCollectionOptions<Row>({
+          id: 'reopened-client-rows',
+          storageKey: 'rows',
+          storage,
+          storageEventApi: { addEventListener() {}, removeEventListener() {} },
+          getKey: (row) => row.id,
+        }),
+      )
+      cleanupReopened = () => reopened.cleanup()
+      await reopened.preload()
+      expect(sortedRows(reopened.values()), 'fresh restore').toEqual(expected)
+    },
+    () => [
+      () => release.resolve(),
+      () => cleanupReopened?.(),
+      () => client.cleanup(),
+    ],
+  )
+}
+
+// A synchronous handler rejection has already decided that its mutation will
+// not write. The independent authored fold therefore excludes that update and
+// includes the next handler-free insert at the insert method's return cut.
+// Waiting for the rejected receipt is a neighboring control: both cuts must
+// have the same durable rows, without an empty failed slot delaying the first.
+async function persistDirectWriteAfterSyncFailure(): Promise<void> {
+  const storage = makeSeededStorage()
+  const failure = new Error('update rejected before writing')
+  const collection = createCollection(
+    localStorageCollectionOptions<Row>({
+      storageKey: 'rows',
+      storage,
+      storageEventApi: { addEventListener() {}, removeEventListener() {} },
+      getKey: (row) => row.id,
+      onUpdate: () => {
+        throw failure
+      },
+    }),
+  )
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      const rejected = collection.update('a', (draft) => {
+        draft.value = 1
+      })
+      void rejected.when(`settled`).catch(() => undefined)
+      const next = collection.insert({ id: 'next', value: 2 })
+      const expected = expectedRows([{ id: 'next', value: 2 }], [true])
+      expect(
+        storedRows(storage.getItem('rows')),
+        'direct return after decided failure',
+      ).toEqual(expected)
+      await expect(rejected.when(`settled`)).rejects.toBe(failure)
+      await next.when(`settled`)
+      expect(storedRows(storage.getItem('rows')), 'settled durable').toEqual(
+        expected,
+      )
+      const after = collection.insert({ id: 'after', value: 3 })
+      expect(
+        storedRows(storage.getItem('rows')),
+        'direct return after rejected receipt',
+      ).toEqual(
+        expectedRows(
+          [
+            { id: 'next', value: 2 },
+            { id: 'after', value: 3 },
+          ],
+          [true, true],
+        ),
+      )
+      await after.when(`settled`)
+    },
+    () => [() => collection.cleanup()],
+  )
+}
+
+// The three fixed histories above, each with its original comparisons against
+// the authored fold at its original cuts. A history is the witness's name;
+// resolution maps it to the witness that drives production for it.
+const orderWitnesses = new Map<string, () => Promise<void>>([
+  [
+    `persists a nested fire-and-forget mutation after its handler returns`,
+    persistNestedFireAndForgetWrite,
+  ],
+  [
+    `orders module-level manual acceptance with a DbClient Collection`,
+    orderModuleLevelManualAcceptance,
+  ],
+  [
+    `persists a direct write at return after a synchronous handler failure`,
+    persistDirectWriteAfterSyncFailure,
+  ],
+])
+
+oracleProperty({
+  id: `local-storage.order-fixed`,
+  law: {
+    statement: `LocalStorage automatic and manual writes preserve accepted mutation order within one Collection: durable storage and public rows follow the authored fold of accepted updates, and a fulfilled settled receipt reflects its mutation.`,
+    authority: `The public LocalStorage guide's direct persisting mutations and Collection settlement, as stated above`,
+    limits: `The three fixed histories that local-storage.write-order excludes: a nested fire-and-forget write, module-level manual acceptance through a DbClient Collection, and a direct write after a synchronous handler failure.`,
+  },
+  // What this oracle owns: the gap report judges every function in
+  // src/local-storage.ts by this file's fixed LocalStorage write-order histories.
+  owns: [`src/local-storage.ts`],
+  histories: [...orderWitnesses.keys()],
+  label: (name) => name,
+  resolve: (name) => ({ name, witness: orderWitnesses.get(name)! }),
+  model: recordedAssertionJudgment,
+  driver: (plan, observe) =>
+    recordAssertionJudgment(`local-storage.order-fixed`, plan, observe, () =>
+      plan.witness(),
+    ),
+  check: forwardAssertionJudgment,
+})

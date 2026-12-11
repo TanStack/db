@@ -1,45 +1,67 @@
+import { normalizeWindowCount } from '@tanstack/db-ivm'
 import { CollectionImpl } from '../../collection/index.js'
+import { hasCollectionOptionsBrand } from '../../collection-options.js'
+import { isPlainObject as isRecord } from '../../utils/type-guards.js'
 import {
-  Aggregate as AggregateExpr,
   CollectionRef,
+  ConditionalSelect,
+  DescriptorRef,
   Func as FuncExpr,
-  INCLUDES_SCALAR_FIELD,
-  IncludesSubquery,
-  PropRef,
   QueryRef,
-  Value as ValueExpr,
+  UnionAll,
+  UnionFrom,
+  collectSourceRefs,
   isExpressionLike,
 } from '../ir.js'
 import {
+  IncludeOperatorRequiredError,
   InvalidSourceError,
   InvalidSourceTypeError,
   InvalidWhereExpressionError,
-  JoinConditionMustBeEqualityError,
   OnlyOneSourceAllowedError,
   QueryMustHaveFromClauseError,
   SubQueryMustHaveFromClauseError,
 } from '../../errors.js'
+import { validateJoinConditions } from '../join-conditions.js'
+import { codedMessage, devBuild } from '../../error-message.js'
+import { getQueryIR } from './query-ir.js'
+import { cloneQueryForPlacement } from './clone-query.js'
 import {
   createRefProxy,
   createRefProxyWithSelected,
   isRefProxy,
   toExpression,
 } from './ref-proxy.js'
-import { ConcatToArrayWrapper, ToArrayWrapper } from './functions.js'
+import {
+  getCaseWhenWrapperArgs,
+  getIncludeWrapper,
+} from './wrapper-identity.js'
+import type { CollectionResolver } from './clone-query.js'
+import type { GroupKeys } from './group-keys.js'
+import type { ParentScope } from './includes-builder.js'
+import type { SourceClauseContext } from '../../errors.js'
 import type { NamespacedRow, SingleResult } from '../../types.js'
+import type {
+  CaseWhenWrapper,
+  ConcatToArrayWrapper,
+  MaterializeWrapper,
+  ToArrayWrapper,
+} from './functions.js'
 import type {
   Aggregate,
   BasicExpression,
-  IncludesMaterialization,
+  CollectionSourceRef,
   JoinClause,
   OrderBy,
   OrderByDirection,
   QueryIR,
-  Where,
 } from '../ir.js'
 import type {
   CompareOptions,
   Context,
+  ContextFromSource,
+  ContextFromUnionBranches,
+  ContextFromUnionSource,
   FunctionalHavingRow,
   GetResult,
   GroupByCallback,
@@ -55,28 +77,93 @@ import type {
   ScalarSelectValue,
   SchemaFromSource,
   SelectObject,
+  SingleSource,
   Source,
   WhereCallback,
+  WithGrouping,
   WithResult,
+  WithoutBareSubquery,
 } from './types.js'
 
-export class BaseQueryBuilder<TContext extends Context = Context> {
-  private readonly query: Partial<QueryIR> = {}
+const UNION_ALL_SOURCE_CONTEXT = `unionAll clause` satisfies SourceClauseContext
 
-  constructor(query: Partial<QueryIR> = {}) {
-    this.query = { ...query }
+type FnSelectQueryConstructionValue =
+  | QueryBuilder<any>
+  | InitialQueryBuilder
+  | BasicExpression
+  | Aggregate
+  | ToArrayWrapper<any>
+  | ConcatToArrayWrapper<any>
+  | MaterializeWrapper<any, boolean>
+  | CaseWhenWrapper<any>
+
+type IsAnyType<T> = 0 extends 1 & T ? true : false
+
+// Bound recursive inspection so deeply recursive result types do not exceed
+// TypeScript's instantiation limit. The runtime check has no depth limit.
+type ContainsFnSelectQueryConstructionValue<
+  T,
+  TDepth extends ReadonlyArray<unknown> = [],
+> =
+  IsAnyType<T> extends true
+    ? false
+    : T extends FnSelectQueryConstructionValue
+      ? true
+      : TDepth[`length`] extends 8
+        ? false
+        : T extends (...args: Array<any>) => any
+          ? false
+          : T extends ReadonlyArray<infer TItem>
+            ? ContainsFnSelectQueryConstructionValue<
+                TItem,
+                [...TDepth, unknown]
+              >
+            : T extends object
+              ? true extends {
+                  [K in keyof T]-?: ContainsFnSelectQueryConstructionValue<
+                    T[K],
+                    [...TDepth, unknown]
+                  >
+                }[keyof T]
+                ? true
+                : false
+              : false
+
+type InvalidFnSelectResult = {
+  readonly __tanstackDbFnSelectResultError__: `fn.select() cannot return child query builders, query expressions, or query helpers. Use them as direct fields in .select() instead.`
+}
+
+type FnSelectQueryResult<TContext extends Context, TResult> =
+  true extends ContainsFnSelectQueryConstructionValue<TResult>
+    ? InvalidFnSelectResult
+    : QueryBuilder<WithResult<TContext, TResult>>
+
+export class BaseQueryBuilder<TContext extends Context = Context> {
+  private readonly query: Partial<QueryIR>
+
+  constructor(
+    query: Partial<QueryIR> = {},
+    /** @internal Whether the builder may keep `query` without copying it. */
+    owned = false,
+  ) {
+    this.query = owned ? query : { ...query }
   }
 
-  /**
-   * Creates a CollectionRef or QueryRef from a source object
-   * @param source - An object with a single key-value pair
-   * @param context - Context string for error messages (e.g., "from clause", "join clause")
-   * @returns A tuple of [alias, ref] where alias is the source key and ref is the created reference
-   */
-  private _createRefForSource<TSource extends Source>(
+  private _clone<TNextContext extends Context = Context>(
+    patch: Partial<QueryIR>,
+  ): BaseQueryBuilder<TNextContext> {
+    // Merge each clause into a fresh query; explicit undefined clears a clause.
+    return new BaseQueryBuilder<TNextContext>({ ...this.query, ...patch }, true)
+  }
+
+  private _createRefsForSource<TSource extends Source>(
     source: TSource,
-    context: string,
-  ): [string, CollectionRef | QueryRef] {
+    context: SourceClauseContext,
+  ): Array<[string, CollectionSourceRef | QueryRef]> {
+    if (typeof source === `string`) {
+      throw new InvalidSourceTypeError(context, `string`)
+    }
+
     // Validate source is a plain object (not null, array, string, etc.)
     // We use try-catch to handle null/undefined gracefully
     let keys: Array<string>
@@ -93,37 +180,39 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
       throw new InvalidSourceTypeError(context, `array`)
     }
 
-    // Validate exactly one key
-    if (keys.length !== 1) {
-      if (keys.length === 0) {
-        throw new InvalidSourceTypeError(context, `empty object`)
-      }
-      // Check if it looks like a string was passed (has numeric keys)
-      if (keys.every((k) => !isNaN(Number(k)))) {
-        throw new InvalidSourceTypeError(context, `string`)
-      }
+    if (keys.length === 0) {
+      throw new InvalidSourceTypeError(context, `empty object`)
+    }
+
+    if (context !== UNION_ALL_SOURCE_CONTEXT && keys.length !== 1) {
       throw new OnlyOneSourceAllowedError(context)
     }
 
-    const alias = keys[0]!
-    const sourceValue = source[alias]
+    const refs: Array<[string, CollectionSourceRef | QueryRef]> = []
+    for (const alias of keys) {
+      const sourceValue = source[alias]
 
-    // Validate the value is a Collection or QueryBuilder
-    let ref: CollectionRef | QueryRef
+      // Validate the value is a Collection or QueryBuilder
+      let ref: CollectionSourceRef | QueryRef
 
-    if (sourceValue instanceof CollectionImpl) {
-      ref = new CollectionRef(sourceValue, alias)
-    } else if (sourceValue instanceof BaseQueryBuilder) {
-      const subQuery = sourceValue._getQuery()
-      if (!(subQuery as Partial<QueryIR>).from) {
-        throw new SubQueryMustHaveFromClauseError(context)
+      if (sourceValue instanceof CollectionImpl) {
+        ref = new CollectionRef(sourceValue, alias)
+      } else if (hasCollectionOptionsBrand(sourceValue)) {
+        ref = new DescriptorRef(sourceValue, alias)
+      } else if (sourceValue instanceof BaseQueryBuilder) {
+        const subQuery = cloneQueryForPlacement(sourceValue._getQuery())
+        if (!(subQuery as Partial<QueryIR>).from) {
+          throw new SubQueryMustHaveFromClauseError(context)
+        }
+        ref = new QueryRef(subQuery, alias)
+      } else {
+        throw new InvalidSourceError(alias)
       }
-      ref = new QueryRef(subQuery, alias)
-    } else {
-      throw new InvalidSourceError(alias)
+
+      refs.push([alias, ref])
     }
 
-    return [alias, ref]
+    return refs
   }
 
   /**
@@ -143,17 +232,60 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
    * ```
    */
   from<TSource extends Source>(
-    source: TSource,
-  ): QueryBuilder<{
-    baseSchema: SchemaFromSource<TSource>
-    schema: SchemaFromSource<TSource>
-    fromSourceName: keyof TSource & string
-    hasJoins: false
-  }> {
-    const [, from] = this._createRefForSource(source, `from clause`)
+    source: SingleSource<TSource>,
+  ): QueryBuilder<ContextFromSource<TSource>> {
+    const [, from] = this._createRefsForSource(source, `from clause`)[0]!
 
-    return new BaseQueryBuilder({
-      ...this.query,
+    return this._clone({
+      from,
+    }) as any
+  }
+
+  /**
+   * Union multiple independent source streams in one query.
+   *
+   * @param source - An object with one or more aliases mapped to collections or subqueries
+   * @returns A QueryBuilder with the unioned sources available
+   *
+   * @example
+   * ```ts
+   * query
+   *   .unionAll({ message: messagesCollection, toolCall: toolCallsCollection })
+   *   .orderBy(({ message, toolCall }) =>
+   *     coalesce(message.timestamp, toolCall.timestamp)
+   *   )
+   * ```
+   */
+  unionAll<TSource extends Source>(
+    source: TSource,
+  ): QueryBuilder<ContextFromUnionSource<TSource>>
+  unionAll<
+    TBranches extends readonly [QueryBuilder<any>, ...Array<QueryBuilder<any>>],
+  >(...branches: TBranches): QueryBuilder<ContextFromUnionBranches<TBranches>>
+  unionAll(
+    sourceOrBranch: Source | QueryBuilder<any>,
+    ...branches: Array<QueryBuilder<any>>
+  ): QueryBuilder<any> {
+    if (sourceOrBranch instanceof BaseQueryBuilder) {
+      return this._clone({
+        from: new UnionAll(
+          [sourceOrBranch, ...branches].map((branch) =>
+            cloneQueryForPlacement(
+              (branch as unknown as BaseQueryBuilder)._getQuery(),
+            ),
+          ),
+        ),
+      }) as any
+    }
+
+    const refs = this._createRefsForSource(
+      sourceOrBranch as Source,
+      UNION_ALL_SOURCE_CONTEXT,
+    )
+    const from =
+      refs.length === 1 ? refs[0]![1] : new UnionFrom(refs.map((r) => r[1]))
+
+    return this._clone({
       from,
     }) as any
   }
@@ -197,45 +329,27 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
   ): QueryBuilder<
     MergeContextWithJoinType<TContext, SchemaFromSource<TSource>, TJoinType>
   > {
-    const [alias, from] = this._createRefForSource(source, `join clause`)
+    const [alias, from] = this._createRefsForSource(source, `join clause`)[0]!
 
     // Create a temporary context for the callback
     const currentAliases = this._getCurrentAliases()
     const newAliases = [...currentAliases, alias]
-    const refProxy = createRefProxy(newAliases) as RefsForContext<
+    const refProxy = createRefProxy(
+      newAliases,
+      new Map([...this._getCurrentBindings(), [alias, from.bindingId]]),
+    ) as RefsForContext<
       MergeContextForJoinCallback<TContext, SchemaFromSource<TSource>>
     >
 
     // Get the join condition expression
     const onExpression = onCallback(refProxy)
 
-    // Extract left and right from the expression
-    // For now, we'll assume it's an eq function with two arguments
-    let left: BasicExpression
-    let right: BasicExpression
-
-    if (
-      onExpression.type === `func` &&
-      onExpression.name === `eq` &&
-      onExpression.args.length === 2
-    ) {
-      left = onExpression.args[0]!
-      right = onExpression.args[1]!
-    } else {
-      throw new JoinConditionMustBeEqualityError()
-    }
-
-    const joinClause: JoinClause = {
-      from,
-      type,
-      left,
-      right,
-    }
+    validateJoinConditions(onExpression)
+    const joinClause: JoinClause = { from, type, on: onExpression }
 
     const existingJoins = this.query.join || []
 
-    return new BaseQueryBuilder({
-      ...this.query,
+    return this._clone({
       join: [...existingJoins, joinClause],
     }) as any
   }
@@ -374,27 +488,15 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
    */
   where(callback: WhereCallback<TContext>): QueryBuilder<TContext> {
     const aliases = this._getCurrentAliases()
-    const refProxy = createRefProxy(aliases) as RefsForContext<TContext>
-    const rawExpression = callback(refProxy)
-
-    // Allow bare boolean column references like `.where(({ u }) => u.active)`
-    // by converting ref proxies to PropRef expressions, the same way helper
-    // functions like `not()` and `eq()` do via `toExpression()`.
-    const expression = isRefProxy(rawExpression)
-      ? toExpression(rawExpression)
-      : rawExpression
-
-    // Validate that the callback returned a valid expression
-    // This catches common mistakes like using JavaScript comparison operators (===, !==, etc.)
-    // which return boolean primitives instead of expression objects
-    if (!isExpressionLike(expression)) {
-      throw new InvalidWhereExpressionError(getValueTypeName(expression))
-    }
+    const refProxy = createRefProxy(
+      aliases,
+      this._getCurrentBindings(),
+    ) as RefsForContext<TContext>
+    const expression = toCondition(callback(refProxy))
 
     const existingWhere = this.query.where || []
 
-    return new BaseQueryBuilder({
-      ...this.query,
+    return this._clone({
       where: [...existingWhere, expression],
     }) as any
   }
@@ -432,29 +534,14 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
     // Add $selected namespace if SELECT clause exists (either regular or functional)
     const refProxy = (
       this.query.select || this.query.fnSelect
-        ? createRefProxyWithSelected(aliases)
-        : createRefProxy(aliases)
+        ? createRefProxyWithSelected(aliases, this._getCurrentBindings())
+        : createRefProxy(aliases, this._getCurrentBindings())
     ) as RefsForContext<TContext>
-    const rawExpression = callback(refProxy)
-
-    // Allow bare boolean column references like `.having(({ $selected }) => $selected.isActive)`
-    // by converting ref proxies to PropRef expressions, the same way helper
-    // functions like `not()` and `eq()` do via `toExpression()`.
-    const expression = isRefProxy(rawExpression)
-      ? toExpression(rawExpression)
-      : rawExpression
-
-    // Validate that the callback returned a valid expression
-    // This catches common mistakes like using JavaScript comparison operators (===, !==, etc.)
-    // which return boolean primitives instead of expression objects
-    if (!isExpressionLike(expression)) {
-      throw new InvalidWhereExpressionError(getValueTypeName(expression))
-    }
+    const expression = toCondition(callback(refProxy))
 
     const existingHaving = this.query.having || []
 
-    return new BaseQueryBuilder({
-      ...this.query,
+    return this._clone({
       having: [...existingHaving, expression],
     }) as any
   }
@@ -497,30 +584,42 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
     callback: (
       refs: RefsForContext<TContext>,
     ) => NonScalarSelectObject<TSelectObject>,
-  ): QueryBuilder<WithResult<TContext, ResultTypeFromSelect<TSelectObject>>>
+  ): QueryBuilder<
+    WithResult<TContext, ResultTypeFromSelect<TSelectObject>, TSelectObject>
+  >
   select<TSelectValue extends ScalarSelectValue>(
-    callback: (refs: RefsForContext<TContext>) => TSelectValue,
-  ): QueryBuilder<WithResult<TContext, ResultTypeFromSelectValue<TSelectValue>>>
+    callback: (
+      refs: RefsForContext<TContext>,
+    ) => WithoutBareSubquery<TSelectValue>,
+  ): QueryBuilder<
+    WithResult<TContext, ResultTypeFromSelectValue<TSelectValue>, TSelectValue>
+  >
   select(
     callback: (
       refs: RefsForContext<TContext>,
     ) => SelectObject | ScalarSelectValue,
   ) {
     const aliases = this._getCurrentAliases()
-    const refProxy = createRefProxy(aliases) as RefsForContext<TContext>
+    const bindings = this._getCurrentBindings()
+    const refProxy = createRefProxy(
+      aliases,
+      bindings,
+    ) as RefsForContext<TContext>
     let selectObject = callback(refProxy)
 
     // Returning a top-level alias directly is equivalent to spreading it.
     // Leaf refs like `row.name` must remain scalar selections.
     if (isRefProxy(selectObject) && selectObject.__path.length === 1) {
       const sentinelKey = `__SPREAD_SENTINEL__${selectObject.__path[0]}__0`
-      selectObject = { [sentinelKey]: true }
+      selectObject = { [sentinelKey]: toExpression(selectObject) }
     }
 
-    const select = buildNestedSelect(selectObject, aliases)
+    const select = buildNestedSelect(selectObject, {
+      aliases,
+      bindingIds: collectDeclaredBindings(this._getQuery()),
+    })
 
-    return new BaseQueryBuilder({
-      ...this.query,
+    return this._clone({
       select: select,
       fnSelect: undefined, // remove the fnSelect clause if it exists
     }) as any
@@ -560,8 +659,8 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
     // Add $selected namespace if SELECT clause exists (either regular or functional)
     const refProxy = (
       this.query.select || this.query.fnSelect
-        ? createRefProxyWithSelected(aliases)
-        : createRefProxy(aliases)
+        ? createRefProxyWithSelected(aliases, this._getCurrentBindings())
+        : createRefProxy(aliases, this._getCurrentBindings())
     ) as RefsForContext<TContext>
     const result = callback(refProxy)
 
@@ -571,13 +670,22 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
         : {
             direction: options.direction ?? `asc`,
             nulls: options.nulls ?? `first`,
-            stringSort: options.stringSort,
-            locale:
-              options.stringSort === `locale` ? options.locale : undefined,
-            localeOptions:
-              options.stringSort === `locale`
-                ? options.localeOptions
-                : undefined,
+            ...(options.stringSort === `custom`
+              ? {
+                  stringSort: `custom`,
+                  compare: options.compare,
+                }
+              : {
+                  stringSort: options.stringSort,
+                  locale:
+                    options.stringSort === `locale`
+                      ? options.locale
+                      : undefined,
+                  localeOptions:
+                    options.stringSort === `locale`
+                      ? options.localeOptions
+                      : undefined,
+                }),
           }
 
     const makeOrderByClause = (res: any) => {
@@ -594,8 +702,7 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
 
     const existingOrderBy: OrderBy = this.query.orderBy || []
 
-    return new BaseQueryBuilder({
-      ...this.query,
+    return this._clone({
       orderBy: [...existingOrderBy, ...orderByClauses],
     }) as any
   }
@@ -603,7 +710,9 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
   /**
    * Group rows by one or more columns for aggregation
    *
-   * @param callback - A function that receives table references and returns the field(s) to group by
+   * @param keys - A function that receives table references and returns the
+   *   field(s) to group by. A query with no aggregate wraps it in `groupKeys()`;
+   *   aggregates such as `count()` bring the grouping code themselves.
    * @returns A QueryBuilder with grouping applied (enables aggregate functions in SELECT and HAVING)
    *
    * @example
@@ -626,11 +735,26 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
    *     category: sales.category,
    *     totalSales: sum(sales.amount)
    *   }))
+   *
+   * // Group without an aggregate
+   * query
+   *   .from({ orders: ordersCollection })
+   *   .groupBy(groupKeys(({orders}) => orders.status))
+   *   .select(({orders}) => ({ status: orders.status }))
    * ```
    */
-  groupBy(callback: GroupByCallback<TContext>): QueryBuilder<TContext> {
+  groupBy<const TKeys>(
+    keys: GroupByCallback<TContext, TKeys> | GroupKeys<TContext, TKeys>,
+  ): QueryBuilder<WithGrouping<TContext, TKeys>>
+  groupBy(
+    keys: GroupByCallback<TContext> | GroupKeys<TContext>,
+  ): QueryBuilder<TContext> | QueryBuilder<TContext & { hasGrouping: true }> {
+    const callback = typeof keys === `function` ? keys : keys.callback
     const aliases = this._getCurrentAliases()
-    const refProxy = createRefProxy(aliases) as RefsForContext<TContext>
+    const refProxy = createRefProxy(
+      aliases,
+      this._getCurrentBindings(),
+    ) as RefsForContext<TContext>
     const result = callback(refProxy)
 
     const newExpressions = Array.isArray(result)
@@ -639,9 +763,9 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
 
     // Extend existing groupBy expressions (multiple groupBy calls should accumulate)
     const existingGroupBy = this.query.groupBy || []
-    return new BaseQueryBuilder({
-      ...this.query,
+    return this._clone({
       groupBy: [...existingGroupBy, ...newExpressions],
+      ...(typeof keys === `function` ? {} : { grouping: keys.grouping }),
     }) as any
   }
 
@@ -651,6 +775,7 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
    *
    * @param count - Maximum number of rows to return
    * @returns A QueryBuilder with the limit applied
+   * @throws RangeError if PostgreSQL bigint conversion rejects count
    *
    * @example
    * ```ts
@@ -661,10 +786,9 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
    *   .limit(5)
    * ```
    */
-  limit(count: number): QueryBuilder<TContext> {
-    return new BaseQueryBuilder({
-      ...this.query,
-      limit: count,
+  limit(count: number | null): QueryBuilder<TContext> {
+    return this._clone({
+      limit: normalizeWindowCount(count) ?? undefined,
     }) as any
   }
 
@@ -685,10 +809,9 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
    *   .limit(pageSize)
    * ```
    */
-  offset(count: number): QueryBuilder<TContext> {
-    return new BaseQueryBuilder({
-      ...this.query,
-      offset: count,
+  offset(count: number | null): QueryBuilder<TContext> {
+    return this._clone({
+      offset: normalizeWindowCount(count) ?? 0,
     }) as any
   }
 
@@ -707,8 +830,7 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
    * ```
    */
   distinct(): QueryBuilder<TContext> {
-    return new BaseQueryBuilder({
-      ...this.query,
+    return this._clone({
       distinct: true,
     }) as any
   }
@@ -727,8 +849,7 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
    *```
    */
   findOne(): QueryBuilder<TContext & SingleResult> {
-    return new BaseQueryBuilder({
-      ...this.query,
+    return this._clone({
       // TODO: enforcing return only one result with also a default orderBy if none is specified
       // limit: 1,
       singleResult: true,
@@ -741,7 +862,13 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
 
     // Add the from alias
     if (this.query.from) {
-      aliases.push(this.query.from.alias)
+      if (this.query.from.type === `unionFrom`) {
+        aliases.push(...this.query.from.sources.map((source) => source.alias))
+      } else if (this.query.from.type === `unionAll`) {
+        aliases.push(`*`)
+      } else {
+        aliases.push(this.query.from.alias)
+      }
     }
 
     // Add join aliases
@@ -752,6 +879,22 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
     }
 
     return aliases
+  }
+
+  private _getCurrentBindings(): Map<string, string> {
+    const bindings = new Map<string, string>()
+    const from = this.query.from
+    if (from?.type === `unionFrom`) {
+      for (const source of from.sources) {
+        bindings.set(source.alias, source.bindingId)
+      }
+    } else if (from && from.type !== `unionAll`) {
+      bindings.set(from.alias, from.bindingId)
+    }
+    for (const join of this.query.join ?? []) {
+      bindings.set(join.from.alias, join.from.bindingId)
+    }
+    return bindings
   }
 
   /**
@@ -787,12 +930,21 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
        *     age: row.users.age + 1,
        *   }))
        * ```
+       *
+       * Child query builders, query expressions, and helpers such as eq(),
+       * toArray(), and materialize() cannot be returned from fn.select(). Use
+       * them as fields in select() so the compiler can add them to the query
+       * graph.
+       *
+       * Compiled Collection-valued includes cannot be inputs to fn.select(),
+       * including nested descendants. Use toArray() or materialize() in the
+       * upstream select(), or do parent-only functional work before adding
+       * live Collection includes with select().
        */
       select<TFuncSelectResult>(
         callback: (row: TContext[`schema`]) => TFuncSelectResult,
-      ): QueryBuilder<WithResult<TContext, TFuncSelectResult>> {
-        return new BaseQueryBuilder({
-          ...builder.query,
+      ): FnSelectQueryResult<TContext, TFuncSelectResult> {
+        return builder._clone({
           select: undefined, // remove the select clause if it exists
           fnSelect: callback,
         }) as any
@@ -815,8 +967,7 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
       where(
         callback: (row: TContext[`schema`]) => any,
       ): QueryBuilder<TContext> {
-        return new BaseQueryBuilder({
-          ...builder.query,
+        return builder._clone({
           fnWhere: [
             ...(builder.query.fnWhere || []),
             callback as (row: NamespacedRow) => any,
@@ -843,8 +994,7 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
       having(
         callback: (row: FunctionalHavingRow<TContext>) => any,
       ): QueryBuilder<TContext> {
-        return new BaseQueryBuilder({
-          ...builder.query,
+        return builder._clone({
           fnHaving: [
             ...(builder.query.fnHaving || []),
             callback as (row: NamespacedRow) => any,
@@ -860,345 +1010,180 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
     }
     return this.query as QueryIR
   }
+
+  /** Bind this query for one consumer. Later descriptor clauses wait for another consumer. */
+  _bindCollectionSources(
+    resolveCollection: CollectionResolver | undefined,
+  ): BaseQueryBuilder<TContext> {
+    if (!resolveCollection || !this.query.from) return this
+    const query = this._getQuery()
+    if (
+      !collectSourceRefs(query).some(
+        (source) => source.type === `descriptorRef`,
+      )
+    ) {
+      return this
+    }
+    return new BaseQueryBuilder<TContext>(
+      cloneQueryForPlacement(query, resolveCollection),
+      true,
+    )
+  }
 }
 
-// Helper to get a descriptive type name for error messages
-function getValueTypeName(value: unknown): string {
-  if (value === null) return `null`
-  if (value === undefined) return `undefined`
-  if (typeof value === `object`) return `object`
-  return typeof value
+// WHERE and HAVING admit bare boolean columns by converting their ref proxies.
+// Keep other values unchanged: JavaScript comparisons return primitives, which
+// must fail validation rather than becoming literal query expressions.
+function toCondition(value: BasicExpression): BasicExpression {
+  const expression = isRefProxy(value) ? toExpression(value) : value
+  if (!isExpressionLike(expression)) {
+    throw new InvalidWhereExpressionError(
+      // JavaScript callers can return null despite the callback's static type.
+      (expression as unknown) === null ? `null` : typeof expression,
+    )
+  }
+  return expression
 }
 
 // Helper to ensure we have a BasicExpression/Aggregate for a value
 function toExpr(value: any): BasicExpression | Aggregate {
-  if (value === undefined) return toExpression(null)
-  if (
-    value instanceof AggregateExpr ||
-    value instanceof FuncExpr ||
-    value instanceof PropRef ||
-    value instanceof ValueExpr
-  ) {
-    return value as BasicExpression | Aggregate
-  }
-  return toExpression(value)
+  return toExpression(value ?? null)
 }
 
-function isPlainObject(value: any): value is Record<string, any> {
+function isNestedSelectRecord(value: any): value is Record<string, any> {
   return (
-    value !== null &&
-    typeof value === `object` &&
+    isRecord(value) &&
+    !Array.isArray(value) &&
     !isExpressionLike(value) &&
-    !value.__refProxy
+    !isRefProxy(value)
   )
 }
 
-function buildNestedSelect(obj: any, parentAliases: Array<string> = []): any {
-  if (!isPlainObject(obj)) return toExpr(obj)
+function isBaseQueryBuilder(value: unknown): value is BaseQueryBuilder {
+  return value instanceof BaseQueryBuilder
+}
+
+function buildNestedSelect(
+  obj: any,
+  parentScope: ParentScope,
+  fieldName?: string,
+): any {
+  if (Array.isArray(obj)) {
+    return obj.some((value) => isRefProxy(value) || isExpressionLike(value))
+      ? new FuncExpr(
+          `array`,
+          obj.map((value) => toExpression(value ?? null)),
+        )
+      : toExpr(obj)
+  }
+  const directInclude = getIncludeWrapper(obj)
+  if (obj instanceof BaseQueryBuilder || directInclude?.kind === `include`) {
+    if (!fieldName) {
+      throw new Error(
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Conditional include branch is missing a field name`
+          : codedMessage(114),
+      )
+    }
+    if (obj instanceof BaseQueryBuilder)
+      throw new IncludeOperatorRequiredError(fieldName)
+    return directInclude!.runtime.builder.buildIncludeWrapper(
+      directInclude!,
+      parentScope,
+      fieldName,
+      true,
+      isBaseQueryBuilder,
+    )
+  }
+  if (directInclude && directInclude.kind !== `materialize`) {
+    return directInclude.runtime.builder.buildIncludeWrapper(
+      directInclude,
+      parentScope,
+      fieldName,
+      true,
+      isBaseQueryBuilder,
+    )
+  }
+  const directCaseWhenArgs = getCaseWhenWrapperArgs(obj)
+  if (directCaseWhenArgs) {
+    return buildConditionalSelect(directCaseWhenArgs, parentScope, fieldName)
+  }
+  if (!isNestedSelectRecord(obj)) return toExpr(obj)
   const out: Record<string, any> = {}
+  let spreadIndex = 0
   for (const [k, v] of Object.entries(obj)) {
     if (typeof k === `string` && k.startsWith(`__SPREAD_SENTINEL__`)) {
-      // Preserve sentinel key and its value (value is unimportant at compile time)
-      out[k] = v
+      // The proxy's process-wide key prevents JavaScript object spread from
+      // dropping a captured ref before we get here. Re-key by local order so
+      // equivalent query plans still have the same stable identity.
+      const base = k.slice(0, k.lastIndexOf(`__`))
+      out[`${base}__${++spreadIndex}`] = v
       continue
     }
-    if (v instanceof BaseQueryBuilder) {
-      out[k] = buildIncludesSubquery(v, k, parentAliases, `collection`)
+    if (v instanceof BaseQueryBuilder) throw new IncludeOperatorRequiredError(k)
+    const fieldInclude = getIncludeWrapper(v)
+    if (fieldInclude) {
+      out[k] = fieldInclude.runtime.builder.buildIncludeWrapper(
+        fieldInclude,
+        parentScope,
+        k,
+        false,
+        isBaseQueryBuilder,
+      )
       continue
     }
-    if (v instanceof ToArrayWrapper) {
-      if (!(v.query instanceof BaseQueryBuilder)) {
-        throw new Error(`toArray() must wrap a subquery builder`)
-      }
-      out[k] = buildIncludesSubquery(v.query, k, parentAliases, `array`)
+    const fieldCaseWhenArgs = getCaseWhenWrapperArgs(v)
+    if (fieldCaseWhenArgs) {
+      out[k] = buildConditionalSelect(fieldCaseWhenArgs, parentScope, k)
       continue
     }
-    if (v instanceof ConcatToArrayWrapper) {
-      if (!(v.query instanceof BaseQueryBuilder)) {
-        throw new Error(`concat(toArray(...)) must wrap a subquery builder`)
-      }
-      out[k] = buildIncludesSubquery(v.query, k, parentAliases, `concat`)
-      continue
-    }
-    out[k] = buildNestedSelect(v, parentAliases)
+    out[k] = buildNestedSelect(v, parentScope, k)
   }
   return out
 }
 
-/**
- * Recursively collects all PropRef nodes from an expression tree.
- */
-function collectRefsFromExpression(expr: BasicExpression): Array<PropRef> {
-  const refs: Array<PropRef> = []
-  switch (expr.type) {
-    case `ref`:
-      refs.push(expr)
-      break
-    case `func`:
-      for (const arg of (expr as any).args ?? []) {
-        refs.push(...collectRefsFromExpression(arg))
-      }
-      break
-    default:
-      break
-  }
-  return refs
-}
-
-/**
- * Checks whether a WHERE clause references any parent alias.
- */
-function referencesParent(where: Where, parentAliases: Array<string>): boolean {
-  const expr =
-    typeof where === `object` && `expression` in where
-      ? where.expression
-      : where
-  return collectRefsFromExpression(expr).some(
-    (ref) => ref.path[0] != null && parentAliases.includes(ref.path[0]),
-  )
-}
-
-/**
- * Builds an IncludesSubquery IR node from a child query builder.
- * Extracts the correlation condition from the child's WHERE clauses by finding
- * an eq() predicate that references both a parent alias and a child alias.
- */
-function buildIncludesSubquery(
-  childBuilder: BaseQueryBuilder,
-  fieldName: string,
-  parentAliases: Array<string>,
-  materialization: IncludesMaterialization,
-): IncludesSubquery {
-  const childQuery = childBuilder._getQuery()
-
-  // Collect child's own aliases
-  const childAliases: Array<string> = [childQuery.from.alias]
-  if (childQuery.join) {
-    for (const j of childQuery.join) {
-      childAliases.push(j.from.alias)
-    }
-  }
-
-  // Walk child's WHERE clauses to find the correlation condition.
-  // The correlation eq() may be a standalone WHERE or nested inside a top-level and().
-  let parentRef: PropRef | undefined
-  let childRef: PropRef | undefined
-  let correlationWhereIndex = -1
-  let correlationAndArgIndex = -1 // >= 0 when found inside an and()
-
-  if (childQuery.where) {
-    for (let i = 0; i < childQuery.where.length; i++) {
-      const where = childQuery.where[i]!
-      const expr =
-        typeof where === `object` && `expression` in where
-          ? where.expression
-          : where
-
-      // Try standalone eq()
-      if (
-        expr.type === `func` &&
-        expr.name === `eq` &&
-        expr.args.length === 2
-      ) {
-        const result = extractCorrelation(
-          expr.args[0]!,
-          expr.args[1]!,
-          parentAliases,
-          childAliases,
-        )
-        if (result) {
-          parentRef = result.parentRef
-          childRef = result.childRef
-          correlationWhereIndex = i
-          break
-        }
-      }
-
-      // Try inside top-level and()
-      if (
-        expr.type === `func` &&
-        expr.name === `and` &&
-        expr.args.length >= 2
-      ) {
-        for (let j = 0; j < expr.args.length; j++) {
-          const arg = expr.args[j]!
-          if (
-            arg.type === `func` &&
-            arg.name === `eq` &&
-            arg.args.length === 2
-          ) {
-            const result = extractCorrelation(
-              arg.args[0]!,
-              arg.args[1]!,
-              parentAliases,
-              childAliases,
-            )
-            if (result) {
-              parentRef = result.parentRef
-              childRef = result.childRef
-              correlationWhereIndex = i
-              correlationAndArgIndex = j
-              break
-            }
-          }
-        }
-        if (parentRef) break
-      }
-    }
-  }
-
-  if (!parentRef || !childRef || correlationWhereIndex === -1) {
+function buildConditionalSelect(
+  args: Array<unknown>,
+  parentScope: ParentScope,
+  fieldName?: string,
+): ConditionalSelect {
+  if (args.length < 2) {
     throw new Error(
-      `Includes subquery for "${fieldName}" must have a WHERE clause with an eq() condition ` +
-        `that correlates a parent field with a child field. ` +
-        `Example: .where(({child}) => eq(child.parentId, parent.id))`,
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `caseWhen() requires at least two arguments`
+        : codedMessage(122),
     )
   }
 
-  // Remove the correlation eq() from the child query's WHERE clauses.
-  // If it was inside an and(), remove just that arg (collapsing the and() if needed).
-  const modifiedWhere = [...childQuery.where!]
-  if (correlationAndArgIndex >= 0) {
-    const where = modifiedWhere[correlationWhereIndex]!
-    const expr =
-      typeof where === `object` && `expression` in where
-        ? where.expression
-        : where
-    const remainingArgs = (expr as any).args.filter(
-      (_: any, idx: number) => idx !== correlationAndArgIndex,
-    )
-    if (remainingArgs.length === 1) {
-      // Collapse and() with single remaining arg to just that expression
-      const isResidual =
-        typeof where === `object` && `expression` in where && where.residual
-      modifiedWhere[correlationWhereIndex] = isResidual
-        ? { expression: remainingArgs[0], residual: true }
-        : remainingArgs[0]
-    } else {
-      // Rebuild and() without the extracted arg
-      const newAnd = new FuncExpr(`and`, remainingArgs)
-      const isResidual =
-        typeof where === `object` && `expression` in where && where.residual
-      modifiedWhere[correlationWhereIndex] = isResidual
-        ? { expression: newAnd, residual: true }
-        : newAnd
-    }
-  } else {
-    modifiedWhere.splice(correlationWhereIndex, 1)
+  const hasDefaultValue = args.length % 2 === 1
+  const pairCount = Math.floor(args.length / 2)
+  const branches = []
+
+  for (let i = 0; i < pairCount; i++) {
+    branches.push({
+      condition: toExpression(args[i * 2]),
+      value: buildNestedSelect(args[i * 2 + 1], parentScope, fieldName),
+    })
   }
 
-  // Separate remaining WHEREs into pure-child vs parent-referencing
-  const pureChildWhere: Array<Where> = []
-  const parentFilters: Array<Where> = []
-  for (const w of modifiedWhere) {
-    if (referencesParent(w, parentAliases)) {
-      parentFilters.push(w)
-    } else {
-      pureChildWhere.push(w)
-    }
-  }
+  const defaultValue = hasDefaultValue
+    ? buildNestedSelect(args[args.length - 1], parentScope, fieldName)
+    : undefined
 
-  // Collect distinct parent PropRefs from parent-referencing filters
-  let parentProjection: Array<PropRef> | undefined
-  if (parentFilters.length > 0) {
-    const seen = new Set<string>()
-    parentProjection = []
-    for (const w of parentFilters) {
-      const expr = typeof w === `object` && `expression` in w ? w.expression : w
-      for (const ref of collectRefsFromExpression(expr)) {
-        if (
-          ref.path[0] != null &&
-          parentAliases.includes(ref.path[0]) &&
-          !seen.has(ref.path.join(`.`))
-        ) {
-          seen.add(ref.path.join(`.`))
-          parentProjection.push(ref)
-        }
-      }
-    }
-  }
-
-  const modifiedQuery: QueryIR = {
-    ...childQuery,
-    where: pureChildWhere.length > 0 ? pureChildWhere : undefined,
-  }
-
-  const rawChildSelect = modifiedQuery.select as any
-  const hasObjectSelect =
-    rawChildSelect === undefined || isPlainObject(rawChildSelect)
-  let includesQuery = modifiedQuery
-  let scalarField: string | undefined
-
-  if (materialization === `concat`) {
-    if (rawChildSelect === undefined || hasObjectSelect) {
-      throw new Error(
-        `concat(toArray(...)) for "${fieldName}" requires the subquery to select a scalar value`,
-      )
-    }
-  }
-
-  if (!hasObjectSelect) {
-    if (materialization === `collection`) {
-      throw new Error(
-        `Includes subquery for "${fieldName}" must select an object when materializing as a Collection`,
-      )
-    }
-
-    scalarField = INCLUDES_SCALAR_FIELD
-    includesQuery = {
-      ...modifiedQuery,
-      select: {
-        [scalarField]: rawChildSelect,
-      },
-    }
-  }
-
-  return new IncludesSubquery(
-    includesQuery,
-    parentRef,
-    childRef,
-    fieldName,
-    parentFilters.length > 0 ? parentFilters : undefined,
-    parentProjection,
-    materialization,
-    scalarField,
-  )
+  return new ConditionalSelect(branches, defaultValue)
 }
 
-/**
- * Checks if two eq() arguments form a parent-child correlation.
- * Returns the parent and child PropRefs if found, undefined otherwise.
- */
-function extractCorrelation(
-  argA: BasicExpression,
-  argB: BasicExpression,
-  parentAliases: Array<string>,
-  childAliases: Array<string>,
-): { parentRef: PropRef; childRef: PropRef } | undefined {
-  if (argA.type === `ref` && argB.type === `ref`) {
-    const aAlias = argA.path[0]
-    const bAlias = argB.path[0]
-
-    if (
-      aAlias &&
-      bAlias &&
-      parentAliases.includes(aAlias) &&
-      childAliases.includes(bAlias)
-    ) {
-      return { parentRef: argA, childRef: argB }
-    }
-
-    if (
-      aAlias &&
-      bAlias &&
-      parentAliases.includes(bAlias) &&
-      childAliases.includes(aAlias)
-    ) {
-      return { parentRef: argB, childRef: argA }
-    }
+/** Source declarations visible in this query's lexical scope. */
+function collectDeclaredBindings(query: QueryIR): Set<string> {
+  const bindings = new Set<string>()
+  const from = query.from
+  if (from.type === `unionFrom`) {
+    for (const source of from.sources) bindings.add(source.bindingId)
+  } else if (from.type !== `unionAll`) {
+    bindings.add(from.bindingId)
   }
-
-  return undefined
+  for (const join of query.join ?? []) bindings.add(join.from.bindingId)
+  return bindings
 }
 
 // Internal function to build a query from a callback
@@ -1210,21 +1195,19 @@ export function buildQuery<TContext extends Context>(
   return getQueryIR(result)
 }
 
-// Internal function to get the QueryIR from a builder
-export function getQueryIR(
-  builder: BaseQueryBuilder | QueryBuilder<any> | InitialQueryBuilder,
-): QueryIR {
-  return (builder as unknown as BaseQueryBuilder)._getQuery()
-}
+export { getQueryIR }
 
 // Type-only exports for the query builder
-export type InitialQueryBuilder = Pick<BaseQueryBuilder<Context>, `from`>
+export type InitialQueryBuilder = Pick<
+  BaseQueryBuilder<Context>,
+  `from` | `unionAll`
+>
 
 export type InitialQueryBuilderConstructor = new () => InitialQueryBuilder
 
 export type QueryBuilder<TContext extends Context> = Omit<
   BaseQueryBuilder<TContext>,
-  `from` | `_getQuery`
+  `from` | `unionAll` | `_getQuery`
 >
 
 // Main query builder class alias with the constructor type modified to hide all
@@ -1246,6 +1229,9 @@ export type QueryResult<T> = GetResult<ExtractContext<T>>
 export type {
   Context,
   ContextSchema,
+  ContextFromSource,
+  ContextFromUnionBranches,
+  ContextFromUnionSource,
   Source,
   GetResult,
   RefLeaf as Ref,
@@ -1253,6 +1239,7 @@ export type {
   // Types used in public method signatures that must be exported
   // for declaration emit to work (see https://github.com/TanStack/db/issues/1012)
   SchemaFromSource,
+  SingleSource,
   InferCollectionType,
   MergeContextWithJoinType,
   MergeContextForJoinCallback,

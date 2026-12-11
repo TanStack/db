@@ -1,5 +1,11 @@
-import { DiffTriggerOperation, sanitizeSQL } from '@powersync/common'
-import { or } from '@tanstack/db'
+import { DiffTriggerOperation, LogLevels, sanitizeSQL } from '@powersync/common'
+import {
+  IR,
+  or,
+  validateSyncPersistenceCapability,
+  whenSyncAccepted,
+  withCollectionConfigFactory,
+} from '@tanstack/db'
 import { compileSQLite } from './sqlite-compiler'
 import { PendingOperationStore } from './PendingOperationStore'
 import { PowerSyncTransactor } from './PowerSyncTransactor'
@@ -11,13 +17,12 @@ import type {
   CleanupFn,
   LoadSubsetOptions,
   OperationType,
+  SyncAppliedReceipt,
   SyncConfig,
 } from '@tanstack/db'
 import type {
   AnyTableColumnType,
   ExtractedTable,
-  ExtractedTableColumns,
-  MapBaseColumnType,
   OptionalExtractedTable,
 } from './helpers'
 import type {
@@ -25,7 +30,6 @@ import type {
   ConfigWithArbitraryCollectionTypes,
   ConfigWithSQLiteInputType,
   ConfigWithSQLiteTypes,
-  CustomSQLiteSerializer,
   EnhancedPowerSyncCollectionConfig,
   InferPowerSyncOutputType,
   PowerSyncCollectionConfig,
@@ -34,6 +38,14 @@ import type {
 import type { PendingOperation } from './PendingOperationStore'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type { LockContext, Table, TriggerDiffRecord } from '@powersync/common'
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    !!value &&
+    (typeof value === `object` || typeof value === `function`) &&
+    typeof (value as { then?: unknown }).then === `function`
+  )
+}
 
 /**
  * Creates PowerSync collection options for use with a standard Collection.
@@ -226,6 +238,18 @@ export function powerSyncCollectionOptions<
 export function powerSyncCollectionOptions<
   TTable extends Table,
   TSchema extends StandardSchemaV1<any> = never,
+>(
+  config: PowerSyncCollectionConfig<TTable, TSchema>,
+): ReturnType<typeof createPowerSyncCollectionConfig<TTable, TSchema>> {
+  const outputConfig = createPowerSyncCollectionConfig(config)
+  return withCollectionConfigFactory(outputConfig, () =>
+    createPowerSyncCollectionConfig(config),
+  )
+}
+
+function createPowerSyncCollectionConfig<
+  TTable extends Table,
+  TSchema extends StandardSchemaV1<any> = never,
 >(config: PowerSyncCollectionConfig<TTable, TSchema>) {
   const {
     database,
@@ -251,6 +275,7 @@ export function powerSyncCollectionOptions<
   type OutputType = InferPowerSyncOutputType<TTable, TSchema>
 
   const { viewName, trackMetadata: metadataIsTracked } = table
+  let syncSignal: AbortSignal | undefined
 
   /**
    * Deserializes data from the incoming sync stream
@@ -262,12 +287,15 @@ export function powerSyncCollectionOptions<
       return validation.value
     } else if (`issues` in validation) {
       const issueMessage = `Failed to validate incoming data for ${viewName}. Issues: ${validation.issues.map((issue) => `${issue.path} - ${issue.message}`)}`
-      database.logger.error(issueMessage)
+      database.logger.log({ level: LogLevels.error, message: issueMessage })
       onDeserializationError!(validation)
       throw new Error(issueMessage)
     } else {
       const unknownErrorMessage = `Unknown deserialization error for ${viewName}`
-      database.logger.error(unknownErrorMessage)
+      database.logger.log({
+        level: LogLevels.error,
+        message: unknownErrorMessage,
+      })
       onDeserializationError!({ issues: [{ message: unknownErrorMessage }] })
       throw new Error(unknownErrorMessage)
     }
@@ -304,12 +332,58 @@ export function powerSyncCollectionOptions<
    */
   const sync: SyncConfig<OutputType, string> = {
     sync: (params) => {
-      const { begin, write, collection, commit, markReady } = params
+      const persistence =
+        params.metadata === undefined
+          ? null
+          : validateSyncPersistenceCapability(params.metadata.persistence)
+      const {
+        begin,
+        write,
+        collection,
+        commit,
+        fail,
+        reportError,
+        reportHealthy,
+      } = params
+      // Readiness of this sync run: a reload runs `sync` again while the
+      // Collection still shows the previous run's status.
+      let ready = false
+      const markReady = () => {
+        ready = true
+        params.markReady()
+      }
       const abortController = new AbortController()
+      syncSignal = abortController.signal
+      let deserializationFailure: { error: unknown } | undefined
+      const throwIfDeserializationFailed = (): void => {
+        if (deserializationFailure) throw deserializationFailure.error
+      }
 
+      // A refused SQLite row makes this run inconsistent with its source.
+      // Keep its original cause and stop tracking; only a new run can resume.
+      const deserialize = (value: TableType): OutputType => {
+        throwIfDeserializationFailed()
+        try {
+          return deserializeSyncRow(value)
+        } catch (error) {
+          deserializationFailure = { error }
+          abortController.abort(error)
+          fail(error)
+          void disposeTrackingAfterAbort()
+          throw error
+        }
+      }
+
+      // Persisted first startup keeps ordinary batches even after timeout
+      // fallback. A retained reload keeps its atomic replacement.
+      const replacesRetainedRows =
+        collection.health.reloading &&
+        !collection._state.acceptedSyncedEntries().next().done
       let disposeTracking:
-        | ((options?: { context?: LockContext }) => Promise<void>)
-        | null = null
+        ((options?: { context?: LockContext }) => Promise<void>) | null = null
+      let trackingSetup: Promise<void> | null = null
+      let activeTrackingDisposal: Promise<void> | null = null
+      let abortTrackingDisposal: Promise<void> | null = null
 
       if (syncMode === `eager`) {
         return runEagerSync()
@@ -317,31 +391,128 @@ export function powerSyncCollectionOptions<
         return runOnDemandSync()
       }
 
-      async function createDiffTrigger(options: {
-        setupContext?: LockContext
-        when: Record<DiffTriggerOperation, string>
-        writeType: (rowId: string) => OperationType
-        batchQuery: (
-          lockContext: LockContext,
-          batchSize: number,
-          cursor: number,
-        ) => Promise<Array<TableType>>
-        onReady: () => void
-      }) {
-        const { setupContext, when, writeType, batchQuery, onReady } = options
+      /**
+       * Disposes the current diff trigger, if one is active, and clears the
+       * tracking state.
+       */
+      async function safelyDisposeTracking(
+        context?: LockContext,
+      ): Promise<void> {
+        // Cleanup can race trigger creation. Wait until the disposer has been
+        // published so an abort cannot strand a freshly-created trigger.
+        const setup = trackingSetup
+        if (setup) {
+          await setup.catch(() => undefined)
+        }
+
+        const dispose = disposeTracking
+        if (!dispose) {
+          // Reconciliation may have claimed the disposer after this caller
+          // observed setup. Join that invocation instead of settling early.
+          await activeTrackingDisposal
+          return
+        }
+
+        disposeTracking = null
+        let disposal: Promise<void>
+        try {
+          disposal = Promise.resolve(dispose(context ? { context } : undefined))
+        } catch (error) {
+          disposal = Promise.reject(error)
+        }
+        activeTrackingDisposal = disposal
+        try {
+          await disposal
+        } finally {
+          if (activeTrackingDisposal === disposal) {
+            activeTrackingDisposal = null
+          }
+        }
+      }
+
+      function disposeTrackingAfterAbort(): Promise<void> {
+        const disposal = (abortTrackingDisposal ??= safelyDisposeTracking())
+        // Abort event dispatch does not observe a listener's returned promise.
+        // The eager cleanup callback awaits this same promise below.
+        void disposal.catch(() => undefined)
+        return disposal
+      }
+
+      async function establishTracking(
+        options: Parameters<typeof createDiffTrigger>[0],
+        appliedReceipts: Array<SyncAppliedReceipt>,
+      ): Promise<void> {
+        const setup = (async () => {
+          const dispose = await createDiffTrigger(options, appliedReceipts)
+          disposeTracking = dispose
+        })()
+        trackingSetup = setup
+
+        try {
+          await setup
+        } finally {
+          if (trackingSetup === setup) {
+            trackingSetup = null
+          }
+        }
+      }
+
+      async function createDiffTrigger(
+        options: {
+          setupContext?: LockContext
+          // The load reads every row and replaces the rows the Collection
+          // holds.
+          snapshot?: boolean
+          afterRead?: () => Promise<void>
+          onInitialRow?: (value: OutputType) => void
+          when: Record<DiffTriggerOperation, string>
+          writeType: (rowId: string) => OperationType
+          batchQuery: (
+            lockContext: LockContext,
+            batchSize: number,
+            cursor: number,
+          ) => Promise<Array<TableType>>
+        },
+        appliedReceipts: Array<SyncAppliedReceipt>,
+      ) {
+        const {
+          setupContext,
+          snapshot,
+          afterRead,
+          onInitialRow,
+          when,
+          writeType,
+          batchQuery,
+        } = options
 
         return await database.triggers.createDiffTrigger({
           source: viewName,
           destination: trackedTableName,
+          columns: table.columns.map((column) => column.name),
           setupContext,
           when,
           hooks: {
             beforeCreate: async (context) => {
+              // A retained reload uses one snapshot across its source reads.
+              // Other initial loads and subset loads keep batch commits. A
+              // transaction begins after its SQLite batch query completes.
+              // A failed query opens no transaction for that batch.
+              const batches: Array<Array<TableType>> = []
+              const apply = () => {
+                begin({ snapshot })
+                for (const row of batches.splice(0).flat()) {
+                  const type = writeType(row.id)
+                  const value = deserialize(row)
+                  onInitialRow?.(value)
+                  write({ type, value })
+                }
+                const applied = commit()
+                if (applied !== true) void applied.catch(() => undefined)
+                appliedReceipts.push(applied)
+              }
               let currentBatchCount = syncBatchSize
               let cursor = 0
               while (currentBatchCount == syncBatchSize) {
-                begin()
-
                 const batchItems = await batchQuery(
                   context,
                   syncBatchSize,
@@ -349,40 +520,57 @@ export function powerSyncCollectionOptions<
                 )
                 currentBatchCount = batchItems.length
                 cursor += currentBatchCount
-                for (const row of batchItems) {
-                  write({
-                    type: writeType(row.id),
-                    value: deserializeSyncRow(row),
-                  })
-                }
-                commit()
+                batches.push(batchItems)
+                if (!snapshot) apply()
               }
-              onReady()
-              database.logger.info(
-                `Sync is ready for ${viewName} into ${trackedTableName}`,
-              )
+              if (snapshot) apply()
+              if (afterRead) await afterRead()
+              database.logger.log({
+                level: LogLevels.info,
+                message: `Sync is ready for ${viewName} into ${trackedTableName}`,
+              })
             },
           },
         })
       }
 
       async function flushDiffRecords(): Promise<void> {
+        if (deserializationFailure) return
+        // PowerSync can notify after creating the tracking table but before its
+        // create call returns. Preserve that notification until the disposer,
+        // which proves the trigger is usable, has been published.
+        const setup = trackingSetup
+        if (setup) {
+          await setup.catch(() => undefined)
+        }
+        if (!disposeTracking || abortController.signal.aborted) {
+          return
+        }
+
+        const ignoredReceipts: Array<SyncAppliedReceipt> = []
         await database
           .writeTransaction(async (context) => {
-            await flushDiffRecordsWithContext(context)
+            await flushDiffRecordsWithContext(context, ignoredReceipts)
           })
           .catch((error) => {
-            database.logger.error(
-              `An error has been detected in the sync handler`,
+            database.logger.log({
+              level: LogLevels.error,
+              message: `An error has been detected in the sync handler`,
               error,
-            )
+            })
           })
       }
 
       // We can use this directly if we want to pair a flush with dispose+recreate diff trigger.
       async function flushDiffRecordsWithContext(
         context: LockContext,
+        appliedReceipts: Array<SyncAppliedReceipt>,
       ): Promise<void> {
+        // There is nothing to flush if no tracking table is currently active.
+        if (!disposeTracking || deserializationFailure) {
+          return
+        }
+
         try {
           begin()
           const operations = await context.getAll<TriggerDiffRecord>(
@@ -392,13 +580,13 @@ export function powerSyncCollectionOptions<
 
           for (const op of operations) {
             const { id, operation, timestamp, value } = op
-            const parsedValue = deserializeSyncRow({
+            const parsedValue = deserialize({
               id,
               ...JSON.parse(value),
             })
             const parsedPreviousValue =
               op.operation == DiffTriggerOperation.UPDATE
-                ? deserializeSyncRow({
+                ? deserialize({
                     id,
                     ...JSON.parse(op.previous_value),
                   })
@@ -419,21 +607,31 @@ export function powerSyncCollectionOptions<
           // clear the current operations
           await context.execute(`DELETE FROM ${trackedTableName}`)
 
-          commit()
-          pendingOperationStore.resolvePendingFor(pendingOperations)
-        } catch (error) {
-          database.logger.error(
-            `An error has been detected in the sync handler`,
-            error,
+          const applied = commit()
+          appliedReceipts.push(applied)
+          // Mutation persistence is what releases the Collection's FIFO gate.
+          // Confirm these local operations after the sync transaction is
+          // staged; waiting for its applied receipt would deadlock the user
+          // transaction that currently parks it.
+          pendingOperationStore.resolvePendingFor(
+            pendingOperations,
+            abortController.signal,
           )
+        } catch (error) {
+          database.logger.log({
+            level: LogLevels.error,
+            message: `An error has been detected in the sync handler`,
+            error,
+          })
         }
       }
 
       // The sync function needs to be synchronous.
       async function start(afterOnChangeRegistered?: () => Promise<void>) {
-        database.logger.info(
-          `Sync is starting for ${viewName} into ${trackedTableName}`,
-        )
+        database.logger.log({
+          level: LogLevels.info,
+          message: `Sync is starting for ${viewName} into ${trackedTableName}`,
+        })
         database.onChangeWithCallback(
           {
             onChange: async () => {
@@ -451,12 +649,12 @@ export function powerSyncCollectionOptions<
 
         // If the abort controller was aborted while processing the request above
         if (abortController.signal.aborted) {
-          await disposeTracking?.()
+          await disposeTrackingAfterAbort()
         } else {
           abortController.signal.addEventListener(
             `abort`,
-            async () => {
-              await disposeTracking?.()
+            () => {
+              void disposeTrackingAfterAbort()
             },
             { once: true },
           )
@@ -467,126 +665,384 @@ export function powerSyncCollectionOptions<
       // Registers a diff trigger for the entire table.
       function runEagerSync() {
         let onUnload: CleanupFn | void | null = null
+        let onUnloadStarted = false
 
-        start(async () => {
-          onUnload = await restConfig.onLoad?.()
-
-          disposeTracking = await createDiffTrigger({
-            when: {
-              [DiffTriggerOperation.INSERT]: `TRUE`,
-              [DiffTriggerOperation.UPDATE]: `TRUE`,
-              [DiffTriggerOperation.DELETE]: `TRUE`,
-            },
-            writeType: (_rowId: string) => `insert`,
-            batchQuery: (
-              lockContext: LockContext,
-              batchSize: number,
-              cursor: number,
-            ) =>
-              lockContext.getAll<TableType>(
-                sanitizeSQL`SELECT * FROM ${viewName} LIMIT ? OFFSET ?`,
-                [batchSize, cursor],
-              ),
-            onReady: () => markReady(),
-          })
-        }).catch((error) =>
-          database.logger.error(
-            `Could not start syncing process for ${viewName} into ${trackedTableName}`,
-            error,
-          ),
-        )
-
-        return () => {
-          database.logger.info(
-            `Sync has been stopped for ${viewName} into ${trackedTableName}`,
-          )
-          abortController.abort()
-          onUnload?.()
-        }
-      }
-
-      // On-demand mode.
-      // Registers a diff trigger for the active WHERE expressions.
-      function runOnDemandSync() {
-        let onUnloadSubset: CleanupFn | void | null = null
-
-        start().catch((error) =>
-          database.logger.error(
-            `Could not start syncing process for ${viewName} into ${trackedTableName}`,
-            error,
-          ),
-        )
-
-        // Tracks all active WHERE expressions for on-demand sync filtering.
-        // Each loadSubset call pushes its predicate; unloadSubset removes it.
-        const activeWhereExpressions: Array<LoadSubsetOptions['where']> = []
-
-        const loadSubset = async (
-          options?: LoadSubsetOptions,
-        ): Promise<void> => {
-          if (options) {
-            activeWhereExpressions.push(options.where)
-            onUnloadSubset = await restConfig.onLoadSubset?.(options)
-          }
-
-          if (activeWhereExpressions.length === 0) {
-            await database.writeLock(async (ctx) => {
-              await flushDiffRecordsWithContext(ctx)
-              await disposeTracking?.({ context: ctx })
-            })
+        const startup = start(async () => {
+          const cleanup = await restConfig.onLoad?.()
+          onUnload = cleanup
+          if (abortController.signal.aborted) {
             return
           }
 
-          const combinedWhere =
-            activeWhereExpressions.length === 1
-              ? activeWhereExpressions[0]
-              : or(
-                  activeWhereExpressions[0],
-                  activeWhereExpressions[1],
-                  ...activeWhereExpressions.slice(2),
-                )
-
-          const compiledNewData = compileSQLite(
-            { where: combinedWhere },
-            { jsonColumn: 'NEW.data' },
-          )
-
-          const compiledOldData = compileSQLite(
-            { where: combinedWhere },
-            { jsonColumn: 'OLD.data' },
-          )
-
-          const compiledView = compileSQLite({ where: combinedWhere })
-
-          const newDataWhenClause = toInlinedWhereClause(compiledNewData)
-          const oldDataWhenClause = toInlinedWhereClause(compiledOldData)
-          const viewWhereClause = toInlinedWhereClause(compiledView)
-
-          await database.writeLock(async (ctx) => {
-            await flushDiffRecordsWithContext(ctx)
-            await disposeTracking?.({ context: ctx })
-
-            disposeTracking = await createDiffTrigger({
-              setupContext: ctx,
+          const appliedReceipts: Array<SyncAppliedReceipt> = []
+          const listed =
+            persistence && !replacesRetainedRows ? new Set<string>() : undefined
+          await establishTracking(
+            {
+              // Retained reloads replace atomically; fresh persisted startup
+              // keeps source batches and reconciles only restored omissions.
+              snapshot:
+                persistence === null
+                  ? !collection._state.acceptedSyncedEntries().next().done
+                  : replacesRetainedRows,
+              afterRead:
+                listed && persistence
+                  ? async () => {
+                      await persistence.hydrateBaseline()
+                      if (abortController.signal.aborted) return
+                      // Copy omitted keys before committing: a synchronous
+                      // commit can change the accepted-row iterator's backing map.
+                      // Source rows remain batched; only omitted keys are retained.
+                      const gone: Array<string> = []
+                      for (const [
+                        key,
+                      ] of collection._state.acceptedSyncedEntries()) {
+                        if (!listed.has(key)) gone.push(key)
+                      }
+                      listed.clear()
+                      for (
+                        let first = 0;
+                        first < gone.length;
+                        first += syncBatchSize
+                      ) {
+                        begin()
+                        for (const key of gone.slice(
+                          first,
+                          first + syncBatchSize,
+                        ))
+                          write({ type: `delete`, key })
+                        const applied = commit()
+                        if (applied !== true)
+                          void applied.catch(() => undefined)
+                        appliedReceipts.push(applied)
+                      }
+                    }
+                  : undefined,
               when: {
-                [DiffTriggerOperation.INSERT]: newDataWhenClause,
-                [DiffTriggerOperation.UPDATE]: `(${newDataWhenClause}) OR (${oldDataWhenClause})`,
-                [DiffTriggerOperation.DELETE]: oldDataWhenClause,
+                [DiffTriggerOperation.INSERT]: `TRUE`,
+                [DiffTriggerOperation.UPDATE]: `TRUE`,
+                [DiffTriggerOperation.DELETE]: `TRUE`,
               },
-              writeType: (rowId: string) =>
-                collection.has(rowId) ? `update` : `insert`,
+              onInitialRow: listed
+                ? (value) => {
+                    listed.add(asPowerSyncRecord(value).id)
+                  }
+                : undefined,
+              writeType: (_rowId: string) => `insert`,
               batchQuery: (
                 lockContext: LockContext,
                 batchSize: number,
                 cursor: number,
               ) =>
                 lockContext.getAll<TableType>(
-                  `SELECT * FROM ${viewName} WHERE ${viewWhereClause} LIMIT ? OFFSET ?`,
+                  sanitizeSQL`SELECT * FROM ${viewName} LIMIT ? OFFSET ?`,
                   [batchSize, cursor],
                 ),
-              onReady: () => {},
-            })
+            },
+            appliedReceipts,
+          )
+          // Readiness counts accepted rows. A mutation handler waits for it,
+          // and its own persisting transaction holds the startup rows.
+          await Promise.all(appliedReceipts.map(whenSyncAccepted))
+          markReady()
+        }).catch((error) => {
+          database.logger.log({
+            level: LogLevels.error,
+            message: `Could not start syncing process for ${viewName} into ${trackedTableName}`,
+            error,
           })
+          if (!ready) {
+            fail(error)
+            // A failed first load ends this sync run, so its change watcher
+            // and any diff trigger it set up are released now, not at cleanup.
+            abortController.abort()
+            void disposeTrackingAfterAbort()
+          }
+        })
+
+        const invokeOnUnload = (): void | Promise<void> => {
+          if (onUnloadStarted || !onUnload) return
+          onUnloadStarted = true
+          const cleanup = onUnload
+          onUnload = null
+          return cleanup()
+        }
+
+        return async () => {
+          database.logger.log({
+            level: LogLevels.info,
+            message: `Sync has been stopped for ${viewName} into ${trackedTableName}`,
+          })
+          abortController.abort()
+          const trackingDisposal = disposeTrackingAfterAbort()
+
+          let onUnloadFailure: { error: unknown } | undefined
+          const settleOnUnload = async () => {
+            try {
+              await invokeOnUnload()
+            } catch (error) {
+              onUnloadFailure ??= { error }
+            }
+          }
+
+          // Invoke an already-installed callback in this stack, but also wait
+          // for startup to publish a callback acquired concurrently with abort.
+          const settlements = await Promise.allSettled([
+            startup,
+            trackingDisposal,
+            settleOnUnload(),
+          ])
+          const disposalSettlement = settlements[1]
+          await settleOnUnload()
+          if (disposalSettlement.status === `rejected` && onUnloadFailure) {
+            throw new AggregateError(
+              [disposalSettlement.reason, onUnloadFailure.error],
+              `PowerSync tracking disposal and load-hook cleanup both failed`,
+              { cause: disposalSettlement.reason },
+            )
+          }
+          if (disposalSettlement.status === `rejected`) {
+            throw disposalSettlement.reason
+          }
+          if (onUnloadFailure) throw onUnloadFailure.error
+        }
+      }
+
+      // On-demand mode.
+      // Registers a diff trigger for the active WHERE expressions.
+      function runOnDemandSync() {
+        type DemandRecord = {
+          options: LoadSubsetOptions
+          active: boolean
+          cleanup?: CleanupFn
+        }
+        type PendingRelease = {
+          options: LoadSubsetOptions
+          failures: number
+        }
+        type DemandCleanupTask = {
+          order: number
+          promise: Promise<unknown>
+        }
+        type DemandCleanupFailure = {
+          order: number
+          error: unknown
+        }
+        type DemandCleanupCollector = {
+          tasks: Array<DemandCleanupTask>
+          ownedTasks: Set<Promise<unknown>>
+          failures: Array<DemandCleanupFailure>
+          nextOrder: number
+        }
+
+        const demands = new Map<LoadSubsetOptions, DemandRecord>()
+        const releasedSubsets = new WeakSet<LoadSubsetOptions>()
+        const pendingReleases: Array<PendingRelease> = []
+        const pendingDemandLoads = new Set<Promise<void>>()
+        const pendingDemandCleanups = new Set<Promise<unknown>>()
+        let trackingRevision = 0
+        let reconciledTrackingRevision = 0
+        let rebuildPromise: Promise<void> | null = null
+        let drainingReleases = false
+        let releaseRetryTimer: ReturnType<typeof setTimeout> | undefined
+        let demandCleanupCollector: DemandCleanupCollector | null = null
+        const startup = start()
+        void startup.catch((error) =>
+          database.logger.log({
+            level: LogLevels.error,
+            message: `Could not start syncing process for ${viewName} into ${trackedTableName}`,
+            error,
+          }),
+        )
+
+        const activeWhereExpressions = () =>
+          Array.from(demands.values())
+            .filter((demand) => demand.active)
+            // A missing predicate supports every row when demands are unioned.
+            .map((demand) => demand.options.where ?? new IR.Value(true))
+
+        // One reconciliation owns every queued revision so callers cannot
+        // settle against a stale trigger configuration.
+        // Set while a failed rebuild may have left the source untracked.
+        let trackingOutage = false
+        const reconcileTracking = async (): Promise<void> => {
+          while (
+            !abortController.signal.aborted &&
+            reconciledTrackingRevision !== trackingRevision
+          ) {
+            const revision = trackingRevision
+            const isCurrent = () =>
+              !abortController.signal.aborted && trackingRevision === revision
+            const appliedReceipts: Array<SyncAppliedReceipt> = []
+
+            await database.writeLock(async (ctx) => {
+              if (!isCurrent()) return
+              await flushDiffRecordsWithContext(ctx, appliedReceipts)
+              if (!isCurrent()) return
+              await safelyDisposeTracking(ctx)
+              if (!isCurrent()) return
+
+              const active = activeWhereExpressions()
+              // Tracking was absent during an outage. Positive baseline rows
+              // alone cannot reveal deletes or predicate exits from that gap.
+              const missing = trackingOutage
+                ? new Set(collection.keys())
+                : undefined
+              if (active.length > 0) {
+                const combinedWhere =
+                  active.length === 1
+                    ? active[0]
+                    : or(active[0], active[1], ...active.slice(2))
+                const compiledNewData = compileSQLite(
+                  { where: combinedWhere },
+                  { jsonColumn: 'NEW.data' },
+                )
+                const compiledOldData = compileSQLite(
+                  { where: combinedWhere },
+                  { jsonColumn: 'OLD.data' },
+                )
+                const compiledView = compileSQLite({ where: combinedWhere })
+                const newDataWhenClause = toInlinedWhereClause(compiledNewData)
+                const oldDataWhenClause = toInlinedWhereClause(compiledOldData)
+                const viewWhereClause = toInlinedWhereClause(compiledView)
+                await establishTracking(
+                  {
+                    setupContext: ctx,
+                    when: {
+                      [DiffTriggerOperation.INSERT]: newDataWhenClause,
+                      [DiffTriggerOperation.UPDATE]: `(${newDataWhenClause}) OR (${oldDataWhenClause})`,
+                      [DiffTriggerOperation.DELETE]: oldDataWhenClause,
+                    },
+                    writeType: (rowId: string) =>
+                      collection.has(rowId) ? `update` : `insert`,
+                    batchQuery: (
+                      lockContext: LockContext,
+                      batchSize: number,
+                      cursor: number,
+                    ) =>
+                      lockContext
+                        .getAll<TableType>(
+                          `SELECT * FROM ${viewName} WHERE ${viewWhereClause} LIMIT ? OFFSET ?`,
+                          [batchSize, cursor],
+                        )
+                        .then((rows) => {
+                          for (const row of rows) missing?.delete(row.id)
+                          return rows
+                        }),
+                  },
+                  appliedReceipts,
+                )
+              }
+              if (!isCurrent()) await safelyDisposeTracking(ctx)
+              else if (missing?.size) {
+                begin()
+                for (const key of missing) write({ type: `delete`, key })
+                appliedReceipts.push(commit())
+              }
+            })
+            await Promise.all(appliedReceipts)
+            if (isCurrent()) {
+              reconciledTrackingRevision = revision
+              // Replacing the trigger alone does not restore change tracking:
+              // its baseline writes must also apply before sync works again.
+              if (trackingOutage) {
+                trackingOutage = false
+                reportHealthy()
+              }
+            }
+          }
+        }
+
+        const rebuildTracking = async (): Promise<void> => {
+          // New demand can join after reconciliation exits but before its
+          // shared promise clears. Each waiter must check its revision again.
+          while (
+            !abortController.signal.aborted &&
+            reconciledTrackingRevision !== trackingRevision
+          ) {
+            throwIfDeserializationFailed()
+            await (rebuildPromise ??= reconcileTracking()
+              .catch((error) => {
+                // A rebuild may already have removed every active diff trigger,
+                // so rows can grow stale. Later demand rebuilds again, so after
+                // Collection readiness this is a failureReason, not fail().
+                if (abortController.signal.aborted) {
+                  // Cleanup or fatal refusal already ended tracking.
+                } else if (ready) {
+                  trackingOutage = true
+                  reportError(error)
+                } else fail(error)
+                throw error
+              })
+              .finally(() => {
+                rebuildPromise = null
+              }))
+          }
+          throwIfDeserializationFailed()
+        }
+
+        const loadSubset = async (
+          options: LoadSubsetOptions,
+        ): Promise<void> => {
+          throwIfDeserializationFailed()
+          if (abortController.signal.aborted) return
+          // Never create a trigger that has no observer to drain its diff table.
+          await startup
+          throwIfDeserializationFailed()
+          if (
+            // Cleanup can run while startup is pending.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+            abortController.signal.aborted ||
+            releasedSubsets.has(options) ||
+            options.signal?.aborted
+          ) {
+            return
+          }
+
+          const demand: DemandRecord = { options, active: false }
+          demands.set(options, demand)
+          try {
+            const cleanup = await restConfig.onLoadSubset?.(options)
+            if (cleanup) demand.cleanup = cleanup
+          } catch (error) {
+            demands.delete(options)
+            const collector = demandCleanupCollector
+            if (collector) {
+              collector.failures.push({
+                order: collector.nextOrder++,
+                error,
+              })
+            }
+            throw error
+          }
+
+          if (deserializationFailure) {
+            cleanupDemand(demand)
+            throw deserializationFailure.error
+          }
+          if (
+            // The user hook can reenter cleanup.
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+            abortController.signal.aborted ||
+            releasedSubsets.has(options) ||
+            options.signal?.aborted ||
+            demands.get(options) !== demand
+          ) {
+            cleanupDemand(demand)
+            return
+          }
+
+          demand.active = true
+          trackingRevision++
+          await rebuildTracking()
+        }
+
+        const trackLoadSubset = (options: LoadSubsetOptions): Promise<void> => {
+          const task = loadSubset(options)
+          pendingDemandLoads.add(task)
+          const finish = () => pendingDemandLoads.delete(task)
+          void task.then(finish, finish)
+          return task
         }
 
         const toInlinedWhereClause = (compiled: {
@@ -601,63 +1057,242 @@ export function powerSyncCollectionOptions<
           )
         }
 
-        const unloadSubset = async (options: LoadSubsetOptions) => {
-          onUnloadSubset?.()
+        const reportDemandCleanupFailure = (error: unknown): void => {
+          database.logger.log({
+            level: LogLevels.error,
+            message: `Could not clean up subset hook for ${viewName}`,
+            error,
+          })
+        }
 
-          const idx = activeWhereExpressions.indexOf(options.where)
-          if (idx !== -1) {
-            activeWhereExpressions.splice(idx, 1)
+        const cleanupDemand = (demand: DemandRecord): void => {
+          demands.delete(demand.options)
+          const collector = demandCleanupCollector
+          const order = collector ? collector.nextOrder++ : undefined
+          try {
+            const cleanup = demand.cleanup
+            demand.cleanup = undefined
+            const result: unknown = cleanup?.()
+            if (!isPromiseLike(result)) return
+
+            const task = Promise.resolve(result)
+            pendingDemandCleanups.add(task)
+            const finish = () => pendingDemandCleanups.delete(task)
+            void task.then(finish, finish)
+            if (collector) {
+              collector.tasks.push({ order: order!, promise: task })
+              collector.ownedTasks.add(task)
+              void task.catch(() => undefined)
+            } else {
+              void task.catch((error) => {
+                if (!demandCleanupCollector?.ownedTasks.has(task)) {
+                  reportDemandCleanupFailure(error)
+                }
+              })
+            }
+          } catch (error) {
+            if (collector) {
+              collector.failures.push({ order: order!, error })
+            } else {
+              reportDemandCleanupFailure(error)
+            }
           }
+        }
 
-          // Evict rows that were exclusively loaded by the departing predicate.
-          // These are rows matching the departing WHERE that are no longer covered
-          // by any remaining active predicate.
+        const throwDemandCleanupFailures = (
+          collector: DemandCleanupCollector,
+          primaryFailures: ReadonlyArray<unknown> = [],
+        ): void => {
+          const errors = [
+            ...primaryFailures,
+            ...collector.failures
+              .slice()
+              .sort((left, right) => left.order - right.order)
+              .map(({ error }) => error),
+          ]
+          if (errors.length === 1) throw errors[0]
+          if (errors.length > 1) {
+            throw new AggregateError(errors, `PowerSync cleanup failed`, {
+              cause: errors[0],
+            })
+          }
+        }
+
+        const performPhysicalRelease = async (
+          options: LoadSubsetOptions,
+        ): Promise<void> => {
           const compiledDeparting = compileSQLite({ where: options.where })
           const departingWhereSQL = toInlinedWhereClause(compiledDeparting)
+          let rowsToEvict: Array<{ id: string }>
+          for (;;) {
+            if (abortController.signal.aborted) return
+            const revision = trackingRevision
+            const active = activeWhereExpressions()
+            let evictionSQL: string
+            if (active.length === 0) {
+              evictionSQL = `SELECT id FROM ${viewName} WHERE ${departingWhereSQL}`
+            } else {
+              const combinedRemaining =
+                active.length === 1
+                  ? active[0]!
+                  : or(active[0], active[1], ...active.slice(2))
+              const compiledRemaining = compileSQLite({
+                where: combinedRemaining,
+              })
+              const remainingWhereSQL = toInlinedWhereClause(compiledRemaining)
+              evictionSQL = `SELECT id FROM ${viewName} WHERE (${departingWhereSQL}) AND NOT (${remainingWhereSQL})`
+            }
 
-          let evictionSQL: string
-          if (activeWhereExpressions.length === 0) {
-            evictionSQL = `SELECT id FROM ${viewName} WHERE ${departingWhereSQL}`
-          } else {
-            const combinedRemaining =
-              activeWhereExpressions.length === 1
-                ? activeWhereExpressions[0]!
-                : or(
-                    activeWhereExpressions[0],
-                    activeWhereExpressions[1],
-                    ...activeWhereExpressions.slice(2),
-                  )
-            const compiledRemaining = compileSQLite({
-              where: combinedRemaining,
-            })
-            const remainingWhereSQL = toInlinedWhereClause(compiledRemaining)
-            evictionSQL = `SELECT id FROM ${viewName} WHERE (${departingWhereSQL}) AND NOT (${remainingWhereSQL})`
+            rowsToEvict = await database.getAll<{ id: string }>(evictionSQL)
+            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- cleanup can run during the query
+            if (abortController.signal.aborted) return
+            if (trackingRevision === revision) break
           }
-
-          const rowsToEvict = await database.getAll<{ id: string }>(evictionSQL)
           if (rowsToEvict.length > 0) {
             begin()
             for (const { id } of rowsToEvict) {
               write({ type: `delete`, key: id })
             }
-            commit()
+            void commit()
           }
+          await rebuildTracking()
+        }
 
-          // Recreate the diff trigger for the remaining active WHERE expressions.
-          await loadSubset()
+        function scheduleReleaseDrain(delay = 0): void {
+          if (
+            abortController.signal.aborted ||
+            drainingReleases ||
+            releaseRetryTimer
+          )
+            return
+          if (delay > 0) {
+            releaseRetryTimer = setTimeout(() => {
+              releaseRetryTimer = undefined
+              void drainReleases()
+            }, delay)
+            return
+          }
+          void drainReleases()
+        }
+
+        async function drainReleases(): Promise<void> {
+          if (abortController.signal.aborted || drainingReleases) return
+          drainingReleases = true
+          let retryDelay = 0
+          try {
+            const attempts = pendingReleases.length
+            for (
+              let index = 0;
+              // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- each release can reenter cleanup
+              !abortController.signal.aborted && index < attempts;
+              index++
+            ) {
+              const pending = pendingReleases.shift()!
+              try {
+                await performPhysicalRelease(pending.options)
+              } catch (error) {
+                pending.failures++
+                pendingReleases.push(pending)
+                const delay = Math.min(
+                  1000 * 2 ** (pending.failures - 1),
+                  30000,
+                )
+                retryDelay =
+                  retryDelay === 0 ? delay : Math.min(retryDelay, delay)
+                database.logger.log({
+                  level: LogLevels.error,
+                  message: `Could not release subset tracking for ${viewName}; retrying`,
+                  error,
+                })
+              }
+            }
+          } finally {
+            drainingReleases = false
+          }
+          if (pendingReleases.length > 0) scheduleReleaseDrain(retryDelay)
+        }
+
+        const unloadSubset = (options: LoadSubsetOptions): void => {
+          releasedSubsets.add(options)
+          const demand = demands.get(options)
+          if (!demand) return
+
+          const wasActive = demand.active
+          if (wasActive) trackingRevision++
+          cleanupDemand(demand)
+
+          if (wasActive) {
+            pendingReleases.push({ options, failures: 0 })
+            // New work must not wait for another release's backoff.
+            clearTimeout(releaseRetryTimer)
+            releaseRetryTimer = undefined
+            scheduleReleaseDrain()
+          }
         }
 
         markReady()
 
         return {
           cleanup: () => {
-            database.logger.info(
-              `Sync has been stopped for ${viewName} into ${trackedTableName}`,
-            )
             abortController.abort()
+            clearTimeout(releaseRetryTimer)
+            releaseRetryTimer = undefined
+            database.logger.log({
+              level: LogLevels.info,
+              message: `Sync has been stopped for ${viewName} into ${trackedTableName}`,
+            })
+            const trackingDisposal = disposeTrackingAfterAbort()
+            const pendingLoads = [...pendingDemandLoads]
+            const pendingTasks = [...pendingDemandCleanups]
+            const collector: DemandCleanupCollector = {
+              tasks: pendingTasks.map((promise, order) => ({ order, promise })),
+              ownedTasks: new Set(pendingTasks),
+              failures: [],
+              nextOrder: pendingTasks.length,
+            }
+            demandCleanupCollector = collector
+            for (const demand of demands.values()) {
+              cleanupDemand(demand)
+            }
+            pendingReleases.length = 0
+
+            return (async () => {
+              const ownershipSettlements = await Promise.allSettled([
+                trackingDisposal,
+                ...pendingLoads,
+              ])
+              const disposalSettlement = ownershipSettlements[0]
+
+              let settledTasks = 0
+              while (settledTasks < collector.tasks.length) {
+                const tasks = collector.tasks.slice(settledTasks)
+                settledTasks = collector.tasks.length
+                const outcomes = await Promise.allSettled(
+                  tasks.map(({ promise }) => promise),
+                )
+                for (const [index, outcome] of outcomes.entries()) {
+                  if (outcome.status === `rejected`) {
+                    collector.failures.push({
+                      order: tasks[index]!.order,
+                      error: outcome.reason,
+                    })
+                  }
+                }
+              }
+              throwDemandCleanupFailures(
+                collector,
+                disposalSettlement.status === `rejected`
+                  ? [disposalSettlement.reason]
+                  : [],
+              )
+            })().finally(() => {
+              if (demandCleanupCollector === collector) {
+                demandCleanupCollector = null
+              }
+            })
           },
-          loadSubset: (options: LoadSubsetOptions) => loadSubset(options),
-          unloadSubset: (options: LoadSubsetOptions) => unloadSubset(options),
+          loadSubset: trackLoadSubset,
+          unloadSubset,
         }
       }
     },
@@ -667,12 +1302,27 @@ export function powerSyncCollectionOptions<
 
   const getKey = (record: OutputType) => asPowerSyncRecord(record).id
 
+  // Keep adapter hooks and serialization options out of the core config.
+  const {
+    onLoad: _onLoad,
+    onLoadSubset: _onLoadSubset,
+    deserializationSchema: _deserializationSchema,
+    serializer: _serializer,
+    onDeserializationError: _onDeserializationError,
+    ...collectionConfig
+  } = {
+    deserializationSchema,
+    serializer,
+    onDeserializationError,
+    ...restConfig,
+  }
+
   const outputConfig: EnhancedPowerSyncCollectionConfig<
     TTable,
     OutputType,
     TSchema
   > = {
-    ...restConfig,
+    ...collectionConfig,
     schema,
     getKey,
     // Syncing should start immediately since we need to monitor the changes for mutations
@@ -696,19 +1346,9 @@ export function powerSyncCollectionOptions<
         tableName: viewName,
         trackedTableName,
         metadataIsTracked,
+        syncSignal,
         serializeValue: (value) =>
-          serializeForSQLite(
-            value,
-            // This is required by the input generic
-            table as Table<
-              MapBaseColumnType<InferPowerSyncOutputType<TTable, TSchema>>
-            >,
-            // Coerce serializer to the shape that corresponds to the Table constructed from OutputType
-            serializer as CustomSQLiteSerializer<
-              OutputType,
-              ExtractedTableColumns<Table<MapBaseColumnType<OutputType>>>
-            >,
-          ),
+          serializeForSQLite<TTable>(value, table, serializer),
       }),
     },
   }

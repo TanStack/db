@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/db-ivm",
-  "version": "0.1.18",
+  "version": "1.0.0-rc.1.6",
   "description": "Incremental View Maintenance for TanStack DB based on Differential Dataflow",
   "author": "Sam Willis",
   "license": "MIT",
@@ -20,9 +20,13 @@
   ],
   "scripts": {
     "build": "vite build",
+    "test:build": "node ../../scripts/check-built-package.mjs",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
-    "test": "vitest --run"
+    "test": "vitest --run",
+    "test:incrementalization": "vitest --run tests/incrementalization-law-oracle.property.test.ts",
+    "typecheck": "tsc --noEmit",
+    "bench:hash": "vitest bench --run tests/hash.bench.ts --coverage.enabled=false --reporter=verbose"
   },
   "type": "module",
   "main": "dist/cjs/index.cjs",
@@ -46,16 +50,17 @@
     "dist",
     "src"
   ],
-  "dependencies": {
-    "fractional-indexing": "^3.2.0",
-    "sorted-btree": "^1.8.1"
-  },
   "peerDependencies": {
     "typescript": ">=4.7"
   },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
+  },
   "devDependencies": {
-    "@types/debug": "^4.1.12",
-    "@vitest/coverage-istanbul": "^3.2.4",
-    "temporal-polyfill": "^0.3.0"
+    "@vitest/coverage-istanbul": "^5.1.2",
+    "fractional-indexing": "^3.4.0",
+    "temporal-polyfill": "^0.3.2"
   }
 }

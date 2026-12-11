@@ -1,8 +1,9 @@
-import { sanitizeSQL } from '@powersync/common'
+import { LogLevels, sanitizeSQL } from '@powersync/common'
+import { LoadSubsetOperationAbortedError, isFailedStatus } from '@tanstack/db'
 import DebugModule from 'debug'
 import { PendingOperationStore } from './PendingOperationStore'
 import { asPowerSyncRecord, mapOperationToPowerSync } from './helpers'
-import type { AbstractPowerSyncDatabase, LockContext } from '@powersync/common'
+import type { CommonPowerSyncDatabase, LockContext } from '@powersync/common'
 import type { PendingMutation, Transaction } from '@tanstack/db'
 import type { PendingOperation } from './PendingOperationStore'
 import type {
@@ -13,7 +14,7 @@ import type {
 const debug = DebugModule.debug(`ts/db:powersync`)
 
 export type TransactorOptions = {
-  database: AbstractPowerSyncDatabase
+  database: CommonPowerSyncDatabase
 }
 
 /**
@@ -45,14 +46,14 @@ export type TransactorOptions = {
  * })
  *
  * await addTx.commit()
- * await addTx.isPersisted.promise
+ * await addTx.when('settled')
  * ```
  *
  * @param transaction - The transaction containing mutations to apply
  * @returns A promise that resolves when the mutations have been persisted to PowerSync
  */
 export class PowerSyncTransactor {
-  database: AbstractPowerSyncDatabase
+  database: CommonPowerSyncDatabase
   pendingOperationStore: PendingOperationStore
 
   constructor(options: TransactorOptions) {
@@ -73,35 +74,72 @@ export class PowerSyncTransactor {
      * The transaction might contain operations for different collections.
      * We can do some optimizations for single-collection transactions.
      */
-    const mutationsCollectionIds = mutations.map(
-      (mutation) => mutation.collection.id,
-    )
-    const collectionIds = Array.from(new Set(mutationsCollectionIds))
+    const collectionsById = new Map<
+      string,
+      {
+        collection: PendingMutation<any>[`collection`]
+        metadata: PowerSyncCollectionMeta
+      }
+    >()
     const lastCollectionMutationIndexes = new Map<string, number>()
-    const allCollections = collectionIds
-      .map((id) => mutations.find((mutation) => mutation.collection.id == id)!)
-      .map((mutation) => mutation.collection)
-    for (const collectionId of collectionIds) {
-      lastCollectionMutationIndexes.set(
-        collectionId,
-        mutationsCollectionIds.lastIndexOf(collectionId),
-      )
+    for (const [index, mutation] of mutations.entries()) {
+      const collectionId = mutation.collection.id
+      if (!collectionsById.has(collectionId)) {
+        const metadata = this.getMutationCollectionMeta(mutation)
+        collectionsById.set(collectionId, {
+          collection: mutation.collection,
+          metadata,
+        })
+      }
+      const changesDatabase =
+        mutation.type != `update` ||
+        Object.keys(mutation.changes).some((key) => key != `id`) ||
+        (typeof mutation.metadata != `undefined` &&
+          collectionsById.get(collectionId)!.metadata.metadataIsTracked)
+      if (changesDatabase) {
+        lastCollectionMutationIndexes.set(collectionId, index)
+      }
     }
 
     // Check all the observers are ready before taking a lock
     await Promise.all(
-      allCollections.map(async (collection) => {
+      Array.from(collectionsById.values()).map(async ({ collection }) => {
         if (collection.isReady()) {
           return
         }
-        await new Promise<void>((resolve) => collection.onFirstReady(resolve))
+        // Observe this session without starting new demand from mutationFn.
+        // Cleanup and startup failure must settle the wait before taking a lock.
+        await new Promise<void>((resolve, reject) => {
+          const check = () => {
+            if (collection.isReady()) {
+              unsubscribe()
+              resolve()
+            } else if (
+              isFailedStatus(collection.status) ||
+              collection.status === `cleaned-up`
+            ) {
+              unsubscribe()
+              reject(
+                collection.status !== `cleaned-up`
+                  ? (collection._lifecycle.getSyncError() ??
+                      new Error(`Collection failed before readiness`))
+                  : new LoadSubsetOperationAbortedError(),
+              )
+            }
+          }
+          const unsubscribe = collection.on(`status:change`, check)
+          check()
+        })
       }),
     )
 
     // Persist to PowerSync
     const { whenComplete } = await this.database.writeTransaction(
       async (tx) => {
-        const pendingOperations: Array<PendingOperation | null> = []
+        const pendingOperations: Array<{
+          operation: PendingOperation
+          signal?: AbortSignal
+        }> = []
 
         for (const [index, mutation] of mutations.entries()) {
           /**
@@ -110,23 +148,24 @@ export class PowerSyncTransactor {
            */
           const shouldWait =
             index == lastCollectionMutationIndexes.get(mutation.collection.id)
+          let operation: PendingOperation | null
           switch (mutation.type) {
             case `insert`:
-              pendingOperations.push(
-                await this.handleInsert(mutation, tx, shouldWait),
-              )
+              operation = await this.handleInsert(mutation, tx, shouldWait)
               break
             case `update`:
-              pendingOperations.push(
-                await this.handleUpdate(mutation, tx, shouldWait),
-              )
+              operation = await this.handleUpdate(mutation, tx, shouldWait)
               break
             case `delete`:
-              pendingOperations.push(
-                await this.handleDelete(mutation, tx, shouldWait),
-              )
+              operation = await this.handleDelete(mutation, tx, shouldWait)
               break
           }
+          if (operation)
+            pendingOperations.push({
+              operation,
+              signal: collectionsById.get(mutation.collection.id)!.metadata
+                .syncSignal,
+            })
         }
 
         /**
@@ -135,13 +174,15 @@ export class PowerSyncTransactor {
          * observed via the diff triggers.
          * We return without awaiting in order to free the write lock.
          */
-        return {
-          whenComplete: Promise.all(
-            pendingOperations
-              .filter((op) => !!op)
-              .map((op) => this.pendingOperationStore.waitFor(op)),
+        const confirmation = Promise.all(
+          pendingOperations.map(({ operation, signal }) =>
+            this.pendingOperationStore.waitFor(operation, signal),
           ),
-        }
+        )
+        // A run can stop before the SDK forwards this callback's result.
+        // Observe rejection now; the original promise still rejects its handler.
+        void confirmation.catch(() => undefined)
+        return { whenComplete: confirmation }
       },
     )
 
@@ -198,7 +239,8 @@ export class PowerSyncTransactor {
       waitForCompletion,
       // eslint-disable-next-line no-shadow
       async (tableName, mutation, serializeValue) => {
-        const values = serializeValue(mutation.modified)
+        const { id: _id, ...changes } = mutation.changes
+        const values = serializeValue(changes)
         const keys = Object.keys(values).map((key) => sanitizeSQL`${key}`)
         const queryParameters = Object.values(values)
 
@@ -208,14 +250,20 @@ export class PowerSyncTransactor {
           queryParameters.push(metadataValue)
         }
 
+        if (keys.length == 0) {
+          return false
+        }
+
         await context.execute(
           `
         UPDATE ${tableName}
         SET ${keys.map((key) => `${key} = ?`).join(`, `)}
         WHERE id = ?
         `,
-          [...queryParameters, asPowerSyncRecord(mutation.modified).id],
+          [...queryParameters, asPowerSyncRecord(mutation.original).id],
         )
+
+        return
       },
     )
   }
@@ -271,12 +319,20 @@ export class PowerSyncTransactor {
       tableName: string,
       mutation: PendingMutation<any>,
       serializeValue: (value: any) => Record<string, unknown>,
-    ) => Promise<void>,
+    ) => Promise<void | false>,
   ): Promise<PendingOperation | null> {
     const { tableName, trackedTableName, serializeValue } =
       this.getMutationCollectionMeta(mutation)
 
-    await handler(sanitizeSQL`${tableName}`, mutation, serializeValue)
+    const executed = await handler(
+      sanitizeSQL`${tableName}`,
+      mutation,
+      serializeValue,
+    )
+
+    if (executed === false) {
+      return null
+    }
 
     if (!waitForCompletion) {
       return null
@@ -284,7 +340,7 @@ export class PowerSyncTransactor {
 
     // Need to get the operation in order to wait for it
     const diffOperation = await context.get<{ id: string; timestamp: string }>(
-      sanitizeSQL`SELECT id, timestamp FROM ${trackedTableName} ORDER BY timestamp DESC LIMIT 1`,
+      sanitizeSQL`SELECT id, timestamp FROM ${trackedTableName} ORDER BY operation_id DESC LIMIT 1`,
     )
     return {
       tableName,
@@ -321,10 +377,11 @@ export class PowerSyncTransactor {
       // If it's not supported, we don't store metadata.
       if (typeof mutation.metadata != `undefined`) {
         // Log a warning if metadata is provided but not tracked.
-        this.database.logger.warn(
-          `Metadata provided for collection ${mutation.collection.id} but the PowerSync table does not track metadata. The PowerSync table should be configured with trackMetadata: true.`,
-          mutation.metadata,
-        )
+        this.database.logger.log({
+          level: LogLevels.warn,
+          message: `Metadata provided for collection ${mutation.collection.id} but the PowerSync table does not track metadata. The PowerSync table should be configured with trackMetadata: true.`,
+          error: mutation.metadata,
+        })
       }
       return null
     } else if (typeof mutation.metadata == `undefined`) {

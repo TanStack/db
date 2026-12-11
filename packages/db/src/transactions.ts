@@ -1,4 +1,7 @@
 import { createDeferred } from './deferred'
+import { sameRowValue } from './utils'
+import { safeRandomUUID } from './utils/uuid'
+import { normalizeError } from './utils/error.js'
 import './duplicate-instance-check'
 import {
   MissingMutationFunctionError,
@@ -7,7 +10,10 @@ import {
   TransactionNotPendingMutateError,
 } from './errors'
 import { transactionScopedScheduler } from './scheduler.js'
+import { takeTransactionCommitWork } from './transaction-commit-work.js'
+import { codedMessage, devBuild } from './error-message.js'
 import type { Deferred } from './deferred'
+import type { Collection } from './collection/index.js'
 import type {
   MutationFn,
   PendingMutation,
@@ -16,10 +22,157 @@ import type {
   TransactionWithMutations,
 } from './types'
 
-const transactions: Array<Transaction<any>> = []
-let transactionStack: Array<Transaction<any>> = []
+export class TransactionScope {
+  private transactions: Array<Transaction<any>> = []
+  private transactionStack: Array<Transaction<any>> = []
+  private sequenceNumber = 0
 
-let sequenceNumber = 0
+  createTransaction<T extends object = Record<string, unknown>>(
+    config: TransactionConfig<T>,
+  ): Transaction<T> {
+    const transaction = new Transaction<T>(config, this, this.sequenceNumber++)
+    this.transactions.push(transaction)
+    return transaction
+  }
+
+  getActiveTransaction(): Transaction | undefined {
+    return this.transactionStack.at(-1)
+  }
+
+  getActiveTransactionForCollection(): Transaction | undefined {
+    const activeTransaction = this.getActiveTransaction()
+    if (activeTransaction) {
+      return activeTransaction
+    }
+
+    if (this === defaultTransactionScope) {
+      return undefined
+    }
+
+    return defaultTransactionScope.claimActiveTransaction(this)
+  }
+
+  private claimActiveTransaction(
+    targetScope: TransactionScope,
+  ): Transaction | undefined {
+    const transaction = this.getActiveTransaction()
+    if (!transaction) {
+      return undefined
+    }
+
+    const owner = getTransactionScope(transaction)
+    if (owner === targetScope) {
+      return transaction
+    }
+    if (owner !== this) {
+      throw new Error(
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `A transaction created with createTransaction() cannot mutate collections from multiple DbClient instances. Use dbClient.createTransaction() for explicit client scope.`
+          : codedMessage(162),
+      )
+    }
+
+    this.removeTransaction(transaction)
+    targetScope.transactions.push(transaction)
+    targetScope.transactionStack.push(transaction)
+    transaction.sequenceNumber = targetScope.sequenceNumber++
+    transactionScopes.set(transaction, targetScope)
+    return transaction
+  }
+
+  registerTransaction(transaction: Transaction<any>): void {
+    // Clear stale work left by an aborted mutate scope before reusing the id.
+    transactionScopedScheduler.clear(transaction.id)
+    this.transactionStack.push(transaction)
+  }
+
+  unregisterTransaction(
+    transaction: Transaction<any>,
+    contextAlreadyCleared = false,
+  ): void {
+    try {
+      transactionScopedScheduler.flush(transaction.id)
+    } finally {
+      if (!contextAlreadyCleared) this.clearTransactionContext(transaction)
+    }
+  }
+
+  clearTransactionContext(transaction: Transaction<any>): void {
+    const index = this.transactionStack.lastIndexOf(transaction)
+    if (index !== -1) this.transactionStack.splice(index, 1)
+  }
+
+  removeTransaction(transaction: Transaction<any>): void {
+    const index = this.transactions.indexOf(transaction)
+    if (index !== -1) {
+      this.transactions.splice(index, 1)
+    }
+  }
+
+  /** Rolls back every conflicting candidate, then throws the first error. */
+  rollbackConflictingTransactions(
+    transaction: Transaction<any>,
+    mutationIds: Set<string>,
+  ): void {
+    const errors: Array<unknown> = []
+    for (const candidate of [...this.transactions]) {
+      if (
+        candidate !== transaction &&
+        candidate.state === `pending` &&
+        candidate.mutations.some((mutation) =>
+          mutationIds.has(mutation.globalKey),
+        )
+      ) {
+        try {
+          candidate.rollback({ isSecondaryRollback: true })
+        } catch (error) {
+          errors.push(error)
+        }
+      }
+    }
+    if (errors.length > 0) throw errors[0]
+  }
+
+  clear(): void {
+    const transactionIds = new Set([
+      ...this.transactions.map((transaction) => transaction.id),
+      ...this.transactionStack.map((transaction) => transaction.id),
+    ])
+    for (const transactionId of transactionIds) {
+      transactionScopedScheduler.clear(transactionId)
+    }
+    this.transactions = []
+    this.transactionStack = []
+  }
+}
+
+const defaultTransactionScope = new TransactionScope()
+const transactionScopes = new WeakMap<object, TransactionScope>()
+const transactionAmbientScopes = new WeakMap<object, TransactionScope>()
+
+function getTransactionScope(transaction: object): TransactionScope {
+  const scope = transactionScopes.get(transaction)
+  if (!scope) {
+    throw new Error(
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `Transaction is not associated with a TransactionScope.`
+        : codedMessage(163),
+    )
+  }
+  return scope
+}
+
+function getTransactionAmbientScope(transaction: object): TransactionScope {
+  const scope = transactionAmbientScopes.get(transaction)
+  if (!scope) {
+    throw new Error(
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `Transaction is not associated with an ambient scope.`
+        : codedMessage(164),
+    )
+  }
+  return scope
+}
 
 /**
  * Merges two pending mutations for the same item within a transaction
@@ -31,9 +184,11 @@ let sequenceNumber = 0
  * - (update, update) → update (replace with latest, union changes)
  * - (delete, delete) → delete (replace with latest)
  * - (insert, insert) → insert (replace with latest)
+ * - (delete, insert) → insert without an authoritative row, null if restoring
+ *   the authoritative row, otherwise update
  *
- * Note: (delete, update) and (delete, insert) should never occur as the collection
- * layer prevents operations on deleted items within the same transaction.
+ * Note: (delete, update) should never occur as the collection layer prevents
+ * update operations on deleted items within the same transaction.
  *
  * @param existing - The existing mutation in the transaction
  * @param incoming - The new mutation being applied
@@ -43,20 +198,18 @@ function mergePendingMutations<T extends object>(
   existing: PendingMutation<T>,
   incoming: PendingMutation<T>,
 ): PendingMutation<T> | null {
-  // Truth table implementation
-  switch (`${existing.type}-${incoming.type}` as const) {
-    case `insert-update`: {
-      // Update after insert: keep as insert but merge changes
-      // For insert-update, the key should remain the same since collections don't allow key changes
+  // Dispatch on the arriving operation without constructing a composite key.
+  switch (incoming.type) {
+    case `update`: {
+      if (existing.type === `delete`) break
+      // An insert keeps its identity and optimistic policy. An update uses
+      // the newest envelope. Both merge fields and keep the first original.
+      const inserted = existing.type === `insert`
       return {
-        ...existing,
-        type: `insert` as const,
-        original: {},
+        ...(inserted ? existing : incoming),
+        original: inserted ? {} : existing.original,
         modified: incoming.modified,
         changes: { ...existing.changes, ...incoming.changes },
-        // Keep existing keys (key changes not allowed in updates)
-        key: existing.key,
-        globalKey: existing.globalKey,
         // Merge metadata (last-write-wins)
         metadata: incoming.metadata ?? existing.metadata,
         syncMetadata: { ...existing.syncMetadata, ...incoming.syncMetadata },
@@ -66,39 +219,50 @@ function mergePendingMutations<T extends object>(
       }
     }
 
-    case `insert-delete`:
-      // Delete after insert: cancel both mutations
-      return null
+    case `delete`:
+      // An insert followed by a delete cancels. Otherwise the delete dominates.
+      return existing.type === `insert` ? null : incoming
 
-    case `update-delete`:
-      // Delete after update: delete dominates
-      return incoming
+    case `insert`: {
+      if (existing.type === `insert`) return incoming
+      if (existing.type !== `delete`) break
+      const original = existing.collection._state.syncedData.get(existing.key)
+      if (original === undefined) return incoming
+      // -0 and 0 are distinct row values, as user writes (FID-1).
+      if (sameRowValue(original, incoming.modified)) {
+        return null
+      }
 
-    case `update-update`: {
-      // Update after update: replace with latest, union changes
+      const modified = incoming.modified
+      const keys = new Set([...Object.keys(original), ...Object.keys(modified)])
+      const changes: Partial<T> = {}
+      for (const key of keys) {
+        if (
+          Object.hasOwn(original, key) !== Object.hasOwn(modified, key) ||
+          !sameRowValue(original[key as keyof T], modified[key as keyof T])
+        ) {
+          changes[key as keyof T] = modified[key as keyof T]
+        }
+      }
+
       return {
         ...incoming,
-        // Keep original from first update
-        original: existing.original,
-        // Union the changes from both updates
-        changes: { ...existing.changes, ...incoming.changes },
-        // Merge metadata
+        type: `update`,
+        original,
+        changes,
         metadata: incoming.metadata ?? existing.metadata,
         syncMetadata: { ...existing.syncMetadata, ...incoming.syncMetadata },
       }
     }
-
-    case `delete-delete`:
-    case `insert-insert`:
-      // Same type: replace with latest
-      return incoming
-
-    default: {
-      // Exhaustiveness check
-      const _exhaustive: never = `${existing.type}-${incoming.type}` as never
-      throw new Error(`Unhandled mutation combination: ${_exhaustive}`)
-    }
   }
+
+  // Reject combinations that mutation admission does not allow.
+  const _exhaustive = `${existing.type}-${incoming.type}`
+  throw new Error(
+    devBuild() && process.env.NODE_ENV !== `production`
+      ? `Unhandled mutation combination: ${_exhaustive}`
+      : codedMessage(165, { combination: _exhaustive }),
+  )
 }
 
 /**
@@ -119,7 +283,7 @@ function mergePendingMutations<T extends object>(
  *   collection.update("2", draft => { draft.completed = true })
  * })
  *
- * await tx.isPersisted.promise
+ * await tx.when('settled')
  *
  * @example
  * // Handle transaction errors
@@ -132,7 +296,7 @@ function mergePendingMutations<T extends object>(
  *     collection.insert({ id: "1", text: "New item" })
  *   })
  *
- *   await tx.isPersisted.promise
+ *   await tx.when('settled')
  * } catch (error) {
  *   console.log('Transaction failed:', error)
  * }
@@ -156,9 +320,7 @@ function mergePendingMutations<T extends object>(
 export function createTransaction<T extends object = Record<string, unknown>>(
   config: TransactionConfig<T>,
 ): Transaction<T> {
-  const newTransaction = new Transaction<T>(config)
-  transactions.push(newTransaction)
-  return newTransaction
+  return defaultTransactionScope.createTransaction(config)
 }
 
 /**
@@ -173,36 +335,17 @@ export function createTransaction<T extends object = Record<string, unknown>>(
  * }
  */
 export function getActiveTransaction(): Transaction | undefined {
-  if (transactionStack.length > 0) {
-    return transactionStack.slice(-1)[0]
-  } else {
-    return undefined
-  }
+  return defaultTransactionScope.getActiveTransaction()
 }
 
-function registerTransaction(tx: Transaction<any>) {
-  // Clear any stale work that may have been left behind if a previous mutate
-  // scope aborted before we could flush.
-  transactionScopedScheduler.clear(tx.id)
-  transactionStack.push(tx)
-}
+// TransactionWithMutations is an Omit-based structural view of Transaction,
+// so the settlement cannot be a private class field.
+const transactionSettlements = new WeakMap<object, unknown>()
 
-function unregisterTransaction(tx: Transaction<any>) {
-  // Always flush pending work for this transaction before removing it from
-  // the ambient stack – this runs even if the mutate callback throws.
-  // If flush throws (e.g., due to a job error), we still clean up the stack.
-  try {
-    transactionScopedScheduler.flush(tx.id)
-  } finally {
-    transactionStack = transactionStack.filter((t) => t.id !== tx.id)
-  }
-}
-
-function removeFromPendingList(tx: Transaction<any>) {
-  const index = transactions.findIndex((t) => t.id === tx.id)
-  if (index !== -1) {
-    transactions.splice(index, 1)
-  }
+function settlementFor<T extends object>(
+  transaction: Transaction<T>,
+): Deferred<Transaction<T>> {
+  return transactionSettlements.get(transaction) as Deferred<Transaction<T>>
 }
 
 class Transaction<T extends object = Record<string, unknown>> {
@@ -210,7 +353,13 @@ class Transaction<T extends object = Record<string, unknown>> {
   public state: TransactionState
   public mutationFn: MutationFn<T>
   public mutations: Array<PendingMutation<T>>
-  public isPersisted: Deferred<Transaction<T>>
+  /**
+   * Every Collection that has tracked this transaction. Settlement recomputes
+   * each of them, including one whose mutations merged away.
+   */
+  public readonly collections: Set<Collection<any, any, any, any, any>> =
+    new Set()
+  private captureMutations?: () => void
   public autoCommit: boolean
   public createdAt: Date
   public sequenceNumber: number
@@ -220,34 +369,69 @@ class Transaction<T extends object = Record<string, unknown>> {
     error: Error
   }
 
-  constructor(config: TransactionConfig<T>) {
+  constructor(
+    config: TransactionConfig<T>,
+    scope: TransactionScope,
+    sequenceNumber: number,
+  ) {
     if (typeof config.mutationFn === `undefined`) {
       throw new MissingMutationFunctionError()
     }
-    this.id = config.id ?? crypto.randomUUID()
+    this.id = config.id ?? safeRandomUUID()
     this.mutationFn = config.mutationFn
     this.state = `pending`
     this.mutations = []
-    this.isPersisted = createDeferred<Transaction<T>>()
+    const settlement = createDeferred<Transaction<T>>()
+    transactionSettlements.set(this, settlement)
+    // A rejection nobody reads is not an unhandled rejection; a caller reads
+    // the outcome from `when('settled')`.
+    settlement.promise.catch(() => undefined)
     this.autoCommit = config.autoCommit ?? true
     this.createdAt = new Date()
-    this.sequenceNumber = sequenceNumber++
+    this.sequenceNumber = sequenceNumber
     this.metadata = config.metadata ?? {}
+    transactionScopes.set(this, scope)
+    transactionAmbientScopes.set(this, scope)
+  }
+
+  /**
+   * Wait for this transaction to complete successfully or fail.
+   *
+   * The promise resolves with this transaction on success and rejects with
+   * the original error on failure (or `undefined` for a rollback without an
+   * error). For non-empty commits, this
+   * boundary is the mutation function's completion; it does not inherently
+   * prove backend acknowledgement or read-back unless the mutation function
+   * or an adapter-registered commit work item waits for it.
+   */
+  when(_state: 'settled'): Promise<Transaction<T>> {
+    return settlementFor(this).promise
+  }
+
+  /** Complete a transaction whose work was already applied outside commit(). @internal */
+  completeWithoutCommit(): void {
+    if (this.state !== `pending`) throw new TransactionNotPendingCommitError()
+    this.setState(`completed`)
+    settlementFor(this).resolve(this)
   }
 
   setState(newState: TransactionState) {
     this.state = newState
 
     if (newState === `completed` || newState === `failed`) {
-      removeFromPendingList(this)
+      getTransactionScope(this).removeTransaction(this)
     }
   }
 
   /**
    * Execute collection operations within this transaction
-   * @param callback - Function containing collection operations to group together. If the
-   * callback returns a Promise, the transaction context will remain active until the promise
-   * settles, allowing optimistic writes after `await` boundaries.
+   * @param callback - Synchronous function containing collection operations to group together.
+   * The transaction context is active only for the synchronous duration of this callback.
+   * Async work should happen in `mutationFn`; collection operations after `await` boundaries
+   * inside this callback will not be part of this transaction. For manual transactions, call
+   * `mutate` multiple times before committing to add more synchronous operations to the same
+   * transaction. If this callback throws, its mutations are removed before the
+   * error reaches the caller; mutations from earlier successful calls remain.
    * @returns This transaction for chaining
    * @example
    * // Group multiple operations
@@ -261,7 +445,7 @@ class Transaction<T extends object = Record<string, unknown>> {
    *   collection.delete("3")
    * })
    *
-   * await tx.isPersisted.promise
+   * await tx.when('settled')
    *
    * @example
    * // Handle mutate errors
@@ -281,6 +465,11 @@ class Transaction<T extends object = Record<string, unknown>> {
    *   collection.insert({ id: "1", text: "Item" })
    * })
    *
+   * // Add more synchronous mutations to the same transaction
+   * tx.mutate(() => {
+   *   collection.update("1", draft => { draft.text = "Updated item" })
+   * })
+   *
    * // Commit later when ready
    * await tx.commit()
    */
@@ -289,17 +478,67 @@ class Transaction<T extends object = Record<string, unknown>> {
       throw new TransactionNotPendingMutateError()
     }
 
-    registerTransaction(this)
+    const initialScope = getTransactionScope(this)
+    const registeredScopes = new Set([
+      initialScope,
+      getTransactionAmbientScope(this),
+    ])
+    for (const scope of registeredScopes) {
+      scope.registerTransaction(this)
+    }
 
+    let previousMutations: Array<PendingMutation<T>> | undefined
+    const captureOuter = this.captureMutations
+    this.captureMutations = () => {
+      captureOuter?.()
+      previousMutations ??= [...this.mutations]
+    }
+    let contextAlreadyCleared = false
     try {
       callback()
+    } catch (error) {
+      // Keep successful earlier callbacks when this one fails after changing
+      // one or more Collections. The original mutation objects are immutable
+      // snapshots; later same-key merges replace them rather than editing them.
+      const before = previousMutations ?? this.mutations
+      const touched = new Set(
+        [...before, ...this.mutations].map((mutation) => mutation.collection),
+      )
+      if (previousMutations)
+        this.mutations.splice(0, this.mutations.length, ...previousMutations)
+      // Restoration publishes outside the failed callback's transaction
+      // context. A subscriber's new write must not join this transaction.
+      registeredScopes.add(getTransactionScope(this))
+      for (const scope of registeredScopes) scope.clearTransactionContext(this)
+      contextAlreadyCleared = true
+      const restorationErrors: Array<unknown> = []
+      for (const collection of touched) {
+        try {
+          collection._state.onTransactionStateChange()
+        } catch (restorationError) {
+          restorationErrors.push(restorationError)
+        }
+      }
+      if (restorationErrors.length)
+        throw new AggregateError(
+          [error, ...restorationErrors],
+          devBuild() && process.env.NODE_ENV !== `production`
+            ? `Mutation callback and restoration failed`
+            : codedMessage(174),
+          { cause: error },
+        )
+      throw error
     } finally {
-      unregisterTransaction(this)
+      this.captureMutations = captureOuter
+      registeredScopes.add(getTransactionScope(this))
+      for (const scope of registeredScopes) {
+        scope.unregisterTransaction(this, contextAlreadyCleared)
+      }
     }
 
     if (this.autoCommit) {
       this.commit().catch(() => {
-        // Errors from autoCommit are handled via isPersisted.promise
+        // Errors from autoCommit are handled via when('settled')
         // This catch prevents unhandled promise rejections
       })
     }
@@ -317,6 +556,7 @@ class Transaction<T extends object = Record<string, unknown>> {
    * - **insert + delete** → removed (mutations cancel each other out)
    * - **update + delete** → delete (delete dominates)
    * - **update + update** → update (union changes, keep first original)
+   * - **delete + insert** → removed if restored, otherwise update
    * - **same type** → replace with latest
    *
    * This merging reduces over-the-wire churn and keeps the optimistic local view
@@ -325,26 +565,36 @@ class Transaction<T extends object = Record<string, unknown>> {
    * @param mutations - Array of new mutations to apply
    */
   applyMutations(mutations: Array<PendingMutation<any>>): void {
+    this.captureMutations?.()
+    // Merge via a globalKey-keyed map rather than a findIndex scan per
+    // mutation, which is O(n²) for bulk operations (e.g. inserting many rows
+    // in one call). Map preserves insertion order, matching the previous
+    // replace-in-place / remove / append semantics.
+    const merged = new Map<string, PendingMutation<any>>()
+    for (const mutation of this.mutations) {
+      merged.set(mutation.globalKey, mutation)
+    }
+
     for (const newMutation of mutations) {
-      const existingIndex = this.mutations.findIndex(
-        (m) => m.globalKey === newMutation.globalKey,
-      )
+      const globalKey = newMutation.globalKey
+      const existingMutation = merged.get(globalKey)
 
-      if (existingIndex >= 0) {
-        const existingMutation = this.mutations[existingIndex]!
-        const mergeResult = mergePendingMutations(existingMutation, newMutation)
-
-        if (mergeResult === null) {
-          // Remove the mutation (e.g., delete after insert cancels both)
-          this.mutations.splice(existingIndex, 1)
-        } else {
-          // Replace with merged mutation
-          this.mutations[existingIndex] = mergeResult
-        }
+      const mergeResult = existingMutation
+        ? mergePendingMutations(existingMutation, newMutation)
+        : newMutation
+      if (mergeResult === null) {
+        // Remove the mutation (e.g., delete after insert cancels both).
+        merged.delete(globalKey)
       } else {
-        // Insert new mutation
-        this.mutations.push(newMutation)
+        // Insert the new mutation or replace it with the merged result.
+        merged.set(globalKey, mergeResult)
       }
+    }
+
+    // Rebuild in place to preserve the array's identity for external holders
+    this.mutations.length = 0
+    for (const mutation of merged.values()) {
+      this.mutations.push(mutation)
     }
   }
 
@@ -380,54 +630,78 @@ class Transaction<T extends object = Record<string, unknown>> {
    * @example
    * // Handle rollback in error scenarios
    * try {
-   *   await tx.isPersisted.promise
+   *   await tx.when('settled')
    * } catch (error) {
    *   console.log('Transaction was rolled back:', error)
    *   // Transaction automatically rolled back on mutation function failure
    * }
    */
-  rollback(config?: { isSecondaryRollback?: boolean }): Transaction<T> {
+  rollback(config?: {
+    isSecondaryRollback?: boolean
+    error?: Error
+  }): Transaction<T> {
     const isSecondaryRollback = config?.isSecondaryRollback ?? false
     if (this.state === `completed`) {
       throw new TransactionAlreadyCompletedRollbackError()
     }
+    if (this.state === `failed`) return this
 
-    this.setState(`failed`)
-
-    // See if there's any other transactions w/ mutations on the same ids
-    // and roll them back as well.
-    if (!isSecondaryRollback) {
-      const mutationIds = new Set()
-      this.mutations.forEach((m) => mutationIds.add(m.globalKey))
-      for (const t of transactions) {
-        t.state === `pending` &&
-          t.mutations.some((m) => mutationIds.has(m.globalKey)) &&
-          t.rollback({ isSecondaryRollback: true })
-      }
+    if (config?.error) {
+      this.error = { message: config.error.message, error: config.error }
     }
 
-    // Reject the promise
-    this.isPersisted.reject(this.error?.error)
-    this.touchCollection()
+    const wasPersisting = this.state === `persisting`
+    this.setState(`failed`)
+
+    // A failing subscriber cannot leave this transaction unsettled.
+    try {
+      // See if there's any other transactions w/ mutations on the same ids
+      // and roll them back as well.
+      if (!isSecondaryRollback) {
+        const mutationIds = new Set(
+          this.mutations.map((mutation) => mutation.globalKey),
+        )
+        getTransactionScope(this).rollbackConflictingTransactions(
+          this,
+          mutationIds,
+        )
+      }
+    } finally {
+      // Reject the promise
+      settlementFor(this).reject(this.error?.error)
+      this.touchCollection(wasPersisting)
+    }
 
     return this
   }
 
-  // Tell collection that something has changed with the transaction
-  touchCollection(): void {
-    const hasCalled = new Set()
-    for (const mutation of this.mutations) {
-      if (!hasCalled.has(mutation.collection.id)) {
-        mutation.collection._state.onTransactionStateChange()
+  /**
+   * Tell every Collection that tracked this transaction that it changed. A
+   * failure in one Collection must not leave the others showing this
+   * transaction's settled optimistic state, so each one recomputes before the
+   * first error is thrown. A settled transaction then empties its set of
+   * tracking Collections. Its mutations still name their Collection.
+   */
+  touchCollection(releasedHold = false): void {
+    const collections = new Set(this.collections)
+    for (const mutation of this.mutations) collections.add(mutation.collection)
+    const settled = this.state === `completed` || this.state === `failed`
+    if (settled) this.collections.clear()
+    const errors: Array<unknown> = []
+    for (const collection of collections) {
+      try {
+        collection._state.onTransactionStateChange()
+        if (releasedHold) collection._lifecycle.startGCTimer(true)
 
         // Only call commitPendingTransactions if there are pending sync transactions
-        if (mutation.collection._state.pendingSyncedTransactions.length > 0) {
-          mutation.collection._state.commitPendingTransactions()
+        if (collection._state.pendingSyncedTransactions.length > 0) {
+          collection._state.commitPendingTransactions()
         }
-
-        hasCalled.add(mutation.collection.id)
+      } catch (error) {
+        errors.push(error)
       }
     }
+    if (errors.length > 0) throw errors[0]
   }
 
   /**
@@ -476,42 +750,60 @@ class Transaction<T extends object = Record<string, unknown>> {
 
     this.setState(`persisting`)
 
-    if (this.mutations.length === 0) {
-      this.setState(`completed`)
-      this.isPersisted.resolve(this)
+    // An empty transaction completes in this tick without invoking its handler.
+    // Both paths still notify Collections whose mutations merged away.
+    if (this.mutations.length > 0) {
+      // Run mutationFn
+      try {
+        // At this point we know there's at least one mutation
+        // We've already verified mutations is non-empty, so this cast is safe
+        // Use a direct type assertion instead of object spreading to preserve the original type
+        await this.mutationFn({
+          transaction: this as unknown as TransactionWithMutations<T>,
+        })
+        const commitWork = takeTransactionCommitWork(this)
+        if (commitWork) await commitWork
+      } catch (error) {
+        if ((this.state as TransactionState) !== `persisting`) return this
 
-      return this
-    }
+        // Preserve the original error for rethrowing
+        const originalError = normalizeError(error)
 
-    // Run mutationFn
-    try {
-      // At this point we know there's at least one mutation
-      // We've already verified mutations is non-empty, so this cast is safe
-      // Use a direct type assertion instead of object spreading to preserve the original type
-      await this.mutationFn({
-        transaction: this as unknown as TransactionWithMutations<T>,
-      })
+        // A mutationFn can accept local work and then fail. That work remains
+        // accepted, so its storage effect must settle before this receipt does.
+        try {
+          await takeTransactionCommitWork(this)
+        } catch {
+          // The mutationFn error remains the transaction's reported cause.
+        }
 
-      this.setState(`completed`)
-      this.touchCollection()
+        // Update transaction with error information
+        this.error = {
+          message: originalError.message,
+          error: originalError,
+        }
 
-      this.isPersisted.resolve(this)
-    } catch (error) {
-      // Preserve the original error for rethrowing
-      const originalError =
-        error instanceof Error ? error : new Error(String(error))
+        // Roll back. The mutation error stays the reported cause.
+        try {
+          this.rollback()
+        } catch {
+          // Settlement still ran every step.
+        }
 
-      // Update transaction with error information
-      this.error = {
-        message: originalError.message,
-        error: originalError,
+        // Re-throw the original error to preserve identity and stack
+        throw originalError
       }
 
-      // rollback the transaction
-      this.rollback()
+      if ((this.state as TransactionState) !== `persisting`) return this
+    }
 
-      // Re-throw the original error to preserve identity and stack
-      throw originalError
+    this.setState(`completed`)
+    // Publication errors cannot undo persistence or leave its receipt pending.
+    // Keep normal publication queued before callers resume from the receipt.
+    try {
+      this.touchCollection(true)
+    } finally {
+      settlementFor(this).resolve(this)
     }
 
     return this

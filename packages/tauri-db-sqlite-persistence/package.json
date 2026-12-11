@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/tauri-db-sqlite-persistence",
-  "version": "0.1.9",
+  "version": "1.0.0-rc.1.8",
   "description": "Tauri SQLite persisted collection adapter for TanStack DB",
   "author": "TanStack Team",
   "license": "MIT",
@@ -18,6 +18,7 @@
   ],
   "scripts": {
     "build": "vite build",
+    "test:build": "node ../../scripts/check-built-package.mjs --profile node16",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
@@ -62,10 +63,15 @@
     "@tauri-apps/plugin-sql": "^2.3.2",
     "typescript": ">=4.7"
   },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
+  },
   "devDependencies": {
-    "@tauri-apps/plugin-sql": "^2.3.2",
+    "@tauri-apps/plugin-sql": "^2.7.0",
     "@types/better-sqlite3": "^7.6.13",
-    "@vitest/coverage-istanbul": "^3.2.4",
-    "better-sqlite3": "^12.6.2"
+    "@vitest/coverage-istanbul": "^5.1.2",
+    "better-sqlite3": "^12.11.1"
   }
 }

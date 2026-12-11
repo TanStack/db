@@ -18,10 +18,26 @@
 import { DEFAULT_COMPARE_OPTIONS } from '../utils.js'
 import { ReverseIndex } from '../indexes/reverse-index.js'
 import { hasVirtualPropPath } from '../virtual-props.js'
+import { createFilterFunctionFromExpression } from '../collection/change-events.js'
+import {
+  readExactBucket,
+  reversedRangeOperation,
+  supportsOrderedIndexStructure,
+  supportsOrderedRange,
+} from '../indexes/index-runtime.js'
+import { ascComparator } from './comparison.js'
 import type { CompareOptions } from '../query/builder/types.js'
-import type { IndexInterface, IndexOperation } from '../indexes/base-index.js'
+import type {
+  IndexReader,
+  KeyBucket,
+  RangeOperation,
+} from '../indexes/base-index.js'
+import type { RangeQueryOptions } from '../indexes/btree-index.js'
 import type { BasicExpression } from '../query/ir.js'
 import type { CollectionLike } from '../types.js'
+import type { CollectionImpl } from '../collection/index.js'
+
+export { supportsOrderedIndexStructure, supportsOrderedRange }
 
 /**
  * Result of index-based query optimization
@@ -29,16 +45,78 @@ import type { CollectionLike } from '../types.js'
 export interface OptimizationResult<TKey> {
   canOptimize: boolean
   matchingKeys: Set<TKey>
+  /**
+   * Whether `matchingKeys` is exactly the set of keys matching the expression.
+   * When `false`, the keys are a superset of the true result (some conditions
+   * could not be served by an index) and each row must be re-checked against
+   * the full expression before being included in the result.
+   */
+  isExact: boolean
+}
+
+type IndexedMatch<TKey> = {
+  matchingKeys: KeyBucket<TKey>
+  isExact: boolean
 }
 
 /**
- * Finds an index that matches a given field path
+ * Read through a leading value already admitted for finite continuation.
+ * The loader completes an inexpressible boundary before it can count a prefix.
  */
+export function readOrderedPrefixKeys<TKey extends string | number>(
+  index: IndexReader<TKey>,
+  value: unknown,
+  nullsFirst: boolean,
+): Set<TKey> {
+  const reversed = index instanceof ReverseIndex
+  // A reverse reader's physical nullish group is at the opposite end.
+  // Exclude that later group by bounds, without materializing its keys.
+  if (reversed && !nullsFirst)
+    return index.rangeQuery({
+      from: undefined,
+      fromInclusive: false,
+      to: value,
+    })
+  const keys = index.rangeQuery({ to: value })
+  // Combine the required prefix without changing either input range.
+  return reversed
+    ? new Set([...keys, ...index.rangeQuery({ from: undefined })])
+    : keys
+}
+
+/**
+ * Count source rows through a leading value in index order: visible rows that
+ * match the predicate, without an optimistic overlay. Only source rows can
+ * establish a provider offset.
+ */
+export function countOrderedPrefixRows<TKey extends string | number>(
+  index: IndexReader<TKey>,
+  value: unknown,
+  nullsFirst: boolean,
+  collection: Pick<CollectionImpl<any, TKey>, `get` | `_hasOptimisticOverlay`>,
+  where?: BasicExpression<boolean>,
+): number {
+  const matches = where ? createFilterFunctionFromExpression(where) : undefined
+  let count = 0
+  for (const key of readOrderedPrefixKeys(index, value, nullsFirst)) {
+    const row = collection.get(key)
+    if (
+      row !== undefined &&
+      (matches?.(row) ?? true) &&
+      !collection._hasOptimisticOverlay(key)
+    )
+      count++
+  }
+  return count
+}
+
+/** Finds the first usable index matching a field path and comparison options. */
 export function findIndexForField<TKey extends string | number>(
   collection: CollectionLike<any, TKey>,
   fieldPath: Array<string>,
   compareOptions?: CompareOptions,
-): IndexInterface<TKey> | undefined {
+  canUse?: (index: IndexReader<TKey>) => boolean,
+): IndexReader<TKey> | undefined {
   if (hasVirtualPropPath(fieldPath)) {
     return undefined
   }
@@ -52,31 +130,49 @@ export function findIndexForField<TKey extends string | number>(
       index.matchesField(fieldPath) &&
       index.matchesCompareOptions(compareOpts)
     ) {
-      if (!index.matchesDirection(compareOpts.direction)) {
-        return new ReverseIndex(index)
-      }
-      return index
+      const reader = !index.matchesDirection(compareOpts.direction)
+        ? // Reversing the index also reverses where it keeps nulls, so the
+          // reader moves them back to the requested end.
+          new ReverseIndex(index, compareOpts.nulls === `first`, true)
+        : index
+      if (!canUse || canUse(reader)) return reader
     }
   }
   return undefined
 }
 
+/** Predicate ranges use ascending value order; physical null placement is free. */
+function findPredicateIndex<T extends object, TKey extends string | number>(
+  collection: CollectionLike<T, TKey>,
+  fieldPath: Array<string>,
+  canUse?: (index: IndexReader<TKey>) => boolean,
+): IndexReader<TKey> | undefined {
+  const options = {
+    ...DEFAULT_COMPARE_OPTIONS,
+    ...collection.compareOptions,
+    direction: `asc` as const,
+  }
+  return (
+    findIndexForField(collection, fieldPath, options, canUse) ??
+    findIndexForField(
+      collection,
+      fieldPath,
+      { ...options, nulls: options.nulls === `first` ? `last` : `first` },
+      canUse,
+    )
+  )
+}
+
 /**
  * Intersects multiple sets (AND logic)
  */
-export function intersectSets<T>(sets: Array<Set<T>>): Set<T> {
-  if (sets.length === 0) return new Set()
-  if (sets.length === 1) return new Set(sets[0])
-
-  let result = new Set(sets[0])
-  for (let i = 1; i < sets.length; i++) {
-    const newResult = new Set<T>()
-    for (const item of result) {
-      if (sets[i]!.has(item)) {
-        newResult.add(item)
-      }
+function intersectSets<T>(sets: Array<KeyBucket<T>>): Set<T> {
+  const result = new Set<T>()
+  keys: for (const key of sets[0]?.keys() ?? []) {
+    for (let index = 1; index < sets.length; index++) {
+      if (!sets[index]!.has(key)) continue keys
     }
-    result = newResult
+    result.add(key)
   }
   return result
 }
@@ -84,14 +180,92 @@ export function intersectSets<T>(sets: Array<Set<T>>): Set<T> {
 /**
  * Unions multiple sets (OR logic)
  */
-export function unionSets<T>(sets: Array<Set<T>>): Set<T> {
+function unionSets<T>(sets: Array<KeyBucket<T>>): Set<T> {
   const result = new Set<T>()
   for (const set of sets) {
-    for (const item of set) {
+    for (const item of set.keys()) {
       result.add(item)
     }
   }
   return result
+}
+
+/**
+ * Whether a value can be matched exactly by an index lookup, i.e. the index
+ * result for it is not a superset that the caller must re-filter.
+ *
+ * Only `null`/`undefined` are inexact: the WHERE evaluator's three-valued logic
+ * makes any comparison against them UNKNOWN, yet a BTree index stores and
+ * returns rows with nullish keys (they sort to the nulls end), so a result that
+ * could include such rows must be re-filtered.
+ *
+ * `NaN` and invalid Dates are exact: under the engine's PostgreSQL float
+ * semantics they are equal to themselves and ordered (greatest non-null value),
+ * so the evaluator and the index agree on them and no re-filtering is needed.
+ */
+function isExactComparisonValue(value: unknown): boolean {
+  return value != null
+}
+
+/**
+ * Whether the collection orders strings differently from the WHERE
+ * evaluator's lexical relational operators.
+ *
+ * Locale and custom string indexes may disagree with that lexical order, so a
+ * range lookup can omit matching rows. Such omissions cannot be recovered by
+ * re-filtering; only lexical string indexes can optimize ordinary ranges.
+ */
+function usesNonLexicalStringSort(
+  collection: CollectionLike<any, any>,
+): boolean {
+  const opts = { ...DEFAULT_COMPARE_OPTIONS, ...collection.compareOptions }
+  return opts.stringSort !== `lexical`
+}
+
+/**
+ * Whether a range predicate on this operand would use an index ordering that
+ * differs from the WHERE evaluator's relational operators, so an index range
+ * lookup could omit genuine matches that re-filtering cannot recover.
+ *
+ * The evaluator compares with JS relational operators (extended with
+ * PostgreSQL float semantics for `NaN`/invalid Dates). That order matches the
+ * index comparator for numbers, booleans, bigints, lexically-sorted strings,
+ * Dates (valid, ordered by time; invalid, ordered as the greatest value) and
+ * `NaN`. It diverges for locale-sorted strings (localeCompare vs code-point
+ * order) and for arrays, plain objects, Temporal values and typed arrays
+ * (recursive/identity ordering vs string coercion).
+ *
+ * Note: `null`/`undefined` operands are not handled here — those are superset
+ * cases handled by re-filtering ({@link isExactComparisonValue}).
+ */
+function isRangeOrderingDivergent(
+  value: unknown,
+  collection: CollectionLike<any, any>,
+): boolean {
+  const type = typeof value
+  return (
+    type === `symbol` ||
+    (type === `object` && value !== null && !(value instanceof Date)) ||
+    (type === `string` && usesNonLexicalStringSort(collection))
+  )
+}
+
+/**
+ * Whether a range predicate (gt/gte/lt/lte) on this operand can be safely
+ * served by the given index: the operand's domain must order the same way the
+ * index does, and the index itself must support trustworthy range traversal
+ * (no custom comparator).
+ */
+function canRangeOptimize(
+  value: unknown,
+  index: IndexReader<any>,
+  collection: CollectionLike<any, any>,
+): boolean {
+  return (
+    !isRangeOrderingDivergent(value, collection) &&
+    index.supportsRangeOptimization &&
+    (index.canOptimizeRangeFor?.(value) ?? true)
+  )
 }
 
 /**
@@ -104,7 +278,16 @@ export function optimizeExpressionWithIndexes<
   expression: BasicExpression,
   collection: CollectionLike<T, TKey>,
 ): OptimizationResult<TKey> {
-  return optimizeQueryRecursive(expression, collection)
+  // Only the AND combiner borrows exact buckets. It returns a new set
+  // before a result reaches this public API.
+  const result = optimizeQueryRecursive(expression, collection)
+  return result
+    ? {
+        canOptimize: true,
+        matchingKeys: result.matchingKeys as Set<TKey>,
+        isExact: result.isExact,
+      }
+    : { canOptimize: false, matchingKeys: new Set(), isExact: false }
 }
 
 /**
@@ -113,58 +296,42 @@ export function optimizeExpressionWithIndexes<
 function optimizeQueryRecursive<T extends object, TKey extends string | number>(
   expression: BasicExpression,
   collection: CollectionLike<T, TKey>,
-): OptimizationResult<TKey> {
-  if (expression.type === `func`) {
-    switch (expression.name) {
-      case `eq`:
-      case `gt`:
-      case `gte`:
-      case `lt`:
-      case `lte`:
-        return optimizeSimpleComparison(expression, collection)
-
-      case `and`:
-        return optimizeAndExpression(expression, collection)
-
-      case `or`:
-        return optimizeOrExpression(expression, collection)
-
-      case `in`:
-        return optimizeInArrayExpression(expression, collection)
-    }
+  borrowBucket = false,
+): IndexedMatch<TKey> | undefined {
+  if (expression.type !== `func`) return
+  const { name } = expression
+  if (name === `and` || name === `or`) {
+    return optimizeLogicalExpression(expression, collection)
   }
+  if (
+    name === `eq` ||
+    name === `in` ||
+    Object.hasOwn(reversedRangeOperation, name)
+  ) {
+    return optimizeIndexedComparison(expression, collection, borrowBucket)
+  }
+  return undefined
+}
 
-  return { canOptimize: false, matchingKeys: new Set() }
+function comparisonOperands(expression: BasicExpression) {
+  if (expression.type !== `func` || expression.args.length !== 2) return
+  const left = expression.args[0]!
+  const right = expression.args[1]!
+  if (left.type === `ref` && right.type === `val`) {
+    return { field: left, literal: right, reversed: false }
+  }
+  if (right.type === `ref` && left.type === `val`) {
+    return { field: right, literal: left, reversed: true }
+  }
+  return undefined
 }
 
 /**
- * Checks if an expression can be optimized
+ * Result of compound range optimization, including which AND arguments
+ * were covered by the range query so the caller can process the rest.
  */
-export function canOptimizeExpression<
-  T extends object,
-  TKey extends string | number,
->(expression: BasicExpression, collection: CollectionLike<T, TKey>): boolean {
-  if (expression.type === `func`) {
-    switch (expression.name) {
-      case `eq`:
-      case `gt`:
-      case `gte`:
-      case `lt`:
-      case `lte`:
-        return canOptimizeSimpleComparison(expression, collection)
-
-      case `and`:
-        return canOptimizeAndExpression(expression, collection)
-
-      case `or`:
-        return canOptimizeOrExpression(expression, collection)
-
-      case `in`:
-        return canOptimizeInArrayExpression(expression, collection)
-    }
-  }
-
-  return false
+interface CompoundRangeResult<TKey> extends IndexedMatch<TKey> {
+  coveredArgIndices: Set<number>
 }
 
 /**
@@ -175,404 +342,220 @@ function optimizeCompoundRangeQuery<
   T extends object,
   TKey extends string | number,
 >(
-  expression: BasicExpression,
+  expression: Extract<BasicExpression, { type: `func` }>,
   collection: CollectionLike<T, TKey>,
-): OptimizationResult<TKey> {
-  if (expression.type !== `func` || expression.args.length < 2) {
-    return { canOptimize: false, matchingKeys: new Set() }
-  }
-
-  // Group range operations by field
+): CompoundRangeResult<TKey> | undefined {
   const fieldOperations = new Map<
     string,
-    Array<{
-      operation: `gt` | `gte` | `lt` | `lte`
-      value: any
-    }>
+    Array<{ operation: RangeOperation; value: unknown; argIndex: number }>
   >()
-
-  // Collect all range operations from AND arguments
-  for (const arg of expression.args) {
-    if (arg.type === `func` && [`gt`, `gte`, `lt`, `lte`].includes(arg.name)) {
-      const rangeOp = arg as any
-      if (rangeOp.args.length === 2) {
-        const leftArg = rangeOp.args[0]!
-        const rightArg = rangeOp.args[1]!
-
-        // Check both directions: field op value AND value op field
-        let fieldArg: BasicExpression | null = null
-        let valueArg: BasicExpression | null = null
-        let operation = rangeOp.name as `gt` | `gte` | `lt` | `lte`
-
-        if (leftArg.type === `ref` && rightArg.type === `val`) {
-          // field op value
-          fieldArg = leftArg
-          valueArg = rightArg
-        } else if (leftArg.type === `val` && rightArg.type === `ref`) {
-          // value op field - need to flip the operation
-          fieldArg = rightArg
-          valueArg = leftArg
-
-          // Flip the operation for reverse comparison
-          switch (operation) {
-            case `gt`:
-              operation = `lt`
-              break
-            case `gte`:
-              operation = `lte`
-              break
-            case `lt`:
-              operation = `gt`
-              break
-            case `lte`:
-              operation = `gte`
-              break
-          }
-        }
-
-        if (fieldArg && valueArg) {
-          const fieldPath = (fieldArg as any).path
-          const fieldKey = fieldPath.join(`.`)
-          const value = (valueArg as any).value
-
-          if (!fieldOperations.has(fieldKey)) {
-            fieldOperations.set(fieldKey, [])
-          }
-          fieldOperations.get(fieldKey)!.push({ operation, value })
-        }
-      }
-    }
+  for (const [argIndex, arg] of expression.args.entries()) {
+    if (arg.type !== `func` || !Object.hasOwn(reversedRangeOperation, arg.name))
+      continue
+    const operands = comparisonOperands(arg)
+    if (!operands) continue
+    const name = arg.name as RangeOperation
+    // Preserve segment boundaries: [`a.b`] and [`a`, `b`] are distinct.
+    const fieldKey = JSON.stringify(operands.field.path)
+    let operations = fieldOperations.get(fieldKey)
+    if (!operations) fieldOperations.set(fieldKey, (operations = []))
+    operations.push({
+      operation: operands.reversed ? reversedRangeOperation[name] : name,
+      value: operands.literal.value,
+      argIndex,
+    })
   }
 
   // Check if we have multiple operations on the same field
   for (const [fieldKey, operations] of fieldOperations) {
-    if (operations.length >= 2) {
-      const fieldPath = fieldKey.split(`.`)
-      const index = findIndexForField(collection, fieldPath)
+    if (operations.length < 2) continue
+    const fieldPath = JSON.parse(fieldKey) as Array<string>
+    // Compare values with the same semantics the index uses (dates,
+    // locale strings, ...), in ascending order since bounds are about
+    // value order regardless of the index direction
+    const compareOptions = {
+      ...DEFAULT_COMPARE_OPTIONS,
+      ...collection.compareOptions,
+    }
 
-      if (index && index.supports(`gt`) && index.supports(`lt`)) {
-        // Build range query options
-        let from: any = undefined
-        let to: any = undefined
-        let fromInclusive = true
-        let toInclusive = true
-
-        for (const { operation, value } of operations) {
-          switch (operation) {
-            case `gt`:
-              if (from === undefined || value > from) {
-                from = value
-                fromInclusive = false
-              }
-              break
-            case `gte`:
-              if (from === undefined || value > from) {
-                from = value
-                fromInclusive = true
-              }
-              break
-            case `lt`:
-              if (to === undefined || value < to) {
-                to = value
-                toInclusive = false
-              }
-              break
-            case `lte`:
-              if (to === undefined || value < to) {
-                to = value
-                toInclusive = true
-              }
-              break
-          }
-        }
-
-        const matchingKeys = (index as any).rangeQuery({
-          from,
-          to,
-          fromInclusive,
-          toInclusive,
-        })
-
-        return { canOptimize: true, matchingKeys }
+    // Keep the strictest bound on each side. Nullish operands
+    // cannot form a bound and require the full predicate to recheck.
+    const rangeOptions: RangeQueryOptions = {}
+    for (const { operation, value } of operations) {
+      if (!isExactComparisonValue(value)) continue
+      const lower = operation === `gt` || operation === `gte`
+      const bound = lower ? `from` : `to`
+      const inclusive = lower ? `fromInclusive` : `toInclusive`
+      const exclusive = operation === `gt` || operation === `lt`
+      const previous = rangeOptions[bound]
+      const order =
+        previous === undefined
+          ? 1
+          : ascComparator(value, previous, compareOptions) * (lower ? 1 : -1)
+      if (order > 0) {
+        rangeOptions[bound] = value
+        rangeOptions[inclusive] = !exclusive
+      } else if (order === 0 && exclusive) {
+        rangeOptions[inclusive] = false
       }
+    }
+
+    // Select by capability and every bound's domain as well as field and
+    // collation. Each chosen bound is a lookup under the operation it uses
+    // (gte or gt for a lower bound, lte or lt for an upper bound), so the
+    // reader must advertise exactly those. An unusable earlier reader must
+    // not hide a later one.
+    const index = findPredicateIndex(
+      collection,
+      fieldPath,
+      (candidate) =>
+        (rangeOptions.from === undefined ||
+          candidate.supports(rangeOptions.fromInclusive ? `gte` : `gt`)) &&
+        (rangeOptions.to === undefined ||
+          candidate.supports(rangeOptions.toInclusive ? `lte` : `lt`)) &&
+        operations.every(
+          (op) =>
+            canRangeOptimize(op.value, candidate, collection) &&
+            (isExactComparisonValue(op.value) ||
+              candidate.supports(op.operation)),
+        ),
+    )
+    if (!index) continue
+
+    // A nullish operand is UNKNOWN for every row (func-evaluators.ts,
+    // compileComparison), so no row can satisfy the conjunction.
+    if (operations.some((op) => !isExactComparisonValue(op.value)))
+      return {
+        matchingKeys: new Set(),
+        isExact: false,
+        coveredArgIndices: new Set(operations.map((op) => op.argIndex)),
+      }
+
+    // Either physical end can hold nullish rows, so the complete WHERE
+    // predicate judges range membership after the index narrows it.
+    return {
+      matchingKeys: index.rangeQuery(rangeOptions),
+      isExact: false,
+      coveredArgIndices: new Set(operations.map((op) => op.argIndex)),
     }
   }
 
-  return { canOptimize: false, matchingKeys: new Set() }
+  return undefined
 }
 
 /**
- * Optimizes simple comparison expressions (eq, gt, gte, lt, lte)
+ * Optimizes comparisons of an indexed field with a literal.
  */
-function optimizeSimpleComparison<
+function optimizeIndexedComparison<
   T extends object,
   TKey extends string | number,
 >(
-  expression: BasicExpression,
+  expression: Extract<BasicExpression, { type: `func` }>,
   collection: CollectionLike<T, TKey>,
-): OptimizationResult<TKey> {
-  if (expression.type !== `func` || expression.args.length !== 2) {
-    return { canOptimize: false, matchingKeys: new Set() }
-  }
-
-  const leftArg = expression.args[0]!
-  const rightArg = expression.args[1]!
-
-  // Check both directions: field op value AND value op field
-  let fieldArg: BasicExpression | null = null
-  let valueArg: BasicExpression | null = null
-  let operation = expression.name as `eq` | `gt` | `gte` | `lt` | `lte`
-
-  if (leftArg.type === `ref` && rightArg.type === `val`) {
-    // field op value
-    fieldArg = leftArg
-    valueArg = rightArg
-  } else if (leftArg.type === `val` && rightArg.type === `ref`) {
-    // value op field - need to flip the operation
-    fieldArg = rightArg
-    valueArg = leftArg
-
-    // Flip the operation for reverse comparison
-    switch (operation) {
-      case `gt`:
-        operation = `lt`
-        break
-      case `gte`:
-        operation = `lte`
-        break
-      case `lt`:
-        operation = `gt`
-        break
-      case `lte`:
-        operation = `gte`
-        break
-      // eq stays the same
+  borrowBucket: boolean,
+): IndexedMatch<TKey> | undefined {
+  const operands = comparisonOperands(expression)
+  if (!operands) return
+  const queryValue = operands.literal.value
+  const name = expression.name as RangeOperation | `eq` | `in`
+  if (name === `in` && (operands.reversed || !Array.isArray(queryValue))) return
+  const operation =
+    name === `eq` || name === `in` || !operands.reversed
+      ? name
+      : reversedRangeOperation[name]
+  const index = findPredicateIndex(
+    collection,
+    operands.field.path,
+    (candidate) =>
+      operation === `in`
+        ? candidate.supports(`in`) || candidate.supports(`eq`)
+        : candidate.supports(operation) &&
+          (operation === `eq` ||
+            canRangeOptimize(queryValue, candidate, collection)),
+  )
+  if (!index) return
+  if (name === `in`) {
+    // Nullish members cannot match. Recheck a result that may include them.
+    const values = queryValue as Array<unknown>
+    const isExact = values.every(isExactComparisonValue)
+    if (index.supports(`in`)) {
+      return { matchingKeys: index.lookup(`in`, values), isExact }
     }
-  }
-
-  if (fieldArg && valueArg) {
-    const fieldPath = (fieldArg as any).path
-    const index = findIndexForField(collection, fieldPath)
-
-    if (index) {
-      const queryValue = (valueArg as any).value
-
-      // Map operation to IndexOperation enum
-      const indexOperation = operation as IndexOperation
-
-      // Check if the index supports this operation
-      if (!index.supports(indexOperation)) {
-        return { canOptimize: false, matchingKeys: new Set() }
+    if (index.supports(`eq`)) {
+      const matchingKeys = new Set<TKey>()
+      for (const value of values) {
+        for (const key of index.lookup(`eq`, value)) matchingKeys.add(key)
       }
-
-      const matchingKeys = index.lookup(indexOperation, queryValue)
-      return { canOptimize: true, matchingKeys }
+      return { matchingKeys, isExact }
     }
+    return
   }
+  // An AND intersection reads an equality bucket without copying it.
+  const borrowed =
+    borrowBucket && operation === `eq`
+      ? index[readExactBucket]?.(queryValue)
+      : undefined
+  // A nullish range operand is UNKNOWN for every row, so no row can match.
+  const matchingKeys =
+    borrowed ??
+    (operation === `eq` || isExactComparisonValue(queryValue)
+      ? index.lookup(operation, queryValue)
+      : new Set<TKey>())
 
-  return { canOptimize: false, matchingKeys: new Set() }
+  // Exact non-nullish equality buckets need no recheck. A range can include
+  // nullish rows at either physical end or after direction reversal; WHERE
+  // must reject them regardless of the index's null placement.
+  const isExact = operation === `eq` && isExactComparisonValue(queryValue)
+
+  return { matchingKeys, isExact }
 }
 
 /**
- * Checks if a simple comparison can be optimized
+ * Intersects indexed conjuncts or unions fully indexed disjunctions.
  */
-function canOptimizeSimpleComparison<
-  T extends object,
-  TKey extends string | number,
->(expression: BasicExpression, collection: CollectionLike<T, TKey>): boolean {
-  if (expression.type !== `func` || expression.args.length !== 2) {
-    return false
-  }
-
-  const leftArg = expression.args[0]!
-  const rightArg = expression.args[1]!
-
-  // Check both directions: field op value AND value op field
-  let fieldPath: Array<string> | null = null
-
-  if (leftArg.type === `ref` && rightArg.type === `val`) {
-    fieldPath = (leftArg as any).path
-  } else if (leftArg.type === `val` && rightArg.type === `ref`) {
-    fieldPath = (rightArg as any).path
-  }
-
-  if (fieldPath) {
-    const index = findIndexForField(collection, fieldPath)
-    return index !== undefined
-  }
-
-  return false
-}
-
-/**
- * Optimizes AND expressions
- */
-function optimizeAndExpression<T extends object, TKey extends string | number>(
-  expression: BasicExpression,
-  collection: CollectionLike<T, TKey>,
-): OptimizationResult<TKey> {
-  if (expression.type !== `func` || expression.args.length < 2) {
-    return { canOptimize: false, matchingKeys: new Set() }
-  }
-
-  // First, try to optimize compound range queries on the same field
-  const compoundRangeResult = optimizeCompoundRangeQuery(expression, collection)
-  if (compoundRangeResult.canOptimize) {
-    return compoundRangeResult
-  }
-
-  const results: Array<OptimizationResult<TKey>> = []
-
-  // Try to optimize each part, keep the optimizable ones
-  for (const arg of expression.args) {
-    const result = optimizeQueryRecursive(arg, collection)
-    if (result.canOptimize) {
-      results.push(result)
-    }
-  }
-
-  if (results.length > 0) {
-    // Use intersectSets utility for AND logic
-    const allMatchingSets = results.map((r) => r.matchingKeys)
-    const intersectedKeys = intersectSets(allMatchingSets)
-    return { canOptimize: true, matchingKeys: intersectedKeys }
-  }
-
-  return { canOptimize: false, matchingKeys: new Set() }
-}
-
-/**
- * Checks if an AND expression can be optimized
- */
-function canOptimizeAndExpression<
-  T extends object,
-  TKey extends string | number,
->(expression: BasicExpression, collection: CollectionLike<T, TKey>): boolean {
-  if (expression.type !== `func` || expression.args.length < 2) {
-    return false
-  }
-
-  // If any argument can be optimized, we can gain some speedup
-  return expression.args.some((arg) => canOptimizeExpression(arg, collection))
-}
-
-/**
- * Optimizes OR expressions
- */
-function optimizeOrExpression<T extends object, TKey extends string | number>(
-  expression: BasicExpression,
-  collection: CollectionLike<T, TKey>,
-): OptimizationResult<TKey> {
-  if (expression.type !== `func` || expression.args.length < 2) {
-    return { canOptimize: false, matchingKeys: new Set() }
-  }
-
-  const results: Array<OptimizationResult<TKey>> = []
-
-  // Try to optimize each part, keep the optimizable ones
-  for (const arg of expression.args) {
-    const result = optimizeQueryRecursive(arg, collection)
-    if (result.canOptimize) {
-      results.push(result)
-    }
-  }
-
-  if (results.length > 0) {
-    // Use unionSets utility for OR logic
-    const allMatchingSets = results.map((r) => r.matchingKeys)
-    const unionedKeys = unionSets(allMatchingSets)
-    return { canOptimize: true, matchingKeys: unionedKeys }
-  }
-
-  return { canOptimize: false, matchingKeys: new Set() }
-}
-
-/**
- * Checks if an OR expression can be optimized
- */
-function canOptimizeOrExpression<
-  T extends object,
-  TKey extends string | number,
->(expression: BasicExpression, collection: CollectionLike<T, TKey>): boolean {
-  if (expression.type !== `func` || expression.args.length < 2) {
-    return false
-  }
-
-  // If any argument can be optimized, we can gain some speedup
-  return expression.args.some((arg) => canOptimizeExpression(arg, collection))
-}
-
-/**
- * Optimizes IN array expressions
- */
-function optimizeInArrayExpression<
+function optimizeLogicalExpression<
   T extends object,
   TKey extends string | number,
 >(
-  expression: BasicExpression,
+  expression: Extract<BasicExpression, { type: `func` }>,
   collection: CollectionLike<T, TKey>,
-): OptimizationResult<TKey> {
-  if (expression.type !== `func` || expression.args.length !== 2) {
-    return { canOptimize: false, matchingKeys: new Set() }
-  }
+): IndexedMatch<TKey> | undefined {
+  const matchingSets: Array<KeyBucket<TKey>> = []
+  const conjunction = expression.name === `and`
+  let coveredArgIndices: Set<number> | undefined
+  let isExact = true
 
-  const fieldArg = expression.args[0]!
-  const arrayArg = expression.args[1]!
-
-  if (
-    fieldArg.type === `ref` &&
-    arrayArg.type === `val` &&
-    Array.isArray((arrayArg as any).value)
-  ) {
-    const fieldPath = (fieldArg as any).path
-    const values = (arrayArg as any).value
-    const index = findIndexForField(collection, fieldPath)
-
-    if (index) {
-      // Check if the index supports IN operation
-      if (index.supports(`in`)) {
-        const matchingKeys = index.lookup(`in`, values)
-        return { canOptimize: true, matchingKeys }
-      } else if (index.supports(`eq`)) {
-        // Fallback to multiple equality lookups
-        const matchingKeys = new Set<TKey>()
-        for (const value of values) {
-          const keysForValue = index.lookup(`eq`, value)
-          for (const key of keysForValue) {
-            matchingKeys.add(key)
-          }
-        }
-        return { canOptimize: true, matchingKeys }
+  if (expression.args.length >= 2) {
+    if (conjunction) {
+      const range = optimizeCompoundRangeQuery(expression, collection)
+      if (range) {
+        matchingSets.push(range.matchingKeys)
+        coveredArgIndices = range.coveredArgIndices
+        isExact = range.isExact
+      }
+    }
+    for (const [index, arg] of expression.args.entries()) {
+      if (coveredArgIndices?.has(index)) continue
+      const result = optimizeQueryRecursive(arg, collection, conjunction)
+      if (result) {
+        matchingSets.push(result.matchingKeys)
+        isExact &&= result.isExact
+      } else if (conjunction) {
+        // A partially indexed intersection is a superset. A partially
+        // indexed union could miss rows, so it requires a full scan.
+        isExact = false
+      } else {
+        return
       }
     }
   }
 
-  return { canOptimize: false, matchingKeys: new Set() }
-}
-
-/**
- * Checks if an IN array expression can be optimized
- */
-function canOptimizeInArrayExpression<
-  T extends object,
-  TKey extends string | number,
->(expression: BasicExpression, collection: CollectionLike<T, TKey>): boolean {
-  if (expression.type !== `func` || expression.args.length !== 2) {
-    return false
-  }
-
-  const fieldArg = expression.args[0]!
-  const arrayArg = expression.args[1]!
-
-  if (
-    fieldArg.type === `ref` &&
-    arrayArg.type === `val` &&
-    Array.isArray((arrayArg as any).value)
-  ) {
-    const fieldPath = (fieldArg as any).path
-    const index = findIndexForField(collection, fieldPath)
-    return index !== undefined
-  }
-
-  return false
+  return matchingSets.length
+    ? {
+        matchingKeys: conjunction
+          ? intersectSets(matchingSets)
+          : unionSets(matchingSets),
+        isExact,
+      }
+    : undefined
 }

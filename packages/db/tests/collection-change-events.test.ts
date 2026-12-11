@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
-import { currentStateAsChanges } from '../src/collection/change-events.js'
-import { Func, PropRef, Value } from '../src/query/ir.js'
+import {
+  createFilterFunctionFromExpression,
+  currentStateAsChanges,
+} from '../src/collection/change-events.js'
+import { IR } from '../src/index.js'
 import { DEFAULT_COMPARE_OPTIONS } from '../src/utils.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
+import type { SyncConfig } from '../src/types.js'
+
+const { Func, PropRef, Value } = IR
 
 interface TestUser {
   id: string
@@ -13,11 +19,31 @@ interface TestUser {
   status: `active` | `inactive`
 }
 
+it(`treats predicate evaluation failures as nonmatches`, () => {
+  const filter = createFilterFunctionFromExpression<TestUser>(
+    new Func(`eq`, [new PropRef([`status`]), new Value(`active`)]),
+  )
+  const row = {
+    id: `1`,
+    name: `Ada`,
+    age: 36,
+    score: 100,
+    status: `active`,
+  } as TestUser
+  Object.defineProperty(row, `status`, {
+    get: () => {
+      throw new Error(`predicate evaluation failed`)
+    },
+  })
+
+  expect(filter(row)).toBe(false)
+})
+
 describe(`currentStateAsChanges`, () => {
-  let mockSync: ReturnType<typeof vi.fn>
+  let mockSync: ReturnType<typeof vi.fn<SyncConfig<TestUser>[`sync`]>>
 
   beforeEach(() => {
-    mockSync = vi.fn()
+    mockSync = vi.fn<SyncConfig<TestUser>[`sync`]>()
   })
 
   afterEach(() => {
@@ -47,7 +73,7 @@ describe(`currentStateAsChanges`, () => {
     })
 
     // Insert users via sync
-    mockSync.mockImplementation(({ begin, write, commit }) => {
+    mockSync.mockImplementation(({ begin, write, commit, markReady }) => {
       begin()
       users.forEach((user) => {
         write({
@@ -56,6 +82,7 @@ describe(`currentStateAsChanges`, () => {
         })
       })
       commit()
+      markReady()
     })
 
     collection.startSyncImmediate()

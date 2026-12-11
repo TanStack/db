@@ -1,12 +1,22 @@
 import {
+  FetchError,
   ShapeStream,
   isChangeMessage,
   isControlMessage,
   isVisibleInSnapshot,
 } from '@electric-sql/client'
-import { Store } from '@tanstack/store'
 import DebugModule from 'debug'
-import { DeduplicatedLoadSubset, and } from '@tanstack/db'
+import {
+  DeduplicatedLoadSubset,
+  LoadSubsetOperationAbortedError,
+  SyncTransactionAbortedError,
+  and,
+  validateSyncPersistenceCapability,
+  whenSyncAccepted,
+  withCollectionConfigFactory,
+  withCollectionSyncConfigCleanup,
+  withCollectionSyncConfigFactory,
+} from '@tanstack/db'
 import {
   ExpectedNumberInAwaitTxIdError,
   StreamAbortedError,
@@ -43,10 +53,10 @@ import type {
   DeleteMutationFnParams,
   InsertMutationFnParams,
   LoadSubsetOptions,
+  SyncAppliedReceipt,
   SyncConfig,
   SyncMode,
   UpdateMutationFnParams,
-  UtilsRecord,
 } from '@tanstack/db'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type {
@@ -85,6 +95,206 @@ export interface ElectricTestHooks {
  */
 export type Txid = number
 
+type ElectricResumeState =
+  | {
+      kind: `resume`
+      offset: string
+      handle: string
+      shapeId: string
+      updatedAt: number
+      requiresTagState?: boolean
+    }
+  | {
+      kind: `reset`
+      updatedAt: number
+    }
+
+type ElectricSyncMeta = {
+  version: 1
+  resume?: ElectricResumeState
+  seenTxids: Array<Txid>
+}
+
+type ElectricLifecycleEvidence = {
+  seenTxids: Set<Txid>
+  seenSnapshots: Array<PostgresSnapshot>
+  hydratedResumeState?: ElectricResumeState
+}
+
+function hasEvidence(evidence: ElectricLifecycleEvidence, txId: Txid): boolean {
+  return (
+    evidence.seenTxids.has(txId) ||
+    evidence.seenSnapshots.some((snapshot) =>
+      isVisibleInSnapshot(txId, snapshot),
+    )
+  )
+}
+
+function clearEvidence(evidence: ElectricLifecycleEvidence): void {
+  evidence.seenTxids.clear()
+  evidence.seenSnapshots.length = 0
+  evidence.hydratedResumeState = undefined
+}
+
+type ElectricPendingMatch<T extends Row<unknown>> = {
+  matchFn: (message: Message<T>) => boolean
+  resolve: (value: boolean) => void
+  reject: (error: Error) => void
+  timeoutId: ReturnType<typeof setTimeout>
+  matched: boolean
+}
+
+type ElectricMatchBuffer<T extends Row<unknown>> = {
+  committedMessages: Array<Message<T>>
+  pendingMessages: Array<Message<T>>
+}
+
+function exportElectricSyncMeta(
+  evidence: ElectricLifecycleEvidence,
+): ElectricSyncMeta {
+  const resume = evidence.hydratedResumeState
+  return {
+    version: 1,
+    ...(resume ? { resume } : {}),
+    seenTxids: Array.from(evidence.seenTxids).sort((a, b) => a - b),
+  }
+}
+
+function importElectricSyncMeta(
+  evidence: ElectricLifecycleEvidence,
+  meta: unknown,
+): void {
+  const parsed = parseElectricSyncMeta(meta)
+  if (!parsed) return
+
+  evidence.hydratedResumeState = parsed.resume
+  evidence.seenTxids = new Set(parsed.seenTxids)
+}
+
+function parseElectricResumeState(
+  value: unknown,
+): ElectricResumeState | undefined {
+  if (!value || typeof value !== `object`) {
+    return undefined
+  }
+
+  const record = value as Record<string, unknown>
+  if (
+    record.kind === `resume` &&
+    typeof record.offset === `string` &&
+    typeof record.handle === `string` &&
+    typeof record.shapeId === `string` &&
+    typeof record.updatedAt === `number` &&
+    Number.isFinite(record.updatedAt)
+  ) {
+    return {
+      kind: `resume`,
+      offset: record.offset,
+      handle: record.handle,
+      shapeId: record.shapeId,
+      updatedAt: record.updatedAt,
+      ...(typeof record.requiresTagState === `boolean` && {
+        requiresTagState: record.requiresTagState,
+      }),
+    }
+  }
+
+  if (
+    record.kind === `reset` &&
+    typeof record.updatedAt === `number` &&
+    Number.isFinite(record.updatedAt)
+  ) {
+    return {
+      kind: `reset`,
+      updatedAt: record.updatedAt,
+    }
+  }
+
+  return undefined
+}
+
+function parseElectricSyncMeta(value: unknown): ElectricSyncMeta | undefined {
+  if (!value || typeof value !== `object`) {
+    return undefined
+  }
+
+  const record = value as Record<string, unknown>
+  if (
+    record.version !== 1 ||
+    !Array.isArray(record.seenTxids) ||
+    !record.seenTxids.every(
+      (txid) => typeof txid === `number` && Number.isFinite(txid),
+    )
+  ) {
+    return undefined
+  }
+
+  const resume =
+    record.resume === undefined
+      ? undefined
+      : parseElectricResumeState(record.resume)
+  if (record.resume !== undefined && resume === undefined) {
+    return undefined
+  }
+
+  return {
+    version: 1,
+    ...(resume ? { resume } : {}),
+    seenTxids: Array.from(new Set(record.seenTxids)).sort((a, b) => a - b),
+  }
+}
+
+function mergeElectricSyncMeta(
+  current: unknown,
+  incoming: unknown,
+): ElectricSyncMeta | unknown {
+  const currentMeta = parseElectricSyncMeta(current)
+  const incomingMeta = parseElectricSyncMeta(incoming)
+
+  if (!incomingMeta) {
+    return current
+  }
+  if (!currentMeta) {
+    return incomingMeta
+  }
+
+  const resume = getNewestElectricResumeState(
+    currentMeta.resume,
+    incomingMeta.resume,
+  )
+
+  return {
+    version: 1,
+    ...(resume ? { resume } : {}),
+    seenTxids: Array.from(
+      new Set([...currentMeta.seenTxids, ...incomingMeta.seenTxids]),
+    ).sort((a, b) => a - b),
+  }
+}
+
+function getNewestElectricResumeState(
+  current: ElectricResumeState | undefined,
+  incoming: ElectricResumeState | undefined,
+): ElectricResumeState | undefined {
+  if (!current) return incoming
+  if (!incoming) return current
+  if (incoming.updatedAt > current.updatedAt) return incoming
+  if (incoming.updatedAt < current.updatedAt) return current
+
+  const isSameState =
+    current.kind === incoming.kind &&
+    (current.kind === `reset` ||
+      (incoming.kind === `resume` &&
+        current.offset === incoming.offset &&
+        current.handle === incoming.handle &&
+        current.shapeId === incoming.shapeId))
+
+  // Equal timestamps have no causal ordering. Preserve an identical state,
+  // but collapse every conflict to reset so merge order cannot resurrect an
+  // offset that another source has already declared unsafe.
+  return isSameState ? current : { kind: `reset`, updatedAt: current.updatedAt }
+}
+
 /**
  * Custom match function type - receives stream messages and returns boolean
  * indicating if the mutation has been synchronized
@@ -92,20 +302,6 @@ export type Txid = number
 export type MatchFunction<T extends Row<unknown>> = (
   message: Message<T>,
 ) => boolean
-
-/**
- * Matching strategies for Electric synchronization
- * Handlers can return:
- * - Txid strategy: { txid: number | number[], timeout?: number } (recommended)
- * - Void (no return value) - mutation completes without waiting
- *
- * The optional timeout property specifies how long to wait for the txid(s) in milliseconds.
- * If not specified, defaults to 5000ms.
- */
-export type MatchingStrategy = {
-  txid: Txid | Array<Txid>
-  timeout?: number
-} | void
 
 /**
  * Type representing a snapshot end message
@@ -137,6 +333,8 @@ type InferSchemaOutput<T> = T extends StandardSchemaV1
  *   - syncs all data for the collection in the background
  *   - uses incremental snapshots during the initial sync to provide a fast path to the data required for queries
  *   - collection will be marked as ready once the full sync is complete
+ *   - a live query, Suspense, or `skipInitial` effect is ready once its own snapshot loads, before the full sync
+ *     completes; changes to those rows arrive when the full sync completes
  */
 export type ElectricSyncMode = SyncMode | `progressive`
 
@@ -149,13 +347,7 @@ export interface ElectricCollectionConfig<
   T extends Row<unknown> = Row<unknown>,
   TSchema extends StandardSchemaV1 = never,
 > extends Omit<
-  BaseCollectionConfig<
-    T,
-    string | number,
-    TSchema,
-    ElectricCollectionUtils<T>,
-    any
-  >,
+  BaseCollectionConfig<T, string | number, TSchema, ElectricCollectionUtils<T>>,
   `onInsert` | `onUpdate` | `onDelete` | `syncMode`
 > {
   /**
@@ -172,43 +364,79 @@ export interface ElectricCollectionConfig<
 
   /**
    * Optional asynchronous handler function called before an insert operation
+   *
+   * **IMPORTANT - Electric Synchronization:**
+   * This handler **must not resolve** until synchronization is confirmed.
+   * Await one of these synchronization utilities before the handler completes:
+   * 1. `await collection.utils.awaitTxId(txid)` (recommended for most cases)
+   * 2. `await collection.utils.awaitMatch(fn)` for custom matching logic
+   *
+   * Simply returning without waiting for sync will drop optimistic state too early, causing UI glitches.
+   *
    * @param params Object containing transaction and collection information
-   * @returns Promise resolving to { txid, timeout? } or void
+   * @returns Promise that should resolve after synchronization is complete
+   *
    * @example
-   * // Basic Electric insert handler with txid (recommended)
-   * onInsert: async ({ transaction }) => {
+   * // Recommended: Wait for txid to sync
+   * onInsert: async ({ transaction, collection }) => {
    *   const newItem = transaction.mutations[0].modified
    *   const result = await api.todos.create({
    *     data: newItem
    *   })
-   *   return { txid: result.txid }
+   *   // Wait for txid to sync before handler completes
+   *   await collection.utils.awaitTxId(result.txid)
    * }
    *
    * @example
    * // Insert handler with custom timeout
-   * onInsert: async ({ transaction }) => {
+   * onInsert: async ({ transaction, collection }) => {
    *   const newItem = transaction.mutations[0].modified
    *   const result = await api.todos.create({
    *     data: newItem
    *   })
-   *   return { txid: result.txid, timeout: 10000 } // Wait up to 10 seconds
+   *   // Wait up to 10 seconds for txid
+   *   await collection.utils.awaitTxId(result.txid, 10000)
    * }
    *
    * @example
-   * // Insert handler with multiple items - return array of txids
-   * onInsert: async ({ transaction }) => {
+   * // Insert handler with timeout error handling
+   * onInsert: async ({ transaction, collection }) => {
+   *   const newItem = transaction.mutations[0].modified
+   *   const result = await api.todos.create({
+   *     data: newItem
+   *   })
+   *
+   *   try {
+   *     await collection.utils.awaitTxId(result.txid, 5000)
+   *   } catch (error) {
+   *     // Decide sync timeout policy:
+   *     // - Throw to rollback optimistic state
+   *     // - Catch to keep optimistic state (eventual consistency)
+   *     // - Schedule background retry
+   *     console.warn('Sync timeout, keeping optimistic state:', error)
+   *     // Don't throw - allow optimistic state to persist
+   *   }
+   * }
+   *
+   * @example
+   * // Insert handler with multiple items
+   * onInsert: async ({ transaction, collection }) => {
    *   const items = transaction.mutations.map(m => m.modified)
    *   const results = await Promise.all(
    *     items.map(item => api.todos.create({ data: item }))
    *   )
-   *   return { txid: results.map(r => r.txid) }
+   *   // Wait for all txids to sync
+   *   await Promise.all(
+   *     results.map(r => collection.utils.awaitTxId(r.txid))
+   *   )
    * }
    *
    * @example
-   * // Use awaitMatch utility for custom matching
+   * // Alternative: Use awaitMatch utility for custom matching logic
    * onInsert: async ({ transaction, collection }) => {
    *   const newItem = transaction.mutations[0].modified
    *   await api.todos.create({ data: newItem })
+   *   // Wait for specific change to appear in sync stream
    *   await collection.utils.awaitMatch(
    *     (message) => isChangeMessage(message) &&
    *                  message.headers.operation === 'insert' &&
@@ -222,28 +450,40 @@ export interface ElectricCollectionConfig<
       string | number,
       ElectricCollectionUtils<T>
     >,
-  ) => Promise<MatchingStrategy>
+  ) => Promise<void>
 
   /**
    * Optional asynchronous handler function called before an update operation
+   *
+   * **IMPORTANT - Electric Synchronization:**
+   * This handler **must not resolve** until synchronization is confirmed.
+   * Await one of these synchronization utilities before the handler completes:
+   * 1. `await collection.utils.awaitTxId(txid)` (recommended for most cases)
+   * 2. `await collection.utils.awaitMatch(fn)` for custom matching logic
+   *
+   * Simply returning without waiting for sync will drop optimistic state too early, causing UI glitches.
+   *
    * @param params Object containing transaction and collection information
-   * @returns Promise resolving to { txid, timeout? } or void
+   * @returns Promise that should resolve after synchronization is complete
+   *
    * @example
-   * // Basic Electric update handler with txid (recommended)
-   * onUpdate: async ({ transaction }) => {
+   * // Recommended: Wait for txid to sync
+   * onUpdate: async ({ transaction, collection }) => {
    *   const { original, changes } = transaction.mutations[0]
    *   const result = await api.todos.update({
    *     where: { id: original.id },
    *     data: changes
    *   })
-   *   return { txid: result.txid }
+   *   // Wait for txid to sync before handler completes
+   *   await collection.utils.awaitTxId(result.txid)
    * }
    *
    * @example
-   * // Use awaitMatch utility for custom matching
+   * // Alternative: Use awaitMatch utility for custom matching logic
    * onUpdate: async ({ transaction, collection }) => {
    *   const { original, changes } = transaction.mutations[0]
    *   await api.todos.update({ where: { id: original.id }, data: changes })
+   *   // Wait for specific change to appear in sync stream
    *   await collection.utils.awaitMatch(
    *     (message) => isChangeMessage(message) &&
    *                  message.headers.operation === 'update' &&
@@ -257,27 +497,39 @@ export interface ElectricCollectionConfig<
       string | number,
       ElectricCollectionUtils<T>
     >,
-  ) => Promise<MatchingStrategy>
+  ) => Promise<void>
 
   /**
    * Optional asynchronous handler function called before a delete operation
+   *
+   * **IMPORTANT - Electric Synchronization:**
+   * This handler **must not resolve** until synchronization is confirmed.
+   * Await one of these synchronization utilities before the handler completes:
+   * 1. `await collection.utils.awaitTxId(txid)` (recommended for most cases)
+   * 2. `await collection.utils.awaitMatch(fn)` for custom matching logic
+   *
+   * Simply returning without waiting for sync will drop optimistic state too early, causing UI glitches.
+   *
    * @param params Object containing transaction and collection information
-   * @returns Promise resolving to { txid, timeout? } or void
+   * @returns Promise that should resolve after synchronization is complete
+   *
    * @example
-   * // Basic Electric delete handler with txid (recommended)
-   * onDelete: async ({ transaction }) => {
+   * // Recommended: Wait for txid to sync
+   * onDelete: async ({ transaction, collection }) => {
    *   const mutation = transaction.mutations[0]
    *   const result = await api.todos.delete({
    *     id: mutation.original.id
    *   })
-   *   return { txid: result.txid }
+   *   // Wait for txid to sync before handler completes
+   *   await collection.utils.awaitTxId(result.txid)
    * }
    *
    * @example
-   * // Use awaitMatch utility for custom matching
+   * // Alternative: Use awaitMatch utility for custom matching logic
    * onDelete: async ({ transaction, collection }) => {
    *   const mutation = transaction.mutations[0]
    *   await api.todos.delete({ id: mutation.original.id })
+   *   // Wait for specific change to appear in sync stream
    *   await collection.utils.awaitMatch(
    *     (message) => isChangeMessage(message) &&
    *                  message.headers.operation === 'delete' &&
@@ -291,7 +543,7 @@ export interface ElectricCollectionConfig<
       string | number,
       ElectricCollectionUtils<T>
     >,
-  ) => Promise<MatchingStrategy>
+  ) => Promise<void>
 }
 
 function isUpToDateMessage<T extends Row<unknown>>(
@@ -376,6 +628,25 @@ function hasTxids<T extends Row<unknown>>(
   return `txids` in message.headers && Array.isArray(message.headers.txids)
 }
 
+const abortReason = (abortedSignal: AbortSignal): unknown =>
+  abortedSignal.reason ?? new LoadSubsetOperationAbortedError()
+
+const waitForDemandOrAbort = <TResult>(
+  work: Promise<TResult>,
+  demandSignal?: AbortSignal,
+): Promise<TResult> => {
+  if (!demandSignal) return work
+  let removeAbortListener = () => {}
+  const aborted = new Promise<never>((_, reject) => {
+    const onAbort = () => reject(abortReason(demandSignal))
+    demandSignal.addEventListener(`abort`, onAbort, { once: true })
+    removeAbortListener = () =>
+      demandSignal.removeEventListener(`abort`, onAbort)
+    if (demandSignal.aborted) onAbort()
+  })
+  return Promise.race([work, aborted]).finally(removeAbortListener)
+}
+
 /**
  * Creates a deduplicated loadSubset handler for progressive/on-demand modes
  * Returns null for eager mode, or a DeduplicatedLoadSubset instance for other modes.
@@ -391,23 +662,36 @@ function createLoadSubsetDedupe<T extends Row<unknown>>({
   stream,
   syncMode,
   isBufferingInitialSync,
+  waitForFullSnapshot,
+  waitForEstablishedSnapshot,
   begin,
   write,
   commit,
+  getCommitCursor,
+  waitForCommitsAfter,
+  recordSnapshotRow,
   collectionId,
   encodeColumnName,
   signal,
+  isCleanupAbort,
+  beforeSnapshot,
+  afterSnapshot,
 }: {
   stream: ShapeStream<T>
   syncMode: ElectricSyncMode
   isBufferingInitialSync: () => boolean
+  waitForFullSnapshot?: () => Promise<void>
+  waitForEstablishedSnapshot: () => Promise<void>
   begin: () => void
   write: (mutation: {
     type: `insert` | `update` | `delete`
     value: T
     metadata: Record<string, unknown>
   }) => void
-  commit: () => void
+  commit: (signal?: AbortSignal) => SyncAppliedReceipt
+  getCommitCursor: () => number
+  waitForCommitsAfter: (cursor: number) => Promise<void>
+  recordSnapshotRow?: (row: T, message: Message<T>) => void
   collectionId?: string
   /**
    * Optional function to encode column names (e.g., camelCase to snake_case).
@@ -419,6 +703,9 @@ function createLoadSubsetDedupe<T extends Row<unknown>>({
    * When aborted, errors from requestSnapshot are silently ignored.
    */
   signal: AbortSignal
+  isCleanupAbort: () => boolean
+  beforeSnapshot?: () => Promise<void>
+  afterSnapshot: () => SyncAppliedReceipt
 }): DeduplicatedLoadSubset | null {
   if (syncMode === `eager`) {
     return null
@@ -426,13 +713,16 @@ function createLoadSubsetDedupe<T extends Row<unknown>>({
 
   const compileOptions = encodeColumnName ? { encodeColumnName } : undefined
   const logPrefix = collectionId ? `[${collectionId}] ` : ``
+  // ShapeStream advances one stream cursor for every snapshot response.
+  // Overlapping requests must not apply a later offset before an older one.
+  let snapshotTail: Promise<void> | undefined
 
   /**
    * Handles errors from snapshot operations. Returns true if the error was
    * handled (signal aborted during cleanup), false if it should be re-thrown.
    */
   function handleSnapshotError(error: unknown, operation: string): boolean {
-    if (signal.aborted) {
+    if (signal.aborted && isCleanupAbort()) {
       debug(`${logPrefix}Ignoring ${operation} error during cleanup: %o`, error)
       return true
     }
@@ -441,15 +731,75 @@ function createLoadSubsetDedupe<T extends Row<unknown>>({
   }
 
   const loadSubset = async (opts: LoadSubsetOptions) => {
+    const commitCursor = getCommitCursor()
+    const snapshotReceipts: Array<Promise<void>> = []
+    const throwIfAborted = () => {
+      if (signal.aborted) throw abortReason(signal)
+      if (opts.signal?.aborted) throw abortReason(opts.signal)
+    }
+    const stopAfterStreamAbort = () => {
+      if (!signal.aborted) return false
+      if (!isCleanupAbort()) throw abortReason(signal)
+      return true
+    }
+    const requestSnapshotInOrder = (
+      params: Parameters<typeof stream.requestSnapshot>[0],
+    ) => {
+      const invoke = async () => {
+        throwIfAborted()
+        await stream.requestSnapshot(params)
+        // The SDK advances its accepted cursor after subscriber delivery.
+        // Stage it before another snapshot can advance that shared cursor.
+        const applied = afterSnapshot()
+        if (applied !== true) {
+          snapshotReceipts.push(applied)
+          // A demand may abort while its physical request still completes.
+          // Retain the receipt for success, without an unhandled late error.
+          void applied.catch(() => undefined)
+        }
+      }
+      const request = snapshotTail ? snapshotTail.then(invoke) : invoke()
+      snapshotTail = request.then(
+        () => undefined,
+        () => undefined,
+      )
+      // Caller cancellation does not advance the shared SDK cursor. The tail
+      // still waits for the physical request or its queued turn to finish.
+      return waitForDemandOrAbort(request, opts.signal)
+    }
+    throwIfAborted()
+    if (beforeSnapshot) {
+      await beforeSnapshot()
+      throwIfAborted()
+    }
+
+    // A load that installs no rows itself settles when the sync that
+    // establishes them does, so success never precedes its rows.
+    const settleWith = async (establishing: Promise<void>) => {
+      const demandSignal = opts.signal
+      try {
+        await waitForDemandOrAbort(establishing, demandSignal)
+      } catch (error) {
+        if (signal.aborted && isCleanupAbort()) return
+        if (demandSignal?.aborted) throw abortReason(demandSignal)
+        throw error
+      }
+      if (signal.aborted && isCleanupAbort()) return
+      if (demandSignal?.aborted) throw abortReason(demandSignal)
+    }
+
+    if (waitForFullSnapshot) return settleWith(waitForFullSnapshot())
+
     if (isBufferingInitialSync()) {
       const snapshotParams = compileSQL<T>(opts, compileOptions)
       try {
         const { data: rows } = await stream.fetchSnapshot(snapshotParams)
-
         if (!isBufferingInitialSync()) {
           debug(`${logPrefix}Ignoring snapshot - sync completed while fetching`)
-          return
+          return settleWith(waitForEstablishedSnapshot())
         }
+        // Check the signal before commit to discard a stale snapshot.
+        throwIfAborted()
 
         if (rows.length > 0) {
           begin()
@@ -460,43 +810,41 @@ function createLoadSubsetDedupe<T extends Row<unknown>>({
               metadata: { ...row.headers },
             })
           }
-          commit()
+          const applied = commit(opts.signal)
+          for (const row of rows) recordSnapshotRow?.(row.value, row)
+          if (applied !== true) await applied
           debug(`${logPrefix}Applied snapshot with ${rows.length} rows`)
         }
       } catch (error) {
+        // Cleanup is quiet; a caller that aborted sees `AbortError`.
         if (handleSnapshotError(error, `fetchSnapshot`)) {
           return
         }
+        if (opts.signal?.aborted) throw abortReason(opts.signal)
         throw error
       }
+      // Rows accepted before an abort still apply, but the caller that
+      // aborted sees `AbortError`.
+      if (opts.signal?.aborted) throw abortReason(opts.signal)
       return
     }
 
-    if (syncMode === `progressive`) {
-      return
-    }
+    // Outside its buffered initial sync, a progressive load installs no rows.
+    // A resumed stream or a completed full sync already holds them; a reset
+    // supplies them only when its snapshot completes.
+    if (syncMode === `progressive`)
+      return settleWith(waitForEstablishedSnapshot())
 
     const { cursor, where, orderBy, limit } = opts
 
-    // When the stream is already up-to-date, it may be in a long-poll wait.
-    // Forcing a disconnect-and-refresh ensures requestSnapshot gets a response
-    // from a fresh server round-trip rather than waiting for the current poll to end.
-    // If the refresh fails (e.g., PauseLock held during subscriber processing in
-    // join pipelines), we fall through to requestSnapshot which still works.
-    if (stream.isUpToDate) {
-      try {
-        await stream.forceDisconnectAndRefresh()
-      } catch (error) {
-        if (handleSnapshotError(error, `forceDisconnectAndRefresh`)) {
-          return
-        }
-        debug(
-          `${logPrefix}forceDisconnectAndRefresh failed, proceeding to requestSnapshot: %o`,
-          error,
-        )
-      }
-    }
+    throwIfAborted()
 
+    // Upstream limitation: ShapeStream.requestSnapshot() publishes its rows
+    // through the stream callback before its Promise resolves. It accepts no
+    // request signal and exposes no request identity on those messages, so an
+    // aborted request can already have installed rows before the check below.
+    // Full request-scoped cancellation requires support in the Electric client;
+    // matching snapshots by parameters is unsafe for overlapping equal requests.
     try {
       if (cursor) {
         const whereCurrentOpts: LoadSubsetOptions = {
@@ -520,27 +868,40 @@ function createLoadSubsetDedupe<T extends Row<unknown>>({
           `${logPrefix}Requesting cursor.whereFrom snapshot (with limit ${limit})`,
         )
 
-        await Promise.all([
-          stream.requestSnapshot(whereCurrentParams),
-          stream.requestSnapshot(whereFromParams),
-        ])
+        await requestSnapshotInOrder(whereCurrentParams)
+        await requestSnapshotInOrder(whereFromParams)
       } else {
         const snapshotParams = compileSQL<T>(opts, compileOptions)
-        await stream.requestSnapshot(snapshotParams)
+        await requestSnapshotInOrder(snapshotParams)
       }
     } catch (error) {
+      if (opts.signal?.aborted) throw abortReason(opts.signal)
       if (handleSnapshotError(error, `requestSnapshot`)) {
         return
       }
       throw error
     }
+    if (opts.signal?.aborted) throw abortReason(opts.signal)
+    if (stopAfterStreamAbort()) return
+    // Persistence may wait behind an optimistic handler. It cannot hold the
+    // SDK request queue, because a later request may supply its acknowledgement.
+    await waitForDemandOrAbort(
+      Promise.all([waitForCommitsAfter(commitCursor), ...snapshotReceipts]),
+      opts.signal,
+    )
+    if (opts.signal?.aborted) throw abortReason(opts.signal)
+    if (stopAfterStreamAbort()) return
   }
 
   return new DeduplicatedLoadSubset({ loadSubset })
 }
 
 /**
- * Type for the awaitTxId utility function
+ * Type for the awaitTxId utility function. It resolves when the txid
+ * appears in the Electric stream (the server's confirmation), before this
+ * tab's persistence accepts the transaction. If that commit later rejects,
+ * the source fails instead, and the Collection's health node records it
+ * (maintainer decision on PR #2265).
  */
 export type AwaitTxIdFn = (txId: Txid, timeout?: number) => Promise<boolean>
 
@@ -557,9 +918,296 @@ export type AwaitMatchFn<T extends Row<unknown>> = (
  */
 export interface ElectricCollectionUtils<
   T extends Row<unknown> = Row<unknown>,
-> extends UtilsRecord {
+> {
+  // Keep this interface closed: extending UtilsRecord would make every
+  // nonexistent adapter utility appear as `any`.
   awaitTxId: AwaitTxIdFn
   awaitMatch: AwaitMatchFn<T>
+}
+
+/** Owns evidence and pending work for one materialized Collection. */
+class ElectricLifecycle<T extends Row<unknown>> {
+  private readonly evidence: ElectricLifecycleEvidence = {
+    seenTxids: new Set(),
+    seenSnapshots: [],
+  }
+
+  private readonly pendingMatches = new Map<number, ElectricPendingMatch<T>>()
+  private readonly pendingTxidWaits = new Map<
+    number,
+    {
+      txId: Txid
+      resolve: (value: boolean) => void
+      reject: (error: Error) => void
+      timeoutId: ReturnType<typeof setTimeout>
+    }
+  >()
+  private matchBuffer: ElectricMatchBuffer<T> = {
+    committedMessages: [],
+    pendingMessages: [],
+  }
+  private nextWaiterId = 0
+  private epoch = 0
+  private active = false
+  // Evidence of retired runs. It counts once the current run is ready,
+  // because that run's rows are read after it (EVID-2).
+  private readonly retired: ElectricLifecycleEvidence = {
+    seenTxids: new Set(),
+    seenSnapshots: [],
+  }
+  private runReady = false
+  // The current run's failure: no evidence can arrive after it (EVID-2).
+  private failure: { error: unknown } | undefined
+
+  constructor(private readonly collectionId?: string) {}
+
+  readonly utils: ElectricCollectionUtils<T> = {
+    awaitTxId: (txId, timeout) => this.awaitTxId(txId, timeout),
+    awaitMatch: (matchFn, timeout) => this.awaitMatch(matchFn, timeout),
+  }
+
+  start(): number {
+    if (this.active) this.retire()
+    this.active = true
+    this.runReady = false
+    this.failure = undefined
+    this.epoch++
+    this.matchBuffer = { committedMessages: [], pendingMessages: [] }
+    return this.epoch
+  }
+
+  isActive(epoch: number): boolean {
+    return this.active && this.epoch === epoch
+  }
+
+  retire(epoch?: number): void {
+    if (epoch !== undefined && !this.isActive(epoch)) return
+    this.active = false
+    this.rejectWaits(new StreamAbortedError(this.collectionId))
+    this.matchBuffer = { committedMessages: [], pendingMessages: [] }
+    for (const txid of this.evidence.seenTxids) this.retired.seenTxids.add(txid)
+    this.retired.seenSnapshots.push(...this.evidence.seenSnapshots)
+    clearEvidence(this.evidence)
+  }
+
+  /** The run's first ready: retired evidence now counts (EVID-2). */
+  markReady(epoch: number): void {
+    if (!this.isActive(epoch)) return
+    this.runReady = true
+    this.resolveTxidWaiters()
+  }
+
+  /**
+   * The run failed: its pending waits reject, as later unmet ones do. An
+   * abort that stops the run can retire it first; the failure still counts
+   * until the next run starts.
+   */
+  fail(epoch: number, error: unknown): void {
+    if (epoch !== this.epoch) return
+    this.failure ??= { error }
+    this.rejectWaits(error)
+  }
+
+  private rejectWaits(error: unknown): void {
+    for (const waiter of [
+      ...this.pendingMatches.values(),
+      ...this.pendingTxidWaits.values(),
+    ]) {
+      clearTimeout(waiter.timeoutId)
+      waiter.reject(error as Error)
+    }
+    this.pendingMatches.clear()
+    this.pendingTxidWaits.clear()
+  }
+
+  forgetEvidence(): void {
+    clearEvidence(this.evidence)
+    clearEvidence(this.retired)
+  }
+
+  /** Exported txids are those `awaitTxId` accepts now (EVID-2). */
+  exportMeta(): ElectricSyncMeta {
+    return exportElectricSyncMeta(
+      this.runReady
+        ? {
+            ...this.evidence,
+            seenTxids: new Set([
+              ...this.retired.seenTxids,
+              ...this.evidence.seenTxids,
+            ]),
+          }
+        : this.evidence,
+    )
+  }
+
+  importMeta(meta: unknown): void {
+    importElectricSyncMeta(this.evidence, meta)
+    this.resolveTxidWaiters()
+  }
+
+  get resumeState(): ElectricResumeState | undefined {
+    return this.evidence.hydratedResumeState
+  }
+
+  set resumeState(value: ElectricResumeState | undefined) {
+    this.evidence.hydratedResumeState = value
+  }
+
+  publishEvidence(
+    txids: ReadonlySet<Txid>,
+    snapshots: ReadonlyArray<PostgresSnapshot>,
+  ): void {
+    txids.forEach((txid) => this.evidence.seenTxids.add(txid))
+    this.evidence.seenSnapshots.push(...snapshots)
+    this.resolveTxidWaiters()
+  }
+
+  private hasTxid(txId: Txid): boolean {
+    return (
+      hasEvidence(this.evidence, txId) ||
+      (this.runReady && hasEvidence(this.retired, txId))
+    )
+  }
+
+  private resolveTxidWaiters(): void {
+    for (const [waitId, waiter] of this.pendingTxidWaits) {
+      if (!this.hasTxid(waiter.txId)) continue
+      clearTimeout(waiter.timeoutId)
+      this.pendingTxidWaits.delete(waitId)
+      waiter.resolve(true)
+    }
+  }
+
+  private async awaitTxId(
+    txId: Txid,
+    timeout: number = 15000,
+  ): Promise<boolean> {
+    debug(
+      `${this.collectionId ? `[${this.collectionId}] ` : ``}awaitTxId called with txid %d`,
+      txId,
+    )
+    if (typeof txId !== `number`) {
+      throw new ExpectedNumberInAwaitTxIdError(typeof txId, this.collectionId)
+    }
+    if (this.hasTxid(txId)) return true
+    if (this.failure) throw this.failure.error
+
+    return new Promise((resolve, reject) => {
+      const waitId = this.nextWaiterId++
+      const timeoutId = setTimeout(() => {
+        this.pendingTxidWaits.delete(waitId)
+        reject(new TimeoutWaitingForTxIdError(txId, this.collectionId))
+      }, timeout)
+      this.pendingTxidWaits.set(waitId, {
+        txId,
+        resolve,
+        reject,
+        timeoutId,
+      })
+    })
+  }
+
+  private async awaitMatch(
+    matchFn: MatchFunction<T>,
+    timeout: number = 15000,
+  ): Promise<boolean> {
+    debug(
+      `${this.collectionId ? `[${this.collectionId}] ` : ``}awaitMatch called with custom function`,
+    )
+
+    for (const message of this.matchBuffer.committedMessages) {
+      if (!matchFn(message)) continue
+      return true
+    }
+    if (this.failure) throw this.failure.error
+    for (const message of this.matchBuffer.pendingMessages) {
+      if (matchFn(message)) return this.registerMatch(matchFn, timeout, true)
+    }
+    return this.registerMatch(matchFn, timeout, false)
+  }
+
+  private registerMatch(
+    matchFn: MatchFunction<T>,
+    timeout: number,
+    matched: boolean,
+  ): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+      const matchId = this.nextWaiterId++
+      const timeoutId = setTimeout(() => {
+        this.pendingMatches.delete(matchId)
+        reject(new TimeoutWaitingForMatchError(this.collectionId))
+      }, timeout)
+      this.pendingMatches.set(matchId, {
+        matchFn,
+        resolve,
+        reject,
+        timeoutId,
+        matched,
+      })
+    })
+  }
+
+  beginMatchGeneration(messages: ReadonlyArray<Message<T>>): void {
+    if (!messages.some(isMustRefetchMessage)) return
+    this.matchBuffer = { committedMessages: [], pendingMessages: [] }
+    for (const match of this.pendingMatches.values()) match.matched = false
+  }
+
+  observeMatchMessage(message: Message<T>): void {
+    if (
+      isChangeMessage(message) ||
+      isMoveOutMessage(message) ||
+      isMoveInMessage(message)
+    ) {
+      this.matchBuffer.pendingMessages.push(message)
+      let overflow =
+        this.matchBuffer.committedMessages.length +
+        this.matchBuffer.pendingMessages.length -
+        1000
+      if (overflow > 0) {
+        const committedOverflow = Math.min(
+          overflow,
+          this.matchBuffer.committedMessages.length,
+        )
+        this.matchBuffer.committedMessages.splice(0, committedOverflow)
+        overflow -= committedOverflow
+        if (overflow > 0) {
+          this.matchBuffer.pendingMessages.splice(0, overflow)
+        }
+      }
+    }
+
+    const epoch = this.epoch
+    for (const [matchId, match] of this.pendingMatches) {
+      if (match.matched) continue
+      try {
+        match.matched = match.matchFn(message)
+      } catch (error) {
+        clearTimeout(match.timeoutId)
+        this.pendingMatches.delete(matchId)
+        match.reject(error instanceof Error ? error : new Error(String(error)))
+      }
+      // Reentry can register replacement-session waiters in this same Map.
+      if (!this.isActive(epoch)) return
+    }
+  }
+
+  commitMatches(): void {
+    this.matchBuffer.committedMessages.push(...this.matchBuffer.pendingMessages)
+    this.matchBuffer.pendingMessages = []
+    if (this.matchBuffer.committedMessages.length > 1000) {
+      this.matchBuffer.committedMessages.splice(
+        0,
+        this.matchBuffer.committedMessages.length - 1000,
+      )
+    }
+    for (const [matchId, match] of this.pendingMatches) {
+      if (!match.matched) continue
+      clearTimeout(match.timeoutId)
+      this.pendingMatches.delete(matchId)
+      match.resolve(true)
+    }
+  }
 }
 
 /**
@@ -615,328 +1263,99 @@ export function electricCollectionOptions<T extends Row<unknown>>(
   utils: ElectricCollectionUtils<T>
   schema?: any
 } {
-  const seenTxids = new Store<Set<Txid>>(new Set([]))
-  const seenSnapshots = new Store<Array<PostgresSnapshot>>([])
+  let descriptorLifecycle = new ElectricLifecycle<T>(config.id)
+  let utilityLifecycle = descriptorLifecycle
   const internalSyncMode = config.syncMode ?? `eager`
   const finalSyncMode =
     internalSyncMode === `progressive` ? `on-demand` : internalSyncMode
-  const pendingMatches = new Store<
-    Map<
-      string,
-      {
-        matchFn: (message: Message<any>) => boolean
-        resolve: (value: boolean) => void
-        reject: (error: Error) => void
-        timeoutId: ReturnType<typeof setTimeout>
-        matched: boolean
-      }
-    >
-  >(new Map())
+  const boundLifecycles = new WeakMap<object, ElectricLifecycle<T>>()
+  const awaitTxId: AwaitTxIdFn = (txId, timeout) =>
+    utilityLifecycle.utils.awaitTxId(txId, timeout)
 
-  // Buffer messages since last up-to-date to handle race conditions
-  const currentBatchMessages = new Store<Array<Message<any>>>([])
+  const awaitMatch: AwaitMatchFn<T> = (matchFn, timeout) =>
+    utilityLifecycle.utils.awaitMatch(matchFn, timeout)
 
-  // Track whether the current batch has been committed (up-to-date received)
-  // This allows awaitMatch to resolve immediately for messages from committed batches
-  const batchCommitted = new Store<boolean>(false)
-
-  /**
-   * Helper function to remove multiple matches from the pendingMatches store
-   */
-  const removePendingMatches = (matchIds: Array<string>) => {
-    if (matchIds.length > 0) {
-      pendingMatches.setState((current) => {
-        const newMatches = new Map(current)
-        matchIds.forEach((id) => newMatches.delete(id))
-        return newMatches
-      })
-    }
-  }
-
-  /**
-   * Helper function to resolve and cleanup matched pending matches
-   */
-  const resolveMatchedPendingMatches = () => {
-    const matchesToResolve: Array<string> = []
-    pendingMatches.state.forEach((match, matchId) => {
-      if (match.matched) {
-        clearTimeout(match.timeoutId)
-        match.resolve(true)
-        matchesToResolve.push(matchId)
-        debug(
-          `${config.id ? `[${config.id}] ` : ``}awaitMatch resolved on up-to-date for match %s`,
-          matchId,
-        )
-      }
+  const createSync = () =>
+    createElectricSync<T>(config.shapeOptions, {
+      getLifecycle: (collection) =>
+        boundLifecycles.get(collection) ?? descriptorLifecycle,
+      syncMode: internalSyncMode,
+      collectionId: config.id,
+      testHooks: config[ELECTRIC_TEST_HOOKS],
     })
-    removePendingMatches(matchesToResolve)
+  const sync = createSync()
+
+  const { shapeOptions: _shapeOptions, ...restConfig } = config
+
+  const utilityTemplate: ElectricCollectionUtils<T> = {
+    awaitTxId,
+    awaitMatch,
   }
-  const sync = createElectricSync<T>(config.shapeOptions, {
-    seenTxids,
-    seenSnapshots,
-    syncMode: internalSyncMode,
-    pendingMatches,
-    currentBatchMessages,
-    batchCommitted,
-    removePendingMatches,
-    resolveMatchedPendingMatches,
-    collectionId: config.id,
-    testHooks: config[ELECTRIC_TEST_HOOKS],
+  const consumeDescriptorLifecycle = (): ElectricLifecycle<T> => {
+    const lifecycle = descriptorLifecycle
+    descriptorLifecycle = new ElectricLifecycle<T>(config.id)
+    utilityLifecycle = lifecycle
+    return lifecycle
+  }
+  const createBoundSync = (
+    source: SyncConfig<T>,
+    utilities: object,
+  ): SyncConfig<T> => {
+    const lifecycle = consumeDescriptorLifecycle()
+    let collectionKey: object | undefined
+    Object.assign(utilities, lifecycle.utils)
+
+    const boundSync: SyncConfig<T> = {
+      ...source,
+      sync: (params) => {
+        // A copied materialized config may delegate through an older binding.
+        // The outermost binding owns this collection; inner wrappers only run
+        // the source sync and must not retarget either owner's lifecycle.
+        if (!boundLifecycles.has(params.collection)) {
+          collectionKey = params.collection
+          boundLifecycles.set(params.collection, lifecycle)
+        }
+        return source.sync(params)
+      },
+      exportSyncMeta: () => lifecycle.exportMeta(),
+      importSyncMeta: (meta) => lifecycle.importMeta(meta),
+      mergeSyncMeta: mergeElectricSyncMeta,
+    }
+    return withCollectionSyncConfigCleanup(boundSync, () => {
+      lifecycle.retire()
+      if (collectionKey) boundLifecycles.delete(collectionKey)
+    })
+  }
+  const syncTemplate = withCollectionSyncConfigFactory(
+    {
+      ...sync,
+      exportSyncMeta: () => descriptorLifecycle.exportMeta(),
+      importSyncMeta: (meta) => descriptorLifecycle.importMeta(meta),
+      mergeSyncMeta: mergeElectricSyncMeta,
+    },
+    createBoundSync,
+  )
+  const options = {
+    ...restConfig,
+    onInsert: config.onInsert,
+    onUpdate: config.onUpdate,
+    onDelete: config.onDelete,
+    syncMode: finalSyncMode,
+    sync: syncTemplate,
+    utils: utilityTemplate,
+  }
+  Object.defineProperty(options, `utils`, {
+    enumerable: true,
+    get: () => ({ ...utilityTemplate }),
   })
 
-  /**
-   * Wait for a specific transaction ID to be synced
-   * @param txId The transaction ID to wait for as a number
-   * @param timeout Optional timeout in milliseconds (defaults to 5000ms)
-   * @returns Promise that resolves when the txId is synced
-   */
-  const awaitTxId: AwaitTxIdFn = async (
-    txId: Txid,
-    timeout: number = 5000,
-  ): Promise<boolean> => {
-    debug(
-      `${config.id ? `[${config.id}] ` : ``}awaitTxId called with txid %d`,
-      txId,
-    )
-    if (typeof txId !== `number`) {
-      throw new ExpectedNumberInAwaitTxIdError(typeof txId, config.id)
-    }
-
-    // First check if the txid is in the seenTxids store
-    const hasTxid = seenTxids.state.has(txId)
-    if (hasTxid) return true
-
-    // Then check if the txid is in any of the seen snapshots
-    const hasSnapshot = seenSnapshots.state.some((snapshot) =>
-      isVisibleInSnapshot(txId, snapshot),
-    )
-    if (hasSnapshot) return true
-
-    return new Promise((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timeoutId)
-        subSeenTxids.unsubscribe()
-        subSeenSnapshots.unsubscribe()
-      }
-
-      const timeoutId = setTimeout(() => {
-        cleanup()
-        reject(new TimeoutWaitingForTxIdError(txId, config.id))
-      }, timeout)
-
-      const subSeenTxids = seenTxids.subscribe(() => {
-        if (seenTxids.state.has(txId)) {
-          debug(
-            `${config.id ? `[${config.id}] ` : ``}awaitTxId found match for txid %o`,
-            txId,
-          )
-          cleanup()
-          resolve(true)
-        }
-      })
-
-      const subSeenSnapshots = seenSnapshots.subscribe(() => {
-        const visibleSnapshot = seenSnapshots.state.find((snapshot) =>
-          isVisibleInSnapshot(txId, snapshot),
-        )
-        if (visibleSnapshot) {
-          debug(
-            `${config.id ? `[${config.id}] ` : ``}awaitTxId found match for txid %o in snapshot %o`,
-            txId,
-            visibleSnapshot,
-          )
-          cleanup()
-          resolve(true)
-        }
-      })
-    })
-  }
-
-  /**
-   * Wait for a custom match function to find a matching message
-   * @param matchFn Function that returns true when a message matches
-   * @param timeout Optional timeout in milliseconds (defaults to 5000ms)
-   * @returns Promise that resolves when a matching message is found
-   */
-  const awaitMatch: AwaitMatchFn<any> = async (
-    matchFn: MatchFunction<any>,
-    timeout: number = 3000,
-  ): Promise<boolean> => {
-    debug(
-      `${config.id ? `[${config.id}] ` : ``}awaitMatch called with custom function`,
-    )
-
-    return new Promise((resolve, reject) => {
-      const matchId = Math.random().toString(36)
-
-      const cleanupMatch = () => {
-        pendingMatches.setState((current) => {
-          const newMatches = new Map(current)
-          newMatches.delete(matchId)
-          return newMatches
-        })
-      }
-
-      const onTimeout = () => {
-        cleanupMatch()
-        reject(new TimeoutWaitingForMatchError(config.id))
-      }
-
-      const timeoutId = setTimeout(onTimeout, timeout)
-
-      // We need access to the stream messages to check against the match function
-      // This will be handled by the sync configuration
-      const checkMatch = (message: Message<any>) => {
-        if (matchFn(message)) {
-          debug(
-            `${config.id ? `[${config.id}] ` : ``}awaitMatch found matching message, waiting for up-to-date`,
-          )
-          // Mark as matched but don't resolve yet - wait for up-to-date
-          pendingMatches.setState((current) => {
-            const newMatches = new Map(current)
-            const existing = newMatches.get(matchId)
-            if (existing) {
-              newMatches.set(matchId, { ...existing, matched: true })
-            }
-            return newMatches
-          })
-          return true
-        }
-        return false
-      }
-
-      // Check against current batch messages first to handle race conditions
-      for (const message of currentBatchMessages.state) {
-        if (matchFn(message)) {
-          // If batch is committed (up-to-date already received), resolve immediately
-          // just like awaitTxId does when it finds a txid in seenTxids
-          if (batchCommitted.state) {
-            debug(
-              `${config.id ? `[${config.id}] ` : ``}awaitMatch found immediate match in committed batch, resolving immediately`,
-            )
-            clearTimeout(timeoutId)
-            resolve(true)
-            return
-          }
-
-          // If batch is not yet committed, register match and wait for up-to-date
-          debug(
-            `${config.id ? `[${config.id}] ` : ``}awaitMatch found immediate match in current batch, waiting for up-to-date`,
-          )
-          pendingMatches.setState((current) => {
-            const newMatches = new Map(current)
-            newMatches.set(matchId, {
-              matchFn: checkMatch,
-              resolve,
-              reject,
-              timeoutId,
-              matched: true, // Already matched, will resolve on up-to-date
-            })
-            return newMatches
-          })
-          return
-        }
-      }
-
-      // Store the match function for the sync process to use
-      // We'll add this to a pending matches store
-      pendingMatches.setState((current) => {
-        const newMatches = new Map(current)
-        newMatches.set(matchId, {
-          matchFn: checkMatch,
-          resolve,
-          reject,
-          timeoutId,
-          matched: false,
-        })
-        return newMatches
-      })
-    })
-  }
-
-  /**
-   * Process matching strategy and wait for synchronization
-   */
-  const processMatchingStrategy = async (
-    result: MatchingStrategy,
-  ): Promise<void> => {
-    // Only wait if result contains txid
-    if (result && `txid` in result) {
-      const timeout = result.timeout
-      // Handle both single txid and array of txids
-      if (Array.isArray(result.txid)) {
-        await Promise.all(result.txid.map((txid) => awaitTxId(txid, timeout)))
-      } else {
-        await awaitTxId(result.txid, timeout)
-      }
-    }
-    // If result is void/undefined, don't wait - mutation completes immediately
-  }
-
-  // Create wrapper handlers for direct persistence operations that handle different matching strategies
-  const wrappedOnInsert = config.onInsert
-    ? async (
-        params: InsertMutationFnParams<
-          any,
-          string | number,
-          ElectricCollectionUtils<T>
-        >,
-      ) => {
-        const handlerResult = await config.onInsert!(params)
-        await processMatchingStrategy(handlerResult)
-        return handlerResult
-      }
-    : undefined
-
-  const wrappedOnUpdate = config.onUpdate
-    ? async (
-        params: UpdateMutationFnParams<
-          any,
-          string | number,
-          ElectricCollectionUtils<T>
-        >,
-      ) => {
-        const handlerResult = await config.onUpdate!(params)
-        await processMatchingStrategy(handlerResult)
-        return handlerResult
-      }
-    : undefined
-
-  const wrappedOnDelete = config.onDelete
-    ? async (
-        params: DeleteMutationFnParams<
-          any,
-          string | number,
-          ElectricCollectionUtils<T>
-        >,
-      ) => {
-        const handlerResult = await config.onDelete!(params)
-        await processMatchingStrategy(handlerResult)
-        return handlerResult
-      }
-    : undefined
-
-  // Extract standard Collection config properties
-  const {
-    shapeOptions: _shapeOptions,
-    onInsert: _onInsert,
-    onUpdate: _onUpdate,
-    onDelete: _onDelete,
-    ...restConfig
-  } = config
-
-  return {
-    ...restConfig,
-    syncMode: finalSyncMode,
-    sync,
-    onInsert: wrappedOnInsert,
-    onUpdate: wrappedOnUpdate,
-    onDelete: wrappedOnDelete,
-    utils: {
-      awaitTxId,
-      awaitMatch,
-    },
-  }
+  return withCollectionConfigFactory(options, () =>
+    (
+      electricCollectionOptions as (
+        nextConfig: ElectricCollectionConfig<T, any>,
+      ) => typeof options
+    )(config),
+  )
 }
 
 /**
@@ -946,913 +1365,1662 @@ function createElectricSync<T extends Row<unknown>>(
   shapeOptions: ShapeStreamOptions<GetExtensions<T>>,
   options: {
     syncMode: ElectricSyncMode
-    seenTxids: Store<Set<Txid>>
-    seenSnapshots: Store<Array<PostgresSnapshot>>
-    pendingMatches: Store<
-      Map<
-        string,
-        {
-          matchFn: (message: Message<T>) => boolean
-          resolve: (value: boolean) => void
-          reject: (error: Error) => void
-          timeoutId: ReturnType<typeof setTimeout>
-          matched: boolean
-        }
-      >
-    >
-    currentBatchMessages: Store<Array<Message<T>>>
-    batchCommitted: Store<boolean>
-    removePendingMatches: (matchIds: Array<string>) => void
-    resolveMatchedPendingMatches: () => void
+    getLifecycle: (collection: object) => ElectricLifecycle<T>
     collectionId?: string
     testHooks?: ElectricTestHooks
   },
 ): SyncConfig<T> {
-  const {
-    seenTxids,
-    seenSnapshots,
-    syncMode,
-    pendingMatches,
-    currentBatchMessages,
-    batchCommitted,
-    removePendingMatches,
-    resolveMatchedPendingMatches,
-    collectionId,
-    testHooks,
-  } = options
-  const MAX_BATCH_MESSAGES = 1000 // Safety limit for message buffer
+  const { getLifecycle, syncMode, collectionId, testHooks } = options
 
-  // Store for the relation schema information
-  const relationSchema = new Store<string | undefined>(undefined)
+  let relationSchema: string | undefined
 
-  const tagCache = new Map<MoveTag, ParsedMoveTag>()
+  const createTagState = () => {
+    const tagCache = new Map<MoveTag, ParsedMoveTag>()
 
-  // Parses a tag string into a ParsedMoveTag.
-  // It memoizes the result parsed tag such that future calls
-  // for the same tag string return the same ParsedMoveTag array.
-  const parseTag = (tag: MoveTag): ParsedMoveTag => {
-    const cachedTag = tagCache.get(tag)
-    if (cachedTag) {
-      return cachedTag
-    }
-
-    const parsedTag = parseTagString(tag)
-    tagCache.set(tag, parsedTag)
-    return parsedTag
-  }
-
-  // Tag tracking state
-  const rowTagSets = new Map<RowId, Set<MoveTag>>()
-  const tagIndex: TagIndex = []
-  let tagLength: number | undefined = undefined
-
-  // DNF state: active_conditions are per-row, disjunct_positions are global
-  // (fixed by the shape's WHERE clause, derived once from the first tagged message).
-  const rowActiveConditions = new Map<RowId, ActiveConditions>()
-  let disjunctPositions: DisjunctPositions | undefined = undefined
-
-  /**
-   * Initialize the tag index with the correct length
-   */
-  const initializeTagIndex = (length: number): void => {
-    if (tagIndex.length < length) {
-      // Extend the index array to the required length
-      for (let i = tagIndex.length; i < length; i++) {
-        tagIndex[i] = new Map()
-      }
-    }
-  }
-
-  /**
-   * Add tags to a row and update the tag index
-   */
-  const addTagsToRow = (
-    tags: Array<MoveTag>,
-    rowId: RowId,
-    rowTagSet: Set<MoveTag>,
-  ): void => {
-    for (const tag of tags) {
-      const parsedTag = parseTag(tag)
-
-      // Infer tag length from first tag
-      if (tagLength === undefined) {
-        tagLength = getTagLength(parsedTag)
-        initializeTagIndex(tagLength)
+    // Parses a tag string into a ParsedMoveTag.
+    // It memoizes the result parsed tag such that future calls
+    // for the same tag string return the same ParsedMoveTag array.
+    const parseTag = (tag: MoveTag): ParsedMoveTag => {
+      const cachedTag = tagCache.get(tag)
+      if (cachedTag) {
+        return cachedTag
       }
 
-      // Validate tag length matches
-      const currentTagLength = getTagLength(parsedTag)
-      if (currentTagLength !== tagLength) {
-        debug(
-          `${collectionId ? `[${collectionId}] ` : ``}Tag length mismatch: expected ${tagLength}, got ${currentTagLength}`,
-        )
-        continue
-      }
-
-      rowTagSet.add(tag)
-      addTagToIndex(parsedTag, rowId, tagIndex, tagLength)
-    }
-  }
-
-  /**
-   * Remove tags from a row and update the tag index
-   */
-  const removeTagsFromRow = (
-    removedTags: Array<MoveTag>,
-    rowId: RowId,
-    rowTagSet: Set<MoveTag>,
-  ): void => {
-    if (tagLength === undefined) {
-      return
+      const parsedTag = parseTagString(tag)
+      tagCache.set(tag, parsedTag)
+      return parsedTag
     }
 
-    for (const tag of removedTags) {
-      const parsedTag = parseTag(tag)
-      rowTagSet.delete(tag)
-      removeTagFromIndex(parsedTag, rowId, tagIndex, tagLength)
-      // We aggresively evict the tag from the cache
-      // if this tag is shared with another row
-      // and is not removed from that other row
-      // then next time we encounter the tag it will be parsed again
-      tagCache.delete(tag)
-    }
-  }
+    // Tag tracking state
+    const rowTagSets = new Map<RowId, Set<MoveTag>>()
+    const tagIndex: TagIndex = []
+    let tagLength: number | undefined = undefined
 
-  /**
-   * Process tags for a change message (add and remove tags)
-   */
-  const processTagsForChangeMessage = (
-    tags: Array<MoveTag> | undefined,
-    removedTags: Array<MoveTag> | undefined,
-    rowId: RowId,
-    activeConditions?: ActiveConditions,
-  ): Set<MoveTag> => {
-    // Initialize tag set for this row if it doesn't exist (needed for checking deletion)
-    if (!rowTagSets.has(rowId)) {
-      rowTagSets.set(rowId, new Set())
-    }
-    const rowTagSet = rowTagSets.get(rowId)!
+    // DNF state: active_conditions are per-row, disjunct_positions are global
+    // (fixed by the shape's WHERE clause, derived once from the first tagged message).
+    const rowActiveConditions = new Map<RowId, ActiveConditions>()
+    let disjunctPositions: DisjunctPositions | undefined = undefined
 
-    // Add new tags
-    if (tags) {
-      addTagsToRow(tags, rowId, rowTagSet)
-
-      // Derive disjunct positions once — they are fixed by the shape's WHERE clause.
-      if (disjunctPositions === undefined) {
-        const parsedTags = tags.map(parseTag)
-        disjunctPositions = deriveDisjunctPositions(parsedTags)
-      }
-    }
-
-    // Remove tags
-    if (removedTags) {
-      removeTagsFromRow(removedTags, rowId, rowTagSet)
-    }
-
-    // Store active conditions if provided (overwrite on re-send)
-    if (activeConditions && activeConditions.length > 0) {
-      rowActiveConditions.set(rowId, [...activeConditions])
-    }
-
-    return rowTagSet
-  }
-
-  /**
-   * Clear all tag tracking state (used when truncating)
-   */
-  const clearTagTrackingState = (): void => {
-    rowTagSets.clear()
-    tagIndex.length = 0
-    tagLength = undefined
-    rowActiveConditions.clear()
-    disjunctPositions = undefined
-  }
-
-  /**
-   * Remove all tags for a row from both the tag set and the index
-   * Used when a row is deleted
-   */
-  const clearTagsForRow = (rowId: RowId): void => {
-    if (tagLength === undefined) {
-      return
-    }
-
-    const rowTagSet = rowTagSets.get(rowId)
-    if (!rowTagSet) {
-      return
-    }
-
-    // Remove each tag from the index
-    for (const tag of rowTagSet) {
-      const parsedTag = parseTag(tag)
-      const currentTagLength = getTagLength(parsedTag)
-      if (currentTagLength === tagLength) {
-        removeTagFromIndex(parsedTag, rowId, tagIndex, tagLength)
-      }
-      tagCache.delete(tag)
-    }
-
-    // Remove the row from the tag sets map
-    rowTagSets.delete(rowId)
-    rowActiveConditions.delete(rowId)
-  }
-
-  /**
-   * Remove matching tags from a row based on a pattern
-   * Returns true if the row should be deleted (no longer visible)
-   */
-  const removeMatchingTagsFromRow = (
-    rowId: RowId,
-    pattern: MovePattern,
-  ): boolean => {
-    const rowTagSet = rowTagSets.get(rowId)
-    if (!rowTagSet) {
-      return false
-    }
-
-    // DNF mode: check visibility using active conditions.
-    // Tag index entries are preserved so that move-in can re-activate positions.
-    const activeConditions = rowActiveConditions.get(rowId)
-    if (activeConditions && disjunctPositions) {
-      // Set the condition at this pattern's position to false
-      activeConditions[pattern.pos] = false
-
-      if (!rowVisible(activeConditions, disjunctPositions)) {
-        // Row is no longer visible — clean up all state including tag index
-        for (const tag of rowTagSet) {
-          const parsedTag = parseTag(tag)
-          removeTagFromIndex(parsedTag, rowId, tagIndex, tagLength!)
-          tagCache.delete(tag)
+    /**
+     * Initialize the tag index with the correct length
+     */
+    const initializeTagIndex = (length: number): void => {
+      if (tagIndex.length < length) {
+        // Extend the index array to the required length
+        for (let i = tagIndex.length; i < length; i++) {
+          tagIndex[i] = new Map()
         }
+      }
+    }
+
+    /**
+     * Add tags to a row and update the tag index
+     */
+    const addTagsToRow = (
+      tags: Array<MoveTag>,
+      rowId: RowId,
+      rowTagSet: Set<MoveTag>,
+    ): void => {
+      for (const tag of tags) {
+        const parsedTag = parseTag(tag)
+
+        // Infer tag length from first tag
+        if (tagLength === undefined) {
+          tagLength = getTagLength(parsedTag)
+          initializeTagIndex(tagLength)
+        }
+
+        // Validate tag length matches
+        const currentTagLength = getTagLength(parsedTag)
+        if (currentTagLength !== tagLength) {
+          debug(
+            `${collectionId ? `[${collectionId}] ` : ``}Tag length mismatch: expected ${tagLength}, got ${currentTagLength}`,
+          )
+          continue
+        }
+
+        rowTagSet.add(tag)
+        addTagToIndex(parsedTag, rowId, tagIndex, tagLength)
+      }
+    }
+
+    /**
+     * Remove tags from a row and update the tag index
+     */
+    const removeTagsFromRow = (
+      removedTags: Array<MoveTag>,
+      rowId: RowId,
+      rowTagSet: Set<MoveTag>,
+    ): void => {
+      if (tagLength === undefined) {
+        return
+      }
+
+      for (const tag of removedTags) {
+        const parsedTag = parseTag(tag)
+        rowTagSet.delete(tag)
+        removeTagFromIndex(parsedTag, rowId, tagIndex, tagLength)
+        // We aggresively evict the tag from the cache
+        // if this tag is shared with another row
+        // and is not removed from that other row
+        // then next time we encounter the tag it will be parsed again
+        tagCache.delete(tag)
+      }
+    }
+
+    /**
+     * Process tags for a change message (add and remove tags)
+     */
+    const processTagsForChangeMessage = (
+      tags: Array<MoveTag> | undefined,
+      removedTags: Array<MoveTag> | undefined,
+      rowId: RowId,
+      activeConditions?: ActiveConditions,
+    ): Set<MoveTag> => {
+      // Initialize tag set for this row if it doesn't exist (needed for checking deletion)
+      if (!rowTagSets.has(rowId)) {
+        rowTagSets.set(rowId, new Set())
+      }
+      const rowTagSet = rowTagSets.get(rowId)!
+
+      // Add new tags
+      if (tags) {
+        addTagsToRow(tags, rowId, rowTagSet)
+
+        // Derive disjunct positions once — they are fixed by the shape's WHERE clause.
+        if (disjunctPositions === undefined) {
+          const parsedTags = tags.map(parseTag)
+          disjunctPositions = deriveDisjunctPositions(parsedTags)
+        }
+      }
+
+      // Remove tags
+      if (removedTags) {
+        removeTagsFromRow(removedTags, rowId, rowTagSet)
+      }
+
+      // Store active conditions if provided (overwrite on re-send)
+      if (activeConditions && activeConditions.length > 0) {
+        rowActiveConditions.set(rowId, [...activeConditions])
+      }
+
+      return rowTagSet
+    }
+
+    /**
+     * Clear all tag tracking state (used when truncating)
+     */
+    const clearTagTrackingState = (): void => {
+      rowTagSets.clear()
+      tagIndex.length = 0
+      tagLength = undefined
+      rowActiveConditions.clear()
+      disjunctPositions = undefined
+    }
+
+    /**
+     * Remove all tags for a row from both the tag set and the index
+     * Used when a row is deleted
+     */
+    const clearTagsForRow = (rowId: RowId): void => {
+      if (tagLength === undefined) {
+        return
+      }
+
+      const rowTagSet = rowTagSets.get(rowId)
+      if (!rowTagSet) {
+        return
+      }
+
+      // Remove each tag from the index
+      for (const tag of rowTagSet) {
+        const parsedTag = parseTag(tag)
+        const currentTagLength = getTagLength(parsedTag)
+        if (currentTagLength === tagLength) {
+          removeTagFromIndex(parsedTag, rowId, tagIndex, tagLength)
+        }
+        tagCache.delete(tag)
+      }
+
+      // Remove the row from the tag sets map
+      rowTagSets.delete(rowId)
+      rowActiveConditions.delete(rowId)
+    }
+
+    /**
+     * Remove matching tags from a row based on a pattern
+     * Returns true if the row should be deleted (no longer visible)
+     */
+    const removeMatchingTagsFromRow = (
+      rowId: RowId,
+      pattern: MovePattern,
+    ): boolean => {
+      const rowTagSet = rowTagSets.get(rowId)
+      if (!rowTagSet) {
+        return false
+      }
+
+      // DNF mode: check visibility using active conditions.
+      // Tag index entries are preserved so that move-in can re-activate positions.
+      const activeConditions = rowActiveConditions.get(rowId)
+      if (activeConditions && disjunctPositions) {
+        // Set the condition at this pattern's position to false
+        activeConditions[pattern.pos] = false
+
+        if (!rowVisible(activeConditions, disjunctPositions)) {
+          // Row is no longer visible — clean up all state including tag index
+          for (const tag of rowTagSet) {
+            const parsedTag = parseTag(tag)
+            removeTagFromIndex(parsedTag, rowId, tagIndex, tagLength!)
+            tagCache.delete(tag)
+          }
+          rowTagSets.delete(rowId)
+          rowActiveConditions.delete(rowId)
+          return true
+        }
+        return false
+      }
+
+      // Simple shape (no subquery dependencies — server sends no active_conditions):
+      // Remove matching tags and delete if tag set is empty
+      for (const tag of rowTagSet) {
+        const parsedTag = parseTag(tag)
+        if (tagMatchesPattern(parsedTag, pattern)) {
+          rowTagSet.delete(tag)
+          removeTagFromIndex(parsedTag, rowId, tagIndex, tagLength!)
+        }
+      }
+
+      if (rowTagSet.size === 0) {
         rowTagSets.delete(rowId)
-        rowActiveConditions.delete(rowId)
         return true
       }
+
       return false
     }
 
-    // Simple shape (no subquery dependencies — server sends no active_conditions):
-    // Remove matching tags and delete if tag set is empty
-    for (const tag of rowTagSet) {
-      const parsedTag = parseTag(tag)
-      if (tagMatchesPattern(parsedTag, pattern)) {
-        rowTagSet.delete(tag)
-        removeTagFromIndex(parsedTag, rowId, tagIndex, tagLength!)
+    /**
+     * Process move-out event: remove matching tags from rows and delete rows with empty tag sets
+     */
+    const processMoveOutEvent = (
+      patterns: Array<MovePattern>,
+      begin: () => void,
+      write: (message: ChangeMessageOrDeleteKeyMessage<T>) => void,
+      transactionStarted: boolean,
+      onDelete: (rowId: RowId) => void,
+    ): boolean => {
+      if (tagLength === undefined) {
+        debug(
+          `${collectionId ? `[${collectionId}] ` : ``}Received move-out message but no tag length set yet, ignoring`,
+        )
+        return transactionStarted
       }
-    }
 
-    if (rowTagSet.size === 0) {
-      rowTagSets.delete(rowId)
-      return true
-    }
+      let txStarted = transactionStarted
 
-    return false
-  }
+      // Process all patterns and collect rows to delete
+      for (const pattern of patterns) {
+        // Find all rows that match this pattern
+        const affectedRowIds = findRowsMatchingPattern(pattern, tagIndex)
 
-  /**
-   * Process move-out event: remove matching tags from rows and delete rows with empty tag sets
-   */
-  const processMoveOutEvent = (
-    patterns: Array<MovePattern>,
-    begin: () => void,
-    write: (message: ChangeMessageOrDeleteKeyMessage<T>) => void,
-    transactionStarted: boolean,
-  ): boolean => {
-    if (tagLength === undefined) {
-      debug(
-        `${collectionId ? `[${collectionId}] ` : ``}Received move-out message but no tag length set yet, ignoring`,
-      )
-      return transactionStarted
-    }
+        for (const rowId of affectedRowIds) {
+          if (removeMatchingTagsFromRow(rowId, pattern)) {
+            // Delete rows with empty tag sets
+            if (!txStarted) {
+              begin()
+              txStarted = true
+            }
 
-    let txStarted = transactionStarted
-
-    // Process all patterns and collect rows to delete
-    for (const pattern of patterns) {
-      // Find all rows that match this pattern
-      const affectedRowIds = findRowsMatchingPattern(pattern, tagIndex)
-
-      for (const rowId of affectedRowIds) {
-        if (removeMatchingTagsFromRow(rowId, pattern)) {
-          // Delete rows with empty tag sets
-          if (!txStarted) {
-            begin()
-            txStarted = true
+            write({
+              type: `delete`,
+              key: rowId,
+            })
+            onDelete(rowId)
           }
+        }
+      }
 
-          write({
-            type: `delete`,
-            key: rowId,
-          })
+      return txStarted
+    }
+
+    /**
+     * Process move-in event: re-activate conditions for rows matching the patterns.
+     * This is a silent operation — no messages are emitted to the collection.
+     */
+    const processMoveInEvent = (patterns: Array<MovePattern>): void => {
+      if (tagLength === undefined) {
+        debug(
+          `${collectionId ? `[${collectionId}] ` : ``}Received move-in message but no tag length set yet, ignoring`,
+        )
+        return
+      }
+
+      for (const pattern of patterns) {
+        const affectedRowIds = findRowsMatchingPattern(pattern, tagIndex)
+
+        for (const rowId of affectedRowIds) {
+          const activeConditions = rowActiveConditions.get(rowId)
+          if (activeConditions) {
+            activeConditions[pattern.pos] = true
+          }
         }
       }
     }
-
-    return txStarted
-  }
-
-  /**
-   * Process move-in event: re-activate conditions for rows matching the patterns.
-   * This is a silent operation — no messages are emitted to the collection.
-   */
-  const processMoveInEvent = (patterns: Array<MovePattern>): void => {
-    if (tagLength === undefined) {
-      debug(
-        `${collectionId ? `[${collectionId}] ` : ``}Received move-in message but no tag length set yet, ignoring`,
-      )
-      return
-    }
-
-    for (const pattern of patterns) {
-      const affectedRowIds = findRowsMatchingPattern(pattern, tagIndex)
-
-      for (const rowId of affectedRowIds) {
-        const activeConditions = rowActiveConditions.get(rowId)
-        if (activeConditions) {
-          activeConditions[pattern.pos] = true
-        }
-      }
-    }
-  }
-
-  /**
-   * Get the sync metadata for insert operations
-   * @returns Record containing relation information
-   */
-  const getSyncMetadata = (): Record<string, unknown> => {
-    // Use the stored schema if available, otherwise default to 'public'
-    const schema = relationSchema.state || `public`
 
     return {
-      relation: shapeOptions.params?.table
-        ? [schema, shapeOptions.params.table]
-        : undefined,
+      hasTags: () => tagLength !== undefined,
+      processTagsForChangeMessage,
+      clearTagTrackingState,
+      clearTagsForRow,
+      processMoveOutEvent,
+      processMoveInEvent,
     }
   }
+  // Tags belong to a collection, and survive a compatible resume of that
+  // collection. Reusing an options descriptor must not share visibility.
+  const collectionTags = new WeakMap<
+    object,
+    ReturnType<typeof createTagState>
+  >()
 
-  let unsubscribeStream: () => void
+  const startSession = (
+    params: Parameters<SyncConfig<T>[`sync`]>[0],
+    freshScopedGeneration = false,
+  ) => {
+    const retainsTagState = collectionTags.has(params.collection)
+    let tagState = collectionTags.get(params.collection)
+    if (!tagState) {
+      tagState = createTagState()
+      collectionTags.set(params.collection, tagState)
+    }
+    const {
+      processTagsForChangeMessage,
+      clearTagTrackingState,
+      clearTagsForRow,
+      processMoveOutEvent,
+      processMoveInEvent,
+    } = tagState
+    if (freshScopedGeneration) clearTagTrackingState()
+    const lifecycle = getLifecycle(params.collection)
+    if (freshScopedGeneration) lifecycle.forgetEvidence()
+    const lifecycleEpoch = lifecycle.start()
+    const isActiveLifecycle = () => lifecycle.isActive(lifecycleEpoch)
+    Object.assign(params.collection.utils, lifecycle.utils)
 
-  return {
-    sync: (params: Parameters<SyncConfig<T>[`sync`]>[0]) => {
-      const {
-        begin,
-        write,
-        commit,
-        markReady,
-        truncate,
-        collection,
-        metadata,
-      } = params
-      const readPersistedResumeState = () => {
-        const persistedResumeState = metadata?.collection.get(`electric:resume`)
-        if (!persistedResumeState || typeof persistedResumeState !== `object`) {
-          return undefined
+    const {
+      begin,
+      write,
+      commit: commitSyncTransaction,
+      truncate,
+      collection,
+      metadata,
+    } = params
+    // Readiness of this sync run. A reload runs `sync` again while the
+    // Collection still shows the previous run's status, so status cannot say
+    // whether this run has reached its first ready.
+    let ready = false
+    // READY-9: a give-up while the first snapshot's acceptance is pending
+    // fails the run once that acceptance makes it ready.
+    let gaveUpBeforeReady: { cause: unknown } | undefined
+    const markReady = () => {
+      ready = true
+      lifecycle.markReady(lifecycleEpoch)
+      params.markReady()
+      if (gaveUpBeforeReady) giveUp(gaveUpBeforeReady.cause)
+    }
+    // A failure ends the run's waits (EVID-2).
+    const fail = (error: unknown) => {
+      lifecycle.fail(lifecycleEpoch, error)
+      params.fail(error)
+    }
+    // After the first ready, a retried outage shows only once five
+    // shape-log attempts in a row failed, so health does not flap on a blip
+    // (maintainer decision). The attempt that crossed the threshold reports
+    // it once; later attempts keep its failure. A response the client
+    // accepts ends the run of failures, and an applied up-to-date ends the
+    // outage, clearing its failure (HEALTH-1, HEALTH-2, RETRY-1). A give-up
+    // after ready ends health reports; the other failures abort the run.
+    let failedAttempts = 0
+    let outageFailure: unknown
+    let gaveUp = false
+    // A give-up after ready fails the run and ends its health reports.
+    const giveUp = (cause: unknown) => {
+      gaveUp = true
+      fail(cause)
+    }
+    const reportsHealth = () => ready && !gaveUp && isActiveLifecycle()
+    const reportRetry = (cause: unknown) => {
+      if (!reportsHealth() || abortController.signal.aborted) return
+      if (++failedAttempts === 5) params.reportError((outageFailure ??= cause))
+    }
+    const endOutage = () => {
+      const recovered = outageFailure
+      failedAttempts = 0
+      outageFailure = undefined
+      return () => {
+        if (recovered !== undefined && reportsHealth()) {
+          params.reportHealthy(recovered)
         }
-
-        const record = persistedResumeState as Record<string, unknown>
-        if (
-          record.kind === `resume` &&
-          typeof record.offset === `string` &&
-          typeof record.handle === `string` &&
-          typeof record.shapeId === `string` &&
-          typeof record.updatedAt === `number`
-        ) {
-          return {
-            kind: `resume` as const,
-            offset: record.offset,
-            handle: record.handle,
-            shapeId: record.shapeId,
-            updatedAt: record.updatedAt,
-          }
-        }
-
-        if (record.kind === `reset` && typeof record.updatedAt === `number`) {
-          return {
-            kind: `reset` as const,
-            updatedAt: record.updatedAt,
-          }
-        }
-
-        return undefined
       }
+    }
+    // The stream can give up (fail()) from several places; the first one
+    // stops this sync run. Core ignores a later fail() in the same run, so
+    // the first error stays, and a later markReady(), such as a late
+    // snapshot acceptance, does nothing.
+    let commitSequence = 0
+    const pendingAppliedReceipts = new Map<number, Promise<void>>()
+    const commit = (signal?: AbortSignal): SyncAppliedReceipt => {
+      const sequence = ++commitSequence
+      const applied = commitSyncTransaction(signal)
+      if (applied === true) {
+        return true
+      }
+      pendingAppliedReceipts.set(sequence, applied)
+      const removeReceipt = () => pendingAppliedReceipts.delete(sequence)
+      void applied.then(removeReceipt, removeReceipt)
+      return applied
+    }
+    const waitForCommitsAfter = async (cursor: number): Promise<void> => {
+      await Promise.all(
+        Array.from(pendingAppliedReceipts, ([sequence, applied]) =>
+          sequence > cursor ? applied : undefined,
+        ),
+      )
+    }
+    const persistence =
+      metadata === undefined
+        ? null
+        : validateSyncPersistenceCapability(metadata.persistence)
+    const hydrateBaseline = persistence?.hydrateBaseline
+    const resumeSnapshot = persistence?.resumeSnapshot
+    const certifyResumeSnapshot = resumeSnapshot?.certify
+    const getKeySetEvidence = resumeSnapshot?.getKeySetEvidence
+    const expectCurrentCommit = resumeSnapshot?.expectCurrentCommit
+    const expectSourceProgress =
+      syncMode === `eager` ? resumeSnapshot?.expectSourceProgress : undefined
+    const persistedKeySetEvidence = getKeySetEvidence?.()
 
-      const persistedResumeState = readPersistedResumeState()
-      const shapeIdentity = getStableShapeIdentity({
-        url: shapeOptions.url,
-        params: shapeOptions.params as Record<string, unknown> | undefined,
+    const storedResumeRecord = freshScopedGeneration
+      ? undefined
+      : metadata?.collection.get(`electric:resume`)
+    const storedResumeState = parseElectricResumeState(storedResumeRecord)
+    const malformedPersistedResume =
+      storedResumeRecord !== undefined && storedResumeState === undefined
+    const persistedResumeState = getNewestElectricResumeState(
+      storedResumeState,
+      lifecycle.resumeState,
+    )
+    const shapeIdentity = getStableShapeIdentity({
+      url: shapeOptions.url,
+      params: shapeOptions.params as Record<string, unknown> | undefined,
+    })
+    // Handles are opaque. Equality of the complete source position is enough
+    // to detect a broken continuation; wall-clock timestamps are not progress.
+    const progressToken = (state: ElectricResumeState | undefined) =>
+      state?.kind === `resume`
+        ? JSON.stringify([state.shapeId, state.handle, state.offset])
+        : undefined
+    const progressKey = `electric:source-progress`
+    let sourceProgress = progressToken(persistedResumeState)
+    const hasIncompatiblePersistedResume =
+      persistedResumeState?.kind === `resume` &&
+      persistedResumeState.shapeId !== shapeIdentity
+    const hasIncompatibleSourceProgress =
+      persistedResumeState?.kind === `resume` &&
+      expectSourceProgress !== undefined &&
+      (metadata?.collection.get(progressKey) !== sourceProgress ||
+        resumeSnapshot?.getSourceProgressCompatible?.() !== true)
+    const hasPersistedReset =
+      syncMode === `eager` && persistedResumeState?.kind === `reset`
+    // A pre-ledger `unknown` baseline cannot justify a non-initial cursor.
+    // One fresh replacement establishes consistent evidence for later resumes.
+    const lacksCompletePersistedResume =
+      persistedResumeState?.kind === `resume` &&
+      ((getKeySetEvidence !== undefined &&
+        persistedKeySetEvidence?.status !== `consistent`) ||
+        hasIncompatibleSourceProgress)
+    // Claim expiry can leave a partial managed cache without a resume record.
+    // Its incompatible key set alone requires a fresh source snapshot.
+    const hasIncompatibleManagedCache =
+      persistence?.managedCacheGeneration === true &&
+      persistedKeySetEvidence?.status === `incompatible`
+    const requiresFreshSourceEvidence =
+      !freshScopedGeneration &&
+      (hasIncompatibleManagedCache ||
+        hasIncompatibleSourceProgress ||
+        hasPersistedReset ||
+        (shapeOptions.offset === undefined &&
+          shapeOptions.handle === undefined &&
+          (persistedResumeState !== undefined || malformedPersistedResume) &&
+          (malformedPersistedResume ||
+            hasIncompatiblePersistedResume ||
+            persistedResumeState?.kind === `reset` ||
+            lacksCompletePersistedResume ||
+            (!retainsTagState &&
+              persistedResumeState?.kind === `resume` &&
+              persistedResumeState.requiresTagState !== false))))
+    const scopedRecovery =
+      syncMode === `on-demand` &&
+      requiresFreshSourceEvidence &&
+      persistence?.managedCacheGeneration === true &&
+      persistence.startScopedRecovery !== undefined
+    // A provider position cannot certify incompatible source progress or
+    // finish an interrupted eager replacement recorded by a reset marker.
+    // Eager recovery overrides the caller's position and replaces its rows.
+    // Other sync modes keep their existing explicit-position behavior.
+    const requestedPosition =
+      hasIncompatibleSourceProgress || hasPersistedReset
+        ? {}
+        : { offset: shapeOptions.offset, handle: shapeOptions.handle }
+    if (scopedRecovery) lifecycle.forgetEvidence()
+    const usesChangesOnlyLog =
+      syncMode === `on-demand` &&
+      (!requiresFreshSourceEvidence || scopedRecovery)
+    const usesFullLog = syncMode === `on-demand` && !usesChangesOnlyLog
+    // A full-log on-demand stream waits for this snapshot before any load. A
+    // progressive stream waits for it only outside its buffered initial sync,
+    // where a load installs no rows itself.
+    const tracksFullSnapshot = usesFullLog || syncMode === `progressive`
+    let resolveFullSnapshot: (receipt: SyncAppliedReceipt) => void = () => {}
+    let rejectFullSnapshot: (error: unknown) => void = () => {}
+    let fullSnapshotReady = Promise.resolve()
+    const resetFullSnapshot = () => {
+      if (!tracksFullSnapshot) return
+      fullSnapshotReady = new Promise<void>((resolve, reject) => {
+        resolveFullSnapshot = (receipt) =>
+          resolve(receipt === true ? undefined : receipt)
+        rejectFullSnapshot = reject
       })
-      const hasIncompatiblePersistedResume =
-        persistedResumeState?.kind === `resume` &&
-        persistedResumeState.shapeId !== shapeIdentity
-      const canUsePersistedResume =
-        shapeOptions.offset === undefined &&
-        shapeOptions.handle === undefined &&
-        persistedResumeState?.kind === `resume` &&
-        !hasIncompatiblePersistedResume
+      void fullSnapshotReady.catch(() => undefined)
+    }
+    resetFullSnapshot()
+    const canUsePersistedResume =
+      shapeOptions.offset === undefined &&
+      shapeOptions.handle === undefined &&
+      persistedResumeState?.kind === `resume` &&
+      !hasIncompatiblePersistedResume &&
+      // Cached rows do not contain authoritative tag/active-condition state.
+      // Only a complete adapter ledger can justify a persisted cursor.
+      !requiresFreshSourceEvidence
+    const hasExplicitResumeOffset =
+      requestedPosition.offset !== undefined &&
+      requestedPosition.offset !== `-1`
+    if (!canUsePersistedResume && !hasExplicitResumeOffset) {
+      clearTagTrackingState()
+    }
+    const receivesCompleteRows = shapeOptions.params?.replica === `full`
+    const requiresKeySetCertification =
+      canUsePersistedResume && certifyResumeSnapshot !== undefined
+    // Eager and progressive streams that start after the initial offset can
+    // only apply partial updates when the local materialization is complete.
+    const requiresCompleteResume =
+      syncMode !== `on-demand` &&
+      (canUsePersistedResume ||
+        (hasExplicitResumeOffset && !receivesCompleteRows))
+    // A fresh snapshot replaces the rows the Collection holds: its hydrated
+    // cache, or a reload's kept rows. Omitting the old offset alone would
+    // merge rows that no longer exist on the server. A resumed stream sends
+    // no snapshot, so its changes apply on the rows the Collection holds.
+    let freshSnapshotPending =
+      (syncMode === `eager` ||
+        (requiresFreshSourceEvidence && !scopedRecovery)) &&
+      !canUsePersistedResume &&
+      !hasExplicitResumeOffset &&
+      (hydrateBaseline !== undefined ||
+        !collection._state.acceptedSyncedEntries().next().done)
 
-      // Wrap markReady to wait for test hook in progressive mode
-      let progressiveReadyGate: Promise<void> | null = null
-      const wrappedMarkReady = (isBuffering: boolean) => {
-        // Only create gate if we're in buffering phase (first up-to-date)
-        if (
-          isBuffering &&
-          syncMode === `progressive` &&
-          testHooks?.beforeMarkingReady
-        ) {
-          // Create a new gate promise for this sync cycle
-          progressiveReadyGate = testHooks.beforeMarkingReady()
-          progressiveReadyGate.then(() => {
+    // Wrap markReady to wait for test hook in progressive mode
+    let progressiveReadyGate: Promise<void> | null = null
+    let streamErrorVersion = 0
+    const wrappedMarkReady = (
+      isBuffering: boolean,
+      expectedErrorVersion = streamErrorVersion,
+    ) => {
+      if (!isActiveLifecycle() || streamErrorVersion !== expectedErrorVersion)
+        return
+
+      // Only create gate if we're in buffering phase (first up-to-date)
+      if (
+        isBuffering &&
+        syncMode === `progressive` &&
+        testHooks?.beforeMarkingReady
+      ) {
+        // Create a new gate promise for this sync cycle
+        progressiveReadyGate = testHooks.beforeMarkingReady()
+        progressiveReadyGate.then(() => {
+          if (streamErrorVersion === expectedErrorVersion) {
             markReady()
-          })
-        } else {
-          // No hook, not buffering, or already past first up-to-date
-          markReady()
-        }
-      }
-
-      // Abort controller for the stream - wraps the signal if provided
-      const abortController = new AbortController()
-
-      if (shapeOptions.signal) {
-        shapeOptions.signal.addEventListener(
-          `abort`,
-          () => {
-            abortController.abort()
-          },
-          {
-            once: true,
-          },
-        )
-        if (shapeOptions.signal.aborted) {
-          abortController.abort()
-        }
-      }
-
-      // Cleanup pending matches on abort
-      abortController.signal.addEventListener(`abort`, () => {
-        pendingMatches.setState((current) => {
-          current.forEach((match) => {
-            clearTimeout(match.timeoutId)
-            match.reject(new StreamAbortedError())
-          })
-          return new Map() // Clear all pending matches
+          }
         })
+      } else {
+        // No hook, not buffering, or already past first up-to-date
+        markReady()
+      }
+    }
+
+    // Abort controller for the stream - wraps the signal if provided
+    const abortController = new AbortController()
+    let cleanupAbortedStream = false
+    let transactionStarted = false
+    // Commit with an aborted signal: the wrapper discards the transaction and
+    // its reserved commit turn ends.
+    const abandonOpenTransaction = () => {
+      if (!transactionStarted) return
+      transactionStarted = false
+      const cancellation = new AbortController()
+      cancellation.abort()
+      const abandoned = commit(cancellation.signal)
+      if (abandoned !== true) void abandoned.catch(() => undefined)
+    }
+    // A final initial failure decides its waiting loads. A cleanup that a
+    // status listener runs inside that failure must not relabel it.
+    let initialSyncFailedFinally = false
+    // Once the first up-to-date is committed, its acceptance alone decides
+    // the initial sync: the Collection becomes ready when the snapshot is
+    // accepted, whatever errors, retries, or give-ups arrive meanwhile, and
+    // fails if the acceptance fails.
+    let firstSnapshotCommitted = false
+    // Cleanup, including a cache rotation's retirement, ends this session's
+    // claim on readiness; a replacement session decides it.
+    let sessionCleanedUp = false
+    const failInitialSync = (cause: unknown) => {
+      if (firstSnapshotCommitted) {
+        // The Collection is already ready: a truncate commit made it so, or
+        // a reload's run started on a ready Collection. The give-up is then
+        // a post-ready failure; READY-9 defers only a first load's
+        // (maintainer decision).
+        if (collection.status === `ready`) giveUp(cause)
+        else gaveUpBeforeReady ??= { cause }
+        return
+      }
+      initialSyncFailedFinally = true
+      fail(cause)
+    }
+    const settleFirstSnapshot = (isBuffering: boolean, failure?: unknown) => {
+      if (sessionCleanedUp || ready) return
+      if (failure !== undefined) {
+        initialSyncFailedFinally = true
+        fail(failure)
+      } else if (isActiveLifecycle()) {
+        wrappedMarkReady(isBuffering, streamErrorVersion)
+      } else markReady()
+    }
+    // An external abort stops the source for good. Before the first ready,
+    // that is the final initial failure; after it, deliberate or not, the
+    // source no longer syncs, so it is the source's error (maintainer
+    // decision). Cleanup aborts internally instead.
+    const forwardExternalAbort = () => {
+      const active = isActiveLifecycle()
+      abortController.abort()
+      if (active) {
+        const error = new StreamAbortedError(collectionId)
+        if (ready) giveUp(error)
+        else {
+          // The waits end with the stream, also while READY-9 defers the
+          // Collection's failure.
+          lifecycle.fail(lifecycleEpoch, error)
+          failInitialSync(error)
+        }
+      }
+      // A source that stops must end its reserved transaction. The initial
+      // failure decides first: abandoning commits.
+      abandonOpenTransaction()
+    }
+
+    if (shapeOptions.signal) {
+      shapeOptions.signal.addEventListener(`abort`, forwardExternalAbort, {
+        once: true,
       })
+      if (shapeOptions.signal.aborted) forwardExternalAbort()
+    }
 
-      const stream = new ShapeStream({
-        ...shapeOptions,
-        // In on-demand mode, we only want to sync changes, so we set the log to `changes_only`
-        log: syncMode === `on-demand` ? `changes_only` : undefined,
-        // In on-demand mode, we only need the changes from the point of time the collection was created
-        // so we default to `now` when there is no saved offset.
-        offset:
-          shapeOptions.offset ??
-          (canUsePersistedResume
-            ? (persistedResumeState.offset as Offset)
-            : syncMode === `on-demand`
-              ? `now`
-              : undefined),
-        handle:
-          shapeOptions.handle ??
-          (canUsePersistedResume ? persistedResumeState.handle : undefined),
-        signal: abortController.signal,
-        onError: (errorParams) => {
-          // Just immediately mark ready if there's an error to avoid blocking
-          // apps waiting for `.preload()` to finish.
-          // Note that Electric sends a 409 error on a `must-refetch` message, but the
-          // ShapeStream handled this and it will not reach this handler, therefor
-          // this markReady will not be triggers by a `must-refetch`.
-          markReady()
+    abortController.signal.addEventListener(`abort`, () => {
+      rejectFullSnapshot(new StreamAbortedError(collectionId))
+      lifecycle.retire(lifecycleEpoch)
+    })
 
-          if (shapeOptions.onError) {
-            return shapeOptions.onError(errorParams)
-          } else {
-            console.error(
-              `An error occurred while syncing collection: ${collection.id}, \n` +
-                `it has been marked as ready to avoid blocking apps waiting for '.preload()' to finish. \n` +
-                `You can provide an 'onError' handler on the shapeOptions to handle this error, and this message will not be logged.`,
-              errorParams,
+    const stream = new ShapeStream({
+      ...shapeOptions,
+      // Uncertified on-demand cache rows are quarantined and loaded only
+      // through fresh subset snapshots.
+      log: usesChangesOnlyLog ? `changes_only` : undefined,
+      // In on-demand mode, we only need the changes from the point of time the collection was created
+      // so we default to `now` when there is no saved offset.
+      offset:
+        requestedPosition.offset ??
+        (canUsePersistedResume
+          ? (persistedResumeState.offset as Offset)
+          : usesChangesOnlyLog
+            ? `now`
+            : undefined),
+      handle:
+        requestedPosition.handle ??
+        (canUsePersistedResume ? persistedResumeState.handle : undefined),
+      signal: abortController.signal,
+      // The client retries a failed network attempt, 429, or 5xx itself, and
+      // onError decides another 4xx; each is a failed attempt. A subset
+      // snapshot request carries no abort signal: its attempts belong to its
+      // demand, not to the source (glossary, request error). The client's
+      // catch-up prefetches carry one, and count (maintainer decision
+      // 2026-11-02).
+      fetchClient: async (input, init) => {
+        const attempt = init?.signal
+        try {
+          // A fetch that throws before it returns is a failed attempt too.
+          const response = await (shapeOptions.fetchClient ?? fetch)(
+            input,
+            init,
+          )
+          if (!attempt) return response
+          if (response.ok || response.status === 409) failedAttempts = 0
+          else {
+            // Not `Object.fromEntries`: a DOM lib without iterable Headers
+            // also type-checks this source.
+            const headers: Record<string, string> = {}
+            response.headers.forEach((value, name) => (headers[name] = value))
+            // The client still reads the body, so the message names no text.
+            const url = String(input)
+            reportRetry(
+              new FetchError(
+                response.status,
+                undefined,
+                undefined,
+                headers,
+                url,
+                `HTTP Error ${response.status} at ${url}`,
+              ),
             )
           }
-
-          return
-        },
-      })
-      let transactionStarted = false
-      const newTxids = new Set<Txid>()
-      const newSnapshots: Array<PostgresSnapshot> = []
-      let hasReceivedUpToDate = false // Track if we've completed initial sync in progressive mode
-
-      // Progressive mode state
-      // Helper to determine if we're buffering the initial sync
-      const isBufferingInitialSync = () =>
-        syncMode === `progressive` && !hasReceivedUpToDate
-      const bufferedMessages: Array<Message<T>> = [] // Buffer change messages during initial sync
-
-      // Track keys that have been synced to handle overlapping subset queries.
-      // When multiple subset queries return the same row, the server sends `insert`
-      // for each response. We convert subsequent inserts to updates to avoid
-      // duplicate key errors when the row's data has changed between requests.
-      const syncedKeys = new Set<string | number>()
-
-      const stageResumeMetadata = () => {
-        if (!metadata) {
-          return
+          return response
+        } catch (error) {
+          if (attempt && !attempt.aborted) reportRetry(error)
+          throw error
         }
-        const shapeHandle = stream.shapeHandle
-        const lastOffset = stream.lastOffset
-        if (!shapeHandle || lastOffset === `-1`) {
-          return
+      },
+      onError: async (errorParams) => {
+        if (!isActiveLifecycle() || abortController.signal.aborted) return
+        streamErrorVersion++
+        // Note that Electric sends a 409 error on a `must-refetch` message, but the
+        // ShapeStream handled this and it will not reach this handler, therefor
+        // this handler will not run for a `must-refetch`.
+        // A stream error fails waiting loads and the initial sync only when no
+        // retry follows. A retry that succeeds is a success: waiting loads
+        // settle on the snapshot it establishes.
+        // Waiting loads and readiness waits reject with the same cause.
+        const failWaits = (cause: unknown) => {
+          rejectFullSnapshot(cause)
+          if (!ready) failInitialSync(cause)
+          // No retry follows, so the open transaction can never commit. A
+          // source that stops must end its reserved transaction.
+          abandonOpenTransaction()
         }
 
-        metadata.collection.set(`electric:resume`, {
-          kind: `resume`,
-          offset: lastOffset,
-          handle: shapeHandle,
-          shapeId: shapeIdentity,
-          updatedAt: Date.now(),
-        })
-      }
-
-      const commitResetResumeMetadataImmediately = () => {
-        if (!metadata) {
-          return
-        }
-
-        begin({ immediate: true })
-        metadata.collection.set(`electric:resume`, {
-          kind: `reset`,
-          updatedAt: Date.now(),
-        })
-        commit()
-      }
-
-      if (hasIncompatiblePersistedResume) {
-        commitResetResumeMetadataImmediately()
-      }
-
-      /**
-       * Process a change message: handle tags and write the mutation
-       */
-      const processChangeMessage = (changeMessage: Message<T>) => {
-        if (!isChangeMessage(changeMessage)) {
-          return
-        }
-
-        // Process tags if present
-        const tags = changeMessage.headers.tags
-        const removedTags = changeMessage.headers.removed_tags
-        const hasTags = tags || removedTags
-
-        // Extract active_conditions from headers (DNF support)
-        const activeConditions = changeMessage.headers.active_conditions as
-          | ActiveConditions
-          | undefined
-
-        const rowId = collection.getKeyFromItem(changeMessage.value)
-        const operation = changeMessage.headers.operation
-
-        // Track synced keys and handle overlapping subset queries.
-        // When multiple subset queries return the same row, the server sends
-        // `insert` for each response. We convert subsequent inserts to updates
-        // to avoid duplicate key errors when the row's data has changed.
-        const isDelete = operation === `delete`
-        const isDuplicateInsert =
-          operation === `insert` && syncedKeys.has(rowId)
-
-        if (isDelete) {
-          syncedKeys.delete(rowId)
+        if (shapeOptions.onError) {
+          let retry: Awaited<ReturnType<typeof shapeOptions.onError>>
+          try {
+            retry = await shapeOptions.onError(errorParams)
+          } catch (error) {
+            // A throwing handler gives up with its error. Rethrown, it would
+            // reject the client's own start unobserved, so the run fails
+            // here and returning nothing stops the stream.
+            failWaits(error)
+            if (ready) giveUp(error)
+            return
+          }
+          if (!retry || typeof retry !== `object`) failWaits(errorParams)
+          return retry
         } else {
-          syncedKeys.add(rowId)
-        }
-
-        if (isDelete) {
-          clearTagsForRow(rowId)
-        } else if (hasTags) {
-          processTagsForChangeMessage(
-            tags,
-            removedTags,
-            rowId,
-            activeConditions,
+          const initialSyncFailed = !ready
+          failWaits(errorParams)
+          console.error(
+            `An error occurred while syncing collection: ${collection.id}, \n` +
+              (initialSyncFailed
+                ? `the initial sync has been marked as failed. \n`
+                : `the last ready snapshot has been preserved. \n`) +
+              `You can provide an 'onError' handler on the shapeOptions to handle this error, and this message will not be logged.`,
+            errorParams,
           )
         }
 
-        write({
-          type: isDuplicateInsert ? `update` : operation,
-          value: changeMessage.value,
-          // Include the primary key and relation info in the metadata
-          metadata: {
-            ...changeMessage.headers,
-          },
+        return
+      },
+    })
+    const newTxids = new Set<Txid>()
+    const newSnapshots: Array<PostgresSnapshot> = []
+    // Track if we've completed initial sync in progressive mode. A persisted
+    // resume starts from an already-committed stream offset, so the next
+    // up-to-date message must not run the initial atomic swap again.
+    let hasReceivedUpToDate =
+      syncMode === `progressive` && requiresCompleteResume
+    // A complete resume already holds the established rows.
+    if (hasReceivedUpToDate) resolveFullSnapshot(true)
+    // A must-refetch starts a new snapshot generation. Until its up-to-date
+    // commit is applied, old Collection keys cannot make an update valid and
+    // the durable resume marker must remain reset.
+    let isResettingSnapshot = false
+    let resetGeneration = 0
+
+    // Progressive mode state
+    // Helper to determine if we're buffering the initial sync
+    const isBufferingInitialSync = () =>
+      syncMode === `progressive` && !hasReceivedUpToDate && !isResettingSnapshot
+    const bufferedMessages: Array<Message<T>> = [] // Buffer change messages during initial sync
+    // Progressive subset rows are provisional: the initial atomic swap
+    // normally discards them. Retain one only when a later stream update
+    // needs that full row as its baseline.
+    const progressiveSnapshotRows = new Map<string | number, Message<T>>()
+
+    // Presence spans the open source transaction and persisted callbacks
+    // whose FIFO receipts have not applied yet. Later callbacks must see
+    // those staged writes even though persistence has not replayed them into
+    // core. Once the newest receipt applies, syncedData is authoritative.
+    const pendingPresence = new Map<string | number, boolean>()
+    let usesBaseline = true
+    let pendingPresenceRevision = 0
+
+    const recordPendingPresence = (
+      rowId: string | number,
+      present: boolean,
+    ) => {
+      pendingPresenceRevision++
+      pendingPresence.set(rowId, present)
+    }
+
+    const recordPendingTruncate = () => {
+      pendingPresenceRevision++
+      pendingPresence.clear()
+      progressiveSnapshotRows.clear()
+      usesBaseline = false
+    }
+
+    // The commit consumes the transaction even if it throws.
+    const commitSourceTransaction = (): SyncAppliedReceipt => {
+      const committedPresenceRevision = pendingPresenceRevision
+      transactionStarted = false
+      const applied = commit()
+      if (metadata?.persistence) {
+        const retireAppliedPresence = () => {
+          if (pendingPresenceRevision === committedPresenceRevision) {
+            pendingPresence.clear()
+            usesBaseline = true
+          }
+        }
+        if (applied === true) retireAppliedPresence()
+        else void applied.then(retireAppliedPresence, () => undefined)
+      }
+      return applied
+    }
+
+    // Subset hydration must not split a stream transaction it overlaps.
+    // Every reserved transaction is marked open, so a stop can abandon it.
+    const beginSourceTransaction = () => {
+      begin()
+      transactionStarted = true
+      metadata?.persistence?.reserveCommitTurn()
+    }
+
+    // Track keys that have been synced to handle overlapping subset queries.
+    // When multiple subset queries return the same row, the server sends `insert`
+    // for each response. We convert subsequent inserts to updates to avoid
+    // duplicate key errors when the row's data has changed between requests.
+    // A reload keeps the retired run's rows, and an insert of a kept key
+    // edits it the same way.
+    const syncedKeys = new Set<string | number>(
+      Array.from(collection._state.acceptedSyncedEntries(), ([key]) => key),
+    )
+    let resumeInvalid = false
+
+    const currentResumeState = (): ElectricResumeState | undefined => {
+      if (
+        !isActiveLifecycle() ||
+        resumeInvalid ||
+        scopedRecovery ||
+        freshScopedGeneration
+      ) {
+        return
+      }
+      const shapeHandle = stream.shapeHandle
+      const lastOffset = stream.lastOffset
+      if (!shapeHandle || lastOffset === `-1`) {
+        return
+      }
+
+      return {
+        kind: `resume`,
+        offset: lastOffset,
+        handle: shapeHandle,
+        shapeId: shapeIdentity,
+        updatedAt: Date.now(),
+        requiresTagState: tagState.hasTags(),
+      }
+    }
+    const stageResumeMetadata = (resumeState = currentResumeState()) => {
+      if (!resumeState) return
+      if (expectSourceProgress) {
+        expectSourceProgress({ key: progressKey, previous: sourceProgress })
+        sourceProgress = progressToken(resumeState)
+        metadata?.collection.set(progressKey, sourceProgress)
+      }
+      lifecycle.resumeState = resumeState
+      metadata?.collection.set(`electric:resume`, resumeState)
+    }
+
+    const commitResetResumeMetadataImmediately = (
+      expectInResumeSnapshot = false,
+    ) => {
+      const resetState: ElectricResumeState = {
+        kind: `reset`,
+        updatedAt:
+          Math.max(
+            Date.now(),
+            persistedResumeState?.updatedAt ?? 0,
+            lifecycle.resumeState?.updatedAt ?? 0,
+          ) + 1,
+      }
+      lifecycle.resumeState = resetState
+
+      if (metadata) {
+        begin()
+        metadata.collection.set(`electric:resume`, resetState)
+        if (expectInResumeSnapshot) {
+          expectCurrentCommit?.()
+        }
+        commit()
+      }
+    }
+
+    // Scoped recovery writes its reset marker into the rotated generation.
+    // Writing it before rotation could alter a warm peer's current cache if
+    // this run's claim expires before SQLite decides rotation ownership.
+    if (
+      requiresFreshSourceEvidence &&
+      !scopedRecovery &&
+      (malformedPersistedResume ||
+        hasIncompatiblePersistedResume ||
+        persistedResumeState?.kind === `resume`)
+    ) {
+      // This reset is part of the current runtime's startup decision. The
+      // persisted wrapper may commit it before loading the atomic baseline,
+      // so carry ownership of exactly this generation into certification.
+      commitResetResumeMetadataImmediately(true)
+    }
+    const scopedResetState: ElectricResumeState | undefined = scopedRecovery
+      ? persistedResumeState?.kind === `reset`
+        ? persistedResumeState
+        : lifecycle.resumeState?.kind === `reset`
+          ? lifecycle.resumeState
+          : {
+              kind: `reset`,
+              updatedAt: Date.now(),
+            }
+      : undefined
+    if (scopedResetState) lifecycle.resumeState = scopedResetState
+    const scopedRecoveryPromise =
+      scopedResetState && persistence?.startScopedRecovery
+        ? persistence.startScopedRecovery({
+            key: `electric:resume`,
+            value: scopedResetState,
+          })
+        : undefined
+
+    // Track synced keys and handle overlapping subset queries. When multiple
+    // subset queries return the same row, the server sends `insert` for each
+    // response, and a subset snapshot row is an `insert` too. An insert of a
+    // key already synced, such as a reload's kept row, becomes an update, to
+    // avoid duplicate key errors when the row's data has changed.
+    const writeSynced = (message: {
+      type: `insert` | `update` | `delete`
+      value: T
+      metadata: Record<string, unknown>
+    }) => {
+      const rowId = collection.getKeyFromItem(message.value)
+      const isDuplicateInsert =
+        message.type === `insert` && syncedKeys.has(rowId)
+      if (message.type === `delete`) syncedKeys.delete(rowId)
+      else syncedKeys.add(rowId)
+      write(isDuplicateInsert ? { ...message, type: `update` } : message)
+    }
+
+    /**
+     * Process a change message: handle tags and write the mutation
+     */
+    const processChangeMessage = (changeMessage: Message<T>) => {
+      if (!isChangeMessage(changeMessage)) {
+        return
+      }
+
+      // Process tags if present
+      const tags = changeMessage.headers.tags
+      const removedTags = changeMessage.headers.removed_tags
+      const hasTags = tags || removedTags
+
+      // Extract active_conditions from headers (DNF support)
+      const activeConditions = changeMessage.headers.active_conditions as
+        ActiveConditions | undefined
+
+      const rowId = collection.getKeyFromItem(changeMessage.value)
+      const operation = changeMessage.headers.operation
+
+      if (operation === `delete`) {
+        clearTagsForRow(rowId)
+      } else if (hasTags) {
+        processTagsForChangeMessage(tags, removedTags, rowId, activeConditions)
+      }
+
+      writeSynced({
+        type: operation,
+        value: changeMessage.value,
+        // Include the primary key and relation info in the metadata
+        metadata: {
+          ...changeMessage.headers,
+        },
+      })
+    }
+
+    // Create deduplicated loadSubset wrapper for non-eager modes
+    // This prevents redundant snapshot requests when multiple concurrent
+    // live queries request overlapping or subset predicates
+    const loadSubsetDedupe = createLoadSubsetDedupe({
+      stream,
+      syncMode,
+      isBufferingInitialSync,
+      waitForFullSnapshot: usesFullLog ? () => fullSnapshotReady : undefined,
+      waitForEstablishedSnapshot: () => fullSnapshotReady,
+      begin,
+      write: writeSynced,
+      commit,
+      getCommitCursor: () => commitSequence,
+      waitForCommitsAfter,
+      recordSnapshotRow: (row, message) => {
+        recordPendingPresence(collection.getKeyFromItem(row), true)
+        progressiveSnapshotRows.set(collection.getKeyFromItem(row), message)
+      },
+      collectionId,
+      // Pass the columnMapper's encode function to transform column names
+      // (e.g., camelCase to snake_case) when compiling SQL for subset queries
+      encodeColumnName: shapeOptions.columnMapper?.encode,
+      // Pass abort ownership so cleanup stays quiet without certifying an
+      // externally aborted acquisition as successful.
+      signal: abortController.signal,
+      isCleanupAbort: () => cleanupAbortedStream,
+      beforeSnapshot: scopedRecoveryPromise
+        ? () => scopedRecoveryPromise
+        : undefined,
+      afterSnapshot: () => {
+        if (!metadata || isResettingSnapshot || abortController.signal.aborted)
+          return true
+        const resumeState = currentResumeState()
+        if (!resumeState) return true
+        // This separate metadata transaction leaves stream transaction and
+        // pending-presence bookkeeping intact. Successful demand settlement
+        // waits for its applied receipt as well as the delivered rows.
+        begin()
+        stageResumeMetadata(resumeState)
+        return commit()
+      },
+    })
+
+    const resumeKeysPromise =
+      scopedRecoveryPromise ??
+      (requiresCompleteResume || freshSnapshotPending
+        ? hydrateBaseline
+          ? (async () => {
+              await hydrateBaseline()
+              const currentKeySetEvidence = getKeySetEvidence?.()
+              if (
+                canUsePersistedResume &&
+                currentKeySetEvidence?.status !== `consistent`
+              ) {
+                throw new Error(
+                  `Electric persisted resume baseline could not be certified during hydration`,
+                )
+              }
+            })()
+          : undefined
+        : requiresKeySetCertification
+          ? (async () => {
+              await certifyResumeSnapshot()
+              const currentKeySetEvidence = getKeySetEvidence?.()
+              if (currentKeySetEvidence?.status !== `consistent`) {
+                throw new Error(
+                  `Electric persisted resume baseline could not be certified`,
+                )
+              }
+            })()
+          : undefined)
+    let areResumeKeysReady = !resumeKeysPromise
+    const pendingResumeBatches: Array<Array<Message<T>>> = []
+
+    const invalidateResume = () => {
+      resumeInvalid = true
+      abandonOpenTransaction()
+      syncedKeys.clear()
+      newTxids.clear()
+      newSnapshots.length = 0
+      commitResetResumeMetadataImmediately()
+      streamErrorVersion++
+      stream.unsubscribeAll()
+      abortController.abort()
+      fail(
+        new Error(
+          `Electric resume state referenced an unseen row; a full snapshot is required`,
+        ),
+      )
+    }
+
+    const processMessages = (messages: Array<Message<T>>): void => {
+      if (!isActiveLifecycle() || resumeInvalid) {
+        return
+      }
+
+      if (freshSnapshotPending) {
+        freshSnapshotPending = false
+        beginSourceTransaction()
+        truncate()
+        recordPendingTruncate()
+        syncedKeys.clear()
+        clearTagTrackingState()
+        isResettingSnapshot = true
+        resetGeneration++
+      }
+
+      // Without persistence, core owns pending source transactions and can
+      // rebuild this callback's presence overlay from them. Persistence owns
+      // queued source transactions until their FIFO turn, so retain the
+      // overlay across callbacks instead. A queued truncate still fences off
+      // the previous snapshot below.
+      if (!metadata?.persistence && !transactionStarted) {
+        pendingPresence.clear()
+        usesBaseline = true
+        for (const pending of collection._state.pendingSyncedTransactions) {
+          if (pending.truncate) {
+            pendingPresence.clear()
+            usesBaseline = false
+          }
+          for (const operation of pending.operations) {
+            pendingPresence.set(operation.key, operation.type !== `delete`)
+          }
+        }
+        for (const message of bufferedMessages) {
+          if (isChangeMessage(message)) {
+            pendingPresence.set(
+              collection.getKeyFromItem(message.value),
+              message.headers.operation !== `delete`,
+            )
+          }
+        }
+      }
+
+      // Track commit point type - up-to-date takes precedence as it also triggers progressive mode atomic swap
+      let commitPoint: `up-to-date` | `subset-end` | null = null
+
+      lifecycle.beginMatchGeneration(messages)
+
+      for (const message of messages) {
+        lifecycle.observeMatchMessage(message)
+        // A match predicate can synchronously clean up and restart sync.
+        // Nothing after that boundary belongs to the replacement session.
+        if (!isActiveLifecycle()) return
+
+        // Check for txids in the message and add them to our store
+        // Skip during buffered initial sync in progressive mode (txids will be extracted during atomic swap)
+        // EXCEPTION: If a transaction is already started (e.g., from must-refetch), track txids
+        // to avoid losing them when messages are written to the existing transaction.
+        if (
+          hasTxids(message) &&
+          (!isBufferingInitialSync() || transactionStarted)
+        ) {
+          message.headers.txids?.forEach((txid) => newTxids.add(txid))
+        }
+
+        if (isChangeMessage(message)) {
+          const rowId = collection.getKeyFromItem(message.value)
+          const operation = message.headers.operation
+          const hasKnownRow =
+            pendingPresence.get(rowId) ??
+            (usesBaseline && collection._state.syncedData.has(rowId))
+          if (operation === `update` && !hasKnownRow) {
+            // Validate after all earlier events, including tag move-outs.
+            // Cancel staged writes before publishing any part of an invalid
+            // resumed callback; the next lifecycle must take a full snapshot.
+            if (requiresCompleteResume && !isResettingSnapshot) {
+              invalidateResume()
+              return
+            }
+            if (!receivesCompleteRows) continue
+          }
+          recordPendingPresence(rowId, operation !== `delete`)
+          if (operation !== `update`) {
+            progressiveSnapshotRows.delete(rowId)
+          }
+        }
+
+        if (isChangeMessage(message)) {
+          // Check if the message contains schema information
+          const schema = message.headers.schema
+          if (schema && typeof schema === `string`) {
+            // Store the schema for future use if it's a valid string
+            relationSchema = schema
+          }
+
+          // In buffered initial sync of progressive mode, buffer messages instead of writing
+          // EXCEPTION: If a transaction is already started (e.g., from must-refetch), write
+          // directly to it instead of buffering. This prevents orphan transactions.
+          if (isBufferingInitialSync() && !transactionStarted) {
+            if (message.headers.operation === `update`) {
+              const rowId = collection.getKeyFromItem(message.value)
+              const snapshotRow = progressiveSnapshotRows.get(rowId)
+              if (snapshotRow) {
+                bufferedMessages.push(snapshotRow)
+                progressiveSnapshotRows.delete(rowId)
+              }
+            }
+            bufferedMessages.push(message)
+          } else {
+            // Normal processing: write changes immediately
+            if (!transactionStarted) {
+              beginSourceTransaction()
+            }
+
+            processChangeMessage(message)
+          }
+        } else if (isSnapshotEndMessage(message)) {
+          // Track postgres snapshot metadata for resolving awaiting mutations
+          // Skip during buffered initial sync (will be extracted during atomic swap)
+          // EXCEPTION: If a transaction is already started (e.g., from must-refetch), track snapshots
+          // to avoid losing them when messages are written to the existing transaction.
+          if (!isBufferingInitialSync() || transactionStarted) {
+            newSnapshots.push(parseSnapshotMessage(message))
+          }
+        } else if (isUpToDateMessage(message)) {
+          // up-to-date takes precedence - also triggers progressive mode atomic swap
+          commitPoint = `up-to-date`
+        } else if (isSubsetEndMessage(message)) {
+          // subset-end triggers commit but not progressive mode atomic swap
+          if (commitPoint !== `up-to-date`) {
+            commitPoint = `subset-end`
+          }
+        } else if (isMoveOutMessage(message)) {
+          // Handle move-out event: buffer if buffering, otherwise process immediately
+          // EXCEPTION: If a transaction is already started (e.g., from must-refetch), process
+          // immediately to avoid orphan transactions.
+          if (isBufferingInitialSync() && !transactionStarted) {
+            bufferedMessages.push(message)
+          } else {
+            // Normal processing: process move-out immediately
+            transactionStarted = processMoveOutEvent(
+              message.headers.patterns,
+              beginSourceTransaction,
+              write,
+              transactionStarted,
+              (rowId) => {
+                recordPendingPresence(rowId, false)
+                syncedKeys.delete(rowId)
+              },
+            )
+          }
+        } else if (isMoveInMessage(message)) {
+          // Handle move-in event: re-activate conditions for matching rows.
+          // Buffer if buffering, otherwise process immediately.
+          if (isBufferingInitialSync() && !transactionStarted) {
+            bufferedMessages.push(message)
+          } else {
+            processMoveInEvent(message.headers.patterns)
+          }
+        } else if (isMustRefetchMessage(message)) {
+          if (hasReceivedUpToDate) resetFullSnapshot()
+          debug(
+            `${collectionId ? `[${collectionId}] ` : ``}Received must-refetch message, starting transaction with truncate`,
+          )
+
+          commitResetResumeMetadataImmediately()
+
+          // Start a transaction and truncate the collection
+          if (!transactionStarted) {
+            beginSourceTransaction()
+          }
+
+          truncate()
+
+          // Clear tag tracking state
+          clearTagTrackingState()
+
+          // Clear synced keys tracking since we're starting fresh
+          syncedKeys.clear()
+          recordPendingTruncate()
+          isResettingSnapshot = true
+          resetGeneration++
+
+          // Reset the loadSubset deduplication state since we're starting fresh
+          // This ensures that previously loaded predicates don't prevent refetching after truncate
+          loadSubsetDedupe?.reset()
+
+          // Reset flags so we continue accumulating changes until next up-to-date
+          commitPoint = null
+          hasReceivedUpToDate = false // Reset for progressive mode (isBufferingInitialSync will reflect this)
+          bufferedMessages.length = 0 // Clear buffered messages
+          progressiveSnapshotRows.clear()
+        }
+      }
+
+      // A subset completion cannot publish a partial cold-recovery snapshot.
+      if (
+        requiresFreshSourceEvidence &&
+        !scopedRecovery &&
+        isResettingSnapshot &&
+        commitPoint === `subset-end`
+      )
+        return
+
+      if (commitPoint !== null) {
+        let applied: SyncAppliedReceipt = true
+        const wasBufferingInitialSync = isBufferingInitialSync()
+        const finishesReset =
+          isResettingSnapshot && commitPoint === `up-to-date`
+        const finishingResetGeneration = resetGeneration
+        // PROGRESSIVE MODE: Atomic swap on first up-to-date (not subset-end)
+        // EXCEPTION: Skip atomic swap if a transaction is already started (e.g., from must-refetch).
+        // In that case, do a normal commit to properly close the existing transaction.
+        if (
+          isBufferingInitialSync() &&
+          commitPoint === `up-to-date` &&
+          !transactionStarted
+        ) {
+          debug(
+            `${collectionId ? `[${collectionId}] ` : ``}Progressive mode: Performing atomic swap with ${bufferedMessages.length} buffered messages`,
+          )
+
+          // Start atomic swap transaction
+          beginSourceTransaction()
+
+          // Truncate to clear all snapshot data
+          truncate()
+
+          // Clear tag tracking state for atomic swap
+          clearTagTrackingState()
+
+          // Clear synced keys tracking for atomic swap
+          syncedKeys.clear()
+
+          // Apply all buffered change messages and extract txids/snapshots
+          for (const bufferedMsg of bufferedMessages) {
+            if (isChangeMessage(bufferedMsg)) {
+              processChangeMessage(bufferedMsg)
+
+              // Extract txids from buffered messages (will be committed to store after transaction)
+              if (hasTxids(bufferedMsg)) {
+                bufferedMsg.headers.txids?.forEach((txid) => newTxids.add(txid))
+              }
+            } else if (isSnapshotEndMessage(bufferedMsg)) {
+              // Extract snapshots from buffered messages (will be committed to store after transaction)
+              newSnapshots.push(parseSnapshotMessage(bufferedMsg))
+            } else if (isMoveOutMessage(bufferedMsg)) {
+              // Process buffered move-out messages during atomic swap
+              processMoveOutEvent(
+                bufferedMsg.headers.patterns,
+                begin,
+                write,
+                // The swap already opened a transaction.
+                true,
+                (rowId) => {
+                  recordPendingPresence(rowId, false)
+                  syncedKeys.delete(rowId)
+                },
+              )
+            } else if (isMoveInMessage(bufferedMsg)) {
+              // Process buffered move-in messages during atomic swap
+              processMoveInEvent(bufferedMsg.headers.patterns)
+            }
+          }
+
+          // Commit the atomic swap
+          stageResumeMetadata()
+          applied = commitSourceTransaction()
+
+          // Exit buffering phase by marking that we've received up-to-date
+          // isBufferingInitialSync() will now return false
+          bufferedMessages.length = 0
+          progressiveSnapshotRows.clear()
+
+          debug(
+            `${collectionId ? `[${collectionId}] ` : ``}Progressive mode: Atomic swap complete, now in normal sync mode`,
+          )
+        } else {
+          // Normal mode or on-demand: commit transaction if one was started
+          // Both up-to-date and subset-end trigger a commit
+          if (transactionStarted) {
+            if (!isResettingSnapshot || finishesReset) {
+              stageResumeMetadata()
+            }
+            applied = commitSourceTransaction()
+          } else if (commitPoint === `up-to-date` && metadata) {
+            beginSourceTransaction()
+            stageResumeMetadata()
+            applied = commitSourceTransaction()
+          }
+        }
+        const readyErrorVersion = streamErrorVersion
+        // Readiness counts accepted rows.
+        const accepted = whenSyncAccepted(applied)
+        const firstSnapshot = commitPoint === `up-to-date` && !ready
+        if (commitPoint === `up-to-date`) resolveFullSnapshot(applied)
+        if (accepted === true) {
+          wrappedMarkReady(wasBufferingInitialSync, readyErrorVersion)
+        } else if (firstSnapshot) {
+          firstSnapshotCommitted = true
+          void accepted.then(
+            () => settleFirstSnapshot(wasBufferingInitialSync),
+            (error: unknown) =>
+              settleFirstSnapshot(wasBufferingInitialSync, error),
+          )
+        } else {
+          void accepted.then(
+            () => wrappedMarkReady(wasBufferingInitialSync, readyErrorVersion),
+            () => undefined,
+          )
+        }
+        // Only the shape log's up-to-date shows the source recovered; a
+        // subset's end belongs to its demand.
+        const recover = commitPoint === `up-to-date` ? endOutage() : undefined
+        if (applied === true) recover?.()
+        else {
+          void applied.then(
+            () => recover?.(),
+            (error: unknown) => {
+              if (!isActiveLifecycle() || abortController.signal.aborted) {
+                return
+              }
+              streamErrorVersion++
+              stream.unsubscribeAll()
+              abortController.abort()
+              fail(error)
+            },
+          )
+        }
+
+        if (finishesReset) {
+          const finishReset = () => {
+            if (resetGeneration === finishingResetGeneration) {
+              isResettingSnapshot = false
+            }
+          }
+          if (applied === true) {
+            finishReset()
+          } else {
+            void applied.then(finishReset, () => undefined)
+          }
+        }
+
+        // Track that we've received the first up-to-date for progressive mode
+        if (commitPoint === `up-to-date`) {
+          hasReceivedUpToDate = true
+        }
+
+        // Stream evidence is the acknowledgement boundary used by mutation
+        // handlers. It must publish before a parked applied receipt or the
+        // optimistic transaction and its acknowledgement can deadlock.
+        if (newTxids.size > 0) {
+          debug(
+            `${collectionId ? `[${collectionId}] ` : ``}new txids synced from pg %O`,
+            Array.from(newTxids),
+          )
+        }
+        newSnapshots.forEach((snapshot) =>
+          debug(
+            `${collectionId ? `[${collectionId}] ` : ``}new snapshot synced from pg %o`,
+            snapshot,
+          ),
+        )
+        lifecycle.publishEvidence(newTxids, newSnapshots)
+        newTxids.clear()
+        newSnapshots.length = 0
+        lifecycle.commitMatches()
+      }
+    }
+
+    stream.subscribe(
+      (messages: Array<Message<T>>) => {
+        if (!areResumeKeysReady) {
+          pendingResumeBatches.push([...messages])
+          return
+        }
+        processMessages(messages)
+      },
+      (error) => {
+        // The SDK gave up: it rejected the retry decision or exhausted its
+        // retry loop. No provider batch will settle the gate.
+        rejectFullSnapshot(error)
+        if (isActiveLifecycle() && !abortController.signal.aborted) {
+          if (!ready) failInitialSync(error)
+          else giveUp(error)
+        }
+        // A source that stops must end its reserved transaction. The initial
+        // failure decides first: abandoning commits.
+        abandonOpenTransaction()
+      },
+    )
+
+    if (!areResumeKeysReady && resumeKeysPromise) {
+      void resumeKeysPromise.then(
+        () => {
+          if (abortController.signal.aborted) return
+
+          areResumeKeysReady = true
+
+          const queuedBatches = pendingResumeBatches.splice(0)
+          queuedBatches.forEach(processMessages)
+        },
+        (error: unknown) => {
+          if (abortController.signal.aborted) return
+
+          pendingResumeBatches.length = 0
+          resumeInvalid = true
+          rejectFullSnapshot(error)
+          commitResetResumeMetadataImmediately()
+          streamErrorVersion++
+          stream.unsubscribeAll()
+          abortController.abort()
+          fail(error)
+        },
+      )
+    }
+
+    // Return the deduplicated loadSubset if available (on-demand or progressive mode)
+    // The loadSubset method is auto-bound, so it can be safely returned directly
+    return {
+      loadSubset: loadSubsetDedupe?.loadSubset,
+      cleanup: () => {
+        sessionCleanedUp = true
+        if (!abortController.signal.aborted && !initialSyncFailedFinally)
+          cleanupAbortedStream = true
+        shapeOptions.signal?.removeEventListener(`abort`, forwardExternalAbort)
+        stream.unsubscribeAll()
+        abortController.abort()
+        abandonOpenTransaction()
+        pendingResumeBatches.length = 0
+        // Reset deduplication tracking so collection can load fresh data if restarted
+        loadSubsetDedupe?.reset()
+        lifecycle.retire(lifecycleEpoch)
+      },
+    }
+  }
+
+  return {
+    getSyncMetadata: () => ({
+      relation: shapeOptions.params?.table
+        ? [relationSchema || `public`, shapeOptions.params.table]
+        : undefined,
+    }),
+    sync: (params: Parameters<SyncConfig<T>[`sync`]>[0]) => {
+      if (
+        syncMode !== `on-demand` ||
+        !params.metadata?.persistence?.managedCacheGeneration
+      ) {
+        return startSession(params)
+      }
+      let session = startSession(params)
+      let retireSession!: () => void
+      let retired = new Promise<void>((resolve) => {
+        retireSession = resolve
+      })
+      let restartInFlight: Promise<void> | undefined
+      let restartFailure: { error: unknown } | undefined
+      let restartSequence = 0
+      let sessionCleaned = false
+      let cleanedUp = false
+      const isCleanedUp = () => cleanedUp
+      const cleanupCurrentSession = (): Promise<void> => {
+        if (sessionCleaned) return Promise.resolve()
+        sessionCleaned = true
+        try {
+          return Promise.resolve(session.cleanup())
+        } catch (error) {
+          return Promise.reject(error)
+        }
+      }
+      const trackRestart = (work: Promise<void>): Promise<void> => {
+        const tracked = work
+          .catch((error: unknown) => {
+            restartFailure = { error }
+            throw error
+          })
+          .finally(() => {
+            if (restartInFlight === tracked) restartInFlight = undefined
+          })
+        restartInFlight = tracked
+        return tracked
+      }
+      const startReplacement = (sequence: number): void => {
+        if (isCleanedUp() || sequence !== restartSequence) return
+        session = startSession(params, true)
+        sessionCleaned = false
+        retired = new Promise<void>((resolve) => {
+          retireSession = resolve
         })
       }
 
-      // Create deduplicated loadSubset wrapper for non-eager modes
-      // This prevents redundant snapshot requests when multiple concurrent
-      // live queries request overlapping or subset predicates
-      const loadSubsetDedupe = createLoadSubsetDedupe({
-        stream,
-        syncMode,
-        isBufferingInitialSync,
-        begin,
-        write,
-        commit,
-        collectionId,
-        // Pass the columnMapper's encode function to transform column names
-        // (e.g., camelCase to snake_case) when compiling SQL for subset queries
-        encodeColumnName: shapeOptions.columnMapper?.encode,
-        // Pass abort signal so requestSnapshot errors can be ignored during cleanup
-        signal: abortController.signal,
-      })
-
-      unsubscribeStream = stream.subscribe((messages: Array<Message<T>>) => {
-        // Track commit point type - up-to-date takes precedence as it also triggers progressive mode atomic swap
-        let commitPoint: `up-to-date` | `subset-end` | null = null
-
-        // Don't clear the buffer between batches - this preserves messages for awaitMatch
-        // to find even if multiple batches arrive before awaitMatch is called.
-        // The buffer is naturally limited by MAX_BATCH_MESSAGES (oldest messages are dropped).
-        // Reset batchCommitted since we're starting a new batch
-        batchCommitted.setState(() => false)
-
-        for (const message of messages) {
-          // Add message to current batch buffer (for race condition handling)
-          if (
-            isChangeMessage(message) ||
-            isMoveOutMessage(message) ||
-            isMoveInMessage(message)
-          ) {
-            currentBatchMessages.setState((currentBuffer) => {
-              const newBuffer = [...currentBuffer, message]
-              // Limit buffer size for safety
-              if (newBuffer.length > MAX_BATCH_MESSAGES) {
-                newBuffer.splice(0, newBuffer.length - MAX_BATCH_MESSAGES)
-              }
-              return newBuffer
-            })
-          }
-
-          // Check for txids in the message and add them to our store
-          // Skip during buffered initial sync in progressive mode (txids will be extracted during atomic swap)
-          // EXCEPTION: If a transaction is already started (e.g., from must-refetch), track txids
-          // to avoid losing them when messages are written to the existing transaction.
-          if (
-            hasTxids(message) &&
-            (!isBufferingInitialSync() || transactionStarted)
-          ) {
-            message.headers.txids?.forEach((txid) => newTxids.add(txid))
-          }
-
-          // Check pending matches against this message
-          // Note: matchFn will mark matches internally, we don't resolve here
-          const matchesToRemove: Array<string> = []
-          pendingMatches.state.forEach((match, matchId) => {
-            if (!match.matched) {
-              try {
-                match.matchFn(message)
-              } catch (err) {
-                // If matchFn throws, clean up and reject the promise
-                clearTimeout(match.timeoutId)
-                match.reject(
-                  err instanceof Error ? err : new Error(String(err)),
-                )
-                matchesToRemove.push(matchId)
-                debug(`matchFn error: %o`, err)
-              }
-            }
-          })
-
-          // Remove matches that errored
-          removePendingMatches(matchesToRemove)
-
-          if (isChangeMessage(message)) {
-            // Check if the message contains schema information
-            const schema = message.headers.schema
-            if (schema && typeof schema === `string`) {
-              // Store the schema for future use if it's a valid string
-              relationSchema.setState(() => schema)
-            }
-
-            // In buffered initial sync of progressive mode, buffer messages instead of writing
-            // EXCEPTION: If a transaction is already started (e.g., from must-refetch), write
-            // directly to it instead of buffering. This prevents orphan transactions.
-            if (isBufferingInitialSync() && !transactionStarted) {
-              bufferedMessages.push(message)
-            } else {
-              // Normal processing: write changes immediately
-              if (!transactionStarted) {
-                begin()
-                transactionStarted = true
-              }
-
-              processChangeMessage(message)
-            }
-          } else if (isSnapshotEndMessage(message)) {
-            // Track postgres snapshot metadata for resolving awaiting mutations
-            // Skip during buffered initial sync (will be extracted during atomic swap)
-            // EXCEPTION: If a transaction is already started (e.g., from must-refetch), track snapshots
-            // to avoid losing them when messages are written to the existing transaction.
-            if (!isBufferingInitialSync() || transactionStarted) {
-              newSnapshots.push(parseSnapshotMessage(message))
-            }
-          } else if (isUpToDateMessage(message)) {
-            // up-to-date takes precedence - also triggers progressive mode atomic swap
-            commitPoint = `up-to-date`
-          } else if (isSubsetEndMessage(message)) {
-            // subset-end triggers commit but not progressive mode atomic swap
-            if (commitPoint !== `up-to-date`) {
-              commitPoint = `subset-end`
-            }
-          } else if (isMoveOutMessage(message)) {
-            // Handle move-out event: buffer if buffering, otherwise process immediately
-            // EXCEPTION: If a transaction is already started (e.g., from must-refetch), process
-            // immediately to avoid orphan transactions.
-            if (isBufferingInitialSync() && !transactionStarted) {
-              bufferedMessages.push(message)
-            } else {
-              // Normal processing: process move-out immediately
-              transactionStarted = processMoveOutEvent(
-                message.headers.patterns,
-                begin,
-                write,
-                transactionStarted,
-              )
-            }
-          } else if (isMoveInMessage(message)) {
-            // Handle move-in event: re-activate conditions for matching rows.
-            // Buffer if buffering, otherwise process immediately.
-            if (isBufferingInitialSync() && !transactionStarted) {
-              bufferedMessages.push(message)
-            } else {
-              processMoveInEvent(message.headers.patterns)
-            }
-          } else if (isMustRefetchMessage(message)) {
-            debug(
-              `${collectionId ? `[${collectionId}] ` : ``}Received must-refetch message, starting transaction with truncate`,
-            )
-
-            commitResetResumeMetadataImmediately()
-
-            // Start a transaction and truncate the collection
-            if (!transactionStarted) {
-              begin()
-              transactionStarted = true
-            }
-
-            truncate()
-
-            // Clear tag tracking state
-            clearTagTrackingState()
-
-            // Clear synced keys tracking since we're starting fresh
-            syncedKeys.clear()
-
-            // Reset the loadSubset deduplication state since we're starting fresh
-            // This ensures that previously loaded predicates don't prevent refetching after truncate
-            loadSubsetDedupe?.reset()
-
-            // Reset flags so we continue accumulating changes until next up-to-date
-            commitPoint = null
-            hasReceivedUpToDate = false // Reset for progressive mode (isBufferingInitialSync will reflect this)
-            bufferedMessages.length = 0 // Clear buffered messages
-          }
-        }
-
-        if (commitPoint !== null) {
-          // PROGRESSIVE MODE: Atomic swap on first up-to-date (not subset-end)
-          // EXCEPTION: Skip atomic swap if a transaction is already started (e.g., from must-refetch).
-          // In that case, do a normal commit to properly close the existing transaction.
-          if (
-            isBufferingInitialSync() &&
-            commitPoint === `up-to-date` &&
-            !transactionStarted
-          ) {
-            debug(
-              `${collectionId ? `[${collectionId}] ` : ``}Progressive mode: Performing atomic swap with ${bufferedMessages.length} buffered messages`,
-            )
-
-            // Start atomic swap transaction
-            begin()
-
-            // Truncate to clear all snapshot data
-            truncate()
-
-            // Clear tag tracking state for atomic swap
-            clearTagTrackingState()
-
-            // Clear synced keys tracking for atomic swap
-            syncedKeys.clear()
-
-            // Apply all buffered change messages and extract txids/snapshots
-            for (const bufferedMsg of bufferedMessages) {
-              if (isChangeMessage(bufferedMsg)) {
-                processChangeMessage(bufferedMsg)
-
-                // Extract txids from buffered messages (will be committed to store after transaction)
-                if (hasTxids(bufferedMsg)) {
-                  bufferedMsg.headers.txids?.forEach((txid) =>
-                    newTxids.add(txid),
-                  )
-                }
-              } else if (isSnapshotEndMessage(bufferedMsg)) {
-                // Extract snapshots from buffered messages (will be committed to store after transaction)
-                newSnapshots.push(parseSnapshotMessage(bufferedMsg))
-              } else if (isMoveOutMessage(bufferedMsg)) {
-                // Process buffered move-out messages during atomic swap
-                processMoveOutEvent(
-                  bufferedMsg.headers.patterns,
-                  begin,
-                  write,
-                  transactionStarted,
-                )
-              } else if (isMoveInMessage(bufferedMsg)) {
-                // Process buffered move-in messages during atomic swap
-                processMoveInEvent(bufferedMsg.headers.patterns)
-              }
-            }
-
-            // Commit the atomic swap
-            stageResumeMetadata()
-            commit()
-
-            // Exit buffering phase by marking that we've received up-to-date
-            // isBufferingInitialSync() will now return false
-            bufferedMessages.length = 0
-
-            debug(
-              `${collectionId ? `[${collectionId}] ` : ``}Progressive mode: Atomic swap complete, now in normal sync mode`,
-            )
-          } else {
-            // Normal mode or on-demand: commit transaction if one was started
-            // Both up-to-date and subset-end trigger a commit
-            if (transactionStarted) {
-              stageResumeMetadata()
-              commit()
-              transactionStarted = false
-            } else if (commitPoint === `up-to-date` && metadata) {
-              begin()
-              stageResumeMetadata()
-              commit()
-            }
-          }
-          wrappedMarkReady(isBufferingInitialSync())
-
-          // Track that we've received the first up-to-date for progressive mode
-          if (commitPoint === `up-to-date`) {
-            hasReceivedUpToDate = true
-          }
-
-          // Always commit txids when we receive up-to-date, regardless of transaction state
-          seenTxids.setState((currentTxids) => {
-            const clonedSeen = new Set<Txid>(currentTxids)
-            if (newTxids.size > 0) {
-              debug(
-                `${collectionId ? `[${collectionId}] ` : ``}new txids synced from pg %O`,
-                Array.from(newTxids),
-              )
-            }
-            newTxids.forEach((txid) => clonedSeen.add(txid))
-            newTxids.clear()
-            return clonedSeen
-          })
-
-          // Always commit snapshots when we receive up-to-date, regardless of transaction state
-          seenSnapshots.setState((currentSnapshots) => {
-            const seen = [...currentSnapshots, ...newSnapshots]
-            newSnapshots.forEach((snapshot) =>
-              debug(
-                `${collectionId ? `[${collectionId}] ` : ``}new snapshot synced from pg %o`,
-                snapshot,
-              ),
-            )
-            newSnapshots.length = 0
-            return seen
-          })
-
-          // Resolve all matched pending matches on up-to-date or subset-end
-          // Set batchCommitted BEFORE resolving to avoid timing window where late awaitMatch
-          // calls could register as "matched" after resolver pass already ran
-          batchCommitted.setState(() => true)
-
-          resolveMatchedPendingMatches()
-        }
-      })
-
-      // Return the deduplicated loadSubset if available (on-demand or progressive mode)
-      // The loadSubset method is auto-bound, so it can be safely returned directly
       return {
-        loadSubset: loadSubsetDedupe?.loadSubset,
-        cleanup: () => {
-          // Unsubscribe from the stream
-          unsubscribeStream()
-          // Abort the abort controller to stop the stream
-          abortController.abort()
-          // Reset deduplication tracking so collection can load fresh data if restarted
-          loadSubsetDedupe?.reset()
+        loadSubset: async (demand: LoadSubsetOptions) => {
+          while (!isCleanedUp()) {
+            if (restartFailure) throw restartFailure.error
+            if (demand.signal?.aborted) {
+              throw (
+                demand.signal.reason ?? new LoadSubsetOperationAbortedError()
+              )
+            }
+            const current = session
+            const currentRetired = retired
+            const result = current.loadSubset?.(demand) ?? true
+            const outcome = await Promise.race([
+              Promise.resolve(result).then(() => `settled` as const),
+              currentRetired.then(() => `retired` as const),
+            ])
+            if (outcome === `settled`) return
+            if (restartInFlight) {
+              await waitForDemandOrAbort(restartInFlight, demand.signal)
+            }
+          }
+          if (restartFailure) throw restartFailure.error
+        },
+        restartAfterScopedRecovery: (cacheRotated) => {
+          if (isCleanedUp()) return Promise.resolve()
+          if (restartFailure) return Promise.reject(restartFailure.error)
+          const sequence = ++restartSequence
+          retireSession()
+          // Every rotation retires the session currently subscribed to the
+          // SDK, including a replacement started by an earlier rotation.
+          const oldSessionCleanup = cleanupCurrentSession()
+          if (restartInFlight) {
+            const previousRestart = restartInFlight
+            return trackRestart(
+              (async () => {
+                await Promise.all([previousRestart, oldSessionCleanup])
+                await cacheRotated
+                startReplacement(sequence)
+              })(),
+            )
+          }
+          return trackRestart(
+            (async () => {
+              await oldSessionCleanup
+              await cacheRotated
+              startReplacement(sequence)
+            })(),
+          )
+        },
+        cleanup: async () => {
+          cleanedUp = true
+          retireSession()
+          try {
+            await restartInFlight
+          } catch (error) {
+            // Persistence rejects a held rotation when this cleanup replaces
+            // its lifecycle. That cancellation belongs to teardown.
+            if (!(error instanceof SyncTransactionAbortedError)) throw error
+          }
+          await cleanupCurrentSession()
         },
       }
     },
-    // Expose the getSyncMetadata function
-    getSyncMetadata,
   }
 }

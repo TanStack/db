@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'vitest'
 import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { compileQuery } from '../../../src/query/compiler/index.js'
+import { gt } from '../../../src/query/builder/functions.js'
+import { materializeCompilation } from '../../../src/query/live/materialized-pipeline.js'
 import { CollectionRef, Func, PropRef, Value } from '../../../src/query/ir.js'
 import type { QueryIR } from '../../../src/query/ir.js'
 import type { CollectionImpl } from '../../../src/collection/index.js'
@@ -30,6 +32,34 @@ const sampleUsers: Array<User> = [
 
 describe(`Query2 Compiler`, () => {
   describe(`Basic Compilation`, () => {
+    test(`queries without includes keep their compiled pipeline`, () => {
+      const usersCollection = { id: `users` } as CollectionImpl
+      const query: QueryIR = {
+        from: new CollectionRef(usersCollection, `users`),
+      }
+      const graph = new D2()
+      const input = graph.newInput<[number, User]>()
+      const compilation = compileQuery(
+        query,
+        { users: input },
+        { users: usersCollection },
+        {},
+        {},
+        new Set(),
+        {},
+        () => {},
+      )
+
+      const materialized = materializeCompilation(
+        compilation,
+        (user: User) => user.id,
+      )
+
+      expect(materialized.pipeline).toBe(compilation.pipeline)
+      // Undefined facades mark a pass-through pipeline with nothing to resolve.
+      expect(materialized.facades).toBeUndefined()
+    })
+
     test(`compiles a simple FROM query`, () => {
       // Create a mock collection
       const usersCollection = {
@@ -75,8 +105,12 @@ describe(`Query2 Compiler`, () => {
       const collection = messages[0]!
       expect(collection.getInner()).toHaveLength(4)
 
-      // Check the structure of the results - should be the raw user objects in tuple format
-      const results = collection.getInner().map(([data]) => data)
+      // Check the row and ordering slots; later slots carry compiler context.
+      const results = collection
+        .getInner()
+        .map(
+          ([[key, [row, orderByIndex]]]) => [key, [row, orderByIndex]] as const,
+        )
       expect(results).toContainEqual([1, [sampleUsers[0], undefined]])
       expect(results).toContainEqual([2, [sampleUsers[1], undefined]])
       expect(results).toContainEqual([3, [sampleUsers[2], undefined]])
@@ -125,8 +159,12 @@ describe(`Query2 Compiler`, () => {
 
       graph.run()
 
-      // Check the structure of the results
-      const results = messages[0]!.getInner().map(([data]) => data)
+      // Check the row and ordering slots; later slots carry compiler context.
+      const results = messages[0]!
+        .getInner()
+        .map(
+          ([[key, [row, orderByIndex]]]) => [key, [row, orderByIndex]] as const,
+        )
 
       expect(results).toContainEqual([
         1,
@@ -160,6 +198,69 @@ describe(`Query2 Compiler`, () => {
       })
     })
 
+    test(`implicit joined results expose their lexical aliases`, () => {
+      type Post = { id: number; userId: number; title: string }
+      const usersCollection = {
+        id: `users`,
+        config: { autoIndex: `off` },
+        indexes: new Map(),
+        size: 0,
+      } as CollectionImpl
+      const postsCollection = {
+        id: `posts`,
+        config: { autoIndex: `off` },
+        indexes: new Map(),
+        size: 0,
+      } as CollectionImpl
+
+      const resultKeys = (userAlias: string, postAlias: string) => {
+        const graph = new D2()
+        const usersInput = graph.newInput<[number, User]>()
+        const postsInput = graph.newInput<[number, Post]>()
+        const query: QueryIR = {
+          from: new CollectionRef(usersCollection, userAlias),
+          join: [
+            {
+              type: `inner`,
+              from: new CollectionRef(postsCollection, postAlias),
+              on: new Func('eq', [
+                new PropRef([userAlias, `id`]),
+                new PropRef([postAlias, `userId`]),
+              ]),
+            },
+          ],
+        }
+        const { pipeline } = compileQuery(
+          query,
+          { [userAlias]: usersInput, [postAlias]: postsInput },
+          { users: usersCollection, posts: postsCollection },
+          {},
+          {},
+          new Set(),
+          {},
+          () => {},
+        )
+        const messages: Array<MultiSet<any>> = []
+        pipeline.pipe(output((message) => messages.push(message)))
+        graph.finalize()
+
+        usersInput.sendData(new MultiSet([[[1, sampleUsers[0]!], 1]]))
+        postsInput.sendData(
+          new MultiSet([[[10, { id: 10, userId: 1, title: `Hello` }], 1]]),
+        )
+        graph.run()
+
+        const result = messages
+          .flatMap((message) => message.getInner())
+          .map(([data]) => data[1][0])
+          .find((row) => row !== undefined)
+        return Object.keys(result).sort()
+      }
+
+      expect(resultKeys(`user`, `post`)).toEqual([`post`, `user`])
+      expect(resultKeys(`account`, `article`)).toEqual([`account`, `article`])
+    })
+
     test(`compiles a query with WHERE clause`, () => {
       const usersCollection = {
         id: `users`,
@@ -172,7 +273,7 @@ describe(`Query2 Compiler`, () => {
           name: new PropRef([`users`, `name`]),
           age: new PropRef([`users`, `age`]),
         },
-        where: [new Func(`gt`, [new PropRef([`users`, `age`]), new Value(20)])],
+        where: [gt(new PropRef([`users`, `age`]), new Value(20))],
       }
 
       const graph = new D2()
@@ -235,7 +336,7 @@ describe(`Query2 Compiler`, () => {
         },
         where: [
           new Func(`and`, [
-            new Func(`gt`, [new PropRef([`users`, `age`]), new Value(20)]),
+            gt(new PropRef([`users`, `age`]), new Value(20)),
             new Func(`eq`, [new PropRef([`users`, `active`]), new Value(true)]),
           ]),
         ],

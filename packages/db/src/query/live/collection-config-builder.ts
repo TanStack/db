@@ -1,34 +1,56 @@
-import { D2, output, serializeValue } from '@tanstack/db-ivm'
-import { INCLUDES_ROUTING, compileQuery } from '../compiler/index.js'
-import { createCollection } from '../../collection/index.js'
+import { D2, normalizeWindowCount, output } from '@tanstack/db-ivm'
+import { compileCollectionQuery } from '../compiler/index.js'
 import {
+  LoadSubsetOperationAbortedError,
   MissingAliasInputsError,
+  SetWindowFindOneLimitError,
+  SetWindowReentrancyError,
   SetWindowRequiresOrderByError,
 } from '../../errors.js'
-import { transactionScopedScheduler } from '../../scheduler.js'
+import {
+  getActivePublicationContext,
+  withPublicationContext,
+} from '../../scheduler.js'
 import { getActiveTransaction } from '../../transactions.js'
+import { createDeferred } from '../../deferred.js'
+import { deepEquals } from '../../utils.js'
+import { runAllCallbacks } from '../../utils/callbacks.js'
+import { normalizeError } from '../../utils/error.js'
+import { createSourceRecord } from '../../utils/source-record.js'
+import { codedMessage, devBuild } from '../../error-message.js'
+import { collectSourceRefs } from '../ir.js'
+import { findProblems } from '../../collection/health-tree.js'
+import { isFailedStatus } from '../../live-query-primitives.js'
+import { reducePublicKeys } from './public-key-reduction.js'
 import { CollectionSubscriber } from './collection-subscriber.js'
-import { getCollectionBuilder } from './collection-registry.js'
+import { getBuilderFromConfig } from './collection-registry.js'
 import { LIVE_QUERY_INTERNAL } from './internal.js'
+import { scheduleQueryGraphRun } from './graph-scheduler.js'
+import { hasPendingJoinedWork as hasPendingJoinedSourceWork } from './on-demand-runtime.js'
 import {
   buildQueryFromConfig,
-  extractCollectionAliases,
   extractCollectionFromSource,
+  extractCollectionSources,
   extractCollectionsFromQuery,
+  sourcePermitsInitialReadiness,
 } from './utils.js'
 import type { LiveQueryInternalUtils } from './internal.js'
+import type { IncludesRuntime } from './includes-runtime.js'
+import type { BucketFacadeAdapter } from './bucket-facade-adapter.js'
 import type {
-  IncludesCompilationResult,
-  WindowOptions,
-} from '../compiler/index.js'
+  ValueResolver,
+  materializeCompilation,
+} from './materialized-pipeline.js'
+import type { WindowOptions } from '../compiler/index.js'
 import type { SchedulerContextId } from '../../scheduler.js'
 import type { CollectionSubscription } from '../../collection/subscription.js'
 import type { RootStreamBuilder } from '@tanstack/db-ivm'
 import type { OrderByOptimizationInfo } from '../compiler/order-by.js'
 import type { Collection } from '../../collection/index.js'
+import type { HealthSource } from '../../collection/health-tree.js'
 import type {
-  ChangeMessage,
   CollectionConfigSingleRowOption,
+  CollectionDependent,
   KeyedStream,
   ResultStream,
   StringCollationConfig,
@@ -36,13 +58,9 @@ import type {
   UtilsRecord,
 } from '../../types.js'
 import type { Context, GetResult } from '../builder/types.js'
-import type {
-  BasicExpression,
-  IncludesMaterialization,
-  PropRef,
-  QueryIR,
-} from '../ir.js'
+import type { BasicExpression, QueryIR } from '../ir.js'
 import type { LazyCollectionCallbacks } from '../compiler/joins.js'
+import type { Deferred } from '../../deferred.js'
 import type {
   Changes,
   FullSyncState,
@@ -51,12 +69,44 @@ import type {
 } from './types.js'
 import type { AllCollectionEvents } from '../../collection/events.js'
 
+/** Preserve findOne's structural errors without duplicating numeric policy. */
+function requireFixedWindowCount(
+  value: number | null | undefined,
+  expected: number,
+  nullValue: number,
+  Rejection: new () => Error,
+): void {
+  try {
+    if (
+      value === undefined ||
+      (normalizeWindowCount(value) ?? nullValue) === expected
+    )
+      return
+  } catch {
+    // Numeric rejection uses the query-shape error below.
+  }
+  throw new Rejection()
+}
+
 export type LiveQueryCollectionUtils = UtilsRecord & {
-  getRunCount: () => number
+  /** Most recent subset-load failure observed by this live query. */
+  readonly lastSubsetError: unknown | undefined
   /**
-   * Sets the offset and limit of an ordered query.
-   * Is a no-op if the query is not ordered.
+   * Sets the offset and limit of the query's window, its ordered view. A
+   * windowed query has an `orderBy`. A `findOne` keeps its compiled limit (1,
+   * or 0 for `.limit(0).findOne()`); an ordered `findOne` has a movable window,
+   * and an unordered one is a fixed one-row result that accepts only its
+   * compiled limit at offset 0.
    *
+   * Omitted fields inherit the requested window. SQL NULL resets offset to zero
+   * or limit to unlimited. Numeric values use PostgreSQL bigint conversion.
+   * Existing query-shape and reentrancy guards retain their error precedence.
+   *
+   * @throws `SetWindowRequiresOrderByError` if the query is neither windowed
+   * nor a `findOne`, or an unordered `findOne` would move its offset.
+   * @throws `SetWindowFindOneLimitError` if a `findOne` would change its limit.
+   * @throws `SetWindowReentrancyError` during synchronous graph or source work.
+   * @throws RangeError if numeric conversion rejects either bound and the structural guards pass.
    * @returns `true` if no subset loading was triggered, or `Promise<void>` that resolves when the subset has been loaded
    */
   setWindow: (options: WindowOptions) => true | Promise<void>
@@ -66,11 +116,6 @@ export type LiveQueryCollectionUtils = UtilsRecord & {
    * @returns The current window settings, or `undefined` if the query is not windowed
    */
   getWindow: () => { offset: number; limit: number } | undefined
-  [LIVE_QUERY_INTERNAL]: LiveQueryInternalUtils
-}
-
-type PendingGraphRun = {
-  loadCallbacks: Set<() => boolean>
 }
 
 // Global counter for auto-generated collection IDs
@@ -80,6 +125,21 @@ type SyncMethods<TResult extends object> = Parameters<
   SyncConfig<TResult>[`sync`]
 >[0]
 
+// One compiled base pipeline. Cells stay independently optional while
+// compiling; cleanup empties this same array instead of replacing it.
+type BasePipelineCache = Partial<CompiledBasePipeline>
+
+/** After maybeCompileBasePipeline, the graph, inputs and pipeline exist. */
+type CompiledBasePipeline = [
+  graph: D2,
+  inputs: Record<string, RootStreamBuilder<unknown>>,
+  pipeline: ResultStream,
+  sourceWhereClauses?: Map<string, BasicExpression<boolean>>,
+  resolve?: ValueResolver,
+  facades?: ReturnType<typeof materializeCompilation>[`facades`],
+  includesRuntime?: IncludesRuntime,
+]
+
 export class CollectionConfigBuilder<
   TContext extends Context,
   TResult extends object = GetResult<TContext>,
@@ -87,9 +147,9 @@ export class CollectionConfigBuilder<
   private readonly id: string
   readonly query: QueryIR
   private readonly collections: Record<string, Collection<any, any, any>>
-  private readonly collectionByAlias: Record<string, Collection<any, any, any>>
-  // Populated during compilation with all aliases (including subquery inner aliases)
-  private compiledAliasToCollectionId: Record<string, string> = {}
+  private readonly collectionSources: ReturnType<
+    typeof extractCollectionSources
+  >
 
   // WeakMap to store the keys of the results
   // so that we can retrieve them in the getKey function
@@ -99,67 +159,141 @@ export class CollectionConfigBuilder<
   private readonly orderByIndices = new WeakMap<object, string>()
 
   private readonly compare?: (val1: TResult, val2: TResult) => number
-  private readonly compareOptions?: StringCollationConfig
+  private readonly compareOptions: StringCollationConfig
+  readonly queryCompareOptions: StringCollationConfig
 
   private isGraphRunning = false
-  private runCount = 0
+  private graphInputRevision = 0
 
-  // Current sync session state (set when sync starts, cleared when it stops)
+  // Current sync run state (set when sync starts, cleared when it stops)
   // Public for testing purposes (CollectionConfigBuilder is internal, not public API)
   public currentSyncConfig:
-    | Parameters<SyncConfig<TResult>[`sync`]>[0]
-    | undefined
+    Parameters<SyncConfig<TResult>[`sync`]>[0] | undefined
   public currentSyncState: FullSyncState | undefined
 
   // Error state tracking
-  private isInErrorState = false
+  private fatalQueryError = false
+  private lastSubsetError: unknown | undefined
+  // The query's own reload: its new run publishes nothing until its graph
+  // result is complete (law 9), then commits that result as the snapshot
+  // that replaces the kept rows and completes the reload.
+  private reloadSnapshotPending = false
 
   // Reference to the live query collection for error state transitions
   public liveQueryCollection?: Collection<TResult, any, any>
+  private dependentEntry: CollectionDependent | undefined
+
+  /**
+   * Reload each source with an error anywhere in its tree, then this query if
+   * its own node shows an error. A nested live query passes the reload down the
+   * same way. A source's reload keeps this query's status until it commits.
+   * A query that is not running starts once its sources reloaded, as any
+   * Collection's reload starts one; `query` is the live-query Collection,
+   * which a query that never started has not given this builder yet.
+   */
+  async reload(
+    query: Collection<any, any, any> | undefined = this.liveQueryCollection,
+  ): Promise<void> {
+    // A crashed query rejects without touching its sources.
+    if (query?.status === `crashed`) return query._sync.reload()
+    const failed = this.collectionSources
+      .map(({ collection }) => collection)
+      .filter(
+        (collection, index, all) =>
+          all.indexOf(collection) === index &&
+          findProblems(collection.health).some((node) => node.error !== null),
+      )
+    // Only a query that was not running starts: a cleanup that ends it during
+    // the reload cancels the reload, as the app ended it.
+    const ended = query?.status === `idle` || query?.status === `cleaned-up`
+    await Promise.all(failed.map((collection) => collection.reload()))
+    // Its preload is what lets a live query start its sources.
+    if (ended) return query.preload()
+    // The query reloads itself after its sources when its own node shows an
+    // error (a failed first load or a request error); a reload of it already
+    // in flight settles with that run.
+    if (query?._lifecycle.problems.error || query?._lifecycle.reloading)
+      await query._sync.reload()
+  }
+
+  /** This live query as its sources' `subscribers` list it. */
+  dependent(): CollectionDependent | undefined {
+    const collection = this.liveQueryCollection
+    if (!collection) return undefined
+    return (this.dependentEntry ??= {
+      kind: `live-query`,
+      collection,
+      get active() {
+        return collection.subscribers.length > 0
+      },
+      end: () => collection.cleanup({ dependents: true }),
+    })
+  }
+
+  /**
+   * Whether this live-query Collection had a subscriber or a preload in its
+   * current sync run. Until then it reads its source Collections without
+   * starting provider work.
+   */
+  hasSubscriberOrPreload(): boolean {
+    // A builder driven without its Collection, as its own tests do, has no
+    // subscriber state to defer on.
+    return this.liveQueryCollection?._hasSubscriberOrPreload() ?? true
+  }
 
   private windowFn: ((options: WindowOptions) => void) | undefined
-  private currentWindow: WindowOptions | undefined
+  private readonly initialWindow:
+    { offset: number; limit: number | null } | undefined
+  private currentWindow: { offset: number; limit: number | null } | undefined
+  private settledWindow: { offset: number; limit: number | null } | undefined
+  private activeWindowOperation:
+    { generation: number; error?: Error } | undefined
 
   private maybeRunGraphFn: (() => void) | undefined
-
-  private readonly aliasDependencies: Record<
-    string,
-    Array<CollectionConfigBuilder<any, any>>
-  > = {}
-
+  private loadMoreFn: (() => void) | undefined
   private readonly builderDependencies = new Set<
     CollectionConfigBuilder<any, any>
   >()
 
-  // Pending graph runs per scheduler context (e.g., per transaction)
-  // The builder manages its own state; the scheduler just orchestrates execution order
-  // Only stores callbacks - if sync ends, pending jobs gracefully no-op
-  private readonly pendingGraphRuns = new Map<
-    SchedulerContextId,
-    PendingGraphRun
-  >()
+  private basePipeline: BasePipelineCache = []
 
-  // Unsubscribe function for scheduler's onClear listener
-  // Registered when sync starts, unregistered when sync stops
-  // Prevents memory leaks by releasing the scheduler's reference to this builder
-  private unsubscribeFromSchedulerClears?: () => void
+  get sourceWhereClausesCache():
+    Map<string, BasicExpression<boolean>> | undefined {
+    return this.basePipeline[3]
+  }
+  private readonly includeSourceIds = new Set<string>()
 
-  private graphCache: D2 | undefined
-  private inputsCache: Record<string, RootStreamBuilder<unknown>> | undefined
-  private pipelineCache: ResultStream | undefined
-  public sourceWhereClausesCache:
-    | Map<string, BasicExpression<boolean>>
-    | undefined
-  private includesCache: Array<IncludesCompilationResult> | undefined
-
-  // Map of source alias to subscription
-  readonly subscriptions: Record<string, CollectionSubscription> = {}
-  // Map of source aliases to functions that load keys for that lazy source
-  lazySourcesCallbacks: Record<string, LazyCollectionCallbacks> = {}
-  // Set of source aliases that are lazy (don't load initial state)
+  // Map of opaque source ID to subscription
+  readonly subscriptions = createSourceRecord<CollectionSubscription>()
+  // Map of opaque source ID to demand callbacks for that lazy source
+  lazySourcesCallbacks = createSourceRecord<LazyCollectionCallbacks>()
+  // Set of opaque source IDs that are lazy (don't load initial state)
   readonly lazySources = new Set<string>()
-  // Set of collection IDs that include an optimizable ORDER BY clause
-  optimizableOrderByCollections: Record<string, OrderByOptimizationInfo> = {}
+  private readonly activeDemands = new Map<
+    string,
+    {
+      generation: number
+      settled: boolean
+      participant?: Deferred<void>
+    }
+  >()
+  private demandGeneration = 0
+  private readonly pendingOrderedLoads = new Set<Promise<unknown>>()
+  private orderedLoadFailed = false
+  // Source replay cannot settle a failed imperative window operation.
+  private windowFailed = false
+  private syncRunGeneration = 0
+  private windowOperationGeneration = 0
+  // Counts setWindow calls, deferred or not. A separate count from window
+  // operations, so a deferred call does not drop the settlement of a move
+  // that already applied.
+  private windowRequestGeneration = 0
+  // The newest call's settlement. An older call that a newer one superseded
+  // resolves only once it settles, so an awaited call reflects the window
+  // that won. A superseded call that fails still rejects with its own error.
+  private latestWindowRequest: Promise<void> | undefined
+  // Map of lexical source IDs to optimizable ORDER BY state
+  optimizableOrderByCollections = createSourceRecord<OrderByOptimizationInfo>()
 
   constructor(
     private readonly config: LiveQueryCollectionConfig<TContext, TResult>,
@@ -171,34 +305,42 @@ export class CollectionConfigBuilder<
       query: config.query,
       requireObjectResult: true,
     })
+    // Authored BaseQueryBuilder instances can carry raw IR counts. Reporting
+    // and later partial moves use the same converted window as compilation.
+    const limit = normalizeWindowCount(this.query.limit) ?? null
+    this.initialWindow =
+      this.query.orderBy?.length || this.query.singleResult
+        ? {
+            offset: normalizeWindowCount(this.query.offset) ?? 0,
+            limit: this.query.singleResult ? Math.min(limit ?? 1, 1) : limit,
+          }
+        : undefined
+    this.settledWindow = this.initialWindow
     this.collections = extractCollectionsFromQuery(this.query)
-    const collectionAliasesById = extractCollectionAliases(this.query)
-
-    // Build a reverse lookup map from alias to collection instance.
-    // This enables self-join support where the same collection can be referenced
-    // multiple times with different aliases (e.g., { employee: col, manager: col })
-    this.collectionByAlias = {}
-    for (const [collectionId, aliases] of collectionAliasesById.entries()) {
-      const collection = this.collections[collectionId]
-      if (!collection) continue
-      for (const alias of aliases) {
-        this.collectionByAlias[alias] = collection
-      }
-    }
+    this.collectionSources = extractCollectionSources(this.query)
+    collectSourceRefs(this.query, this.includeSourceIds)
 
     // Create compare function for ordering if the query has orderBy
     if (this.query.orderBy && this.query.orderBy.length > 0) {
       this.compare = createOrderByComparator<TResult>(this.orderByIndices)
     }
 
-    // Use explicitly provided compareOptions if available, otherwise inherit from FROM collection
+    // Query ordering inherits from the leading source. The live-query Collection
+    // may independently override the collation it exposes to downstream queries.
+    this.queryCompareOptions = extractCollectionFromSource(
+      this.query,
+    ).compareOptions
     this.compareOptions =
-      this.config.defaultStringCollation ??
-      extractCollectionFromSource(this.query).compareOptions
+      this.config.defaultStringCollation ?? this.queryCompareOptions
 
     // Compile the base pipeline once initially
     // This is done to ensure that any errors are thrown immediately and synchronously
     this.compileBasePipeline()
+  }
+
+  /** Direct lexical source Collections, including joins, unions, and includes. */
+  getSourceCollections(): ReadonlyArray<Collection<any, any, any>> {
+    return this.collectionSources.map(({ collection }) => collection)
   }
 
   /**
@@ -215,6 +357,18 @@ export class CollectionConfigBuilder<
       if (this.hasJoins(query.from.query)) {
         return true
       }
+    } else if (query.from.type === `unionFrom`) {
+      for (const source of query.from.sources) {
+        if (source.type === `queryRef` && this.hasJoins(source.query)) {
+          return true
+        }
+      }
+    } else if (query.from.type === `unionAll`) {
+      for (const branch of query.from.queries) {
+        if (this.hasJoins(branch)) {
+          return true
+        }
+      }
     }
 
     return false
@@ -223,6 +377,7 @@ export class CollectionConfigBuilder<
   getConfig(): CollectionConfigSingleRowOption<TResult> & {
     utils: LiveQueryCollectionUtils
   } {
+    const builder = this
     return {
       id: this.id,
       getKey:
@@ -232,7 +387,9 @@ export class CollectionConfigBuilder<
       sync: this.getSyncConfig(),
       compare: this.compare,
       defaultStringCollation: this.compareOptions,
-      gcTime: this.config.gcTime || 5000, // 5 seconds by default for live queries
+      gcTime: this.config.gcTime ?? 5000, // 5 seconds by default for live queries
+      autoIndex: this.config.autoIndex,
+      defaultIndexType: this.config.defaultIndexType,
       schema: this.config.schema,
       onInsert: this.config.onInsert,
       onUpdate: this.config.onUpdate,
@@ -240,143 +397,567 @@ export class CollectionConfigBuilder<
       startSync: this.config.startSync,
       singleResult: this.query.singleResult,
       utils: {
-        getRunCount: this.getRunCount.bind(this),
+        get lastSubsetError() {
+          return builder.lastSubsetError
+        },
         setWindow: this.setWindow.bind(this),
         getWindow: this.getWindow.bind(this),
-        [LIVE_QUERY_INTERNAL]: {
-          getBuilder: () => this,
-          hasCustomGetKey: !!this.config.getKey,
-          hasJoins: this.hasJoins(this.query),
-          hasDistinct: !!this.query.distinct,
-        },
       },
     }
   }
 
   setWindow(options: WindowOptions): true | Promise<void> {
-    if (!this.windowFn) {
+    const windowFn = this.windowFn
+    if (!windowFn) {
       throw new SetWindowRequiresOrderByError()
     }
-
-    this.currentWindow = options
-    this.windowFn(options)
-    this.maybeRunGraphFn?.()
-
-    // Check if loading a subset was triggered
-    if (this.liveQueryCollection?.isLoadingSubset) {
-      // Loading was triggered, return a promise that resolves when it completes
-      return new Promise<void>((resolve) => {
-        const unsubscribe = this.liveQueryCollection!.on(
-          `loadingSubset:change`,
-          (event) => {
-            if (!event.isLoadingSubset) {
-              unsubscribe()
-              resolve()
-            }
-          },
+    // A findOne keeps its compiled limit, and only an ordered one moves.
+    if (this.query.singleResult) {
+      if (!this.query.orderBy?.length)
+        requireFixedWindowCount(
+          options.offset,
+          0,
+          0,
+          SetWindowRequiresOrderByError,
         )
-      })
+      requireFixedWindowCount(
+        options.limit,
+        this.initialWindow!.limit!,
+        Infinity,
+        SetWindowFindOneLimitError,
+      )
+    }
+    if (
+      this.activeWindowOperation ||
+      this.isGraphRunning ||
+      Object.values(this.optimizableOrderByCollections).some((info) =>
+        info.isRequesting?.(),
+      )
+    ) {
+      throw new SetWindowReentrancyError()
     }
 
-    // No loading was triggered
-    return true
+    // Keep caller-owned objects out of the long-lived query state. A caller may
+    // reuse and mutate its options object after this operation settles.
+    // An admitted window belongs to this query. Its settled baseline is
+    // initialized with the compiled window and restored across cleanup.
+    const baseWindow = this.currentWindow ?? this.settledWindow!
+    const { offset = baseWindow.offset, limit = baseWindow.limit } = options
+    const requestedWindow = {
+      offset: normalizeWindowCount(offset) ?? 0,
+      limit: normalizeWindowCount(limit) ?? null,
+    }
+    const request = ++this.windowRequestGeneration
+    const sourceRecovery = this.pendingSourceRecovery()
+    if (
+      sourceRecovery ||
+      (this.currentSyncState &&
+        (getActivePublicationContext() !== undefined ||
+          getActiveTransaction() !== undefined))
+    ) {
+      const syncRunGeneration = this.syncRunGeneration
+      const syncRuns = this.syncRuns()
+      // Retain accepted bounds so another partial call inherits this request.
+      // getWindow still reports the last settled window.
+      this.currentWindow = requestedWindow
+      const resume = async (): Promise<void> => {
+        try {
+          // Awaiting an absent replay lets the enclosing synchronous publication
+          // or transaction drain before the operation tracks its graph work.
+          let recovery = sourceRecovery
+          do {
+            try {
+              await recovery
+            } catch (error) {
+              // A discarded replay did not fail. Keep the original source-run
+              // identity across replacement replays when judging its AbortError.
+              if (
+                !(error instanceof LoadSubsetOperationAbortedError) ||
+                syncRuns !== this.syncRuns()
+              )
+                throw error
+            }
+            if (syncRunGeneration !== this.syncRunGeneration)
+              throw new LoadSubsetOperationAbortedError()
+            recovery = this.pendingSourceRecovery()
+          } while (recovery)
+          // A newer call wins, even if this deferred one resumes after it.
+          if (request !== this.windowRequestGeneration) {
+            await this.latestWindowRequest
+            return
+          }
+          const settlement = this.setWindow(requestedWindow)
+          // Older operations follow this entire deferred request, including
+          // the ordinary operation that now applies it.
+          this.latestWindowRequest = deferred
+          await settlement
+        } catch (error) {
+          if (
+            syncRunGeneration === this.syncRunGeneration &&
+            request === this.windowRequestGeneration
+          )
+            this.currentWindow = this.settledWindow
+          throw error
+        }
+      }
+      const deferred = resume()
+      return (this.latestWindowRequest = deferred)
+    }
+    if (this.hasFailedSourceRecovery()) {
+      this.currentWindow = this.settledWindow
+      // A failed replacement reaches the builder only through
+      // recordSubsetError, which lastSubsetError keeps for this sync run. A
+      // sync restart discards its subscriptions and clears that error.
+      return (this.latestWindowRequest = Promise.reject(this.lastSubsetError!))
+    }
+    const windowOperationGeneration = ++this.windowOperationGeneration
+    const loadOperation =
+      this.liveQueryCollection?._sync.beginLoadSubsetOperation()
+    // Earlier ordered work can still withhold this window's publication.
+    for (const pending of this.pendingOrderedLoads) {
+      this.trackSubsetLoadOperationPromise(pending)
+    }
+    for (const info of Object.values(this.optimizableOrderByCollections)) {
+      for (const sourceId of info.joinedFilterSourceIds ?? []) {
+        for (const plan of this.lazySourcesCallbacks[sourceId]?.plans ?? []) {
+          const participant = this.activeDemands.get(plan.id)?.participant
+          if (participant?.isPending()) {
+            this.trackSubsetLoadOperationPromise(participant.promise)
+          }
+        }
+      }
+    }
+    const operation: {
+      generation: number
+      error?: Error
+    } = { generation: windowOperationGeneration }
+    this.activeWindowOperation = operation
+    this.windowFailed = false
+    this.orderedLoadFailed = false
+    try {
+      // The window and all source work it causes form one synchronous
+      // publication. This makes operation tracking see requests scheduled by
+      // the graph rather than declaring the window settled too early.
+      this.currentWindow = requestedWindow
+      withPublicationContext(() => {
+        windowFn(requestedWindow)
+        this.maybeRunGraphFn?.()
+      })
+      if (operation.error) throw operation.error
+    } catch (error) {
+      if (windowOperationGeneration === this.windowOperationGeneration) {
+        this.windowFailed = true
+        this.currentWindow = this.settledWindow
+        // Older windows follow this verdict even though this call throws.
+        this.latestWindowRequest = Promise.reject(error)
+        void this.latestWindowRequest.catch(() => undefined)
+      }
+      loadOperation!.cancel()
+      throw error
+    } finally {
+      this.activeWindowOperation = undefined
+    }
+
+    const settlement = loadOperation?.wait() ?? true
+    if (settlement === true) {
+      this.settledWindow = requestedWindow
+      this.latestWindowRequest = undefined
+      return true
+    }
+    return (this.latestWindowRequest = settlement.then(
+      () => {
+        if (windowOperationGeneration === this.windowOperationGeneration) {
+          this.settledWindow = requestedWindow
+        }
+        return request === this.windowRequestGeneration
+          ? undefined
+          : this.latestWindowRequest
+      },
+      (error) => {
+        if (windowOperationGeneration === this.windowOperationGeneration) {
+          this.windowFailed = true
+          if (request === this.windowRequestGeneration)
+            this.currentWindow = this.settledWindow
+        }
+        throw error
+      },
+    ))
   }
 
   getWindow(): { offset: number; limit: number } | undefined {
-    // Only return window if this is a windowed query (has orderBy and windowFn)
-    if (!this.windowFn || !this.currentWindow) {
-      return undefined
+    // A windowed query or an ordered findOne returns its window. An unordered
+    // findOne returns its fixed result: offset 0 and its compiled limit.
+    // The compiler registers a top-K window exactly when the query has a
+    // settled window: an order or a findOne. An unbounded limit is Infinity.
+    const window = this.settledWindow
+    return window && { ...window, limit: window.limit ?? Infinity }
+  }
+
+  isLazySource(sourceId: string): boolean {
+    return this.lazySources.has(sourceId)
+  }
+
+  beginDemand(planId: string, pending = false): number {
+    const generation = ++this.demandGeneration
+    const previous = this.activeDemands.get(planId)
+    const participant = pending ? createDeferred<void>() : undefined
+    if (participant) {
+      void participant.promise.catch(() => {})
+      this.trackSubsetLoadOperationPromise(participant.promise)
     }
-    return {
-      offset: this.currentWindow.offset ?? 0,
-      limit: this.currentWindow.limit ?? 0,
+    this.activeDemands.set(planId, {
+      generation,
+      settled: false,
+      participant,
+    })
+    previous?.participant?.resolve()
+    return generation
+  }
+
+  /** The source aliases of this query, in query order, for its health tree. */
+  healthSources(): ReadonlyArray<HealthSource> {
+    return this.collectionSources.map(({ sourceId, alias, collection }) => ({
+      id: sourceId,
+      alias,
+      collection,
+      ...(this.includeSourceIds.has(sourceId)
+        ? { kind: `include` as const }
+        : {}),
+    }))
+  }
+
+  settleDemand(planId: string, generation: number): void {
+    const demand = this.activeDemands.get(planId)
+    if (!demand || demand.generation !== generation || demand.settled) return
+    demand.settled = true
+    try {
+      this.maybeRunGraphFn?.()
+      demand.participant?.resolve()
+    } catch (error) {
+      demand.participant?.reject(error)
+      throw error
     }
+  }
+
+  hasPendingJoinedWork(joinedSourceId: string): boolean {
+    return hasPendingJoinedSourceWork(
+      joinedSourceId,
+      this.lazySourcesCallbacks,
+      this.subscriptions,
+      (planId) => this.activeDemands.get(planId)?.settled === false,
+    )
+  }
+
+  failDemand(
+    subscription: CollectionSubscription,
+    collection: Collection,
+    planId: string,
+    generation: number,
+    error: unknown,
+  ): void {
+    const demand = this.activeDemands.get(planId)
+    if (!demand || demand.generation !== generation) return
+    const normalized = this.recordSubsetError(error)
+    demand.participant?.reject(normalized)
+    if (this.liveQueryCollection?._lifecycle.status === `ready`) {
+      // The failure settles the demand: the request errors of its keys show
+      // it, and ordered work must not wait for a load that already ended.
+      // Output held for this demand publishes now, unless a replay of this
+      // source still holds publication: the failure then holds this
+      // subscription's publication too. Neither sibling settlement nor
+      // retirement of its failed demand may publish without these rows.
+      demand.settled = true
+      if (
+        this.collectionSources.some(
+          (source) =>
+            source.collection === collection &&
+            this.subscriptions[source.sourceId]?.hasPendingTruncateReplacement,
+        )
+      )
+        subscription.failReplacement(normalized)
+      this.maybeRunGraphFn?.()
+      return
+    }
+    this.failQuery(
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `Subset demand '${planId}' failed: ${normalized.message}`
+        : codedMessage(228, { planId, cause: normalized.message }),
+      normalized,
+    )
+  }
+
+  recordSubsetError(error: unknown, fatalBeforeReady = false): Error {
+    const normalized = normalizeError(error)
+    this.lastSubsetError = normalized
+    if (this.activeWindowOperation) {
+      this.activeWindowOperation.error = normalized
+      // A synchronous adapter failure can arrive before it returns a promise
+      // for the ordered-load tracker. Keep any private graph changes hidden.
+      this.orderedLoadFailed = true
+    }
+    if (fatalBeforeReady) {
+      this.failQuery(
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Initial subset load failed: ${normalized.message}`
+          : codedMessage(229, { cause: normalized.message }),
+        normalized,
+      )
+    }
+    return normalized
+  }
+
+  trackSubsetLoadPromise(promise: Promise<unknown>): void {
+    this.liveQueryCollection!._sync.trackLoadPromise(promise)
+  }
+
+  trackSubsetLoadOperationPromise(promise: Promise<unknown>): void {
+    this.liveQueryCollection!._sync.trackLoadSubsetOperationPromise(promise)
+  }
+
+  hasActiveWindowOperation(): boolean {
+    return this.activeWindowOperation !== undefined
+  }
+
+  getActiveWindowOperationGeneration(): number | undefined {
+    return this.activeWindowOperation?.generation
+  }
+
+  scheduleGraphRunIfSyncRunCurrent(syncRunGeneration: number): void {
+    if (
+      syncRunGeneration !== this.syncRunGeneration ||
+      !this.currentSyncConfig ||
+      !this.currentSyncState
+    ) {
+      return
+    }
+    this.scheduleGraphRun()
+  }
+
+  trackOrderedLoadPromise(
+    promise: Promise<unknown>,
+    holdPublication = false,
+  ): void {
+    // Hold the last complete public snapshot during an initial load or an
+    // imperative window move. Source changes that arrive during the move join
+    // its private graph state and publish with the completed replacement.
+    if (
+      !holdPublication &&
+      !this.activeWindowOperation &&
+      this.liveQueryCollection?._lifecycle.inFirstLoad !== true &&
+      this.pendingOrderedLoads.size === 0
+    ) {
+      return
+    }
+    const syncRunGeneration = this.syncRunGeneration
+    if (this.pendingOrderedLoads.size === 0) this.orderedLoadFailed = false
+    this.pendingOrderedLoads.add(promise)
+    const finish = (succeeded: boolean) => {
+      // Admission precedes mutation: cleanup retires this sync run's participants.
+      if (
+        syncRunGeneration !== this.syncRunGeneration ||
+        !this.pendingOrderedLoads.delete(promise)
+      ) {
+        return
+      }
+      if (!succeeded) this.orderedLoadFailed = true
+      if (!this.orderedLoadFailed && this.pendingOrderedLoads.size === 0) {
+        // The ordered chain already drove its source graph to quiescence.
+        // Flush the retained result without invoking the source loaders again.
+        this.scheduleGraphRun()
+      }
+    }
+    void promise.then(
+      () => finish(true),
+      () => finish(false),
+    )
+  }
+
+  retireDemand(planId: string): void {
+    const demand = this.activeDemands.get(planId)
+    this.activeDemands.delete(planId)
+    demand?.participant?.resolve()
+  }
+
+  /** A root load of an eager source failed. */
+  failRootLoad(sourceId: string, error: Error): void {
+    this.reportFailedRequest(`root:${sourceId}`, [error])
+  }
+
+  /** A later root load of the source succeeded. */
+  settleRootLoad(sourceId: string): void {
+    this.clearFailedRequest(`root:${sourceId}`)
+  }
+
+  /** A source's truncate replay loaded the query's demand again. */
+  settleReplayedRequests(sourceId: string): void {
+    this.settleRootLoad(sourceId)
+    this.clearFailedRequest(`replay:${sourceId}`)
   }
 
   /**
-   * Resolves a collection alias to its collection ID.
-   *
-   * Uses a two-tier lookup strategy:
-   * 1. First checks compiled aliases (includes subquery inner aliases)
-   * 2. Falls back to declared aliases from the query's from/join clauses
-   *
-   * @param alias - The alias to resolve (e.g., "employee", "manager")
-   * @returns The collection ID that the alias references
-   * @throws {Error} If the alias is not found in either lookup
+   * A source's truncate replay could not load the query's data again: each
+   * of its failures, in failure order. Before the first ready the earliest
+   * fails the query.
    */
-  getCollectionIdForAlias(alias: string): string {
-    const compiled = this.compiledAliasToCollectionId[alias]
-    if (compiled) {
-      return compiled
-    }
-    const collection = this.collectionByAlias[alias]
-    if (collection) {
-      return collection.id
-    }
-    throw new Error(`Unknown source alias "${alias}"`)
+  failReplay(sourceId: string, errors: Array<Error>): void {
+    if (this.reportFailedRequest(`replay:${sourceId}`, errors)) return
+    this.failQuery(errors[0]!.message, errors[0])
   }
 
-  isLazyAlias(alias: string): boolean {
-    return this.lazySources.has(alias)
+  // After the first ready, a failed load is a request error on this query's
+  // node. It clears when the failed request settles later or is released.
+  reportFailedRequest(key: string, errors: Array<Error>): boolean {
+    const lifecycle = this.liveQueryCollection?._lifecycle
+    if (lifecycle?.status !== `ready`) return false
+    lifecycle.reportRequestError(key, errors)
+    return true
   }
 
-  // The callback function is called after the graph has run.
-  // This gives the callback a chance to load more data if needed,
-  // that's used to optimize orderBy operators that set a limit,
-  // in order to load some more data if we still don't have enough rows after the pipeline has run.
-  // That can happen because even though we load N rows, the pipeline might filter some of these rows out
-  // causing the orderBy operator to receive less than N rows or even no rows at all.
-  // So this callback would notice that it doesn't have enough rows and load some more.
-  // The callback returns a boolean, when it's true it's done loading data and we can mark the collection as ready.
-  maybeRunGraph(callback?: () => boolean) {
+  /** A request settled later, or the query no longer needs its data. */
+  clearFailedRequest(key: string): void {
+    this.liveQueryCollection?._lifecycle.clearRequestError(key)
+  }
+
+  /** This query's sync run and its sources' sync runs. */
+  private syncRuns(): string {
+    return [
+      this.syncRunGeneration,
+      ...this.collectionSources.map(({ collection }) =>
+        collection._sync.getSyncRunGeneration(),
+      ),
+    ].join()
+  }
+
+  /** Replays of other subscriptions to a source's collection that still load. */
+  siblingReplays(
+    collection: Collection,
+    sourceId: string,
+  ): Promise<unknown> | undefined {
+    const pending = this.collectionSources.flatMap((source) => {
+      const subscription = this.subscriptions[source.sourceId]
+      // A replay whose completion already settled cannot be waited on.
+      return source.sourceId !== sourceId &&
+        source.collection === collection &&
+        subscription?.hasTruncateReplayWork &&
+        subscription.pendingTruncateReplacement
+        ? [subscription.pendingTruncateReplacement]
+        : []
+    })
+    return pending.length > 0 ? Promise.allSettled(pending) : undefined
+  }
+
+  hasPendingSourceRecovery(): boolean {
+    return Object.values(this.subscriptions).some(
+      (subscription) => subscription.hasPendingTruncateReplacement,
+    )
+  }
+
+  private pendingSourceRecovery(): Promise<void> | undefined {
+    const pending = Object.values(this.subscriptions).flatMap((subscription) =>
+      subscription.pendingTruncateReplacement
+        ? [subscription.pendingTruncateReplacement]
+        : [],
+    )
+    return pending.length > 0
+      ? Promise.all(pending).then(() => undefined)
+      : undefined
+  }
+
+  private hasFailedSourceRecovery(): boolean {
+    return Object.values(this.subscriptions).some(
+      (subscription) => subscription.hasFailedTruncateReplacement,
+    )
+  }
+
+  getSyncRunGeneration(): number {
+    return this.syncRunGeneration
+  }
+
+  advanceGraphInputRevision(): void {
+    this.graphInputRevision++
+  }
+
+  getGraphInputRevision(): number {
+    return this.graphInputRevision
+  }
+
+  // Every graph turn checks ordered demand after D2 reaches a checkpoint.
+  // The source loader owns the fixed-point latches that prevent repeat requests.
+  maybeRunGraph() {
     if (this.isGraphRunning) {
       // no nested runs of the graph
-      // which is possible if the `callback`
-      // would call `maybeRunGraph` e.g. after it has loaded some more data
+      // which is possible if a loader synchronously sends more source rows
       return
     }
 
     // Should only be called when sync is active
     if (!this.currentSyncConfig || !this.currentSyncState) {
       throw new Error(
-        `maybeRunGraph called without active sync session. This should not happen.`,
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `maybeRunGraph called without active sync run. This should not happen.`
+          : codedMessage(148),
       )
     }
 
     this.isGraphRunning = true
 
     try {
-      const { begin, commit } = this.currentSyncConfig
+      const syncRunGeneration = this.syncRunGeneration
+      const config = this.currentSyncConfig
+      const { begin, commit } = config
       const syncState = this.currentSyncState
+      const isCurrentSyncRun = () =>
+        syncRunGeneration === this.syncRunGeneration &&
+        this.currentSyncConfig === config &&
+        this.currentSyncState === syncState
 
       // Don't run if the live query is in an error state
-      if (this.isInErrorState) {
+      if (this.fatalQueryError) {
         return
       }
 
       // Always run the graph if subscribed (eager execution)
       if (syncState.subscribedToAllCollections) {
-        let callbackCalled = false
-        while (syncState.graph.pendingWork()) {
-          syncState.graph.run()
-          // Flush accumulated changes after each graph step to commit them as one transaction.
-          // This ensures intermediate join states (like null on one side) don't cause
-          // duplicate key errors when the full join result arrives in the same step.
-          syncState.flushPendingChanges?.()
-          callback?.()
-          callbackCalled = true
+        let checkedLoaders = false
+        while (syncState.graph.pendingWork() || !checkedLoaders) {
+          if (syncState.graph.pendingWork()) {
+            try {
+              syncState.graph.run()
+            } catch (error) {
+              // A first load that already failed in this run reported its
+              // error.
+              if (
+                isCurrentSyncRun() &&
+                this.liveQueryCollection?._lifecycle.stoppedThisRun !== true
+              ) {
+                this.crashQuery(
+                  devBuild() && process.env.NODE_ENV !== `production`
+                    ? `Live query graph failed`
+                    : codedMessage(212),
+                  error,
+                )
+              }
+              throw error
+            }
+            if (!isCurrentSyncRun()) return
+          }
+          // A synchronous loader can write while this graph run is active.
+          // Process that input before publishing, even if this turn began empty.
+          this.loadMoreFn?.()
+          if (!isCurrentSyncRun()) return
+          checkedLoaders = true
         }
 
-        // Ensure the callback runs at least once even when the graph has no pending work.
-        // This handles lazy loading scenarios where setWindow() increases the limit or
-        // an async loadSubset completes and we need to re-check if more data is needed.
-        if (!callbackCalled) {
-          callback?.()
-        }
+        // Publish only after every operator has reached quiescence. A source
+        // change can reach sibling materializations in different graph steps;
+        // flushing between those steps would expose a mixed root snapshot.
+        syncState.flushPendingChanges?.()
+        if (!isCurrentSyncRun()) return
 
         // On the initial run, we may need to do an empty commit to ensure that
-        // the collection is initialized
-        if (syncState.messagesCount === 0) {
+        // the collection is initialized. A reload's run commits its snapshot
+        // instead.
+        if (syncState.messagesCount === 0 && !this.reloadSnapshotPending) {
           begin()
           commit()
         }
@@ -386,7 +967,7 @@ export class CollectionConfigBuilder<
         // 1. All data has been processed through the graph
         // 2. All source collections have had a chance to send their initial data
         // This prevents marking ready before data is processed (fixes isReady=true with empty data)
-        this.updateLiveQueryStatus(this.currentSyncConfig)
+        this.updateLiveQueryStatus(config)
       }
     } finally {
       this.isGraphRunning = false
@@ -399,188 +980,71 @@ export class CollectionConfigBuilder<
    * to run parent queries before child queries. Outside a transaction, runs immediately.
    *
    * Multiple calls during a transaction are coalesced into a single execution.
-   * Dependencies are auto-discovered from subscribed live queries, or can be overridden.
-   * Load callbacks are combined when entries merge.
+   * Dependencies are discovered from subscribed live queries.
    *
-   * Uses the current sync session's config and syncState from instance properties.
+   * Uses the current sync run's config and syncState from instance properties.
    *
-   * @param callback - Optional callback to load more data if needed (returns true when done)
    * @param options - Optional scheduling configuration
    * @param options.contextId - Transaction ID to group work; defaults to active transaction
-   * @param options.jobId - Unique identifier for this job; defaults to this builder instance
-   * @param options.alias - Source alias that triggered this schedule; adds alias-specific dependencies
-   * @param options.dependencies - Explicit dependency list; overrides auto-discovered dependencies
    */
-  scheduleGraphRun(
-    callback?: () => boolean,
-    options?: {
-      contextId?: SchedulerContextId
-      jobId?: unknown
-      alias?: string
-      dependencies?: Array<CollectionConfigBuilder<any, any>>
-    },
-  ) {
-    const contextId = options?.contextId ?? getActiveTransaction()?.id
-    // Use the builder instance as the job ID for deduplication. This is memory-safe
-    // because the scheduler's context Map is deleted after flushing (no long-term retention).
-    const jobId = options?.jobId ?? this
-    const dependentBuilders = (() => {
-      if (options?.dependencies) {
-        return options.dependencies
-      }
-
-      const deps = new Set(this.builderDependencies)
-      if (options?.alias) {
-        const aliasDeps = this.aliasDependencies[options.alias]
-        if (aliasDeps) {
-          for (const dep of aliasDeps) {
-            deps.add(dep)
-          }
-        }
-      }
-
-      deps.delete(this)
-
-      return Array.from(deps)
-    })()
-
-    // Ensure dependent builders are actually scheduled in this context so that
-    // dependency edges always point to a real job (or a deduped no-op if already scheduled).
-    if (contextId) {
-      for (const dep of dependentBuilders) {
-        if (typeof dep.scheduleGraphRun === `function`) {
-          dep.scheduleGraphRun(undefined, { contextId })
-        }
-      }
-    }
-
-    // We intentionally scope deduplication to the builder instance. Each instance
-    // owns caches and compiled pipelines, so sharing work across instances that
-    // merely reuse the same string id would execute the wrong builder's graph.
-
+  scheduleGraphRun(options?: { contextId?: SchedulerContextId }) {
     if (!this.currentSyncConfig || !this.currentSyncState) {
+      // A dependent schedules this graph before its own (with options). A
+      // dependency with no sync run has no graph to run: its sync start is
+      // still deferred, and it schedules its own runs when it starts, or it
+      // was cleaned up, and its next sync run starts with a fresh graph.
+      if (options) return
       throw new Error(
-        `scheduleGraphRun called without active sync session. This should not happen.`,
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `scheduleGraphRun called without active sync run. This should not happen.`
+          : codedMessage(149),
       )
     }
 
-    // Manage our own state - get or create pending callbacks for this context
-    let pending = contextId ? this.pendingGraphRuns.get(contextId) : undefined
-    if (!pending) {
-      pending = {
-        loadCallbacks: new Set(),
-      }
-      if (contextId) {
-        this.pendingGraphRuns.set(contextId, pending)
-      }
-    }
-
-    // Add callback if provided (this is what accumulates between schedules)
-    if (callback) {
-      pending.loadCallbacks.add(callback)
-    }
-
-    // Schedule execution (scheduler just orchestrates order, we manage state)
-    // For immediate execution (no contextId), pass pending directly since it won't be in the map
-    const pendingToPass = contextId ? undefined : pending
-    transactionScopedScheduler.schedule({
-      contextId,
-      jobId,
-      dependencies: dependentBuilders,
-      run: () => this.executeGraphRun(contextId, pendingToPass),
-    })
-  }
-
-  /**
-   * Clears pending graph run state for a specific context.
-   * Called when the scheduler clears a context (e.g., transaction rollback/abort).
-   */
-  clearPendingGraphRun(contextId: SchedulerContextId): void {
-    this.pendingGraphRuns.delete(contextId)
-  }
-
-  /**
-   * Returns true if this builder has a pending graph run for the given context.
-   */
-  hasPendingGraphRun(contextId: SchedulerContextId): boolean {
-    return this.pendingGraphRuns.has(contextId)
-  }
-
-  /**
-   * Executes a pending graph run. Called by the scheduler when dependencies are satisfied.
-   * Clears the pending state BEFORE execution so that any re-schedules during the run
-   * create fresh state and don't interfere with the current execution.
-   * Uses instance sync state - if sync has ended, gracefully returns without executing.
-   *
-   * @param contextId - Optional context ID to look up pending state
-   * @param pendingParam - For immediate execution (no context), pending state is passed directly
-   */
-  private executeGraphRun(
-    contextId?: SchedulerContextId,
-    pendingParam?: PendingGraphRun,
-  ): void {
-    // Get pending state: either from parameter (no context) or from map (with context)
-    // Remove from map BEFORE checking sync state to prevent leaking entries when sync ends
-    // before the transaction flushes (e.g., unsubscribe during in-flight transaction)
-    const pending =
-      pendingParam ??
-      (contextId ? this.pendingGraphRuns.get(contextId) : undefined)
-    if (contextId) {
-      this.pendingGraphRuns.delete(contextId)
-    }
-
-    // If no pending state, nothing to execute (context was cleared)
-    if (!pending) {
-      return
-    }
-
-    // If sync session has ended, don't execute (graph is finalized, subscriptions cleared)
-    if (!this.currentSyncConfig || !this.currentSyncState) {
-      return
-    }
-
-    this.incrementRunCount()
-
-    const combinedLoader = () => {
-      let allDone = true
-      let firstError: unknown
-      pending.loadCallbacks.forEach((loader) => {
-        try {
-          allDone = loader() && allDone
-        } catch (error) {
-          allDone = false
-          firstError ??= error
+    const syncRunGeneration = this.syncRunGeneration
+    scheduleQueryGraphRun(
+      this,
+      this.builderDependencies,
+      () => {
+        if (
+          syncRunGeneration === this.syncRunGeneration &&
+          this.currentSyncConfig &&
+          this.currentSyncState
+        ) {
+          this.maybeRunGraph()
         }
-      })
-      if (firstError) {
-        throw firstError
-      }
-      // Returning false signals that callers should schedule another pass.
-      return allDone
-    }
-
-    this.maybeRunGraph(combinedLoader)
+      },
+      options?.contextId,
+    )
   }
 
-  private getSyncConfig(): SyncConfig<TResult> {
+  // The sync config carries the builder: a caller that spreads the options and
+  // replaces their utils still keeps `sync`, and an object spread of `sync`
+  // copies this enumerable symbol.
+  private getSyncConfig(): SyncConfig<TResult> & {
+    [LIVE_QUERY_INTERNAL]: LiveQueryInternalUtils
+  } {
     return {
       rowUpdateMode: `full`,
       sync: this.syncFn.bind(this),
+      [LIVE_QUERY_INTERNAL]: {
+        getBuilder: () => this,
+        hasCustomGetKey: !!this.config.getKey,
+        hasJoins: this.hasJoins(this.query),
+        hasDistinct: !!this.query.distinct,
+      },
     }
   }
 
-  incrementRunCount() {
-    this.runCount++
-  }
-
-  getRunCount() {
-    return this.runCount
-  }
-
   private syncFn(config: SyncMethods<TResult>) {
+    const syncRunGeneration = ++this.syncRunGeneration
     // Store reference to the live query collection for error state transitions
     this.liveQueryCollection = config.collection
-    // Store config and syncState as instance properties for the duration of this sync session
+    this.reloadSnapshotPending = config.collection._lifecycle.reloading
+    // Reset error state from any previous sync run so a restarted sync can become ready again.
+    this.fatalQueryError = false
+    this.lastSubsetError = undefined
+    // Store config and syncState as instance properties for the duration of this sync run
     this.currentSyncConfig = config
 
     const syncState: SyncState = {
@@ -589,100 +1053,125 @@ export class CollectionConfigBuilder<
       unsubscribeCallbacks: new Set<() => void>(),
     }
 
-    // Extend the pipeline such that it applies the incoming changes to the collection
-    const fullSyncState = this.extendPipelineWithChangeProcessing(
-      config,
-      syncState,
-    )
-    this.currentSyncState = fullSyncState
+    let tornDown = false
+    const teardown = () => {
+      if (tornDown) return
+      tornDown = true
+      if (this.syncRunGeneration === syncRunGeneration) {
+        this.syncRunGeneration++
+      }
 
-    // Listen for scheduler context clears to clean up our pending state
-    // Re-register on each sync start so the listener is active for the sync session's lifetime
-    this.unsubscribeFromSchedulerClears = transactionScopedScheduler.onClear(
-      (contextId) => {
-        this.clearPendingGraphRun(contextId)
-      },
-    )
-
-    // Listen for loadingSubset changes on the live query collection BEFORE subscribing.
-    // This ensures we don't miss the event if subset loading completes synchronously.
-    // When isLoadingSubset becomes false, we may need to mark the collection as ready
-    // (if all source collections are already ready but we were waiting for subset load to complete)
-    const loadingSubsetUnsubscribe = config.collection.on(
-      `loadingSubset:change`,
-      (event) => {
-        if (!event.isLoadingSubset) {
-          // Subset loading finished, check if we can now mark ready
-          this.updateLiveQueryStatus(config)
-        }
-      },
-    )
-    syncState.unsubscribeCallbacks.add(loadingSubsetUnsubscribe)
-
-    const loadSubsetDataCallbacks = this.subscribeToAllCollections(
-      config,
-      fullSyncState,
-    )
-
-    this.maybeRunGraphFn = () => this.scheduleGraphRun(loadSubsetDataCallbacks)
-
-    // Initial run with callback to load more data if needed
-    this.scheduleGraphRun(loadSubsetDataCallbacks)
-
-    // Return the unsubscribe function
-    return () => {
-      syncState.unsubscribeCallbacks.forEach((unsubscribe) => unsubscribe())
-
-      // Clear current sync session state
-      this.currentSyncConfig = undefined
-      this.currentSyncState = undefined
-
-      // Clear all pending graph runs to prevent memory leaks from in-flight transactions
-      // that may flush after the sync session ends
-      this.pendingGraphRuns.clear()
-
-      // Reset caches so a fresh graph/pipeline is compiled on next start
-      // This avoids reusing a finalized D2 graph across GC restarts
-      this.graphCache = undefined
-      this.inputsCache = undefined
-      this.pipelineCache = undefined
-      this.sourceWhereClausesCache = undefined
-      this.includesCache = undefined
-
-      // Reset lazy source alias state
-      this.lazySources.clear()
-      this.optimizableOrderByCollections = {}
-      this.lazySourcesCallbacks = {}
-
-      // Clear subscription references to prevent memory leaks
-      // Note: Individual subscriptions are already unsubscribed via unsubscribeCallbacks
-      Object.keys(this.subscriptions).forEach(
-        (key) => delete this.subscriptions[key],
-      )
-      this.compiledAliasToCollectionId = {}
-
-      // Unregister from scheduler's onClear listener to prevent memory leaks
-      // The scheduler's listener Set would otherwise keep a strong reference to this builder
-      this.unsubscribeFromSchedulerClears?.()
-      this.unsubscribeFromSchedulerClears = undefined
+      // Release every source in one attempt; the first failure wins after the
+      // peers finish. Each subscription release is itself one-shot, so the
+      // Collection's cleanup retry has nothing left to repeat here.
+      try {
+        runAllCallbacks(syncState.unsubscribeCallbacks)
+      } finally {
+        syncState.unsubscribeCallbacks.clear()
+        this.clearSyncRunState()
+      }
     }
+
+    try {
+      // Extend the pipeline such that it applies the incoming changes to the collection
+      const fullSyncState = this.extendPipelineWithChangeProcessing(
+        config,
+        syncState,
+      )
+      this.currentSyncState = fullSyncState
+
+      // Listen for loadingSubset changes on the live query collection BEFORE subscribing.
+      // This ensures we don't miss the event if subset loading completes synchronously.
+      // When isLoadingSubset becomes false, we may need to mark the collection as ready
+      // (if all source collections are already ready but we were waiting for subset load to complete)
+      const loadingSubsetUnsubscribe = config.collection.on(
+        `loadingSubset:change`,
+        (event) => {
+          if (!event.isLoadingSubset) {
+            // Subset loading finished, check if we can now mark ready
+            this.updateLiveQueryStatus(config)
+            if (this.hasPendingSourceRecovery()) this.maybeRunGraphFn?.()
+          }
+        },
+      )
+      syncState.unsubscribeCallbacks.add(loadingSubsetUnsubscribe)
+
+      this.loadMoreFn = this.subscribeToAllCollections(config, fullSyncState)
+
+      this.maybeRunGraphFn = () => this.scheduleGraphRun()
+
+      this.scheduleGraphRun()
+    } catch (error) {
+      try {
+        teardown()
+      } catch {
+        // Preserve the setup failure. It is the error the caller can act on.
+      }
+      throw error
+    }
+
+    return teardown
+  }
+
+  private clearSyncRunState(): void {
+    // Late window settlement belongs to the discarded graph, not its restart.
+    this.windowOperationGeneration++
+    // Clear current sync run state
+    this.currentSyncConfig = undefined
+    this.currentSyncState = undefined
+    this.maybeRunGraphFn = undefined
+    this.loadMoreFn = undefined
+    // The query's own reload retries its data, not the window the app chose:
+    // the new run starts from the settled window, and a pending move ends
+    // with the retired run. Cleanup discards the window, also during the
+    // reload: it tears the run down before it ends the reload.
+    const lifecycle = this.liveQueryCollection?._lifecycle
+    if (lifecycle?.reloading && !lifecycle.hasStartedCleanup())
+      this.currentWindow = this.settledWindow
+    else {
+      this.currentWindow = undefined
+      this.settledWindow = this.initialWindow
+    }
+    this.fatalQueryError = false
+    this.reloadSnapshotPending = false
+
+    // Reset caches so a fresh graph/pipeline is compiled on next start
+    // This avoids reusing a finalized D2 graph across GC restarts
+    this.basePipeline.length = 0
+
+    // Reset lazy source alias state
+    this.lazySources.clear()
+    for (const demand of this.activeDemands.values()) {
+      demand.participant?.reject(new LoadSubsetOperationAbortedError())
+    }
+    this.activeDemands.clear()
+    this.pendingOrderedLoads.clear()
+    this.orderedLoadFailed = false
+    this.windowFailed = false
+    this.optimizableOrderByCollections = createSourceRecord()
+    this.lazySourcesCallbacks = createSourceRecord()
+
+    // Clear subscription references to prevent memory leaks
+    // Note: Individual subscriptions are already unsubscribed via unsubscribeCallbacks
+    Object.keys(this.subscriptions).forEach(
+      (key) => delete this.subscriptions[key],
+    )
   }
 
   /**
    * Compiles the query pipeline with all declared aliases.
    */
   private compileBasePipeline() {
-    this.graphCache = new D2()
-    this.inputsCache = Object.fromEntries(
-      Object.keys(this.collectionByAlias).map((alias) => [
-        alias,
-        this.graphCache!.newInput<any>(),
-      ]),
-    )
+    this.basePipeline[0] = new D2()
+    const inputs = createSourceRecord<RootStreamBuilder<unknown>>()
+    for (const source of this.collectionSources) {
+      inputs[source.sourceId] = this.basePipeline[0].newInput<any>()
+    }
+    this.basePipeline[1] = inputs
 
-    const compilation = compileQuery(
+    const compilation = compileCollectionQuery(
       this.query,
-      this.inputsCache as Record<string, KeyedStream>,
+      this.basePipeline[1] as Record<string, KeyedStream>,
       this.collections,
       this.subscriptions,
       this.lazySourcesCallbacks,
@@ -690,34 +1179,48 @@ export class CollectionConfigBuilder<
       this.optimizableOrderByCollections,
       (windowFn: (options: WindowOptions) => void) => {
         this.windowFn = windowFn
+        // `setWindow` mutates the compiled top-K operator, which is replaced
+        // whenever a cleaned-up live query compiles a fresh pipeline. Keep the
+        // desired window on the builder and replay it into each new operator.
+        if (this.currentWindow) {
+          windowFn(this.currentWindow)
+        }
       },
     )
 
-    this.pipelineCache = compilation.pipeline
-    this.sourceWhereClausesCache = compilation.sourceWhereClauses
-    this.compiledAliasToCollectionId = compilation.aliasToCollectionId
-    this.includesCache = compilation.includes
+    // Includes bring the materializer. A joined query with a custom key
+    // reduces its public keys without it.
+    const includesRuntime = compilation.includes?.[0]?.runtime
+    const getKey = this.config.getKey
+    const materialized = includesRuntime
+      ? includesRuntime.materializeCompilation(compilation, getKey)
+      : getKey && this.hasJoins(this.query)
+        ? reducePublicKeys(compilation, getKey)
+        : { pipeline: compilation.pipeline, facades: undefined }
+    this.basePipeline[2] = materialized.pipeline
+    this.basePipeline[3] = compilation.sourceWhereClauses
+    this.basePipeline[4] =
+      `resolve` in materialized ? materialized.resolve : undefined
+    this.basePipeline[5] = materialized.facades
+    this.basePipeline[6] = includesRuntime
 
-    // Defensive check: verify all compiled aliases have corresponding inputs
-    // This should never happen since all aliases come from user declarations,
-    // but catch it early if the assumption is violated in the future.
-    const missingAliases = Object.keys(this.compiledAliasToCollectionId).filter(
-      (alias) => !Object.hasOwn(this.inputsCache!, alias),
-    )
-    if (missingAliases.length > 0) {
-      throw new MissingAliasInputsError(missingAliases)
+    const missingSources = this.collectionSources
+      .map((source) => source.sourceId)
+      .filter((sourceId) => !Object.hasOwn(this.basePipeline[1]!, sourceId))
+    if (missingSources.length > 0) {
+      throw new MissingAliasInputsError(missingSources)
     }
   }
 
   private maybeCompileBasePipeline() {
-    if (!this.graphCache || !this.inputsCache || !this.pipelineCache) {
+    if (
+      !this.basePipeline[0] ||
+      !this.basePipeline[1] ||
+      !this.basePipeline[2]
+    ) {
       this.compileBasePipeline()
     }
-    return {
-      graph: this.graphCache!,
-      inputs: this.inputsCache!,
-      pipeline: this.pipelineCache!,
-    }
+    return this.basePipeline
   }
 
   private extendPipelineWithChangeProcessing(
@@ -725,7 +1228,15 @@ export class CollectionConfigBuilder<
     syncState: SyncState,
   ): FullSyncState {
     const { begin, commit } = config
-    const { graph, inputs, pipeline } = this.maybeCompileBasePipeline()
+    const [
+      graph,
+      inputs,
+      pipeline,
+      ,
+      resolve,
+      facadeCompilations,
+      includesRuntime,
+    ] = this.maybeCompileBasePipeline() as CompiledBasePipeline
 
     // Accumulator for changes across all output callbacks within a single graph run.
     // This allows us to batch all changes from intermediate join states into a single
@@ -744,68 +1255,136 @@ export class CollectionConfigBuilder<
       }),
     )
 
-    // Set up includes output routing and child collection lifecycle
-    const includesState = this.setupIncludesOutput(
-      this.includesCache,
-      syncState,
-    )
+    // A query without includes publishes its rows directly and pays for no
+    // facade state. With includes, the adapter also strips private route
+    // state at publication, even when every include is inline. A joined
+    // query with a custom key is materialized for key reduction only.
+    const bucketFacades =
+      facadeCompilations && includesRuntime
+        ? includesRuntime.createBucketFacades(
+            this.id,
+            facadeCompilations,
+            (count) => {
+              syncState.messagesCount += count
+            },
+            resolve!,
+          )
+        : undefined
+    if (bucketFacades) {
+      syncState.unsubscribeCallbacks.add(() => bucketFacades.cleanup())
+    }
 
     // Flush pending changes and reset the accumulator.
     // Called at the end of each graph run to commit all accumulated changes.
     syncState.flushPendingChanges = () => {
       const hasParentChanges = pendingChanges.size > 0
-      const hasChildChanges = hasPendingIncludesChanges(includesState)
+      const hasChildChanges = bucketFacades?.hasPendingChanges() ?? false
+      // A reload's run holds its result until it is complete, then commits
+      // it as a snapshot, also an empty one.
+      const snapshot = this.reloadSnapshotPending
+      if (snapshot && !this.isResultComplete()) return
+      const writesRoot = hasParentChanges || snapshot
 
-      if (!hasParentChanges && !hasChildChanges) {
+      if (!writesRoot && !hasChildChanges) {
         return
       }
 
-      let changesToApply = pendingChanges
-
-      // When a custom getKey is provided, multiple D2 internal keys may map
-      // to the same user-visible key. Re-accumulate by custom key so that a
-      // retract + insert for the same logical row merges into an UPDATE
-      // instead of a separate DELETE and INSERT that can race.
-      if (this.config.getKey) {
-        const merged = new Map<unknown, Changes<TResult>>()
-        for (const [, changes] of pendingChanges) {
-          const customKey = this.config.getKey(changes.value)
-          const existing = merged.get(customKey)
-          if (existing) {
-            existing.inserts += changes.inserts
-            existing.deletes += changes.deletes
-            // Keep the value from the insert side (the new value)
-            if (changes.inserts > 0) {
-              existing.value = changes.value
-              if (changes.orderByIndex !== undefined) {
-                existing.orderByIndex = changes.orderByIndex
-              }
-            }
-          } else {
-            merged.set(customKey, { ...changes })
-          }
-        }
-        changesToApply = merged
+      if (
+        this.windowFailed ||
+        this.orderedLoadFailed ||
+        this.hasPendingSourceRecovery() ||
+        this.pendingOrderedLoads.size > 0 ||
+        Object.values(this.optimizableOrderByCollections).some((info) =>
+          info.joinedFilterSourceIds?.some((sourceId) =>
+            this.hasPendingJoinedWork(sourceId),
+          ),
+        )
+      ) {
+        return
       }
 
-      // 1. Flush parent changes
-      if (hasParentChanges) {
-        begin()
-        changesToApply.forEach(this.applyChanges.bind(this, config))
-        commit()
+      // A key has at most one result row, so one flush can add or remove at
+      // most one. Check before any state changes: anything else means an
+      // upstream operator broke multiplicity.
+      for (const [key, { inserts, deletes }] of pendingChanges) {
+        if (Math.abs(inserts - deletes) > 1) {
+          throw new Error(
+            devBuild() && process.env.NODE_ENV !== `production`
+              ? `Live query result key ${String(key)} changed by ${inserts - deletes} rows in one flush; a key has at most one result row.`
+              : codedMessage(150, { key, change: inserts - deletes }),
+          )
+        }
+      }
+
+      let facadePublication:
+        ReturnType<BucketFacadeAdapter[`flush`]> | undefined
+      let rootPublication:
+        ReturnType<Collection[`_deferPublication`]> | undefined
+      try {
+        facadePublication = bucketFacades?.flush()
+        rootPublication = writesRoot
+          ? config.collection._deferPublication()
+          : undefined
+        const changesToApply: Map<unknown, Changes<TResult>> = bucketFacades
+          ? new Map(
+              [...pendingChanges].map(([key, changes]) => {
+                const resolved: Changes<TResult> = {
+                  ...changes,
+                  value: bucketFacades.resolve(changes.value),
+                }
+                if (changes.previousValue !== undefined) {
+                  resolved.previousValue = bucketFacades.resolve(
+                    changes.previousValue,
+                  )
+                }
+                return [key, resolved]
+              }),
+            )
+          : pendingChanges
+        // New facades are not reachable until their root row is installed, so
+        // make them ready first. A facade failure then leaves the root intact,
+        // and the root commit is the final state change before publication.
+        facadePublication?.prepare()
+        if (writesRoot) {
+          begin(snapshot ? { snapshot } : undefined)
+          let lookup: ((key: string | number) => boolean) | undefined
+          const hasSyncedKey = (key: string | number) => {
+            // A snapshot replaces every row, so no earlier row exists for
+            // the batch it holds.
+            if (snapshot) return false
+            lookup ??= config.collection._state.createSyncedKeyLookup()
+            return lookup(key)
+          }
+          changesToApply.forEach(
+            this.applyChanges.bind(this, config, hasSyncedKey),
+          )
+          if (hasOrderOnlyMove(changesToApply)) {
+            markLayoutChange(config.collection)
+          }
+          commit()
+          this.reloadSnapshotPending = false
+        }
+      } catch (error) {
+        rootPublication?.discard()
+        facadePublication?.rollback()
+        throw error
       }
       pendingChanges = new Map()
 
-      // 2. Process includes: create/dispose child Collections, route child changes
-      flushIncludesState(
-        includesState,
-        config.collection,
-        this.id,
-        hasParentChanges ? changesToApply : null,
-        config,
-      )
+      let publicationError: unknown
+      for (const publish of [
+        rootPublication?.publish,
+        facadePublication?.publish,
+      ]) {
+        if (!publish) continue
+        try {
+          publish()
+        } catch (error) {
+          publicationError ??= error
+        }
+      }
+      if (publicationError !== undefined) throw publicationError
     }
-
     graph.finalize()
 
     // Extend the sync state with the graph, inputs, and pipeline
@@ -816,90 +1395,9 @@ export class CollectionConfigBuilder<
     return syncState as FullSyncState
   }
 
-  /**
-   * Sets up output callbacks for includes child pipelines.
-   * Each includes entry gets its own output callback that accumulates child changes,
-   * and a child registry that maps correlation key → child Collection.
-   */
-  private setupIncludesOutput(
-    includesEntries: Array<IncludesCompilationResult> | undefined,
-    syncState: SyncState,
-  ): Array<IncludesOutputState> {
-    if (!includesEntries || includesEntries.length === 0) {
-      return []
-    }
-
-    return includesEntries.map((entry) => {
-      const state: IncludesOutputState = {
-        fieldName: entry.fieldName,
-        childCorrelationField: entry.childCorrelationField,
-        hasOrderBy: entry.hasOrderBy,
-        materialization: entry.materialization,
-        scalarField: entry.scalarField,
-        childRegistry: new Map(),
-        pendingChildChanges: new Map(),
-        correlationToParentKeys: new Map(),
-      }
-
-      // Attach output callback on the child pipeline
-      entry.pipeline.pipe(
-        output((data) => {
-          const messages = data.getInner()
-          syncState.messagesCount += messages.length
-
-          for (const [[childKey, tupleData], multiplicity] of messages) {
-            const [childResult, _orderByIndex, correlationKey, parentContext] =
-              tupleData as unknown as [
-                any,
-                string | undefined,
-                unknown,
-                Record<string, any> | null,
-              ]
-
-            const routingKey = computeRoutingKey(correlationKey, parentContext)
-
-            // Accumulate by [routingKey, childKey]
-            let byChild = state.pendingChildChanges.get(routingKey)
-            if (!byChild) {
-              byChild = new Map()
-              state.pendingChildChanges.set(routingKey, byChild)
-            }
-
-            const existing = byChild.get(childKey) || {
-              deletes: 0,
-              inserts: 0,
-              value: childResult,
-              orderByIndex: _orderByIndex,
-            }
-
-            if (multiplicity < 0) {
-              existing.deletes += Math.abs(multiplicity)
-            } else if (multiplicity > 0) {
-              existing.inserts += multiplicity
-              existing.value = childResult
-            }
-
-            byChild.set(childKey, existing)
-          }
-        }),
-      )
-
-      // Set up shared buffers for nested includes (e.g., comments inside issues)
-      if (entry.childCompilationResult.includes) {
-        state.nestedSetups = setupNestedPipelines(
-          entry.childCompilationResult.includes,
-          syncState,
-        )
-        state.nestedRoutingIndex = new Map()
-        state.nestedRoutingReverseIndex = new Map()
-      }
-
-      return state
-    })
-  }
-
   private applyChanges(
     config: SyncMethods<TResult>,
+    hasSyncedKey: (key: string | number) => boolean,
     changes: {
       deletes: number
       inserts: number
@@ -910,7 +1408,6 @@ export class CollectionConfigBuilder<
   ) {
     const { write, collection } = config
     const { deletes, inserts, value, orderByIndex } = changes
-
     // Store the key of the result so that we can retrieve it in the
     // getKey function
     this.resultKeys.set(value, key)
@@ -929,9 +1426,9 @@ export class CollectionConfigBuilder<
     } else if (
       // Insert & update(s) (updates are a delete & insert)
       inserts > deletes ||
-      // Just update(s) but the item is already in the collection (so
-      // was inserted previously).
-      (inserts === deletes && collection.has(collection.getKeyFromItem(value)))
+      // A balanced delta updates an existing authoritative row, even if an
+      // optimistic delete hides it or its earlier insert is still queued.
+      (inserts === deletes && hasSyncedKey(collection.getKeyFromItem(value)))
     ) {
       write({
         value,
@@ -945,7 +1442,9 @@ export class CollectionConfigBuilder<
       })
     } else {
       throw new Error(
-        `Could not apply changes: ${JSON.stringify(changes)}. This should never happen.`,
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Could not apply changes: ${JSON.stringify(changes)}. This should never happen.`
+          : codedMessage(151),
       )
     }
   }
@@ -955,15 +1454,33 @@ export class CollectionConfigBuilder<
    */
   private handleSourceStatusChange(
     config: SyncMethods<TResult>,
+    sourceId: string,
     collectionId: string,
     event: AllCollectionEvents[`status:change`],
   ) {
     const { status } = event
 
-    // Handle error state - any source collection in error puts live query in error
+    // A crashed source cannot serve reads, so it ends this query at any time.
+    if (status === `crashed`) {
+      this.crashQuery(
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Source collection '${collectionId}' crashed`
+          : codedMessage(172, { collectionId }),
+        event.collection._lifecycle.getSyncError(),
+      )
+      return
+    }
+
+    // A source whose first load failed fails this query's first load. Once
+    // the query has shown data, the failure is a sync problem on the source's
+    // node: the query keeps its status and rows.
     if (status === `error`) {
-      this.transitionToError(
-        `Source collection '${collectionId}' entered error state`,
+      if (this.liveQueryCollection?.status === `ready`) return
+      this.failQuery(
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Source collection '${collectionId}' failed its first load`
+          : codedMessage(260, { collectionId }),
+        event.collection._lifecycle.getSyncError(),
       )
       return
     }
@@ -971,113 +1488,222 @@ export class CollectionConfigBuilder<
     // Handle manual cleanup - this should not happen due to GC prevention,
     // but could happen if user manually calls cleanup()
     if (status === `cleaned-up`) {
-      this.transitionToError(
-        `Source collection '${collectionId}' was manually cleaned up while live query '${this.id}' depends on it. ` +
-          `Live queries prevent automatic GC, so this was likely a manual cleanup() call.`,
-      )
+      this.handleSourceCleanupStart(collectionId)
       return
+    }
+
+    if (status === `ready`) {
+      if (
+        Object.values(this.optimizableOrderByCollections).some((info) =>
+          info.joinedFilterSourceIds?.includes(sourceId),
+        )
+      ) {
+        this.maybeRunGraphFn?.()
+      }
     }
 
     // Update ready status based on all source collections
     this.updateLiveQueryStatus(config)
   }
 
+  private handleSourceCleanupStart(collectionId: string): Error | undefined {
+    if (this.fatalQueryError) return
+    const error = new Error(
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `Source collection '${collectionId}' was manually cleaned up while live query '${this.id}' depends on it. ` +
+            `Live queries prevent automatic GC, so this was likely a manual cleanup() call.`
+        : codedMessage(152, { collectionId, id: this.id }),
+    )
+    this.crashQuery(error.message, error)
+    return error
+  }
+
   /**
    * Update the live query status based on source collection statuses
    */
   private updateLiveQueryStatus(config: SyncMethods<TResult>) {
-    const { markReady } = config
-
     // Don't update status if already in error
-    if (this.isInErrorState) {
-      return
-    }
+    if (this.fatalQueryError || !this.isResultComplete()) return
+    // A reload's run commits its complete result as its snapshot first. The
+    // snapshot completes the reload, so a run that keeps its result private
+    // (after a failed window move or ordered load) does not mark ready.
+    if (this.reloadSnapshotPending)
+      this.currentSyncState?.flushPendingChanges?.()
+    if (!this.reloadSnapshotPending) config.markReady()
+  }
 
-    const subscribedToAll = this.currentSyncState?.subscribedToAllCollections
-    const allReady = this.allCollectionsReady()
+  /** Whether the current run's graph result is complete. */
+  private isResultComplete(): boolean {
+    const syncState = this.currentSyncState
+    const allReady = this.allRequiredSourcesReady()
+    const allDemandsSettled = [...this.activeDemands.values()].every(
+      (demand) => demand.settled,
+    )
     const isLoading = this.liveQueryCollection?.isLoadingSubset
     // Mark ready when:
     // 1. All subscriptions are set up (subscribedToAllCollections)
-    // 2. All source collections are ready
-    // 3. The live query collection is not loading subset data
+    // 2. The graph processed all its input: a source can announce its
+    //    readiness while its last batch still waits in this graph's
+    //    scheduled run, and that run marks ready when it ends
+    // 3. All source collections are ready
+    // 4. Every active route demand has settled
+    // 5. The live query collection is not loading subset data
+    // 6. No source reload's replay is still loading the demand again
     // This prevents marking the live query ready before its data is processed
     // (fixes issue where useLiveQuery returns isReady=true with empty data)
-    if (subscribedToAll && allReady && !isLoading) {
-      markReady()
-    }
-  }
-
-  /**
-   * Transition the live query to error state
-   */
-  private transitionToError(message: string) {
-    this.isInErrorState = true
-
-    // Log error to console for debugging
-    console.error(`[Live Query Error] ${message}`)
-
-    // Transition live query collection to error state
-    this.liveQueryCollection?._lifecycle.setStatus(`error`)
-  }
-
-  private allCollectionsReady() {
-    return Object.values(this.collections).every((collection) =>
-      collection.isReady(),
+    return (
+      syncState?.subscribedToAllCollections === true &&
+      !syncState.graph.pendingWork() &&
+      allReady &&
+      allDemandsSettled &&
+      isLoading !== true &&
+      !this.hasPendingSourceRecovery()
     )
   }
 
   /**
-   * Creates per-alias subscriptions enabling self-join support.
-   * Each alias gets its own subscription with independent filters, even for the same collection.
+   * The query's first load failed: status `error`. A sync problem or a
+   * request error after the first ready never reaches here.
+   */
+  private failQuery(message: string, error?: unknown) {
+    if (!this.enterErrorState(message)) return
+    this.liveQueryCollection?._lifecycle.fail(error ?? new Error(message))
+  }
+
+  /**
+   * The query can no longer serve reads: a crashed source, a graph failure,
+   * or a contract violation such as a source cleaned up under this query.
+   */
+  private crashQuery(message: string, error?: unknown) {
+    this.enterErrorState(message)
+    this.liveQueryCollection?._lifecycle.crash(error ?? new Error(message))
+  }
+
+  /** Returns false when the query already ended. */
+  private enterErrorState(message: string): boolean {
+    if (this.fatalQueryError) return false
+    this.fatalQueryError = true
+    console.error(
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `[Live Query Error] ${message}`
+        : message,
+    )
+    return true
+  }
+
+  private allRequiredSourcesReady() {
+    return this.collectionSources.every(({ collection }) =>
+      sourcePermitsInitialReadiness(collection),
+    )
+  }
+
+  /**
+   * Creates one subscription per lexical collection source.
+   * Each source gets independent filters, even when aliases or collections repeat.
    * Example: `{ employee: col, manager: col }` creates two separate subscriptions.
    */
   private subscribeToAllCollections(
     config: SyncMethods<TResult>,
     syncState: FullSyncState,
   ) {
-    // Use compiled aliases as the source of truth - these include all aliases from the query
-    // including those from subqueries, which may not be in collectionByAlias
-    const compiledAliases = Object.entries(this.compiledAliasToCollectionId)
-    if (compiledAliases.length === 0) {
+    if (this.collectionSources.length === 0) {
       throw new Error(
-        `Compiler returned no alias metadata for query '${this.id}'. This should not happen; please report.`,
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Query '${this.id}' has no collection sources. This should not happen; please report.`
+          : codedMessage(153, { id: this.id }),
       )
     }
 
-    // Create a separate subscription for each alias, enabling self-joins where the same
-    // collection can be used multiple times with different filters and subscriptions
-    const loaders = compiledAliases.map(([alias, collectionId]) => {
-      // Try collectionByAlias first (for declared aliases), fall back to collections (for subquery aliases)
-      const collection =
-        this.collectionByAlias[alias] ?? this.collections[collectionId]!
+    // A Collection read under several aliases changes this query's tree once
+    // per change, so its relay is registered once.
+    const relayed = new Set<object>()
+    const loaders = this.collectionSources.map((source) => {
+      const { sourceId, alias, collection } = source
+      const collectionId = collection.id
 
-      const dependencyBuilder = getCollectionBuilder(collection)
+      const dependencyBuilder = getBuilderFromConfig(collection.config)
       if (dependencyBuilder && dependencyBuilder !== this) {
-        this.aliasDependencies[alias] = [dependencyBuilder]
         this.builderDependencies.add(dependencyBuilder)
-      } else {
-        this.aliasDependencies[alias] = []
       }
 
       // CollectionSubscriber handles the actual subscription to the source collection
       // and feeds data into the D2 graph inputs for this specific alias
       const collectionSubscriber = new CollectionSubscriber(
+        sourceId,
         alias,
-        collectionId,
         collection,
         this,
       )
 
       // Subscribe to status changes for status flow
       const statusUnsubscribe = collection.on(`status:change`, (event) => {
-        this.handleSourceStatusChange(config, collectionId, event)
+        this.handleSourceStatusChange(config, sourceId, collectionId, event)
       })
+      // Relay health tree changes so this query's tree stays current.
+      if (!relayed.has(collection)) {
+        relayed.add(collection)
+        syncState.unsubscribeCallbacks.add(
+          collection.on(`health:change`, () =>
+            this.liveQueryCollection?._emitHealthChange(),
+          ),
+        )
+      }
+      let cleanupStartError: Error | undefined
+      const cleanupStartUnsubscribe = collection._onCleanupStart(() => {
+        cleanupStartError = this.handleSourceCleanupStart(collectionId)
+      })
+      // Registration reports an already-active cleanup synchronously. That
+      // terminal transition must roll back earlier source ownership and stop
+      // this source and later aliases from acquiring any.
+      if (cleanupStartError) {
+        cleanupStartUnsubscribe()
+        statusUnsubscribe()
+        throw cleanupStartError
+      }
       syncState.unsubscribeCallbacks.add(statusUnsubscribe)
+      syncState.unsubscribeCallbacks.add(cleanupStartUnsubscribe)
+
+      // The source may have failed before this live query subscribed. Register
+      // the listener first, then reconcile that current state so no transition
+      // can be missed between observation and subscription.
+      if (isFailedStatus(collection.status)) {
+        this.handleSourceStatusChange(config, sourceId, collectionId, {
+          type: `status:change`,
+          collection,
+          status: collection.status,
+          previousStatus: collection.status,
+        })
+      }
 
       const subscription = collectionSubscriber.subscribe()
-      // Store subscription by alias (not collection ID) to support lazy loading
-      // which needs to look up subscriptions by their query alias
-      this.subscriptions[alias] = subscription
+      this.subscriptions[sourceId] = subscription
+      if (subscription.isDeferringAcquisition()) {
+        // No subscriber or preload yet: source reads stay local, and the
+        // deferred provider work starts when the first one arrives.
+        syncState.unsubscribeCallbacks.add(
+          this.liveQueryCollection!._onFirstSubscriberOrPreload(() =>
+            subscription.resumeDeferredAcquisition(),
+          ),
+        )
+        // Creating the subscription can run user code, such as an inner live
+        // query's status handler, that already requested this one's data.
+        if (this.hasSubscriberOrPreload()) {
+          subscription.resumeDeferredAcquisition()
+        }
+      }
+
+      const lazyCallbacks = this.lazySourcesCallbacks[sourceId]
+      if (lazyCallbacks) {
+        lazyCallbacks.setDemand = (plan, keys) =>
+          collectionSubscriber.setDemand(subscription, plan, keys)
+        for (const plan of lazyCallbacks.plans ?? []) {
+          // A window requested before start with a nonzero offset can drop
+          // the rows a static filter names, so it gets no static demand.
+          if (plan.initialKeys.size > 0 && !this.currentWindow?.offset) {
+            lazyCallbacks.setDemand(plan, plan.initialKeys)
+          }
+        }
+      }
 
       // Create a callback for loading more data if needed (used by OrderBy optimization)
       const loadMore = collectionSubscriber.loadMoreIfNeeded.bind(
@@ -1088,14 +1714,6 @@ export class CollectionConfigBuilder<
       return loadMore
     })
 
-    // Combine all loaders into a single callback that initiates loading more data
-    // from any source that needs it. Returns true once all loaders have been called,
-    // but the actual async loading may still be in progress.
-    const loadSubsetDataCallbacks = () => {
-      loaders.map((loader) => loader())
-      return true
-    }
-
     // Mark as subscribed so the graph can start running
     // (graph only runs when all collections are subscribed)
     syncState.subscribedToAllCollections = true
@@ -1105,7 +1723,7 @@ export class CollectionConfigBuilder<
     // The canonical place to mark ready is after the graph processes data
     // in maybeRunGraph(), which ensures data has been processed first.
 
-    return loadSubsetDataCallbacks
+    return () => runAllCallbacks(loaders)
   }
 }
 
@@ -1133,716 +1751,6 @@ function createOrderByComparator<T extends object>(
   }
 }
 
-/**
- * Shared buffer setup for a single nested includes level.
- * Pipeline output writes into the buffer; during flush the buffer is drained
- * into per-entry states via the routing index.
- */
-type NestedIncludesSetup = {
-  compilationResult: IncludesCompilationResult
-  /** Shared buffer: nestedCorrelationKey → Map<childKey, Changes> */
-  buffer: Map<unknown, Map<unknown, Changes<any>>>
-  /** For 3+ levels of nesting */
-  nestedSetups?: Array<NestedIncludesSetup>
-}
-
-/**
- * State tracked per includes entry for output routing and child lifecycle
- */
-type IncludesOutputState = {
-  fieldName: string
-  childCorrelationField: PropRef
-  /** Whether the child query has an ORDER BY clause */
-  hasOrderBy: boolean
-  /** How the child result is materialized on the parent row */
-  materialization: IncludesMaterialization
-  /** Internal field used to unwrap scalar child selects */
-  scalarField?: string
-  /** Maps correlation key value → child Collection entry */
-  childRegistry: Map<unknown, ChildCollectionEntry>
-  /** Pending child changes: correlationKey → Map<childKey, Changes> */
-  pendingChildChanges: Map<unknown, Map<unknown, Changes<any>>>
-  /** Reverse index: correlation key → Set of parent collection keys */
-  correlationToParentKeys: Map<unknown, Set<unknown>>
-  /** Shared nested pipeline setups (one per nested includes level) */
-  nestedSetups?: Array<NestedIncludesSetup>
-  /** nestedCorrelationKey → parentCorrelationKey */
-  nestedRoutingIndex?: Map<unknown, unknown>
-  /** parentCorrelationKey → Set<nestedCorrelationKeys> */
-  nestedRoutingReverseIndex?: Map<unknown, Set<unknown>>
-}
-
-type ChildCollectionEntry = {
-  collection: Collection<any, any, any>
-  syncMethods: SyncMethods<any> | null
-  resultKeys: WeakMap<object, unknown>
-  orderByIndices: WeakMap<object, string> | null
-  /** Per-entry nested includes states (one per nested includes level) */
-  includesStates?: Array<IncludesOutputState>
-}
-
-function materializesInline(state: IncludesOutputState): boolean {
-  return state.materialization !== `collection`
-}
-
-function materializeIncludedValue(
-  state: IncludesOutputState,
-  entry: ChildCollectionEntry | undefined,
-): unknown {
-  if (!entry) {
-    if (state.materialization === `array`) {
-      return []
-    }
-    if (state.materialization === `concat`) {
-      return ``
-    }
-    return undefined
-  }
-
-  if (state.materialization === `collection`) {
-    return entry.collection
-  }
-
-  const rows = [...entry.collection.toArray]
-  const values = state.scalarField
-    ? rows.map((row) => row?.[state.scalarField!])
-    : rows
-
-  if (state.materialization === `array`) {
-    return values
-  }
-
-  return values.map((value) => String(value ?? ``)).join(``)
-}
-
-/**
- * Sets up shared buffers for nested includes pipelines.
- * Instead of writing directly into a single shared IncludesOutputState,
- * each nested pipeline writes into a buffer that is later drained per-entry.
- */
-function setupNestedPipelines(
-  includes: Array<IncludesCompilationResult>,
-  syncState: SyncState,
-): Array<NestedIncludesSetup> {
-  return includes.map((entry) => {
-    const buffer: Map<unknown, Map<unknown, Changes<any>>> = new Map()
-
-    // Attach output callback that writes into the shared buffer
-    entry.pipeline.pipe(
-      output((data) => {
-        const messages = data.getInner()
-        syncState.messagesCount += messages.length
-
-        for (const [[childKey, tupleData], multiplicity] of messages) {
-          const [childResult, _orderByIndex, correlationKey, parentContext] =
-            tupleData as unknown as [
-              any,
-              string | undefined,
-              unknown,
-              Record<string, any> | null,
-            ]
-
-          const routingKey = computeRoutingKey(correlationKey, parentContext)
-
-          let byChild = buffer.get(routingKey)
-          if (!byChild) {
-            byChild = new Map()
-            buffer.set(routingKey, byChild)
-          }
-
-          const existing = byChild.get(childKey) || {
-            deletes: 0,
-            inserts: 0,
-            value: childResult,
-            orderByIndex: _orderByIndex,
-          }
-
-          if (multiplicity < 0) {
-            existing.deletes += Math.abs(multiplicity)
-          } else if (multiplicity > 0) {
-            existing.inserts += multiplicity
-            existing.value = childResult
-          }
-
-          byChild.set(childKey, existing)
-        }
-      }),
-    )
-
-    const setup: NestedIncludesSetup = {
-      compilationResult: entry,
-      buffer,
-    }
-
-    // Recursively set up deeper levels
-    if (entry.childCompilationResult.includes) {
-      setup.nestedSetups = setupNestedPipelines(
-        entry.childCompilationResult.includes,
-        syncState,
-      )
-    }
-
-    return setup
-  })
-}
-
-/**
- * Creates fresh per-entry IncludesOutputState array from NestedIncludesSetup array.
- * Each entry gets its own isolated state for nested includes.
- */
-function createPerEntryIncludesStates(
-  setups: Array<NestedIncludesSetup>,
-): Array<IncludesOutputState> {
-  return setups.map((setup) => {
-    const state: IncludesOutputState = {
-      fieldName: setup.compilationResult.fieldName,
-      childCorrelationField: setup.compilationResult.childCorrelationField,
-      hasOrderBy: setup.compilationResult.hasOrderBy,
-      materialization: setup.compilationResult.materialization,
-      scalarField: setup.compilationResult.scalarField,
-      childRegistry: new Map(),
-      pendingChildChanges: new Map(),
-      correlationToParentKeys: new Map(),
-    }
-
-    if (setup.nestedSetups) {
-      state.nestedSetups = setup.nestedSetups
-      state.nestedRoutingIndex = new Map()
-      state.nestedRoutingReverseIndex = new Map()
-    }
-
-    return state
-  })
-}
-
-/**
- * Drains shared buffers into per-entry states using the routing index.
- * Returns the set of parent correlation keys that had changes routed to them.
- */
-function drainNestedBuffers(state: IncludesOutputState): Set<unknown> {
-  const dirtyCorrelationKeys = new Set<unknown>()
-
-  if (!state.nestedSetups) return dirtyCorrelationKeys
-
-  for (let i = 0; i < state.nestedSetups.length; i++) {
-    const setup = state.nestedSetups[i]!
-    const toDelete: Array<unknown> = []
-
-    for (const [nestedCorrelationKey, childChanges] of setup.buffer) {
-      const parentCorrelationKey =
-        state.nestedRoutingIndex!.get(nestedCorrelationKey)
-      if (parentCorrelationKey === undefined) {
-        // Unroutable — parent not yet seen; keep in buffer
-        continue
-      }
-
-      const entry = state.childRegistry.get(parentCorrelationKey)
-      if (!entry || !entry.includesStates) {
-        continue
-      }
-
-      // Route changes into this entry's per-entry state at position i
-      const entryState = entry.includesStates[i]!
-      for (const [childKey, changes] of childChanges) {
-        let byChild = entryState.pendingChildChanges.get(nestedCorrelationKey)
-        if (!byChild) {
-          byChild = new Map()
-          entryState.pendingChildChanges.set(nestedCorrelationKey, byChild)
-        }
-        const existing = byChild.get(childKey)
-        if (existing) {
-          existing.inserts += changes.inserts
-          existing.deletes += changes.deletes
-          if (changes.inserts > 0) {
-            existing.value = changes.value
-            if (changes.orderByIndex !== undefined) {
-              existing.orderByIndex = changes.orderByIndex
-            }
-          }
-        } else {
-          byChild.set(childKey, { ...changes })
-        }
-      }
-
-      dirtyCorrelationKeys.add(parentCorrelationKey)
-      toDelete.push(nestedCorrelationKey)
-    }
-
-    for (const key of toDelete) {
-      setup.buffer.delete(key)
-    }
-  }
-
-  return dirtyCorrelationKeys
-}
-
-/**
- * Updates the routing index after processing child changes.
- * Maps nested correlation keys to parent correlation keys so that
- * grandchild changes can be routed to the correct per-entry state.
- */
-function updateRoutingIndex(
-  state: IncludesOutputState,
-  correlationKey: unknown,
-  childChanges: Map<unknown, Changes<any>>,
-): void {
-  if (!state.nestedSetups) return
-
-  for (const setup of state.nestedSetups) {
-    for (const [, change] of childChanges) {
-      if (change.inserts > 0) {
-        // Read the nested routing key from the INCLUDES_ROUTING stamp.
-        // Must use the composite routing key (not raw correlationKey) to match
-        // how nested buffers are keyed by computeRoutingKey.
-        const nestedRouting =
-          change.value[INCLUDES_ROUTING]?.[setup.compilationResult.fieldName]
-        const nestedCorrelationKey = nestedRouting?.correlationKey
-        const nestedParentContext = nestedRouting?.parentContext ?? null
-        const nestedRoutingKey = computeRoutingKey(
-          nestedCorrelationKey,
-          nestedParentContext,
-        )
-
-        if (nestedCorrelationKey != null) {
-          state.nestedRoutingIndex!.set(nestedRoutingKey, correlationKey)
-          let reverseSet = state.nestedRoutingReverseIndex!.get(correlationKey)
-          if (!reverseSet) {
-            reverseSet = new Set()
-            state.nestedRoutingReverseIndex!.set(correlationKey, reverseSet)
-          }
-          reverseSet.add(nestedRoutingKey)
-        }
-      } else if (change.deletes > 0 && change.inserts === 0) {
-        // Remove from routing index
-        const nestedRouting2 =
-          change.value[INCLUDES_ROUTING]?.[setup.compilationResult.fieldName]
-        const nestedCorrelationKey = nestedRouting2?.correlationKey
-        const nestedParentContext2 = nestedRouting2?.parentContext ?? null
-        const nestedRoutingKey = computeRoutingKey(
-          nestedCorrelationKey,
-          nestedParentContext2,
-        )
-
-        if (nestedCorrelationKey != null) {
-          state.nestedRoutingIndex!.delete(nestedRoutingKey)
-          const reverseSet =
-            state.nestedRoutingReverseIndex!.get(correlationKey)
-          if (reverseSet) {
-            reverseSet.delete(nestedRoutingKey)
-            if (reverseSet.size === 0) {
-              state.nestedRoutingReverseIndex!.delete(correlationKey)
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-/**
- * Cleans routing index entries when a parent is deleted.
- * Uses the reverse index to find and remove all nested routing entries.
- */
-function cleanRoutingIndexOnDelete(
-  state: IncludesOutputState,
-  correlationKey: unknown,
-): void {
-  if (!state.nestedRoutingReverseIndex) return
-
-  const nestedKeys = state.nestedRoutingReverseIndex.get(correlationKey)
-  if (nestedKeys) {
-    for (const nestedKey of nestedKeys) {
-      state.nestedRoutingIndex!.delete(nestedKey)
-    }
-    state.nestedRoutingReverseIndex.delete(correlationKey)
-  }
-}
-
-/**
- * Recursively checks whether any nested buffer has pending changes.
- */
-function hasNestedBufferChanges(setups: Array<NestedIncludesSetup>): boolean {
-  for (const setup of setups) {
-    if (setup.buffer.size > 0) return true
-    if (setup.nestedSetups && hasNestedBufferChanges(setup.nestedSetups))
-      return true
-  }
-  return false
-}
-
-/**
- * Computes a composite routing key from correlation key and parent context.
- * When parentContext is null (no parent filters), returns the raw correlationKey
- * for zero behavioral change on existing queries.
- */
-function computeRoutingKey(
-  correlationKey: unknown,
-  parentContext: Record<string, any> | null,
-): unknown {
-  if (parentContext == null) return correlationKey
-  return JSON.stringify([correlationKey, parentContext])
-}
-
-/**
- * Creates a child Collection entry for includes subqueries.
- * The child Collection is a full-fledged Collection instance that starts syncing immediately.
- */
-function createChildCollectionEntry(
-  parentId: string,
-  fieldName: string,
-  correlationKey: unknown,
-  hasOrderBy: boolean,
-  nestedSetups?: Array<NestedIncludesSetup>,
-): ChildCollectionEntry {
-  const resultKeys = new WeakMap<object, unknown>()
-  const orderByIndices = hasOrderBy ? new WeakMap<object, string>() : null
-  let syncMethods: SyncMethods<any> | null = null
-
-  const compare = orderByIndices
-    ? createOrderByComparator(orderByIndices)
-    : undefined
-
-  const collection = createCollection<any, string | number>({
-    id: `__child-collection:${parentId}-${fieldName}-${serializeValue(correlationKey)}`,
-    getKey: (item: any) => resultKeys.get(item) as string | number,
-    compare,
-    sync: {
-      rowUpdateMode: `full`,
-      sync: (methods) => {
-        syncMethods = methods
-        return () => {
-          syncMethods = null
-        }
-      },
-    },
-    startSync: true,
-    gcTime: 0,
-  })
-
-  const entry: ChildCollectionEntry = {
-    collection,
-    get syncMethods() {
-      return syncMethods
-    },
-    resultKeys,
-    orderByIndices,
-  }
-
-  if (nestedSetups) {
-    entry.includesStates = createPerEntryIncludesStates(nestedSetups)
-  }
-
-  return entry
-}
-
-/**
- * Flushes includes state using a bottom-up per-entry approach.
- * Five phases ensure correct ordering:
- *   1. Parent INSERTs — create child entries with per-entry nested states
- *   2. Child changes — apply to child Collections, update routing index
- *   3. Drain nested buffers — route buffered grandchild changes to per-entry states
- *   4. Flush per-entry states — recursively flush nested includes on each entry
- *   5. Parent DELETEs — clean up child entries and routing index
- */
-function flushIncludesState(
-  includesState: Array<IncludesOutputState>,
-  parentCollection: Collection<any, any, any>,
-  parentId: string,
-  parentChanges: Map<unknown, Changes<any>> | null,
-  parentSyncMethods: SyncMethods<any> | null,
-): void {
-  for (const state of includesState) {
-    // Phase 1: Parent INSERTs — ensure a child Collection exists for every parent
-    if (parentChanges) {
-      for (const [parentKey, changes] of parentChanges) {
-        if (changes.inserts > 0) {
-          const parentResult = changes.value
-          // Extract routing info from INCLUDES_ROUTING symbol (set by compiler)
-          const routing = parentResult[INCLUDES_ROUTING]?.[state.fieldName]
-          const correlationKey = routing?.correlationKey
-          const parentContext = routing?.parentContext ?? null
-          const routingKey = computeRoutingKey(correlationKey, parentContext)
-
-          if (correlationKey != null) {
-            // Ensure child Collection exists for this routing key
-            if (!state.childRegistry.has(routingKey)) {
-              const entry = createChildCollectionEntry(
-                parentId,
-                state.fieldName,
-                routingKey,
-                state.hasOrderBy,
-                state.nestedSetups,
-              )
-              state.childRegistry.set(routingKey, entry)
-            }
-            // Update reverse index: routing key → parent keys
-            let parentKeys = state.correlationToParentKeys.get(routingKey)
-            if (!parentKeys) {
-              parentKeys = new Set()
-              state.correlationToParentKeys.set(routingKey, parentKeys)
-            }
-            parentKeys.add(parentKey)
-
-            const childValue = materializeIncludedValue(
-              state,
-              state.childRegistry.get(routingKey),
-            )
-            parentResult[state.fieldName] = childValue
-
-            // Parent rows may already be materialized in the live collection by the
-            // time includes state is flushed, so update the stored row as well.
-            const storedParent = parentCollection.get(parentKey as any)
-            if (storedParent && storedParent !== parentResult) {
-              storedParent[state.fieldName] = childValue
-            }
-          }
-        }
-      }
-    }
-
-    // Track affected correlation keys for inline materializations before clearing child changes.
-    const affectedCorrelationKeys = materializesInline(state)
-      ? new Set<unknown>(state.pendingChildChanges.keys())
-      : null
-
-    // Phase 2: Child changes — apply to child Collections
-    // Track which entries had child changes and capture their childChanges maps
-    const entriesWithChildChanges = new Map<
-      unknown,
-      { entry: ChildCollectionEntry; childChanges: Map<unknown, Changes<any>> }
-    >()
-    if (state.pendingChildChanges.size > 0) {
-      for (const [correlationKey, childChanges] of state.pendingChildChanges) {
-        // Ensure child Collection exists for this correlation key
-        let entry = state.childRegistry.get(correlationKey)
-        if (!entry) {
-          entry = createChildCollectionEntry(
-            parentId,
-            state.fieldName,
-            correlationKey,
-            state.hasOrderBy,
-            state.nestedSetups,
-          )
-          state.childRegistry.set(correlationKey, entry)
-        }
-
-        if (state.materialization === `collection`) {
-          attachChildCollectionToParent(
-            parentCollection,
-            state.fieldName,
-            correlationKey,
-            state.correlationToParentKeys,
-            entry.collection,
-          )
-        }
-
-        // Apply child changes to the child Collection
-        if (entry.syncMethods) {
-          entry.syncMethods.begin()
-          for (const [childKey, change] of childChanges) {
-            entry.resultKeys.set(change.value, childKey)
-            if (entry.orderByIndices && change.orderByIndex !== undefined) {
-              entry.orderByIndices.set(change.value, change.orderByIndex)
-            }
-            if (change.inserts > 0 && change.deletes === 0) {
-              entry.syncMethods.write({ value: change.value, type: `insert` })
-            } else if (
-              change.inserts > change.deletes ||
-              (change.inserts === change.deletes &&
-                entry.syncMethods.collection.has(
-                  entry.syncMethods.collection.getKeyFromItem(change.value),
-                ))
-            ) {
-              entry.syncMethods.write({ value: change.value, type: `update` })
-            } else if (change.deletes > 0) {
-              entry.syncMethods.write({ value: change.value, type: `delete` })
-            }
-          }
-          entry.syncMethods.commit()
-        }
-
-        // Update routing index for nested includes
-        updateRoutingIndex(state, correlationKey, childChanges)
-
-        entriesWithChildChanges.set(correlationKey, { entry, childChanges })
-      }
-      state.pendingChildChanges.clear()
-    }
-
-    // Phase 3: Drain nested buffers — route buffered grandchild changes to per-entry states
-    const dirtyFromBuffers = drainNestedBuffers(state)
-
-    // Phase 4: Flush per-entry states
-    // First: entries that had child changes in Phase 2
-    for (const [, { entry, childChanges }] of entriesWithChildChanges) {
-      if (entry.includesStates) {
-        flushIncludesState(
-          entry.includesStates,
-          entry.collection,
-          entry.collection.id,
-          childChanges,
-          entry.syncMethods,
-        )
-      }
-    }
-    // Then: entries that only had buffer-routed changes (no child changes at this level)
-    for (const correlationKey of dirtyFromBuffers) {
-      if (entriesWithChildChanges.has(correlationKey)) continue
-      const entry = state.childRegistry.get(correlationKey)
-      if (entry?.includesStates) {
-        flushIncludesState(
-          entry.includesStates,
-          entry.collection,
-          entry.collection.id,
-          null,
-          entry.syncMethods,
-        )
-      }
-    }
-    // Finally: entries with deep nested buffer changes (grandchild-or-deeper buffers
-    // have pending data, but neither this level nor the immediate child level changed).
-    // Without this pass, changes at depth 3+ are stranded because drainNestedBuffers
-    // only drains one level and Phase 4 only flushes entries dirty from Phase 2/3.
-    const deepBufferDirty = new Set<unknown>()
-    if (state.nestedSetups) {
-      for (const [correlationKey, entry] of state.childRegistry) {
-        if (entriesWithChildChanges.has(correlationKey)) continue
-        if (dirtyFromBuffers.has(correlationKey)) continue
-        if (
-          entry.includesStates &&
-          hasPendingIncludesChanges(entry.includesStates)
-        ) {
-          flushIncludesState(
-            entry.includesStates,
-            entry.collection,
-            entry.collection.id,
-            null,
-            entry.syncMethods,
-          )
-          deepBufferDirty.add(correlationKey)
-        }
-      }
-    }
-
-    // For inline materializations: re-emit affected parents with updated snapshots.
-    // We mutate items in-place (so collection.get() reflects changes immediately)
-    // and emit UPDATE events directly. We bypass the sync methods because
-    // commitPendingTransactions compares previous vs new visible state using
-    // deepEquals, but in-place mutation means both sides reference the same
-    // object, so the comparison always returns true and suppresses the event.
-    const inlineReEmitKeys = materializesInline(state)
-      ? new Set([
-          ...(affectedCorrelationKeys || []),
-          ...dirtyFromBuffers,
-          ...deepBufferDirty,
-        ])
-      : null
-    if (parentSyncMethods && inlineReEmitKeys && inlineReEmitKeys.size > 0) {
-      const events: Array<ChangeMessage<any>> = []
-      for (const correlationKey of inlineReEmitKeys) {
-        const parentKeys = state.correlationToParentKeys.get(correlationKey)
-        if (!parentKeys) continue
-        const entry = state.childRegistry.get(correlationKey)
-        for (const parentKey of parentKeys) {
-          const item = parentCollection.get(parentKey as any)
-          if (item) {
-            const key = parentSyncMethods.collection.getKeyFromItem(item)
-            // Capture previous value before in-place mutation
-            const previousValue = { ...item }
-            item[state.fieldName] = materializeIncludedValue(state, entry)
-            events.push({
-              type: `update`,
-              key,
-              value: item,
-              previousValue,
-            })
-          }
-        }
-      }
-      if (events.length > 0) {
-        // Emit directly — the in-place mutation already updated the data in
-        // syncedData, so we only need to notify subscribers.
-        const changesManager = (parentCollection as any)._changes as {
-          emitEvents: (
-            changes: Array<ChangeMessage<any>>,
-            forceEmit?: boolean,
-          ) => void
-        }
-        changesManager.emitEvents(events, true)
-      }
-    }
-
-    // Phase 5: Parent DELETEs — dispose child Collections and clean up
-    if (parentChanges) {
-      for (const [parentKey, changes] of parentChanges) {
-        if (changes.deletes > 0 && changes.inserts === 0) {
-          const routing = changes.value[INCLUDES_ROUTING]?.[state.fieldName]
-          const correlationKey = routing?.correlationKey
-          const parentContext = routing?.parentContext ?? null
-          const routingKey = computeRoutingKey(correlationKey, parentContext)
-          if (correlationKey != null) {
-            // Clean up reverse index first, only delete child collection
-            // when the last parent referencing it is removed
-            const parentKeys = state.correlationToParentKeys.get(routingKey)
-            if (parentKeys) {
-              parentKeys.delete(parentKey)
-              if (parentKeys.size === 0) {
-                cleanRoutingIndexOnDelete(state, routingKey)
-                state.childRegistry.delete(routingKey)
-                state.correlationToParentKeys.delete(routingKey)
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Clean up the internal routing stamp from parent/child results
-  if (parentChanges) {
-    for (const [, changes] of parentChanges) {
-      delete changes.value[INCLUDES_ROUTING]
-    }
-  }
-}
-
-/**
- * Checks whether any includes state has pending changes that need to be flushed.
- * Checks direct pending child changes and shared nested buffers.
- */
-function hasPendingIncludesChanges(
-  states: Array<IncludesOutputState>,
-): boolean {
-  for (const state of states) {
-    if (state.pendingChildChanges.size > 0) return true
-    if (state.nestedSetups && hasNestedBufferChanges(state.nestedSetups))
-      return true
-  }
-  return false
-}
-
-/**
- * Attaches a child Collection to parent rows that match a given correlation key.
- * Uses the reverse index to look up parent keys directly instead of scanning.
- */
-function attachChildCollectionToParent(
-  parentCollection: Collection<any, any, any>,
-  fieldName: string,
-  correlationKey: unknown,
-  correlationToParentKeys: Map<unknown, Set<unknown>>,
-  childCollection: Collection<any, any, any>,
-): void {
-  const parentKeys = correlationToParentKeys.get(correlationKey)
-  if (!parentKeys) return
-
-  for (const parentKey of parentKeys) {
-    const item = parentCollection.get(parentKey as any)
-    if (item) {
-      item[fieldName] = childCollection
-    }
-  }
-}
-
 function accumulateChanges<T>(
   acc: Map<unknown, Changes<T>>,
   [[key, tupleData], multiplicity]: [
@@ -1861,6 +1769,11 @@ function accumulateChanges<T>(
     orderByIndex,
   }
   if (multiplicity < 0) {
+    // Keep the first retraction so order-only moves compare with the last publication.
+    if (changes.deletes === 0) {
+      changes.previousValue = value
+      changes.previousOrderByIndex = orderByIndex
+    }
     changes.deletes += Math.abs(multiplicity)
   } else if (multiplicity > 0) {
     changes.inserts += multiplicity
@@ -1872,4 +1785,34 @@ function accumulateChanges<T>(
   }
   acc.set(key, changes)
   return acc
+}
+
+/**
+ * Decide whether a flush contains an order-only move.
+ *
+ * An "order-only move" — a row updated in place whose `orderByIndex` moved but
+ * whose projected value is deep-equal to before — is swallowed by the value-diff
+ * and needs an explicit layout notification. The collection coalesces that
+ * signal with any ordinary row publication per subscriber.
+ */
+function hasOrderOnlyMove<T>(
+  changesToApply: Map<unknown, Changes<T>>,
+): boolean {
+  for (const changes of changesToApply.values()) {
+    const isUpdate = changes.inserts > 0 && changes.deletes > 0
+    if (
+      isUpdate &&
+      changes.previousValue !== undefined &&
+      deepEquals(changes.previousValue, changes.value) &&
+      changes.orderByIndex !== changes.previousOrderByIndex
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Mark the collection's next commit as layout-changing. */
+function markLayoutChange(collection: { _markLayoutChange: () => void }): void {
+  collection._markLayoutChange()
 }

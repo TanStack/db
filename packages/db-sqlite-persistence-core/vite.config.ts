@@ -6,12 +6,43 @@ const config = defineConfig({
   test: {
     name: packageJson.name,
     include: [`tests/**/*.test.ts`],
-    exclude: [`tests/sqlite-core-adapter.test.ts`],
+    exclude: [`tests/sqlite-core-adapter-oracle.test.ts`],
     environment: `jsdom`,
+    setupFiles: [`./tests/node-web-locks-setup.ts`],
     coverage: { enabled: true, provider: `istanbul`, include: [`src/**/*`] },
     typecheck: {
       enabled: true,
       include: [`tests/**/*.test.ts`, `tests/**/*.test-d.ts`],
+      // These oracles register their tests at run time through
+      // oracleProperty, so the typecheck collector finds no suite in them.
+      // Vitest still type-checks them through the project's tsc run.
+      exclude: [
+        `**/node_modules/**`,
+        `tests/persisted-options.test.ts`,
+        `tests/reserved-commit-sqlite-adapter-oracle.test.ts`,
+        `tests/sqlite-boolean-arity-oracle.test.ts`,
+
+        `tests/collection-setup-reopen-oracle.test.ts`,
+        `tests/persisted-demand-coverage-campaign-oracle.test.ts`,
+        `tests/sync-metadata-session-persisted-oracle.test.ts`,
+        `tests/sync-metadata-session-sqlite-oracle.test.ts`,
+        `tests/sync-metadata-buffered-recovery-oracle.test.ts`,
+        `tests/shared-logical-scheduling-oracle.test.ts`,
+        `tests/persisted-peer-claim-admission-oracle.test.ts`,
+        `tests/persisted-peer-gap-demand-oracle.test.ts`,
+        `tests/persisted-peer-read-authority-oracle.test.ts`,
+        `tests/persisted-targeted-row-authority-oracle.test.ts`,
+        `tests/persisted-retired-peer-work-oracle.test.ts`,
+        `tests/persisted-reload-replacement-oracle.test.ts`,
+        `tests/persisted-reset-recovery-oracle.test.ts`,
+        `tests/persisted-row-metadata-transport-oracle.test.ts`,
+        `tests/persisted-readiness-oracle.test.ts`,
+        `tests/persisted-sync-problem-oracle.test.ts`,
+        `tests/sqlite-resume-snapshot-oracle.test.ts`,
+        `tests/persisted-optimistic-history-oracle.property.test.ts`,
+        `tests/sync-metadata-missing-row-oracle.test.ts`,
+        `tests/sync-metadata-recovery-oracle.test.ts`,
+      ],
     },
   },
 })
@@ -19,7 +50,7 @@ const config = defineConfig({
 export default mergeConfig(
   config,
   tanstackViteConfig({
-    entry: `./src/index.ts`,
+    entry: [`./src/index.ts`, `./src/broadcast-coordinator.ts`],
     srcDir: `./src`,
   }),
 )

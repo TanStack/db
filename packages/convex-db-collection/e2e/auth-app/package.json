@@ -1,0 +1,11 @@
+{
+  "name": "convex-auth-app-test-backend",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@convex-dev/auth": "0.0.100",
+    "@auth/core": "0.41.3",
+    "convex": "^1.51.2",
+    "jose": "5.10.0"
+  }
+}

@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/angular-db",
-  "version": "0.1.65",
+  "version": "1.0.0-rc.1.8",
   "description": "Angular integration for @tanstack/db",
   "author": "Ethan McDaniel",
   "license": "MIT",
@@ -18,6 +18,7 @@
   ],
   "scripts": {
     "build": "vite build",
+    "test:build": "node ../../scripts/check-built-package.mjs",
     "dev": "vite build --watch",
     "test": "vitest --run",
     "lint": "eslint . --fix"
@@ -53,13 +54,13 @@
     "rxjs": ">=6.0.0"
   },
   "devDependencies": {
-    "@angular/common": "^20.3.16",
-    "@angular/compiler": "^20.3.16",
-    "@angular/core": "^20.3.16",
-    "@angular/platform-browser": "^20.3.16",
-    "@angular/platform-browser-dynamic": "^20.3.16",
-    "@vitest/coverage-istanbul": "^3.2.4",
+    "@angular/common": "^20.3.36",
+    "@angular/compiler": "^20.3.36",
+    "@angular/core": "^20.3.36",
+    "@angular/platform-browser": "^20.3.36",
+    "@angular/platform-browser-dynamic": "^20.3.36",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "rxjs": "^7.8.2",
-    "zone.js": "~0.15.0"
+    "zone.js": "~0.15.1"
   }
 }

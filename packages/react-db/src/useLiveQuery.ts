@@ -1,78 +1,315 @@
-import { useRef, useSyncExternalStore } from 'react'
+'use client'
+
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react'
 import {
-  BaseQueryBuilder,
-  CollectionImpl,
-  createLiveQueryCollection,
+  createLiveQueryObserver,
+  createLiveQuerySourceIdClaims,
+  deepEquals,
+  getLiveQueryHash,
+  getLiveQueryKey,
+  getStableValueHash,
+  identifyLiveQuery,
+  isCollection,
+  prepareLiveQueryValue,
+  rejectLiveQueryInput,
+  releaseDeferredOnReclaim,
+  resolveLiveQueryValue,
+  resumeDeferredLiveQueryCollections,
 } from '@tanstack/db'
+import { useOptionalDbClient } from './DbProvider'
+import { shouldWarnInDevelopment } from './development'
+import {
+  getPreparedSources,
+  getUnboundDescriptorReporter,
+} from './source-id-bindings'
+import type { SuspenseBinding } from './useLiveSuspenseQuery'
 import type {
   Collection,
-  CollectionConfigSingleRowOption,
+  CollectionImpl,
   CollectionStatus,
   Context,
+  DbClient,
+  DeferredLiveQueryCollections,
   GetResult,
   InferResultType,
   InitialQueryBuilder,
   LiveQueryCollectionConfig,
+  LiveQueryIdentityScope,
+  LiveQueryKey,
+  LiveQueryObserver,
+  LiveQuerySourceIdClaims,
+  LiveQueryStatusFlags,
   NonSingleResult,
+  PooledLiveQueries,
   QueryBuilder,
   SingleResult,
 } from '@tanstack/db'
 
+// Use the client layout commit to schedule window moves. Server rendering has
+// no commit; React18 diagnoses a layout effect there even when it is empty.
+const useWindowCommitEffect =
+  typeof window === `undefined` ? useEffect : useLayoutEffect
+
 const DEFAULT_GC_TIME_MS = 1 // Live queries created by useLiveQuery are cleaned up immediately (0 disables GC)
+// Suspense can discard refs before the first commit. Unclaimed preloads live
+// briefly across retries; a successful binding takes exclusive ownership.
+const DEFAULT_SUSPENSE_GC_TIME_MS = 5000
+const DERIVED_IDENTITY_SINGLE_RENDER_WARN_MS = 16
+const DERIVED_IDENTITY_RENDER_COUNT_WARN_THRESHOLD = 10
+const DERIVED_IDENTITY_TOTAL_WARN_MS = 50
+const warnedDerivedIdentityCallsites = new Set<string>()
+const unpreparedQueryValue = Symbol(`unpreparedQueryValue`)
+
+export type DerivedIdentityProfiler = {
+  renderCount: number
+  totalMs: number
+  maxMs: number
+  warned: boolean
+}
+
+/** Identity timing and warning state have no work to do in production. */
+export function createDerivedIdentityProfiler():
+  DerivedIdentityProfiler | undefined {
+  try {
+    if (process.env.NODE_ENV !== `production`) {
+      return { renderCount: 0, totalMs: 0, maxMs: 0, warned: false }
+    }
+  } catch {
+    // Unbundled browsers may omit process; the warning policy handles that.
+  }
+  return undefined
+}
 
 export type UseLiveQueryStatus = CollectionStatus | `disabled`
+export type { LiveQueryKey }
+type UseLiveQueryConfigOptions<TContext extends Context> = Omit<
+  LiveQueryCollectionConfig<TContext>,
+  `query`
+> & {
+  /**
+   * Explicit identity for queries that contain opaque functional variants or
+   * are hot enough that deriving identity from structured IR is too expensive.
+   * Structured queries should omit this so DB can derive identity directly.
+   */
+  queryKey?: LiveQueryKey
+  /** Override the nearest DbProvider for this query. */
+  client?: DbClient
+  /**
+   * Pass `pooledLiveQueries` to share one partition among equality-filtered
+   * queries of one shape. Suspense and DbClient queries never pool.
+   */
+  pool?: PooledLiveQueries
+}
+
+type ConfiguredQueryBuilder<TContext extends Context> = Extract<
+  LiveQueryCollectionConfig<TContext>[`query`],
+  QueryBuilder<TContext>
+>
+
+export type UseLiveQueryConfig<TContext extends Context> =
+  UseLiveQueryConfigOptions<TContext> &
+    Pick<LiveQueryCollectionConfig<TContext>, `query`>
+
+export type ConditionalUseLiveQueryConfig<TContext extends Context> =
+  UseLiveQueryConfigOptions<TContext> & {
+    query:
+      | ConfiguredQueryBuilder<TContext>
+      | ((
+          q: InitialQueryBuilder,
+        ) => ConfiguredQueryBuilder<TContext> | undefined | null)
+  }
+
+function getCurrentTime(): number {
+  return typeof performance !== `undefined` &&
+    typeof performance.now === `function`
+    ? performance.now()
+    : Date.now()
+}
+
+function getWarningCallsite(stackIndex: number): string {
+  const stack = new Error().stack ?? `unknown`
+  const lines = stack.split(`\n`)
+  const userFrame = lines
+    .slice(1)
+    .find(
+      (line) =>
+        !line.includes(`useLiveQuery.ts`) &&
+        !line.includes(`useLiveSuspenseQuery.ts`) &&
+        !line.includes(`useLiveInfiniteQuery.ts`),
+    )
+  return userFrame?.trim() ?? lines[stackIndex]?.trim() ?? stack
+}
+
+function warnDerivedIdentityHotPath(
+  profiler: DerivedIdentityProfiler,
+  durationMs: number,
+): void {
+  if (
+    profiler.warned ||
+    !(
+      shouldWarnInDevelopment(`TANSTACK_DB_DISABLE_QUERY_IDENTITY_WARNINGS`) &&
+      process.env.NODE_ENV !== `production`
+    )
+  ) {
+    return
+  }
+
+  const isSlowSingleRender =
+    durationMs >= DERIVED_IDENTITY_SINGLE_RENDER_WARN_MS
+  const isHotRenderPath =
+    profiler.renderCount >= DERIVED_IDENTITY_RENDER_COUNT_WARN_THRESHOLD &&
+    profiler.totalMs >= DERIVED_IDENTITY_TOTAL_WARN_MS
+
+  if (!isSlowSingleRender && !isHotRenderPath) {
+    return
+  }
+
+  const callsite = getWarningCallsite(5)
+  if (warnedDerivedIdentityCallsites.has(callsite)) {
+    profiler.warned = true
+    return
+  }
+
+  warnedDerivedIdentityCallsites.add(callsite)
+  profiler.warned = true
+
+  const reason = isSlowSingleRender
+    ? `one render took ${durationMs.toFixed(1)}ms`
+    : `${profiler.renderCount} renders took ${profiler.totalMs.toFixed(1)}ms`
+
+  console.warn(
+    `[useLiveQuery] Deriving live query identity from structured query IR is running on a hot render path (${reason}, max ${profiler.maxMs.toFixed(1)}ms). ` +
+      `Provide an explicit queryKey to skip rebuilding and hashing the IR on every render: useLiveQuery({ queryKey: [...], query }).`,
+  )
+}
+
+export { prepareLiveQueryValue as prepareQueryValue }
+
+type DerivedQueryPreparation = {
+  value: unknown
+  identityDeps: Array<unknown>
+}
+
+/** How a hook checks a prepared query whose identity it compares. */
+export function getIdentityScope(
+  claims: LiveQuerySourceIdClaims,
+  dbClient: DbClient | undefined,
+  hookName: string,
+): LiveQueryIdentityScope {
+  return {
+    claims,
+    client: dbClient,
+    bindingName: hookName,
+    onUnboundDescriptor: getUnboundDescriptorReporter(dbClient, hookName),
+  }
+}
 
 /**
- * Create a live query using a query function
+ * Prepare a query without `queryKey`, derive its identity, and claim its
+ * source Collection IDs. A query whose IR has no stable identity throws
+ * `UnhashableQueryIRError`. The hook's render boundary releases the sync
+ * starts a rejected render deferred.
+ */
+export function prepareDerivedQuery(
+  value: unknown,
+  profiler: DerivedIdentityProfiler | undefined,
+  scope: LiveQueryIdentityScope,
+  deferredCollections: Set<CollectionImpl<any, string | number, any, any, any>>,
+): DerivedQueryPreparation {
+  const shouldProfile =
+    profiler !== undefined &&
+    /* @__PURE__ */ shouldWarnInDevelopment(
+      `TANSTACK_DB_DISABLE_QUERY_IDENTITY_WARNINGS`,
+    )
+  // Keep literal build guards at both timing sites so production bundlers can
+  // erase the timer and warning machinery, as well as the profiler initializer.
+  const start =
+    shouldProfile && process.env.NODE_ENV !== `production`
+      ? getCurrentTime()
+      : 0
+  const preparedValue = prepareLiveQueryValue(
+    value,
+    scope.client,
+    deferredCollections,
+  )
+
+  try {
+    return {
+      value: preparedValue,
+      identityDeps: [`derived`, identifyLiveQuery(preparedValue, scope)],
+    }
+  } finally {
+    if (shouldProfile && process.env.NODE_ENV !== `production`) {
+      const durationMs = getCurrentTime() - start
+      profiler.renderCount += 1
+      profiler.totalMs += durationMs
+      profiler.maxMs = Math.max(profiler.maxMs, durationMs)
+      warnDerivedIdentityHotPath(profiler, durationMs)
+    }
+  }
+}
+
+/**
+ * Create a live query using a query function.
  * @param queryFn - Query function that defines what data to fetch
- * @param deps - Array of dependencies that trigger query re-execution when changed
  * @returns Object with reactive data, state, and status information
  * @example
- * // Basic query with object syntax
- * const { data, isLoading } = useLiveQuery((q) =>
- *   q.from({ todos: todosCollection })
- *    .where(({ todos }) => eq(todos.completed, false))
- *    .select(({ todos }) => ({ id: todos.id, text: todos.text }))
- * )
+ * // Prefer config object syntax
+ * const { data, isLoading } = useLiveQuery({
+ *   query: (q) =>
+ *     q.from({ todos: todosCollection })
+ *      .where(({ todos }) => eq(todos.completed, false))
+ *      .select(({ todos }) => ({ id: todos.id, text: todos.text }))
+ * })
  *
  *  @example
  * // Single result query
- * const { data } = useLiveQuery(
- *   (q) => q.from({ todos: todosCollection })
+ * const { data } = useLiveQuery({
+ *   query: (q) => q.from({ todos: todosCollection })
  *          .where(({ todos }) => eq(todos.id, 1))
  *          .findOne()
- * )
+ * })
  *
  * @example
- * // With dependencies that trigger re-execution
- * const { data, state } = useLiveQuery(
- *   (q) => q.from({ todos: todosCollection })
+ * // Structured captured values are included in derived query identity
+ * const { data, state } = useLiveQuery({
+ *   query: (q) => q.from({ todos: todosCollection })
  *          .where(({ todos }) => gt(todos.priority, minPriority)),
- *   [minPriority] // Re-run when minPriority changes
- * )
+ * })
+ *
+ * @example
+ * // Return undefined or null to disable a query
+ * const { data, isEnabled } = useLiveQuery({
+ *   query: (q) => {
+ *     if (!userId) return undefined
+ *     return q.from({ todos: todosCollection })
+ *             .where(({ todos }) => eq(todos.userId, userId))
+ *   },
+ * })
  *
  * @example
  * // Join pattern
- * const { data } = useLiveQuery((q) =>
- *   q.from({ issues: issueCollection })
- *    .join({ persons: personCollection }, ({ issues, persons }) =>
- *      eq(issues.userId, persons.id)
- *    )
- *    .select(({ issues, persons }) => ({
- *      id: issues.id,
- *      title: issues.title,
- *      userName: persons.name
- *    }))
- * )
+ * const { data } = useLiveQuery({
+ *   query: (q) =>
+ *     q.from({ issues: issueCollection })
+ *      .join({ persons: personCollection }, ({ issues, persons }) =>
+ *        eq(issues.userId, persons.id)
+ *      )
+ *      .select(({ issues, persons }) => ({
+ *        id: issues.id,
+ *        title: issues.title,
+ *        userName: persons.name
+ *      }))
+ * })
  *
  * @example
  * // Handle loading and error states
- * const { data, isLoading, isError, status } = useLiveQuery((q) =>
- *   q.from({ todos: todoCollection })
- * )
+ * const { data, isLoading, isLoadingError, status } = useLiveQuery({
+ *   query: (q) => q.from({ todos: todoCollection })
+ * })
  *
  * if (isLoading) return <div>Loading...</div>
- * if (isError) return <div>Error: {status}</div>
+ * if (isLoadingError) return <div>Error: {status}</div>
  *
  * return (
  *   <ul>
@@ -83,57 +320,39 @@ export type UseLiveQueryStatus = CollectionStatus | `disabled`
 // Overload 1: Accept query function that always returns QueryBuilder
 export function useLiveQuery<TContext extends Context>(
   queryFn: (q: InitialQueryBuilder) => QueryBuilder<TContext>,
-  deps?: Array<unknown>,
 ): {
   state: Map<string | number, GetResult<TContext>>
   data: InferResultType<TContext>
   collection: Collection<GetResult<TContext>, string | number, {}>
   status: CollectionStatus // Can't be disabled if always returns QueryBuilder
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
   isEnabled: true // Always true if always returns QueryBuilder
-}
+} & LiveQueryStatusFlags
 
 // Overload 2: Accept query function that can return undefined/null
 export function useLiveQuery<TContext extends Context>(
   queryFn: (
     q: InitialQueryBuilder,
   ) => QueryBuilder<TContext> | undefined | null,
-  deps?: Array<unknown>,
 ): {
   state: Map<string | number, GetResult<TContext>> | undefined
   data: InferResultType<TContext> | undefined
   collection: Collection<GetResult<TContext>, string | number, {}> | undefined
   status: UseLiveQueryStatus
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
   isEnabled: boolean
-}
+} & LiveQueryStatusFlags
 
 // Overload 3: Accept query function that can return LiveQueryCollectionConfig
 export function useLiveQuery<TContext extends Context>(
   queryFn: (
     q: InitialQueryBuilder,
   ) => LiveQueryCollectionConfig<TContext> | undefined | null,
-  deps?: Array<unknown>,
 ): {
   state: Map<string | number, GetResult<TContext>> | undefined
   data: InferResultType<TContext> | undefined
   collection: Collection<GetResult<TContext>, string | number, {}> | undefined
   status: UseLiveQueryStatus
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
   isEnabled: boolean
-}
+} & LiveQueryStatusFlags
 
 // Overload 4: Accept query function that can return Collection
 export function useLiveQuery<
@@ -144,19 +363,13 @@ export function useLiveQuery<
   queryFn: (
     q: InitialQueryBuilder,
   ) => Collection<TResult, TKey, TUtils> | undefined | null,
-  deps?: Array<unknown>,
 ): {
   state: Map<TKey, TResult> | undefined
   data: Array<TResult> | undefined
   collection: Collection<TResult, TKey, TUtils> | undefined
   status: UseLiveQueryStatus
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
   isEnabled: boolean
-}
+} & LiveQueryStatusFlags
 
 // Overload 5: Accept query function that can return all types
 export function useLiveQuery<
@@ -173,30 +386,21 @@ export function useLiveQuery<
     | Collection<TResult, TKey, TUtils>
     | undefined
     | null,
-  deps?: Array<unknown>,
 ): {
   state:
-    | Map<string | number, GetResult<TContext>>
-    | Map<TKey, TResult>
-    | undefined
+    Map<string | number, GetResult<TContext>> | Map<TKey, TResult> | undefined
   data: InferResultType<TContext> | Array<TResult> | undefined
   collection:
     | Collection<GetResult<TContext>, string | number, {}>
     | Collection<TResult, TKey, TUtils>
     | undefined
   status: UseLiveQueryStatus
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
   isEnabled: boolean
-}
+} & LiveQueryStatusFlags
 
 /**
  * Create a live query using configuration object
  * @param config - Configuration object with query and options
- * @param deps - Array of dependencies that trigger query re-execution when changed
  * @returns Object with reactive data, state, and status information
  * @example
  * // Basic config object usage
@@ -212,36 +416,43 @@ export function useLiveQuery<
  *   .where(({ persons }) => gt(persons.age, 30))
  *   .select(({ persons }) => ({ id: persons.id, name: persons.name }))
  *
- * const { data, isReady } = useLiveQuery({ query: queryBuilder })
+ * const { data, isReady } = useLiveQuery({
+ *   query: queryBuilder,
+ * })
  *
  * @example
  * // Handle all states uniformly
- * const { data, isLoading, isReady, isError } = useLiveQuery({
+ * const { data, isLoading, isReady, isLoadingError } = useLiveQuery({
  *   query: (q) => q.from({ items: itemCollection })
  * })
  *
  * if (isLoading) return <div>Loading...</div>
- * if (isError) return <div>Something went wrong</div>
+ * if (isLoadingError) return <div>Something went wrong</div>
  * if (!isReady) return <div>Preparing...</div>
  *
  * return <div>{data.length} items loaded</div>
  */
 // Overload 6: Accept config object
 export function useLiveQuery<TContext extends Context>(
-  config: LiveQueryCollectionConfig<TContext>,
-  deps?: Array<unknown>,
+  config: UseLiveQueryConfig<TContext>,
 ): {
   state: Map<string | number, GetResult<TContext>>
   data: InferResultType<TContext>
   collection: Collection<GetResult<TContext>, string | number, {}>
-  status: CollectionStatus // Can't be disabled for config objects
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
-  isEnabled: true // Always true for config objects
-}
+  status: CollectionStatus // Can't be disabled when query always returns a builder
+  isEnabled: true // Always true when query always returns a builder
+} & LiveQueryStatusFlags
+
+// Overload 7: Accept config object with a query that can return undefined/null
+export function useLiveQuery<TContext extends Context>(
+  config: ConditionalUseLiveQueryConfig<TContext>,
+): {
+  state: Map<string | number, GetResult<TContext>> | undefined
+  data: InferResultType<TContext> | undefined
+  collection: Collection<GetResult<TContext>, string | number, {}> | undefined
+  status: UseLiveQueryStatus
+  isEnabled: boolean
+} & LiveQueryStatusFlags
 
 /**
  * Subscribe to an existing live query collection
@@ -265,14 +476,14 @@ export function useLiveQuery<TContext extends Context>(
  *
  * @example
  * // Handle states consistently
- * const { data, isLoading, isError } = useLiveQuery(sharedCollection)
+ * const { data, isLoading, isLoadingError } = useLiveQuery(sharedCollection)
  *
  * if (isLoading) return <div>Loading...</div>
- * if (isError) return <div>Error loading data</div>
+ * if (isLoadingError) return <div>Error loading data</div>
  *
  * return <div>{data.map(item => <Item key={item.id} {...item} />)}</div>
  */
-// Overload 7: Accept pre-created live query collection
+// Overload 10: Accept pre-created live query collection
 export function useLiveQuery<
   TResult extends object,
   TKey extends string | number,
@@ -284,15 +495,10 @@ export function useLiveQuery<
   data: Array<TResult>
   collection: Collection<TResult, TKey, TUtils>
   status: CollectionStatus // Can't be disabled for pre-created live query collections
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
   isEnabled: true // Always true for pre-created live query collections
-}
+} & LiveQueryStatusFlags
 
-// Overload 8: Accept pre-created live query collection with singleResult: true
+// Overload 10: Accept pre-created live query collection with singleResult: true
 export function useLiveQuery<
   TResult extends object,
   TKey extends string | number,
@@ -304,251 +510,306 @@ export function useLiveQuery<
   data: TResult | undefined
   collection: Collection<TResult, TKey, TUtils> & SingleResult
   status: CollectionStatus // Can't be disabled for pre-created live query collections
-  isLoading: boolean
-  isReady: boolean
-  isIdle: boolean
-  isError: boolean
-  isCleanedUp: boolean
   isEnabled: true // Always true for pre-created live query collections
-}
+} & LiveQueryStatusFlags
 
 // Implementation - use function overloads to infer the actual collection type
-export function useLiveQuery(
+export function useLiveQuery(configOrQueryOrCollection: any) {
+  return useLiveQueryImpl(configOrQueryOrCollection) as any
+}
+
+// What one hook instance keeps across renders. Fields produced by resolution
+// are installed with their first value, rather than initialized and overwritten
+// in the same render.
+type HookInstance = {
+  collection: Collection<object, string | number, {}> | null
+  identityDeps: Array<unknown> | null
+  deferredCollections: Set<CollectionImpl<any, string | number, any, any, any>>
+  sourceIds: LiveQuerySourceIdClaims
+  config?: unknown
+  client?: DbClient
+  derivedIdentityProfiler?: DerivedIdentityProfiler
+  cancelReclaimRelease?: () => void
+  observer?: LiveQueryObserver<object, string | number>
+  queryHash?: string
+  subscribe?: (onStoreChange: () => void) => () => void
+}
+
+type LiveQueryResult = ReturnType<
+  LiveQueryObserver<object, string | number>[`getSnapshot`]
+>
+
+/** @internal Shared implementation for ordinary and Suspense bindings. */
+export function useLiveQueryImpl(
+  configOrQueryOrCollection: unknown,
+): LiveQueryResult
+export function useLiveQueryImpl(
+  configOrQueryOrCollection: unknown,
+  suspense: SuspenseBinding,
+): {
+  result: LiveQueryResult
+  client: DbClient | undefined
+  queryHash: string | undefined
+  observer: LiveQueryObserver<object, string | number>
+  /** Sync starts this render deferred, released if the render throws. */
+  deferredCollections: DeferredLiveQueryCollections
+}
+export function useLiveQueryImpl(
   configOrQueryOrCollection: any,
-  deps: Array<unknown> = [],
+  suspense?: SuspenseBinding,
 ) {
-  // Check if it's already a collection by checking for specific collection methods
-  const isCollection =
-    configOrQueryOrCollection &&
-    typeof configOrQueryOrCollection === `object` &&
-    typeof configOrQueryOrCollection.subscribeChanges === `function` &&
-    typeof configOrQueryOrCollection.startSyncImmediate === `function` &&
-    typeof configOrQueryOrCollection.id === `string`
+  const forSuspense = suspense !== undefined
+  const contextDbClient = useOptionalDbClient()
+  // Check if it's already a collection
+  const inputIsCollection = isCollection(configOrQueryOrCollection)
+  const dbClient: DbClient | undefined =
+    (inputIsCollection || typeof configOrQueryOrCollection !== `object`
+      ? undefined
+      : configOrQueryOrCollection?.client) ?? contextDbClient
 
-  // Use refs to cache collection and track dependencies
-  const collectionRef = useRef<Collection<object, string | number, {}> | null>(
-    null,
-  )
-  const depsRef = useRef<Array<unknown> | null>(null)
-  const configRef = useRef<unknown>(null)
+  const instanceRef = useRef<HookInstance | null>(null)
+  const instance: HookInstance = (instanceRef.current ??= {
+    collection: null,
+    identityDeps: null,
+    derivedIdentityProfiler: createDerivedIdentityProfiler(),
+    deferredCollections: new Set(),
+    sourceIds: createLiveQuerySourceIdClaims(),
+  })
+  // A commit releases the starts itself, so it drops the reclaim listener.
+  const resumeDeferredCollections = () => {
+    instance.cancelReclaimRelease?.()
+    instance.cancelReclaimRelease = undefined
+    resumeDeferredLiveQueryCollections(instance.deferredCollections)
+  }
 
-  // Use refs to track version and memoized snapshot
-  const versionRef = useRef(0)
-  const snapshotRef = useRef<{
-    collection: Collection<object, string | number, {}> | null
-    version: number
-  } | null>(null)
+  // The render boundary: a render that throws anywhere after preparation
+  // never commits, so it releases the sync starts it deferred here.
+  try {
+    const queryKey = !inputIsCollection
+      ? getLiveQueryKey(configOrQueryOrCollection)
+      : undefined
+    let preparedQueryValue: unknown | typeof unpreparedQueryValue =
+      unpreparedQueryValue
+    let identityDeps: ReadonlyArray<unknown>
 
-  // Check if we need to create/recreate the collection
-  const needsNewCollection =
-    !collectionRef.current ||
-    (isCollection && configRef.current !== configOrQueryOrCollection) ||
-    (!isCollection &&
-      (depsRef.current === null ||
-        depsRef.current.length !== deps.length ||
-        depsRef.current.some((dep, i) => dep !== deps[i])))
-
-  if (needsNewCollection) {
-    if (isCollection) {
-      // Warn when passing a collection directly with on-demand sync mode
-      // In on-demand mode, data is only loaded when queries with predicates request it
-      // Passing the collection directly doesn't provide any predicates, so no data loads
-      const syncMode = (
-        configOrQueryOrCollection as { config?: { syncMode?: string } }
-      ).config?.syncMode
-      if (syncMode === `on-demand`) {
-        console.warn(
-          `[useLiveQuery] Warning: Passing a collection with syncMode "on-demand" directly to useLiveQuery ` +
-            `will not load any data. In on-demand mode, data is only loaded when queries with predicates request it.\n\n` +
-            `Instead, use a query builder function:\n` +
-            `  const { data } = useLiveQuery((q) => q.from({ c: myCollection }).select(({ c }) => c))\n\n` +
-            `Or switch to syncMode "eager" if you want all data to sync automatically.`,
-        )
-      }
-      // It's already a collection, ensure sync is started for React hooks
-      configOrQueryOrCollection.startSyncImmediate()
-      collectionRef.current = configOrQueryOrCollection
-      configRef.current = configOrQueryOrCollection
+    if (queryKey) {
+      identityDeps = queryKey
+    } else if (inputIsCollection) {
+      identityDeps = []
     } else {
-      // Handle different callback return types
-      if (typeof configOrQueryOrCollection === `function`) {
-        // Call the function with a query builder to see what it returns
-        const queryBuilder = new BaseQueryBuilder() as InitialQueryBuilder
-        const result = configOrQueryOrCollection(queryBuilder)
+      const preparation = prepareDerivedQuery(
+        configOrQueryOrCollection,
+        instance.derivedIdentityProfiler,
+        getIdentityScope(instance.sourceIds, dbClient, `useLiveQuery`),
+        instance.deferredCollections,
+      )
+      preparedQueryValue = preparation.value
+      identityDeps = preparation.identityDeps
+    }
 
-        if (result === undefined || result === null) {
-          // Callback returned undefined/null - disabled query
-          collectionRef.current = null
-        } else if (result instanceof CollectionImpl) {
-          // Callback returned a Collection instance - use it directly
-          result.startSyncImmediate()
-          collectionRef.current = result
-        } else if (result instanceof BaseQueryBuilder) {
-          // Callback returned QueryBuilder - create live query collection using the original callback
-          // (not the result, since the result might be from a different query builder instance)
-          collectionRef.current = createLiveQueryCollection({
-            query: configOrQueryOrCollection,
-            startSync: true,
-            gcTime: DEFAULT_GC_TIME_MS,
-          })
-        } else if (result && typeof result === `object`) {
-          // Assume it's a LiveQueryCollectionConfig
-          collectionRef.current = createLiveQueryCollection({
-            startSync: true,
-            gcTime: DEFAULT_GC_TIME_MS,
-            ...result,
-          })
-        } else {
-          // Unexpected return type
-          throw new Error(
-            `useLiveQuery callback must return a QueryBuilder, LiveQueryCollectionConfig, Collection, undefined, or null. Got: ${typeof result}`,
+    // Check if we need to create/recreate the collection
+    let needsNewCollection =
+      suspense?.needsOwnCollection ||
+      !instance.collection ||
+      (inputIsCollection
+        ? instance.config !== configOrQueryOrCollection
+        : instance.client !== dbClient ||
+          !deepEquals(instance.identityDeps, identityDeps))
+
+    if (
+      needsNewCollection &&
+      !inputIsCollection &&
+      preparedQueryValue === unpreparedQueryValue
+    ) {
+      preparedQueryValue = prepareLiveQueryValue(
+        configOrQueryOrCollection,
+        dbClient,
+        instance.deferredCollections,
+      )
+    }
+
+    let queryHash = instance.queryHash
+    let commitWindow: (() => void) | undefined
+    let compile:
+      | ((
+          ownsCollection: boolean,
+          windowOwner: object,
+        ) => Collection<object, string | number, {}> | null)
+      | undefined
+    if (needsNewCollection) {
+      // Preparation rejects unhashable derived inputs; keyed inputs must hash.
+      queryHash = queryKey
+        ? getLiveQueryHash(preparedQueryValue, queryKey)
+        : getStableValueHash(
+            inputIsCollection
+              ? [`collection`, configOrQueryOrCollection.id]
+              : identityDeps,
+            `queryKey`,
+          )
+      if (inputIsCollection) {
+        // Warn when passing a collection directly with on-demand sync mode
+        // In on-demand mode, data is only loaded when queries with predicates request it
+        // Passing the collection directly doesn't provide any predicates, so no data loads
+        if (
+          /* @__PURE__ */ shouldWarnInDevelopment(
+            `TANSTACK_DB_DISABLE_QUERY_IDENTITY_WARNINGS`,
+          ) &&
+          process.env.NODE_ENV !== `production` &&
+          (configOrQueryOrCollection as { config?: { syncMode?: string } })
+            .config?.syncMode === `on-demand`
+        ) {
+          console.warn(
+            `[useLiveQuery] Warning: Passing a collection with syncMode "on-demand" directly to useLiveQuery ` +
+              `will not load any data. In on-demand mode, data is only loaded when queries with predicates request it.\n\n` +
+              `Instead, use a query builder function:\n` +
+              `  const { data } = useLiveQuery({ query: (q) => q.from({ c: myCollection }).select(({ c }) => c) })\n\n` +
+              `Or switch to syncMode "eager" if you want all data to sync automatically.`,
           )
         }
-        depsRef.current = [...deps]
+        // It's already a collection, ensure sync is started for React hooks
+        configOrQueryOrCollection.startSyncImmediate()
+        instance.collection = configOrQueryOrCollection
       } else {
-        // Original logic for config objects
-        collectionRef.current = createLiveQueryCollection({
-          startSync: true,
-          gcTime: DEFAULT_GC_TIME_MS,
-          ...configOrQueryOrCollection,
-        })
-        depsRef.current = [...deps]
-      }
-    }
-  }
-
-  // Reset refs when collection changes
-  if (needsNewCollection) {
-    versionRef.current = 0
-    snapshotRef.current = null
-  }
-
-  // Create stable subscribe function using ref
-  const subscribeRef = useRef<
-    ((onStoreChange: () => void) => () => void) | null
-  >(null)
-  if (!subscribeRef.current || needsNewCollection) {
-    subscribeRef.current = (onStoreChange: () => void) => {
-      // If no collection, return a no-op unsubscribe function
-      if (!collectionRef.current) {
-        return () => {}
-      }
-
-      const subscription = collectionRef.current.subscribeChanges(() => {
-        // Bump version on any change; getSnapshot will rebuild next time
-        versionRef.current += 1
-        onStoreChange()
-      })
-      // Collection may be ready and will not receive initial `subscribeChanges()`
-      if (collectionRef.current.status === `ready`) {
-        versionRef.current += 1
-        onStoreChange()
-      }
-      return () => {
-        subscription.unsubscribe()
-      }
-    }
-  }
-
-  // Create stable getSnapshot function using ref
-  const getSnapshotRef = useRef<
-    | (() => {
-        collection: Collection<object, string | number, {}> | null
-        version: number
-      })
-    | null
-  >(null)
-  if (!getSnapshotRef.current || needsNewCollection) {
-    getSnapshotRef.current = () => {
-      const currentVersion = versionRef.current
-      const currentCollection = collectionRef.current
-
-      // Recreate snapshot object only if version/collection changed
-      if (
-        !snapshotRef.current ||
-        snapshotRef.current.version !== currentVersion ||
-        snapshotRef.current.collection !== currentCollection
-      ) {
-        snapshotRef.current = {
-          collection: currentCollection,
-          version: currentVersion,
+        compile = (ownsCollection: boolean, windowOwner: object) => {
+          // A keyed query claims nothing, so it reports an unbound descriptor
+          // here; the other forms reported it when they claimed.
+          if (!dbClient && queryKey !== undefined) {
+            getPreparedSources(preparedQueryValue, dbClient, `useLiveQuery`)
+          }
+          const collection = resolveLiveQueryValue(preparedQueryValue, {
+            gcTime: forSuspense
+              ? DEFAULT_SUSPENSE_GC_TIME_MS
+              : DEFAULT_GC_TIME_MS,
+            // Suspense and client observers have distinct preload/snapshot
+            // policies, so neither uses equality-partition pooling.
+            pool: forSuspense || dbClient ? false : undefined,
+            previousCollection:
+              ownsCollection && instance.client === dbClient
+                ? instance.collection
+                : null,
+            windowOwner,
+            onWindowChange: (move) => {
+              commitWindow = move
+            },
+            // Without a DbClient, Suspense starts it through a preload below.
+            startSync: !forSuspense || dbClient !== undefined,
+          })
+          // A render that never commits releases its deferred sync starts
+          // when garbage collection reclaims the live query it built. A
+          // Collection the callback returned is not this render's to reclaim.
+          if (collection && !isCollection(preparedQueryValue)) {
+            instance.cancelReclaimRelease?.()
+            instance.cancelReclaimRelease = releaseDeferredOnReclaim(
+              collection,
+              instance.deferredCollections,
+            )
+          }
+          return collection
         }
+        instance.collection = suspense
+          ? suspense.resolve(preparedQueryValue, queryHash, dbClient, compile)
+          : compile(true, instance)
+        // An abandoned render must leave invalidation pending. Its retry or
+        // urgent replacement still prepares and commits the requested move.
+        if (!commitWindow) instance.identityDeps = [...identityDeps]
       }
-
-      return snapshotRef.current
-    }
-  }
-
-  // Use useSyncExternalStore to subscribe to collection changes
-  const snapshot = useSyncExternalStore(
-    subscribeRef.current,
-    getSnapshotRef.current,
-  )
-
-  // Track last snapshot (from useSyncExternalStore) and the returned value separately
-  const returnedSnapshotRef = useRef<{
-    collection: Collection<object, string | number, {}> | null
-    version: number
-  } | null>(null)
-  // Keep implementation return loose to satisfy overload signatures
-  const returnedRef = useRef<any>(null)
-
-  // Rebuild returned object only when the snapshot changes (version or collection identity)
-  if (
-    !returnedSnapshotRef.current ||
-    returnedSnapshotRef.current.version !== snapshot.version ||
-    returnedSnapshotRef.current.collection !== snapshot.collection
-  ) {
-    // Handle null collection case (when callback returns undefined/null)
-    if (!snapshot.collection) {
-      returnedRef.current = {
-        state: undefined,
-        data: undefined,
-        collection: undefined,
-        status: `disabled`,
-        isLoading: false,
-        isReady: true,
-        isIdle: false,
-        isError: false,
-        isCleanedUp: false,
-        isEnabled: false,
-      }
-    } else {
-      // Capture a stable view of entries for this snapshot to avoid tearing
-      const entries = Array.from(snapshot.collection.entries())
-      const config: CollectionConfigSingleRowOption<any, any, any> =
-        snapshot.collection.config
-      const singleResult = config.singleResult
-      let stateCache: Map<string | number, unknown> | null = null
-      let dataCache: Array<unknown> | null = null
-
-      returnedRef.current = {
-        get state() {
-          if (!stateCache) {
-            stateCache = new Map(entries)
-          }
-          return stateCache
-        },
-        get data() {
-          if (!dataCache) {
-            dataCache = entries.map(([, value]) => value)
-          }
-          return singleResult ? dataCache[0] : dataCache
-        },
-        collection: snapshot.collection,
-        status: snapshot.collection.status,
-        isLoading: snapshot.collection.status === `loading`,
-        isReady: snapshot.collection.status === `ready`,
-        isIdle: snapshot.collection.status === `idle`,
-        isError: snapshot.collection.status === `error`,
-        isCleanedUp: snapshot.collection.status === `cleaned-up`,
-        isEnabled: true,
-      }
+      instance.config = configOrQueryOrCollection
+      instance.client = dbClient
+      if (!commitWindow) instance.queryHash = queryHash
     }
 
-    // Remember the snapshot that produced this returned value
-    returnedSnapshotRef.current = snapshot
-  }
+    // A client-backed move retains the graph but binds a fresh observer to the
+    // requested page's transport hash. Peers keep their own snapshots/observers.
+    if (commitWindow && !dbClient) needsNewCollection = false
+    let observer = instance.observer!
+    let subscribe = instance.subscribe!
+    const watchCollection = () => {
+      // Recreate the observer when the underlying collection changes. The observer
+      // is not disposed explicitly here or on unmount: `useSyncExternalStore`
+      // unsubscribes it when the subscribe changes or the component unmounts, which
+      // detaches the collection subscription; the observer is then GC'd. (An unmount
+      // effect that disposed it would misfire under StrictMode/offscreen effect
+      // replay, leaving a disposed observer in the ref.)
+      // Defer the initial notify: useSyncExternalStore must not be notified
+      // synchronously during subscribe.
+      // Wholesale mode: React re-reads getSnapshot() on notify, keeps the
+      // hook's pre-observer loading policy, and — because wholesale delivers
+      // nothing synchronously during subscribe — never notifies
+      // useSyncExternalStore inside its own subscribe call.
+      observer = createLiveQueryObserver(instance.collection, {
+        mode: `wholesale`,
+        client: dbClient,
+        queryHash,
+        onPreload: resumeDeferredCollections,
+        suspendUntilReady: forSuspense,
+      })
+      // The subscribe function stays bound to the observer that created it.
+      subscribe = (onStoreChange: () => void) => {
+        const unsubscribe = observer.subscribe(onStoreChange)
+        resumeDeferredCollections()
+        return unsubscribe
+      }
+    }
+    if (needsNewCollection) watchCollection()
+    // Until commit, a proposed page's observer and transport identity belong
+    // only to this render. Cancellation must leave the committed seed intact.
+    useWindowCommitEffect(() => {
+      if (commitWindow) {
+        instance.identityDeps = [...identityDeps]
+        instance.queryHash = queryHash
+        instance.observer = observer
+        instance.subscribe = subscribe
+        commitWindow()
+      }
+      claim?.()
+    })
+    // A Suspense render asks for its data. Preloading starts the sync run, so a
+    // source that already holds the rows makes it ready before the snapshot is
+    // read instead of suspending once. useLiveSuspenseQuery surfaces failures.
+    // A DbClient defers source starts past render and owns its streamed query.
+    if (
+      forSuspense &&
+      !dbClient &&
+      (instance.collection?.status === `idle` ||
+        instance.collection?.status === `cleaned-up`)
+    ) {
+      observer.preload().catch(() => {})
+    }
 
-  return returnedRef.current!
+    const privateCollection = compile && suspense?.forkReady(observer, compile)
+    if (privateCollection) {
+      instance.collection = privateCollection
+      watchCollection()
+    }
+    if (!commitWindow) {
+      instance.observer = observer
+      instance.subscribe = subscribe
+    }
+    const returned = useSyncExternalStore(
+      subscribe,
+      () => {
+        const snapshot = observer.getSnapshot()
+        return suspense ? suspense.read(snapshot) : snapshot
+      },
+      () => {
+        const snapshot = observer.getServerSnapshot(forSuspense)
+        return suspense ? suspense.read(snapshot) : snapshot
+      },
+    )
+    const claim = returned.isReady ? suspense?.claim() : undefined
+    // Pass render-local metadata directly to the Suspense wrapper. The public
+    // hook returns the observer's stable snapshot without a wrapper allocation.
+    if (forSuspense) {
+      return {
+        result: returned,
+        client: dbClient,
+        queryHash,
+        observer,
+        deferredCollections: instance.deferredCollections,
+      }
+    }
+    return returned
+  } catch (error) {
+    return rejectLiveQueryInput(instance.deferredCollections, error)
+  }
 }

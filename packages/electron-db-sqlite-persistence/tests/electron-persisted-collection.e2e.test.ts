@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, afterEach, beforeAll } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe } from 'vitest'
 import { BTreeIndex, createCollection } from '@tanstack/db'
 import { persistedCollectionOptions } from '@tanstack/db-sqlite-persistence-core'
 import { createNodeSQLitePersistence } from '@tanstack/node-db-sqlite-persistence'
@@ -10,7 +10,10 @@ import {
   createElectronSQLitePersistence,
   exposeElectronSQLitePersistence,
 } from '../src'
-import { generateSeedData } from '../../db-collection-e2e/src/fixtures/seed-data'
+import {
+  captureSeedData,
+  generateSeedData,
+} from '../../db-collection-e2e/src/fixtures/seed-data'
 import { runPersistedCollectionConformanceSuite } from '../../db-sqlite-persistence-core/tests/contracts/persisted-collection-conformance-contract'
 import {
   createElectronRuntimeBridgeInvoke,
@@ -128,7 +131,7 @@ function createPersistedCollection<T extends PersistableRow>(
     }
     seedSequence++
     await persistence.adapter.applyCommittedTx(
-      id,
+      { kind: `eager`, collectionId: id },
       createSeedTx(id, seedSequence, rows),
     )
   }
@@ -151,15 +154,13 @@ function createPersistedCollection<T extends PersistableRow>(
 }
 
 type PersistedTransactionHandle = {
-  isPersisted: {
-    promise: Promise<unknown>
-  }
+  when: (state: 'settled') => Promise<unknown>
 }
 
 async function waitForPersisted(
   transaction: PersistedTransactionHandle,
 ): Promise<void> {
-  await transaction.isPersisted.promise
+  await transaction.when(`settled`)
 }
 
 async function seedCollection<T extends PersistableRow>(
@@ -217,6 +218,11 @@ beforeAll(async () => {
   const suiteId = Date.now().toString(36)
   const invokeHarness = createInvokeHarness(dbPath)
   const seedData = generateSeedData()
+  const fixture = captureSeedData(seedData, {
+    registration:
+      'packages/electron-db-sqlite-persistence/tests/electron-persisted-collection.e2e.test.ts',
+    provider: 'Electron invoke test harness',
+  })
 
   const eagerUsers = createPersistedCollection<User>(
     invokeHarness.invoke,
@@ -261,6 +267,7 @@ beforeAll(async () => {
   await onDemandComments.seedPersisted(seedData.comments)
 
   config = {
+    fixture,
     collections: {
       eager: {
         users: eagerUsers.collection,
@@ -294,6 +301,11 @@ beforeAll(async () => {
         insertRowIntoCollections(
           [eagerPosts.collection, onDemandPosts.collection],
           post,
+        ),
+      deletePost: async (id) =>
+        deleteRowAcrossCollections(
+          [eagerPosts.collection, onDemandPosts.collection],
+          id,
         ),
     },
     setup: async () => {},
@@ -344,7 +356,9 @@ const conformanceMode = isElectronFullE2EEnabled()
   ? `real electron ipc`
   : `in-process invoke`
 
-runPersistedCollectionConformanceSuite(
-  `electron persisted collection conformance (${conformanceMode})`,
-  getConfig,
-)
+describe(`Electron persisted collection satisfies the shared persisted collection conformance contract`, () => {
+  runPersistedCollectionConformanceSuite(
+    `electron persisted collection conformance (${conformanceMode})`,
+    getConfig,
+  )
+})

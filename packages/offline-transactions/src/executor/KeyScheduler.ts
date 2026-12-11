@@ -1,67 +1,64 @@
-import { withSyncSpan } from '../telemetry/tracer'
 import type { OfflineTransaction } from '../types'
 
 export class KeyScheduler {
   private pendingTransactions: Array<OfflineTransaction> = []
-  private isRunning = false
+  private activeTransactionId: string | undefined
 
-  schedule(transaction: OfflineTransaction): void {
-    withSyncSpan(
-      `scheduler.schedule`,
-      {
-        'transaction.id': transaction.id,
-        queueLength: this.pendingTransactions.length,
-      },
-      () => {
-        this.pendingTransactions.push(transaction)
-        // Sort by creation time to maintain FIFO order
-        this.pendingTransactions.sort(
-          (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
-        )
-      },
+  schedule(transaction: OfflineTransaction): boolean {
+    // Development-only oracle probes read this. The published build removes
+    // this guard and its probes (scripts/strip-oracle-probes.mjs). A bundler
+    // that sets NODE_ENV and bundles these sources folds it to `false` and
+    // removes them; the typeof check keeps an unbundled module from throwing
+    // where `process` does not exist.
+    const probing =
+      typeof process === `undefined`
+        ? false
+        : process.env.NODE_ENV !== `production`
+    const duplicate = this.pendingTransactions.some(
+      (pending) => pending.id === transaction.id,
     )
+    // Development-only oracle probe; a production build removes it.
+    probing &&
+      (
+        globalThis as {
+          __oracleProbe?: (name: string, condition: unknown) => void
+        }
+      ).__oracleProbe?.(`offline-transactions#duplicate-schedule`, duplicate)
+    if (duplicate) return false
+    this.pendingTransactions.push(transaction)
+    // Sort by creation time to maintain FIFO order
+    this.pendingTransactions.sort(
+      (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
+    )
+    return true
   }
 
   getNext(): OfflineTransaction | undefined {
-    return withSyncSpan(
-      `scheduler.getNext`,
-      { pendingCount: this.pendingTransactions.length },
-      (span) => {
-        if (this.isRunning || this.pendingTransactions.length === 0) {
-          span.setAttribute(`result`, `empty`)
-          return undefined
-        }
-
-        const firstTransaction = this.pendingTransactions[0]!
-
-        if (!this.isReadyToRun(firstTransaction)) {
-          span.setAttribute(`result`, `waiting_for_first`)
-          span.setAttribute(`transaction.id`, firstTransaction.id)
-          return undefined
-        }
-
-        span.setAttribute(`result`, `found`)
-        span.setAttribute(`transaction.id`, firstTransaction.id)
-        return firstTransaction
-      },
-    )
+    if (
+      this.activeTransactionId !== undefined ||
+      this.pendingTransactions.length === 0
+    ) {
+      return undefined
+    }
+    const firstTransaction = this.pendingTransactions[0]!
+    return this.isReadyToRun(firstTransaction) ? firstTransaction : undefined
   }
 
   private isReadyToRun(transaction: OfflineTransaction): boolean {
     return Date.now() >= transaction.nextAttemptAt
   }
 
-  markStarted(_transaction: OfflineTransaction): void {
-    this.isRunning = true
+  markStarted(transaction: OfflineTransaction): void {
+    this.activeTransactionId = transaction.id
   }
 
   markCompleted(transaction: OfflineTransaction): void {
     this.removeTransaction(transaction)
-    this.isRunning = false
+    this.activeTransactionId = undefined
   }
 
   markFailed(_transaction: OfflineTransaction): void {
-    this.isRunning = false
+    this.activeTransactionId = undefined
   }
 
   private removeTransaction(transaction: OfflineTransaction): void {
@@ -74,16 +71,7 @@ export class KeyScheduler {
   }
 
   updateTransaction(transaction: OfflineTransaction): void {
-    const index = this.pendingTransactions.findIndex(
-      (tx) => tx.id === transaction.id,
-    )
-    if (index >= 0) {
-      this.pendingTransactions[index] = transaction
-      // Re-sort to maintain FIFO order after update
-      this.pendingTransactions.sort(
-        (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
-      )
-    }
+    this.updateTransactions([transaction])
   }
 
   getPendingCount(): number {
@@ -91,12 +79,23 @@ export class KeyScheduler {
   }
 
   getRunningCount(): number {
-    return this.isRunning ? 1 : 0
+    return this.activeTransactionId === undefined ? 0 : 1
   }
 
   clear(): void {
     this.pendingTransactions = []
-    this.isRunning = false
+    this.activeTransactionId = undefined
+  }
+
+  /** @internal Reconcile one replay snapshot without canceling issued work. */
+  removePendingTransactions(transactionIds: Iterable<string>): Array<string> {
+    const ids = new Set(transactionIds)
+    if (this.activeTransactionId !== undefined)
+      ids.delete(this.activeTransactionId)
+    this.pendingTransactions = this.pendingTransactions.filter(
+      ({ id }) => !ids.has(id),
+    )
+    return [...ids]
   }
 
   getAllPendingTransactions(): Array<OfflineTransaction> {
@@ -104,14 +103,12 @@ export class KeyScheduler {
   }
 
   updateTransactions(updatedTransactions: Array<OfflineTransaction>): void {
-    for (const updatedTx of updatedTransactions) {
-      const index = this.pendingTransactions.findIndex(
-        (tx) => tx.id === updatedTx.id,
-      )
-      if (index >= 0) {
-        this.pendingTransactions[index] = updatedTx
-      }
-    }
+    const updatedById = new Map(
+      updatedTransactions.map((transaction) => [transaction.id, transaction]),
+    )
+    this.pendingTransactions = this.pendingTransactions.map(
+      (transaction) => updatedById.get(transaction.id) ?? transaction,
+    )
     // Re-sort to maintain FIFO order after updates
     this.pendingTransactions.sort(
       (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),

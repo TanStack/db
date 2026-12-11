@@ -1,29 +1,37 @@
+import { computed, reactive, ref, shallowRef, toValue, watchEffect } from 'vue'
 import {
-  computed,
-  getCurrentInstance,
-  nextTick,
-  onUnmounted,
-  reactive,
-  ref,
-  toValue,
-  watchEffect,
-} from 'vue'
-import { createLiveQueryCollection } from '@tanstack/db'
+  createLiveQueryObserver,
+  getLiveQueryStatusFlags,
+  getPublicCollection,
+  isCollection,
+  isSingleResultCollection,
+  resolveLiveQueryValue,
+} from '@tanstack/db'
 import type {
   ChangeMessage,
   Collection,
-  CollectionConfigSingleRowOption,
   CollectionStatus,
   Context,
   GetResult,
+  HealthNode,
   InferResultType,
   InitialQueryBuilder,
-  LiveQueryCollectionConfig,
+  LiveQueryHookConfig,
+  LiveQueryObserver,
+  LiveQueryStatusFlags,
   NonSingleResult,
   QueryBuilder,
   SingleResult,
 } from '@tanstack/db'
 import type { ComputedRef, MaybeRefOrGetter } from 'vue'
+
+const DEFAULT_GC_TIME_MS = 1
+
+/** Copy a snapshot's ordered rows; a single-result query's `data` is one row. */
+function snapshotRows(data: unknown): Array<any> {
+  if (Array.isArray(data)) return [...data]
+  return data === undefined ? [] : [data]
+}
 
 /**
  * Return type for useLiveQuery hook
@@ -34,51 +42,60 @@ import type { ComputedRef, MaybeRefOrGetter } from 'vue'
  * @property isLoading - True while initial query data is loading
  * @property isReady - True when query has received first data and is ready
  * @property isIdle - True when query hasn't started yet
- * @property isError - True when query encountered an error
+ * @property isLoadingError - True when the first load failed
  * @property isCleanedUp - True when query has been cleaned up
  */
-export interface UseLiveQueryReturn<TContext extends Context> {
+/** The status and flag refs every `useLiveQuery` result has. */
+export type UseLiveQueryFlags = {
+  status: ComputedRef<CollectionStatus>
+} & {
+  [K in keyof LiveQueryStatusFlags]: ComputedRef<LiveQueryStatusFlags[K]>
+}
+
+export interface UseLiveQueryReturn<
+  TContext extends Context,
+> extends UseLiveQueryFlags {
   state: ComputedRef<Map<string | number, GetResult<TContext>>>
   data: ComputedRef<InferResultType<TContext>>
   collection: ComputedRef<Collection<GetResult<TContext>, string | number, {}>>
-  status: ComputedRef<CollectionStatus>
-  isLoading: ComputedRef<boolean>
-  isReady: ComputedRef<boolean>
-  isIdle: ComputedRef<boolean>
-  isError: ComputedRef<boolean>
-  isCleanedUp: ComputedRef<boolean>
+}
+
+type InferConditionalResultType<TContext extends Context> =
+  TContext extends SingleResult
+    ? InferResultType<TContext> | []
+    : InferResultType<TContext>
+
+export type ConditionalUseLiveQueryReturn<TContext extends Context> = Omit<
+  UseLiveQueryReturn<TContext>,
+  `data` | `collection` | `status`
+> & {
+  data: ComputedRef<InferConditionalResultType<TContext>>
+  collection: ComputedRef<Collection<
+    GetResult<TContext>,
+    string | number,
+    {}
+  > | null>
+  status: ComputedRef<CollectionStatus | `disabled`>
 }
 
 export interface UseLiveQueryReturnWithCollection<
   T extends object,
   TKey extends string | number,
   TUtils extends Record<string, any>,
-> {
+> extends UseLiveQueryFlags {
   state: ComputedRef<Map<TKey, T>>
   data: ComputedRef<Array<T>>
   collection: ComputedRef<Collection<T, TKey, TUtils>>
-  status: ComputedRef<CollectionStatus>
-  isLoading: ComputedRef<boolean>
-  isReady: ComputedRef<boolean>
-  isIdle: ComputedRef<boolean>
-  isError: ComputedRef<boolean>
-  isCleanedUp: ComputedRef<boolean>
 }
 
 export interface UseLiveQueryReturnWithSingleResultCollection<
   T extends object,
   TKey extends string | number,
   TUtils extends Record<string, any>,
-> {
+> extends UseLiveQueryFlags {
   state: ComputedRef<Map<TKey, T>>
   data: ComputedRef<T | undefined>
   collection: ComputedRef<Collection<T, TKey, TUtils> & SingleResult>
-  status: ComputedRef<CollectionStatus>
-  isLoading: ComputedRef<boolean>
-  isReady: ComputedRef<boolean>
-  isIdle: ComputedRef<boolean>
-  isError: ComputedRef<boolean>
-  isCleanedUp: ComputedRef<boolean>
 }
 
 /**
@@ -119,13 +136,13 @@ export interface UseLiveQueryReturnWithSingleResultCollection<
  *
  * @example
  * // Handle loading and error states in template
- * const { data, isLoading, isError, status } = useLiveQuery((q) =>
+ * const { data, isLoading, isLoadingError, status } = useLiveQuery((q) =>
  *   q.from({ todos: todoCollection })
  * )
  *
  * // In template:
  * // <div v-if="isLoading">Loading...</div>
- * // <div v-else-if="isError">Error: {{ status }}</div>
+ * // <div v-else-if="isLoadingError">Error: {{ status }}</div>
  * // <ul v-else>
  * //   <li v-for="todo in data" :key="todo.id">{{ todo.text }}</li>
  * // </ul>
@@ -142,7 +159,7 @@ export function useLiveQuery<TContext extends Context>(
     q: InitialQueryBuilder,
   ) => QueryBuilder<TContext> | undefined | null,
   deps?: Array<MaybeRefOrGetter<unknown>>,
-): UseLiveQueryReturn<TContext>
+): ConditionalUseLiveQueryReturn<TContext>
 
 /**
  * Create a live query using configuration object
@@ -166,19 +183,19 @@ export function useLiveQuery<TContext extends Context>(
  *
  * @example
  * // Handle all states uniformly
- * const { data, isLoading, isReady, isError } = useLiveQuery({
+ * const { data, isLoading, isReady, isLoadingError } = useLiveQuery({
  *   query: (q) => q.from({ items: itemCollection })
  * })
  *
  * // In template:
  * // <div v-if="isLoading">Loading...</div>
- * // <div v-else-if="isError">Something went wrong</div>
+ * // <div v-else-if="isLoadingError">Something went wrong</div>
  * // <div v-else-if="!isReady">Preparing...</div>
  * // <div v-else>{{ data.length }} items loaded</div>
  */
 // Overload 2: Accept config object
 export function useLiveQuery<TContext extends Context>(
-  config: LiveQueryCollectionConfig<TContext>,
+  config: LiveQueryHookConfig<TContext>,
   deps?: Array<MaybeRefOrGetter<unknown>>,
 ): UseLiveQueryReturn<TContext>
 
@@ -212,11 +229,11 @@ export function useLiveQuery<TContext extends Context>(
  *
  * @example
  * // Handle states consistently
- * const { data, isLoading, isError } = useLiveQuery(sharedQuery)
+ * const { data, isLoading, isLoadingError } = useLiveQuery(sharedQuery)
  *
  * // In template:
  * // <div v-if="isLoading">Loading...</div>
- * // <div v-else-if="isError">Error loading data</div>
+ * // <div v-else-if="isLoadingError">Error loading data</div>
  * // <div v-else>
  * //   <Item v-for="item in data" :key="item.id" v-bind="item" />
  * // </div>
@@ -248,32 +265,29 @@ export function useLiveQuery(
   configOrQueryOrCollection: any,
   deps: Array<MaybeRefOrGetter<unknown>> = [],
 ): UseLiveQueryReturn<any> | UseLiveQueryReturnWithCollection<any, any, any> {
-  const collection = computed(() => {
-    // First check if the original parameter might be a ref/getter
-    // by seeing if toValue returns something different than the original
+  let previousCollection: ReturnType<typeof resolveLiveQueryValue> = null
+  const resolveNext = (value: unknown) =>
+    (previousCollection = resolveLiveQueryValue(value, {
+      gcTime: DEFAULT_GC_TIME_MS,
+      previousCollection,
+      windowOwner: resolveNext,
+    }))
+  const resolveInput = () => {
+    // Unwrap refs before preparing the query.
     // NOTE: Don't call toValue on functions - toValue treats functions as getters and calls them!
     let unwrappedParam = configOrQueryOrCollection
     if (typeof configOrQueryOrCollection !== `function`) {
       try {
-        const potentiallyUnwrapped = toValue(configOrQueryOrCollection)
-        if (potentiallyUnwrapped !== configOrQueryOrCollection) {
-          unwrappedParam = potentiallyUnwrapped
-        }
+        unwrappedParam = toValue(configOrQueryOrCollection)
       } catch {
-        // If toValue fails, use original parameter
-        unwrappedParam = configOrQueryOrCollection
+        // Use the original input if unwrapping fails.
       }
     }
 
-    // Check if it's already a collection by checking for specific collection methods
-    const isCollection =
-      unwrappedParam &&
-      typeof unwrappedParam === `object` &&
-      typeof unwrappedParam.subscribeChanges === `function` &&
-      typeof unwrappedParam.startSyncImmediate === `function` &&
-      typeof unwrappedParam.id === `string`
+    // Check if it's already a collection
+    const inputIsCollection = isCollection(unwrappedParam)
 
-    if (isCollection) {
+    if (inputIsCollection) {
       // Warn when passing a collection directly with on-demand sync mode
       // In on-demand mode, data is only loaded when queries with predicates request it
       // Passing the collection directly doesn't provide any predicates, so no data loads
@@ -293,127 +307,94 @@ export function useLiveQuery(
       if (unwrappedParam.status === `idle`) {
         unwrappedParam.startSyncImmediate()
       }
+      previousCollection = null
       return unwrappedParam
     }
 
     // Reference deps to make computed reactive to them
     deps.forEach((dep) => toValue(dep))
 
-    // Ensure we always start sync for Vue hooks
-    if (typeof unwrappedParam === `function`) {
-      // To avoid calling the query function twice, we wrap it to handle null/undefined returns
-      // The wrapper will be called once by createLiveQueryCollection
-      const wrappedQuery = (q: InitialQueryBuilder) => {
-        const result = unwrappedParam(q)
-        // If the query function returns null/undefined, throw a special error
-        // that we'll catch to return null collection
-        if (result === undefined || result === null) {
-          throw new Error(`__DISABLED_QUERY__`)
-        }
-        return result
-      }
-
+    // The shared resolver prepares query callbacks and disabled inputs.
+    return resolveNext(unwrappedParam)
+  }
+  // The input's live-query Collection, or the error resolving it threw. A
+  // Vue computed that throws serves its previous value on the next read, so
+  // this one never throws; each reader rethrows the error.
+  const resolved = computed(
+    (): {
+      collection?: ReturnType<typeof resolveInput>
+      error?: unknown
+    } => {
       try {
-        return createLiveQueryCollection({
-          query: wrappedQuery,
-          startSync: true,
-        })
+        return { collection: resolveInput() }
       } catch (error) {
-        // Check if this is our special disabled query marker
-        if (error instanceof Error && error.message === `__DISABLED_QUERY__`) {
-          return null
-        }
-        // Re-throw other errors
-        throw error
+        return { error }
       }
-    } else {
-      return createLiveQueryCollection({
-        ...unwrappedParam,
-        startSync: true,
-      })
-    }
+    },
+  )
+  const collection = computed(() => {
+    const { collection: current, error } = resolved.value
+    if (error !== undefined) throw error
+    return current
   })
 
   // Reactive state that gets updated granularly through change events
   const state = reactive(new Map<string | number, any>())
 
   // Reactive data array that maintains sorted order
-  const internalData = reactive<Array<any>>([])
+  const internalData = ref<Array<any>>([])
 
-  // Computed wrapper for the data to match expected return type
-  // Returns single item for singleResult collections, array otherwise
-  const data = computed(() => {
-    const currentCollection = collection.value
-    if (!currentCollection) {
-      return internalData
-    }
-    const config: CollectionConfigSingleRowOption<any, any, any> =
-      currentCollection.config
-    return config.singleResult ? internalData[0] : internalData
-  })
+  // Returns single item for singleResult collections, array otherwise. The
+  // effect below sets `singleResult`, so reading data never compiles a query.
+  const singleResult = ref(false)
+  const data = computed(() =>
+    singleResult.value ? internalData.value[0] : internalData.value,
+  )
 
   // Track collection status reactively
   const status = ref(
     collection.value ? collection.value.status : (`disabled` as const),
   )
+  const health = shallowRef<HealthNode | undefined>(undefined)
+  // Every status flag comes from the shared rule; a disabled query is ready.
+  const flags = computed(() =>
+    getLiveQueryStatusFlags(status.value as CollectionStatus, health.value),
+  )
 
-  // Helper to sync data array from collection in correct order
-  const syncDataFromCollection = (
-    currentCollection: Collection<any, any, any>,
-  ) => {
-    internalData.length = 0
-    internalData.push(...Array.from(currentCollection.values()))
+  // The shared observer owns subscription, the ready-race, and status; Vue
+  // materializes into its own reactive map (granular) + ordered array.
+  const syncFromObserver = (observer: LiveQueryObserver<any, any>) => {
+    const snapshot = observer.getSnapshot()
+    status.value = snapshot.status as CollectionStatus
+    health.value = snapshot.health
+    internalData.value = snapshotRows(snapshot.data)
   }
-
-  // Track current unsubscribe function
-  let currentUnsubscribe: (() => void) | null = null
 
   // Watch for collection changes and subscribe to updates
   watchEffect((onInvalidate) => {
-    const currentCollection = collection.value
+    // watchEffect runs the previous observer's cleanup before this callback.
+    // Clear its rows before resolving: a compile rejection must not leave them
+    // visible through Vue's cached computed value.
+    state.clear()
+    internalData.value = []
+
+    const { collection: currentCollection, error } = resolved.value
+    if (error !== undefined) throw error
+    singleResult.value =
+      !!currentCollection && isSingleResultCollection(currentCollection)
 
     // Handle null collection (disabled query)
     if (!currentCollection) {
       status.value = `disabled` as const
-      state.clear()
-      internalData.length = 0
-      if (currentUnsubscribe) {
-        currentUnsubscribe()
-        currentUnsubscribe = null
-      }
+      health.value = undefined
       return
     }
 
-    // Update status ref whenever the effect runs
-    status.value = currentCollection.status
-
-    // Clean up previous subscription
-    if (currentUnsubscribe) {
-      currentUnsubscribe()
-    }
-
-    // Initialize state with current collection data
-    state.clear()
-    for (const [key, value] of currentCollection.entries()) {
-      state.set(key, value)
-    }
-
-    // Initialize data array in correct order
-    syncDataFromCollection(currentCollection)
-
-    // Listen for the first ready event to catch status transitions
-    // that might not trigger change events (fixes async status transition bug)
-    currentCollection.onFirstReady(() => {
-      // Use nextTick to ensure Vue reactivity updates properly
-      nextTick(() => {
-        status.value = currentCollection.status
-      })
-    })
-
-    // Subscribe to collection changes with granular updates
-    const subscription = currentCollection.subscribeChanges(
-      (changes: Array<ChangeMessage<any>>) => {
-        // Apply each change individually to the reactive state
+    // Initial rows arrive as the observer's first delta (includeInitialState);
+    // apply them and every subsequent delta granularly to the reactive map.
+    const observer = createLiveQueryObserver(currentCollection)
+    observer.subscribe((changes: Array<ChangeMessage<any>> | undefined) => {
+      if (changes) {
         for (const change of changes) {
           switch (change.type) {
             case `insert`:
@@ -425,54 +406,36 @@ export function useLiveQuery(
               break
           }
         }
-
-        // Update the data array to maintain sorted order
-        syncDataFromCollection(currentCollection)
-        // Update status ref on every change
-        status.value = currentCollection.status
-      },
-      {
-        includeInitialState: true,
-      },
-    )
-
-    currentUnsubscribe = subscription.unsubscribe.bind(subscription)
-
-    // Preload collection data if not already started
-    if (currentCollection.status === `idle`) {
-      currentCollection.preload().catch(console.error)
-    }
+      } else {
+        // Cleanup and other status-only publications carry no row deltas.
+        // Rebuild the keyed view so it cannot diverge from ordered data.
+        state.clear()
+        for (const [key, value] of observer.getSnapshot().state ?? []) {
+          state.set(key, value)
+        }
+      }
+      syncFromObserver(observer)
+    })
+    syncFromObserver(observer)
 
     // Cleanup when effect is invalidated
     onInvalidate(() => {
-      if (currentUnsubscribe) {
-        currentUnsubscribe()
-        currentUnsubscribe = null
-      }
+      observer.dispose()
     })
   })
-
-  // Cleanup on unmount (only if we're in a component context)
-  const instance = getCurrentInstance()
-  if (instance) {
-    onUnmounted(() => {
-      if (currentUnsubscribe) {
-        currentUnsubscribe()
-      }
-    })
-  }
 
   return {
     state: computed(() => state),
     data,
-    collection: computed(() => collection.value),
+    collection: computed(() => getPublicCollection(collection.value)),
     status: computed(() => status.value),
-    isLoading: computed(() => status.value === `loading`),
-    isReady: computed(
-      () => status.value === `ready` || status.value === `disabled`,
-    ),
-    isIdle: computed(() => status.value === `idle`),
-    isError: computed(() => status.value === `error`),
-    isCleanedUp: computed(() => status.value === `cleaned-up`),
+    isLoading: computed(() => flags.value.isLoading),
+    isReady: computed(() => flags.value.isReady || status.value === `disabled`),
+    isIdle: computed(() => flags.value.isIdle),
+    isLoadingError: computed(() => flags.value.isLoadingError),
+    isCrashed: computed(() => flags.value.isCrashed),
+    isCleanedUp: computed(() => flags.value.isCleanedUp),
+    isSyncError: computed(() => flags.value.isSyncError),
+    health: computed(() => health.value),
   }
 }

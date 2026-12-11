@@ -1,9 +1,5 @@
 import { createCollection } from '../collection/index.js'
 import { CollectionConfigBuilder } from './live/collection-config-builder.js'
-import {
-  getBuilderFromConfig,
-  registerCollectionBuilder,
-} from './live/collection-registry.js'
 import type { LiveQueryCollectionUtils } from './live/collection-config-builder.js'
 import type { LiveQueryCollectionConfig } from './live/types.js'
 import type {
@@ -190,9 +186,13 @@ export function createLiveQueryCollection<
     // been validated by the public signatures, but the branch loses that precision.
     const options = liveQueryCollectionOptions(config as any)
 
-    // Merge custom utils if provided, preserving the getBuilder() method for dependency tracking
+    // Merge custom utils without evaluating internal getters such as
+    // lastSubsetError into stale data properties.
     if (config.utils) {
-      options.utils = { ...options.utils, ...config.utils }
+      Object.defineProperties(
+        options.utils,
+        Object.getOwnPropertyDescriptors(config.utils),
+      )
     }
 
     return bridgeToCreateCollection(options) as CollectionForContext<
@@ -212,16 +212,9 @@ function bridgeToCreateCollection<
 >(
   options: CollectionConfig<TResult> & { utils: TUtils },
 ): Collection<TResult, string | number, TUtils> {
-  const collection = createCollection(options as any) as unknown as Collection<
+  return createCollection(options as any) as unknown as Collection<
     TResult,
     string | number,
-    LiveQueryCollectionUtils
+    TUtils
   >
-
-  const builder = getBuilderFromConfig(options)
-  if (builder) {
-    registerCollectionBuilder(collection, builder)
-  }
-
-  return collection as unknown as Collection<TResult, string | number, TUtils>
 }
