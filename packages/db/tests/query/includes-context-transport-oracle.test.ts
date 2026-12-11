@@ -687,12 +687,10 @@ async function runCorrelationDomainCell({
       const queryRef = () =>
         q
           .from({
-            ref: q
-              .from({ child: children.collection })
-              .select(({ child }) => ({
-                id: child.id,
-                parentGroup: child.parentGroup,
-              })),
+            ref: q.from({ child: children.collection }).select(({ child }) => ({
+              id: child.id,
+              parentGroup: child.parentGroup,
+            })),
           })
           .where(({ ref }) => eq(ref.parentGroup, parent.group))
           .orderBy(({ ref }) => ref.id)
@@ -711,13 +709,15 @@ async function runCorrelationDomainCell({
           })
           .where(({ grouped }) => eq(grouped.parentGroup, parent.group))
           .select(({ grouped }) => ({ id: grouped.parentGroup }))
-      const rows =
+      // Each boundary builds a differently typed query, so each is included
+      // on its own branch.
+      const included =
         boundary === `direct`
-          ? direct()
+          ? includeInEveryForm(direct())
           : boundary === `query-ref`
-            ? queryRef()
-            : groupedQueryRef()
-      return { id: parent.id, ...includeInEveryForm(rows) }
+            ? includeInEveryForm(queryRef())
+            : includeInEveryForm(groupedQueryRef())
+      return { id: parent.id, ...included }
     }),
   )
 
@@ -729,7 +729,13 @@ async function runCorrelationDomainCell({
   }
   const assertResult = () => {
     for (const parentId of [1, 2])
-      expectEveryForm(live.get(parentId)!, ids, expected(parentId))
+      expectEveryForm(
+        // A grouped row's id is its group value, which the correlation
+        // filter keeps non-null, so every boundary yields numeric ids.
+        live.get(parentId)! as unknown as MaterializedForms<{ id: number }>,
+        ids,
+        expected(parentId),
+      )
   }
 
   await runWithCleanup(live, [parents, children], async () => {
