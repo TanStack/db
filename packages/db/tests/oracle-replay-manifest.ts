@@ -1193,6 +1193,16 @@ const ownerGroups: ReadonlyArray<
     `enumerated-calibration enumerated-calibration-neighbor`,
   ],
   [
+    `db/tests/oracle-replay-campaign-kind-oracle.test.ts`,
+    `oracle-replay`,
+    `campaign-kind`,
+  ],
+  [
+    `db/tests/source-health-host-support-oracle.test.ts`,
+    `source-health`,
+    `host-rejection-observation`,
+  ],
+  [
     `db-ivm/tests/structural-identity-oracle.property.test.ts`,
     `structural-identity`,
     `equal-representations independent-values`,
@@ -1847,6 +1857,7 @@ const ownerGroups: ReadonlyArray<
     `ivm`,
     `multiset-consolidate`,
   ],
+  [`db-ivm/tests/d2-work-oracle.property.test.ts`, `ivm`, `d2-operator-work`],
   [
     `electric-db-collection/tests/electric-oracle.property.test.ts`,
     `electric`,
@@ -2750,8 +2761,9 @@ const reseededProperties = new Set<string>()
 
 // These owners gained generated histories after their enumerated conversion.
 // Registry membership records their owner; it must not freeze campaign kind.
-// The receiving-declaration check in oracle-replay.test.ts keeps this list
-// aligned with the actual histories.arbitrary declarations in those owners.
+// oracle-replay.campaign-kind (oracle-replay-campaign-kind-oracle.test.ts)
+// keeps this list aligned with the actual histories.arbitrary declarations of
+// every converted owner.
 const generatedConvertedProperties = new Set([
   `includes-functional-projection.joined-union-input`,
   `includes-functional-projection.effect-joined-union-input`,
@@ -2823,6 +2835,8 @@ const generatedConvertedProperties = new Set([
   `subscription-reentrancy.emit-result`,
   `subscription-reentrancy.queued-replay`,
   `subscription-reentrancy.abort-startup`,
+  `subscription-reentrancy.loading-listener-teardown`,
+  `subscription-reentrancy.adapter-call-ownership`,
   `subscription-replay.rejection-ownership`,
   `subscription-replay.reentrant-rejection`,
   `subscription-replay.release-return`,
@@ -2865,6 +2879,66 @@ const generatedConvertedProperties = new Set([
   `includes-work.static-predicate-acquisition`,
   `virtual-row-fields.union-source-attribution`,
   `virtual-row-fields.functional-alias-attribution`,
+  // Generated histories that oracle-replay.campaign-kind found without
+  // assertion replay.
+  `cold-join.demand-disposal`,
+  `cold-join.demand-ownership`,
+  `cold-join.include-source-window`,
+  `cold-join.retired-demand-work`,
+  `cold-join.source-window-boundary`,
+  `electric.sdk-unlimited-order-demand`,
+  `includes-outer-join-route-work.main-correlation`,
+  `index-suggestion.joined-order-index-owner`,
+  `index-suggestion.provider-order-refinement`,
+  `index-suggestion.provider-order-source-routing`,
+  `index-suggestion.shared-order-coverage`,
+  `ir-identity.grouped-having-scope`,
+  `ir-identity.persisted-reference-demand`,
+  `ir-identity.reference-addresses`,
+  `ir-identity.structured-projection-addresses`,
+  `lazy-targets.references`,
+  `persistence.accepted-row-validation`,
+  `persistence.bounded-read-source-authority-during-hold`,
+  `persistence.covered-metadata-from-newer-read`,
+  `persistence.durable-resume-declarations`,
+  `persistence.eager-reset-during-startup-metadata`,
+  `persistence.failed-read-recovery-during-reload`,
+  `persistence.gap-fallback-retains-demand`,
+  `persistence.gap-reply-during-cache-rotation`,
+  `persistence.gap-snapshot-validates-held-row`,
+  `persistence.gap-trigger-across-provider-positions`,
+  `persistence.known-reload-after-held-delete`,
+  `persistence.paged-peer-notice-window`,
+  `persistence.peer-delivery-belongs-to-its-subscription`,
+  `persistence.peer-reload-claim-admission`,
+  `persistence.peer-reload-overlaps-replacement-baseline`,
+  `persistence.peer-replacement-with-reentrant-seed`,
+  `persistence.peer-replacement-with-reentrant-source`,
+  `persistence.peer-replay-publishes-row-outcome`,
+  `persistence.reconciliation-scope-cleanup-settlement`,
+  `persistence.reinsert-over-held-storage-seed`,
+  `persistence.reset-after-reload-with-held-delete`,
+  `persistence.reset-recovery-releases-source`,
+  `persistence.restarted-receiver-accepts-current-notice`,
+  `persistence.resume-baseline-cleanup-settlement`,
+  `persistence.retired-peer-work-leaves-fresh-preload-unblocked`,
+  `persistence.retired-reload-cannot-warm-new-demand`,
+  `persistence.retired-replay-cannot-hold-fresh-source-commit`,
+  `persistence.retired-startup-metadata-keeps-live-cursor`,
+  `persistence.retirement-during-metadata-read`,
+  `persistence.row-metadata-transport`,
+  `persistence.same-term-notice-after-reset`,
+  `persistence.scoped-notice-refreshes-demand`,
+  `persistence.startup-metadata-claim-admission`,
+  `persistence.startup-stream-fences-peer-metadata`,
+  `persistence.subset-handoff-receipt`,
+  `persistence.targeted-deletes-at-capacity`,
+  `persistence.targeted-notice-for-held-row`,
+  `production-errors.effect-source-diagnostic`,
+  `source-health.graph-admission`,
+  `source-health.initial-demand-failure-diagnostic`,
+  `source-health.initial-root-failure-diagnostic`,
+  `subquery-user-value.literal-transparency`,
 ])
 
 // Enumerated oracleProperty sources have no random campaign or shrink path.
@@ -3010,6 +3084,7 @@ const enumeratedProperties = new Set([
   `live-query.deferred-sibling`,
   `oracle-replay.enumerated-calibration`,
   `oracle-replay.enumerated-calibration-neighbor`,
+  `oracle-replay.campaign-kind`,
 ])
 
 // These converted receivers register the framework's native campaign names.

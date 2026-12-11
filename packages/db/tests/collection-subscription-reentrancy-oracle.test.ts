@@ -10,7 +10,11 @@ import { where } from './collection-subscription-reentrancy-fixture.js'
 import { reentrantSnapshotHistories } from './collection-subscription-lifecycle-grammar-oracle.js'
 import { oracleProperty, pass, violation } from './oracle-config.js'
 import { evaluateReferenceExpression } from './reference-expression-oracle.js'
-import { captureMicrotaskErrors } from './utils.js'
+import { captureMicrotaskErrors, createOnDemandCollection } from './utils.js'
+import {
+  startOutcomes,
+  startReentries,
+} from './collection-subscription-lifecycle-cell-support.js'
 import type { OrderBy } from '../src/query/ir.js'
 import type {
   LoadSubsetOptions,
@@ -18,6 +22,10 @@ import type {
   SyncConfig,
 } from '../src/types.js'
 import type { Observation } from './oracle-property.js'
+import type {
+  StartOutcome,
+  StartReentry,
+} from './collection-subscription-lifecycle-cell-support.js'
 
 /**
  * # Which snapshot work survives callback reentry?
@@ -2056,28 +2064,61 @@ oracleProperty({
  * Rows and failure retention after the entire replay is discarded are outside
  * this projection. The held peer proves that whole-replay disposal cannot hide
  * a missing per-demand release.
+ *
+ * Two grammar dimensions vary how the failure arrives. The adapter rejects
+ * the failed load or throws synchronously, which core treats as a rejection
+ * (LoadSubsetFn contract). The first failed demand is admitted while the
+ * replay is held, or it already existed and the replay's own reacquisition
+ * of it fails. Later cycles always admit a new demand.
  */
 const retiredFailureState = `retired failed demand while peer held`
+const failureOrigins = [`admitted`, `reacquired`] as const
+const failureModes = [`reject`, `throw`] as const
+type FailureOrigin = (typeof failureOrigins)[number]
+type FailureMode = (typeof failureModes)[number]
+const retiredFailureCell = (origin: FailureOrigin, mode: FailureMode) =>
+  `retired ${origin} demand after ${mode === `throw` ? `a synchronous throw` : `a rejection`} while peer held`
+const retiredFailureCells = failureOrigins.flatMap((origin) =>
+  failureModes.map((mode) => ({ origin, mode })),
+)
 const retiredFailureLaw = `An open replay retains failure entries only for its active failed demands; retiring historical failed demands does not grow replay state while a peer remains held.`
 const retiredFailureReachLaw = `Constructed failure-retirement histories release a failed demand while the peer's acquisition and replay remain pending.`
-type RetiredFailureHistory = { id: number; cycles: number }
-const requiredRetiredFailure = new WeakSet<RetiredFailureHistory>()
-const retiredFailureConstructions = Array.from({ length: 5 }, (_, index) => ({
-  name: `${retiredFailureState}/${index}`,
-  enters: [retiredFailureState],
-  build(sample: RetiredFailureHistory) {
-    const history = { ...sample, cycles: Math.max(sample.cycles, 2) }
-    requiredRetiredFailure.add(history)
-    return history
-  },
-}))
+type RetiredFailureHistory = {
+  id: number
+  cycles: number
+  origin: FailureOrigin
+  mode: FailureMode
+}
+const requiredRetiredFailure = new WeakMap<RetiredFailureHistory, string>()
+const retiredFailureConstructions = [
+  ...Array.from({ length: 5 }, (_, index) => ({
+    name: `${retiredFailureState}/${index}`,
+    enters: [retiredFailureState],
+    build(sample: RetiredFailureHistory) {
+      const history = { ...sample, cycles: Math.max(sample.cycles, 2) }
+      requiredRetiredFailure.set(history, retiredFailureState)
+      return history
+    },
+  })),
+  ...retiredFailureCells.flatMap(({ origin, mode }) =>
+    Array.from({ length: 3 }, (_, index) => ({
+      name: `${retiredFailureCell(origin, mode)}/${index}`,
+      enters: [retiredFailureCell(origin, mode)],
+      build(sample: RetiredFailureHistory) {
+        const history = { ...sample, origin, mode }
+        requiredRetiredFailure.set(history, retiredFailureCell(origin, mode))
+        return history
+      },
+    })),
+  ),
+]
 
 oracleProperty({
   id: `subscription-reentrancy.retired-failure-space`,
   law: {
     statement: retiredFailureLaw,
     authority: `ARCHITECTURE.md normative law 13 (state scales with active demands and current private replay state, not settled historical attempts), composed with the shared lifecycle grammar's demand retirement law.`,
-    limits: `One held direct-subscription replay peer and one to four sequentially failed and retired demands, with no source rows. A representation-specific test diagnostic counts the current failure Map while the replay is held. No general heap, provider, query graph, or post-disposal object-retention claim.`,
+    limits: `One held direct-subscription replay peer and one to four sequentially failed and retired demands, with no source rows. Each failure is a rejection or a synchronous throw; the first failed demand is admitted during the held replay or reacquired by it. A representation-specific test diagnostic counts the current failure Map while the replay is held. No superseding truncate between failure and retirement, and no general heap, provider, query graph, or post-disposal object-retention claim.`,
   },
   owns: [
     `src/collection/subscription.ts#CollectionSubscription.removeTruncateReplayParticipant`,
@@ -2087,15 +2128,22 @@ oracleProperty({
     arbitrary: fc.record({
       id: fc.integer({ min: -10, max: 10 }),
       cycles: fc.integer({ min: 1, max: 4 }),
+      origin: fc.constantFrom(...failureOrigins),
+      mode: fc.constantFrom(...failureModes),
     }),
     runs: 12,
     fixedSeeds: [20261201],
-    states: [retiredFailureState],
+    states: [
+      retiredFailureState,
+      ...retiredFailureCells.map(({ origin, mode }) =>
+        retiredFailureCell(origin, mode),
+      ),
+    ],
     constructed: retiredFailureConstructions,
   },
   resolve: (history) => ({
     ...history,
-    requiredState: requiredRetiredFailure.has(history),
+    requiredState: requiredRetiredFailure.get(history),
   }),
   model({ cycles }) {
     return {
@@ -2106,9 +2154,10 @@ oracleProperty({
       finished: { replay: `fulfilled`, status: `ready` },
     }
   },
-  async driver({ cycles, id }, observe) {
+  async driver({ cycles, id, origin, mode }, observe) {
     const peer = createDeferred<void>()
     let transient = createDeferred<void>()
+    let failing: Func | undefined
     let replaying = false
     let loads = 0
     let truncate!: () => true | Promise<void>
@@ -2130,9 +2179,10 @@ oracleProperty({
             loadSubset(options) {
               loads++
               if (!replaying) return true
-              return options.where === retainedWhere
-                ? peer.promise
-                : transient.promise
+              if (options.where === retainedWhere) return peer.promise
+              if (mode === `throw` && options.where === failing)
+                throw new Error(`Failed transient load`)
+              return transient.promise
             },
           }
         },
@@ -2152,8 +2202,17 @@ oracleProperty({
         replayPending: subscription.pendingTruncateReplacement !== undefined,
       }
     }
+    const whereFor = (cycle: number) =>
+      new Func(`eq`, [new PropRef([`id`]), new Value(id + cycle + 1)])
+    // A reacquired failure belongs to a demand that existed before the
+    // truncate, so the replay's own acquisition of it fails.
+    const reacquired = origin === `reacquired` ? whereFor(0) : undefined
     try {
       subscription.requestSnapshot({ where: retainedWhere })
+      if (reacquired) {
+        failing = reacquired
+        subscription.requestSnapshot({ where: reacquired })
+      }
       await truncate()
       await flush()
       const completion = subscription.pendingTruncateReplacement
@@ -2167,21 +2226,29 @@ oracleProperty({
         },
       )
       for (let cycle = 0; cycle < cycles; cycle++) {
-        transient = createDeferred<void>()
-        const requestedWhere = new Func(`eq`, [
-          new PropRef([`id`]),
-          new Value(id + cycle + 1),
-        ])
-        subscription.requestSnapshot({ where: requestedWhere })
-        transient.reject(new Error(`Failed transient ${cycle}`))
+        const requestedWhere =
+          cycle === 0 && reacquired ? reacquired : whereFor(cycle)
+        if (requestedWhere !== reacquired) {
+          transient = createDeferred<void>()
+          failing = requestedWhere
+          subscription.requestSnapshot({ where: requestedWhere })
+        }
+        if (mode === `reject`)
+          transient.reject(new Error(`Failed transient ${cycle}`))
         await flush()
         observe(`failed/${cycle}`, diagnostic())
         subscription.releaseSnapshot(requestedWhere)
         await flush()
         observe(`retired/${cycle}`, diagnostic())
       }
-      if (peer.isPending() && replay === `pending` && loads === cycles + 2)
+      if (
+        peer.isPending() &&
+        replay === `pending` &&
+        loads === cycles + (reacquired ? 3 : 2)
+      ) {
         observe(`reach`, retiredFailureState)
+        observe(`reach`, retiredFailureCell(origin, mode))
+      }
       peer.resolve()
       await flush()
       observe(`finished`, { replay, status: subscription.status })
@@ -2220,7 +2287,7 @@ oracleProperty({
     return !requiredState ||
       trace.some(
         ({ checkpoint, value }) =>
-          checkpoint === `reach` && value === retiredFailureState,
+          checkpoint === `reach` && value === requiredState,
       )
       ? pass
       : violation(
@@ -3142,6 +3209,596 @@ oracleProperty({
     ...abortStartupConstructions.map(({ name }) => ({
       name: `${name}: rejects missing startup-boundary reach`,
       law: abortStartupReachLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+  ],
+})
+
+/**
+ * A loading-status listener can unsubscribe the subscription that is telling
+ * it about the load. Unsubscribe ends delivery at once: no listener, neither a
+ * later listener of the same event nor a generic `status:change` listener,
+ * receives a status event after the teardown begins, also when the abandoned
+ * load later settles. The subscription leaves its Collection before
+ * `requestSnapshot` returns. Its accepted acquisition is released once. An
+ * `unloadSubset` that throws is an adapter bug: the subscription reports that
+ * error uncaught, once and asynchronously, and the error fails nothing, so
+ * `requestSnapshot` does not throw it (the lifecycle oracle's release law).
+ *
+ * The grammar crosses the listener that unsubscribes (generic `status:change`
+ * or specific `status:loadingSubset`), a clean or throwing release, and a load
+ * that resolves or rejects after the teardown. The driver records status
+ * events that any listener receives after the teardown began, the subscriber
+ * count and release count at the synchronous return, and uncaught microtask
+ * errors after settlement. The model predicts them from the release kind
+ * alone. No replay, restart, or second request is modeled.
+ */
+const listenerTeardownListeners = [
+  `status:change`,
+  `status:loadingSubset`,
+] as const
+const listenerTeardownReleases = [`clean`, `throw`] as const
+type ListenerTeardownHistory = {
+  listener: (typeof listenerTeardownListeners)[number]
+  release: (typeof listenerTeardownReleases)[number]
+  settlement: `resolve` | `reject`
+  id: number
+}
+const listenerTeardownState = ({
+  listener,
+  release,
+}: Pick<ListenerTeardownHistory, `listener` | `release`>) =>
+  `${listener} listener unsubscribes with ${release} release`
+const listenerTeardownCells = listenerTeardownListeners.flatMap((listener) =>
+  listenerTeardownReleases.map((release) => ({ listener, release })),
+)
+const listenerTeardownLaw = `A loading-status listener that unsubscribes ends status delivery to every listener at once; the subscription leaves its Collection, releases its acquisition once, and reports a release failure uncaught once without failing the request.`
+const requiredListenerTeardown = new WeakMap<ListenerTeardownHistory, string>()
+const listenerTeardownConstructions = listenerTeardownCells.flatMap((cell) =>
+  Array.from({ length: 3 }, (_, index) => ({
+    name: `${listenerTeardownState(cell)}/${index}`,
+    enters: [listenerTeardownState(cell)],
+    build(sample: ListenerTeardownHistory): ListenerTeardownHistory {
+      const history = { ...sample, ...cell }
+      requiredListenerTeardown.set(history, listenerTeardownState(cell))
+      return history
+    },
+  })),
+)
+type ListenerTeardownReturn = {
+  threw: boolean
+  eventsAfterTeardown: Array<string>
+  subscribers: number
+  releases: number
+}
+type ListenerTeardownSettled = {
+  eventsAfterTeardown: Array<string>
+  uncaught: Array<string>
+}
+oracleProperty({
+  id: `subscription-reentrancy.loading-listener-teardown`,
+  law: {
+    statement: listenerTeardownLaw,
+    authority: `The subscription ownership law of this file (a callback that retires its subscription releases an accepted acquisition once); the lifecycle oracle's release law (collection-subscription-lifecycle-oracle.test.ts header: an unloadSubset that throws is reported uncaught, once, and fails nothing); the status-delivery contract of the fixed CollectionSubscription status tests on main (unsubscribing from a loading listener stops status delivery).`,
+    limits: `One direct on-demand subscription with one explicit snapshot whose load is pending when the loadingSubset status is delivered. The generic or specific listener unsubscribes; the release is clean or throws; the load resolves or rejects after teardown. No replay, restart, cleanup, or second request.`,
+  },
+  owns: [
+    `src/collection/subscription.ts#CollectionSubscription.setStatus`,
+    `src/collection/subscription.ts#CollectionSubscription.unsubscribe`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      listener: fc.constantFrom(...listenerTeardownListeners),
+      release: fc.constantFrom(...listenerTeardownReleases),
+      settlement: fc.constantFrom(`resolve` as const, `reject` as const),
+      id: fc.integer({ min: -100, max: 100 }),
+    }),
+    runs: 12,
+    fixedSeeds: [20261210],
+    states: listenerTeardownCells.map(listenerTeardownState),
+    constructed: listenerTeardownConstructions,
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredState: requiredListenerTeardown.get(history),
+  }),
+  model: ({ release }) => ({
+    returned: {
+      threw: false,
+      eventsAfterTeardown: [],
+      subscribers: 0,
+      releases: 1,
+    } satisfies ListenerTeardownReturn,
+    settled: {
+      eventsAfterTeardown: [],
+      uncaught: release === `throw` ? [`release failure`] : [],
+    } satisfies ListenerTeardownSettled,
+  }),
+  async driver({ listener, release, settlement, id }, observe) {
+    const transport = createDeferred<void>()
+    void transport.promise.catch(() => {})
+    const releaseFailure = new Error(`release failed during status callback`)
+    let releases = 0
+    const uncaught = captureMicrotaskErrors()
+    const collection = createCollection<{ id: number }>({
+      getKey: (row) => row.id,
+      syncMode: `on-demand`,
+      gcTime: Infinity,
+      sync: {
+        sync({ markReady }) {
+          markReady()
+          return {
+            loadSubset: () => transport.promise,
+            unloadSubset: () => {
+              releases++
+              if (release === `throw`) throw releaseFailure
+            },
+          }
+        },
+      },
+    })
+    const subscription = collection.subscribeChanges(() => {}, {
+      includeInitialState: false,
+    })
+    const eventsAfterTeardown: Array<string> = []
+    // Set by a callback, which control-flow narrowing does not see.
+    let teardownStarted = false as boolean
+    const record = (kind: string) => (event: { status: string }) => {
+      if (teardownStarted) eventsAfterTeardown.push(`${kind}:${event.status}`)
+    }
+    if (listener === `status:change`)
+      subscription.on(`status:change`, ({ status }) => {
+        if (status !== `loadingSubset` || teardownStarted) return
+        teardownStarted = true
+        subscription.unsubscribe()
+      })
+    else
+      subscription.on(`status:loadingSubset`, () => {
+        if (teardownStarted) return
+        teardownStarted = true
+        subscription.unsubscribe()
+      })
+    // Recorders registered after the unsubscribing listener must not hear the
+    // interrupted event or any later one.
+    subscription.on(listener, record(listener))
+    subscription.on(`status:change`, record(`status:change`))
+    subscription.on(`status:ready`, record(`status:ready`))
+    try {
+      let threw = false
+      try {
+        subscription.requestSnapshot({
+          where: new Func(`eq`, [new PropRef([`id`]), new Value(id)]),
+          optimizedOnly: false,
+        })
+      } catch {
+        threw = true
+      }
+      observe(`synchronous return`, {
+        threw,
+        eventsAfterTeardown: [...eventsAfterTeardown],
+        subscribers: collection.subscriberCount,
+        releases,
+      } satisfies ListenerTeardownReturn)
+      if (settlement === `resolve`) transport.resolve()
+      else transport.reject(new Error(`abandoned load failed`))
+      await flush()
+      await flush()
+      observe(`settled`, {
+        eventsAfterTeardown: [...eventsAfterTeardown],
+        uncaught: uncaught.errors.map((error) =>
+          error === releaseFailure ? `release failure` : String(error),
+        ),
+      } satisfies ListenerTeardownSettled)
+      if (teardownStarted && releases === 1)
+        observe(`reach`, listenerTeardownState({ listener, release }))
+    } finally {
+      uncaught.restore()
+      if (transport.isPending()) transport.resolve()
+      await collection.cleanup()
+    }
+  },
+  check({ requiredState }, trace, expected) {
+    for (const checkpoint of [`synchronous return`, `settled`] as const) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      const wanted =
+        checkpoint === `settled` ? expected.settled : expected.returned
+      if (JSON.stringify(actual) !== JSON.stringify(wanted))
+        return violation(
+          checkpoint,
+          `The loading-listener teardown delivered a status, kept its subscriber, or misreported its release.`,
+          listenerTeardownLaw,
+          { expected: wanted, actual },
+        )
+    }
+    return !requiredState ||
+      trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === requiredState,
+      )
+      ? pass
+      : violation(
+          `listener teardown reach`,
+          `The history did not unsubscribe from its selected loading listener.`,
+          listenerTeardownLaw,
+        )
+  },
+  calibrations: [
+    {
+      name: `rejects a status delivered after teardown`,
+      law: listenerTeardownLaw,
+      history: {
+        constructed: `${listenerTeardownState({ listener: `status:loadingSubset`, release: `clean` })}/0`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `synchronous return`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as ListenerTeardownReturn),
+                  eventsAfterTeardown: [`status:loadingSubset:loadingSubset`],
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a release failure that is not reported`,
+      law: listenerTeardownLaw,
+      history: {
+        constructed: `${listenerTeardownState({ listener: `status:change`, release: `throw` })}/0`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `settled`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as ListenerTeardownSettled),
+                  uncaught: [],
+                },
+              }
+            : entry,
+        ),
+    },
+    ...listenerTeardownConstructions.map(({ name }) => ({
+      name: `${name}: rejects missing teardown reach`,
+      law: listenerTeardownLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+  ],
+})
+
+/**
+ * The adapter's own `loadSubset` call can reenter the subscription that made
+ * the request. Whatever the reentry does, logical demand and physical
+ * acquisition stay aligned:
+ *
+ * - `requestSnapshot` does not throw, whatever the adapter returns or throws.
+ *   A synchronous throw is a rejection (maintainer decision): it starts the
+ *   acquisition, as a rejected Promise does.
+ * - A reentry that retires the target demand (release-self, unsubscribe,
+ *   cleanup) or replaces its sync-run state (truncate) aborts the target's
+ *   signal and gives the adapter one unload for a started acquisition. Cleanup
+ *   during the call retires the sync run before the acquisition starts, so it
+ *   gives no unload (glossary "acquisition release"). An abort of the
+ *   caller's own signal aborts the target without unloading it.
+ * - Releasing a peer demand unloads that peer only.
+ * - An abort ends the load (glossary "abort"; the lifecycle grammar's
+ *   maintainer decision): it holds no readiness and reports no error. A
+ *   retired target reports nothing either. Otherwise a throw or rejection
+ *   reports its own error once, and a pending or failed load shows
+ *   `loadingSubset` until it settles.
+ * - Truncate during the call makes the old acquisition obsolete, and the
+ *   queued replacement owns the loading interval until its setup and work
+ *   finish. Every start retains logical demand, also one that throws, so the
+ *   replay reacquires the target with a fresh signal (ARCHITECTURE law 9).
+ *
+ * The grammar is the full product of the adapter's outcome (literal true,
+ * synchronous throw, resolve, reject) and its reentry (none, abort-self,
+ * truncate, release-self, release-peer, unsubscribe, cleanup), the start cells
+ * of the lifecycle boundary matrix. The driver records the synchronous return
+ * and, after settlement, signals, unloads, errors, and status changes. The
+ * model predicts them from the outcome and reentry alone.
+ */
+const adapterCallState = (outcome: StartOutcome, reentry: StartReentry) =>
+  `${outcome} × ${reentry}`
+const adapterCallCells = startOutcomes.flatMap((outcome) =>
+  startReentries.map((reentry) => ({ outcome, reentry })),
+)
+type AdapterCallHistory = {
+  outcome: StartOutcome
+  reentry: StartReentry
+  id: number
+}
+type AdapterCallReturn = {
+  threw: boolean
+  truncateStatus?: { atTruncate?: string; afterReturn: string; loads: number }
+}
+type AdapterCallSettled = {
+  targetAborted: boolean
+  targetUnloads: number
+  peerUnloads: number
+  errors: Array<string>
+  statuses: Array<string>
+  reacquisition?: { loads: number; fresh: boolean; aborted: boolean }
+}
+const adapterCallLaw = `A loadSubset call that reenters its subscription keeps logical demand and physical acquisition aligned: the request does not throw, a retired or replaced target is aborted and unloaded once, a peer release unloads only the peer, an aborted or retired load reports nothing and holds no readiness, and a truncate's replay reacquires the target.`
+const requiredAdapterCall = new WeakMap<AdapterCallHistory, string>()
+const adapterCallConstructions = adapterCallCells.flatMap(
+  ({ outcome, reentry }) =>
+    Array.from({ length: 2 }, (_, index) => ({
+      name: `${adapterCallState(outcome, reentry)}/${index}`,
+      enters: [adapterCallState(outcome, reentry)],
+      build(sample: AdapterCallHistory): AdapterCallHistory {
+        const history = { ...sample, outcome, reentry }
+        requiredAdapterCall.set(history, adapterCallState(outcome, reentry))
+        return history
+      },
+    })),
+)
+oracleProperty({
+  id: `subscription-reentrancy.adapter-call-ownership`,
+  law: {
+    statement: adapterCallLaw,
+    authority: `The shared lifecycle grammar header (collection-subscription-lifecycle-grammar-oracle.ts): demand retirement releases its acquisition lease once, and an abort ends the load (maintainer decision); glossary "abort" and "acquisition release"; a synchronous throw is a rejection (maintainer decision, LoadSubsetFn contract); ARCHITECTURE.md normative law 9 for the truncate replacement.`,
+    limits: `One direct on-demand subscription with an empty source, one target snapshot request, and for release-peer one earlier peer request whose adapter call returns true. The reentry runs once, inside the target's first loadSubset call. The truncate status is judged at its synchronous cut; other cells judge status changes only after settlement. No restart, second truncate, or late source write.`,
+  },
+  owns: [
+    `src/collection/subscription.ts#CollectionSubscription.requestSnapshot`,
+    `src/collection/subscription.ts#CollectionSubscription.releaseAcquisition`,
+    `src/collection/subscription.ts#CollectionSubscription.observeLoadSubsetResult`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      outcome: fc.constantFrom(...startOutcomes),
+      reentry: fc.constantFrom(...startReentries),
+      id: fc.integer({ min: -100, max: 100 }),
+    }),
+    runs: 28,
+    fixedSeeds: [20261210],
+    states: adapterCallCells.map(({ outcome, reentry }) =>
+      adapterCallState(outcome, reentry),
+    ),
+    constructed: adapterCallConstructions,
+  },
+  resolve: (history) => ({
+    ...history,
+    requiredState: requiredAdapterCall.get(history),
+  }),
+  model({ outcome, reentry }) {
+    const targetWasReleased =
+      reentry === `release-self` ||
+      reentry === `truncate` ||
+      reentry === `unsubscribe` ||
+      reentry === `cleanup`
+    const targetStarted = reentry !== `cleanup`
+    const fails = outcome === `throw` || outcome === `reject`
+    const decides = !targetWasReleased && reentry !== `abort-self`
+    return {
+      returned: {
+        threw: false,
+        ...(reentry === `truncate`
+          ? {
+              truncateStatus: {
+                atTruncate: `loadingSubset`,
+                afterReturn: `loadingSubset`,
+                loads: 1,
+              },
+            }
+          : {}),
+      } satisfies AdapterCallReturn,
+      settled: {
+        targetAborted: targetWasReleased || reentry === `abort-self`,
+        targetUnloads: Number(targetStarted && targetWasReleased),
+        peerUnloads: Number(reentry === `release-peer`),
+        errors: fails && decides ? [`own`] : [],
+        statuses:
+          reentry === `truncate` || (outcome !== `return` && decides)
+            ? [`loadingSubset`, `ready`]
+            : [],
+        ...(reentry === `truncate`
+          ? { reacquisition: { loads: 2, fresh: true, aborted: false } }
+          : {}),
+      } satisfies AdapterCallSettled,
+    }
+  },
+  async driver({ outcome, reentry, id }, observe) {
+    const targetWhere = new Func(`eq`, [new PropRef([`id`]), new Value(id)])
+    const peerWhere = new Func(`eq`, [
+      new PropRef([`id`]),
+      new Value(id + 1000),
+    ])
+    const failure = new Error(`target load failed`)
+    const pending = createDeferred<void>()
+    // A reentrant release can stop the subscription observing this Promise.
+    void pending.promise.catch(() => {})
+    const loads: Array<LoadSubsetOptions> = []
+    const unloads: Array<LoadSubsetOptions> = []
+    const errors: Array<string> = []
+    const statuses: Array<string> = []
+    const controller = new AbortController()
+    // Set by a callback, which control-flow narrowing does not see.
+    let didReenter = false as boolean
+    let statusAtTruncate: string | undefined
+    let truncate!: () => void
+    let runReentry = () => {}
+    const collection = createOnDemandCollection<{ id: number }>({
+      sync: {
+        sync: (operations) => {
+          truncate = () => {
+            operations.begin()
+            operations.truncate()
+            operations.commit()
+          }
+          operations.markReady()
+          return {
+            loadSubset: (options) => {
+              loads.push(options)
+              if (options.where === peerWhere) return true
+              if (didReenter) return true
+              didReenter = true
+              runReentry()
+              if (outcome === `throw`) throw failure
+              if (outcome === `return`) return true
+              return pending.promise
+            },
+            unloadSubset: (options) => unloads.push(options),
+          }
+        },
+      },
+    })
+    const subscription = collection.subscribeChanges(() => {}, {
+      includeInitialState: false,
+    })
+    subscription.on(`loadSubset:error`, ({ error }) =>
+      errors.push(error === failure ? `own` : `other`),
+    )
+    subscription.on(`status:change`, ({ status }) => statuses.push(status))
+    try {
+      if (reentry === `release-peer`)
+        subscription.requestSnapshot({ where: peerWhere })
+      runReentry = () => {
+        if (reentry === `abort-self`) controller.abort()
+        else if (reentry === `truncate`) {
+          truncate()
+          statusAtTruncate = subscription.status
+        } else if (reentry === `release-self`)
+          subscription.releaseSnapshot(targetWhere)
+        else if (reentry === `release-peer`)
+          subscription.releaseSnapshot(peerWhere)
+        else if (reentry === `unsubscribe`) subscription.unsubscribe()
+        else if (reentry === `cleanup`) void collection.cleanup()
+      }
+      let threw = false
+      try {
+        subscription.requestSnapshot({
+          where: targetWhere,
+          signal: controller.signal,
+        })
+      } catch {
+        threw = true
+      }
+      observe(`synchronous return`, {
+        threw,
+        ...(reentry === `truncate`
+          ? {
+              truncateStatus: {
+                atTruncate: statusAtTruncate,
+                afterReturn: subscription.status,
+                loads: loads.length,
+              },
+            }
+          : {}),
+      } satisfies AdapterCallReturn)
+      const targetLoad = loads.find(({ where }) => where === targetWhere)
+      const peerLoad = loads.find(({ where }) => where === peerWhere)
+      if (outcome === `resolve`) pending.resolve()
+      if (outcome === `reject`) pending.reject(failure)
+      await flush()
+      await flush()
+      const later = loads.slice(1).filter(({ where }) => where === targetWhere)
+      observe(`settled`, {
+        targetAborted: targetLoad?.signal?.aborted === true,
+        targetUnloads: unloads.filter((options) => options === targetLoad)
+          .length,
+        peerUnloads: unloads.filter((options) => options === peerLoad).length,
+        errors: [...errors],
+        statuses: [...statuses],
+        ...(reentry === `truncate`
+          ? {
+              reacquisition: {
+                loads: loads.length,
+                fresh: later.length === 1 && later[0] !== targetLoad,
+                aborted: later[0]?.signal?.aborted === true,
+              },
+            }
+          : {}),
+      } satisfies AdapterCallSettled)
+      if (didReenter) observe(`reach`, adapterCallState(outcome, reentry))
+    } finally {
+      if (pending.isPending()) pending.resolve()
+      subscription.unsubscribe()
+      await collection.cleanup()
+    }
+  },
+  check({ requiredState }, trace, expected) {
+    for (const checkpoint of [`synchronous return`, `settled`] as const) {
+      const actual = trace.find(
+        (entry) => entry.checkpoint === checkpoint,
+      )?.value
+      const wanted =
+        checkpoint === `settled` ? expected.settled : expected.returned
+      if (JSON.stringify(actual) !== JSON.stringify(wanted))
+        return violation(
+          checkpoint,
+          `A reentrant adapter call left logical demand and physical acquisition misaligned.`,
+          adapterCallLaw,
+          { expected: wanted, actual },
+        )
+    }
+    return !requiredState ||
+      trace.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === requiredState,
+      )
+      ? pass
+      : violation(
+          `adapter call reach`,
+          `The history did not reenter from its selected adapter call.`,
+          adapterCallLaw,
+        )
+  },
+  calibrations: [
+    {
+      // Main's behavior before the abort decision: the aborted load still
+      // showed loadingSubset until it settled.
+      name: `rejects readiness held by a load aborted during its adapter call`,
+      law: adapterCallLaw,
+      history: {
+        constructed: `${adapterCallState(`resolve`, `abort-self`)}/0`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `settled`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as AdapterCallSettled),
+                  statuses: [`loadingSubset`, `ready`],
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a second unload of a released target`,
+      law: adapterCallLaw,
+      history: {
+        constructed: `${adapterCallState(`resolve`, `release-self`)}/0`,
+      },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `settled`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as AdapterCallSettled),
+                  targetUnloads: 2,
+                },
+              }
+            : entry,
+        ),
+    },
+    ...adapterCallConstructions.map(({ name }) => ({
+      name: `${name}: rejects missing adapter-call reach`,
+      law: adapterCallLaw,
       history: { constructed: name },
       corrupt: (trace: ReadonlyArray<Observation>) =>
         trace.filter(({ checkpoint }) => checkpoint !== `reach`),

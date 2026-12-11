@@ -137,6 +137,8 @@ export const properties: ReadonlyArray<string> = [
   `subscription-reentrancy.emit-result`,
   `subscription-reentrancy.queued-replay`,
   `subscription-reentrancy.abort-startup`,
+  `subscription-reentrancy.loading-listener-teardown`,
+  `subscription-reentrancy.adapter-call-ownership`,
   `effect-disposal.joined-callers`,
   `effect-crash.graph-step-throws`,
   `local-only.direct-write-fixed`,
@@ -241,7 +243,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/collection-subscription-reentrancy-oracle.test.ts`,
     `subscription-reentrancy`,
-    `direct-snapshot status-replay cleanup-on-load-result result-release restarted-setup replay-announcement replay-lease parked-admission retired-failure-space acquisition-error-option emit-result queued-replay abort-startup`,
+    `direct-snapshot status-replay cleanup-on-load-result result-release restarted-setup replay-announcement replay-lease parked-admission retired-failure-space acquisition-error-option emit-result queued-replay abort-startup loading-listener-teardown adapter-call-ownership`,
   ],
   [
     `db/tests/effect-disposal-oracle.test.ts`,

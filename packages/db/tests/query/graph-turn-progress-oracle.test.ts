@@ -3,6 +3,7 @@ import fc from 'fast-check'
 import { vi } from 'vitest'
 import * as db from '../../src/index.js'
 import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
+import { transactionScopedScheduler } from '../../src/scheduler.js'
 import { oracleProperty, pass, violation } from '../oracle-config.js'
 import errorCatalog from '../fixtures/error-site-messages.json'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
@@ -13,9 +14,12 @@ import type { Observation } from '../oracle-config.js'
 
 /**
  * A graph turn drains currently available synchronous input before it checks
- * ordered loaders or publishes. An empty-input turn checks loaders once.
- * ARCHITECTURE.md, "One relational graph", "Mutation boundaries and initial
- * readiness", and "Coherent publication" supply these rules.
+ * ordered loaders or publishes. An empty-input turn checks loaders once. A
+ * loader can write graph input inside its own call; the same turn drains that
+ * input and checks loaders again before it publishes, whether the turn began
+ * empty or with queued input. ARCHITECTURE.md, "One relational graph",
+ * "Mutation boundaries and initial readiness", and "Coherent publication"
+ * supply these rules.
  *
  * This owner observes the real builder/D2 boundary and public Collection rows.
  * Its work model is an ordering rule, not a second graph scheduler. A loader
@@ -33,7 +37,19 @@ import type { Observation } from '../oracle-config.js'
  * The settled-keyed-demand shape receives an on-demand marker acquisition and
  * checks a window turn with an actual settled demand and no retry callback.
  * Counts cover one through five authored rows, with at least two in the refill
- * shape; values, direction, and a forwarding drain vary independently. Pending
+ * shape; values, direction, and a forwarding drain vary independently.
+ *
+ * Three further dimensions cross every shape. The loader adapter returns
+ * nothing, true, or false: the loader boundary returns nothing, so no return
+ * value may end or extend a turn. The explicit empty-input turn runs at once
+ * or as a job that a transaction context flushes; either way it runs one turn.
+ * Its loader can answer with one synchronous source update, as a provider
+ * that writes inside its subset load would. That last dimension is the only
+ * way the grammar reaches loader input in a turn that began empty; the
+ * refill shape's initial turn reaches loader input after a pending start.
+ * The publish event is the builder's flush of accumulated changes. A drain
+ * that finds no queued input is permitted: D2 runs no operator for it (the
+ * D2 operator-work oracle owns that law). Pending
  * provider promises and nonliteral receipts are excluded from the synchronous
  * cut, because they have a different, asynchronous readiness obligation.
  */
@@ -43,6 +59,8 @@ type Shape =
   | 'source input'
   | 'synchronous ordered acquisition'
   | 'settled keyed demand'
+type LoaderReturn = 'nothing' | 'true' | 'false'
+type Scheduling = 'immediate' | 'transaction context'
 type History = {
   shape: Shape
   count: number
@@ -50,12 +68,17 @@ type History = {
   label: number
   descending: boolean
   forwarding: boolean
+  loaderReturn: LoaderReturn
+  scheduling: Scheduling
+  loaderWrite: boolean
 }
 type Work = {
-  type: 'turn' | 'drain' | 'loader' | 'window' | 'return'
+  type: 'turn' | 'drain' | 'loader' | 'window' | 'publish' | 'return'
   turn: number
   pending: boolean
   revision: number
+  // Only a publish event records whether the builder had a loader to check.
+  loaderInstalled?: boolean
 }
 const shapes: ReadonlyArray<Shape> = [
   'empty input',
@@ -70,6 +93,13 @@ const workLaw =
 // D2 boundary, not one operator step. Window admission is a separate cause for
 // rechecking demand even when it adds no D2 input. Repeated pendingWork probes,
 // time spent in a drain, and D2's private passes are deliberately unobserved.
+//
+// Publication is the turn's flush of accumulated changes. Inside a turn it
+// owes the same quiescence as a loader check, and it also owes a loader check
+// after the turn's last drain: a synchronous loader can write input that the
+// same turn must process before it publishes. A drain that finds no queued
+// input is permitted, because it runs no operator work. A flush outside a
+// recorded turn (a status change) is not judged here.
 function workDifference(work: ReadonlyArray<Work>): string | undefined {
   let currentTurn = -1
   let checked = false
@@ -79,6 +109,12 @@ function workDifference(work: ReadonlyArray<Work>): string | undefined {
       checked = false
     }
     if (event.type === 'drain' || event.type === 'window') checked = false
+    if (event.type === 'publish' && event.turn !== -1) {
+      if (event.pending)
+        return 'A turn published before its queued graph input drained.'
+      if (event.loaderInstalled && !checked)
+        return 'A turn published before it checked synchronous loaders after its last drain.'
+    }
     if (event.type !== 'loader') continue
     if (event.pending) return 'A loader ran before queued graph input drained.'
     if (checked)
@@ -88,6 +124,7 @@ function workDifference(work: ReadonlyArray<Work>): string | undefined {
   return undefined
 }
 
+const loaderReturns: ReadonlyArray<LoaderReturn> = ['nothing', 'true', 'false']
 const arbitrary = fc.record({
   shape: fc.constantFrom(...shapes),
   count: fc.integer({ min: 1, max: 5 }),
@@ -95,7 +132,74 @@ const arbitrary = fc.record({
   label: fc.integer({ min: -100, max: 100 }),
   descending: fc.boolean(),
   forwarding: fc.boolean(),
+  loaderReturn: fc.constantFrom(...loaderReturns),
+  scheduling: fc.constantFrom<Scheduling>('immediate', 'transaction context'),
+  loaderWrite: fc.boolean(),
 })
+
+// A loader that writes graph input inside its own call obliges the same turn
+// to drain that input, check loaders again, and only then publish. The turn
+// may begin with queued input (an initial ordered acquisition) or empty (the
+// explicit turn whose loader answers with a source write).
+const loaderInputStates = [
+  'loader input after an empty immediate start',
+  'loader input after an empty scheduled start',
+  'loader input after a pending start',
+] as const
+type LoaderInputState = (typeof loaderInputStates)[number]
+function loaderInputReach(
+  work: ReadonlyArray<Work>,
+  scheduledTurn: number | undefined,
+): Array<LoaderInputState> {
+  const reached = new Set<LoaderInputState>()
+  const turns = new Set(work.map(({ turn }) => turn))
+  for (const turn of turns) {
+    if (turn === -1) continue
+    const events = work.filter((event) => event.turn === turn)
+    const wrote = events.some(
+      (event, index) =>
+        event.type === 'loader' &&
+        events
+          .slice(index + 1)
+          .some((later) => later.type === 'drain' && later.pending),
+    )
+    if (!wrote) continue
+    if (events[0]?.pending) reached.add('loader input after a pending start')
+    else if (turn === scheduledTurn)
+      reached.add('loader input after an empty scheduled start')
+    else reached.add('loader input after an empty immediate start')
+  }
+  return [...reached]
+}
+const requiredLoaderInput = new WeakMap<History, LoaderInputState>()
+const loaderInputShape = (
+  state: LoaderInputState,
+): Pick<History, 'shape' | 'scheduling' | 'loaderWrite'> =>
+  state === 'loader input after a pending start'
+    ? {
+        shape: 'synchronous ordered acquisition',
+        scheduling: 'immediate',
+        loaderWrite: false,
+      }
+    : {
+        shape: 'source input',
+        scheduling:
+          state === 'loader input after an empty scheduled start'
+            ? 'transaction context'
+            : 'immediate',
+        loaderWrite: true,
+      }
+const loaderInputConstructions = loaderInputStates.flatMap((state) =>
+  loaderReturns.map((loaderReturn) => ({
+    name: `${state}, loader returns ${loaderReturn}`,
+    enters: [state],
+    build: (history: History) => {
+      const built = { ...history, ...loaderInputShape(state), loaderReturn }
+      requiredLoaderInput.set(built, state)
+      return built
+    },
+  })),
+)
 
 // Preserve each builder's obligation for generated outputs, even if an edit
 // accidentally returns another legal history cell.
@@ -111,28 +215,32 @@ oracleProperty({
     authority:
       'Live-query ARCHITECTURE.md, One relational graph, Mutation boundaries and initial readiness, and Coherent publication.',
     limits:
-      'One ordered root and one eager or literal-true keyed marker source; finite primitive rows; initial preload, ordinary source updates, same-bounds and wider windows, and explicit no-input graph turns. Checks builder/D2 work order and public rows. No elapsed latency, operator work, asynchronous provider, or arbitrary include topology claim.',
+      'One ordered root and one eager or literal-true keyed marker source; finite primitive rows; initial preload, ordinary source updates, same-bounds and wider windows, and explicit no-input graph turns that run at once or at a transaction-context flush. A loader adapter returns an arbitrary value and may answer the explicit turn with one synchronous source update. Checks builder/D2 work order, publication order inside turns, the explicit turn count, and public rows. A flush outside a recorded turn is not judged. Loader input after a pending start is reached only by the initial ordered refill, at once, not by a scheduled turn. No elapsed latency, operator work, asynchronous provider, or arbitrary include topology claim.',
   },
   histories: {
     arbitrary,
     runs: 18,
     fixedSeeds: [2326],
-    states: shapes,
-    constructed: shapes.flatMap((shape) =>
-      [false, true].map((forwarding) => ({
-        name: `${shape}, ${forwarding ? 'forwarding' : 'direct'} D2`,
-        enters: [shape],
-        build: (history: History) => {
-          const built = { ...history, shape, forwarding }
-          requiredProgressState.set(built, shape)
-          return built
-        },
-      })),
-    ),
+    states: [...shapes, ...loaderInputStates],
+    constructed: [
+      ...shapes.flatMap((shape) =>
+        [false, true].map((forwarding) => ({
+          name: `${shape}, ${forwarding ? 'forwarding' : 'direct'} D2`,
+          enters: [shape],
+          build: (history: History) => {
+            const built = { ...history, shape, forwarding }
+            requiredProgressState.set(built, shape)
+            return built
+          },
+        })),
+      ),
+      ...loaderInputConstructions,
+    ],
   },
   resolve: (history) => ({
     ...history,
     requiredState: requiredProgressState.get(history),
+    requiredLoaderInput: requiredLoaderInput.get(history),
   }),
   // Full recomputation uses only authored rows and requested bounds. It shares
   // no loader, graph, or routing state with production.
@@ -163,6 +271,13 @@ oracleProperty({
         .map((row) => ({ ...row, label: history.label + 1 })),
       wider: rows.map((row) => ({ ...row, label: history.label + 1 })),
       changed: rows.map((row) => ({ ...row, label: history.label + 2 })),
+      // scheduleGraphRun runs at once outside a transaction context. Inside
+      // one it waits for that context's flush, and then runs one turn: input
+      // that the turn's own loader writes drains within that turn.
+      scheduledTurn:
+        history.scheduling === 'immediate'
+          ? { beforeFlush: 1, afterFlush: 1 }
+          : { beforeFlush: 0, afterFlush: 1 },
     }
   },
   async driver(history, observe) {
@@ -286,10 +401,13 @@ oracleProperty({
     const builder = getBuilderFromConfig(live.config)!
     const runTurn = builder.maybeRunGraph.bind(builder)
     const instrumentedGraphs = new WeakSet<object>()
+    const instrumentedPublications = new WeakSet<object>()
     let turn = 0
     let activeTurn: number | undefined
     let reachedSettledKeyedWindow = false
     let loader: (() => void) | undefined
+    let writeOnNextLoader = false
+    let scheduledTurn: number | undefined
     const record = (type: Work['type']) => {
       const graph = builder.currentSyncState?.graph
       work.push({
@@ -297,8 +415,12 @@ oracleProperty({
         turn: activeTurn ?? -1,
         pending: graph?.pendingWork() ?? false,
         revision: builder.getGraphInputRevision(),
+        ...(type === 'publish'
+          ? { loaderInstalled: loader !== undefined }
+          : {}),
       })
-      if (type === 'loader' && workDifference(work)) throw stopAfterViolation
+      if ((type === 'loader' || type === 'publish') && workDifference(work))
+        throw stopAfterViolation
     }
     Object.defineProperty(builder, 'loadMoreFn', {
       configurable: true,
@@ -309,6 +431,18 @@ oracleProperty({
           (() => {
             record('loader')
             value()
+            // A provider can answer inside the loader's call. This adapter
+            // writes the next ordinary update there once, so the turn that
+            // called the loader holds new graph input.
+            if (writeOnNextLoader) {
+              writeOnNextLoader = false
+              void updateLabels(2)
+            }
+            // The loader boundary returns nothing. This adapter returns an
+            // arbitrary value: only queued graph input decides another pass.
+            return history.loaderReturn === 'nothing'
+              ? undefined
+              : history.loaderReturn === 'true'
           })
       },
     })
@@ -339,6 +473,15 @@ oracleProperty({
           const forward = () => drain()
           if (history.forwarding) forward()
           else drain()
+        }
+      }
+      const syncState = builder.currentSyncState
+      const flush = syncState?.flushPendingChanges
+      if (syncState && flush && !instrumentedPublications.has(syncState)) {
+        instrumentedPublications.add(syncState)
+        syncState.flushPendingChanges = () => {
+          record('publish')
+          flush()
         }
       }
       record('turn')
@@ -397,10 +540,31 @@ oracleProperty({
           })
           observe('wider', rows())
           // The public API need not schedule a job for unchanged bounds. This
-          // explicit internal turn exercises the documented no-input path.
+          // explicit internal turn exercises the documented no-input path,
+          // either at once or as a job that its transaction context flushes.
           operation = 'empty-input turn'
-          builder.scheduleGraphRun()
-          if (initialRows.length) {
+          const turnsBefore = turn
+          const loaderWrites = history.loaderWrite && initialRows.length > 0
+          writeOnNextLoader = loaderWrites
+          if (history.scheduling === 'immediate') {
+            builder.scheduleGraphRun()
+            observe('scheduled turn', {
+              beforeFlush: turn - turnsBefore,
+              afterFlush: turn - turnsBefore,
+            })
+          } else {
+            const contextId = Symbol('graph-turn context')
+            scheduledTurn = turnsBefore + 1
+            builder.scheduleGraphRun({ contextId })
+            const beforeFlush = turn - turnsBefore
+            transactionScopedScheduler.flush(contextId)
+            observe('scheduled turn', {
+              beforeFlush,
+              afterFlush: turn - turnsBefore,
+            })
+          }
+          writeOnNextLoader = false
+          if (initialRows.length && !loaderWrites) {
             operation = 'ordinary source label update'
             await updateLabels(2)
           }
@@ -435,6 +599,9 @@ oracleProperty({
           work.some((event) => event.type === 'loader')
         )
           observe('reach', history.shape)
+        if (!interrupted)
+          for (const state of loaderInputReach(work, scheduledTurn))
+            observe('reach', state)
       },
       () => [
         () => {
@@ -512,6 +679,29 @@ oracleProperty({
         'The generated history did not reach its graph-turn state.',
         workLaw,
       )
+    if (
+      history.requiredLoaderInput &&
+      !trace.some(
+        (event) =>
+          event.checkpoint === 'reach' &&
+          event.value === history.requiredLoaderInput,
+      )
+    )
+      return violation(
+        'loader input path',
+        'The generated history did not write graph input inside its selected loader turn.',
+        workLaw,
+      )
+    const scheduled = trace.find(
+      (event) => event.checkpoint === 'scheduled turn',
+    )?.value
+    if (!isDeepStrictEqual(scheduled, expected.scheduledTurn))
+      return violation(
+        'scheduled turn',
+        'The explicit graph turn did not run once at its scheduling boundary.',
+        workLaw,
+        { actual: scheduled, expected: expected.scheduledTurn },
+      )
     for (const checkpoint of [
       'initial',
       'early',
@@ -577,6 +767,81 @@ oracleProperty({
             : event,
         ),
     },
+    {
+      name: 'rejects publication before the loader check that follows a drain',
+      law: workLaw,
+      history: {
+        constructed:
+          'loader input after an empty immediate start, loader returns nothing',
+      },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((event) =>
+          event.checkpoint === 'work'
+            ? {
+                ...event,
+                value: [
+                  { type: 'turn', turn: 1, pending: false, revision: 0 },
+                  { type: 'drain', turn: 1, pending: false, revision: 0 },
+                  { type: 'loader', turn: 1, pending: false, revision: 0 },
+                  { type: 'drain', turn: 1, pending: true, revision: 1 },
+                  {
+                    type: 'publish',
+                    turn: 1,
+                    pending: false,
+                    revision: 1,
+                    loaderInstalled: true,
+                  },
+                ],
+              }
+            : event,
+        ),
+    },
+    {
+      name: 'rejects publication with queued graph input',
+      law: workLaw,
+      history: { constructed: 'source input, direct D2' },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((event) =>
+          event.checkpoint === 'work'
+            ? {
+                ...event,
+                value: [
+                  { type: 'turn', turn: 1, pending: true, revision: 1 },
+                  {
+                    type: 'publish',
+                    turn: 1,
+                    pending: true,
+                    revision: 1,
+                    loaderInstalled: false,
+                  },
+                ],
+              }
+            : event,
+        ),
+    },
+    {
+      name: 'rejects a scheduled turn that runs before its context flushes',
+      law: workLaw,
+      history: {
+        constructed:
+          'loader input after an empty scheduled start, loader returns true',
+      },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((event) =>
+          event.checkpoint === 'scheduled turn'
+            ? { ...event, value: { beforeFlush: 1, afterFlush: 1 } }
+            : event,
+        ),
+    },
+    ...loaderInputConstructions.map(({ name, enters: [state] }) => ({
+      name: `${name}: rejects missing loader input`,
+      law: workLaw,
+      history: { constructed: name },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(
+          (event) => event.checkpoint !== 'reach' || event.value !== state,
+        ),
+    })),
     ...shapes.flatMap((shape) =>
       [false, true].map((forwarding) => ({
         name: `${shape}, ${forwarding ? 'forwarding' : 'direct'} D2: rejects missing generated graph path`,

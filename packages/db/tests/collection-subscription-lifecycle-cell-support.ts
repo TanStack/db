@@ -189,9 +189,16 @@ export type AcquisitionInteraction =
   | `no-repeat-on-truncate`
   | `no-repeat-on-cleanup`
   | `no-repeat-on-unsubscribe`
+// A `generated` cell is reached by the named oracle property's generated
+// histories, which declare it as a state; the cell witnesses do not reach it.
 export type AcquisitionInteractionCellDefinition =
   | { kind: `covered`; interaction: AcquisitionInteraction }
+  | { kind: `generated`; interaction: AcquisitionInteraction; property: string }
   | { kind: `excluded`; reason: string }
+
+// The adapter-call start cells: a reentry inside the target's own loadSubset
+// call (collection-subscription-reentrancy-oracle.test.ts).
+const adapterCallOwnership = `subscription-reentrancy.adapter-call-ownership`
 
 export const acquisitionInteractionCellDefinitions = {
   'none:release': {
@@ -214,11 +221,31 @@ export const acquisitionInteractionCellDefinitions = {
     kind: `covered`,
     interaction: `no-acquisition`,
   },
-  'starting:release': { kind: `covered`, interaction: `retire` },
-  'starting:abort': { kind: `covered`, interaction: `abort-only` },
-  'starting:truncate': { kind: `covered`, interaction: `retire` },
-  'starting:cleanup': { kind: `covered`, interaction: `retire` },
-  'starting:unsubscribe': { kind: `covered`, interaction: `retire` },
+  'starting:release': {
+    kind: `generated`,
+    interaction: `retire`,
+    property: adapterCallOwnership,
+  },
+  'starting:abort': {
+    kind: `generated`,
+    interaction: `abort-only`,
+    property: adapterCallOwnership,
+  },
+  'starting:truncate': {
+    kind: `generated`,
+    interaction: `retire`,
+    property: adapterCallOwnership,
+  },
+  'starting:cleanup': {
+    kind: `generated`,
+    interaction: `retire`,
+    property: adapterCallOwnership,
+  },
+  'starting:unsubscribe': {
+    kind: `generated`,
+    interaction: `retire`,
+    property: adapterCallOwnership,
+  },
   'active:release': { kind: `covered`, interaction: `retire` },
   'active:abort': {
     kind: `covered`,

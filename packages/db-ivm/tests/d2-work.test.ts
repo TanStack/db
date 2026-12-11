@@ -49,14 +49,6 @@ describe(`D2 operator work oracle`, () => {
       const expectedCalls = Array<number>(branches.length).fill(0)
       graph.finalize()
 
-      // A finalized empty drain is permitted; it executes no operator work.
-      // The live-query builder may use it before checking synchronous loaders.
-      graph.run()
-      expect(branches.map((branch) => branch.operator.calls)).toEqual(
-        expectedCalls,
-      )
-      expect(branches.flatMap((branch) => branch.output.drain())).toEqual([])
-
       active.input.sendData(new MultiSet([[7, 1]]))
       graph.run()
       expect(
