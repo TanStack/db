@@ -45,14 +45,16 @@
  *
  * Model: `modelEq` compares record references by their table and ID fields.
  * It never calls `toJSON()` and imports no query normalization. A text value
- * spelled like a record reference is a different kind, and null is UNKNOWN.
- * A built-in carrier (a Map, Set, ArrayBuffer or RegExp subclass whose `toJSON()`
- * spells a record reference) compares by reference, and every materialized
- * value is a fresh instance, so it equals nothing.
+ * spelled like a record reference, or spelled exactly as its serialized value
+ * with the quotes, is a different kind, and null is UNKNOWN. A built-in
+ * carrier (a Map, Set, ArrayBuffer or RegExp subclass whose `toJSON()` spells
+ * a record reference, or a class instance without `toJSON()` that holds it)
+ * compares by reference, and every materialized value is a fresh instance, so
+ * it equals nothing.
  *
  * History grammar: up to four source rows and three join rows hold a record
- * reference, its text look-alike, a built-in carrier look-alike, or null, over
- * two tables and two IDs. The
+ * reference, its text or serialized-text look-alike, a built-in carrier
+ * look-alike, or null, over two tables and two IDs. The
  * source has no index, a BasicIndex, or a BTreeIndex. Up to three synced
  * updates follow; a weighted one replaces a row's reference with a distinct
  * equal instance, so an index must keep a group when its first instance
@@ -61,14 +63,17 @@
  *
  * Production driver: `currentStateAsChanges({ where })` before and after the
  * index is created (an index spy confirms the indexed route), a live-query
- * Collection filtered by `eq` against the probe, and an inner join of the
+ * Collection filtered by `eq` against the probe, an `inArray` scan and live
+ * query against the probe and an unequal value, and an inner join of the
  * source with the join rows on their references, read after the initial load
  * and after every update. Query identity, demand keys and
  * `getStableValueHash` are read for two distinct equal probes. Each stored
  * built-in carrier is also a reference probe: a filtered subscription, a live
- * query, a functional filter, a filter over a projection, and a join with a
- * Collection that holds the same instance, an Effect, and pooled views with
- * attached and detached observers. Each row also has a subscription and a
+ * query, a functional filter, a filter over a projection, an ordered window
+ * over the ID index, and a join with a Collection that holds the same
+ * instance, an Effect, and pooled views with attached and detached observers.
+ * Detached observers read the source and a query over it. Each row also has a
+ * subscription and a
  * pooled view filtered on its ID, which stay matched, and an unfiltered live
  * query and an Effect watch every row. Subscriptions and queries are read
  * straight after each commit, before anything yields, and Effects after they
@@ -76,19 +81,23 @@
  *
  * Refinement check: every read returns exactly the model's keys or pairs, and
  * the identities of equal probes are equal, while a record probe's identity
- * differs from its text look-alike's and from an unequal record's, including
- * inside a nested query key. Each record instance has its own `valueOf()`, so
+ * differs from its text and serialized-text look-alikes' and from an unequal
+ * record's, including inside a nested query key, and a class instance without
+ * `toJSON()` has no value hash. Each record instance has its own `valueOf()`, so
  * a range read that used it disagrees with the model. A built-in carrier spelled like the
  * probe never matches it, in a scan, an index, a filter or a join, and sorts
  * as its own run. Every reader of a reference probe holds exactly the rows
  * that store its instance. The unfiltered subscription and live query, the ID
  * filter and the Effect each receive one update when the row's value changed
- * and nothing when it was replaced by a deep-equal row.
+ * and nothing when it was replaced by a deep-equal row, not even an empty
+ * batch, and the detached observers keep their snapshots.
  *
  * A `distinct` query shows an instance some row still holds.
  *
- * Known omissions: `inArray`, on-demand and persisted sources, exact-output (`select`) identity, which keeps reference
- * semantics, and classes whose `toJSON()` throws or returns a non-JSON value.
+ * Known omissions: `inArray` over a list a row holds, on-demand and persisted
+ * sources, optimistic writes, exact-output (`select`) identity, which keeps
+ * reference semantics, and classes whose `toJSON()` throws or returns a
+ * non-JSON value.
  */
 import { fc } from '@fast-check/vitest'
 import { Temporal } from 'temporal-polyfill'
@@ -103,6 +112,7 @@ import {
   eq,
   gt,
   gte,
+  inArray,
   lt,
   lte,
 } from '../../src/query/index.js'
@@ -131,6 +141,7 @@ import {
   withOracleCleanup,
 } from '../utils.js'
 import { createDeferred } from '../../src/deferred.js'
+import { UnhashableQueryIRError } from '../../src/errors.js'
 
 const property = `serialized-value.query-equality`
 
@@ -186,10 +197,18 @@ type Table = `user` | `org`
 type RefSpec =
   | { kind: `record`; table: Table; id: `a` | `b` }
   | { kind: `text`; table: Table; id: `a` | `b` }
+  // Text spelled exactly as a record's serialized value, quotes included.
+  | { kind: `json`; table: Table; id: `a` | `b` }
   | { kind: `builtin`; carrier: Carrier; table: Table; id: `a` | `b` }
   | { kind: `null` }
 type Carrier =
-  `Map` | `Set` | `ArrayBuffer` | `RegExp` | `PlainRecord` | `Array`
+  | `Map`
+  | `Set`
+  | `ArrayBuffer`
+  | `RegExp`
+  | `PlainRecord`
+  | `Array`
+  | `Instance`
 type UnequalBy = `table` | `id` | `both`
 type IndexMode = `none` | `basic` | `btree`
 type History = {
@@ -199,7 +218,7 @@ type History = {
   // `sameValue` replaces the row's current value with a distinct, equal
   // instance; otherwise the row takes `value`. `row` wraps to the rows.
   updates: Array<{ row: number; value: RefSpec; sameValue: boolean }>
-  probe: Extract<RefSpec, { kind: `record` | `text` }>
+  probe: Extract<RefSpec, { kind: `record` | `text` | `json` }>
   unequalBy: UnequalBy
 }
 
@@ -273,6 +292,15 @@ class RecordBuffer extends ArrayBuffer {
   }
 }
 
+// A class instance without toJSON() is no value class: it keeps reference
+// semantics and has no value hash, whatever fields it holds.
+class RecordFields {
+  readonly ref: string
+  constructor(ref: string) {
+    this.ref = ref
+  }
+}
+
 // Excluded objects keep reference semantics, so their toJSON is never read.
 function withThrowingToJSON<T extends object>(target: T): T {
   return Object.defineProperty(target, `toJSON`, {
@@ -328,7 +356,7 @@ function modelRangeKeys(
 ) {
   const spelled = `${probe.table}:${probe.id}`
   const order = (spec: RefSpec): number => {
-    if (spec.kind === `text`) return -1
+    if (spec.kind === `text` || spec.kind === `json`) return -1
     if (spec.kind === `builtin`) return 1
     if (spec.kind === `null`) return 0
     const value = `${spec.table}:${spec.id}`
@@ -346,6 +374,17 @@ function modelRangeKeys(
     .filter(([, spec]) => spec.kind !== `null` && keep(order(spec)))
     .map(([key]) => key)
     .sort()
+}
+
+// The probe's kind with another table and ID.
+function unequalProbe(
+  probe: History[`probe`],
+  by: UnequalBy,
+): History[`probe`] {
+  return {
+    ...unequalRecord({ ...probe, kind: `record` }, by),
+    kind: probe.kind,
+  }
 }
 
 function unequalRecord(
@@ -430,15 +469,23 @@ const tableArbitrary = fc.constantFrom<Table>(`user`, `org`)
 const idArbitrary = fc.constantFrom<`a` | `b`>(`a`, `b`)
 const probeArbitrary = fc.oneof(
   {
-    weight: 3,
+    weight: 4,
     arbitrary: fc.record({
       kind: fc.constant(`record` as const),
       table: tableArbitrary,
       id: idArbitrary,
     }),
   },
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      kind: fc.constant(`text` as const),
+      table: tableArbitrary,
+      id: idArbitrary,
+    }),
+  },
   fc.record({
-    kind: fc.constant(`text` as const),
+    kind: fc.constant(`json` as const),
     table: tableArbitrary,
     id: idArbitrary,
   }),
@@ -450,6 +497,7 @@ const carrierArbitrary = fc.constantFrom<Carrier>(
   `RegExp`,
   `PlainRecord`,
   `Array`,
+  `Instance`,
 )
 const builtinArbitrary = fc.record({
   kind: fc.constant(`builtin` as const),
@@ -496,6 +544,8 @@ function materializeCarrier(carrier: Carrier, ref: string): object {
       return withThrowingToJSON({ ref })
     case `Array`:
       return withThrowingToJSON([ref])
+    case `Instance`:
+      return new RecordFields(ref)
   }
 }
 
@@ -507,6 +557,8 @@ function materialize(spec: RefSpec): object | string | null {
       return new RecordRef(spec.table, spec.id)
     case `text`:
       return `${spec.table}:${spec.id}`
+    case `json`:
+      return JSON.stringify(`${spec.table}:${spec.id}`)
     case `builtin`:
       return materializeCarrier(spec.carrier, `${spec.table}:${spec.id}`)
     case `null`:
@@ -577,6 +629,8 @@ async function runHistory(
     cleanup(() => joined.cleanup())
     await source.stateWhenReady()
     await joined.stateWhenReady()
+    // Ordered windows read the ID index.
+    source.createIndex((row) => row.id, { indexType: BTreeIndex })
 
     const where = new Func<boolean>(`eq`, [
       new PropRef([`ref`]),
@@ -602,6 +656,28 @@ async function runHistory(
           .where(({ item }) => eq(item.ref, materialize(history.probe))),
     })
     cleanup(() => filtered.cleanup())
+    // `inArray` against a constant list matches a row equal to any element.
+    const listed = [
+      history.probe,
+      unequalProbe(history.probe, history.unequalBy),
+    ]
+    const listWhere = new Func<boolean>(`in`, [
+      new PropRef([`ref`]),
+      new Value(listed.map(materialize)),
+    ])
+    const listedKeys = () =>
+      [...new Set(listed.flatMap((spec) => modelKeys(model, spec)))].sort()
+    const listFiltered = createLiveQueryCollection({
+      id: `serialized-value-list-${run}`,
+      query: (q) =>
+        q
+          .from({ item: source })
+          .where(({ item }) =>
+            inArray(item.ref, listed.map(materialize) as never),
+          ),
+    })
+    cleanup(() => listFiltered.cleanup())
+    await listFiltered.preload()
     const pairs = createLiveQueryCollection({
       id: `serialized-value-pairs-${run}`,
       query: (q) =>
@@ -646,6 +722,7 @@ async function runHistory(
 
     const published: Array<string> = []
     const unfiltered = source.subscribeChanges((changes) => {
+      if (changes.length === 0) published.push(`empty batch`)
       for (const change of changes) published.push(String(change.key))
     })
     cleanup(() => unfiltered.unsubscribe())
@@ -750,6 +827,7 @@ async function runHistory(
       stableEvents.set(key, events)
       const stable = source.subscribeChanges(
         (changes) => {
+          if (changes.length === 0) events.push(`empty batch`)
           for (const change of changes) events.push(change.type)
         },
         {
@@ -777,6 +855,14 @@ async function runHistory(
       { includeInitialState: true },
     )
     cleanup(() => everyRowChanges.unsubscribe())
+    // Detached readers of the source and of a query over it: a deep-equal
+    // replacement leaves every row's value, so each keeps its snapshot.
+    const detachedReaders = [source, everyRow].map((collection) => {
+      const observer = createLiveQueryObserver<Row, string>(collection as never)
+      cleanup(() => observer.dispose())
+      observer.getSnapshot()
+      return observer
+    })
     const effectEvents: Array<string> = []
     const effect = createEffect<Row, string>({
       id: `serialized-value-effect-${run}`,
@@ -867,6 +953,18 @@ async function runHistory(
             .limit(MAX_ORDERED_ROWS),
       })
       cleanup(() => ordered.cleanup())
+      // Ordered by an indexed field with a limit, so it reads a window of the
+      // index and follows changes in range.
+      const windowed = createLiveQueryCollection({
+        id: `serialized-value-windowed-${run}-${position}`,
+        query: (q) =>
+          q
+            .from({ item: source })
+            .where(({ item }) => eq(item.ref, instance as never))
+            .orderBy(({ item }) => item.id)
+            .limit(MAX_ORDERED_ROWS),
+      })
+      cleanup(() => windowed.cleanup())
       const orderedProjection = createLiveQueryCollection({
         id: `serialized-value-ordered-projection-${run}-${position}`,
         query: (q) =>
@@ -885,9 +983,15 @@ async function runHistory(
       })
       cleanup(() => overOrdered.cleanup())
       await Promise.all(
-        [live, functional, downstream, sharedJoin, ordered, overOrdered].map(
-          (query) => query.preload(),
-        ),
+        [
+          live,
+          functional,
+          downstream,
+          sharedJoin,
+          ordered,
+          windowed,
+          overOrdered,
+        ].map((query) => query.preload()),
       )
       const inEffect = new Set<string>()
       const referenceEffect = createEffect<Row, string>({
@@ -958,6 +1062,7 @@ async function runHistory(
           'filter over a projection': idsOf(downstream),
           'shared-reference join': idsOf(sharedJoin),
           'ordered query': idsOf(ordered),
+          'windowed query': idsOf(windowed),
           'filter over an ordered projection': idsOf(overOrdered),
           ...overJoins,
           'pooled view, attached': pooledIds(`attached`),
@@ -1066,6 +1171,17 @@ async function runHistory(
         `${checkpoint}: live-query where`,
       ).toEqual(expectedKeys)
       expect(
+        source
+          .currentStateAsChanges({ where: listWhere })!
+          .map((change) => String(change.key))
+          .sort(),
+        `${checkpoint}: inArray scan`,
+      ).toEqual(listedKeys())
+      expect(
+        listFiltered.toArray.map((row) => row.id).sort(),
+        `${checkpoint}: live-query inArray`,
+      ).toEqual(listedKeys())
+      expect(
         pairs.toArray.map((row) => `${row.item}|${row.other}`).sort(),
         `${checkpoint}: join`,
       ).toEqual(expectedPairs)
@@ -1149,6 +1265,9 @@ async function runHistory(
       const keptSnapshots = pooledKeptObservers.map((observer) =>
         observer.getSnapshot(),
       )
+      const detachedSnapshots = detachedReaders.map((observer) =>
+        observer.getSnapshot(),
+      )
       source.utils.begin()
       source.utils.write({ type: `update`, value: { id: key, ref: instance } })
       source.utils.commit()
@@ -1178,6 +1297,12 @@ async function runHistory(
             observer.getSnapshot(),
             `update ${step}: pooled snapshot ${position} kept`,
           ).toBe(keptSnapshots[position])
+        }
+        for (const [position, observer] of detachedReaders.entries()) {
+          expect(
+            observer.getSnapshot(),
+            `update ${step}: detached snapshot ${position} kept`,
+          ).toBe(detachedSnapshots[position])
         }
       }
       expect(livePublished, `update ${step}: unfiltered live query`).toEqual(
@@ -1227,7 +1352,24 @@ async function runHistory(
       expect(getStableValueHash(first), `record and text: value hash`).not.toBe(
         getStableValueHash(text),
       )
+      // Text spelled as the record's serialized value is still text.
+      const json = materialize({ ...history.probe, kind: `json` })
+      expect(
+        getQueryIdentity(queryFor(first)),
+        `record and its serialization: query identity`,
+      ).not.toBe(getQueryIdentity(queryFor(json)))
+      expect(
+        getStableValueHash(first),
+        `record and its serialization: value hash`,
+      ).not.toBe(getStableValueHash(json))
     }
+    // A class instance without toJSON() has no value, so no value hash.
+    for (const spec of model.values())
+      if (spec.kind === `builtin` && spec.carrier === `Instance`)
+        expect(
+          () => getStableValueHash(materialize(spec)),
+          `instance without toJSON: value hash`,
+        ).toThrow(UnhashableQueryIRError)
     // A primitive sorts before a value class and a Date after it, so a Date
     // bound and its timestamp split a record row differently: they are two
     // queries.
@@ -1499,9 +1641,9 @@ describe(`value classes compare by their serialized value`, () => {
   oracleProperty({
     id: property,
     law: {
-      statement: `Query equality, exact index lookup, live-query filters and joins match distinct class instances whose toJSON() values are equal, never a plain value equal to that serialization; query identity and getStableValueHash follow the same relation and separate unequal values, and a Date range bound from its timestamp. Range predicates order a value class by that serialization, never valueOf(), and order an array the row and the capture share like a copy of it. A Map, Set, ArrayBuffer or RegExp subclass with toJSON() keeps its built-in rule and never equals a value class, and a plain record or array keeps reference semantics without its toJSON property being read. When a sync write replaces such a value with a deep-equal instance, a filter on either instance, a join, a functional filter, a filter over a projection or an ordered result and a pooled view follow the stored one by the time the commit returns, an ordered query takes the new instance's position, a distinct query shows an instance some row still holds, with at least one row and at most one per source row, a subscriber, live query or Effect that keeps the row is told nothing, and another row's update in the same batch still reaches an Effect.`,
+      statement: `Query equality, exact index lookup, inArray against a constant list, live-query filters and joins match distinct class instances whose toJSON() values are equal, never a plain value equal to that serialization, even text spelled as it; query identity and getStableValueHash follow the same relation and separate unequal values, and a Date range bound from its timestamp. Range predicates order a value class by that serialization, never valueOf(), and order an array the row and the capture share like a copy of it. A Map, Set, ArrayBuffer or RegExp subclass with toJSON() keeps its built-in rule and never equals a value class, a plain record or array keeps reference semantics without its toJSON property being read, and a class instance without toJSON() keeps reference semantics and has no value hash. When a sync write replaces such a value with a deep-equal instance, a filter on either instance, a join, a functional filter, a filter over a projection or an ordered result and a pooled view follow the stored one by the time the commit returns, an ordered query takes the new instance's position, a distinct query shows an instance some row still holds, with at least one row and at most one per source row, a subscriber, live query or Effect that keeps the row is told nothing, not even an empty batch, a detached observer keeps its snapshot, and another row's update in the same batch still reaches an Effect.`,
       authority: `Issue #2459 and the "Value classes" section of docs/guides/live-queries.md.`,
-      limits: `One toJSON() class over two tables and two IDs, its text look-alike, empty Map, Set, ArrayBuffer and RegExp subclass look-alikes, plain records and arrays with a throwing toJSON accessor (never probes), and null; up to four source rows, three join rows and three synced updates; range reads use record probes; no inArray, on-demand or persisted sources, or exact-output identity.`,
+      limits: `One toJSON() class over two tables and two IDs, its text and serialized-text look-alikes, empty Map, Set, ArrayBuffer and RegExp subclass look-alikes, a class without toJSON() holding the spelling, plain records and arrays with a throwing toJSON accessor (never probes), and null; up to four source rows, three join rows and three synced updates; range reads use record probes; inArray only against a constant list; no optimistic writes, on-demand or persisted sources, or exact-output identity.`,
     },
     owns: [
       'src/utils/comparison.ts#normalizeValue',
@@ -2262,6 +2404,25 @@ function identifyObjects(value: unknown, seen = new Set<object>()): void {
     for (const item of value) identifyObjects(item, seen)
 }
 
+// Sets a callback constructs. A comparison tracks cycles only between arrays,
+// so comparing two values that are not arrays builds none.
+function setsBuiltBy(run: () => void): number {
+  const NativeSet = globalThis.Set
+  let built = 0
+  globalThis.Set = class<T> extends NativeSet<T> {
+    constructor(values?: Iterable<T> | null) {
+      super(values)
+      built++
+    }
+  } as SetConstructor
+  try {
+    run()
+  } finally {
+    globalThis.Set = NativeSet
+  }
+  return built
+}
+
 function runOrderHistory(
   history: OrderHistory,
   reach: (state: OrderState) => void,
@@ -2297,6 +2458,11 @@ function runOrderHistory(
       const label = `pair ${position}: ${name}`
       if (order === undefined) expect(() => evaluate(row), label).toThrow()
       else expect(evaluate(row), label).toBe(rangeHolds[name](order))
+      if (!isArrayTerm(left) && !isArrayTerm(right) && order !== undefined)
+        expect(
+          setsBuiltBy(() => evaluate(row)),
+          `${label}: Sets built`,
+        ).toBe(0)
     }
     // An immutable value class is serialized once, however often it compares.
     for (const shaped of shapedRefsIn([row.a, row.b]))
@@ -2389,8 +2555,8 @@ describe(`value classes order arrays by their serialized value`, () => {
   oracleProperty({
     id: orderProperty,
     law: {
-      statement: `Range predicates compare arrays element by element, whether or not they hold a value class, in one total preorder: opposite pairs have opposite signs and the order is transitive. A null sorts first, then primitives, value classes by their serialized value with record keys sorted, Temporal values, other objects, nested arrays after any value that is not an array, and symbols last; a shorter prefix sorts first, and a pair met again inside its own comparison is equal. Range predicates agree with sorting wherever sorting orders two arrays without reading a reference, and where sorting first orders two other objects or two symbols by identity they treat the arrays as equal. Values that are not arrays keep the native operators and their throws unless one is a value class, which sorts after a primitive and before any other object; a Temporal pair compares as Temporal values. The sort order keeps two distinct plain objects apart, and each value class instance is serialized at most once.`,
-      authority: `Issue #2459, the "Value classes" section of docs/guides/live-queries.md, the compareValues contract in packages/db/src/utils/comparison.ts, the ascComparator rule that symbols sort after every other value, and the PR #2460 review (array comparison is one total order that agrees with sorting).`,
+      statement: `Range predicates compare arrays element by element, whether or not they hold a value class, in one total preorder: opposite pairs have opposite signs and the order is transitive. A null sorts first, then primitives, value classes by their serialized value with record keys sorted, Temporal values, other objects, nested arrays after any value that is not an array, and symbols last; a shorter prefix sorts first, and a pair met again inside its own comparison is equal. Range predicates agree with sorting wherever sorting orders two arrays without reading a reference, and where sorting first orders two other objects or two symbols by identity they treat the arrays as equal. Values that are not arrays keep the native operators and their throws unless one is a value class, which sorts after a primitive and before any other object; a Temporal pair compares as Temporal values. The sort order keeps two distinct plain objects apart, each value class instance is serialized at most once, and comparing two values that are not arrays builds no Set.`,
+      authority: `Issue #2459, the "Value classes" section of docs/guides/live-queries.md, the compareValues contract in packages/db/src/utils/comparison.ts, the ascComparator rule that symbols sort after every other value, and the PR #2460 review (array comparison is one total order that agrees with sorting; a comparison of values that are not arrays allocates no cycle tracking).`,
       limits: `Numbers 0..12, five texts (one spelling a number), two symbols inside arrays, records and record-shaped toJSON() classes over two tables and two IDs, one plain object shape, an empty Uint8Array subclass, three PlainDates, null elements, and arrays of up to three terms nested and self-referencing up to fast-check's small depth; one to six operand pairs plus each left operand against a copy, and every pair and triple of the history's array operands. A number and a text that spells no number are unordered, so transitivity is not checked through such a pair. Only one text spells a number: the native operators compare a number and such a text as numbers but two texts by code units, which is not transitive (5 < '10' < '2' < 5) for bare values and sorting alike; sorting is compared only where it reads no reference and holds no self-referencing array, and where it orders a Temporal value, an array or another object by reference, range predicates may order them by kind instead. Arrays shared at several depths are covered by fixed tests.`,
     },
     owns: [
@@ -3140,24 +3306,46 @@ describe(`an Effect publishes a joined load with its replacements`, () => {
 })
 
 // A pooled view, with or without a residual reference filter and optionally
-// ordered by a Map field, rechecks which rows pass when it is read. Batches move
-// rows between the probe instance and deep-equal copies, replace the sort field
-// or a tag with a deep-equal instance, give the tag a new serialization behind
-// the same enumerable fields, and really update rows. Model: after each batch,
-// attached and detached readers show the rows that pass, in the group's order,
-// with their values and their tag's serialization. A batch of deep-equal
-// replacements that leaves the group's order and what the readers show as it
-// was keeps the attached reader's snapshot and tells its subscriber nothing; a
-// batch that changes what they show gives a new snapshot.
+// ordered by a sort field, rechecks which rows pass when it is read. The sort
+// field is a Map, which orders by reference, or a value class, which orders by
+// its serialized stamp. Batches move rows between the probe instance and
+// deep-equal copies, replace the sort field or a tag with a deep-equal
+// instance, give the sort field a new stamp or the tag a new serialization
+// behind the same enumerable fields, and really update rows. A wide group adds
+// sixteen filler rows, which one batch can move into the residual filter at
+// once. Model: after each batch, attached and detached readers show the rows
+// that pass, in the group's order, with their values and their tag's
+// serialization, and so does an ordinary ordered live query over the same
+// filter, whose window takes a batch of sixteen or more rows in one sorted
+// merge. A batch of deep-equal replacements that leaves the group's order and
+// what the readers show as it was keeps the attached reader's snapshot and
+// tells its subscriber nothing; a batch that changes what they show gives a new
+// snapshot. Views with residual filters that were mounted, read and unmounted
+// without a cleanup cost a later deep-equal replacement nothing: it reads the
+// rows' fields exactly as often as it did before they existed.
 type PooledRef = `probe` | `copy`
 type PooledOp = {
   row: number
-  op: `to-probe` | `to-copy` | `bump` | `touch-at` | `same-tag` | `retag`
+  op:
+    | `to-probe`
+    | `to-copy`
+    | `bump`
+    | `touch-at`
+    | `same-at`
+    | `same-tag`
+    | `retag`
+    // Moves every filler row of a wide group to the probe.
+    | `fill`
 }
 type PooledHistory = {
   initial: Array<PooledRef>
   residual: boolean
   ordered: boolean
+  // The sort field is a value class instead of a Map.
+  stamped: boolean
+  wide: boolean
+  // Views abandoned without a cleanup before a last deep-equal replacement.
+  abandoned: boolean
   batches: Array<Array<PooledOp>>
 }
 const pooledStates = [
@@ -3176,6 +3364,13 @@ const pooledStates = [
   `ordered-replacement-kept-order`,
   // A deep-equal replacement moved a shown row in an ordered view.
   `ordered-replacement-moved`,
+  // Sixteen or more rows entered an ordered window sorted by a value class in
+  // one batch.
+  `batched-ordered-window`,
+  // A value-class sort field was replaced by an equal instance.
+  `stamp-replaced`,
+  // Abandoned residual views stayed idle through a deep-equal replacement.
+  `abandoned-views-idle`,
 ] as const
 type PooledState = (typeof pooledStates)[number]
 
@@ -3192,8 +3387,10 @@ const pooledOp = fc.oneof(
     arbitrary: fc.constantFrom<PooledOp[`op`]>(
       `bump`,
       `touch-at`,
+      `same-at`,
       `same-tag`,
       `retag`,
+      `fill`,
     ),
   },
 )
@@ -3208,6 +3405,12 @@ const pooledHistoryArbitrary: fc.Arbitrary<PooledHistory> = fc.record({
     fc.constant(false),
   ),
   ordered: fc.boolean(),
+  stamped: fc.boolean(),
+  wide: fc.oneof(
+    { weight: 3, arbitrary: fc.constant(false) },
+    fc.constant(true),
+  ),
+  abandoned: fc.boolean(),
   batches: fc.array(
     fc.array(
       fc.record({
@@ -3232,6 +3435,22 @@ class PrivateTag {
   }
 }
 
+/** A value-class sort field: it orders by its serialized stamp. */
+class Stamp {
+  readonly kind = `stamp`
+  #seq: number
+  constructor(seq: number) {
+    this.#seq = seq
+  }
+  toJSON(): string {
+    return `s${String(this.#seq).padStart(4, `0`)}`
+  }
+}
+
+const FILLERS = 16
+// More than any group's rows, so the ordinary query's window holds them all.
+const POOLED_WINDOW = 32
+
 let pooledRuns = 0
 
 async function runPooledHistory(
@@ -3243,37 +3462,66 @@ async function runPooledHistory(
     team: string
     n: number
     ref: Map<string, number>
-    at: Map<string, number>
+    at: Map<string, number> | Stamp
     tag: PrivateTag
+    // Read by the abandoned views' residual filters.
+    meta: { n: number }
   }
-  // Each sort field gets its runtime identity when made, so the group orders
-  // rows by when their sort field was made.
+  // A Map sort field gets its runtime identity when made, and a stamp spells
+  // its sequence number, so the group orders rows by when their sort field
+  // was made.
   let atCount = 0
   const newAt = () => {
+    const seq = atCount++
+    if (history.stamped) return { at: new Stamp(seq), seq }
     const at = new Map<string, number>()
     getRuntimeReferenceIdentity(at)
-    return { at, seq: atCount++ }
+    return { at, seq }
   }
-  const probe = new Map([[`k`, 1]])
-  const model = history.initial.map((ref, index) => ({
-    id: `p${index}`,
-    ref,
-    n: 0,
-    atSeq: 0,
-    tag: 0,
-  }))
-  const stored = model.map((row) => {
-    const { at, seq } = newAt()
-    row.atSeq = seq
-    return {
-      id: row.id,
-      team: `t`,
-      n: 0,
-      ref: row.ref === `probe` ? probe : new Map([[`k`, 1]]),
-      at,
-      tag: new PrivateTag(`tag-0`),
-    }
+  // Counts reads of `meta.n`. Rows are stored as shallow copies, so the
+  // nested getter still runs on every read.
+  let metaReads = 0
+  const meta = Object.defineProperty({} as { n: number }, `n`, {
+    enumerable: true,
+    get: () => {
+      metaReads++
+      return 1
+    },
   })
+  const probe = new Map([[`k`, 1]])
+  const real = history.initial.length
+  // Fillers start outside a residual filter, so `fill` moves them in at once.
+  const fillers = history.wide ? FILLERS : 0
+  const model = [
+    ...history.initial.map((ref, index) => ({ id: `p${index}`, ref })),
+    ...Array.from({ length: fillers }, (_, index) => ({
+      id: `f${String(index).padStart(2, `0`)}`,
+      ref: (history.residual ? `copy` : `probe`) as PooledRef,
+    })),
+  ].map((row) => ({ ...row, n: 0, atSeq: 0, tag: 0 }))
+  // Half the fillers sort before the real rows and half after, so a batch of
+  // fillers merges around them.
+  const creation = [
+    ...model.slice(real, real + fillers / 2),
+    ...model.slice(0, real),
+    ...model.slice(real + fillers / 2),
+  ]
+  const sortFields = new Map(
+    creation.map((row) => {
+      const made = newAt()
+      row.atSeq = made.seq
+      return [row.id, made.at] as const
+    }),
+  )
+  const stored = model.map((row) => ({
+    id: row.id,
+    team: `t`,
+    n: 0,
+    ref: row.ref === `probe` ? probe : new Map([[`k`, 1]]),
+    at: sortFields.get(row.id)!,
+    tag: new PrivateTag(`tag-0`),
+    meta,
+  }))
   // Later resources read earlier ones, so they are cleaned up first.
   const cleanups: Array<() => unknown> = []
   const cleanup = (step: () => unknown) => cleanups.unshift(step)
@@ -3306,10 +3554,28 @@ async function runPooledHistory(
     cleanup(stop)
     const detached = createLiveQueryObserver<SwapRow, string>(view as never)
     cleanup(() => detached.dispose())
+    const format = (row: SwapRow) => `${row.id}:${row.n}:${row.tag.toJSON()}`
     const rows = (observer: typeof attached) =>
-      (observer.getSnapshot().data as Array<SwapRow>).map(
-        (row) => `${row.id}:${row.n}:${row.tag.toJSON()}`,
-      )
+      (observer.getSnapshot().data as Array<SwapRow>).map(format)
+    // An ordinary ordered query over the same filter keeps a sorted window.
+    const windowed = history.ordered
+      ? createLiveQueryCollection({
+          id: `serialized-value-pooled-window-${pooledRuns}`,
+          query: () =>
+            base
+              .orderBy(({ item }) => item.at as never)
+              .limit(POOLED_WINDOW) as never,
+        })
+      : undefined
+    if (windowed) {
+      cleanup(() => windowed.cleanup())
+      await windowed.preload()
+    }
+    const windowRows = () => (windowed!.toArray as Array<SwapRow>).map(format)
+    const batchedWindow = (entered: number) => {
+      if (history.ordered && history.stamped && entered >= FILLERS)
+        reach(`batched-ordered-window`)
+    }
     // The group's order: by sort field when ordered, then by key.
     const groupOrder = () =>
       [...model]
@@ -3328,10 +3594,20 @@ async function runPooledHistory(
         .map((row) => `${row.id}:${row.n}:tag-${row.tag}`)
     expect(rows(attached), `initial: attached`).toEqual(expected())
     expect(rows(detached), `initial: detached`).toEqual(expected())
+    if (windowed) {
+      expect(windowRows(), `initial: ordered window`).toEqual(expected())
+      batchedWindow(expected().length)
+    }
     for (const [step, batch] of history.batches.entries()) {
-      // The last operation on a row in a batch is the one that counts.
+      // The last operation on a row in a batch is the one that counts; `fill`
+      // stands for every filler row.
       const last = new Map<number, PooledOp[`op`]>()
-      for (const { row, op } of batch) if (row < model.length) last.set(row, op)
+      for (const { row, op } of batch) {
+        if (op === `fill`)
+          for (let filler = real; filler < model.length; filler++)
+            last.set(filler, `to-probe`)
+        else if (row < real) last.set(row, op)
+      }
       const shownBefore = expected()
       const orderBefore = groupOrder().join()
       const before = new Set(shownBefore.map((entry) => entry.split(`:`)[0]!))
@@ -3345,7 +3621,13 @@ async function runPooledHistory(
       for (const [index, op] of last) {
         const row = model[index]!
         const next = { ...stored[index]! }
-        if (op === `bump` || op === `retag`) replacementsOnly = false
+        // A new stamp is a new serialized value, so a real update.
+        if (
+          op === `bump` ||
+          op === `retag` ||
+          (history.stamped && op === `touch-at`)
+        )
+          replacementsOnly = false
         if (op === `bump`) {
           row.n += 1
           next.n = row.n
@@ -3356,10 +3638,18 @@ async function runPooledHistory(
           if (shown(index)) reach(`serialization-changed`)
         } else if (op === `same-tag`) {
           next.tag = new PrivateTag(`tag-${row.tag}`)
-        } else if (op === `touch-at`) {
+        } else if (
+          op === `touch-at` ||
+          (op === `same-at` && !history.stamped)
+        ) {
+          // A fresh Map is deep-equal but sorts as a new reference.
           const { at, seq } = newAt()
           next.at = at
           row.atSeq = seq
+        } else if (op === `same-at`) {
+          // An equal stamp keeps the row's place.
+          next.at = new Stamp(row.atSeq)
+          reach(`stamp-replaced`)
         } else {
           if (op === `to-probe` && row.ref === `copy`)
             reach(`replacement-entered`)
@@ -3380,6 +3670,12 @@ async function runPooledHistory(
         reach(`swap-in-one-batch`)
       expect(rows(attached), `batch ${step}: attached`).toEqual(shownAfter)
       expect(rows(detached), `batch ${step}: detached`).toEqual(shownAfter)
+      if (windowed) {
+        expect(windowRows(), `batch ${step}: ordered window`).toEqual(
+          shownAfter,
+        )
+        batchedWindow([...after].filter((id) => !before.has(id)).length)
+      }
       await flushPromises()
       const same = shownAfter.join() === shownBefore.join()
       if (!same)
@@ -3406,6 +3702,41 @@ async function runPooledHistory(
       )
         reach(`ordered-replacement-moved`)
     }
+    if (history.abandoned) {
+      // A deep-equal replacement of the first row, with a fresh tag.
+      const replace = () => {
+        stored[0] = {
+          ...stored[0]!,
+          tag: new PrivateTag(`tag-${model[0]!.tag}`),
+        }
+        source.utils.begin()
+        source.utils.write({ type: `update`, value: { ...stored[0] } })
+        source.utils.commit()
+      }
+      metaReads = 0
+      replace()
+      const baseline = metaReads
+      for (let index = 0; index < 3; index++) {
+        const abandoned = poolQuery(
+          new Query()
+            .from({ item: source })
+            .where(({ item }) =>
+              and(eq(item.team, `t`), gte(item.meta.n, -index)),
+            ),
+        )
+        const observer = createLiveQueryObserver<SwapRow, string>(
+          abandoned as never,
+        )
+        // Mounted, read, then unmounted without cleaning the view up.
+        observer.subscribe(() => {})()
+        observer.getSnapshot()
+        observer.dispose()
+      }
+      metaReads = 0
+      replace()
+      expect(metaReads, `abandoned views: field reads`).toBe(baseline)
+      reach(`abandoned-views-idle`)
+    }
   }, cleanups)
 }
 
@@ -3415,9 +3746,9 @@ describe(`a residual pooled view rechecks its rows when read`, () => {
   oracleProperty({
     id: pooledSwapProperty,
     law: {
-      statement: `A pooled view, with or without a residual reference filter and in key or sort-field order, shows attached and detached readers alike the rows that pass, in order, with their current values, by the time each commit returns, whether deep-equal replacements move rows in or out, swap them in one batch or move them in the order, real updates change them, or a value class takes a new serialization behind the same enumerable fields. A batch of deep-equal replacements that leaves the group's order and the shown rows as they were keeps the attached reader's snapshot and tells its subscriber nothing; a batch that changes the shown rows gives a new snapshot.`,
-      authority: `Issue #2459, the "Value classes" section of docs/guides/live-queries.md (a value class compares by its serialized value; a row it keeps is not republished), and the PR #2460 review (a changed serialization is a row change; an unchanged order publishes nothing).`,
-      limits: `One pooled group of two or three rows with a Map reference filter or none, ordered by a Map field or by key; up to four batches of up to three row operations. In a residual view, a deep-equal replacement that moves a row only past rows the view filters out is outside the silence claim.`,
+      statement: `A pooled view, with or without a residual reference filter and in key or sort-field order, shows attached and detached readers alike the rows that pass, in order, with their current values, by the time each commit returns, whether deep-equal replacements move rows in or out, swap them in one batch or move them in the order, real updates change them, or a value class takes a new serialization behind the same enumerable fields; an ordinary ordered live query over the same filter shows the same rows. A value-class sort field orders by its serialized value, so an equal instance keeps the row's place. A batch of deep-equal replacements that leaves the group's order and the shown rows as they were keeps the attached reader's snapshot and tells its subscriber nothing; a batch that changes the shown rows gives a new snapshot. Views with residual filters that were abandoned without a cleanup cost a later deep-equal replacement no reads.`,
+      authority: `Issue #2459, the "Value classes" section of docs/guides/live-queries.md (a value class compares by its serialized value; a row it keeps is not republished), and the PR #2460 review (a changed serialization is a row change; an unchanged order publishes nothing; an abandoned pooled view holds no work).`,
+      limits: `One pooled group of two or three rows, plus sixteen filler rows in a wide group, with a Map reference filter or none, ordered by a Map or value-class field or by key; up to four batches of up to three row operations, one of which can move every filler at once. In a residual view, a deep-equal replacement that moves a row only past rows the view filters out is outside the silence claim. Abandoned views are checked by field reads on one deep-equal replacement, not by memory retention.`,
     },
     owns: [
       'src/query/pooled-live-query.ts#PooledLiveQuery._stateRevision',
@@ -3438,9 +3769,9 @@ describe(`a residual pooled view rechecks its rows when read`, () => {
             `replacement-left`,
           ],
           build: (generated): PooledHistory => ({
+            ...generated,
             initial: [`probe`, `copy`],
             residual: true,
-            ordered: generated.ordered,
             batches: pooledBatches(
               [
                 { row: 0, op: `to-copy` },
@@ -3455,9 +3786,8 @@ describe(`a residual pooled view rechecks its rows when read`, () => {
           name: `a tag takes a new serialization behind the same fields`,
           enters: [`serialization-changed`],
           build: (generated): PooledHistory => ({
+            ...generated,
             initial: [`probe`, ...generated.initial.slice(1)],
-            residual: generated.residual,
-            ordered: generated.ordered,
             batches: pooledBatches(
               [{ row: 0, op: `retag` }],
               ...generated.batches,
@@ -3471,9 +3801,10 @@ describe(`a residual pooled view rechecks its rows when read`, () => {
             `ordered-replacement-moved`,
           ],
           build: (generated): PooledHistory => ({
+            ...generated,
             initial: [`probe`, `probe`],
-            residual: generated.residual,
             ordered: true,
+            stamped: false,
             batches: pooledBatches(
               [{ row: 1, op: `touch-at` }],
               [
@@ -3483,6 +3814,34 @@ describe(`a residual pooled view rechecks its rows when read`, () => {
               [{ row: 0, op: `touch-at` }],
               ...generated.batches,
             ).slice(0, 4),
+          }),
+        },
+        {
+          name: `a wide window sorted by a value class takes its fillers in one batch`,
+          enters: [`batched-ordered-window`, `stamp-replaced`],
+          build: (generated): PooledHistory => ({
+            ...generated,
+            initial: [`probe`, `copy`],
+            residual: true,
+            ordered: true,
+            stamped: true,
+            wide: true,
+            batches: pooledBatches(
+              [{ row: 0, op: `fill` }],
+              [
+                { row: 0, op: `same-at` },
+                { row: 1, op: `to-probe` },
+              ],
+              ...generated.batches,
+            ).slice(0, 4),
+          }),
+        },
+        {
+          name: `abandoned residual views stay idle`,
+          enters: [`abandoned-views-idle`],
+          build: (generated): PooledHistory => ({
+            ...generated,
+            abandoned: true,
           }),
         },
       ],
