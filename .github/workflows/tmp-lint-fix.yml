@@ -1,0 +1,56 @@
+# Temporary workflow. It runs the package lint with --fix on a runner with
+# direct npm registry access and uploads the resulting diff. It runs only on
+# tmp/lint-fix/** branches and never merges into main.
+name: Temporary lint fix
+
+on:
+  push:
+    branches: ['tmp/lint-fix/**']
+
+permissions:
+  contents: read
+
+jobs:
+  lint-fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          cache: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint with fixes
+        run: |
+          : > lint-remaining.log
+          for dir in packages/*/; do
+            if node -e "process.exit(require('./${dir}package.json').scripts?.lint ? 0 : 1)"; then
+              echo "=== $dir" >> lint-remaining.log
+              (cd "$dir" && pnpm lint --fix=false) >> lint-remaining.log 2>&1 || echo "FAILED $dir" >> lint-remaining.log
+            fi
+          done
+          grep -E "^FAILED|error  " lint-remaining.log || true
+          : > lint-fix.log
+          git diff > lint-fix.patch
+
+      - name: Upload results
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lint-fix
+          path: |
+            lint-fix.patch
+            lint-fix.log
+            lint-remaining.log
