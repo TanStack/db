@@ -45,8 +45,10 @@ export function changedBenchmarkInputs(base, head) {
     .split('\0')
     .filter(Boolean)
   const read = (ref, path) => {
+    // The lockfile exceeds spawnSync's 1 MiB default output limit.
     const result = spawnSync('git', ['show', `${ref}:${path}`], {
       encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
     })
     if (result.status === 0) return result.stdout
     if (

@@ -10,6 +10,12 @@ trustPolicyExclude:
   # trusted publishing and was released earlier, so pnpm reads 1.9.20 as a
   # downgrade. Earlier 1.9.x releases have the same publisher and no provenance.
   - 'solid-js@1.9.20'
+# pnpm checks every lockfile entry against a one-day minimumReleaseAge. The
+# oracle tooling is released from TanStack/oracles and adopted here on the
+# same day, so exclude it from that wait.
+minimumReleaseAgeExclude:
+  - '@tanstack/oracles'
+  - '@tanstack/eslint-plugin-oracles'
 
 packages:
   - packages/**
@@ -19,7 +25,7 @@ packages:
 overrides:
   # @fast-check/vitest accepts fast-check 3 or 4; one copy (4) keeps test.prop
   # campaigns and fast-check's types on the version the oracles use.
-  '@fast-check/vitest>fast-check': '^4.10.2'
+  '@fast-check/vitest>fast-check': '^4.11.0'
   # Chokidar 4.0.2 and 4.0.3 fail the trust policy; 4.0.1 satisfies v4 consumers.
   'chokidar@^4.0.0': '4.0.1'
   # UUID 13.0.2 includes the security fix and retains trusted publishing evidence.
