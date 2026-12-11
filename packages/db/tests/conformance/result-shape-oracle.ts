@@ -503,10 +503,15 @@ const resultShapeCalibrations = [
   },
 ]
 
-export function registerResultShapeOracle(driver: LiveQueryDriver): void {
+export function registerResultShapeOracle(
+  driver: LiveQueryDriver,
+  // The framework hook this driver mounts.
+  { owns }: { owns: ReadonlyArray<string> },
+): void {
   const id = driver.name.replace(/\W+/g, `-`).replace(/-$/, ``)
   oracleProperty({
     id: `framework.${id}.result-shape`,
+    owns,
     law: {
       statement: `A binding projects data through its current authored query: a list exposes an array and findOne a row or undefined, at the native cut after a mode change, where only the shape is owed, and after it settles, where the selected rows and keyed state equal the source model.`,
       authority: `packages/db/tests/conformance/contract.ts and each adapter's public result type`,
@@ -523,5 +528,5 @@ export function registerResultShapeOracle(driver: LiveQueryDriver): void {
 }
 
 // Owns no production entry in packages/db: this module checks the public
-// observations that each framework driver passes it, so the framework packages
-// that run it own the entries it judges.
+// observations that each framework driver passes it, so each framework's
+// conformance oracle file passes the hook it judges as `owns`.

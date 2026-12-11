@@ -368,12 +368,13 @@ export interface LiveQueryDriver {
   /**
    * Mount a live query whose input depends on a parameter that can change after
    * mount. `build` returns a query, or `null`/`undefined` to represent disabled.
-   * With `pool`, use the adapter's config form for a parameterized query.
+   * With `pool` or `gcTime`, use the adapter's config form for a
+   * parameterized query, passing exactly the options given.
    */
   mountControllable: <P>(
     build: (q: any, param: P) => any,
     initial: P,
-    opts?: { pool?: PooledLiveQueries },
+    opts?: { pool?: PooledLiveQueries; gcTime?: number },
   ) => ControllableHandle<P>
   /**
    * Mount a controllable query in the config-object form whose `queryKey` is
