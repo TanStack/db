@@ -6,11 +6,14 @@
  * core does nothing for it.
  *
  * "In full" is every enumerable own field, string or symbol, and every Map
- * and Set entry, recursively. A getter runs once per walk, and a revoked
- * Proxy throws on its first trap. A value already visited in this walk is not
+ * and Set entry, recursively, of every object, a function included. A
+ * getter runs once per walk, and a revoked Proxy, callable or not, throws on
+ * its first trap. A value already visited in this walk is not
  * read again, so a cycle ends. The walk is the conformance package's own
  * code: production never runs it.
  */
+
+import { describeOracleCleanupError } from './cleanup-diagnostics'
 
 /** Each entry of a Map, or undefined for any other value. */
 function mapEntries(value: object): Array<[unknown, unknown]> | undefined {
@@ -32,8 +35,16 @@ function setMembers(value: object): Array<unknown> | undefined {
   }
 }
 
-const describeError = (error: unknown) =>
-  error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+// A thrown value can itself refuse conversion (a null-prototype object, a
+// revoked Proxy), so the description never throws.
+const describeError = (error: unknown) => {
+  try {
+    if (error instanceof Error) return `${error.name}: ${error.message}`
+  } catch {
+    // A revoked Proxy throws from `instanceof`.
+  }
+  return describeOracleCleanupError(error)
+}
 
 /**
  * Reads `value` in full. Returns `undefined` when every read returns, or the
@@ -46,7 +57,11 @@ export function unreadableRead(
 ): string | undefined {
   const seen = new Set<object>()
   const visit = (current: unknown, path: string): string | undefined => {
-    if (typeof current !== `object` || current === null) return undefined
+    if (
+      current === null ||
+      (typeof current !== `object` && typeof current !== `function`)
+    )
+      return undefined
     if (seen.has(current)) return undefined
     seen.add(current)
     const entries = mapEntries(current)

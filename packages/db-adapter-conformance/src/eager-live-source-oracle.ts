@@ -1744,7 +1744,7 @@ function unreadableRows(collection: ObservedCollection): string | undefined {
   try {
     rows = [...collection.values()]
   } catch (error) {
-    return `collection.values() threw ${error instanceof Error ? error.message : String(error)}`
+    return `collection.values() threw ${describeOracleCleanupError(error)}`
   }
   for (const row of rows) {
     const read = unreadableRead(row)
@@ -3617,14 +3617,15 @@ function foldChanges(collection: ObservedCollection) {
       return
     }
     for (const change of changes) {
+      // Every published value is read, a delete's included.
+      const read = unreadableRead(change.value, `published row ${change.key}`)
+      unreadable ??= read
       if (change.type === `delete`) {
         if (!rows.delete(change.key)) inconsistent = true
       } else {
         // An insert of a held key, or an update of a key not held.
         if ((change.type === `insert`) === rows.has(change.key))
           inconsistent = true
-        const read = unreadableRead(change.value, `published row ${change.key}`)
-        unreadable ??= read
         rows.set(change.key, read ? `unreadable` : rowValue(change.value))
       }
     }

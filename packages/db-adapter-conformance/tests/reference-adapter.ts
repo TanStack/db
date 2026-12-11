@@ -118,6 +118,12 @@ export type ReferenceMutant =
   | `unreadable-getter`
   /** ROW-READ: a loaded row holds a revoked Proxy. */
   | `unreadable-proxy`
+  /** ROW-READ: a loaded row holds a revoked Proxy of a function. */
+  | `unreadable-callable-proxy`
+  /** ROW-READ: a loaded row holds a getter that throws a value without a string form. */
+  | `unreadable-unprintable`
+  /** ROW-READ: a row's nested getter starts to throw just before its delete. */
+  | `unreadable-before-delete`
   /** PUB-4: a rejected delivery commits the rows written before the failure. */
   | `commits-malformed-prefix`
   /** PUB-4: a duplicate key is skipped and the delivery applies. */
@@ -222,6 +228,8 @@ function storedRow(
   row: ConformanceRow,
   path: `load` | `change`,
   mutant: ReferenceMutant | undefined,
+  // The ids whose rows the adapter is about to delete.
+  deleting: ReadonlySet<number> = new Set(),
 ): ConformanceRow {
   const { value } = row
   // Each unreadable mutant keeps every field the other laws read, so only
@@ -242,6 +250,35 @@ function storedRow(
     const { proxy, revoke } = Proxy.revocable({}, {})
     revoke()
     return { ...row, meta: proxy } as ConformanceRow
+  }
+  if (mutant === `unreadable-callable-proxy` && path === `load`) {
+    const { proxy, revoke } = Proxy.revocable(() => undefined, {})
+    revoke()
+    return { ...row, meta: proxy } as ConformanceRow
+  }
+  if (mutant === `unreadable-unprintable` && path === `load`) {
+    return {
+      ...row,
+      meta: {
+        get detail(): string {
+          // `String(Object.create(null))` throws too.
+          throw Object.create(null)
+        },
+      },
+    } as ConformanceRow
+  }
+  if (mutant === `unreadable-before-delete`) {
+    // Readable at every checkpoint while held; only the delete's published
+    // value is read after the getter starts to throw.
+    return {
+      ...row,
+      meta: {
+        get detail(): string {
+          if (deleting.has(row.id)) throw new Error(`row ${row.id} is gone`)
+          return `held`
+        },
+      },
+    } as ConformanceRow
   }
   if (
     mutant === `dates-as-strings` &&
@@ -357,6 +394,8 @@ function referenceCollection(
           txid: string
         }> = []
         let keys = new Set<number>()
+        // unreadable-before-delete: the ids whose delete is being written.
+        const deleting = new Set<number>()
         const opened: Array<ProviderSubscription> = []
         for (const txid of applied) retired.add(txid)
         applied = new Set()
@@ -397,12 +436,14 @@ function referenceCollection(
 
         const writeChange = (change: ProviderChange) => {
           if (change.type === `upsert`) {
+            deleting.delete(change.row.id)
             write({
               type: keys.has(change.row.id) ? `update` : `insert`,
-              value: storedRow(change.row, `change`, mutant),
+              value: storedRow(change.row, `change`, mutant, deleting),
             })
             keys.add(change.row.id)
           } else if (mutant !== `drops-deletes` || !ready) {
+            deleting.add(change.id)
             write({ type: `delete`, key: change.id })
             keys.delete(change.id)
           }
@@ -472,9 +513,10 @@ function referenceCollection(
                   for (const row of event.rows) {
                     if (mutant === `ignores-malformed` && written.has(row.id))
                       continue
+                    deleting.delete(row.id)
                     write({
                       type: `insert`,
-                      value: storedRow(row, `load`, mutant),
+                      value: storedRow(row, `load`, mutant, deleting),
                     })
                     written.add(row.id)
                   }
