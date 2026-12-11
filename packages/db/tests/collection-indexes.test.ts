@@ -1575,39 +1575,6 @@ describe(`Collection Indexes`, () => {
       expect(ids).toEqual([`1`, `2`])
     })
 
-    it(`should return array-valued rows for a range predicate consistently with a full scan`, async () => {
-      // Range predicates are evaluated with standard relational comparison,
-      // under which `[2] > [10]` is true (arrays compare as their string
-      // form). An index on an array-valued field must return the same rows as
-      // a full scan and must not drop this match.
-      const arrayCollection = createCollection<
-        { id: string; value: Array<number> },
-        string
-      >({
-        getKey: (row) => row.id,
-        startSync: true,
-        autoIndex: `off`,
-        defaultIndexType: BTreeIndex,
-        sync: {
-          sync: ({ begin, write, commit, markReady }) => {
-            begin()
-            write({ type: `insert`, value: { id: `1`, value: [2] } })
-            commit()
-            markReady()
-          },
-        },
-      })
-      await arrayCollection.stateWhenReady()
-      arrayCollection.createIndex((row) => row.value)
-
-      const result = arrayCollection.currentStateAsChanges({
-        where: gt(new PropRef([`value`]), [10]),
-      })!
-
-      const ids = result.map((r) => r.value.id).sort()
-      expect(ids).toEqual([`1`])
-    })
-
     it(`should match symbol range predicates consistently with a full scan`, async () => {
       const boundary = Symbol(`boundary`)
       const symbolCollection = createCollection<

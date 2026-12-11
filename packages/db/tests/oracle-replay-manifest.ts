@@ -1131,6 +1131,11 @@ const ownerGroups: ReadonlyArray<
       ] as const,
   ),
   [`react-db/tests/client-window-oracle.test.tsx`, `react`, `client-window`],
+  [
+    `react-db/tests/value-class-query-identity-oracle.test.tsx`,
+    `react`,
+    `value-class-query-identity`,
+  ],
   ...[
     [`react`, `react-db/tests/conformance.test.tsx`],
     [`react-dependency-list`, `react-db/tests/conformance.test.tsx`],
@@ -1452,6 +1457,11 @@ const ownerGroups: ReadonlyArray<
     `db/tests/query/identity-output-shape-oracle.test.ts`,
     `query-identity`,
     `compiled-output equality-partition`,
+  ],
+  [
+    `db/tests/query/serialized-value-equality-oracle.property.test.ts`,
+    `serialized-value`,
+    `query-equality array-order truncate-replay effect-joined-load pooled-residual-swap`,
   ],
   [
     `trailbase-db-collection/tests/lifecycle-oracle.property.test.ts`,
@@ -2204,7 +2214,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/distinct-representative-oracle.property.test.ts`,
     `ivm`,
-    `distinct-representatives distinct-representatives-unit-split`,
+    `distinct-representatives distinct-representatives-unit-split distinct-support-collisions`,
   ],
   [
     `db/tests/query/distinct-collision-oracle.test.ts`,
@@ -2590,6 +2600,11 @@ const replayTestNames = new Map([
     `ir-identity.output-denotation`,
     `ir-identity.union-output-aliases`,
     `ir-identity.reference-queries`,
+    `serialized-value.query-equality`,
+    `serialized-value.array-order`,
+    `serialized-value.truncate-replay`,
+    `serialized-value.effect-joined-load`,
+    `serialized-value.pooled-residual-swap`,
     `query.public-container-copy`,
     `query-identity.compiled-output`,
     `query-identity.equality-partition`,
@@ -2839,6 +2854,10 @@ const replayTestNames = new Map([
   [
     `ivm.distinct-representatives-unit-split`,
     `ivm\\.distinct-representatives-unit-split > random seed`,
+  ],
+  [
+    `ivm.distinct-support-collisions`,
+    `ivm\\.distinct-support-collisions > random seed`,
   ],
   [`query.distinct-collisions`, `query\\.distinct-collisions > random seed`],
   [
@@ -3119,6 +3138,7 @@ const enumeratedProperties = new Set([
 // Their old hand-written campaign titles no longer select the random replay.
 const nativeReactProperties = new Set([
   `react.client-window`,
+  `react.value-class-query-identity`,
   `react.window-render`,
   `react.window-retry-ownership`,
   `react.suspense-retry-history`,
