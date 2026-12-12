@@ -1257,10 +1257,7 @@ export class CollectionStateManager<
           events.push({
             type: `delete`,
             key,
-            value: this.enrichWithVirtualPropsSnapshot(
-              value,
-              this.getVirtualPropsSnapshotForState(key),
-            ),
+            value: this.enrichWithVirtualProps(value, key),
           })
         }
       }

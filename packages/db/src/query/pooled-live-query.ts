@@ -443,7 +443,13 @@ function equalityConjunctOf(
   const conjunct = equalityConjunct(expression, (ref) =>
     ref.path[0] === alias ? ref.path.slice(1) : undefined,
   )
-  return conjunct && { ...conjunct, pathKey: JSON.stringify(conjunct.path) }
+  return (
+    conjunct && {
+      path: conjunct.path,
+      literalKey: `${typeof conjunct.literal}:${String(conjunct.literal)}`,
+      pathKey: JSON.stringify(conjunct.path),
+    }
+  )
 }
 
 // Whether a row passes every residual conjunct, as a WHERE filter decides.

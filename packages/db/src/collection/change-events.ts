@@ -9,12 +9,8 @@ import {
   supportsOrderedRange,
 } from '../indexes/index-runtime.js'
 import { PropRef, getPropRefPropertyPath } from '../query/ir.js'
-import {
-  equalityConjunct,
-  equalityKey,
-  readPath,
-} from '../query/equality-conjunct.js'
-import { makeComparator } from '../utils/comparison.js'
+import { equalityConjunct, readPath } from '../query/equality-conjunct.js'
+import { makeComparator, normalizeValue } from '../utils/comparison.js'
 import { buildCompareOptions } from '../query/compiler/order-by'
 import { codedMessage, devBuild } from '../error-message.js'
 import type {
@@ -24,7 +20,7 @@ import type {
   SubscribeChangesOptions,
 } from '../types'
 import type { CollectionImpl } from './index.js'
-import type { BasicExpression, OrderBy } from '../query/ir.js'
+import type { BasicExpression } from '../query/ir.js'
 import type { WithVirtualProps } from '../virtual-props.js'
 
 /**
@@ -66,9 +62,13 @@ export function compileStoredRowPrefilter(
   for (const conjunct of conjuncts) {
     const eq = equalityConjunct(conjunct, getPropRefPropertyPath)
     if (eq) {
-      return (row) =>
-        equalityKey(readPath(row as Record<string, unknown>, eq.path)) ===
-        eq.literalKey
+      const target = eq.literal
+      return (row) => {
+        const value = normalizeValue(
+          readPath(row as Record<string, unknown>, eq.path),
+        )
+        return value === target || (value !== value && target !== target)
+      }
     }
   }
   return undefined
@@ -114,17 +114,20 @@ export function currentStateAsChanges<
   scanStoredRows?: StoredRowScan<T, TKey>,
 ): Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> | void {
   const scanRows: RowScan<T, TKey> = (filterFn, visit) => {
-    const accept: RowVisitor<T, TKey> = (key, value) => {
-      // If no filter function is provided, include all items
-      if (filterFn?.(value) ?? true) visit(key, value)
-    }
+    const accept: RowVisitor<T, TKey> = filterFn
+      ? (key, value) => {
+          if (filterFn(value)) visit(key, value)
+        }
+      : visit
     // Reject rows by a stored field before enriching them; survivors still
-    // pass through the full predicate.
-    const prefilter =
-      scanStoredRows && options.where
-        ? compileStoredRowPrefilter(options.where)
-        : undefined
-    if (prefilter) scanStoredRows!(prefilter, accept)
+    // pass through the full predicate. Without a prefilter, still scan stored
+    // rows directly to avoid generator and tuple allocations.
+    if (scanStoredRows)
+      scanStoredRows(
+        (options.where && compileStoredRowPrefilter(options.where)) ||
+          (() => true),
+        accept,
+      )
     else for (const [key, value] of collection.entries()) accept(key, value)
   }
 
@@ -162,24 +165,106 @@ export function currentStateAsChanges<
 
   // First check if orderBy is present (optionally with limit)
   if (options.orderBy) {
-    // Create where filter function if present
+    const orderBy = options.orderBy
     const whereFilter = options.where
       ? createFilterFunctionFromExpression(options.where)
       : undefined
+    // A limit is a PostgreSQL window count: it rounds, and an invalid one
+    // throws before any index or row is read.
+    const limit = normalizeWindowCount(options.limit)
 
-    // Get ordered keys using index optimization when possible. A limit is a
-    // PostgreSQL window count: it rounds, and an invalid one throws before
-    // any index or row is read.
-    const orderedKeys = getOrderedKeys(
-      collection,
-      options.orderBy,
-      normalizeWindowCount(options.limit),
-      whereFilter,
-      options.optimizedOnly,
-      scanRows,
-    )
+    // For single-column orderBy on a ref expression, try index optimization
+    if (orderBy.length === 1) {
+      const clause = orderBy[0]!
+      const orderByExpression = clause.expression
 
-    return orderedKeys && collect(undefined, orderedKeys)
+      if (orderByExpression.type === `ref`) {
+        const fieldPath = orderByExpression.path
+        const compareOpts = buildCompareOptions(clause, collection)
+
+        ensureCollectionIndexForField(
+          fieldPath,
+          collection as CollectionImpl<T, TKey>,
+          compareOpts,
+          supportsOrderedIndexStructure,
+        )
+
+        const index = findCollectionIndex(
+          collection,
+          fieldPath,
+          compareOpts,
+          supportsOrderedRange,
+        )
+
+        if (index) {
+          // Use index optimization: take the keys that match the filter and
+          // limit. An index holds exactly the visible keys, so each key it
+          // returns has a row.
+          return collect(
+            undefined,
+            index.takeFromStart(
+              limit ?? index.keyCount,
+              whereFilter && ((key) => whereFilter(collection.get(key)!)),
+            ),
+          )
+        }
+      }
+    }
+
+    if (options.optimizedOnly) return
+    // A limit of zero returns no row, so it reads none.
+    if (limit === 0) return []
+
+    // Evaluate each ordering term only when a comparison needs it.
+    const clauses = orderBy.map((clause) => {
+      const { expression } = clause
+      return [
+        compileSingleRowExpression(
+          expression.type === `ref` ? new PropRef(expression.path) : expression,
+        ),
+        makeComparator(buildCompareOptions(clause, collection)),
+      ] as const
+    })
+    type OrderedRow = [TKey, WithVirtualProps<T, TKey>, Array<unknown>]
+    const rows: Array<OrderedRow> = []
+    const compare = (a: OrderedRow, b: OrderedRow) => {
+      for (let index = 0; index < clauses.length; index++) {
+        const [extract, compareValues] = clauses[index]!
+        if (index === a[2].length)
+          a[2].push(extract(a[1] as Record<string, unknown>))
+        if (index === b[2].length)
+          b[2].push(extract(b[1] as Record<string, unknown>))
+        const order = compareValues(a[2][index], b[2][index])
+        if (order !== 0) return order
+      }
+      return 0
+    }
+
+    // A bounded scan holds at most twice its limit. At that size it keeps only
+    // the ordered prefix, and a later row enters only when it sorts before the
+    // last row of that prefix: a row that ties it stays behind it. Without a
+    // limit it keeps every row.
+    const keep = limit ?? Infinity
+    let last: OrderedRow | undefined
+    let row: OrderedRow = [undefined!, undefined!, []]
+    scanRows(whereFilter, (key, value) => {
+      row[0] = key
+      row[1] = value
+      row[2].length = 0
+      if (last && compare(row, last) >= 0) return
+      rows.push(row)
+      row = [key, value, []]
+      if (rows.length >= 2 * keep) {
+        rows.sort(compare)
+        rows.splice(keep)
+        last = rows[rows.length - 1]
+      }
+    })
+
+    rows.sort(compare)
+    return rows
+      .slice(0, limit)
+      .map(([key, value]) => ({ type: `insert`, key, value }))
   }
 
   // If no orderBy OR orderBy optimization failed, use where clause optimization
@@ -273,118 +358,4 @@ export function createFilteredCallback<
     }
     return false
   }
-}
-
-/**
- * Gets ordered keys from a collection using index optimization when possible
- * @param collection - The collection to get keys from
- * @param orderBy - The order by clause
- * @param limit - Optional limit on number of keys to return
- * @param whereFilter - Optional filter function to apply while traversing
- * @param optimizedOnly - Return `undefined` instead of scanning when no index
- *   answers the order
- * @param scanRows - Visits the rows that pass a filter, for a scan
- * @returns Array of keys in sorted order, or `undefined` when
- *   `optimizedOnly` is set and no index answers the order
- */
-function getOrderedKeys<T extends object, TKey extends string | number>(
-  collection: CollectionLike<WithVirtualProps<T, TKey>, TKey>,
-  orderBy: OrderBy,
-  limit: number | undefined,
-  whereFilter: ((item: WithVirtualProps<T, TKey>) => boolean) | undefined,
-  optimizedOnly: boolean | undefined,
-  scanRows: RowScan<T, TKey>,
-): Array<TKey> | undefined {
-  // For single-column orderBy on a ref expression, try index optimization
-  if (orderBy.length === 1) {
-    const clause = orderBy[0]!
-    const orderByExpression = clause.expression
-
-    if (orderByExpression.type === `ref`) {
-      const propRef = orderByExpression
-      const fieldPath = propRef.path
-      const compareOpts = buildCompareOptions(clause, collection)
-
-      // Ensure index exists for this field
-      ensureCollectionIndexForField(
-        fieldPath,
-        collection as CollectionImpl<T, TKey>,
-        compareOpts,
-        supportsOrderedIndexStructure,
-      )
-
-      // Find the index
-      const index = findCollectionIndex(
-        collection,
-        fieldPath,
-        compareOpts,
-        supportsOrderedRange,
-      )
-
-      if (index) {
-        // Use index optimization: take the keys that match the filter and
-        // limit. If no limit is provided `index.keyCount` is used, i.e. we
-        // will take all keys that match the filter. An index holds exactly
-        // the visible keys, so each key it returns has a row.
-        return index.takeFromStart(
-          limit ?? index.keyCount,
-          whereFilter && ((key) => whereFilter(collection.get(key)!)),
-        )
-      }
-    }
-  }
-
-  if (optimizedOnly) {
-    return
-  }
-  // A limit of zero returns no row, so it reads none.
-  if (limit === 0) return []
-
-  // Evaluate each ordering term only when a comparison needs it.
-  const clauses = orderBy.map((clause) => {
-    const { expression } = clause
-    return {
-      // A field reference reads its whole path in the row, as the index path
-      // above does.
-      extract: compileSingleRowExpression(
-        expression.type === `ref` ? new PropRef(expression.path) : expression,
-      ),
-      compare: makeComparator(buildCompareOptions(clause, collection)),
-    }
-  })
-  const rows: Array<{
-    key: TKey
-    value: Record<string, unknown>
-    terms: Array<unknown>
-  }> = []
-  const compare = (a: (typeof rows)[number], b: (typeof rows)[number]) => {
-    for (let index = 0; index < clauses.length; index++) {
-      const { extract, compare: compareValues } = clauses[index]!
-      if (index === a.terms.length) a.terms.push(extract(a.value))
-      if (index === b.terms.length) b.terms.push(extract(b.value))
-      const order = compareValues(a.terms[index], b.terms[index])
-      if (order !== 0) return order
-    }
-    return 0
-  }
-
-  // A bounded scan holds at most twice its limit. At that size it keeps only
-  // the ordered prefix, and a later row enters only when it sorts before the
-  // last row of that prefix: a row that ties it stays behind it. Without a
-  // limit it keeps every row.
-  const keep = limit ?? Infinity
-  let last: (typeof rows)[number] | undefined
-  scanRows(whereFilter, (key, value) => {
-    const row = { key, value: value as Record<string, unknown>, terms: [] }
-    if (last && compare(row, last) >= 0) return
-    rows.push(row)
-    if (rows.length >= 2 * keep) {
-      rows.sort(compare)
-      rows.splice(keep)
-      last = rows[rows.length - 1]
-    }
-  })
-
-  rows.sort(compare)
-  return rows.slice(0, limit).map(({ key }) => key)
 }

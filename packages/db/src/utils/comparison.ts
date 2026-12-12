@@ -51,23 +51,24 @@ export const ascComparator = (
   if (typeof a === `number` && typeof b === `number`)
     return a < b ? -1 : a > b ? 1 : +(a !== a) - +(b !== b)
 
+  // If both values are strings, apply the configured string collation directly.
+  if (typeof a === `string` && typeof b === `string`)
+    return opts.stringSort === `custom`
+      ? opts.compare(a, b)
+      : opts.stringSort === `locale`
+        ? a.localeCompare(b, opts.locale, opts.localeOptions)
+        : a < b
+          ? -1
+          : a > b
+            ? 1
+            : 0
+
   // Handle null/undefined: two of them tie, and one of them takes the end
   // that `nulls` names.
   if (a == null || b == null)
     return a == b ? 0 : (a == null) === (opts.nulls === `first`) ? -1 : 1
 
-  const aType = typeClass(a)
-  const bType = typeClass(b)
-  // If both values are strings, apply the configured string collation.
-  if (aType === `string` && bType === `string`) {
-    if (opts.stringSort === `custom`) {
-      return opts.compare(a, b)
-    }
-    if (opts.stringSort === `locale`) {
-      return a.localeCompare(b, opts.locale, opts.localeOptions)
-    }
-    // For lexical sort we rely on direct comparison for primitive values
-  } else if (a instanceof Date || b instanceof Date) {
+  if (a instanceof Date || b instanceof Date) {
     // A Date orders as its timestamp: beside another Date, a number, or a
     // value of another kind. An invalid Date takes the place of NaN.
     return ascComparator(
@@ -77,6 +78,9 @@ export const ascComparator = (
       index,
     )
   }
+
+  const aType = typeClass(a)
+  const bType = typeClass(b)
 
   // Values of different classes order by the class name. The numeric class
   // orders by value below.

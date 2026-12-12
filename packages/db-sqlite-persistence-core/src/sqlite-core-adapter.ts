@@ -3645,7 +3645,7 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
     rows: Array<InMemoryRow<string | number, Record<string, unknown>>>,
     orderBy: IR.OrderBy | undefined,
   ): Array<InMemoryRow<string | number, Record<string, unknown>>> {
-    if (!orderBy || orderBy.length === 0) {
+    if (!orderBy || orderBy.length === 0 || rows.length <= 1) {
       return rows
     }
 
@@ -3657,26 +3657,27 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
       compare: makeComparator(clause.compareOptions),
     }))
 
-    // Rows that every clause ties come back in storage-key order, so offset
-    // pages neither repeat nor skip a tied row: the rows enter the stable
-    // sort below in that order (a default sort compares UTF-16 code units).
-    const byKey = new Map(
-      rows.map((row) => [encodePersistedStorageKey(row.key), row]),
-    )
-    return [...byKey.keys()]
-      .sort()
-      .map((key) => byKey.get(key)!)
-      .sort((left, right) =>
-        compiledClauses.reduce(
-          (comparison, clause) =>
-            comparison ||
-            clause.compare(
-              tieValue(clause.evaluator(left.value)),
-              tieValue(clause.evaluator(right.value)),
+    // Rows that every clause ties come back in storage-key order (UTF-16 code
+    // units), so offset pages neither repeat nor skip a tied row.
+    return rows
+      .map(
+        (row) =>
+          [
+            row,
+            encodePersistedStorageKey(row.key),
+            compiledClauses.map((clause) =>
+              tieValue(clause.evaluator(row.value)),
             ),
-          0,
-        ),
+          ] as const,
       )
+      .sort((a, b) => {
+        for (let i = 0; i < compiledClauses.length; i++) {
+          const cmp = compiledClauses[i]!.compare(a[2][i], b[2][i])
+          if (cmp) return cmp
+        }
+        return a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0
+      })
+      .map((entry) => entry[0])
   }
 
   private applyInMemoryPagination(

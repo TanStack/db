@@ -88,8 +88,8 @@ export class BTree<K = any, V = any> {
    * @returns true if a new key-value pair was added.
    * @description Computational complexity: O(log size)
    */
-  set(key: K, value: V): boolean {
-    const result = this._root.set(key, value, this)
+  set(key: K, value: V, overwrite?: boolean): boolean {
+    const result = this._root.set(key, value, this, overwrite)
     if (result === true || result === false) return result
     // Root node has split, so create a new root node.
     this._root = new BNodeInternal<K, V>([this._root, result])
@@ -251,12 +251,19 @@ class BNode<K, V> {
   // ///////////////////////////////////////////////////////////////////////////
   // Leaf Node: set & node splitting //////////////////////////////////////////
 
-  set(key: K, value: V, tree: BTree<K, V>): boolean | BNode<K, V> {
+  set(
+    key: K,
+    value: V,
+    tree: BTree<K, V>,
+    overwrite?: boolean,
+  ): boolean | BNode<K, V> {
     let i = this.indexOf(key, -1, tree._compare)
     if (i >= 0) {
-      // Key already exists. Overwrite both key and value.
-      this.keys[i] = key
-      this.values[i] = value
+      if (overwrite !== false) {
+        // Key already exists. Overwrite both key and value.
+        this.keys[i] = key
+        this.values[i] = value
+      }
       return false
     }
     i = ~i
@@ -394,7 +401,12 @@ class BNodeInternal<K, V> extends BNode<K, V> {
   // ///////////////////////////////////////////////////////////////////////////
   // Internal Node: set & node splitting //////////////////////////////////////
 
-  set(key: K, value: V, tree: BTree<K, V>): boolean | BNodeInternal<K, V> {
+  set(
+    key: K,
+    value: V,
+    tree: BTree<K, V>,
+    overwrite?: boolean,
+  ): boolean | BNodeInternal<K, V> {
     const c = this.children,
       max = tree._maxNodeSize,
       cmp = tree._compare
@@ -418,7 +430,7 @@ class BNodeInternal<K, V> extends BNode<K, V> {
       }
     }
 
-    const result = child.set(key, value, tree)
+    const result = child.set(key, value, tree, overwrite)
     if (result === false) return false
     this.keys[i] = child.maxKey()!
     if (result === true) return true

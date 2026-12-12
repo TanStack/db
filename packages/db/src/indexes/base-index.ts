@@ -212,11 +212,14 @@ export abstract class BaseIndex<
     this.expression = expression
     this.compareOptions = options?.compareOptions ?? DEFAULT_COMPARE_OPTIONS
     this.hasCustomComparator = options?.compareFn != null
-    this.compareFn = makeCheckedComparator(
-      options?.compareFn
-        ? (a, b) => options.compareFn(normalizeValue(a), normalizeValue(b))
-        : makeComparator(this.compareOptions, `index`),
-    )
+    const customCompare = options?.compareFn
+    const compare = customCompare
+      ? (a: any, b: any) => customCompare(normalizeValue(a), normalizeValue(b))
+      : makeComparator(this.compareOptions, `index`)
+    this.compareFn =
+      customCompare || this.compareOptions.stringSort === `custom`
+        ? makeCheckedComparator(compare)
+        : compare
     this.name = name
     this.supportedOperations = new Set<IndexOperation>(indexableOperations)
     this.initialize(options)

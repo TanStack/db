@@ -5,7 +5,10 @@ import type { BasicExpression, PropRef } from './ir.js'
 type Row = Record<string, unknown>
 
 /** An `eq(field, literal)` conjunct on a row's own field. */
-export type EqualityConjunct = { path: Array<string>; literalKey: string }
+export type EqualityConjunct = {
+  path: Array<string>
+  literal: string | number | boolean
+}
 
 // Typed so that 1, '1', and true stay distinct.
 export function equalityKey(value: unknown): string | undefined {
@@ -45,6 +48,9 @@ export function equalityConjunct(
   if (ref.type !== `ref` || literal.type !== `val`) return undefined
   const path = rowPath(ref)
   if (!path?.length || isVirtualPropName(path[0]!)) return undefined
-  const literalKey = equalityKey(literal.value)
-  return literalKey === undefined ? undefined : { path, literalKey }
+  const normalized = normalizeValue(literal.value)
+  const type = typeof normalized
+  return type === `string` || type === `number` || type === `boolean`
+    ? { path, literal: normalized }
+    : undefined
 }
