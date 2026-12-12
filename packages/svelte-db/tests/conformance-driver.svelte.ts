@@ -144,7 +144,7 @@ export const mountControllableWith = (withClient: boolean | DbClient = false) =>
               ? { query: input, client }
               : { ...input, client }
           })
-        : opts?.pool !== undefined || opts?.gcTime !== undefined
+        : opts !== undefined && Object.keys(opts).length > 0
           ? useLiveQuery(
               { ...opts, query: (q: any) => build(q, param) } as any,
               [() => param],

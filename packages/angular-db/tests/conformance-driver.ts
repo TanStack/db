@@ -189,7 +189,9 @@ function mountControllable<P>(
       params: () => ({ value: param() }),
       query: ({ params, q }: any) => build(q, params.value),
       pool: opts?.pool,
-      ...(opts?.gcTime !== undefined && { gcTime: opts.gcTime }),
+      // Forward an explicit `gcTime: undefined` too: the config's keys decide
+      // whether it pools.
+      ...(opts && `gcTime` in opts && { gcTime: opts.gcTime }),
     })
     // Angular renders the value each effect run reads.
     effect(() => {

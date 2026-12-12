@@ -284,9 +284,10 @@ export interface ControllableHandle<P> extends LiveQueryHandle {
    */
   publications: () => ReadonlyArray<unknown>
   /**
-   * The keyed `state` map's rows at the same publication points. A binding
-   * that applies row changes to its map can show rows there that `data`
-   * never holds.
+   * The keyed `state` map's `[key, row]` entries at the same publication
+   * points, or `null` for a turn whose binding had no map. A binding that
+   * applies row changes to its map can show rows there that `data` never
+   * holds.
    */
   statePublications: () => ReadonlyArray<unknown>
 }

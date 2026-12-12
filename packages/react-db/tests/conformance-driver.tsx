@@ -100,7 +100,7 @@ export const mountControllableWith = (
         // Both retained registrations use the config form for a pooled or
         // caller-retained query.
         const result =
-          opts?.pool !== undefined || opts?.gcTime !== undefined
+          opts !== undefined && Object.keys(opts).length > 0
             ? usePage({ ...opts, query, client })
             : client
               ? usePage(

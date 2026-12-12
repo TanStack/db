@@ -10,19 +10,23 @@
  */
 export function createPublicationLog() {
   const turns: Array<unknown> = []
-  const stateTurns: Array<ReadonlyArray<unknown>> = []
+  const stateTurns: Array<ReadonlyArray<readonly [unknown, unknown]> | null> =
+    []
   let turnOpen = false
   return {
     /**
      * Record a published value and the keyed state map beside it, replacing
-     * an earlier record from this turn.
+     * an earlier record from this turn. The map's entries keep their keys,
+     * and a binding without a map records `null`, so a reader sees a wrong
+     * key or a missing map rather than a repaired one.
      */
     record(
       value: unknown,
-      state: { values: () => Iterable<unknown> } | undefined,
+      state:
+        { entries: () => Iterable<readonly [unknown, unknown]> } | undefined,
     ): void {
       const copy = Array.isArray(value) ? [...value] : value
-      const rows = state ? [...state.values()] : []
+      const rows = state ? [...state.entries()] : null
       if (turnOpen) {
         turns[turns.length - 1] = copy
         stateTurns[stateTurns.length - 1] = rows
@@ -37,7 +41,7 @@ export function createPublicationLog() {
     },
     /** The value published at the end of each turn, in order. */
     values: (): ReadonlyArray<unknown> => turns,
-    /** The state map's rows at the end of each turn, in order. */
+    /** The state map's `[key, row]` entries at the end of each turn, in order. */
     stateValues: (): ReadonlyArray<unknown> => stateTurns,
   }
 }
