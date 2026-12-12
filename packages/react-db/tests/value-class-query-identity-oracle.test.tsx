@@ -296,8 +296,8 @@ oracleProperty({
             { v: `a`, rank: 5, shared: true },
             { v: `a`, rank: 0, shared: true },
             { v: `c`, rank: 0, shared: true },
-            ...generated.renders,
-          ].slice(0, 5),
+            ...generated.renders.slice(0, 2),
+          ],
         }),
       },
       {
