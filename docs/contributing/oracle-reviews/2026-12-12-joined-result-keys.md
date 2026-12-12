@@ -148,3 +148,39 @@ examples, public container copies and included Collection ordering.
 These results cover the listed compiler paths and checkpoints. They leave
 key spelling free and make no claim about arbitrary objects, cyclic keys,
 unbounded write overlap or the remaining gaps in unchanged functions.
+
+## Follow-up on PR #2573
+
+The review of `4ae175e9a69983b319588d1e202c30bfe0d82419` exposed two
+gaps in the histories. The revised oracle has Git blob
+`c6c1700b094e9c5bdf9b3d852c04d6a94e908579`. The production files and
+the authorities and limits above stay the same.
+
+**ORC-002 through ORC-006, ORC-013 and ORC-015.** A structured key can
+match two peers in the same group. Keeping only the structured operand
+passed all 250 earlier checks in `b982858aad3f`. The model now requires
+five distinct contributions per peer, each with weight one. The second
+peer has the next integer key. The single-peer case remains in the grammar.
+The revised check rejects the same mutant at graph output in `87c5802e8997`.
+A calibration also gives nested infinity and null one key without changing
+their labels or weights.
+
+**ORC-008.** Both parents can change context in one sync transaction.
+Shifting both operands by one more preserves the child pairs. The model
+checks the new parent shifts and compares the public keys with their first
+values at preload, after this transaction and after the child move. One
+calibration renames a pair in one facade at preload. Another renames it in
+both facades after the shift. Resetting the keys at each cut missed only
+the second rename in `2242c63f4279`.
+
+The missing-field calibration now removes an own undefined field from
+the unmatched left insert at preload. A mutant driver gives the root a
+different getter so its two key readings agree on a wrong value. Only
+the `explicit root getKey` failure satisfies that calibration.
+
+With seed 2491, all 254 checks passed in `87c5802e8997`. Each campaign
+reached two peers in five constructions per side and 11 of 24 generated
+histories. Each reached a continuing pair after the shift in five shared
+and five split contexts and all 24 generated histories. Removing the
+second peer from the constructions and omitting the shifts failed 13
+checks in `d098ce50443e`. The other rubric findings above still apply.

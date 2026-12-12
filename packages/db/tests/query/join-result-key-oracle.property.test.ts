@@ -588,7 +588,9 @@ describe(`joined result key oracle`, () => {
       history: { constructed: 'nested numeric pairs' },
       corrupt(trace: ReadonlyArray<Observation>) {
         const copy = structuredClone(trace)
-        const cut = copy.find((t) => t.checkpoint === 'after change 0')!
+        const missing = name === 'missing nested field'
+        const checkpoint = missing ? 'after preload' : 'after change 0'
+        const cut = copy.find((t) => t.checkpoint === checkpoint)!
           .value as Snapshot
         const delivery = cut.deliveries[0]!
         const message = delivery.changes[0]!
@@ -599,7 +601,13 @@ describe(`joined result key oracle`, () => {
           })
         else if (name === 'partial callback read') delivery.rows.pop()
         else if (name === 'wrong message key') message.readable = 'wrong'
-        else delete message.pair!.r
+        else {
+          // Reading r still gives undefined after deleting the own field.
+          const unmatched = delivery.changes.find(
+            ({ l, r }) => l === 2 && r === undefined,
+          )!
+          delete unmatched.pair!.r
+        }
         return copy
       },
     })),
@@ -608,7 +616,7 @@ describe(`joined result key oracle`, () => {
 
 // The exported compiler also accepts raw streams. Preserve distinctions
 // that the previous encoding made inside structured keys (maintainer,
-// 2026-12-12). Each input has a distinct leaf and joins the same peer.
+// 2026-12-12). Each distinct leaf joins every peer.
 // Labels identify the resulting pairs independently of their key spelling.
 // This does not promise collision freedom for arbitrary JavaScript values.
 const streamProperty = 'join-result-key.stream'
@@ -617,12 +625,14 @@ type StreamHistory = {
   shape: 'array' | 'record' | 'toJSON' | 'callable'
   prefix: string
   peer: number
+  fanout: boolean
 }
 const streamHistory: fc.Arbitrary<StreamHistory> = fc.record({
   side: fc.constantFrom('left', 'right'),
   shape: fc.constantFrom('array', 'record', 'toJSON', 'callable'),
   prefix: fc.string({ maxLength: 8 }),
   peer: fc.integer({ min: 1, max: 99 }),
+  fanout: fc.boolean(),
 })
 type Contribution = { key: unknown; pair: string; weight: number }
 oracleProperty({
@@ -643,11 +653,11 @@ oracleProperty({
     arbitrary: streamHistory,
     runs: 24,
     fixedSeeds: [2491],
-    states: ['structured left', 'structured right'],
+    states: ['structured left', 'structured right', 'two peers'],
     constructed: (['left', 'right'] as const).map((side) => ({
       name: `structured ${side}`,
-      enters: [`structured ${side}`],
-      build: (base: StreamHistory) => ({ ...base, side }),
+      enters: [`structured ${side}`, 'two peers'],
+      build: (base: StreamHistory) => ({ ...base, side, fanout: true }),
     })),
     fixed: [
       {
@@ -657,19 +667,27 @@ oracleProperty({
           shape: 'array',
           prefix: 'parent',
           peer: 3,
+          fanout: false,
         } as StreamHistory,
       },
     ],
   },
-  resolve: (h) => ({ ...h, leaves: [Infinity, -Infinity, NaN, null, h.peer] }),
-  model: ({ side, leaves, peer }) =>
-    leaves.map((_, id) => ({
-      pair: describePair(
-        side === 'left' ? { l: id, r: peer } : { l: peer, r: id },
-      ),
-      weight: 1,
-    })),
-  async driver({ side, shape, prefix, peer, leaves }, observe) {
+  resolve: (h) => ({
+    ...h,
+    leaves: [Infinity, -Infinity, NaN, null, h.peer],
+    peers: h.fanout ? [h.peer, h.peer + 1] : [h.peer],
+  }),
+  // Every combination joins. Omitting either operand must lose a key.
+  model: ({ side, leaves, peers }) =>
+    leaves.flatMap((_, id) =>
+      peers.map((peer) => ({
+        pair: describePair(
+          side === 'left' ? { l: id, r: peer } : { l: peer, r: id },
+        ),
+        weight: 1,
+      })),
+    ),
+  async driver({ side, shape, prefix, peers, leaves }, observe) {
     const source = (id: string) =>
       createCollection<Row>({
         id,
@@ -721,10 +739,17 @@ oracleProperty({
         return [[key, { id, g: 0 }], 1]
       })
       structured.sendData(new MultiSet(inputs))
-      opposite.sendData(new MultiSet([[[peer, { id: peer, g: 0 }], 1]]))
+      opposite.sendData(
+        new MultiSet(
+          peers.map((id): [InputRow, number] => [[id, { id, g: 0 }], 1]),
+        ),
+      )
       graph.run()
       observe('graph output', rows)
-      if (rows.length === leaves.length) observe('reach', `structured ${side}`)
+      if (rows.length === leaves.length * peers.length) {
+        observe('reach', `structured ${side}`)
+        if (peers.length === 2) observe('reach', 'two peers')
+      }
     }, [() => Promise.all([left.cleanup(), right.cleanup()])])
   },
   check(_plan, trace, expected) {
@@ -751,6 +776,25 @@ oracleProperty({
       pass
     )
   },
+  calibrations: [
+    {
+      name: 'nested Infinity and null collide',
+      law: streamProperty,
+      difference: 'distinct structured keys collapsed',
+      history: { fixed: 'infinities and null in parent keys' },
+      corrupt(trace, { leaves, peer }) {
+        const rows = trace.find((t) => t.checkpoint === 'graph output')!
+          .value as Array<Contribution>
+        const forLeaf = (leaf: number | null) =>
+          rows.find(
+            (row) =>
+              row.pair === describePair({ l: leaves.indexOf(leaf), r: peer }),
+          )!
+        forLeaf(null).key = forLeaf(Infinity).key
+        return trace
+      },
+    },
+  ],
 })
 
 // A containing bucket separates child occurrences. It does not supply either
@@ -775,6 +819,7 @@ type RoutedHistory = {
 }
 type Facade = {
   parent: number
+  shift: number
   rows: Array<Pair & { key: Key; readable: Key }>
 }
 
@@ -786,7 +831,7 @@ oracleProperty({
     authority:
       'Live-query guide, Joins and getKey, and live/ARCHITECTURE.md, Collection-valued includes and route-context transport.',
     limits:
-      'Eager direct inner and ordered QueryRef right joins with one synced move.',
+      'Eager direct inner and ordered QueryRef right joins with a parent shift followed by a child move.',
   },
   owns: [
     'src/query/compiler/includes-compiler.ts#parameterizeJoinInputByParentRoutes',
@@ -801,12 +846,17 @@ oracleProperty({
       'different parent shifts',
       'same parent shift',
       'ordered unmatched right',
+      'parent shift with continuing pair',
     ],
     constructed: [false, true].map((distinct) => ({
       name: distinct ? 'split contexts' : 'shared context',
       enters: distinct
-        ? ['different parent shifts', 'ordered unmatched right']
-        : ['same parent shift'],
+        ? [
+            'different parent shifts',
+            'ordered unmatched right',
+            'parent shift with continuing pair',
+          ]
+        : ['same parent shift', 'parent shift with continuing pair'],
       build: (base: RoutedHistory) => ({
         ...base,
         shift: distinct ? base.shift || 1 : 0,
@@ -837,9 +887,10 @@ oracleProperty({
       ...(h.fanout ? [{ id: String(h.right), g: 1, parent: 1 }] : []),
     ],
   }),
-  // Recompute both cuts in source space, with no knowledge of route keys.
+  // The parent-only commit adds one to both operands. Only the later
+  // child move can change membership. Recompute each cut in source space.
   model: ({ left, right, ordered }) =>
-    [1, 2].map((g) =>
+    [1, 1, 2].map((g) =>
       (ordered ? [1, 1, 2] : [1, 1]).map((anchor) =>
         expectedPairs(
           ordered ? 'right' : 'inner',
@@ -849,15 +900,16 @@ oracleProperty({
       ),
     ),
   async driver(plan, observe) {
+    const parentRows = [
+      { id: 1, anchor: 1, shift: 0 },
+      { id: 2, anchor: 1, shift: plan.shift },
+      ...(plan.ordered ? [{ id: 3, anchor: 2, shift: 0 }] : []),
+    ]
     const parents = createCollection(
       mockSyncCollectionOptions({
         id: 'shift-parents',
-        getKey: (p: { id: number }) => p.id,
-        initialData: [
-          { id: 1, anchor: 1, shift: 0 },
-          { id: 2, anchor: 1, shift: plan.shift },
-          ...(plan.ordered ? [{ id: 3, anchor: 2, shift: 0 }] : []),
-        ],
+        getKey: (p: (typeof parentRows)[number]) => p.id,
+        initialData: parentRows.map((row) => ({ ...row })),
       }),
     )
     const left = createCollection(
@@ -890,6 +942,7 @@ oracleProperty({
               .select(({ l, r }) => ({ l: l.id, r: r.id, parent: r.parent }))
             return {
               id: p.id,
+              shift: p.shift,
               facade: include(
                 new Query()
                   .from({ pair: ordered })
@@ -900,6 +953,7 @@ oracleProperty({
           }
           return {
             id: p.id,
+            shift: p.shift,
             facade: include(
               base
                 .innerJoin({ r: right }, ({ l, r }) =>
@@ -913,8 +967,9 @@ oracleProperty({
       )
     let root: ReturnType<typeof createRoot> | undefined
     const read = (collection: ReturnType<typeof createRoot>) =>
-      collection.toArray.map(({ id, facade }) => ({
+      collection.toArray.map(({ id, shift, facade }) => ({
         parent: id,
+        shift,
         rows: [...facade.entries()].map(([key, row]) => ({
           key,
           readable: row.$key,
@@ -944,6 +999,26 @@ oracleProperty({
           'reach',
           plan.shift ? 'different parent shifts' : 'same parent shift',
         )
+      parents.utils.begin()
+      for (const row of parentRows)
+        parents.utils.write({
+          type: 'update',
+          value: { ...row, shift: row.shift + 1 },
+        })
+      parents.utils.commit()
+      const shifted = read(root)
+      observe('parent shift', shifted)
+      if (
+        parentRows.every(({ id, shift }) =>
+          shifted.some((f) => f.parent === id && f.shift === shift + 1),
+        ) &&
+        shifted.some((f) =>
+          f.rows.some(
+            (row) => row.l === plan.left.id && row.r === plan.right[0]!.id,
+          ),
+        )
+      )
+        observe('reach', 'parent shift with continuing pair')
       left.utils.begin()
       left.utils.write({ type: 'update', value: { ...plan.left, g: 2 } })
       left.utils.commit()
@@ -953,7 +1028,7 @@ oracleProperty({
       () => Promise.all([parents.cleanup(), left.cleanup(), right.cleanup()]),
     ])
   },
-  check(_plan, trace, expected) {
+  check(plan, trace, expected) {
     const cuts = trace.filter((t) => t.checkpoint !== 'reach')
     const first = cuts[0]
     if (first && isErrorObservation(first.value))
@@ -967,19 +1042,23 @@ oracleProperty({
       'facade cuts',
       routedProperty,
       cuts.map((t) => t.checkpoint),
-      ['preload', 'move'],
+      ['preload', 'parent shift', 'move'],
     )
     if (missing) return missing
+    // Per-cut agreement alone misses a coordinated rename in all facades.
+    const keys = new Map<string, Key>()
     for (const [index, { checkpoint, value }] of cuts.entries()) {
       const facades = value as Array<Facade>
       const parents = differs(
         checkpoint,
         routedProperty,
-        facades.map((f) => f.parent).sort(),
-        expected[index]!.map((_, i) => i + 1),
+        facades.map(({ parent, shift }) => [parent, shift]).sort(),
+        expected[index]!.map((_, i) => [
+          i + 1,
+          (i === 1 ? plan.shift : 0) + (index === 0 ? 0 : 1),
+        ]),
       )
       if (parents) return parents
-      const keys = new Map<string, Key>()
       for (const { parent, rows } of facades) {
         const wrong = differs(
           checkpoint,
@@ -1010,6 +1089,28 @@ oracleProperty({
     }
     return pass
   },
+  calibrations: ['preload', 'parent shift'].map((checkpoint) => ({
+    name:
+      checkpoint === 'preload'
+        ? 'one facade disagrees'
+        : 'both facades rename a continuing pair',
+    law: routedProperty,
+    history: { constructed: 'split contexts' },
+    difference: 'pair key changed across parent contexts',
+    corrupt(trace: ReadonlyArray<Observation>) {
+      const facades = trace.find((t) => t.checkpoint === checkpoint)!
+        .value as Array<Facade>
+      for (const { parent, rows } of facades) {
+        if (parent === 3 || (checkpoint === 'preload' && parent === 1)) continue
+        // Each of the first two parents has one matched numeric pair.
+        const pair = rows.find(
+          (row) => row.l !== undefined && typeof row.r === 'number',
+        )!
+        pair.key = pair.readable = 'renamed'
+      }
+      return trace
+    },
+  })),
 })
 
 /**
@@ -1302,6 +1403,7 @@ function checkSelections(
 async function runSelectionHistory(
   history: SelectionHistory,
   observeCheckpoint: (state: string) => void = () => {},
+  rootKey = selectionCustomKey,
 ): Promise<void> {
   const makeRows = (keys: ReadonlyArray<Key>, unmatched: number) =>
     keys.map((id, index) => ({
@@ -1369,7 +1471,7 @@ async function runSelectionHistory(
   }
   const root = createLiveQueryCollection({
     query: () => select(joined()),
-    ...(history.customKey ? { getKey: selectionCustomKey } : {}),
+    ...(history.customKey ? { getKey: rootKey } : {}),
   })
   const nested = createLiveQueryCollection((q) =>
     q.from({ parent: parents }).select(({ parent }) => {
@@ -1584,5 +1686,29 @@ oracleProperty({
   resolve: (history) => ({ history }),
   model: recordedAssertionJudgment,
   driver: driveSelectionHistory,
-  check: forwardAssertionJudgment,
+  check(_plan, _trace, judgment) {
+    // The adapter keeps the inner assertion name in the checkpoint.
+    return judgment.kind === 'pass'
+      ? judgment
+      : {
+          ...judgment,
+          difference: `${judgment.checkpoint}: ${judgment.difference}`,
+        }
+  },
+  calibrations: [
+    {
+      name: 'entry and readable key agree on the wrong root key',
+      law: selectionProperty,
+      difference: 'explicit root getKey',
+      history: { constructed: 'custom result keys' },
+      driver: (plan, observe) =>
+        recordAssertionJudgment(selectionProperty, plan, observe, () =>
+          runSelectionHistory(
+            plan.history,
+            undefined,
+            (row) => `wrong:${selectionCustomKey(row)}`,
+          ),
+        ),
+    },
+  ],
 })
