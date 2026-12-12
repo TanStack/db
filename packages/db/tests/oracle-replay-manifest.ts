@@ -1948,7 +1948,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/join-result-key-oracle.property.test.ts`,
     `join-result-key`,
-    `pairs whole-source whole-source-matrix`,
+    `pairs routed stream whole-source whole-source-matrix`,
   ],
   [
     `db/tests/query/public-container-copy-oracle.test.ts`,
@@ -2595,6 +2595,8 @@ const replayTestNames = new Map([
     `pooled-live-query.cleanup-admission`,
     `pooled-live-query.publication`,
     `join-result-key.pairs`,
+    `join-result-key.routed`,
+    `join-result-key.stream`,
     `join-result-key.whole-source`,
     `load-subset.exact-completion`,
     `load-subset.exact-inflight`,
