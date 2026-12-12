@@ -677,9 +677,18 @@ function encodeNonFiniteKey(value: unknown): unknown {
     : value
 }
 
-// Encode just the two source keys. JSON arrays already write an absent side
-// as null, and leaving out the replacer keeps ordinary pairs on the fast path.
+// Raw compileQuery streams can carry nested keys, including values returned
+// by toJSON. Keep the recursive encoding there. Collection keys and absent
+// outer sides need only the two top-level conversions.
+function needsKeyReplacer(key: unknown): boolean {
+  return typeof key === 'object' || typeof key === 'function'
+}
+
 function joinKeyPair(main: unknown, joined: unknown): string {
+  if (needsKeyReplacer(main) || needsKeyReplacer(joined))
+    return JSON.stringify([main, joined], (_, value: unknown) =>
+      encodeNonFiniteKey(value),
+    )
   return JSON.stringify([encodeNonFiniteKey(main), encodeNonFiniteKey(joined)])
 }
 

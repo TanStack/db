@@ -293,6 +293,8 @@ owner and read its stated limits. Do not infer authority from a filename alone.
 
 Read these stable entry points before the narrower oracle owner:
 
+- For comparisons, tie-breaking, or ordered pagination, read the
+  [sorting law](docs/guides/sorting.md).
 - For correlated live-query materialization, read the architecture document
   required above.
 - For Collection mutation admission, subscription ownership, replay,

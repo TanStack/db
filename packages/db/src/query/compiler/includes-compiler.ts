@@ -196,6 +196,8 @@ function parameterizeJoinInputByParentRoutes(
         attachRouteMetadata(
           {
             ...(row as Record<string, unknown>),
+            // Only the internal contribution key includes the parent route.
+            [INCLUDES_PUBLIC_KEY]: rowKey,
           },
           correlationKey,
           parentContext,

@@ -1015,6 +1015,8 @@ const staticOracleProperties = [
   `where-predicate.optimizer-mutable-capability`,
   `where-predicate.compound-conjunct-membership`,
   `join-result-key.pairs`,
+  `join-result-key.routed`,
+  `join-result-key.stream`,
   `join-result-key.whole-source`,
   `join-result-key.whole-source-matrix`,
   `group-result-key.groups`,

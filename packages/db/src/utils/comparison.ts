@@ -22,7 +22,8 @@ export function isUnorderable(value: any): boolean {
 /**
  * Universal comparison function for all data types
  * Handles null/undefined, strings, arrays, dates, objects, and primitives
- * Always sorts null/undefined values first
+ * Null and undefined tie at the end selected by opts.nulls.
+ * See docs/guides/sorting.md for the comparison law and its scope.
  */
 export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
   const { nulls } = opts
@@ -94,7 +95,7 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
 
 /**
  * Descending comparator function for ordering values
- * Handles null/undefined as largest values (opposite of ascending)
+ * Reverse the non-null order and keep the configured null placement.
  */
 export const descComparator = (
   a: unknown,
