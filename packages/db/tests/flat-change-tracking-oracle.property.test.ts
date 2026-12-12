@@ -630,6 +630,7 @@ describe(`flat change tracking oracle`, () => {
 
   oracleProperty({
     id: property,
+    work: { ratio: 1 },
     law: {
       statement: `Flat and proxy trackers agree with the independent authored field-difference model, including signed zero, deletion, reversion, descriptor effects, stored drafts and callback rejection.`,
       authority: `src/proxy.ts draft/change-set contract and the 2026-10-29 signed-zero maintainer decision`,

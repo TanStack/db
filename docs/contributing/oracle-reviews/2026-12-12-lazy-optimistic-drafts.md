@@ -156,3 +156,167 @@ The set trap uses one property descriptor for both presence and value.
 Together these changes remove 555 minified bytes from the proxy.
 
 Tests and runner configuration add 642 net lines outside the shipped code.
+
+## Review of `fefce2b0cb9538a49461fe34a0b91b0e32913645`
+
+The earlier results above describe the first implementation. This entry
+records the follow-up on that commit. The new proxy blob is `6640090e10a0fc291a7054457e53b260529a6a41`.
+
+### Law and experiment
+
+The [update contract](../../guides/mutations.md#update) protects stored
+values and keeps new objects shared with the caller during the callback.
+Draft equality and the proxy contracts cited above govern the final patch.
+The same member can appear both in a stored row and in an array a caller
+builds with spread. Editing it must affect every draft alias while the
+original survives both return and throw. Reading a field must leave the
+caller's array alone. A new member alongside that member stays shared.
+
+Run the same six owners with two workers.
+
+```sh
+pnpm gap-report --package packages/db --source src/proxy.ts --config vitest.proxy-slice.config.ts --contexts 2 --seed 2491
+```
+
+**RED.** Adding `--sample 1` to the command ran the extended tests on the
+review commit before the repair. Detachment failed 71 checks, iteration 8
+and revert 21. The other three owners passed. At tick zero a write through
+a reused Map member produced 1 in the draft and 0 in the returned Map.
+The first edit to an array with two references produced [1, 0]. An extra
+read hid the fault. Reading a configurable read-only slot threw. A write
+through a frozen array, a descriptor or a shifted member reached the input.
+The same happened with Date and RegExp members, even on throw. The checks
+also rejected stale values reached through the edited self link, missing
+keys added as undefined, lost deletions and the untouched buffer in a patch
+after a nested revert.
+
+The next experiment gave a new container an indirect cycle, defined it by
+descriptor, and gave it a getter. It also put opaque values behind aliases.
+Those cases failed 34 checks on the first repair. A mixed replacement then
+lost the caller's edit to a fresh subtree in eight checks. A final read
+through a frozen root reported the unwritten item in five checks. All
+three runs preceded their respective repairs.
+
+### Why the observations distinguish these cases
+
+| Requirement | Evidence |
+| --- | --- |
+| ORC-001–003 | The native graph uses the corresponding private member for a stored reference. Reading the stored input separately prevents a leaked edit from changing the expected answer. The member paths, native model and draft runs use the same authored actions. |
+| ORC-004–005 | Constructed operations cover reused members and fresh controls. The direct driver captures the patch before an extra read can change it. A second run uses `withChangeTracking` through return. On throw the caller still owns fresh edits and the stored input stays intact. All input references are present when the callback starts. |
+| ORC-006–007 | Bound calibrations move a typed byte to the wrong key, drop a Map clear, lose a present key or leave an alias stale. Each is rejected. A value-only observation missed a moved byte for all 255 starting values. Fixed and reseeded units use the same grammar. The fixed histories keep the failing operations at small values. |
+| ORC-008–011 | A second, distinct list member makes skipping reverse observable. A missing key and an own undefined key read alike until a presence check. A symbol and a string can have the same spelling. The model keeps each distinction. The stored key of a Map stays the key while its value can change. No async scheduler, new provider premise or production equality helper enters the model. |
+| ORC-012–014 | This record identifies the reviewed source and checks both sides of the sharing rule. Existing Collection confirmation witnesses still run. The new combinations exercise synchronous proxy reads, returned patches and callback failure. They make no claim about a new host or provider. |
+| ORC-015–016 | The properties register through `oracleProperty`. The table below counts generated reach separately from the minimum of five per construction in each campaign. |
+
+A direct field change need not include an untouched link back to the root.
+The existing self-link and nested back-reference tests require that omission.
+Editing through the link must still report the affected root keys, and a
+nested edit reached through the link must survive patch reconstruction.
+The design grammar trigger was multiple gaps in one function. The smaller
+model uses the final keys and native members instead of a journal of edits.
+One root cache keeps the draft handles stable. Resolving stored references
+before exposing a container avoids writing to the caller's read-only slots.
+
+The work probe also assigned a graph with two references to the same child
+at every level. The first repair enumerated keys 21, 265 and 4,109 times
+at depths 4, 8 and 12. Recording visited objects reduced those counts to
+10, 18 and 26. At depth 20 it took 42 enumerations.
+
+### Reach after review
+
+Each property ran 100 generated histories in each campaign. The gap
+report reseeds the random campaign with 2491. Unless the last column
+differs, the two campaigns had the same counts. Separately, all 89
+constructions reached their required states on five inputs apiece per
+campaign. For reused members each path ran on both return and abort.
+Native membership crossed every operation with both Map and Set.
+
+| Property and state order | Fixed | Reseeded |
+| --- | --- | --- |
+| Native membership, Map / Set | 41 / 59 | Same |
+| Native membership, clear / delete / insert / member / read | 20 / 19 / 20 / 18 / 23 | Same |
+| Replacement detachment, accessor / alias / cycle / descriptor / fixed / inherited / readOnly / setter | 18 / 8 / 11 / 11 / 12 / 16 / 9 / 15 | Same |
+| Replacement iteration, map / replacementMap / reusedMap / reusedSet / set | 23 / 18 / 20 / 20 / 19 | Same |
+| Replacement native, at / reverse | 51 / 49 | Same |
+| Replacement revert, fresh value / stored reference | 53 / 47 | 51 / 49 |
+| Replacement work, replace without reading | 100 | Same |
+| Reused block, array / plain / symbol | 27 / 36 / 37 | Same |
+| Reused member, abort / return | 59 / 41 | Same |
+| Reused member, box / collision / date / defined / descriptor / duplicate / field | 3 / 6 / 4 / 8 / 5 / 7 / 5 | Same |
+| Reused member, freeze / fresh / getter / locked / loop / mixed / read | 2 / 3 / 3 / 4 / 8 / 4 / 6 | Same |
+| Reused member, readBoth / readOnly / regexp / shift / subtree / symbol / url | 5 / 4 / 3 / 3 / 6 / 6 / 5 | Same |
+| Root edits, direct / frozenRead / insert / nested / nestedBuffer / remove | 8 / 12 / 7 / 8 / 8 / 11 | Same |
+| Root edits, restore / revert / scalar / sharedBuffer / view | 8 / 7 / 15 / 8 / 8 | Same |
+| Scalar after read, absent / sealed | 45 / 55 | Same |
+| Typed root, index / reverse / subarray | 37 / 36 / 27 | Same |
+
+The first full run after review (`a59d78540bca`) found three gaps that
+needed stronger observations. M107 dropped a URL from the returned copy.
+The revert histories had caught it before lazy copying changed which
+copies they needed. The detachment owner now checks the URLs and alias
+identity in a replacement list. M290 and M293 bypassed subarray tracking.
+A normal read still returned the right values. Reversing the full view
+also has to report the whole typed array at the root.
+
+**GREEN.** All 937 checks across six files passed in run `34b76e068d20`.
+The focused run passed 277 ordinary tests in nine files. The test project
+typecheck and `pnpm lint:changed` passed. A separate missing-state control
+changed each construction to omit a required state while keeping the
+production driver. For the one-path traversal check it added an impossible
+reach requirement. All 178 constructed units failed as expected, across
+both campaigns. That control run supplies no mutation score.
+
+**Mutants.** The six owners killed 481 of 514. They killed all 166 on
+changed lines and all 259 in changed functions. The iterator change is
+in the nested `track` function. Its enclosing handler has only a type
+change outside that function. The 33 gaps elsewhere include 18 survivors,
+eight crashes and seven unreached mutants. The checks killed all 231
+matching keys from the base, 260 from the initial lazy version and 284
+from the reviewed commit. The respective 158, 205 and 155 remaining
+previously killed keys no longer appeared in the new source.
+
+The URL histories caught lost identity (M106) and the member histories
+caught a dropped URL (M107). The subarray reverse caught M290 and M293.
+Treating an unfinished cycle as a complete shared subtree (M254) failed
+the indirect cycle check. Always pairing the roots (M419) failed the
+reconstructed cycle check. Removing opaque pairing (M424) failed on a
+sealed field. These checks concern the synchronous update contract.
+They do not extend the supported class shapes, Map key mutations or
+provider paths in the coverage map.
+
+### Size after review
+
+The size comparison against `f92b7828d` found 774 fewer minified bytes
+in the proxy. Production lost 152 net lines. Tests and configuration
+added 1,300 net lines.
+
+| Build | gzip bytes | Brotli bytes |
+| --- | ---: | ---: |
+| Full DB package | −106 | −164 |
+| Typical app, eager | −111 | −128 |
+| Typical app, lazy | −1 | −4 |
+| Typical app, total | −112 | −132 |
+
+### Timings after review
+
+I ran the same production benchmark eight times, with no tests or lint
+running alongside it. A used the build from `f92b7828d`. B used the
+worktree build with the proxy blob above. Both runners read Git metadata
+from the same working directory, so both outputs name `fefce2b0c`.
+The build paths identify the two inputs. The run order was AB, BA, BA,
+AB. Each adjacent pair passed the regression gate.
+
+| Median write times, geometric mean | Cases | A (µs) | B (µs) | Change by pair |
+| --- | ---: | ---: | ---: | --- |
+| Optimistic documents | 6 | 118.19 | 76.58 | −33.1%, −31.7%, −39.8%, −35.9% |
+| Synced documents | 6 | 28.85 | 27.80 | −0.2%, −1.0%, −4.9%, −8.2% |
+| Other writes | 72 | 38.84 | 38.03 | +3.6%, +2.0%, −8.1%, −5.4% |
+
+Optimistic document writes took 35.2% less time overall. All 24 individual
+comparisons improved. No other case was slower in all four pairs.
+The optimistic visible issue delete at 10,000 rows with a manual index
+took 13.6% and 16.4% longer, then 22.3% and 24.0% less time. The same
+base build varied by 32.0% on that case. Cold hydration also varied by
+26.0% on the base. The last two base runs were slower across workloads.
+These results support the document improvement. They do not establish a
+speedup for synced writes or rule out smaller regressions.

@@ -1,7 +1,7 @@
 /**
  * # What crosses the draft-to-stored-row boundary by value?
  *
- * Plain objects, arrays, Maps, Sets, Dates, regular expressions, typed arrays,
+ * Plain objects, arrays, Maps, Sets, URLs, Dates, regular expressions, typed arrays,
  * and their cycles become detached snapshots. Later caller mutation must not
  * rewrite the stored row. Arbitrary class instances are the explicit exception:
  * they retain reference identity because their hidden state cannot be cloned
@@ -702,6 +702,288 @@ oracleProperty({
             ? {
                 ...entry,
                 value: { ...(entry.value as object), keys: [`x`, `buffer`] },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+// An assigned container can mix stored references with caller-owned data.
+// Reusing a member means editing the private graph through another path.
+// A read must leave the caller's slots alone, even when the callback aborts.
+const memberKey = Symbol(`member`)
+type Member = { x: number }
+type LinkedMember = { item: Member; loop?: { back: LinkedMember } }
+class MemberBox {
+  constructor(readonly item: Member) {}
+}
+type MemberRow = {
+  box?: MemberBox
+  group?: { item: Member; fresh: { child: Member } }
+  item: Member
+  list: Array<Member>
+  holder?: Record<PropertyKey, Member>
+  linked?: LinkedMember
+  urls: Array<URL>
+  dates: Array<Date>
+  patterns: Array<RegExp>
+}
+
+// The second argument identifies the source of the reused reference. Native
+// actions use the member of a private row. The draft receives the stored one.
+const memberEdits = {
+  loop(row, source) {
+    const linked: LinkedMember = { item: source.item }
+    linked.loop = { back: linked }
+    row.linked = linked
+    row.linked.loop!.back.item.x++
+  },
+  defined(row, source) {
+    Object.defineProperty(row, `holder`, {
+      value: { entry: source.item },
+      enumerable: true,
+      configurable: true,
+    })
+    row.holder!.entry!.x++
+  },
+  getter(row, source) {
+    let reads = 0
+    row.holder = {
+      get entry() {
+        reads++
+        return source.item
+      },
+    }
+    row.holder.entry!.x++
+    return reads
+  },
+  box(row, source) {
+    const box = new MemberBox(source.item)
+    row.box = box
+    return row.box instanceof MemberBox
+  },
+  subtree(row, source) {
+    const fresh = { child: { x: 1 } }
+    row.group = { item: source.item, fresh }
+    row.group.fresh.child = { x: 2 }
+    return fresh.child.x
+  },
+  mixed(row, source) {
+    const item = { x: 3 }
+    row.list = [source.item, item]
+    row.list[1]!.x++
+    return item.x
+  },
+  duplicate(row, source) {
+    row.list = [source.item, source.item]
+    row.list[0]!.x++
+  },
+  readBoth(row, source) {
+    row.list = [source.item, source.item]
+    row.list[0]!.x++
+    void row.list[1]
+  },
+  descriptor(row, source) {
+    row.list = [...source.list, { x: 2 }]
+    Object.getOwnPropertyDescriptor(row.list, 0)!.value.x++
+  },
+  freeze(row, source) {
+    row.list = [...source.list, { x: 2 }]
+    Object.freeze(row.list)
+    row.list[0]!.x++
+  },
+  readOnly(row, source) {
+    row.list = [...source.list, { x: 2 }]
+    Object.defineProperty(row.list, 0, { writable: false })
+    row.list[0]!.x++
+  },
+  shift(row, source) {
+    row.list = [...source.list, { x: 2 }]
+    row.list.shift()!.x++
+  },
+  symbol(row, source) {
+    row.holder = { [memberKey]: source.item }
+    row.holder[memberKey]!.x++
+  },
+  collision(row, source) {
+    row.holder = { [memberKey]: source.item, [String(memberKey)]: { x: -2 } }
+    row.holder[memberKey]!.x++
+  },
+  field(row, source) {
+    row.holder = Object.defineProperty({}, `entry`, {
+      value: source.item,
+      enumerable: true,
+      configurable: true,
+      writable: false,
+    })
+    return row.holder.entry!.x
+  },
+  read(row, source) {
+    const array = [...source.list, { x: 2 }]
+    row.list = array
+    return [row.list[0]!.x, array[0] === source.item]
+  },
+  locked(row, source) {
+    const array = [...source.list, { x: 2 }]
+    Object.defineProperty(array, 0, { writable: false })
+    row.list = array
+    return [row.list[0]!.x, array[0] === source.item]
+  },
+  fresh(row) {
+    const item = { x: 1 }
+    row.list = [item, { x: 2 }]
+    row.list[0]!.x++
+    return item.x
+  },
+  url(row, source) {
+    const url = source.urls[0]!
+    row.urls = [url, url, new URL(`https://example.com/new`)]
+  },
+  date(row, source) {
+    row.dates = [...source.dates, new Date(10)]
+    row.dates[0]!.setTime(source.dates[0]!.getTime() + 42)
+  },
+  regexp(row, source) {
+    row.patterns = [...source.patterns, /b/g]
+    row.patterns[0]!.lastIndex++
+  },
+} satisfies Record<string, (row: MemberRow, source: MemberRow) => unknown>
+
+function memberRow(x: number): MemberRow {
+  const item = { x }
+  return {
+    item,
+    list: [item],
+    urls: [new URL(`https://example.com/${x}`)],
+    dates: [new Date(x)],
+    patterns: [/a/g],
+  }
+}
+
+// Values alone cannot tell whether two repeated members stayed aliases.
+// Record both the key kind and spelling, since String(symbol) can be a key.
+function memberValues(row: MemberRow) {
+  const holder = row.holder
+  return {
+    item: row.item.x,
+    box: row.box && [row.box instanceof MemberBox, row.box.item.x],
+    group: row.group?.fresh.child.x,
+    linked: row.linked && [
+      row.linked.item.x,
+      row.linked.loop!.back === row.linked,
+    ],
+    list: row.list.map((v) => [v.x, v === row.list[0]]),
+    holder:
+      holder &&
+      Reflect.ownKeys(holder).map((key) => [
+        typeof key,
+        String(key),
+        holder[key]!.x,
+        holder[key] === holder[memberKey],
+      ]),
+    urls: row.urls.map((url: URL | undefined) => [
+      url?.href,
+      url === row.urls[0],
+    ]),
+    dates: row.dates.map(Number),
+    patterns: row.patterns.map((v) => [v.source, v.lastIndex]),
+  }
+}
+type MemberEdit = keyof typeof memberEdits
+const memberPaths = Object.keys(memberEdits) as Array<MemberEdit>
+type MemberPlan = { x: number; path: MemberEdit; abort: boolean; warm: boolean }
+
+oracleProperty({
+  id: `proxy.reused-member`,
+  owns: [`src/proxy.ts`],
+  work: { ratio: 1 },
+  law: {
+    statement: `For every replacement that retains stored members, draft edits agree with a private native row. Reads preserve caller slots, fresh members stay shared during the callback, and the stored input survives return and throw.`,
+    authority: `docs/guides/mutations.md, Update, and the alias, key and detachment laws above.`,
+    limits: `One reused member in an array or record, including nested symbol keys, URL, Date and RegExp. Map and Set iteration use the shared replacement grammar.`,
+  },
+  histories: {
+    arbitrary: fc.record({
+      x: fc.integer(),
+      path: fc.constantFrom(...memberPaths),
+      abort: fc.boolean(),
+      warm: fc.boolean(),
+    }),
+    states: [...memberPaths, `abort`, `return`],
+    constructed: memberPaths.flatMap((path) =>
+      [false, true].map((abort) => {
+        const end = abort ? `abort` : `return`
+        return {
+          name: `${path} ${end}`,
+          enters: [path, end],
+          build: (base: MemberPlan) => ({ ...base, path, abort }),
+        }
+      }),
+    ),
+    fixed: memberPaths.flatMap((path) =>
+      [false, true].map((abort) => ({
+        name: `${path} abort=${abort}`,
+        history: { path, x: 0, abort, warm: false },
+      })),
+    ),
+    fixedSeeds: [2491],
+    runs: 100,
+  },
+  model: ({ path, x, abort }) => {
+    const row = memberRow(x)
+    const read = memberEdits[path](row, row)
+    return {
+      read,
+      patch: abort ? undefined : memberValues(row),
+      stored: memberValues(memberRow(x)),
+    }
+  },
+  driver: ({ path, x, abort, warm }, observe) => {
+    const original = memberRow(x)
+    const stop = new Error(`discard`)
+    let read: unknown
+    let patch
+    try {
+      const changes = withChangeTracking(original, (draft) => {
+        if (warm) void draft.item
+        read = memberEdits[path](draft, original)
+        observe(`reach`, path)
+        if (abort) throw stop
+      })
+      patch = memberValues({ ...original, ...changes })
+      observe(`reach`, `return`)
+    } catch (error) {
+      if (error !== stop) {
+        observe(`discard`, asProductionError(error))
+        return
+      }
+      observe(`reach`, `abort`)
+    }
+    observe(`discard`, { read, patch, stored: memberValues(original) })
+  },
+  check: (_, trace, expected) =>
+    differs(`discard`, `reused member`, trace.at(-1)?.value, expected) ?? pass,
+  calibrations: [
+    {
+      name: `stale second reference`,
+      law: `reused member`,
+      history: { constructed: `duplicate return` },
+      corrupt: (trace, { x }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `discard`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  patch: {
+                    ...memberValues(memberRow(x + 1)),
+                    list: [
+                      [x + 1, true],
+                      [x, false],
+                    ],
+                  },
+                },
               }
             : entry,
         ),

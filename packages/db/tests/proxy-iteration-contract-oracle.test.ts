@@ -1,9 +1,11 @@
 import { describe, expect } from 'vitest'
+import fc from 'fast-check'
 import { createCollection } from '../src/collection/index.js'
-import { withChangeTracking } from '../src/proxy.js'
+import { createChangeProxy, withChangeTracking } from '../src/proxy.js'
+import { asProductionError } from './oracle-error-observation'
 import { registerReplacement } from './proxy-replacement-oracle'
 import { expectMembers, protocols, visit } from './proxy-iteration-fixture.js'
-import { oracleProperty } from './oracle-config.js'
+import { differs, oracleProperty, pass } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -180,6 +182,7 @@ describe.each([`Map`, `Set`] as const)(
     }
     oracleProperty({
       id: `proxy.iteration-insertion-values`,
+      work: { ratio: 1 },
       law: {
         statement: `A caller-owned object inserted into a draft Map or Set stays shared while the callback runs, then detaches with the native final values.`,
         authority: iterationAuthority,
@@ -398,9 +401,167 @@ registerReplacement({
       for (const item of row.map.values()) item.x++
     },
     set: (row) => row.set.forEach((item) => item.x++),
+    reusedMap: (row, original) => {
+      row.lookup = new Map([
+        [1, original.item],
+        [2, original.item],
+      ])
+      row.lookup.get(1)!.x++
+    },
+    reusedSet: (row, original) => {
+      row.set = new Set([original.item, original.spare])
+      row.set.values().next().value!.x++
+    },
     replacementMap: (row, original) => {
       row.lookup = new Map([[1, original.spare]])
       row.item.x++
     },
   },
+})
+
+// At a Map or Set root there is no containing property. A native edit must
+// therefore report the whole value. Probe membership with the original and
+// its draft handle. Map keys keep their native identity.
+type RootMember = { x: number }
+type NativeRoot = Map<RootMember, RootMember> | Set<RootMember>
+const rootOperations = [`read`, `delete`, `insert`, `clear`, `member`] as const
+type RootOperation = (typeof rootOperations)[number]
+type NativePlan = { x: number; op: RootOperation; set: boolean }
+
+function members(root: NativeRoot) {
+  return Array.from(root.entries(), ([key, value]) => [
+    key.x,
+    value.x,
+    key === value,
+  ])
+}
+function makeRoot(set: boolean, item: RootMember): NativeRoot {
+  return set ? new Set([item]) : new Map([[item, item]])
+}
+oracleProperty({
+  id: `proxy.native-membership`,
+  owns: [`src/proxy.ts`],
+  work: { ratio: 1 },
+  law: {
+    statement: `For every Map or Set draft, reads preserve membership and the empty patch. A member edit, insertion, deletion or clear reports the native final contents and leaves the input intact.`,
+    authority: `The draft iteration and isolated member contracts above and the native root change law in proxy-native-methods-oracle.property.test.ts.`,
+    limits: `A one-member root, original Map keys and one operation. No writes through Map keys.`,
+  },
+  histories: {
+    arbitrary: fc.record({
+      x: fc.integer(),
+      op: fc.constantFrom(...rootOperations),
+      set: fc.boolean(),
+    }),
+    states: [...rootOperations, `Map`, `Set`],
+    constructed: rootOperations.flatMap((op) =>
+      [true, false].map((set) => {
+        const kind = set ? `Set` : `Map`
+        return {
+          name: `${kind} ${op}`,
+          enters: [kind, op],
+          build: (base: NativePlan) => ({ ...base, op, set }),
+        }
+      }),
+    ),
+    fixedSeeds: [2491],
+    runs: 100,
+  },
+  // The original Map key is never edited. Its value is private, even when
+  // the input used the key object for both roles.
+  model: ({ op, set, x }) => {
+    const original = { x }
+    const value = { x }
+    const root: NativeRoot = set
+      ? new Set([value])
+      : new Map([[original, value]])
+    const fresh = { x: x + 2 }
+    if (op === `insert`) {
+      if (root instanceof Set) root.add(fresh)
+      else root.set(fresh, value)
+    }
+    if (op === `delete`) root.delete(set ? value : original)
+    if (op === `clear`) root.clear()
+    if (op === `member`) value.x++
+    const final = members(root)
+    return {
+      has: true,
+      tag: root.toString(),
+      firstKey: true,
+      visits: [[true, true]],
+      same: true,
+      missing: false,
+      chained: true,
+      linked: true,
+      removed: op === `delete`,
+      final,
+      patch: op === `read` ? {} : final,
+      stored: [[x, x, true]],
+    }
+  },
+  driver: ({ op, set, x }, observe) => {
+    try {
+      const original = { x }
+      const fresh = { x: x + 2 }
+      const row = makeRoot(set, original)
+      const { proxy, getChanges } = createChangeProxy(row)
+      const value = proxy.values().next().value!
+      const tag = proxy.toString()
+      const firstKey = proxy.keys().next().value === (set ? value : original)
+      const visits: Array<Array<boolean>> = []
+      proxy.forEach((member, _key, receiver) => {
+        visits.push([member === value, receiver === proxy])
+      })
+      const has = proxy.has(original)
+      const same =
+        proxy instanceof Set ? proxy.has(value) : proxy.get(original) === value
+      const missing = proxy.has(fresh)
+      const chained =
+        op !== `insert` ||
+        (proxy instanceof Set ? proxy.add(fresh) : proxy.set(fresh, value)) ===
+          proxy
+      const linked =
+        op !== `insert` ||
+        (proxy instanceof Set ? proxy.has(fresh) : proxy.get(fresh) === value)
+      const removed = op === `delete` && proxy.delete(set ? value : original)
+      if (op === `clear`) proxy.clear()
+      if (op === `member`) value.x++
+      const patch = getChanges()
+      observe(`reach`, proxy instanceof Set ? `Set` : `Map`)
+      observe(`reach`, op)
+      observe(`report`, {
+        has,
+        tag,
+        firstKey,
+        visits,
+        same,
+        missing,
+        chained,
+        linked,
+        removed,
+        final: members(proxy),
+        patch:
+          patch instanceof Map || patch instanceof Set ? members(patch) : patch,
+        stored: members(row),
+      })
+    } catch (error) {
+      observe(`report`, asProductionError(error))
+    }
+  },
+  check: (_, trace, expected) =>
+    differs(`report`, `native membership`, trace.at(-1)?.value, expected) ??
+    pass,
+  calibrations: [
+    {
+      name: `lost clear`,
+      law: `native membership`,
+      history: { constructed: `Map clear` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? { ...entry, value: { ...(entry.value as object), patch: {} } }
+            : entry,
+        ),
+    },
+  ],
 })

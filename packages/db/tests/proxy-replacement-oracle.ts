@@ -14,7 +14,7 @@
  * the edit. The Collection confirmation path has its own iteration witness.
  */
 import fc from 'fast-check'
-import { createChangeProxy } from '../src/proxy'
+import { createChangeProxy, withChangeTracking } from '../src/proxy'
 import { asProductionError } from './oracle-error-observation'
 import { differs, oracleProperty, pass } from './oracle-config'
 
@@ -42,7 +42,7 @@ function makeRow(tick: number): Row {
     item,
     alias: item,
     spare: { x: tick - 1 },
-    list: [item],
+    list: [item, { x: tick + 3 }],
     map: new Map([[1, item]]),
     set: new Set([item]),
   } as Row
@@ -57,9 +57,10 @@ function values(row: Omit<Row, `self`>) {
     row.item.x,
     row.spare.x,
     row.alias.x,
-    row.list[0]!.x,
+    row.list.map((item) => item.x),
     row.map.get(1)!.x,
-    ...Array.from(row.set, (v) => v.x),
+    Array.from(row.set, (v) => v.x),
+    row.lookup && Array.from(row.lookup, ([key, item]) => [key, item.x]),
   ]
 }
 
@@ -76,12 +77,19 @@ export function registerReplacement(options: {
     { tick, path }: History,
     original: Row,
     row: Row,
+    // Stored references in a replacement denote the corresponding member
+    // of the model's private graph. The input stays separate in both runs.
+    source: Row,
     patchOf: () => Partial<Row>,
   ) {
     const before = [row.tick, ...values(original)]
     row.blocks = [tick + 1]
-    options.edits[path]!(row, original)
+    options.edits[path]!(row, source)
     const changes = patchOf()
+    // Capture the patch before a trailing read can repair a stale slot.
+    const rebuilt = { ...original, ...changes }
+    const patch = values(rebuilt)
+    const patchedBackedge = path === `cycle` && values(rebuilt.self)
     const after = values(row)
     // A Map entry is not a property. Iterating a replacement that refers
     // to a stored value must leave the Map's own keys alone.
@@ -90,7 +98,6 @@ export function registerReplacement(options: {
       keys: Reflect.ownKeys(row.lookup),
     }
     const backedge = values(row.self)
-    const patch = values({ ...original, ...changes })
     const stored = values(original)
     // Even a direct caller may mutate a returned member after discarding
     // the draft. None of the original paths may point into that patch.
@@ -101,6 +108,7 @@ export function registerReplacement(options: {
       backedge,
       lookup,
       patch,
+      patchedBackedge,
       stored,
       discarded: values(original),
     }
@@ -125,20 +133,30 @@ export function registerReplacement(options: {
         enters: [path],
         build: (base: History) => ({ ...base, path }),
       })),
+      fixed: states.map((path) => ({ name: path, history: { tick: 0, path } })),
       fixedSeeds: [2491],
       runs: 100,
     },
     model: (plan) => {
       const row = makeRow(plan.tick)
-      return run(plan, makeRow(plan.tick), row, () => row)
+      const observed = run(plan, makeRow(plan.tick), row, row, () => row)
+      return { ...observed, detached: observed.patch }
     },
     driver: (plan, observe) => {
       try {
         const original = makeRow(plan.tick)
         const { proxy, getChanges } = createChangeProxy(original)
-        const observed = run(plan, original, proxy, getChanges)
+        const observed = run(plan, original, proxy, original, getChanges)
+        const stored = makeRow(plan.tick)
+        const detached = withChangeTracking(stored, (draft) => {
+          draft.blocks = [plan.tick + 1]
+          options.edits[plan.path]!(draft, stored)
+        })
         observe(`reach`, plan.path)
-        observe(`discard`, observed)
+        observe(`discard`, {
+          ...observed,
+          detached: values({ ...stored, ...detached }),
+        })
       } catch (error) {
         observe(`discard`, asProductionError(error))
       }

@@ -1,7 +1,8 @@
 import fc from 'fast-check'
 import { describe, expect } from 'vitest'
 import { createChangeProxy } from '../src/proxy'
-import { oracleProperty, pass } from './oracle-property'
+import { asProductionError } from './oracle-error-observation'
+import { differs, oracleProperty, pass } from './oracle-property'
 import {
   FIELDS,
   FIXED_SEED,
@@ -1131,4 +1132,175 @@ describe(`draft revert oracle: native mutators mixed with assignments`, () => {
             }),
     })),
   })
+})
+
+// A backedge denotes the live root. Own key presence distinguishes an
+// insertion of undefined from no write. A copied buffer is never written,
+// even if a nested edit forces the draft to inspect its siblings.
+type LinkedRow = {
+  x?: number
+  added?: number | undefined
+  item: { x: number }
+  buffer?: unknown
+  self: LinkedRow
+}
+const rootEdits = {
+  frozenRead: (row) => {
+    Object.freeze(row)
+    void row.item.x
+  },
+  nestedBuffer: (row) => {
+    row.item.x++
+  },
+  sharedBuffer: (row) => {
+    row.item.x++
+  },
+  view: (row) => {
+    row.item.x++
+  },
+  remove: (row) => {
+    delete row.self.x
+  },
+  insert: (row) => {
+    row.self.added = undefined
+  },
+  restore: (row, x) => {
+    delete row.x
+    row.self.x = x + 1
+  },
+  direct: (row, x) => {
+    delete row.self.x
+    row.x = x + 1
+  },
+  nested: (row) => {
+    row.item.x++
+  },
+  revert: (row) => {
+    row.item.x++
+    row.item.x--
+  },
+  scalar: (row, x) => {
+    row.item.x++
+    row.item.x--
+    row.x = x + 1
+  },
+} satisfies Record<string, (row: LinkedRow, x: number) => void>
+type RootEdit = keyof typeof rootEdits
+const rootPaths = Object.keys(rootEdits) as Array<RootEdit>
+function linkedRow(x: number, opaque = true, path?: RootEdit) {
+  const row = {
+    x,
+    item: { x },
+    ...(opaque && { buffer: new ArrayBuffer(4) }),
+  } as LinkedRow
+  if (path === `nestedBuffer`) row.buffer = { data: new ArrayBuffer(1) }
+  if (path === `sharedBuffer`) row.buffer = new SharedArrayBuffer(1)
+  if (path === `view`) row.buffer = new DataView(new ArrayBuffer(1))
+  row.self = row
+  return row
+}
+
+function linkedFields(row: LinkedRow) {
+  return [
+    Object.hasOwn(row, `x`),
+    row.x,
+    Object.hasOwn(row, `added`),
+    row.added,
+    row.item.x,
+  ]
+}
+
+oracleProperty({
+  id: `proxy.root-edits`,
+  owns: [`src/proxy.ts`],
+  work: { ratio: 1 },
+  law: {
+    statement: `For every read or write through the root or its backedge the draft has native own keys, the patch reports every changed key including deletions, and it omits unwritten members.`,
+    authority: `The draft revert law above and the cycle law in proxy-oracle.test.ts.`,
+    limits: `A direct self link, two scalar keys, a nested member and one opaque sibling. A written but reverted item may repeat its original value.`,
+  },
+  histories: {
+    arbitrary: fc.record({
+      path: fc.constantFrom(...rootPaths),
+      opaque: fc.boolean(),
+      x: fc.integer(),
+    }),
+    states: rootPaths,
+    constructed: rootPaths.map((path) => ({
+      name: path,
+      enters: [path],
+      build: (base: { path: RootEdit; x: number; opaque: boolean }) => ({
+        ...base,
+        path,
+      }),
+    })),
+    fixed: rootPaths.map((path) => ({
+      name: path,
+      history: {
+        path,
+        x: 1,
+        opaque: [`nested`, `revert`, `scalar`].includes(path),
+      },
+    })),
+    fixedSeeds: [2491],
+    runs: 100,
+  },
+  model: ({ path, x }) => {
+    const row = linkedRow(x)
+    rootEdits[path](row, x)
+    return {
+      live: linkedFields(row),
+      back: linkedFields(row),
+      stored: linkedFields(linkedRow(x)),
+      x: [row.x !== x, row.x !== x ? row.x : undefined],
+      added: [Object.hasOwn(row, `added`), row.added],
+      item: row.item.x,
+      spuriousSelf: false,
+      unwrittenItem: false,
+      buffer: false,
+    }
+  },
+  driver: ({ path, x, opaque }, observe) => {
+    try {
+      const row = linkedRow(x, opaque, path)
+      const { proxy, getChanges } = createChangeProxy(row)
+      rootEdits[path](proxy, x)
+      const patch = getChanges()
+      observe(`reach`, path)
+      observe(`report`, {
+        live: linkedFields(proxy),
+        back: linkedFields(proxy.self),
+        stored: linkedFields(row),
+        x: [Object.hasOwn(patch, `x`), patch.x],
+        added: [Object.hasOwn(patch, `added`), patch.added],
+        item: Object.hasOwn(patch, `item`) ? patch.item.x : row.item.x,
+        unwrittenItem: path === `frozenRead` && Object.hasOwn(patch, `item`),
+        spuriousSelf: path === `revert` && Object.hasOwn(patch, `self`),
+        buffer: Object.hasOwn(patch, `buffer`),
+      })
+    } catch (error) {
+      observe(`report`, asProductionError(error))
+    }
+  },
+  check: (_, trace, expected) =>
+    differs(`report`, `root edits`, trace.at(-1)?.value, expected) ?? pass,
+  calibrations: [
+    {
+      name: `missing insertion`,
+      law: `root edits`,
+      history: { constructed: `insert` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  added: [false, undefined],
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

@@ -337,18 +337,18 @@ registerReplacement({
   owns: [`src/proxy.ts`],
   edits: {
     at: (row) => row.list.at(0)!.x++,
-    reverse: (row) => row.list.reverse()[0]!.x++,
+    reverse: (row) => row.list.reverse()[1]!.x++,
   },
 })
 
 // At a typed-array root there is no containing field. A native mutator
 // reports the whole copy. A direct index write reports that index alone.
-// Distinct adjacent values ensure that both operations change the first byte.
-const operations = [`reverse`, `index`] as const
+// Distinct adjacent values ensure that all three operations change the first byte.
+const operations = [`reverse`, `index`, `subarray`] as const
 oracleProperty({
   id: `proxy.typed-root`,
   law: {
-    statement: `For every two-byte draft, reverse reports the native array and a single index write reports that index. The input bytes survive both.`,
+    statement: `For every two-byte draft, reversing the root or its full subarray reports the native array and a single index write reports that index. The input bytes survive both.`,
     authority: `The native method law above and createChangeProxy's whole-copy report for a native mutation with no assigned property.`,
     limits: `A Uint8Array root with two consecutive bytes and one edit.`,
   },
@@ -372,21 +372,28 @@ oracleProperty({
   },
   model: ({ op, x }) => ({
     stored: [x, x + 1],
-    whole: op === `reverse`,
-    values: op === `reverse` ? [x + 1, x] : [x + 1],
+    whole: op !== `index`,
+    entries:
+      op !== `index`
+        ? [
+            [`0`, x + 1],
+            [`1`, x],
+          ]
+        : [[`0`, x + 1]],
   }),
   driver: ({ op, x }, observe) => {
     try {
       const stored = Uint8Array.of(x, x + 1)
       const { proxy, getChanges } = createChangeProxy(stored)
       if (op === `reverse`) proxy.reverse()
+      else if (op === `subarray`) proxy.subarray(0).reverse()
       else proxy[0] = x + 1
       const patch = getChanges()
       observe(`reach`, op)
       observe(`report`, {
         stored: [...stored],
         whole: patch instanceof Uint8Array,
-        values: Object.values(patch),
+        entries: Object.entries(patch),
       })
     } catch (error) {
       observe(`report`, asProductionError(error))
@@ -395,6 +402,20 @@ oracleProperty({
   check: (_, trace, expected) =>
     differs(`report`, `typed root`, trace.at(-1)?.value, expected) ?? pass,
   calibrations: [
+    {
+      name: `index write moved to another byte`,
+      law: `typed root`,
+      history: { constructed: `index` },
+      corrupt: (trace, { x }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), entries: [[`1`, x + 1]] },
+              }
+            : entry,
+        ),
+    },
     {
       name: `mutator loses array type`,
       law: `typed root`,

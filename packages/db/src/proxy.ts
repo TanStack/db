@@ -115,13 +115,7 @@ function createMapSetIteratorHandler<T extends object>(
 
     const track = (value: unknown) =>
       isProxiableObject(value)
-        ? memoizedCreateChangeProxy(value, {
-            tracker: changeTracker as unknown as ChangeTracker<
-              Record<string | symbol, unknown>
-            >,
-            prop: ``,
-            retainIdentity: true,
-          }).proxy
+        ? memoizedCreateChangeProxy(value, changeTracker).proxy
         : value
 
     if (methodName === `forEach`) {
@@ -159,18 +153,15 @@ function createMapSetIteratorHandler<T extends object>(
   }
 }
 
-// Update type for ChangeTracker
-interface ChangeParent {
-  tracker: ChangeTracker<Record<string | symbol, unknown>>
-  prop: string | symbol
-  // Map/Set entries already belong to the parent's private copy.
-  retainIdentity?: boolean
-}
+type ChangeParent = ChangeTracker<object>
 
 interface ChangeTracker<T extends object> {
-  root: { valueCopies: WeakMap<object, unknown>; modified?: boolean }
+  root: {
+    valueCopies: Map<object, unknown>
+    handles: Map<object, { proxy: Record<PropertyKey, unknown> }>
+    modified?: boolean
+  }
   copy_: T
-  assigned_: Record<string, boolean>
 }
 
 /**
@@ -380,38 +371,21 @@ export function createChangeProxy<
 
   getChanges: () => Record<string | symbol, any>
 } {
-  const changeProxyCache = new Map<
-    object,
-    { proxy: Record<PropertyKey, unknown> }
-  >()
-
   function memoizedCreateChangeProxy(
     innerTarget: Record<PropertyKey, unknown>,
     innerParent: ChangeParent,
   ) {
-    // A replacement can reuse a stored child via array spread. Resolve it
-    // before looking up the handle so repeated reads keep one identity.
-    const existing = valueCopies.get(innerTarget) as
-      Record<PropertyKey, unknown> | undefined
-    if (existing) {
-      innerTarget = existing
-      if (!innerParent.retainIdentity) {
-        innerParent.tracker.copy_[innerParent.prop] = existing
-      }
-    }
-    let child = changeProxyCache.get(innerTarget)
-    if (!child) {
-      child = createChangeProxy(innerTarget, innerParent)
-      changeProxyCache.set(innerTarget, child)
-    }
-    return child
+    return (
+      handles.get(innerTarget) ?? createChangeProxy(innerTarget, innerParent)
+    )
   }
   // Existing values share one private copy per row. Newly inserted objects
   // retain normal references during the callback; the result is detached below.
-  const root = parent?.tracker.root ?? {
-    valueCopies: new WeakMap<object, unknown>(),
+  const root = parent?.root ?? {
+    valueCopies: new Map<object, unknown>(),
+    handles: new Map<object, { proxy: Record<PropertyKey, unknown> }>(),
   }
-  const { valueCopies } = root
+  const { valueCopies, handles } = root
   // A spread gives a plain row writable data fields, even for frozen input.
   // The full clone also copies hidden symbols and handles native roots.
   let shallow =
@@ -427,13 +401,9 @@ export function createChangeProxy<
     : shallow
       ? { ...target }
       : deepClone(target, valueCopies)
-  const assigned: Record<string, boolean> = Object.create(null)
-  // Only nested targets are writable, so only they need a snapshot for reverts.
-  const original = parent ? deepClone(target) : target
   const changeTracker: ChangeTracker<T> = {
     root,
     copy_: copy,
-    assigned_: assigned,
   }
 
   // An edit can reach the row by more than one path. Check the final
@@ -442,23 +412,37 @@ export function createChangeProxy<
     state.root.modified = true
   }
 
-  // Whether a value equals the original's own value for a field.
-  function isOriginalValue(prop: string | symbol, value: unknown): boolean {
-    return (
-      Object.hasOwn(original, prop) &&
-      draftValuesEqual(value, original[prop as keyof T])
-    )
-  }
-
-  // A direct revert and the deletion of a new key both undo a write.
-  function recordWrite(
-    prop: string | symbol,
-    reverted: boolean,
-    present = true,
-  ) {
-    if (parent) markChanged(changeTracker)
-    else if (reverted) delete assigned[String(prop)]
-    else assigned[String(prop)] = present
+  // Resolve stored edges before a descriptor or native method can expose
+  // them. A caller-owned graph with no such edge stays shared. Register
+  // the node before descending so a cycle cannot restart the walk.
+  function resolve(value: unknown, seen = new Set<object>()): unknown {
+    if (!value || typeof value !== `object` || draftCopies.has(value))
+      return value
+    const existing = valueCopies.get(value)
+    if (existing) return existing
+    if (seen.has(value)) return value
+    seen.add(value)
+    let changed = false
+    const children =
+      value instanceof Map || value instanceof Set
+        ? value.values()
+        : Reflect.ownKeys(value).map((key) => {
+            const field = Object.getOwnPropertyDescriptor(value, key)!
+            if (field.get) changed = true
+            return field.value
+          })
+    // A backedge to an unfinished parent may still need a private
+    // destination. Cache a shared subtree only after all its edges settle.
+    let complete = true
+    for (const child of children) {
+      if (child && typeof child === `object`) {
+        if (resolve(child, seen) !== child) changed = true
+        if (!valueCopies.has(child)) complete = false
+      }
+    }
+    if (changed) return deepClone(value, valueCopies, true)
+    if (complete) valueCopies.set(value, value)
+    return value
   }
 
   // Index even replaced children for reads through a new container.
@@ -468,11 +452,8 @@ export function createChangeProxy<
     shallow = false
     traps.get = read
     valueCopies.set(target, copy)
-    for (const key of Object.keys(target)) {
-      const cloned = deepClone(target[key], valueCopies)
-      // The spread already installed each untouched key as writable data.
-      if (!Object.hasOwn(assigned, key)) copy[key as keyof T] = cloned
-    }
+    for (const key of Object.keys(target)) deepClone(target[key], valueCopies)
+    for (const key in copy) copy[key] = resolve(copy[key]) as T[typeof key]
   }
 
   const traps: ProxyHandler<T> = {
@@ -485,16 +466,9 @@ export function createChangeProxy<
         return value
       }
 
-      // The Proxy invariants require a read-only non-configurable value as
-      // stored, as after Object.freeze. A raw object can still be written
-      // through, so its key counts as changed.
-      if (desc?.configurable === false && !desc.writable) {
-        if (isProxiableObject(value)) {
-          changeTracker.assigned_[String(prop)] = true
-          markChanged(changeTracker)
-        }
-        return value
-      }
+      // A fixed field must return its exact value. The final comparison
+      // still sees edits made through this raw private member.
+      if (desc?.configurable === false && !desc.writable) return value
 
       // If the value is a function, bind it to the ptarget
       if (typeof value === `function`) {
@@ -510,11 +484,8 @@ export function createChangeProxy<
         // this value changed, like a Map value.
         if (methodName === `subarray` && ArrayBuffer.isView(ptarget)) {
           return (...args: Array<unknown>) =>
-            memoizedCreateChangeProxy(value.apply(ptarget, args), {
-              tracker: changeTracker,
-              prop: ``,
-              retainIdentity: true,
-            }).proxy
+            memoizedCreateChangeProxy(value.apply(ptarget, args), changeTracker)
+              .proxy
         }
 
         // Array and typed-array methods that modify the value in place
@@ -542,9 +513,7 @@ export function createChangeProxy<
         if (ptarget instanceof Map || ptarget instanceof Set) {
           const resolveValue = (entry: unknown) => {
             const raw = unwrapDraft(entry)
-            return raw !== null && typeof raw === `object`
-              ? (valueCopies.get(raw) ?? raw)
-              : raw
+            return valueCopies.get(raw as object) ?? raw
           }
 
           if (
@@ -566,11 +535,7 @@ export function createChangeProxy<
             return (key: unknown) => {
               const entry = ptarget.get(key)
               return isProxiableObject(entry)
-                ? memoizedCreateChangeProxy(entry, {
-                    tracker: changeTracker,
-                    prop: ``,
-                    retainIdentity: true,
-                  }).proxy
+                ? memoizedCreateChangeProxy(entry, changeTracker).proxy
                 : entry
             }
           }
@@ -601,14 +566,7 @@ export function createChangeProxy<
 
       // If the value is an object (but not Date, RegExp, or Temporal), create a proxy for it
       if (isProxiableObject(value)) {
-        // Create a parent reference for the nested object
-        const nestedParent = {
-          tracker: changeTracker,
-          prop: String(prop),
-        }
-
-        // Create (or reuse) the proxy for the nested object
-        return memoizedCreateChangeProxy(value, nestedParent).proxy
+        return memoizedCreateChangeProxy(value, changeTracker).proxy
       }
 
       return value
@@ -623,44 +581,20 @@ export function createChangeProxy<
       // Keep the current handle for equal writes. A revert restores a
       // private copy so that a later edit cannot reach the stored value.
       if (!field || !draftValuesEqual(field.value, value)) {
-        const reverted = isOriginalValue(prop, value)
-        ptarget[prop as keyof T] = reverted
-          ? deepClone(original[prop as keyof T])
-          : value
-        recordWrite(prop, reverted)
+        ptarget[prop as keyof T] = shallow
+          ? value
+          : value === target[prop as keyof T]
+            ? deepClone(value)
+            : (resolve(value) as T[keyof T])
+        if (parent) markChanged(changeTracker)
       }
-
       return true
     },
 
     defineProperty(ptarget, prop, descriptor) {
       materialize()
-      // Forward the defineProperty to the target to maintain Proxy invariants
-      // This allows Object.seal() and Object.freeze() to work on the proxy
-      const result = Reflect.defineProperty(ptarget, prop, descriptor)
-      // A value or an accessor changes what the key reads, counted by the
-      // value it reads as an assignment would be. Sealing does not.
-      if (
-        result &&
-        (`value` in descriptor || descriptor.get || descriptor.set)
-      ) {
-        recordWrite(prop, isOriginalValue(prop, Reflect.get(ptarget, prop)))
-      }
-      return result
-    },
-
-    deleteProperty(obj, prop) {
-      const had = Object.hasOwn(obj, prop)
-      const deleted = Reflect.deleteProperty(obj, prop)
-      if (had && deleted) {
-        // Hidden original properties are not row data.
-        recordWrite(
-          prop,
-          !Object.prototype.propertyIsEnumerable.call(original, prop),
-          false,
-        )
-      }
-      return deleted
+      if (`value` in descriptor) descriptor.value = resolve(descriptor.value)
+      return Reflect.defineProperty(ptarget, prop, descriptor)
     },
   }
 
@@ -669,10 +603,7 @@ export function createChangeProxy<
     traps.get = (obj, key, receiver) => {
       // Inherited methods such as valueOf can return the target itself.
       const value: unknown = obj[key as keyof T]
-      if (
-        value !== null &&
-        (typeof value === `object` || typeof value === `function`)
-      ) {
+      if (Object(value) === value) {
         materialize()
         return read(obj, key, receiver)
       }
@@ -685,44 +616,48 @@ export function createChangeProxy<
   }
   const proxy = new Proxy(copy, traps)
   draftCopies.set(proxy, copy)
+  handles.set(copy, { proxy })
 
   // Return the proxy and a function to get the changes
   return {
     proxy,
     getChanges: () => {
-      const keys = Object.keys(assigned)
-      if (!root.modified && !keys.length) return {}
       // Array roots report the whole array. Native mutators can change a
       // Map, Set or typed array without assigning a single property.
       if (
         Array.isArray(copy) ||
-        (!keys.length && Object.getPrototypeOf(copy) !== Object.prototype)
+        (root.modified && Object.getPrototypeOf(copy) !== Object.prototype)
       )
         return draftValuesEqual(copy, target) ? {} : copy
 
-      // A scalar assignment can't change a sibling through an alias.
-      // After a nested write or object replacement, compare all paths
-      // to the edited member, stopping only at paired root backedges.
-      const pairedRoots =
-        !shallow &&
-        (root.modified ||
-          keys.some(
-            (key) =>
-              typeof copy[key] === `object` || typeof target[key] === `object`,
-          )) &&
-        new Map<object, object>([[copy, target]])
+      // A direct edit leaves an untouched root link out of the patch.
+      // Nested edits can reach the root through that link.
+      const pairedRoots = new Map<object, object>()
+      if (!root.modified) pairedRoots.set(copy, target)
+      // Opaque native values compare by identity. A private copy alone
+      // is not a write, even through a nested alias.
+      for (const [source, snapshot] of valueCopies) {
+        if (
+          source instanceof ArrayBuffer ||
+          source instanceof DataView ||
+          (typeof SharedArrayBuffer !== `undefined` &&
+            source instanceof SharedArrayBuffer)
+        )
+          pairedRoots.set(snapshot as object, source)
+      }
       const result: Record<string, unknown> = {}
       for (const key in copy) {
         const value: unknown = copy[key]
         if (
-          assigned[key] ||
-          (pairedRoots && !draftValuesEqual(value, target[key], pairedRoots))
+          !Object.hasOwn(target, key) ||
+          !draftValuesEqual(value, target[key], pairedRoots)
         ) {
           defineDataProperty(result, key, value)
         }
       }
-      for (const key of keys) {
-        if (!assigned[key]) defineDataProperty(result, key, undefined)
+      for (const key of Object.keys(target)) {
+        if (!Object.hasOwn(copy, key))
+          defineDataProperty(result, key, undefined)
       }
 
       return result
