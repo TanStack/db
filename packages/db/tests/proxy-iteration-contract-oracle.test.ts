@@ -495,6 +495,7 @@ oracleProperty({
       linked: true,
       removed: op === `delete`,
       final,
+      patchKind: op === `read` ? `Object` : set ? `Set` : `Map`,
       patch: op === `read` ? {} : final,
       stored: [[x, x, true]],
     }
@@ -540,6 +541,7 @@ oracleProperty({
         linked,
         removed,
         final: members(proxy),
+        patchKind: patch.constructor.name,
         patch:
           patch instanceof Map || patch instanceof Set ? members(patch) : patch,
         stored: members(row),
@@ -552,6 +554,20 @@ oracleProperty({
     differs(`report`, `native membership`, trace.at(-1)?.value, expected) ??
     pass,
   calibrations: [
+    {
+      name: `empty Set in place of cleared Map`,
+      law: `native membership`,
+      history: { constructed: `Map clear` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), patchKind: `Set` },
+              }
+            : entry,
+        ),
+    },
     {
       name: `lost clear`,
       law: `native membership`,

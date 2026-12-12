@@ -64,6 +64,19 @@ function values(row: Omit<Row, `self`>) {
   ]
 }
 
+// An equal value per field can still lose sharing after the next edit.
+function patchValues(row: Row) {
+  return {
+    values: values(row),
+    aliases: [
+      row.item === row.alias,
+      row.item === row.list[0],
+      row.item === row.map.get(1),
+      row.set.has(row.item),
+    ],
+  }
+}
+
 export function registerReplacement(options: {
   id: string
   owns: Array<string>
@@ -88,7 +101,7 @@ export function registerReplacement(options: {
     const changes = patchOf()
     // Capture the patch before a trailing read can repair a stale slot.
     const rebuilt = { ...original, ...changes }
-    const patch = values(rebuilt)
+    const patch = patchValues(rebuilt)
     const patchedBackedge = path === `cycle` && values(rebuilt.self)
     const after = values(row)
     // A Map entry is not a property. Iterating a replacement that refers
@@ -155,7 +168,7 @@ export function registerReplacement(options: {
         observe(`reach`, plan.path)
         observe(`discard`, {
           ...observed,
-          detached: values({ ...stored, ...detached }),
+          detached: patchValues({ ...stored, ...detached }),
         })
       } catch (error) {
         observe(`discard`, asProductionError(error))

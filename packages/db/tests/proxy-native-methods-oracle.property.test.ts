@@ -372,7 +372,7 @@ oracleProperty({
   },
   model: ({ op, x }) => ({
     stored: [x, x + 1],
-    whole: op !== `index`,
+    kind: op === `index` ? `record` : `Uint8Array`,
     entries:
       op !== `index`
         ? [
@@ -392,7 +392,10 @@ oracleProperty({
       observe(`reach`, op)
       observe(`report`, {
         stored: [...stored],
-        whole: patch instanceof Uint8Array,
+        kind:
+          Object.getPrototypeOf(patch) === Object.prototype
+            ? `record`
+            : patch.constructor.name,
         entries: Object.entries(patch),
       })
     } catch (error) {
@@ -417,13 +420,30 @@ oracleProperty({
         ),
     },
     {
+      name: `typed array in place of index record`,
+      law: `typed root`,
+      history: { constructed: `index` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), kind: `Uint16Array` },
+              }
+            : entry,
+        ),
+    },
+    {
       name: `mutator loses array type`,
       law: `typed root`,
       history: { constructed: `reverse` },
       corrupt: (trace) =>
         trace.map((entry) =>
           entry.checkpoint === `report`
-            ? { ...entry, value: { ...(entry.value as object), whole: false } }
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), kind: `record` },
+              }
             : entry,
         ),
     },

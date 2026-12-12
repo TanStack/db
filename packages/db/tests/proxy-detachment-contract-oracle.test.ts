@@ -438,19 +438,29 @@ oracleProperty({
   }),
   driver: ({ length, tick }, observe) => {
     let scans = 0
-    const block = () =>
-      new Proxy(
-        { tick },
-        {
-          ownKeys(target) {
+    // Reading the length can settle equality. Index access, enumeration
+    // and reading a block's payload all visit the discarded data.
+    function watch<T extends object>(value: T) {
+      return new Proxy(value, {
+        get(target, key, receiver) {
+          if (
+            key === `tick` ||
+            (Array.isArray(target) &&
+              typeof key === `string` &&
+              /^\d+$/.test(key))
+          )
             scans++
-            return Reflect.ownKeys(target)
-          },
+          return Reflect.get(target, key, receiver)
         },
-      )
+        ownKeys(target) {
+          scans++
+          return Reflect.ownKeys(target)
+        },
+      })
+    }
     const row = {
-      blocks: Array.from({ length }, block),
-      sibling: block(),
+      blocks: watch(Array.from({ length }, () => watch({ tick }))),
+      sibling: watch({ tick }),
       optional: null,
       tick,
     }
@@ -776,13 +786,17 @@ const memberEdits = {
     return item.x
   },
   duplicate(row, source) {
-    row.list = [source.item, source.item]
+    const list = [source.item, source.item]
+    row.list = list
     row.list[0]!.x++
+    return [list[0] === source.item, list[1] === source.item]
   },
   readBoth(row, source) {
-    row.list = [source.item, source.item]
+    const list = [source.item, source.item]
+    row.list = list
     row.list[0]!.x++
     void row.list[1]
+    return [list[0] === source.item, list[1] === source.item]
   },
   descriptor(row, source) {
     row.list = [...source.list, { x: 2 }]

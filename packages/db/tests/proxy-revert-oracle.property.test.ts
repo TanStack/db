@@ -1275,7 +1275,15 @@ oracleProperty({
         added: [Object.hasOwn(patch, `added`), patch.added],
         item: Object.hasOwn(patch, `item`) ? patch.item.x : row.item.x,
         unwrittenItem: path === `frozenRead` && Object.hasOwn(patch, `item`),
-        spuriousSelf: path === `revert` && Object.hasOwn(patch, `self`),
+        spuriousSelf:
+          [
+            `revert`,
+            `direct`,
+            `restore`,
+            `insert`,
+            `remove`,
+            `frozenRead`,
+          ].includes(path) && Object.hasOwn(patch, `self`),
         buffer: Object.hasOwn(patch, `buffer`),
       })
     } catch (error) {

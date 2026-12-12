@@ -13,8 +13,20 @@ The proxy, detachment, iteration, native-method and revert contracts in the
 target. Replacing a nonempty array with an empty one can settle equality from
 length alone, so no old block or untouched sibling should be enumerated.
 
-Run the six direct owners with the same seed on both revisions. Copy the
-selection config to the base when reproducing the original report.
+Run the six direct owners with the same seed on both revisions. For the
+original base mutation report, copy only `packages/db/vitest.proxy-slice.config.ts`
+from `fefce2b0c` into a clean checkout of `f92b7828d`. For the RED checks,
+also copy the extended tests, shared history helper and registration list
+from the same commit. Run this from the root of that base checkout.
+
+```sh
+git archive fefce2b0c packages/db/vitest.proxy-slice.config.ts packages/db/tests/flat-change-tracking-oracle.property.test.ts packages/db/tests/oracle-config.ts packages/db/tests/proxy-replacement-oracle.ts packages/db/tests/proxy-detachment-contract-oracle.test.ts packages/db/tests/proxy-iteration-contract-oracle.test.ts packages/db/tests/proxy-native-methods-oracle.property.test.ts packages/db/tests/proxy-revert-oracle.property.test.ts | tar -x
+git diff --exit-code f92b7828d -- packages/db/src/proxy.ts
+```
+
+This replays the two defects with the tests from the first commit.
+Its full test count differs from the earlier 557-check experiment.
+Use `--sample 1` for RED and omit that flag for a full report.
 
 ```sh
 pnpm gap-report --package packages/db --source src/proxy.ts --seed 2491 --config vitest.proxy-slice.config.ts
@@ -110,14 +122,22 @@ every generated direct-proxy history crosses that boundary.
 ## Cost
 
 The benchmark used the same Apple M1 Pro and Node 26.12.1 for both builds.
-Run these commands once per revision, changing the output path for the
-candidate. The candidate was uncommitted, so both results name the base
-commit. The blob above identifies the candidate source.
+The first candidate was uncommitted, so both results name the base
+commit. The blob above identifies the candidate source. Run the first
+pair of commands in the base checkout and the second in the candidate
+checkout. Use the same temporary directory for the two reports. Compare
+them only after both runs finish.
 
 ```sh
+reports=$(mktemp -d)
 pnpm --filter @tanstack/db-ivm --filter @tanstack/db build
-node scripts/bench/production.mjs scripts/bench/incremental-update.ts --iterations=100 --warmup=20 --repetitions=3 --outFile=base.json
-pnpm exec tsx scripts/bench/compare-incremental-update.ts --base=base.json --candidate=candidate.json --failOnRegression=true
+node scripts/bench/production.mjs scripts/bench/incremental-update.ts --iterations=100 --warmup=20 --repetitions=3 --outFile="$reports/base.json"
+
+# Switch to the candidate checkout in the same shell.
+pnpm --filter @tanstack/db-ivm --filter @tanstack/db build
+node scripts/bench/production.mjs scripts/bench/incremental-update.ts --iterations=100 --warmup=20 --repetitions=3 --outFile="$reports/candidate.json"
+
+pnpm exec tsx scripts/bench/compare-incremental-update.ts --base="$reports/base.json" --candidate="$reports/candidate.json" --failOnRegression=true
 ```
 
 For open issues with documents, each number is the geometric mean of
@@ -320,3 +340,28 @@ base build varied by 32.0% on that case. Cold hydration also varied by
 26.0% on the base. The last two base runs were slower across workloads.
 These results support the document improvement. They do not establish a
 speedup for synced writes or rule out smaller regressions.
+
+## Review of `974ec0576a38fde9042caf1d2e3008303d53aef0`
+
+This follow-up strengthens observations in the same 89 constructions.
+It leaves the history choices and production code unchanged. The work
+probe now counts index and payload reads as well as enumeration. Reading
+the array length still costs zero in this probe. Repeated references must
+keep both caller slots intact on return and abort. The direct and detached
+patches must preserve shared identity across the changed fields and
+containers. Direct root edits must omit an untouched self link.
+
+With the six owners, seed 2491 and `--sample 1`, all 939 checks passed
+(`72fc4888d15c`). Two new calibrations reject an empty Set in place of
+a cleared Map and a typed array in place of an index record. The entries
+alone cannot distinguish those pairs.
+
+Two temporary copies of the drivers supplied wrong observations on the
+same production code. Reading the discarded payload, splitting the direct
+patch alias and adding an untouched self link failed checks in
+`e472dbcde998`. Enumerating the old array, replacing a caller slot,
+splitting the detached alias and adding the self link failed 80 checks
+in `be4b1b0c3c86`. All four duplicate-reference constructions failed
+in both campaigns, including on abort. These controls establish sensitivity
+at those checkpoints. They do not cover later writes through a newly
+inserted container or recovery from a getter that throws.
