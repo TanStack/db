@@ -101,7 +101,7 @@ function createMapSetIteratorHandler<T extends object>(
   collectionProxy: unknown,
   memoizedCreateChangeProxy: (
     obj: Record<string | symbol, unknown>,
-    parent?: ChangeParent,
+    parent: ChangeParent,
   ) => { proxy: Record<string | symbol, unknown> },
 ): ((...args: Array<unknown>) => unknown) | undefined {
   if (!MAP_SET_ITERATOR_METHODS.has(methodName) && prop !== Symbol.iterator) {
@@ -168,13 +168,9 @@ interface ChangeParent {
 }
 
 interface ChangeTracker<T extends object> {
-  valueCopies: WeakMap<object, unknown>
-  originalObject: T
-  modified: boolean
+  root: { valueCopies: WeakMap<object, unknown>; modified?: boolean }
   copy_: T
-  assigned_: Record<string | symbol, boolean>
-  parent?: ChangeParent
-  target: T
+  assigned_: Record<string, boolean>
 }
 
 /**
@@ -384,159 +380,102 @@ export function createChangeProxy<
 
   getChanges: () => Record<string | symbol, any>
 } {
-  const changeProxyCache = new Map<object, object>()
+  const changeProxyCache = new Map<
+    object,
+    { proxy: Record<PropertyKey, unknown> }
+  >()
 
-  function memoizedCreateChangeProxy<
-    TInner extends Record<string | symbol, any | undefined>,
-  >(
-    innerTarget: TInner,
-    innerParent?: ChangeParent,
-  ): {
-    proxy: TInner
-    getChanges: () => Record<string | symbol, any>
-  } {
-    if (changeProxyCache.has(innerTarget)) {
-      return changeProxyCache.get(innerTarget) as {
-        proxy: TInner
-        getChanges: () => Record<string | symbol, any>
+  function memoizedCreateChangeProxy(
+    innerTarget: Record<PropertyKey, unknown>,
+    innerParent: ChangeParent,
+  ) {
+    // A replacement can reuse a stored child via array spread. Resolve it
+    // before looking up the handle so repeated reads keep one identity.
+    const existing = valueCopies.get(innerTarget) as
+      Record<PropertyKey, unknown> | undefined
+    if (existing) {
+      innerTarget = existing
+      if (!innerParent.retainIdentity) {
+        innerParent.tracker.copy_[innerParent.prop] = existing
       }
-    } else {
-      const changeProxy = createChangeProxy(innerTarget, innerParent)
-      changeProxyCache.set(innerTarget, changeProxy)
-      return changeProxy
     }
+    let child = changeProxyCache.get(innerTarget)
+    if (!child) {
+      child = createChangeProxy(innerTarget, innerParent)
+      changeProxyCache.set(innerTarget, child)
+    }
+    return child
   }
   // Existing values share one private copy per row. Newly inserted objects
   // retain normal references during the callback; the result is detached below.
-  const valueCopies =
-    parent?.tracker.valueCopies ?? new WeakMap<object, unknown>()
+  const root = parent?.tracker.root ?? {
+    valueCopies: new WeakMap<object, unknown>(),
+  }
+  const { valueCopies } = root
+  // A spread gives a plain row writable data fields, even for frozen input.
+  // The full clone also copies hidden symbols and handles native roots.
+  let shallow =
+    !parent &&
+    Object.getPrototypeOf(target) === Object.prototype &&
+    Reflect.ownKeys(target).every(
+      (key) =>
+        typeof key === `string` &&
+        `value` in Object.getOwnPropertyDescriptor(target, key)!,
+    )
+  const copy = parent
+    ? target
+    : shallow
+      ? { ...target }
+      : deepClone(target, valueCopies)
+  const assigned: Record<string, boolean> = Object.create(null)
+  // Only nested targets are writable, so only they need a snapshot for reverts.
+  const original = parent ? deepClone(target) : target
   const changeTracker: ChangeTracker<T> = {
-    valueCopies,
-    copy_: parent
-      ? ((valueCopies.get(target) ?? target) as T)
-      : deepClone(target, valueCopies),
-    // The root target is the stored row, which the draft never writes, so it
-    // is its own baseline. A nested target is a draft copy that writes reach.
-    originalObject: parent ? deepClone(target) : target,
-    modified: false,
-    assigned_: Object.create(null),
-    parent,
-    target, // Store reference to the target object
+    root,
+    copy_: copy,
+    assigned_: assigned,
   }
 
-  // Mark this object and all its ancestors as modified
-  // Also propagate the actual changes up the chain
+  // An edit can reach the row by more than one path. Check the final
+  // values at the root instead of walking one parent chain on each write.
   function markChanged(state: ChangeTracker<object>) {
-    if (!state.modified) {
-      state.modified = true
-    }
-
-    // Propagate the change up the parent chain
-    if (state.parent) {
-      if (
-        !state.parent.retainIdentity &&
-        state.parent.tracker.copy_[state.parent.prop] === state.copy_
-      ) {
-        // Only mark an edge that still points to this child. A retained handle
-        // must not reinstall itself after the callback replaces or deletes it.
-        state.parent.tracker.assigned_[state.parent.prop] = true
-      }
-
-      // Mark parent as changed
-      markChanged(state.parent.tracker)
-    }
+    state.root.modified = true
   }
 
-  // Check if all properties in the current state have reverted to original values.
-  // assigned_ keys are always strings: traps record `prop.toString()`.
-  function checkIfReverted(
-    state: ChangeTracker<Record<string | symbol, unknown>>,
-  ): boolean {
-    if (state.copy_ instanceof Map || state.copy_ instanceof Set) {
-      // Compare entry contents: these containers have no assigned properties.
-      return draftValuesEqual(
-        Array.from(state.copy_),
-        Array.from(
-          state.originalObject as unknown as
-            Map<unknown, unknown> | Set<unknown>,
-        ),
-      )
-    }
-    for (const prop in state.assigned_) {
-      // false marks a deletion, which always differs from the original. A key
-      // added with the value undefined differs from an absent key.
-      if (
-        !state.assigned_[prop] ||
-        Object.hasOwn(state.copy_, prop) !==
-          Object.hasOwn(state.originalObject, prop) ||
-        !draftValuesEqual(
-          state.copy_[prop],
-          (state.originalObject as any)[prop],
-        )
-      ) {
-        return false
-      }
-    }
-    return true
-  }
-
-  // Update parent status based on child changes
-  function checkParentStatus(
-    parentState: ChangeTracker<Record<string | symbol, unknown>>,
-  ) {
-    // Check if all properties of the parent are reverted
-    const isReverted = checkIfReverted(parentState)
-
-    if (isReverted) {
-      // If everything is reverted, clear the tracking
-      parentState.modified = false
-      parentState.assigned_ = Object.create(null)
-
-      // Continue up the chain. The parent's edge to this object no longer
-      // counts as a change when the parent's value equals its original; a
-      // replaced object can revert to its own snapshot and still differ.
-      const edge = parentState.parent
-      if (edge) {
-        if (
-          draftValuesEqual(
-            edge.tracker.copy_[edge.prop],
-            edge.tracker.originalObject[edge.prop],
-          )
-        )
-          delete edge.tracker.assigned_[edge.prop]
-        checkParentStatus(edge.tracker)
-      }
-    }
-  }
-
-  // Create a proxy for the target object.
-  // Use the unfrozen copy_ as the proxy target to avoid Proxy invariant violations
-  // when the original target is frozen (e.g., from Immer)
   // Whether a value equals the original's own value for a field.
   function isOriginalValue(prop: string | symbol, value: unknown): boolean {
-    const original = changeTracker.originalObject
     return (
       Object.hasOwn(original, prop) &&
       draftValuesEqual(value, original[prop as keyof T])
     )
   }
 
-  // Records a write the draft now holds. Assignment and defineProperty share
-  // it so they report the same change.
-  function recordWrite(prop: string | symbol, reverted: boolean) {
-    if (reverted) {
-      delete changeTracker.assigned_[prop.toString()]
-      // Some properties may still be changed; checkParentStatus clears
-      // tracking here and up the chain once everything is reverted.
-      changeTracker.modified = true
-      checkParentStatus(changeTracker)
-    } else {
-      changeTracker.assigned_[prop.toString()] = true
-      markChanged(changeTracker)
+  // A direct revert and the deletion of a new key both undo a write.
+  function recordWrite(
+    prop: string | symbol,
+    reverted: boolean,
+    present = true,
+  ) {
+    if (parent) markChanged(changeTracker)
+    else if (reverted) delete assigned[String(prop)]
+    else assigned[String(prop)] = present
+  }
+
+  // Index even replaced children for reads through a new container.
+  // Backedges must point to the live root, including its earlier edits.
+  function materialize() {
+    if (!shallow) return
+    shallow = false
+    traps.get = read
+    valueCopies.set(target, copy)
+    for (const key of Object.keys(target)) {
+      const cloned = deepClone(target[key], valueCopies)
+      // The spread already installed each untouched key as writable data.
+      if (!Object.hasOwn(assigned, key)) copy[key as keyof T] = cloned
     }
   }
 
-  const proxy = new Proxy(changeTracker.copy_, {
+  const traps: ProxyHandler<T> = {
     get(ptarget, prop, receiver) {
       const value = changeTracker.copy_[prop as keyof T]
 
@@ -678,20 +617,15 @@ export function createChangeProxy<
     set(ptarget, prop, value) {
       // An accessor the callback defined behaves as on a plain object; a
       // getter without a setter rejects even a write of its own value.
-      if (Reflect.getOwnPropertyDescriptor(ptarget, prop)?.get) {
-        return Reflect.set(ptarget, prop, value)
-      }
-      const currentValue = changeTracker.copy_[prop as keyof T]
+      const field = Reflect.getOwnPropertyDescriptor(ptarget, prop)
+      if (field?.get) return Reflect.set(ptarget, prop, value)
 
-      // Only track the change if the value is actually different
-      if (
-        !Object.hasOwn(changeTracker.copy_, prop) ||
-        !draftValuesEqual(currentValue, value)
-      ) {
+      // Keep the current handle for equal writes. A revert restores a
+      // private copy so that a later edit cannot reach the stored value.
+      if (!field || !draftValuesEqual(field.value, value)) {
         const reverted = isOriginalValue(prop, value)
-        // A revert restores a copy so the draft never aliases the row.
-        changeTracker.copy_[prop as keyof T] = reverted
-          ? deepClone(changeTracker.originalObject[prop as keyof T])
+        ptarget[prop as keyof T] = reverted
+          ? deepClone(original[prop as keyof T])
           : value
         recordWrite(prop, reverted)
       }
@@ -700,6 +634,7 @@ export function createChangeProxy<
     },
 
     defineProperty(ptarget, prop, descriptor) {
+      materialize()
       // Forward the defineProperty to the target to maintain Proxy invariants
       // This allows Object.seal() and Object.freeze() to work on the proxy
       const result = Reflect.defineProperty(ptarget, prop, descriptor)
@@ -714,105 +649,83 @@ export function createChangeProxy<
       return result
     },
 
-    deleteProperty(dobj, prop) {
-      const stringProp = typeof prop === `symbol` ? prop.toString() : prop
-
-      if (Object.hasOwn(dobj, prop)) {
-        // A hidden original field is not row data, so as with a plain
-        // delete of it, removing it is not a change.
-        const hadPropertyInOriginal =
-          Object.prototype.propertyIsEnumerable.call(
-            changeTracker.originalObject,
-            prop,
-          )
-
-        // Forward the delete to the target using Reflect
-        // This respects Object.seal/preventExtensions constraints
-        const result = Reflect.deleteProperty(dobj, prop)
-
-        if (result) {
-          // If the property didn't exist in the original object, removing it
-          // should revert to the original state
-          if (!hadPropertyInOriginal) {
-            delete changeTracker.assigned_[stringProp]
-
-            // Deleting an added key is a revert. Like the set trap, clear
-            // tracking here and up the chain once everything is reverted.
-            changeTracker.modified = true
-            checkParentStatus(changeTracker)
-          } else {
-            // Mark this property as deleted
-            changeTracker.assigned_[stringProp] = false
-            markChanged(changeTracker)
-          }
-        }
-
-        return result
+    deleteProperty(obj, prop) {
+      const had = Object.hasOwn(obj, prop)
+      const deleted = Reflect.deleteProperty(obj, prop)
+      if (had && deleted) {
+        // Hidden original properties are not row data.
+        recordWrite(
+          prop,
+          !Object.prototype.propertyIsEnumerable.call(original, prop),
+          false,
+        )
       }
-
-      return true
+      return deleted
     },
-  })
-  draftCopies.set(proxy, changeTracker.copy_)
+  }
+
+  const read = traps.get!
+  if (shallow) {
+    traps.get = (obj, key, receiver) => {
+      // Inherited methods such as valueOf can return the target itself.
+      const value: unknown = obj[key as keyof T]
+      if (
+        value !== null &&
+        (typeof value === `object` || typeof value === `function`)
+      ) {
+        materialize()
+        return read(obj, key, receiver)
+      }
+      return value
+    }
+    traps.getOwnPropertyDescriptor = (obj, key) => {
+      materialize()
+      return Reflect.getOwnPropertyDescriptor(obj, key)
+    }
+  }
+  const proxy = new Proxy(copy, traps)
+  draftCopies.set(proxy, copy)
 
   // Return the proxy and a function to get the changes
   return {
     proxy,
     getChanges: () => {
-      // First, check if the object is still considered modified
-      if (!changeTracker.modified) {
-        return {}
-      }
-
-      // If we have a copy, return it directly
-      // Check if valueObj is actually an object
+      const keys = Object.keys(assigned)
+      if (!root.modified && !keys.length) return {}
+      // Array roots report the whole array. Native mutators can change a
+      // Map, Set or typed array without assigning a single property.
       if (
-        typeof changeTracker.copy_ !== `object` ||
-        Array.isArray(changeTracker.copy_)
-      ) {
-        return changeTracker.copy_
-      }
-
-      if (Object.keys(changeTracker.assigned_).length === 0) {
-        return changeTracker.copy_
-      }
-
-      const result: Record<string, any | undefined> = {}
-      const mayHaveChangedAliases = Object.keys(changeTracker.assigned_).some(
-        (key) =>
-          typeof changeTracker.copy_[key] === `object` ||
-          typeof changeTracker.originalObject[key] === `object`,
+        Array.isArray(copy) ||
+        (!keys.length && Object.getPrototypeOf(copy) !== Object.prototype)
       )
-      const pairedRoots = new Map<object, object>([
-        [changeTracker.copy_, changeTracker.originalObject],
-      ])
+        return draftValuesEqual(copy, target) ? {} : copy
 
-      // Iterate through keys in keyObj
-      for (const key in changeTracker.copy_) {
-        const value: unknown = changeTracker.copy_[key]
-        const original: unknown = changeTracker.originalObject[key]
-        // Compare child contents, stopping only at paired root backedges. A
-        // child's own changes still count even when it also points to this row.
+      // A scalar assignment can't change a sibling through an alias.
+      // After a nested write or object replacement, compare all paths
+      // to the edited member, stopping only at paired root backedges.
+      const pairedRoots =
+        !shallow &&
+        (root.modified ||
+          keys.some(
+            (key) =>
+              typeof copy[key] === `object` || typeof target[key] === `object`,
+          )) &&
+        new Map<object, object>([[copy, target]])
+      const result: Record<string, unknown> = {}
+      for (const key in copy) {
+        const value: unknown = copy[key]
         if (
-          changeTracker.assigned_[key] === true ||
-          (mayHaveChangedAliases &&
-            !draftValuesEqual(
-              value instanceof Set ? Array.from(value) : value,
-              original instanceof Set ? Array.from(original) : original,
-              pairedRoots,
-            ))
+          assigned[key] ||
+          (pairedRoots && !draftValuesEqual(value, target[key], pairedRoots))
         ) {
-          defineDataProperty(result, key, changeTracker.copy_[key])
+          defineDataProperty(result, key, value)
         }
       }
-
-      for (const key of Object.keys(changeTracker.assigned_)) {
-        if (changeTracker.assigned_[key] === false) {
-          defineDataProperty(result, key, undefined)
-        }
+      for (const key of keys) {
+        if (!assigned[key]) defineDataProperty(result, key, undefined)
       }
 
-      return result as unknown as Record<string | symbol, unknown>
+      return result
     },
   }
 }

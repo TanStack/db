@@ -1,6 +1,7 @@
 import { describe, expect } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { withChangeTracking } from '../src/proxy.js'
+import { registerReplacement } from './proxy-replacement-oracle'
 import { expectMembers, protocols, visit } from './proxy-iteration-fixture.js'
 import { oracleProperty } from './oracle-config.js'
 import {
@@ -387,4 +388,19 @@ oracleProperty({
       () => runPersistedWrite(plan.history),
     ),
   check: forwardAssertionJudgment,
+})
+
+registerReplacement({
+  id: `proxy.replacement-iteration`,
+  owns: [`src/proxy.ts`],
+  edits: {
+    map: (row) => {
+      for (const item of row.map.values()) item.x++
+    },
+    set: (row) => row.set.forEach((item) => item.x++),
+    replacementMap: (row, original) => {
+      row.lookup = new Map([[1, original.spare]])
+      row.item.x++
+    },
+  },
 })

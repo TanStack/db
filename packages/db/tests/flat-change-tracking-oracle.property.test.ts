@@ -600,6 +600,8 @@ describe(`flat change tracking oracle`, () => {
   // back, so one enumerated property replays them through the same helper.
   oracleProperty({
     id: `flat-change-tracking.pinned`,
+    // Primitive writes cannot change a sibling through a nested alias.
+    work: { ratio: 1 },
     law: {
       statement: `Flat and proxy trackers agree with the independent authored field-difference model, including signed zero, deletion, reversion, descriptor effects, stored drafts and callback rejection.`,
       authority: `src/proxy.ts draft/change-set contract and the 2026-10-29 signed-zero maintainer decision`,

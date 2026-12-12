@@ -18,8 +18,10 @@
  */
 import { describe, expect, vi } from 'vitest'
 import fc from 'fast-check'
-import { withChangeTracking } from '../src/proxy.js'
-import { oracleProperty } from './oracle-config.js'
+import { createChangeProxy, withChangeTracking } from '../src/proxy.js'
+import { asProductionError } from './oracle-error-observation'
+import { registerReplacement } from './proxy-replacement-oracle'
+import { differs, oracleProperty, pass } from './oracle-config.js'
 import {
   cycleContainer,
   cycleKinds,
@@ -396,3 +398,313 @@ oracleProperty({
 // Buffer and view are two references to one authored backing store. Copying
 // must preserve that graph regardless of property traversal order or realm.
 // Shared-memory concurrency is excluded: the caller mutates only after capture.
+
+// Slice 5 of #2491 targets writing a whole field without walking the old
+// payload. Different lengths settle draft equality before any element.
+// Count enumerations of each discarded block and of an untouched sibling.
+// A draft read here is scalar. Reading a nested value can require a snapshot.
+oracleProperty({
+  id: `proxy.replacement-work`,
+  work: { ratio: 1 },
+  law: {
+    statement: `For every nonempty block array replaced by an empty one, a scalar edit and the replacement leave the input intact and enumerate no old blocks.`,
+    authority: `TanStack/db#2491 slice 5 and the draft detachment contract above.`,
+    limits: `Plain data roots with 1–64 blocks, a sibling, and no nested reads. This measures traversal, not time.`,
+  },
+  owns: [`src/proxy.ts`],
+  histories: {
+    arbitrary: fc.record({
+      length: fc.integer({ min: 1, max: 64 }),
+      tick: fc.integer(),
+    }),
+    runs: 100,
+    fixedSeeds: [2491],
+    states: [`replace without reading`],
+    constructed: [
+      {
+        name: `one discarded block`,
+        enters: [`replace without reading`],
+        build: (base) => ({ ...base, length: 1 }),
+      },
+    ],
+    fixed: [{ name: `discard one block`, history: { length: 1, tick: 0 } }],
+  },
+  model: ({ length, tick }) => ({
+    optional: null,
+    scans: 0,
+    length,
+    tick,
+    patch: { blocks: [], tick: tick + 1 },
+  }),
+  driver: ({ length, tick }, observe) => {
+    let scans = 0
+    const block = () =>
+      new Proxy(
+        { tick },
+        {
+          ownKeys(target) {
+            scans++
+            return Reflect.ownKeys(target)
+          },
+        },
+      )
+    const row = {
+      blocks: Array.from({ length }, block),
+      sibling: block(),
+      optional: null,
+      tick,
+    }
+    let optional: unknown
+    const patch = withChangeTracking(row, (draft) => {
+      draft.blocks = []
+      optional = draft.optional
+      draft.tick++
+      observe(`reach`, `replace without reading`)
+    })
+    observe(`detached`, {
+      optional,
+      scans,
+      length: row.blocks.length,
+      tick: row.tick,
+      patch,
+    })
+  },
+  check: (_, trace, expected) =>
+    differs(`detached`, `replacement work`, trace.at(-1)?.value, expected) ??
+    pass,
+  calibrations: [
+    {
+      name: `walk discarded blocks`,
+      law: `replacement work`,
+      history: { constructed: `one discarded block` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `detached`
+            ? { ...entry, value: { ...(entry.value as object), scans: 1 } }
+            : entry,
+        ),
+    },
+  ],
+})
+
+registerReplacement({
+  id: `proxy.replacement-detachment`,
+  owns: [`src/proxy.ts`],
+  edits: {
+    alias: (row) => row.alias.x++,
+    descriptor: (row) => {
+      Object.getOwnPropertyDescriptor(row, `item`)!.value.x++
+    },
+    // A configurable, read-only field can return a draft. Reading it must
+    // not attempt to assign the field, even when its child is then edited.
+    readOnly: (row) => {
+      Object.defineProperty(row, `item`, { writable: false })
+      row.item.x++
+    },
+    fixed: (row) => {
+      Object.defineProperty(row, `item`, {
+        configurable: false,
+        writable: false,
+      })
+      row.item.x++
+    },
+    accessor: (row) => {
+      Object.defineProperty(row, `alias`, {
+        get() {
+          return this.item
+        },
+      })
+      row.alias.x++
+    },
+    // The assignment must call the setter and return success to strict
+    // callers. Its write goes through the same member as the getter.
+    setter: (row) => {
+      Object.defineProperty(row, `alias`, {
+        get() {
+          return this.item
+        },
+        set(value: { x: number }) {
+          this.item.x = value.x
+        },
+      })
+      row.alias = { x: row.tick + 1 }
+    },
+    inherited: (row) => {
+      const raw = row.valueOf() as typeof row
+      raw.item.x++
+    },
+    cycle: (row) => row.self.item.x++,
+  },
+})
+
+// A replacement built with array spread still contains stored objects.
+// Editing a reused block must change the patch without writing through to
+// the input. A hidden symbol forces the full key-copy contract. At an array
+// root getChanges returns the whole array even for a single index write.
+const roots = [`plain`, `symbol`, `array`] as const
+oracleProperty({
+  id: `proxy.reused-block`,
+  work: { ratio: 1 },
+  law: {
+    statement: `For every array replacement retaining an old block, editing the block through the draft changes the draft and patch alone.`,
+    authority: `The input isolation, alias and array-root change laws of createChangeProxy and proxy-oracle.test.ts.`,
+    limits: `An indexed replacement at a plain, hidden-symbol or array root. One reused block and one fresh block.`,
+  },
+  owns: [`src/proxy.ts`],
+  histories: {
+    arbitrary: fc.record({ root: fc.constantFrom(...roots), x: fc.integer() }),
+    states: roots,
+    constructed: roots.map((root) => ({
+      name: root,
+      enters: [root],
+      build: (base: { root: (typeof roots)[number]; x: number }) => ({
+        ...base,
+        root,
+      }),
+    })),
+    fixed: [
+      {
+        name: `spread stored block`,
+        history: { root: `plain` as const, x: 0 },
+      },
+    ],
+    fixedSeeds: [2491],
+    runs: 100,
+  },
+  // Replacing [x] by [x, x+2] and incrementing its first element yields
+  // [x+1, x+2]. The sibling survives in the report only for an array root.
+  // Writing the original field back must clear the patch on every root.
+  model: ({ root, x }) => ({
+    stored: x,
+    same: true,
+    draft: x + 1,
+    patch: x + 1,
+    added: x + 2,
+    whole: root === `array`,
+    sibling: root === `array` ? x : undefined,
+    hidden: root === `symbol` ? x : undefined,
+    reverted: [],
+  }),
+  driver: ({ root, x }, observe) => {
+    try {
+      const blocks = [{ x }]
+      const row =
+        root === `array` ? [blocks, [{ x }]] : { 0: blocks, 1: [{ x }] }
+      const hidden = Symbol()
+      if (root === `symbol`) Object.defineProperty(row, hidden, { value: x })
+      const { proxy, getChanges } = createChangeProxy(row)
+      proxy[0] = [...blocks, { x: x + 2 }]
+      const retained = proxy[0][0]!
+      retained.x++
+      const changes = getChanges()
+      observe(`reach`, root)
+      const edited = {
+        stored: blocks[0]!.x,
+        same: retained === proxy[0][0],
+        draft: proxy[0][0]!.x,
+        patch: changes[0][0].x,
+        added: changes[0][1].x,
+        whole: Array.isArray(changes),
+        sibling: changes[1]?.[0].x,
+        hidden: Reflect.get(proxy, hidden),
+      }
+      proxy[0] = blocks
+      observe(`report`, { ...edited, reverted: Object.keys(getChanges()) })
+    } catch (error) {
+      observe(`report`, asProductionError(error))
+    }
+  },
+  check: (_, trace, expected) =>
+    differs(`report`, `reused block`, trace.at(-1)?.value, expected) ?? pass,
+  calibrations: [
+    {
+      name: `edit reaches stored block`,
+      law: `reused block`,
+      history: { constructed: `plain` },
+      corrupt: (trace, { x }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? { ...entry, value: { ...(entry.value as object), stored: x + 1 } }
+            : entry,
+        ),
+    },
+  ],
+})
+
+// Reading a buffer gives the draft a private copy. The different identity
+// alone must not put that field in a scalar patch. A failed deletion of a
+// sealed key and a successful deletion of an absent key both leave it alone.
+const deletions = [`sealed`, `absent`] as const
+oracleProperty({
+  id: `proxy.scalar-after-read`,
+  law: {
+    statement: `For every scalar replacement after a buffer read, only the scalar changes. Deleting a sealed or absent key has the native result.`,
+    authority: `The input isolation and own-field laws above and the revert owner's prohibition on reporting unwritten fields.`,
+    limits: `A scalar, a one-byte ArrayBuffer and a sealed or absent deletion target on a plain row.`,
+  },
+  owns: [`src/proxy.ts`],
+  histories: {
+    arbitrary: fc.record({
+      key: fc.constantFrom(...deletions),
+      x: fc.integer(),
+    }),
+    states: deletions,
+    constructed: deletions.map((key) => ({
+      name: key,
+      enters: [key],
+      build: (base: { key: (typeof deletions)[number]; x: number }) => ({
+        ...base,
+        key,
+      }),
+    })),
+    runs: 100,
+    fixedSeeds: [2491],
+  },
+  // Reading and deleting leave every stored value intact. Only x advances.
+  model: ({ key, x }) => ({
+    deleted: key === `absent`,
+    bytes: 1,
+    stored: x,
+    keys: [`x`],
+    value: x + 1,
+  }),
+  driver: ({ key, x }, observe) => {
+    try {
+      const row = { x, buffer: new ArrayBuffer(1), sealed: x }
+      const { proxy, getChanges } = createChangeProxy(row)
+      const bytes = proxy.buffer.byteLength
+      Object.seal(proxy)
+      const deleted = Reflect.deleteProperty(proxy, key)
+      proxy.x++
+      const patch = getChanges()
+      observe(`reach`, key)
+      observe(`report`, {
+        deleted,
+        bytes,
+        stored: row.x,
+        keys: Object.keys(patch),
+        value: patch.x,
+      })
+    } catch (error) {
+      observe(`report`, asProductionError(error))
+    }
+  },
+  check: (_, trace, expected) =>
+    differs(`report`, `scalar patch`, trace.at(-1)?.value, expected) ?? pass,
+  calibrations: [
+    {
+      name: `copy reported as a write`,
+      law: `scalar patch`,
+      history: { constructed: `sealed` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), keys: [`x`, `buffer`] },
+              }
+            : entry,
+        ),
+    },
+  ],
+})

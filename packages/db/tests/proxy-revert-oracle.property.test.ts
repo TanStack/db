@@ -1,3 +1,4 @@
+import fc from 'fast-check'
 import { describe, expect } from 'vitest'
 import { createChangeProxy } from '../src/proxy'
 import { oracleProperty, pass } from './oracle-property'
@@ -17,6 +18,7 @@ import {
   nestedRoundTripArb,
   partialRevertArb,
   prim,
+  primArb,
   realize,
   realizeRoot,
   resolve,
@@ -448,6 +450,51 @@ describe(`draft revert oracle`, () => {
     law: revertLaw,
     owns: [`src/proxy.ts`],
     histories: { arbitrary: historyArb, runs: 400, fixedSeeds: [FIXED_SEED] },
+    model: historyExpectation,
+    driver: historyDriver,
+    check: checkHistory,
+  })
+
+  // Restore either the stored reference or an equal object, then edit it.
+  // The revert must keep the following nested write off the stored row.
+  oracleProperty({
+    id: `proxy.replacement-revert`,
+    law: revertLaw,
+    owns: [`src/proxy.ts`],
+    histories: {
+      arbitrary: fc.record({
+        field: fc.constantFrom(...FIELDS),
+        value: primArb,
+        same: fc.boolean(),
+      }),
+      runs: 100,
+      fixedSeeds: [FIXED_SEED],
+      states: [`stored reference`, `fresh value`],
+      constructed: [true, false].map((same) => {
+        const name = same ? `stored reference` : `fresh value`
+        return {
+          name,
+          enters: [name],
+          build: (base: { field: Field; value: Primitive; same: boolean }) => ({
+            ...base,
+            same,
+          }),
+        }
+      }),
+    },
+    resolve: ({ field, value, same }): History => ({
+      original: { [field]: { k: `obj`, a: value } },
+      ops: [
+        { op: `set`, field, value: { k: `obj` } },
+        { op: `revert`, field, same },
+        { op: `nested`, field, key: `b`, value },
+      ],
+    }),
+    reached: ({ ops }) => [
+      ops[1]?.op === `revert` && ops[1].same
+        ? `stored reference`
+        : `fresh value`,
+    ],
     model: historyExpectation,
     driver: historyDriver,
     check: checkHistory,
