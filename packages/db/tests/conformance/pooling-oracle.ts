@@ -71,7 +71,9 @@
  * Limits: one source of up to five rows over three teams and three ages, and
  * one to six bindings; filters by `team`, `age` or both, with no other clause
  * and no select; a parameter change keeps its binding's equality fields, so a
- * partition that loses its last view never lingers at a checkpoint. Pool
+ * partition that loses its last view never lingers at a checkpoint. The
+ * publication log records no status, so an absent or empty turn before the
+ * last is accepted whether or not the binding is loading. Pool
  * internals (partition release timing, view materialization) stay with the
  * pooled live query oracle; disabled pooled queries, DbClient and Suspense
  * with their owners.
@@ -83,6 +85,7 @@ import { differs, oracleProperty, pass, violation } from '../oracle-property'
 import { rethrowOracleFailure } from '../oracle-assertion-adapter'
 import { ScenarioLifetime } from './scenario-lifetime'
 import { corruptAt } from './trace-edits'
+import { selectedRowKeys } from './result-laws'
 import type { Calibration, Observation, Verdict } from '../oracle-property'
 import type {
   ControllableHandle,
@@ -225,7 +228,8 @@ const rowId = (index: number) => `k${String(index).padStart(2, `0`)}`
 
 // Legality: a write or switch with no target is dropped here, never filtered
 // after generation. Row ids are fixed-width, so string order is key order. A
-// write that shares its turn settles anyway when no write follows it.
+// write that shares its turn settles anyway when no write follows it, and a
+// turn never holds more than two writes.
 function resolvePool(history: PoolHistory): PoolPlan {
   const initial = history.rows.map((row, index) => ({
     id: rowId(index),
@@ -269,9 +273,19 @@ function resolvePool(history: PoolHistory): PoolPlan {
     }
     shares.push(step.shareTurn)
   }
-  for (const [index, step] of steps.entries())
-    if (step.kind !== `switch` && shares[index])
-      step.settle = steps[index + 1]?.kind === `switch` || !steps[index + 1]
+  // A turn holds at most two writes: a write that joins the one before it
+  // ends the turn.
+  for (const [index, step] of steps.entries()) {
+    if (step.kind === `switch` || !shares[index]) continue
+    const previous = steps[index - 1]
+    const next = steps[index + 1]
+    step.settle =
+      (previous !== undefined &&
+        previous.kind !== `switch` &&
+        !previous.settle) ||
+      next === undefined ||
+      next.kind === `switch`
+  }
   return { history, initial, steps }
 }
 
@@ -328,7 +342,15 @@ const matches = (
 ) =>
   (fieldSet === `age` || row.team === at.team) &&
   (fieldSet === `team` || row.age === at.age)
-const rowValue = (row: PoolRow) => `${row.id}:${row.team}:${row.age}`
+// A row is compared by its selected fields with their types, keyed in sorted
+// order, so a wrong type or an extra public field differs.
+const canonical = (fields: Record<string, unknown>) =>
+  JSON.stringify(
+    Object.fromEntries(
+      Object.entries(fields).sort(([left], [right]) => (left < right ? -1 : 1)),
+    ),
+  )
+const rowValue = (row: PoolRow) => canonical({ ...row })
 const groupKey = (fieldSet: EqualityFields, at: EqualityValues) =>
   `${fieldSet}=${fieldSet === `age` ? `` : at.team}/${fieldSet === `team` ? `` : at.age}`
 const sharing = (binding: PoolBinding) =>
@@ -477,8 +499,11 @@ type ResultSeen = {
   entries: Array<string> | null
   status: string
 }
-/** One turn of a publication log: its rows, or `absent` for a non-array. */
-type TurnSeen = Array<string> | `absent`
+/**
+ * One turn of a publication log: its rows, `absent` for `undefined` or `null`
+ * (a loading turn), or `not an array` for any other value.
+ */
+type TurnSeen = Array<string> | `absent` | `not an array`
 type LogSeen = {
   binding: number
   rows: Array<TurnSeen>
@@ -490,10 +515,17 @@ type CheckpointSeen = {
   logs?: Array<LogSeen>
 }
 
-const isRow = (value: unknown): value is PoolRow =>
-  typeof value === `object` && value !== null && `id` in value
 const seenValue = (row: unknown) =>
-  isRow(row) ? `${row.id}:${row.team}:${row.age}` : `not a row: ${String(row)}`
+  typeof row === `object` && row !== null
+    ? canonical(
+        Object.fromEntries(
+          selectedRowKeys(row).map((key) => [
+            String(key),
+            (row as Record<PropertyKey, unknown>)[key],
+          ]),
+        ),
+      )
+    : `not a row: ${String(row)}`
 const seenEntry = ([key, row]: readonly [unknown, unknown]) =>
   `${String(key)}=${seenValue(row)}`
 const byKey = (
@@ -525,12 +557,22 @@ function logOf(
     rows: handle
       .publications()
       .slice(from)
-      .map((value) => (Array.isArray(value) ? value.map(seenValue) : `absent`)),
+      .map((value): TurnSeen =>
+        Array.isArray(value)
+          ? value.map(seenValue)
+          : value === undefined || value === null
+            ? `absent`
+            : `not an array`,
+      ),
     entries: handle
       .statePublications()
       .slice(from)
-      .map((entries) =>
-        Array.isArray(entries) ? entries.map(seenEntry) : `absent`,
+      .map((entries): TurnSeen =>
+        Array.isArray(entries)
+          ? entries.map(seenEntry)
+          : entries === null
+            ? `absent`
+            : `not an array`,
       ),
   }
 }
@@ -562,8 +604,22 @@ function poolDriver(driver: LiveQueryDriver) {
   ) => {
     const lifetime = new ScenarioLifetime()
     const handles: Array<LiveQueryHandle> = []
+    // Every binding unmounts even when another one's unmount throws; the
+    // failures are reported together after all of them ran.
     const unmountAll = () => {
-      for (const handle of handles.splice(0)) handle.unmount()
+      const failures: Array<unknown> = []
+      for (const handle of handles.splice(0))
+        try {
+          handle.unmount()
+        } catch (error) {
+          failures.push(error)
+        }
+      if (failures.length === 1) throw failures[0]
+      if (failures.length > 1)
+        throw new AggregateError(
+          failures,
+          `${failures.length} bindings failed to unmount`,
+        )
     }
     lifetime.defer(unmountAll)
     await lifetime.run(async () => {
@@ -754,8 +810,9 @@ function checkRows(
 }
 
 // A publication log is judged turn by turn: an absent value is a loading
-// turn, any other turn holds only owed rows, each once, and the last turn,
-// at the settled cut, holds exactly the owed rows.
+// turn, a value that is neither absent nor an array is malformed, any other
+// turn holds only owed rows, each once, and the last turn, at the settled
+// cut, holds exactly the owed rows.
 function judgeLog(
   checkpoint: string,
   law: string,
@@ -768,6 +825,12 @@ function judgeLog(
   const allowed = new Set(owed)
   for (const turn of turns) {
     if (turn === `absent`) continue
+    if (turn === `not an array`)
+      return violation(
+        checkpoint,
+        `the binding published ${surface} that is not an array`,
+        law,
+      )
     if (new Set(turn).size < turn.length)
       return violation(
         checkpoint,
@@ -788,7 +851,7 @@ function judgeLog(
   return differs(
     checkpoint,
     law,
-    last === `absent` ? last : [...last].sort(),
+    Array.isArray(last) ? [...last].sort() : last,
     [...owed].sort(),
     `the binding's last ${surface} are not its selected rows`,
   )
@@ -1096,7 +1159,7 @@ const editLastTurn = (
 ) => {
   const lastEdited = (turns: Array<TurnSeen>) =>
     turns.map((turn, index) =>
-      index === turns.length - 1 && turn !== `absent` ? edit(turn) : turn,
+      index === turns.length - 1 && Array.isArray(turn) ? edit(turn) : turn,
     )
   return (log: LogSeen): LogSeen =>
     surface === `rows`
@@ -1198,7 +1261,10 @@ const calibrationsFor: Record<
         `step 1`,
         editResult(2, (result) => ({
           ...result,
-          rows: [...(result.rows ?? []), `k01:b:1`],
+          rows: [
+            ...(result.rows ?? []),
+            rowValue({ id: `k01`, team: `b`, age: 1 }),
+          ],
         })),
       ),
     },
@@ -1210,7 +1276,10 @@ const calibrationsFor: Record<
         `step 2`,
         editResult(0, (result) => ({
           ...result,
-          entries: [`k00=k00:a:1`, ...(result.entries ?? [])],
+          entries: [
+            `k00=${rowValue({ id: `k00`, team: `a`, age: 1 })}`,
+            ...(result.entries ?? []),
+          ],
         })),
       ),
     },
@@ -1248,8 +1317,40 @@ const calibrationsFor: Record<
         `step 1`,
         editResult(0, (result) => ({
           ...result,
+          rows: (result.rows ?? []).map((row) => {
+            const fields = JSON.parse(row) as PoolRow
+            return fields.id === `k01`
+              ? canonical({ ...fields, team: `b` })
+              : row
+          }),
+        })),
+      ),
+    },
+    {
+      name: `a binding publishes a field with another type`,
+      law: `pooled rows`,
+      history: { constructed: PEERS },
+      corrupt: corruptAt(
+        `step 1`,
+        editResult(0, (result) => ({
+          ...result,
+          rows: (result.rows ?? []).map((row) => {
+            const fields = JSON.parse(row) as PoolRow
+            return canonical({ ...fields, age: String(fields.age) })
+          }),
+        })),
+      ),
+    },
+    {
+      name: `a binding publishes an extra field`,
+      law: `pooled rows`,
+      history: { constructed: PEERS },
+      corrupt: corruptAt(
+        `step 1`,
+        editResult(0, (result) => ({
+          ...result,
           rows: (result.rows ?? []).map((row) =>
-            row.startsWith(`k01:`) ? `k01:b:${row.split(`:`)[2]}` : row,
+            canonical({ ...(JSON.parse(row) as PoolRow), extra: true }),
           ),
         })),
       ),
@@ -1286,7 +1387,10 @@ const calibrationsFor: Record<
       history: { constructed: SWITCH },
       corrupt: corruptAt(
         `step 0`,
-        editLog((log) => ({ ...log, rows: [[`k00:a:1`], ...log.rows] })),
+        editLog((log) => ({
+          ...log,
+          rows: [[rowValue({ id: `k00`, team: `a`, age: 1 })], ...log.rows],
+        })),
       ),
     },
     {
@@ -1297,8 +1401,21 @@ const calibrationsFor: Record<
         `step 2`,
         editLog((log) => ({
           ...log,
-          entries: [...log.entries, [`k01=k01:b:1`]],
+          entries: [
+            ...log.entries,
+            [`k01=${rowValue({ id: `k01`, team: `b`, age: 1 })}`],
+          ],
         })),
+      ),
+    },
+    {
+      name: `the switching binding publishes a single row object for a turn`,
+      law: `group switch`,
+      history: { constructed: SWITCH },
+      difference: `not an array`,
+      corrupt: corruptAt(
+        `step 0`,
+        editLog((log) => ({ ...log, rows: [`not an array`, ...log.rows] })),
       ),
     },
     {
@@ -1373,7 +1490,10 @@ const calibrationsFor: Record<
       history: { constructed: SWITCH },
       corrupt: corruptAt(
         `mount`,
-        editLog((log) => ({ ...log, rows: [[`k01:b:1`], ...log.rows] })),
+        editLog((log) => ({
+          ...log,
+          rows: [[rowValue({ id: `k01`, team: `b`, age: 1 })], ...log.rows],
+        })),
       ),
     },
     thrownCalibration(`group switch`),
@@ -1411,7 +1531,7 @@ const laws: Record<
   },
 }
 
-const LIMITS = `One source of up to five rows over three teams and three ages, and one to six bindings; equality filters by team, age or both, without another clause or a select; a parameter change keeps its binding's equality fields; the options beside the pool are gcTime, an explicit undefined gcTime, queryKey and an explicit undefined autoIndex. Partition release timing and view materialization stay with the pooled live query oracle; disabled pooled queries, DbClient and Suspense stay with their owners.`
+const LIMITS = `One source of up to five rows over three teams and three ages, and one to six bindings; equality filters by team, age or both, without another clause or a select; a parameter change keeps its binding's equality fields; the options beside the pool are gcTime, an explicit undefined gcTime, queryKey and an explicit undefined autoIndex. The publication log records no status, so an absent or empty turn before the last is accepted whether or not the binding is loading. Partition release timing and view materialization stay with the pooled live query oracle; disabled pooled queries, DbClient and Suspense stay with their owners.`
 
 export function registerPoolingOracle(
   driver: LiveQueryDriver,
@@ -1564,8 +1684,18 @@ function boundaryDriver(driver: LiveQueryDriver) {
         rejected: error instanceof Error ? error.name : typeof error,
       })
     } finally {
-      handle?.unmount()
-      await source.collection.cleanup({ dependents: true })
+      // The handle and the source release independently, and a teardown
+      // failure is its own observation after the outcome.
+      try {
+        handle?.unmount()
+      } catch (error) {
+        observe(`teardown error`, String(error))
+      }
+      try {
+        await source.collection.cleanup({ dependents: true })
+      } catch (error) {
+        observe(`teardown error`, String(error))
+      }
     }
   }
 }
@@ -1651,13 +1781,30 @@ function registerPoolOptionBoundary(
         observed(trace, `outcome`),
         expected,
         `the hook did not reject a pool value that is not pooledLiveQueries with InvalidPoolOptionError`,
-      ) ?? pass,
+      ) ??
+      (observed(trace, `teardown error`) === undefined
+        ? pass
+        : violation(
+            `teardown error`,
+            `releasing the binding or its source failed: ${String(observed(trace, `teardown error`))}`,
+            law,
+          )),
     calibrations: [
       {
         name: `the hook falls back to an unpooled query`,
         law,
         history: { constructed: `a generated invalid pool on a config` },
         corrupt: corruptAt(`outcome`, () => ({ rejected: null })),
+      },
+      {
+        name: `the binding fails to unmount after its outcome`,
+        law,
+        history: { constructed: `a generated invalid pool on a config` },
+        difference: `releasing the binding`,
+        corrupt: (trace) => [
+          ...trace,
+          { checkpoint: `teardown error`, value: `Error: unmount failed` },
+        ],
       },
       {
         name: `the hook rejects with another error`,

@@ -8690,13 +8690,17 @@ and `resolveLiveQueryValue`, over the whole product of reader, nine pool
 values and three options (`live-query.pool-config.value` and
 `live-query.pool-config.sharing`). It owns `configPool` and
 `pooledLiveQueries`, so core's gap check kills their mutants: on
-`src/live-query-options.ts` and `src/query/pooled-live-query.ts` (seed 2541)
-every `configPool` mutant and the dropped `createPooledLiveQuery` are killed,
-and dropping `getPooledQueryIdentity` crashes production.
+`src/live-query-options.ts` and `src/query/pooled-live-query.ts` (seed 2541,
+provisional: six core oracle files failed their local baselines with "Digest
+already called", on an earlier `@tanstack/oracles` build) every `configPool`
+mutant and the dropped `createPooledLiveQuery` are killed, and dropping
+`getPooledQueryIdentity` crashes production.
 
 Limits: one source; equality filters only, without another clause or a
 select; a parameter change keeps its binding's equality fields, so no
-partition lingers at a checkpoint; the `gcTime` beside a pool is the
+partition lingers at a checkpoint; the publication log records no status,
+so an absent or empty turn before the last is accepted whether or not the
+binding is loading; the `gcTime` beside a pool is the
 adapters' 1 ms default, and when a replaced Collection retires belongs to the
 binding retention oracle. Two hostile mutants that #2232 recorded against the
 removed scenarios (a pooled view that serves the previous view's rows until

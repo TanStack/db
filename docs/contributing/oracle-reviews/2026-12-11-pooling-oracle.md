@@ -163,6 +163,28 @@ left its replaced Collection subscribed at the next checkpoint, which the
 binding retention law allows; the oracle now passes the adapters' 1 ms
 default, since only the key matters to the sharing rule.
 
+### CodeRabbit review of `7563d855e`
+
+CodeRabbit left eight findings, and each one held:
+
+- the log records no status, so the oracle cannot show that an absent turn
+  happens only while loading (now a stated limit);
+- the core gap result lacked its provisional label;
+- three writes could share one turn;
+- rows were compared as `id:team:age` strings, so another type or an extra
+  field passed (rows are now canonical JSON of their selected fields);
+- a non-array publication was skipped as absent (it now fails);
+- one throwing `unmount()` skipped the other bindings;
+- the boundary driver skipped source cleanup when `unmount()` threw (both now
+  release independently, and a teardown failure is its own observation);
+- Angular's driver dropped an explicit `gcTime: undefined`.
+
+The last one had a neighbor in every driver: each chose the callback form
+unless `pool` or `gcTime` had a value, so a reactive binding with
+`pool: undefined` or `gcTime: undefined` alone never passed its config. The
+drivers now take the config form whenever options are given. Four new
+calibrations cover the new checks.
+
 ## ORC requirement disposition
 
 | Requirement | Disposition |

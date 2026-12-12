@@ -113,7 +113,7 @@ function mountControllable<P>(
   const published = createPublicationLog()
   const hook = renderHook(
     ({ param }: { param: P }) =>
-      opts?.pool !== undefined || opts?.gcTime !== undefined
+      opts !== undefined && Object.keys(opts).length > 0
         ? // The config form derives identity from the query on each render.
           useLiveQuery({ ...opts, query: (q: any) => build(q, param) })
         : useLiveQuery((q: any) => build(q, param)),
