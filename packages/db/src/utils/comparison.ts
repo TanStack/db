@@ -26,12 +26,11 @@ export function isUnorderable(value: any): boolean {
  * See docs/guides/sorting.md for the comparison law and its scope.
  */
 export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
-  const { nulls } = opts
+  if (Number.isFinite(a) && Number.isFinite(b)) return a - b
 
   // Handle null/undefined
-  if (a == null && b == null) return 0
-  if (a == null) return nulls === `first` ? -1 : 1
-  if (b == null) return nulls === `first` ? 1 : -1
+  if (a == null) return b == null ? 0 : opts.nulls === `first` ? -1 : 1
+  if (b == null) return opts.nulls === `first` ? 1 : -1
 
   // Handle NaN / invalid Dates. Following PostgreSQL float semantics, they are
   // all equal and sort greater than every other non-null value. This keeps the
@@ -88,9 +87,7 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
   }
 
   // For primitive values, use direct comparison
-  if (a < b) return -1
-  if (a > b) return 1
-  return 0
+  return a < b ? -1 : a > b ? 1 : 0
 }
 
 /**

@@ -75,6 +75,8 @@ type CanonicalValue =
  * plus a structural, type-tagged encoding.
  */
 export function serializeValue(value: unknown): string {
+  if (Number.isFinite(value)) return String(value)
+  if (typeof value === `string`) return JSON.stringify(value)
   if (isJsonSafeStructuralValue(value, new Set())) {
     return JSON.stringify(toStableJsonValue(value))
   }

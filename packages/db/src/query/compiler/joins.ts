@@ -671,25 +671,19 @@ export function processSource(
 
 // JSON prints non-finite numbers as null, the missing-side marker. An object
 // never collides with a source key, which is a string or a number.
-function encodeNonFiniteKey(value: unknown): unknown {
+function encodeNonFiniteKey(_: string, value: unknown): unknown {
   return typeof value === `number` && !Number.isFinite(value)
     ? { number: String(value) }
     : value
 }
 
 // Raw compileQuery streams can carry nested keys, including values returned
-// by toJSON. Keep the recursive encoding there. Collection keys and absent
-// outer sides need only the two top-level conversions.
-function needsKeyReplacer(key: unknown): boolean {
-  return typeof key === 'object' || typeof key === 'function'
-}
-
+// by toJSON. Keep the recursive encoding there. Finite numeric and string
+// Collection key pairs avoid the JSON replacer (and JSON.stringify for numbers).
 function joinKeyPair(main: unknown, joined: unknown): string {
-  if (needsKeyReplacer(main) || needsKeyReplacer(joined))
-    return JSON.stringify([main, joined], (_, value: unknown) =>
-      encodeNonFiniteKey(value),
-    )
-  return JSON.stringify([encodeNonFiniteKey(main), encodeNonFiniteKey(joined)])
+  return Number.isFinite(main) && Number.isFinite(joined)
+    ? `[${main},${joined}]`
+    : JSON.stringify([main, joined], encodeNonFiniteKey)
 }
 
 function processJoinResults(

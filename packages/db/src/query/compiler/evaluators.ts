@@ -95,38 +95,41 @@ export function compileSingleRowExpression(
  */
 function compileRef(ref: PropRef): CompiledExpression {
   const explicitAlias = getPropRefSourceAlias(ref)
-  const [legacyNamespace, ...legacyPropertyPath] = ref.path
-  const namespace = explicitAlias ?? legacyNamespace
-  const propertyPath =
-    explicitAlias === undefined
-      ? legacyPropertyPath
-      : getPropRefPropertyPath(ref)
+  const namespace = explicitAlias ?? ref.path[0]
   if (!namespace) {
     throw new EmptyReferencePathError()
   }
+  const propertyPath =
+    explicitAlias === undefined
+      ? ref.path.slice(1)
+      : getPropRefPropertyPath(ref)
 
   const projectedBindingKey = ref.bindingId
     ? JSON.stringify([ref.bindingId, propertyPath])
     : undefined
-  const readFromRow: CompiledExpression = (namespacedRow) => {
-    const root = namespacedRow[namespace]
-    if (propertyPath.length === 0) return root
-    if (propertyPath.length === 1) return root?.[propertyPath[0]!]
-    return readPropertyPath(root, propertyPath)
-  }
+  const prop = propertyPath[0]
+  const readFromRow: CompiledExpression =
+    propertyPath.length === 0
+      ? (namespacedRow) => namespacedRow[namespace]
+      : propertyPath.length === 1
+        ? (namespacedRow) => namespacedRow[namespace]?.[prop!]
+        : (namespacedRow) =>
+            readPropertyPath(namespacedRow[namespace], propertyPath)
 
   if (namespace === `$selected` || !projectedBindingKey) {
     return readFromRow
   }
 
   return (namespacedRow) => {
-    const projected = getParentContextProjectedValue(
-      getNamespacedRouteMetadata(namespacedRow, namespace)?.parentContext,
-      projectedBindingKey,
-    )
-    return projected !== PARENT_PROJECTION_NOT_FOUND
-      ? projected
-      : readFromRow(namespacedRow)
+    const route = getNamespacedRouteMetadata(namespacedRow, namespace)
+    if (route !== undefined) {
+      const projected = getParentContextProjectedValue(
+        route.parentContext,
+        projectedBindingKey,
+      )
+      if (projected !== PARENT_PROJECTION_NOT_FOUND) return projected
+    }
+    return readFromRow(namespacedRow)
   }
 }
 
