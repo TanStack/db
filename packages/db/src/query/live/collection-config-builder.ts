@@ -1,6 +1,5 @@
-import { D2, output } from '@tanstack/db-ivm'
+import { D2, normalizeWindowCount, output } from '@tanstack/db-ivm'
 import { compileCollectionQuery } from '../compiler/index.js'
-import { validateLimit } from '../validate-limit.js'
 import {
   LoadSubsetOperationAbortedError,
   MissingAliasInputsError,
@@ -8,7 +7,11 @@ import {
   SetWindowReentrancyError,
   SetWindowRequiresOrderByError,
 } from '../../errors.js'
-import { withPublicationContext } from '../../scheduler.js'
+import {
+  getActivePublicationContext,
+  withPublicationContext,
+} from '../../scheduler.js'
+import { getActiveTransaction } from '../../transactions.js'
 import { createDeferred } from '../../deferred.js'
 import { deepEquals } from '../../utils.js'
 import { runAllCallbacks } from '../../utils/callbacks.js'
@@ -20,7 +23,7 @@ import { findProblems } from '../../collection/health-tree.js'
 import { isFailedStatus } from '../../live-query-primitives.js'
 import { reducePublicKeys } from './public-key-reduction.js'
 import { CollectionSubscriber } from './collection-subscriber.js'
-import { getCollectionBuilder } from './collection-registry.js'
+import { getBuilderFromConfig } from './collection-registry.js'
 import { LIVE_QUERY_INTERNAL } from './internal.js'
 import { scheduleQueryGraphRun } from './graph-scheduler.js'
 import { hasPendingJoinedWork as hasPendingJoinedSourceWork } from './on-demand-runtime.js'
@@ -66,6 +69,25 @@ import type {
 } from './types.js'
 import type { AllCollectionEvents } from '../../collection/events.js'
 
+/** Preserve findOne's structural errors without duplicating numeric policy. */
+function requireFixedWindowCount(
+  value: number | null | undefined,
+  expected: number,
+  nullValue: number,
+  Rejection: new () => Error,
+): void {
+  try {
+    if (
+      value === undefined ||
+      (normalizeWindowCount(value) ?? nullValue) === expected
+    )
+      return
+  } catch {
+    // Numeric rejection uses the query-shape error below.
+  }
+  throw new Rejection()
+}
+
 export type LiveQueryCollectionUtils = UtilsRecord & {
   /** Most recent subset-load failure observed by this live query. */
   readonly lastSubsetError: unknown | undefined
@@ -76,13 +98,15 @@ export type LiveQueryCollectionUtils = UtilsRecord & {
    * and an unordered one is a fixed one-row result that accepts only its
    * compiled limit at offset 0.
    *
-   * Existing query-shape and reentrancy guards run before limit validation.
+   * Omitted fields inherit the requested window. SQL NULL resets offset to zero
+   * or limit to unlimited. Numeric values use PostgreSQL bigint conversion.
+   * Existing query-shape and reentrancy guards retain their error precedence.
    *
    * @throws `SetWindowRequiresOrderByError` if the query is neither windowed
    * nor a `findOne`, or an unordered `findOne` would move its offset.
    * @throws `SetWindowFindOneLimitError` if a `findOne` would change its limit.
    * @throws `SetWindowReentrancyError` during synchronous graph or source work.
-   * @throws RangeError if the supplied limit is negative and those guards pass.
+   * @throws RangeError if numeric conversion rejects either bound and the structural guards pass.
    * @returns `true` if no subset loading was triggered, or `Promise<void>` that resolves when the subset has been loaded
    */
   setWindow: (options: WindowOptions) => true | Promise<void>
@@ -92,7 +116,6 @@ export type LiveQueryCollectionUtils = UtilsRecord & {
    * @returns The current window settings, or `undefined` if the query is not windowed
    */
   getWindow: () => { offset: number; limit: number } | undefined
-  [LIVE_QUERY_INTERNAL]: LiveQueryInternalUtils
 }
 
 // Global counter for auto-generated collection IDs
@@ -101,6 +124,21 @@ let liveQueryCollectionCounter = 0
 type SyncMethods<TResult extends object> = Parameters<
   SyncConfig<TResult>[`sync`]
 >[0]
+
+// One compiled base pipeline. Cells stay independently optional while
+// compiling; cleanup empties this same array instead of replacing it.
+type BasePipelineCache = Partial<CompiledBasePipeline>
+
+/** After maybeCompileBasePipeline, the graph, inputs and pipeline exist. */
+type CompiledBasePipeline = [
+  graph: D2,
+  inputs: Record<string, RootStreamBuilder<unknown>>,
+  pipeline: ResultStream,
+  sourceWhereClauses?: Map<string, BasicExpression<boolean>>,
+  resolve?: ValueResolver,
+  facades?: ReturnType<typeof materializeCompilation>[`facades`],
+  includesRuntime?: IncludesRuntime,
+]
 
 export class CollectionConfigBuilder<
   TContext extends Context,
@@ -204,11 +242,12 @@ export class CollectionConfigBuilder<
   }
 
   private windowFn: ((options: WindowOptions) => void) | undefined
-  private readonly initialWindow: WindowOptions | undefined
-  private currentWindow: WindowOptions | undefined
-  private settledWindow: WindowOptions | undefined
+  private readonly initialWindow:
+    { offset: number; limit: number | null } | undefined
+  private currentWindow: { offset: number; limit: number | null } | undefined
+  private settledWindow: { offset: number; limit: number | null } | undefined
   private activeWindowOperation:
-    { generation: number; failed: boolean; error?: unknown } | undefined
+    { generation: number; error?: Error } | undefined
 
   private maybeRunGraphFn: (() => void) | undefined
   private loadMoreFn: (() => void) | undefined
@@ -216,15 +255,12 @@ export class CollectionConfigBuilder<
     CollectionConfigBuilder<any, any>
   >()
 
-  private graphCache: D2 | undefined
-  private inputsCache: Record<string, RootStreamBuilder<unknown>> | undefined
-  private pipelineCache: ResultStream | undefined
-  public sourceWhereClausesCache:
-    Map<string, BasicExpression<boolean>> | undefined
-  private valueResolverCache: ValueResolver | undefined
-  private includesRuntimeCache: IncludesRuntime | undefined
-  private bucketFacadesCache:
-    ReturnType<typeof materializeCompilation>[`facades`] | undefined
+  private basePipeline: BasePipelineCache = []
+
+  get sourceWhereClausesCache():
+    Map<string, BasicExpression<boolean>> | undefined {
+    return this.basePipeline[3]
+  }
   private readonly includeSourceIds = new Set<string>()
 
   // Map of opaque source ID to subscription
@@ -269,13 +305,14 @@ export class CollectionConfigBuilder<
       query: config.query,
       requireObjectResult: true,
     })
+    // Authored BaseQueryBuilder instances can carry raw IR counts. Reporting
+    // and later partial moves use the same converted window as compilation.
+    const limit = normalizeWindowCount(this.query.limit) ?? null
     this.initialWindow =
       this.query.orderBy?.length || this.query.singleResult
         ? {
-            offset: this.query.offset ?? 0,
-            limit: this.query.singleResult
-              ? Math.min(this.query.limit ?? 1, 1)
-              : (this.query.limit ?? Infinity),
+            offset: normalizeWindowCount(this.query.offset) ?? 0,
+            limit: this.query.singleResult ? Math.min(limit ?? 1, 1) : limit,
           }
         : undefined
     this.settledWindow = this.initialWindow
@@ -365,12 +402,6 @@ export class CollectionConfigBuilder<
         },
         setWindow: this.setWindow.bind(this),
         getWindow: this.getWindow.bind(this),
-        [LIVE_QUERY_INTERNAL]: {
-          getBuilder: () => this,
-          hasCustomGetKey: !!this.config.getKey,
-          hasJoins: this.hasJoins(this.query),
-          hasDistinct: !!this.query.distinct,
-        },
       },
     }
   }
@@ -382,13 +413,19 @@ export class CollectionConfigBuilder<
     }
     // A findOne keeps its compiled limit, and only an ordered one moves.
     if (this.query.singleResult) {
-      if (!this.query.orderBy?.length && (options.offset ?? 0) !== 0)
-        throw new SetWindowRequiresOrderByError()
-      if (
-        (options.limit ?? this.initialWindow!.limit) !==
-        this.initialWindow!.limit
+      if (!this.query.orderBy?.length)
+        requireFixedWindowCount(
+          options.offset,
+          0,
+          0,
+          SetWindowRequiresOrderByError,
+        )
+      requireFixedWindowCount(
+        options.limit,
+        this.initialWindow!.limit!,
+        Infinity,
+        SetWindowFindOneLimitError,
       )
-        throw new SetWindowFindOneLimitError()
     }
     if (
       this.activeWindowOperation ||
@@ -400,68 +437,86 @@ export class CollectionConfigBuilder<
       throw new SetWindowReentrancyError()
     }
 
-    validateLimit(options.limit)
-
     // Keep caller-owned objects out of the long-lived query state. A caller may
     // reuse and mutate its options object after this operation settles.
-    const baseWindow =
-      this.currentWindow ?? this.settledWindow ?? this.initialWindow
-    const requestedWindow: WindowOptions = {
-      offset: options.offset ?? baseWindow?.offset,
-      limit: options.limit ?? baseWindow?.limit,
+    // An admitted window belongs to this query. Its settled baseline is
+    // initialized with the compiled window and restored across cleanup.
+    const baseWindow = this.currentWindow ?? this.settledWindow!
+    const { offset = baseWindow.offset, limit = baseWindow.limit } = options
+    const requestedWindow = {
+      offset: normalizeWindowCount(offset) ?? 0,
+      limit: normalizeWindowCount(limit) ?? null,
     }
     const request = ++this.windowRequestGeneration
     const sourceRecovery = this.pendingSourceRecovery()
-    if (sourceRecovery) {
+    if (
+      sourceRecovery ||
+      (this.currentSyncState &&
+        (getActivePublicationContext() !== undefined ||
+          getActiveTransaction() !== undefined))
+    ) {
+      const syncRunGeneration = this.syncRunGeneration
       const syncRuns = this.syncRuns()
+      // Retain accepted bounds so another partial call inherits this request.
+      // getWindow still reports the last settled window.
+      this.currentWindow = requestedWindow
       const resume = async (): Promise<void> => {
-        // Wait for every replay that holds publication, including one a
-        // newer truncate starts meanwhile. A replay that a newer truncate or
-        // a retired demand discards rejects its completion with an
-        // AbortError, but it did not fail. Cleanup and a reload end the sync
-        // run the move waits in, and the move rejects with that error.
-        for (
-          let recovery: Promise<void> | undefined = sourceRecovery;
-          recovery;
-          recovery = this.pendingSourceRecovery()
-        ) {
-          try {
-            await recovery
-          } catch (error) {
-            if (
-              !(error instanceof LoadSubsetOperationAbortedError) ||
-              syncRuns !== this.syncRuns()
-            )
-              throw error
+        try {
+          // Awaiting an absent replay lets the enclosing synchronous publication
+          // or transaction drain before the operation tracks its graph work.
+          let recovery = sourceRecovery
+          do {
+            try {
+              await recovery
+            } catch (error) {
+              // A discarded replay did not fail. Keep the original source-run
+              // identity across replacement replays when judging its AbortError.
+              if (
+                !(error instanceof LoadSubsetOperationAbortedError) ||
+                syncRuns !== this.syncRuns()
+              )
+                throw error
+            }
+            if (syncRunGeneration !== this.syncRunGeneration)
+              throw new LoadSubsetOperationAbortedError()
+            recovery = this.pendingSourceRecovery()
+          } while (recovery)
+          // A newer call wins, even if this deferred one resumes after it.
+          if (request !== this.windowRequestGeneration) {
+            await this.latestWindowRequest
+            return
           }
+          const settlement = this.setWindow(requestedWindow)
+          // Older operations follow this entire deferred request, including
+          // the ordinary operation that now applies it.
+          this.latestWindowRequest = deferred
+          await settlement
+        } catch (error) {
+          if (
+            syncRunGeneration === this.syncRunGeneration &&
+            request === this.windowRequestGeneration
+          )
+            this.currentWindow = this.settledWindow
+          throw error
         }
-        // A newer call wins, even if this deferred one resumes after it.
-        if (request !== this.windowRequestGeneration) {
-          await this.latestWindowRequest
-          return
-        }
-        // A failed replay rejects the call. Otherwise it applies the window.
-        const settlement = this.setWindow(requestedWindow)
-        // The resumed call settles on behalf of this one.
-        this.latestWindowRequest = deferred
-        if (settlement !== true) await settlement
       }
       const deferred = resume()
       return (this.latestWindowRequest = deferred)
     }
     if (this.hasFailedSourceRecovery()) {
-      return (this.latestWindowRequest = Promise.reject(
-        this.lastSubsetError ??
-          new Error(
-            devBuild() && process.env.NODE_ENV !== `production`
-              ? `Source recovery failed`
-              : codedMessage(147),
-          ),
-      ))
+      this.currentWindow = this.settledWindow
+      // A failed replacement reaches the builder only through
+      // recordSubsetError, which lastSubsetError keeps for this sync run. A
+      // sync restart discards its subscriptions and clears that error.
+      return (this.latestWindowRequest = Promise.reject(this.lastSubsetError!))
     }
     const windowOperationGeneration = ++this.windowOperationGeneration
     const loadOperation =
       this.liveQueryCollection?._sync.beginLoadSubsetOperation()
+    // Earlier ordered work can still withhold this window's publication.
+    for (const pending of this.pendingOrderedLoads) {
+      this.trackSubsetLoadOperationPromise(pending)
+    }
     for (const info of Object.values(this.optimizableOrderByCollections)) {
       for (const sourceId of info.joinedFilterSourceIds ?? []) {
         for (const plan of this.lazySourcesCallbacks[sourceId]?.plans ?? []) {
@@ -474,12 +529,11 @@ export class CollectionConfigBuilder<
     }
     const operation: {
       generation: number
-      failed: boolean
-      error?: unknown
-    } = { generation: windowOperationGeneration, failed: false }
+      error?: Error
+    } = { generation: windowOperationGeneration }
     this.activeWindowOperation = operation
     this.windowFailed = false
-    if (this.pendingOrderedLoads.size === 0) this.orderedLoadFailed = false
+    this.orderedLoadFailed = false
     try {
       // The window and all source work it causes form one synchronous
       // publication. This makes operation tracking see requests scheduled by
@@ -489,13 +543,16 @@ export class CollectionConfigBuilder<
         windowFn(requestedWindow)
         this.maybeRunGraphFn?.()
       })
-      if (operation.failed) throw operation.error
+      if (operation.error) throw operation.error
     } catch (error) {
       if (windowOperationGeneration === this.windowOperationGeneration) {
         this.windowFailed = true
         this.currentWindow = this.settledWindow
+        // Older windows follow this verdict even though this call throws.
+        this.latestWindowRequest = Promise.reject(error)
+        void this.latestWindowRequest.catch(() => undefined)
       }
-      loadOperation?.cancel()
+      loadOperation!.cancel()
       throw error
     } finally {
       this.activeWindowOperation = undefined
@@ -519,7 +576,8 @@ export class CollectionConfigBuilder<
       (error) => {
         if (windowOperationGeneration === this.windowOperationGeneration) {
           this.windowFailed = true
-          this.currentWindow = this.settledWindow
+          if (request === this.windowRequestGeneration)
+            this.currentWindow = this.settledWindow
         }
         throw error
       },
@@ -529,14 +587,10 @@ export class CollectionConfigBuilder<
   getWindow(): { offset: number; limit: number } | undefined {
     // A windowed query or an ordered findOne returns its window. An unordered
     // findOne returns its fixed result: offset 0 and its compiled limit.
-    const window = this.settledWindow ?? this.initialWindow
-    if (!this.windowFn || !window) {
-      return undefined
-    }
-    return {
-      offset: window.offset ?? 0,
-      limit: window.limit ?? 0,
-    }
+    // The compiler registers a top-K window exactly when the query has a
+    // settled window: an order or a findOne. An unbounded limit is Infinity.
+    const window = this.settledWindow
+    return window && { ...window, limit: window.limit ?? Infinity }
   }
 
   isLazySource(sourceId: string): boolean {
@@ -636,7 +690,6 @@ export class CollectionConfigBuilder<
     const normalized = normalizeError(error)
     this.lastSubsetError = normalized
     if (this.activeWindowOperation) {
-      this.activeWindowOperation.failed = true
       this.activeWindowOperation.error = normalized
       // A synchronous adapter failure can arrive before it returns a promise
       // for the ordered-load tracker. Keep any private graph changes hidden.
@@ -936,6 +989,11 @@ export class CollectionConfigBuilder<
    */
   scheduleGraphRun(options?: { contextId?: SchedulerContextId }) {
     if (!this.currentSyncConfig || !this.currentSyncState) {
+      // A dependent schedules this graph before its own (with options). A
+      // dependency with no sync run has no graph to run: its sync start is
+      // still deferred, and it schedules its own runs when it starts, or it
+      // was cleaned up, and its next sync run starts with a fresh graph.
+      if (options) return
       throw new Error(
         devBuild() && process.env.NODE_ENV !== `production`
           ? `scheduleGraphRun called without active sync run. This should not happen.`
@@ -960,10 +1018,21 @@ export class CollectionConfigBuilder<
     )
   }
 
-  private getSyncConfig(): SyncConfig<TResult> {
+  // The sync config carries the builder: a caller that spreads the options and
+  // replaces their utils still keeps `sync`, and an object spread of `sync`
+  // copies this enumerable symbol.
+  private getSyncConfig(): SyncConfig<TResult> & {
+    [LIVE_QUERY_INTERNAL]: LiveQueryInternalUtils
+  } {
     return {
       rowUpdateMode: `full`,
       sync: this.syncFn.bind(this),
+      [LIVE_QUERY_INTERNAL]: {
+        getBuilder: () => this,
+        hasCustomGetKey: !!this.config.getKey,
+        hasJoins: this.hasJoins(this.query),
+        hasDistinct: !!this.query.distinct,
+      },
     }
   }
 
@@ -1068,13 +1137,7 @@ export class CollectionConfigBuilder<
 
     // Reset caches so a fresh graph/pipeline is compiled on next start
     // This avoids reusing a finalized D2 graph across GC restarts
-    this.graphCache = undefined
-    this.inputsCache = undefined
-    this.pipelineCache = undefined
-    this.sourceWhereClausesCache = undefined
-    this.valueResolverCache = undefined
-    this.bucketFacadesCache = undefined
-    this.includesRuntimeCache = undefined
+    this.basePipeline.length = 0
 
     // Reset lazy source alias state
     this.lazySources.clear()
@@ -1099,16 +1162,16 @@ export class CollectionConfigBuilder<
    * Compiles the query pipeline with all declared aliases.
    */
   private compileBasePipeline() {
-    this.graphCache = new D2()
+    this.basePipeline[0] = new D2()
     const inputs = createSourceRecord<RootStreamBuilder<unknown>>()
     for (const source of this.collectionSources) {
-      inputs[source.sourceId] = this.graphCache.newInput<any>()
+      inputs[source.sourceId] = this.basePipeline[0].newInput<any>()
     }
-    this.inputsCache = inputs
+    this.basePipeline[1] = inputs
 
     const compilation = compileCollectionQuery(
       this.query,
-      this.inputsCache as Record<string, KeyedStream>,
+      this.basePipeline[1] as Record<string, KeyedStream>,
       this.collections,
       this.subscriptions,
       this.lazySourcesCallbacks,
@@ -1134,30 +1197,30 @@ export class CollectionConfigBuilder<
       : getKey && this.hasJoins(this.query)
         ? reducePublicKeys(compilation, getKey)
         : { pipeline: compilation.pipeline, facades: undefined }
-    this.pipelineCache = materialized.pipeline
-    this.sourceWhereClausesCache = compilation.sourceWhereClauses
-    this.valueResolverCache =
+    this.basePipeline[2] = materialized.pipeline
+    this.basePipeline[3] = compilation.sourceWhereClauses
+    this.basePipeline[4] =
       `resolve` in materialized ? materialized.resolve : undefined
-    this.bucketFacadesCache = materialized.facades
-    this.includesRuntimeCache = includesRuntime
+    this.basePipeline[5] = materialized.facades
+    this.basePipeline[6] = includesRuntime
 
     const missingSources = this.collectionSources
       .map((source) => source.sourceId)
-      .filter((sourceId) => !Object.hasOwn(this.inputsCache!, sourceId))
+      .filter((sourceId) => !Object.hasOwn(this.basePipeline[1]!, sourceId))
     if (missingSources.length > 0) {
       throw new MissingAliasInputsError(missingSources)
     }
   }
 
   private maybeCompileBasePipeline() {
-    if (!this.graphCache || !this.inputsCache || !this.pipelineCache) {
+    if (
+      !this.basePipeline[0] ||
+      !this.basePipeline[1] ||
+      !this.basePipeline[2]
+    ) {
       this.compileBasePipeline()
     }
-    return {
-      graph: this.graphCache!,
-      inputs: this.inputsCache!,
-      pipeline: this.pipelineCache!,
-    }
+    return this.basePipeline
   }
 
   private extendPipelineWithChangeProcessing(
@@ -1165,7 +1228,15 @@ export class CollectionConfigBuilder<
     syncState: SyncState,
   ): FullSyncState {
     const { begin, commit } = config
-    const { graph, inputs, pipeline } = this.maybeCompileBasePipeline()
+    const [
+      graph,
+      inputs,
+      pipeline,
+      ,
+      resolve,
+      facadeCompilations,
+      includesRuntime,
+    ] = this.maybeCompileBasePipeline() as CompiledBasePipeline
 
     // Accumulator for changes across all output callbacks within a single graph run.
     // This allows us to batch all changes from intermediate join states into a single
@@ -1188,8 +1259,6 @@ export class CollectionConfigBuilder<
     // facade state. With includes, the adapter also strips private route
     // state at publication, even when every include is inline. A joined
     // query with a custom key is materialized for key reduction only.
-    const facadeCompilations = this.bucketFacadesCache
-    const includesRuntime = this.includesRuntimeCache
     const bucketFacades =
       facadeCompilations && includesRuntime
         ? includesRuntime.createBucketFacades(
@@ -1198,7 +1267,7 @@ export class CollectionConfigBuilder<
             (count) => {
               syncState.messagesCount += count
             },
-            this.valueResolverCache!,
+            resolve!,
           )
         : undefined
     if (bucketFacades) {
@@ -1552,7 +1621,7 @@ export class CollectionConfigBuilder<
       const { sourceId, alias, collection } = source
       const collectionId = collection.id
 
-      const dependencyBuilder = getCollectionBuilder(collection)
+      const dependencyBuilder = getBuilderFromConfig(collection.config)
       if (dependencyBuilder && dependencyBuilder !== this) {
         this.builderDependencies.add(dependencyBuilder)
       }

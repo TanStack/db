@@ -62,7 +62,8 @@ describe(`Operators`, () => {
       const input = graph.newInput<[number, { value: string }]>()
       const messages: Array<Array<unknown>> = []
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | undefined
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | undefined
 
       input.pipe(
         topKWithFractionalIndex((a, b) => a.value.localeCompare(b.value), {
@@ -101,7 +102,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | undefined
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | undefined
 
       input.pipe(
         topKWithFractionalIndex((a, b) => a.value.localeCompare(b.value), {
@@ -173,7 +175,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | undefined
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | undefined
 
       input.pipe(
         topKWithFractionalIndex((a, b) => a.value.localeCompare(b.value), {
@@ -245,7 +248,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       input.pipe(
         topKWithFractionalIndex((a, b) => a.value.localeCompare(b.value), {
@@ -329,7 +333,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       input.pipe(
         topKWithFractionalIndex((a, b) => a.value.localeCompare(b.value), {
@@ -399,7 +404,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       input.pipe(
         topKWithFractionalIndex((a, b) => a.value.localeCompare(b.value), {
@@ -457,8 +463,8 @@ describe(`Operators`, () => {
       )
       expect(moveSortedValues2).toEqual([]) // No elements available at offset 5
 
-      // Move to a negative offset and limit (should show no elements)
-      windowFn!({ offset: -5, limit: 2 })
+      // A rejected negative offset keeps the prior empty window.
+      expect(() => windowFn!({ offset: -5, limit: 2 })).toThrow(RangeError)
       graph.run()
 
       const moveResult3 = tracker.getResult(compareFractionalIndex)
@@ -488,7 +494,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       // Start with no limit (infinite limit)
       input.pipe(
@@ -553,7 +560,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       // Start with no limit (infinite limit)
       input.pipe(
@@ -611,7 +619,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       // Start with no limit (infinite limit) and offset 3
       input.pipe(
@@ -674,7 +683,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       // Start with no limit (infinite limit) and offset 2
       input.pipe(
@@ -737,7 +747,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       // Start with no limit (infinite limit) and offset 0
       input.pipe(
@@ -800,7 +811,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       // Start with no limit (infinite limit) and offset 3
       input.pipe(
@@ -863,7 +875,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       // Start with finite limit of 2 and offset 2
       input.pipe(
@@ -904,7 +917,7 @@ describe(`Operators`, () => {
       expect(initialSortedValues).toEqual([`c`, `d`])
 
       // Move to infinite limit, keeping offset 2 (should show c, d, e, f)
-      windowFn!({ offset: 2, limit: Infinity })
+      windowFn!({ offset: 2, limit: null })
       graph.run()
 
       const moveResult = tracker.getResult(compareFractionalIndex)
@@ -927,7 +940,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       // Start with finite limit of 2 and offset 1
       input.pipe(
@@ -968,7 +982,7 @@ describe(`Operators`, () => {
       expect(initialSortedValues).toEqual([`b`, `c`])
 
       // Move to infinite limit, moving offset forward to 3 (should show d, e, f)
-      windowFn!({ offset: 3, limit: Infinity })
+      windowFn!({ offset: 3, limit: null })
       graph.run()
 
       const moveResult = tracker.getResult(compareFractionalIndex)
@@ -991,7 +1005,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       // Start with finite limit of 2 and offset 3
       input.pipe(
@@ -1032,7 +1047,7 @@ describe(`Operators`, () => {
       expect(initialSortedValues).toEqual([`d`, `e`])
 
       // Move to infinite limit, moving offset backward to 1 (should show b, c, d, e, f)
-      windowFn!({ offset: 1, limit: Infinity })
+      windowFn!({ offset: 1, limit: null })
       graph.run()
 
       const moveResult = tracker.getResult(compareFractionalIndex)

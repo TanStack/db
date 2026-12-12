@@ -247,6 +247,8 @@ function registerIncrementalization<T>(
         authority: `The existing DBSP accumulation/difference law and direct evaluators documented above.`,
         limits: `The original bounded JSON relation, delivery and operator domains; message order and client publication remain outside this owner.`,
       },
+      // Count source-site work independently of elapsed time or builtin cost.
+      work: { ratio: 1 },
       owns: [
         `src/operators/map.ts#map`,
         `src/operators/filter.ts#filter`,

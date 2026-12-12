@@ -1,5 +1,20 @@
 # @tanstack/svelte-db
 
+## 1.0.0-rc.1.8
+
+### Patch Changes
+
+- Improve `useLiveQuery` performance for full-result reads by avoiding deep Svelte ([#2514](https://github.com/TanStack/db/pull/2514))
+  reactive storage for its replaced result array. Results continue to update
+  reactive consumers after Collection writes.
+
+  Treat query result rows as read-only. Direct edits to `query.data` fields can now
+  modify borrowed Collection values without a transaction or notification. Keep
+  form drafts in component state and save changes through `collection.update`.
+
+- Updated dependencies [[`191f411`](https://github.com/TanStack/db/commit/191f411cd194150fccaf32779989a2281fd02fe6)]:
+  - @tanstack/db@1.0.0-rc.1.8
+
 ## 1.0.0-rc.1.7
 
 ### Patch Changes

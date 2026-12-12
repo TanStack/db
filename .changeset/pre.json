@@ -47,6 +47,7 @@
   },
   "changesets": [
     "add-supabase-db-collection",
+    "batch-ordered-windows",
     "bright-cups-infer",
     "browser-sqlite-separate-wasm",
     "cleanup-discarded-rows-stay-cleared",
@@ -111,6 +112,7 @@
     "sqlite-connection-closed-error",
     "svelte-db-provider-declarations",
     "svelte-db-query-identity",
+    "svelte-db-raw-live-query-rows",
     "sync-metadata-session-reads",
     "sync-negative-zero-change",
     "tidy-opfs-close",

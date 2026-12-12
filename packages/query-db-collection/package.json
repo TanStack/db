@@ -22,7 +22,7 @@
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest run",
-    "test:oracles": "vitest run --coverage.enabled=false tests/includes-work-counter-oracle.test.ts tests/ownership-lifecycle.oracle.test.ts tests/ownership-settlement.oracle.test.ts tests/ownership-bottom.oracle.test.ts tests/ownership-upper.oracle.test.ts tests/ownership-confirmation.oracle.test.ts tests/ownership-models.test.ts tests/upper-model-checks.test.ts tests/persisted-direct-write-window.oracle.test.ts tests/persisted-precedence-oracle.test.ts tests/retained-scoped-hydration-oracle.test.ts tests/ssr-dehydration-oracle.test.ts tests/cursor-pagination.oracle.test.ts tests/cursor-pagination.cache-oracle.test.ts tests/cursor-pagination.publication-oracle.test.ts tests/cursor-pagination.boundary-oracle.test.ts tests/cursor-pagination-oracle.integration.test.ts tests/persisted-startup-conformance-oracle.test.ts tests/offline-executor-refresh-oracle.test.ts tests/persisted-direct-ownership-oracle.test.ts tests/immediate-eager-materialization-oracle.test.ts tests/query-receiving-fidelity.test.ts tests/persisted-rejected-write-cutoff-oracle.test.ts tests/scope-omission-reacquisition-oracle.test.ts tests/eager-reload-conformance-oracle.property.test.ts tests/failing-queries-oracle.test.ts",
+    "test:oracles": "vitest run --coverage.enabled=false tests/refetch-ordered-prefix-oracle.test.ts tests/includes-work-counter-oracle.test.ts tests/ownership-lifecycle.oracle.test.ts tests/ownership-settlement.oracle.test.ts tests/ownership-bottom.oracle.test.ts tests/ownership-upper.oracle.test.ts tests/ownership-confirmation.oracle.test.ts tests/ownership-models.test.ts tests/upper-model-checks.test.ts tests/persisted-direct-write-window.oracle.test.ts tests/persisted-precedence-oracle.test.ts tests/retained-scoped-hydration-oracle.test.ts tests/ssr-dehydration-oracle.test.ts tests/cursor-pagination.oracle.test.ts tests/cursor-pagination.cache-oracle.test.ts tests/cursor-pagination.publication-oracle.test.ts tests/cursor-pagination.boundary-oracle.test.ts tests/cursor-pagination-oracle.integration.test.ts tests/persisted-startup-conformance-oracle.test.ts tests/offline-executor-refresh-oracle.test.ts tests/persisted-direct-ownership-oracle.test.ts tests/immediate-eager-materialization-oracle.test.ts tests/query-receiving-fidelity.test.ts tests/persisted-rejected-write-cutoff-oracle.test.ts tests/scope-omission-reacquisition-oracle.test.ts tests/eager-reload-conformance-oracle.property.test.ts tests/failing-queries-oracle.test.ts",
     "test:e2e": "vitest run --config vitest.e2e.config.ts"
   },
   "type": "module",
@@ -63,8 +63,8 @@
   "devDependencies": {
     "@tanstack/node-db-sqlite-persistence": "workspace:*",
     "@tanstack/offline-transactions": "workspace:*",
-    "@tanstack/query-core": "^5.107.1",
-    "@vitest/coverage-istanbul": "^5.1.0",
-    "seroval": "1.6.11"
+    "@tanstack/query-core": "^5.108.7",
+    "@vitest/coverage-istanbul": "^5.1.2",
+    "seroval": "1.9.1"
   }
 }

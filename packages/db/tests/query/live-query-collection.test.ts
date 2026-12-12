@@ -3851,37 +3851,30 @@ describe(`createLiveQueryCollection`, () => {
       expect(initialResults.map((r) => r.name)).toEqual([`Alice`, `Bob`])
 
       // Move to offset 2, limit 2 (should show only Charlie, since we only have 3 total users)
-      activeUsers.utils.setWindow({ offset: 2, limit: 2 })
-
-      // Wait for the move to take effect
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await activeUsers.utils.setWindow({ offset: 2, limit: 2 })
 
       const moveResults1 = activeUsers.toArray
       expect(moveResults1.map((r) => r.name)).toEqual([`Charlie`]) // Only 1 user available at offset 2
 
       // Move to offset 5, limit 2 (should show no users, beyond available data)
-      activeUsers.utils.setWindow({ offset: 5, limit: 2 })
-
-      // Wait for the move to take effect
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await activeUsers.utils.setWindow({ offset: 5, limit: 2 })
 
       const moveResults2 = activeUsers.toArray
       expect(moveResults2).toEqual([]) // No users available at offset 5
 
-      // Move to a negative offset and limit (should show no users)
-      activeUsers.utils.setWindow({ offset: -5, limit: 2 })
-
-      // Wait for the move to take effect
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      // PostgreSQL count admission rejects a negative rounded OFFSET before
+      // changing the already settled out-of-range window (ARCHITECTURE.md,
+      // Atomic window publication).
+      expect(() =>
+        activeUsers.utils.setWindow({ offset: -5, limit: 2 }),
+      ).toThrow(RangeError)
+      expect(activeUsers.utils.getWindow()).toEqual({ offset: 5, limit: 2 })
 
       const moveResults3 = activeUsers.toArray
       expect(moveResults3).toEqual([])
 
       // Move back to a valid window
-      activeUsers.utils.setWindow({ offset: 0, limit: 2 })
-
-      // Wait for the move to take effect
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await activeUsers.utils.setWindow({ offset: 0, limit: 2 })
 
       const moveResults4 = activeUsers.toArray
       expect(moveResults4.map((r) => r.name)).toEqual([`Alice`, `Bob`])

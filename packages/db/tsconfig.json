@@ -27,6 +27,7 @@
     "vitest.dist.config.ts",
     "vitest.index-scans.config.ts",
     "vitest.local-stores.config.ts",
+    "vitest.source-health-browser.config.ts",
     "playwright.indexed-db.config.ts",
     "playwright.collection-gc.config.ts",
     "vite.indexed-db.browser.config.ts",

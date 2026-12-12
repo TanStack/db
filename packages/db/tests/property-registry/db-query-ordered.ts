@@ -3,6 +3,13 @@
 // (2026-11-11) added. See index.ts.
 import type { ConvertedOwnerGroup } from './index.js'
 
+// These two converted owners keep generated arbitrary/fixed/constructed
+// histories. The remaining converted properties are finite enumerations.
+export const generatedProperties: ReadonlyArray<string> = [
+  `pagination.eager-window-direct-return`,
+  `pagination.eager-window-settlement`,
+]
+
 // pagination-oracle.property.test.ts
 const paginationProperties: ReadonlyArray<string> = [
   `pagination.async-cursor-fixed`,
@@ -15,6 +22,7 @@ const paginationProperties: ReadonlyArray<string> = [
   `pagination.inherited-locale`,
   `pagination.invalid-date-ties`,
   `pagination.linear-row-volume`,
+  `pagination.linear-row-volume-offset`,
   `pagination.locale-initial-window`,
   `pagination.multi-order-fixed`,
   `pagination.nan-key-tie`,
@@ -41,7 +49,13 @@ const paginationOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/pagination-oracle.property.test.ts`,
     `pagination`,
-    `async-cursor-fixed boundary-refinement-failure capped-prefix-repair custom-collation failed-window-replay filtered-bounded-repair foreign-local-boundary inherited-locale invalid-date-ties linear-row-volume locale-initial-window multi-order-fixed nan-key-tie null-placement-refinement optimistic-prefix-refill optimistic-provider-coverage ordered-window-fixed pending-history-fixed pending-mutation-calibration pending-mutation-fixed post-cleanup-calibration provider-tie-expansion reference-initial-window rejected-cursor-retry rejected-first-prefix sse-boundary-refinement sse-prefix-refresh underfilled-bounded-repair window-transition-fixed zero-window-local-prefix`,
+    `eager-window-direct-return eager-window-settlement`,
+    `db/tests/query/pagination-eager-window-return-oracle.ts`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `async-cursor-fixed boundary-refinement-failure capped-prefix-repair custom-collation failed-window-replay filtered-bounded-repair foreign-local-boundary inherited-locale invalid-date-ties linear-row-volume linear-row-volume-offset locale-initial-window multi-order-fixed nan-key-tie null-placement-refinement optimistic-prefix-refill optimistic-provider-coverage ordered-window-fixed pending-history-fixed pending-mutation-calibration pending-mutation-fixed post-cleanup-calibration provider-tie-expansion reference-initial-window rejected-cursor-retry rejected-first-prefix sse-boundary-refinement sse-prefix-refresh underfilled-bounded-repair window-transition-fixed zero-window-local-prefix`,
   ],
   [
     `db/tests/query/pagination-oracle.property.test.ts`,
@@ -116,6 +130,7 @@ const lifecycleOwners: ReadonlyArray<ConvertedOwnerGroup> = [
 
 // The remaining query oracles
 const otherProperties: ReadonlyArray<string> = [
+  `replay.current-deferred-window`,
   `load-subset.transaction-refinement`,
   `load-subset.source-readiness-refinement`,
   `where-predicate.publication-fixed`,
@@ -161,6 +176,11 @@ const otherProperties: ReadonlyArray<string> = [
 ]
 const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
+    `db/tests/query/historical-deferred-window-oracle.test.ts`,
+    `replay`,
+    `current-deferred-window`,
+  ],
+  [
     `db/tests/query/load-subset-transaction-refinement-oracle.test.ts`,
     `load-subset`,
     `transaction-refinement`,
@@ -204,6 +224,7 @@ const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
     `db/tests/query/load-subset-replay-refinement-oracle.test.ts`,
     `replay`,
     `ordered-window-regressions ordered-window-fixed`,
+    `db/tests/query/load-subset-replay-refinement-oracle.ts`,
   ],
   [
     `db/tests/query/index-path-collision-oracle.test.ts`,
@@ -362,7 +383,7 @@ const otherOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   ],
 ]
 
-export const properties: ReadonlyArray<string> = [
+export const enumeratedProperties: ReadonlyArray<string> = [
   ...paginationProperties,
   ...orderedWorkProperties,
   ...lifecycleProperties,

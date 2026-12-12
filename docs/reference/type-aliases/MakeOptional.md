@@ -9,7 +9,7 @@ title: MakeOptional
 type MakeOptional<T, K> = Omit<T, K> & Partial<Pick<T, K>>;
 ```
 
-Defined in: [packages/db/src/types.ts:1452](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1452)
+Defined in: [packages/db/src/types.ts:1457](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1457)
 
 ## Type Parameters
 

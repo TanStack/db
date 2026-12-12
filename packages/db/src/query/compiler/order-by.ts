@@ -1,4 +1,7 @@
-import { orderByWithFractionalIndex } from '@tanstack/db-ivm'
+import {
+  normalizeWindowCount,
+  orderByWithFractionalIndex,
+} from '@tanstack/db-ivm'
 import { defaultComparator, makeComparator } from '../../utils/comparison.js'
 import {
   PropRef,
@@ -128,11 +131,13 @@ export function processOrderBy(
   collection: Collection,
   optimizableOrderByCollections: Record<string, OrderByOptimizationInfo>,
   setWindowFn: (windowFn: (options: WindowOptions) => void) => void,
-  limit?: number,
-  offset?: number,
+  limit?: number | null,
+  offset?: number | null,
   groupKeyFn?: (key: unknown, value: unknown) => unknown,
   groupedOrderBy?: typeof groupedOrderByWithFractionalIndex,
 ): IStreamBuilder<KeyValue<unknown, [NamespacedRow, string]>> {
+  limit = normalizeWindowCount(limit) ?? undefined
+  offset = normalizeWindowCount(offset) ?? 0
   const compiledOrderBy = orderByClause.map((clause) => {
     // Aggregate references read the SELECT result under $selected. A query
     // without the grouping compiler has no aggregates.
@@ -292,7 +297,7 @@ export function processOrderBy(
       const info: OrderByOptimizationInfo = {
         sourceId: orderBySourceId,
         alias: orderByAlias,
-        offset: offset ?? 0,
+        offset,
         limit,
         comparator: compareSourceRows,
         valueExtractorForRawRow: extract,
@@ -398,12 +403,14 @@ export function processOrderBy(
     setWindowFn: (windowFn: (options: WindowOptions) => void) => {
       // Keep demand calculations aligned with the operator's current window.
       setWindowFn((window) => {
-        windowFn(window)
+        const nextOffset = normalizeWindowCount(window.offset)
+        const nextLimit = normalizeWindowCount(window.limit)
+        windowFn({ offset: nextOffset, limit: nextLimit })
         if (orderByOptimizationInfo) {
-          orderByOptimizationInfo.offset =
-            window.offset ?? orderByOptimizationInfo.offset
-          orderByOptimizationInfo.limit =
-            window.limit ?? orderByOptimizationInfo.limit
+          if (nextOffset !== undefined)
+            orderByOptimizationInfo.offset = nextOffset ?? 0
+          if (nextLimit !== undefined)
+            orderByOptimizationInfo.limit = nextLimit ?? Infinity
         }
       })
     },

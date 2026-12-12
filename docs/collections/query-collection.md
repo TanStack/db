@@ -881,7 +881,12 @@ or server cursor.
 
 For server loading, use `syncMode: 'on-demand'` and make `queryFn` fulfill the
 requested filter, order, offset, and limit. Use a deterministic total order
-(for example, a timestamp followed by a unique ID). The loader may request a
+(for example, a timestamp followed by a unique ID). Each sort expression must
+use one supported non-nullish value type throughout its source domain; null
+and undefined may accompany that type. Normalize numeric/textual mixtures
+before storing them, and keep the configured string collation consistent with
+the server's ordering. Collection keys may still mix numeric and string values
+when the authored sort expressions satisfy this requirement. The loader may request a
 prefix, a suffix, a tie group, or the full filtered source. A request is not
 necessarily one UI page: the hook fetches an extra row to determine
 `hasNextPage`. Returning one capped endpoint page can incorrectly make the

@@ -5,10 +5,12 @@
 const chunkSize = 40
 
 export default {
-  // The oracle rules, without inline directives. The script lints the oracle
-  // files that each staged test or support module affects, so every module
-  // that an oracle can import is passed. It selects the oracle files itself.
-  '*.{ts,tsx,js,mjs}': (files) => {
+  // The oracle rules, without inline directives, and the unit-test ratchet.
+  // The script lints the oracle files that each staged test or support module
+  // affects, so every module that an oracle can import is passed. It selects
+  // the oracle files itself, and the ratchet judges every module extension
+  // that a test file can have.
+  '*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}': (files) => {
     const commands = []
     for (let start = 0; start < files.length; start += chunkSize) {
       const chunk = files.slice(start, start + chunkSize)

@@ -64,8 +64,8 @@ applicability, and migration cost. Existing behavior does not establish its own
 correctness; a preference does not establish a contract violation.
 
 Audit the change for the shortcuts that
-[the scoring section](../../../AGENTS.md#how-oracle-work-is-scored) penalizes.
-Report each one as a finding:
+[the requirements for oracle-owned changes](../../../AGENTS.md#changing-behavior-in-an-oracle-owned-area)
+rule out. Report each one as a finding:
 
 - A production change without a RED result from the extended oracle on the
   parent commit.
@@ -79,7 +79,8 @@ Report each one as a finding:
   maintainer decision.
 - A fixed-history-only coverage claim where the law needs a generator dimension.
 - A counterexample labeled as older than the change and then left without a
-  fix, a coverage-map record, or a maintainer decision.
+  fix or an explicit maintainer allowance. A coverage-map record alone does
+  not close it.
 - A closure claim without a mutant that fails the oracle.
 
 Lint, reach checks, coverage, and calibrations cannot see the weaknesses

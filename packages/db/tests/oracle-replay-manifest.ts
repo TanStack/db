@@ -1,7 +1,7 @@
 import { registeredOracleProperties } from './oracle-config.js'
 import {
+  convertedEnumeratedProperties,
   convertedOwners,
-  convertedProperties,
 } from './property-registry/index.js'
 
 /**
@@ -18,6 +18,89 @@ import {
 const ownerGroups: ReadonlyArray<
   readonly [string, string, string] | readonly [string, string, string, string]
 > = [
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `provider-window-reentrancy`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `offset-admission-replay-pending-negative offset-admission-replay-pending-valid offset-admission-builder-negative offset-admission-builder-valid offset-admission-unstarted-negative offset-admission-unstarted-valid offset-admission-ready-negative offset-admission-ready-valid offset-admission-initial-pending-negative offset-admission-initial-pending-valid offset-admission-move-pending-negative offset-admission-move-pending-valid numeric-findOne numeric-builder numeric-ready numeric-unstarted numeric-scan numeric-authored-builder numeric-authored-findOne numeric-indexed numeric-controller numeric-raw-IR`,
+    `db/tests/query/limit-admission-oracle.ts`,
+  ],
+  [
+    `db/tests/query/ordered-work-oracle.property.test.ts`,
+    `ordered-work`,
+    `stale-cursor-after-replacement`,
+    `db/tests/query/ordered-stale-cursor-window-oracle.ts`,
+  ],
+  [
+    `db/tests/query/ordered-source-loader-state-oracle.test.ts`,
+    `ordered-loader`,
+    `prefix-release-scope report-current-end successor-page-ties native-replay-result-order native-read-turnover ready-ordinary-repair-retry ready-ordinary-repair-retry-publication native-window-cleanup-restart`,
+  ],
+  [
+    `db/tests/query/ordered-lifecycle-oracle.property.test.ts`,
+    `ordered-work`,
+    `lifecycle-prefix-release-scope`,
+  ],
+  [
+    `db/tests/query/ordered-work-oracle.property.test.ts`,
+    `ordered-work`,
+    `report-current-end fixed-source-provider-entry initial-tie-prefix fixed-source-joined-continuation`,
+  ],
+  [
+    `db/tests/production-error-messages-oracle.test.ts`,
+    `production-errors`,
+    `initial-subset-console`,
+  ],
+  [
+    `db/tests/query/where-predicate-publication-oracle.property.test.ts`,
+    `where-predicate`,
+    `optimizer-result optimizer-structural-collation optimizer-structural-scalar optimizer-range-capability optimizer-compound-range-capability optimizer-compound-range-tightness optimizer-immutable-bound-sequence`,
+    `db/tests/query/where-optimizer-result-oracle.ts`,
+  ],
+  [
+    `db/tests/query/where-predicate-publication-oracle.property.test.ts`,
+    `where-predicate`,
+    `membership-boundary`,
+    `db/tests/query/where-membership-boundary-oracle.ts`,
+  ],
+  [
+    `db/tests/query/where-predicate-publication-oracle.property.test.ts`,
+    `where-predicate`,
+    `optimizer-mutable-capability`,
+    `db/tests/query/where-mutable-capability-oracle.ts`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `eager-optimistic-boundary`,
+    `db/tests/query/pagination-eager-boundary-overlay-oracle.ts`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `boundary-prefix-retirement-preservation`,
+    `db/tests/query/pagination-eager-boundary-preservation-oracle.ts`,
+  ],
+  [
+    `db/tests/query/where-predicate-publication-oracle.property.test.ts`,
+    `where-predicate`,
+    `exact-bucket-null-placement exact-bucket-operand-order range-null-placement-control compound-conjunct-membership`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `finite-snapshot-failure`,
+    `db/tests/query/pagination-snapshot-failure-oracle.ts`,
+  ],
+  [
+    `db/tests/query/ordered-lifecycle-oracle.property.test.ts`,
+    `ordered-work`,
+    `lifecycle-tie-refinement`,
+  ],
   [
     `browser-db-sqlite-persistence/tests/host-quiescence-oracle.test.ts`,
     `browser`,
@@ -120,7 +203,12 @@ const ownerGroups: ReadonlyArray<
   [
     `browser-db-sqlite-persistence/e2e/native-powersync-batch-decode-oracle.browser.test.ts`,
     `adapter.powersync.batch-decode`,
-    `chromium mutations.chromium`,
+    `chromium`,
+  ],
+  [
+    `browser-db-sqlite-persistence/e2e/native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
+    `adapter.powersync.batch-decode`,
+    `mutations.chromium`,
   ],
   [
     `electric-db-collection/tests/cross-adapter-receipt-oracle.property.test.ts`,
@@ -135,7 +223,12 @@ const ownerGroups: ReadonlyArray<
   [
     `powersync-db-collection/tests/batch-decode-conformance-oracle.property.test.ts`,
     `adapter.powersync`,
-    `batch-decode batch-decode.mutations`,
+    `batch-decode`,
+  ],
+  [
+    `powersync-db-collection/tests/batch-decode-mutation-refusal-oracle.property.test.ts`,
+    `adapter.powersync`,
+    `batch-decode.mutations`,
   ],
   [
     `db-adapter-conformance/tests/neon-sdk-oracle.property.test.ts`,
@@ -508,6 +601,130 @@ const ownerGroups: ReadonlyArray<
     `mutation-confirmation.chromium mutation-confirmation-cancellation.chromium`,
   ],
   [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-retained-cache-baselines refetch-full-source-serving refetch-held-full-binding refetch-held-full-wait-comparison`,
+    `query-db-collection/tests/refetch-cache-baseline-histories-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-implicit-endpoint refetch-key-membership`,
+    `query-db-collection/tests/refetch-implicit-endpoint-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-accepted-report`,
+    `query-db-collection/tests/refetch-report-boundaries-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-report-turns`,
+    `query-db-collection/tests/refetch-report-boundaries-oracle.ts`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `implicit-key-ties`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `pagination-implicit-key-ties`,
+  ],
+
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `secondary-mutation-publication`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `pagination-secondary-mutation-publication`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `mixed-leading`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `rejected-leading-tie`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `pagination-mixed-leading`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `pagination-rejected-leading-tie`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `capped-source-prefix`,
+    `db/tests/query/pagination-source-prefix-oracle.ts`,
+  ],
+  [
+    `db/tests/query/pagination-oracle.property.test.ts`,
+    `pagination`,
+    `reverse-prefix-continuation`,
+    `db/tests/query/pagination-reverse-prefix-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-boundary-histories refetch-marker-window refetch-shared-query-health`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-shared-eager-projection`,
+    `query-db-collection/tests/refetch-shared-eager-projection-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-prefix-retirement`,
+    `query-db-collection/tests/refetch-prefix-retirement-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-select-permutation refetch-select-array-permutation`,
+    `query-db-collection/tests/refetch-select-permutation-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-retained-prefix`,
+    `query-db-collection/tests/refetch-retained-prefix-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-read-scope`,
+    `query-db-collection/tests/refetch-read-scope-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-retired-sync`,
+    `query-db-collection/tests/refetch-retired-sync-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `refetch-endpoint-domain`,
+    `query-db-collection/tests/refetch-endpoint-domain-oracle.ts`,
+  ],
+  [
     `db/tests/oracle-campaign-units.test.ts`,
     `oracle-campaign-units`,
     `contract`,
@@ -714,6 +931,16 @@ const ownerGroups: ReadonlyArray<
     `row-materialization native-parent-materialization descriptor-visibility live-getters shared-graph-calibration shared-graphs callable-fields reserved-fields array-methods`,
   ],
   [
+    `svelte-db/tests/result-consumer-history-oracle.svelte.test.ts`,
+    `svelte.result-consumer-history.list`,
+    `callback getter config collection client`,
+  ],
+  [
+    `svelte-db/tests/result-consumer-history-oracle.svelte.test.ts`,
+    `svelte.result-consumer-history.single`,
+    `callback getter config collection client`,
+  ],
+  [
     `svelte-db/tests/cache-options-oracle.svelte.test.ts`,
     `svelte`,
     `cache-options`,
@@ -847,17 +1074,17 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/pagination-oracle.property.test.ts`,
     `pagination`,
-    `limit-admission-replay-pending-negative limit-admission-replay-pending-valid limit-admission-builder-negative limit-admission-builder-valid limit-admission-unstarted-negative limit-admission-unstarted-valid limit-admission-ready-negative limit-admission-ready-valid limit-admission-initial-pending-negative limit-admission-initial-pending-valid limit-admission-move-pending-negative limit-admission-move-pending-valid`,
+    `limit-admission-replay-pending-negative limit-admission-replay-pending-valid limit-admission-builder-negative limit-admission-builder-valid limit-admission-unstarted-negative limit-admission-unstarted-valid limit-admission-ready-negative limit-admission-ready-valid limit-admission-initial-pending-negative limit-admission-initial-pending-valid limit-admission-move-pending-negative limit-admission-move-pending-valid window-shape-admission window-reentrancy-admission window-context-deferral window-deferred-replay-ownership`,
     `db/tests/query/limit-admission-oracle.ts`,
   ],
   ...[
-    [`react`, `react-db/tests/conformance.test.tsx`],
-    [`react-dependency-list`, `react-db/tests/conformance.test.tsx`],
-    [`preact`, `preact-db/tests/conformance.test.ts`],
-    [`vue`, `vue-db/tests/conformance.test.ts`],
-    [`solid`, `solid-db/tests/conformance.test.tsx`],
-    [`angular`, `angular-db/tests/conformance.test.ts`],
-    [`svelte`, `svelte-db/tests/conformance.svelte.test.ts`],
+    [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+    [`vue`, `vue-db/tests/conformance-oracle.test.ts`],
+    [`solid`, `solid-db/tests/conformance-oracle.test.tsx`],
+    [`angular`, `angular-db/tests/conformance-oracle.test.ts`],
+    [`svelte`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
   ].map(
     ([driver, owner]) =>
       [
@@ -868,17 +1095,33 @@ const ownerGroups: ReadonlyArray<
       ] as const,
   ),
   ...[
-    [`react`, `react-db/tests/conformance.test.tsx`],
-    [`react-dependency-list`, `react-db/tests/conformance.test.tsx`],
-    [`react-DbClient`, `react-db/tests/conformance.test.tsx`],
-    [`react-Suspense`, `react-db/tests/conformance.test.tsx`],
-    [`react-Suspense-DbClient`, `react-db/tests/conformance.test.tsx`],
-    [`preact`, `preact-db/tests/conformance.test.ts`],
-    [`vue`, `vue-db/tests/conformance.test.ts`],
-    [`solid`, `solid-db/tests/conformance.test.tsx`],
-    [`angular`, `angular-db/tests/conformance.test.ts`],
-    [`svelte`, `svelte-db/tests/conformance.svelte.test.ts`],
-    [`svelte-DbClient`, `svelte-db/tests/conformance.svelte.test.ts`],
+    [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+    [`vue`, `vue-db/tests/conformance-oracle.test.ts`],
+    [`solid`, `solid-db/tests/conformance-oracle.test.tsx`],
+    [`angular`, `angular-db/tests/conformance-oracle.test.ts`],
+    [`svelte`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
+  ].map(
+    ([driver, owner]) =>
+      [
+        owner!,
+        `framework.${driver}`,
+        `binding-retention.retention-policy binding-retention.release binding-retention.retirement binding-retention.no-publication-after-unmount`,
+        `db/tests/conformance/binding-retention-oracle.ts`,
+      ] as const,
+  ),
+  ...[
+    [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-Suspense`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-Suspense-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+    [`vue`, `vue-db/tests/conformance-oracle.test.ts`],
+    [`solid`, `solid-db/tests/conformance-oracle.test.tsx`],
+    [`angular`, `angular-db/tests/conformance-oracle.test.ts`],
+    [`svelte`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
+    [`svelte-DbClient`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
   ].map(
     ([driver, owner]) =>
       [
@@ -889,11 +1132,11 @@ const ownerGroups: ReadonlyArray<
       ] as const,
   ),
   ...[
-    [`react`, `react-db/tests/conformance.test.tsx`],
-    [`react-dependency-list`, `react-db/tests/conformance.test.tsx`],
-    [`react-DbClient`, `react-db/tests/conformance.test.tsx`],
-    [`preact`, `preact-db/tests/conformance.test.ts`],
-    [`svelte-DbClient`, `svelte-db/tests/conformance.svelte.test.ts`],
+    [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+    [`svelte-DbClient`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
   ].map(
     ([driver, owner]) =>
       [
@@ -904,14 +1147,19 @@ const ownerGroups: ReadonlyArray<
       ] as const,
   ),
   [`react-db/tests/client-window-oracle.test.tsx`, `react`, `client-window`],
+  [
+    `angular-db/tests/inject-input-oracle.test.ts`,
+    `angular`,
+    `inject-input.injection-context inject-input.invalid-input`,
+  ],
   ...[
-    [`react`, `react-db/tests/conformance.test.tsx`],
-    [`react-dependency-list`, `react-db/tests/conformance.test.tsx`],
-    [`react-DbClient`, `react-db/tests/conformance.test.tsx`],
-    [`react-Suspense`, `react-db/tests/conformance.test.tsx`],
-    [`react-Suspense-DbClient`, `react-db/tests/conformance.test.tsx`],
-    [`preact`, `preact-db/tests/conformance.test.ts`],
-    [`svelte-DbClient`, `svelte-db/tests/conformance.svelte.test.ts`],
+    [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-Suspense`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`react-Suspense-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+    [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+    [`svelte-DbClient`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
   ].map(
     ([driver, owner]) =>
       [
@@ -1019,6 +1267,11 @@ const ownerGroups: ReadonlyArray<
     `run-budget run-budget-reexported run-budget-every-source run-budget-support-only`,
   ],
   [`../scripts/lint-scope-oracle.property.test.js`, `scripts`, `lint-scope`],
+  [
+    `../scripts/unit-test-ratchet-oracle.property.test.js`,
+    `scripts`,
+    `unit-test-ratchet`,
+  ],
   [
     `../scripts/package-names-oracle.property.test.js`,
     `scripts`,
@@ -1136,6 +1389,7 @@ const ownerGroups: ReadonlyArray<
     `oracle-replay`,
     `enumerated-calibration enumerated-calibration-neighbor`,
   ],
+  [`db/tests/oracle-replay-routes-oracle.test.ts`, `oracle-replay`, `routes`],
   [
     `db-ivm/tests/structural-identity-oracle.property.test.ts`,
     `structural-identity`,
@@ -1346,7 +1600,17 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/source-health-oracle.test.ts`,
     `source-health`,
-    `history required-history on-demand lazy-demand request-errors`,
+    `history required-history on-demand lazy-demand request-errors initial-load`,
+  ],
+  [
+    `db/tests/source-health-initial-load-oracle.browser.test.ts`,
+    `source-health`,
+    `initial-load.chromium`,
+  ],
+  [
+    `db/tests/query/live-query-dependency-publication-oracle.test.ts`,
+    `live-query-dependency`,
+    `atomic-publication`,
   ],
   [
     `db/tests/collection-subscription-lifecycle-oracle.test.ts`,
@@ -1391,7 +1655,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/includes-collection-oracle.property.test.ts`,
     `includes-collection`,
-    `relationship-history public-key-order layout-swap optimistic-child-history`,
+    `relationship-history public-key-order layout-swap optimistic-child-history held-ordered-repair-hidden-winner held-ordered-repair-work`,
   ],
   [
     `db/tests/query/includes-cross-formulation-oracle.property.test.ts`,
@@ -1446,17 +1710,82 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/ordered-work-oracle.property.test.ts`,
     `ordered-work`,
-    `consumer-parity joined-replay-refill eager-indexed-window eager-joined-window eager-joined-gap eager-full-join eager-held-load eager-proven-report eager-unindexed-refetch`,
+    `consumer-parity joined-replay-refill preexisting-joined-window eager-indexed-window eager-joined-window eager-joined-gap eager-full-join eager-held-load eager-proven-report eager-unindexed-refetch source-predicate-exit-refill`,
+  ],
+  [
+    `db/tests/query/ordered-work-oracle.property.test.ts`,
+    `ordered-work`,
+    `ready-fallback-scan`,
+  ],
+  [
+    `db/tests/query/ordered-work-oracle.property.test.ts`,
+    `ordered-work`,
+    `date-accessor-distinct-demand date-accessor-exhaustion`,
+    `db/tests/query/ordered-date-accessor-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `date-accessor-exhaustion`,
+    `query-db-collection/tests/ordered-date-accessor-receiving-oracle.ts`,
+  ],
+  [
+    `db/tests/query/ordered-work-oracle.property.test.ts`,
+    `ordered-work`,
+    `date-proven-report`,
+    `db/tests/query/ordered-date-report-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `date-proven-report`,
+    `query-db-collection/tests/ordered-date-report-receiving-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db`,
+    `date-leading-tie-move`,
+    `query-db-collection/tests/ordered-date-move-receiving-oracle.ts`,
+  ],
+  [
+    `db/tests/query/ordered-work-oracle.property.test.ts`,
+    `ordered-work`,
+    `date-indexed-boundary`,
+    `db/tests/query/ordered-date-work-oracle.ts`,
+  ],
+  [
+    `db/tests/query/ordered-work-oracle.property.test.ts`,
+    `ordered-work`,
+    `indexed-window-move leading-tie-move-offset`,
+    `db/tests/query/ordered-window-move-work-oracle.ts`,
+  ],
+  [
+    `db/tests/query/ordered-work-oracle.property.test.ts`,
+    `ordered-work`,
+    `source-prefix-transitions established-boundary-transitions`,
+    `db/tests/query/ordered-prefix-transition-oracle.ts`,
+  ],
+  [
+    `db/tests/query/ordered-work-oracle.property.test.ts`,
+    `ordered-work`,
+    `nullish-startup-window`,
+    `db/tests/query/ordered-nullish-startup-oracle.ts`,
+  ],
+  [
+    `query-db-collection/tests/refetch-ordered-prefix-oracle.test.ts`,
+    `query-db.nullish-startup-window`,
+    `static function`,
   ],
   [
     `db/tests/query/load-subset-replay-refinement-oracle.test.ts`,
     `replay`,
-    `ordered-window-faults ordered-failed-replay ordered-preload-recovery keyed-request-failures subscription-demand-origin new-sibling-demand sibling-settlement-order subscription-error-order subscription-success-scope`,
+    `ordered-window-faults ordered-failed-replay ordered-preload-recovery ordered-window-continuation release-error-publication keyed-request-failures subscription-demand-origin new-sibling-demand sibling-settlement-order subscription-error-order subscription-success-scope truncate-boundary-provenance`,
+    `db/tests/query/load-subset-replay-refinement-oracle.ts`,
   ],
   [
     `db/tests/query/pagination-oracle.property.test.ts`,
     `pagination`,
-    `multi-order nullable-cursor pending-mutation pending-history ordered-window window-transition async-cursor`,
+    `multi-order nullable-cursor pending-mutation pending-history ordered-window window-transition async-cursor exhausted-forward-fixed-point`,
   ],
   [
     `db-sqlite-persistence-core/tests/persisted-oracle.test.ts`,
@@ -1521,7 +1850,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/ordered-source-loader-state-oracle.test.ts`,
     `ordered-loader`,
-    `request-authority unproven-report replay-continuation replay-settlement replay-retirement retirement-invalidation retirement-receiver`,
+    `request-authority resumed-repair-failure ordinary-prefix-retirement pending-ordinary-successor pending-partial-window-successor stale-finite-release-error boundary-read-failure unproven-report replay-continuation replay-settlement replay-retirement retirement-invalidation retirement-receiver repair-completion-source-facts late-finite-retirement-receiver late-finite-failed-supersession late-finite-native-graph-supersession synchronous-start-failure synchronous-start-failure-publication synchronous-report-host-fault synchronous-start-failure-unhandled synchronous-start-failure-no-request replay-abort late-answer-after-abort truncate-during-start dispose-in-retry stale-abort-keeps-pending repair-completion-after-invalidation repair-completion-repeated-boundary covering-replay-transport-failure`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-core-adapter-cli-runtime.test.ts`,
@@ -1609,7 +1938,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/where-predicate-publication-oracle.property.test.ts`,
     `where-predicate`,
-    `publication`,
+    `publication manual-virtual-index`,
   ],
   [
     `db/tests/query/custom-index-order-selection-oracle.test.ts`,
@@ -1681,7 +2010,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/reverse-index-oracle.property.test.ts`,
     `reverse-index`,
-    `reads large-reads`,
+    `reads requested-null-placement large-reads reader-routes range-capabilities table-range-capabilities`,
   ],
   [
     `db/tests/optimistic-history-oracle.property.test.ts`,
@@ -1917,7 +2246,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-ivm/tests/operators/topk-support-window-oracle.test.ts`,
     `ivm`,
-    `topk-support-window topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy`,
+    `topk-hook-pending-support topk-comparator-row-admission topk-support-window topk-default-support topk-numeric-window topk-negative-window-array topk-negative-window-grouped topk-negative-window-orderBy topk-small-flush-result-support topk-small-flush-native-return`,
   ],
   [
     `db-sqlite-persistence-core/tests/sqlite-boolean-arity-oracle.test.ts`,
@@ -2249,6 +2578,15 @@ const replayTestNames = new Map([
   [`evaluators.like`, `evaluators\\.like > random seed`],
   [`evaluators.in`, `evaluators\\.in > random seed`],
   ...[
+    `ordered-loader.prefix-release-scope`,
+    `ordered-loader.report-current-end`,
+    `ordered-loader.successor-page-ties`,
+    `ordered-work.lifecycle-prefix-release-scope`,
+    `ordered-work.report-current-end`,
+    `ordered-work.fixed-source-provider-entry`,
+    `ordered-work.fixed-source-joined-continuation`,
+    `ordered-work.initial-tie-prefix`,
+
     `aggregate.select-shapes`,
     `aggregate.select-required`,
     `pooled-live-query.bootstrap-ownership`,
@@ -2263,6 +2601,7 @@ const replayTestNames = new Map([
     `load-subset.rejected-waiter`,
     `bucket-facade.rollback-history`,
     `where-predicate.publication`,
+    `where-predicate.manual-virtual-index`,
     `cold-join.reconciliation`,
     `cold-join.compound`,
     `ir-identity.canonical-expressions`,
@@ -2438,6 +2777,22 @@ const replayTestNames = new Map([
     `query-db\\.refetch-ordered-prefix > random seed`,
   ],
   [
+    `query-db.refetch-retained-cache-baselines`,
+    `query-db\\.refetch-retained-cache-baselines(?: | > )random seed`,
+  ],
+  [
+    `query-db.refetch-full-source-serving`,
+    `query-db\\.refetch-full-source-serving(?: | > )random seed`,
+  ],
+  [
+    `query-db.refetch-held-full-binding`,
+    `query-db\\.refetch-held-full-binding(?: | > )random seed`,
+  ],
+  [
+    `query-db.refetch-held-full-wait-comparison`,
+    `query-db\\.refetch-held-full-wait-comparison > random seed`,
+  ],
+  [
     `query-db.refetch-held-report`,
     `query-db\\.refetch-held-report > random seed`,
   ],
@@ -2568,7 +2923,24 @@ const replayTestNames = new Map([
   [`ivm.hash-reference-leaves`, `ivm\\.hash-reference-leaves > random seed`],
   [`ivm.hash-value`, `ivm\\.hash-value > random seed`],
   [`ivm.incrementalization-law`, `ivm\\.incrementalization-law > random seed`],
+  [
+    `ivm.topk-comparator-row-admission`,
+    `ivm\\.topk-comparator-row-admission > random seed`,
+  ],
+  [
+    `ivm.topk-hook-pending-support`,
+    `ivm\\.topk-hook-pending-support > random seed`,
+  ],
+  [
+    `ivm.topk-small-flush-result-support`,
+    `ivm\\.topk-small-flush-result-support > random seed`,
+  ],
+  [
+    `ivm.topk-small-flush-native-return`,
+    `ivm\\.topk-small-flush-native-return > random seed`,
+  ],
   [`ivm.topk-support-window`, `ivm\\.topk-support-window > random seed`],
+  [`ivm.topk-default-support`, `ivm\\.topk-default-support > random seed`],
   [`ivm.topk-numeric-window`, `ivm\\.topk-numeric-window > random seed`],
   [
     `ivm.topk-negative-window-array`,
@@ -2630,6 +3002,7 @@ const reseededProperties = new Set<string>()
 // Keep their literal registry names here; the owner groups still supply their
 // receiving files and any shared source module.
 const enumeratedProperties = new Set([
+  `query-db.refetch-held-full-wait-comparison`,
   `adapter.supabase.persisted-demand-peer.node-sqlite`,
   `adapter.supabase.persisted-demand-peer.chromium-opfs`,
   `evaluators.cold-public-ir`,
@@ -2662,9 +3035,7 @@ const enumeratedProperties = new Set([
   `adapter.electric.mutation-confirmation.chromium`,
   `local-storage.write-order.chromium`,
   `adapter.powersync-direct.persisted-startup.chromium-opfs`,
-  // Every property that the declareOracle removal added is an enumerated
-  // source: one test per history, and no random campaign.
-  ...convertedProperties,
+  ...convertedEnumeratedProperties,
   ...[`rxdb`, `powersync`].flatMap((adapter) =>
     [`controlled`, `node-sqlite`].map(
       (host) => `adapter.${adapter}.capability.${host}`,
@@ -2764,6 +3135,7 @@ const enumeratedProperties = new Set([
   `live-query.deferred-sibling`,
   `oracle-replay.enumerated-calibration`,
   `oracle-replay.enumerated-calibration-neighbor`,
+  `oracle-replay.routes`,
 ])
 
 // These converted receivers register the framework's native campaign names.
@@ -2812,6 +3184,8 @@ const nativeSyncMetadataProperties = new Set(
 )
 
 function directReplayTestName(property: string): string | undefined {
+  if (property === `query-db.refetch-held-full-wait-comparison`)
+    return `query-db\\.refetch-held-full-wait-comparison(?: | > )`
   // An enumerated source registers one test per history and no random
   // campaign, so its direct replay selects every test of the property, before
   // any prefix rule below can name a campaign it does not have.
@@ -2923,9 +3297,18 @@ function directReplayTestName(property: string): string | undefined {
     ].includes(property)
   )
     return `${property.replaceAll(`.`, `\\.`)}.*random seed`
-  if (property.startsWith(`pagination.limit-admission-`))
+  if (property.startsWith(`pagination.numeric-`))
+    return `${property.replaceAll(`.`, `\\.`)} > random seed`
+  if (
+    property.startsWith(`pagination.limit-admission-`) ||
+    property.startsWith(`pagination.offset-admission-`) ||
+    property === `pagination.window-shape-admission` ||
+    property === `pagination.window-reentrancy-admission`
+  )
     return `${property.replaceAll(`.`, `\\.`)} > random seed`
   if (property.startsWith(`framework.`)) {
+    if (property.includes(`.binding-retention.`))
+      return `${property.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)} > random seed`
     switch (property.split(`.`).at(-1)) {
       case `result-shape`:
         return `result-shape > random seed`
@@ -2939,6 +3322,7 @@ function directReplayTestName(property: string): string | undefined {
     }
   }
   if (
+    property.startsWith(`svelte.result-consumer-history.`) ||
     nativeReactProperties.has(property) ||
     property.startsWith(`react.ssr-effects-`)
   )
@@ -2948,14 +3332,84 @@ function directReplayTestName(property: string): string | undefined {
       `replay.ordered-window-faults`,
       `replay.ordered-failed-replay`,
       `replay.ordered-preload-recovery`,
+      `replay.ordered-window-continuation`,
+      `replay.release-error-publication`,
       `replay.keyed-request-failures`,
       `replay.subscription-demand-origin`,
+      `replay.truncate-boundary-provenance`,
     ].includes(property)
   )
+    return `${property.replaceAll(`.`, `\\.`)} > random seed`
+  if (property === `ordered-work.lifecycle-tie-refinement`)
     return `${property.replaceAll(`.`, `\\.`)} > random seed`
   if (property === `oracle-replay.calibration`)
     return `executes the replay calibration property`
   if (property.startsWith(`pagination.matrix.`))
+    return `${property.replaceAll(`.`, `\\.`)} > random seed`
+  if (
+    [
+      `query-db.refetch-shared-query-health`,
+      `query-db.refetch-shared-eager-projection`,
+      `ordered-work.ready-fallback-scan`,
+      `ordered-work.stale-cursor-after-replacement`,
+      `ordered-work.date-accessor-distinct-demand`,
+      `ordered-work.date-accessor-exhaustion`,
+      `query-db.date-accessor-exhaustion`,
+      `ordered-work.date-proven-report`,
+      `query-db.date-proven-report`,
+      `ordered-work.date-indexed-boundary`,
+      `ordered-work.indexed-window-move`,
+      `ordered-work.leading-tie-move-offset`,
+      `ordered-work.source-prefix-transitions`,
+      `ordered-work.established-boundary-transitions`,
+      `ordered-work.nullish-startup-window`,
+      `ordered-work.source-predicate-exit-refill`,
+      `pagination.eager-window-direct-return`,
+      `pagination.eager-window-settlement`,
+      `ordered-loader.native-replay-result-order`,
+      `ordered-loader.native-read-turnover`,
+      `ordered-loader.ready-ordinary-repair-retry`,
+      `ordered-loader.ready-ordinary-repair-retry-publication`,
+      `ordered-loader.native-window-cleanup-restart`,
+      `source-health.initial-load`,
+      `source-health.initial-load.chromium`,
+      `query-db.nullish-startup-window.static`,
+      `query-db.nullish-startup-window.function`,
+      `query-db.date-leading-tie-move`,
+      `where-predicate.exact-bucket-null-placement`,
+      `where-predicate.exact-bucket-operand-order`,
+      `where-predicate.range-null-placement-control`,
+      `where-predicate.membership-boundary`,
+      `where-predicate.optimizer-result`,
+      `where-predicate.optimizer-structural-collation`,
+      `where-predicate.optimizer-structural-scalar`,
+      `where-predicate.optimizer-range-capability`,
+      `where-predicate.optimizer-compound-range-capability`,
+      `where-predicate.optimizer-compound-range-tightness`,
+      `where-predicate.optimizer-immutable-bound-sequence`,
+      `where-predicate.optimizer-mutable-capability`,
+      `query-db.refetch-select-permutation`,
+      `query-db.refetch-select-array-permutation`,
+      `query-db.refetch-retained-prefix`,
+      `query-db.refetch-prefix-retirement`,
+      `query-db.refetch-read-scope`,
+      `query-db.refetch-retired-sync`,
+      `query-db.refetch-endpoint-domain`,
+      `query-db.refetch-implicit-endpoint`,
+      `query-db.refetch-key-membership`,
+      `query-db.refetch-accepted-report`,
+      `query-db.refetch-report-turns`,
+      `pagination.mixed-leading`,
+      `pagination.rejected-leading-tie`,
+      `pagination.implicit-key-ties`,
+      `query-db.pagination-implicit-key-ties`,
+      `query-db.pagination-mixed-leading`,
+      `query-db.pagination-rejected-leading-tie`,
+      `pagination.secondary-mutation-publication`,
+      `pagination.finite-snapshot-failure`,
+      `query-db.pagination-secondary-mutation-publication`,
+    ].includes(property)
+  )
     return `${property.replaceAll(`.`, `\\.`)} > random seed`
   return replayTestNames.get(property)
 }
@@ -3010,6 +3464,10 @@ const ownerReplayConfigs = new Map([
     `packages/db/tests/local-storage-eager-reload-oracle.browser.test.ts`,
     `vitest.local-stores.config.ts`,
   ],
+  [
+    `packages/db/tests/source-health-initial-load-oracle.browser.test.ts`,
+    `vitest.source-health-browser.config.ts`,
+  ],
   ...[
     `native-powersync-hooks-oracle.browser.test.ts`,
     `native-powersync-union-oracle.browser.test.ts`,
@@ -3020,6 +3478,7 @@ const ownerReplayConfigs = new Map([
     `reload-class-oracle.browser.test.ts`,
     `resume-row-projection-oracle.browser.test.ts`,
     `native-powersync-batch-decode-oracle.browser.test.ts`,
+    `native-powersync-batch-decode-mutations-oracle.browser.test.ts`,
     `trailbase-mutation-events-oracle.browser.test.ts`,
     `native-powersync-initial-receipt-oracle.browser.test.ts`,
     `query-cross-adapter-oracle.browser.test.ts`,

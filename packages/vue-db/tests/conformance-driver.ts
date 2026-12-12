@@ -1,0 +1,182 @@
+/**
+ * Vue driver for the shared live-query conformance suite.
+ * This module is the production driver; it states no expected results.
+ *
+ * Realm-sensitive pieces (collection factories, query operators) are imported
+ * from Vue's `@tanstack/db` and handed to the shared scenarios. Vue composables
+ * run inside an `effectScope` so `unmount` can dispose them via `scope.stop()`,
+ * which triggers the `watchEffect` `onInvalidate` cleanup.
+ *
+ */
+import {
+  BTreeIndex,
+  BasicIndex,
+  coalesce,
+  count,
+  createCollection,
+  createLiveQueryCollection,
+  createOptimisticAction,
+  eq,
+  groupKeys,
+  gt,
+  sum,
+} from '@tanstack/db'
+import { effectScope, nextTick, ref, watch } from 'vue'
+import { useLiveQuery } from '../src/useLiveQuery'
+import { createPublicationLog } from '../../db/tests/conformance/publication-log'
+import { conformanceSources } from '../../db/tests/conformance/source-handles'
+import { expectResultSurface } from '../../db/tests/conformance/result-laws'
+import { withScopeSetup } from '../../db/tests/conformance/scope-setup'
+import type { PooledLiveQueries } from '@tanstack/db'
+import type {
+  ConformanceResult,
+  ControllableHandle,
+  LiveQueryDriver,
+  LiveQueryHandle,
+  QueryBuild,
+} from '../../db/tests/conformance/contract'
+
+const sources = conformanceSources(
+  `conformance-vue`,
+  createCollection,
+  createLiveQueryCollection,
+)
+
+async function settle() {
+  await nextTick()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+}
+
+export function makeHandle(result: any, scope: ReturnType<typeof effectScope>) {
+  const handle: LiveQueryHandle = {
+    collection: () => result.collection?.value ?? null,
+    current(): ConformanceResult {
+      return expectResultSurface({
+        data: result.data?.value,
+        state: result.state?.value,
+        status: result.status?.value,
+        isReady: result.isReady?.value,
+        isLoadingError: result.isLoadingError?.value,
+        isCrashed: result.isCrashed?.value,
+        isSyncError: result.isSyncError?.value,
+        // vue-db exposes no `isEnabled`; derive it from status (status-derived).
+        isEnabled: result.status?.value !== `disabled`,
+        health: result.health?.value,
+      })
+    },
+    flush: settle,
+    async apply(fn: () => void) {
+      fn()
+      await settle()
+    },
+    unmount() {
+      scope.stop()
+    },
+  }
+  return handle
+}
+
+export function runInScope<R>(fn: () => R): {
+  result: R
+  scope: ReturnType<typeof effectScope>
+} {
+  const scope = effectScope()
+  let result!: R
+  withScopeSetup(
+    () =>
+      scope.run(() => {
+        result = fn()
+      }),
+    () => scope.stop(),
+  )
+  return { result, scope }
+}
+
+function mount(build: QueryBuild) {
+  const { result, scope } = runInScope(() => useLiveQuery(build as any))
+  return makeHandle(result, scope)
+}
+
+function mountCollection(collection: any) {
+  const { result, scope } = runInScope(() => useLiveQuery(collection))
+  return makeHandle(result, scope)
+}
+
+function mountConfig(
+  build: QueryBuild,
+  opts?: Parameters<LiveQueryDriver[`mountConfig`]>[1],
+) {
+  const { result, scope } = runInScope(() =>
+    useLiveQuery({ query: build, ...opts } as any),
+  )
+  return makeHandle(result, scope)
+}
+
+function mountDisabled() {
+  // Vue's disabled convention: the query callback returns undefined.
+  const { result, scope } = runInScope(() =>
+    useLiveQuery(() => undefined as any),
+  )
+  return makeHandle(result, scope)
+}
+
+function mountControllable<P>(
+  build: (q: any, param: P) => any,
+  initial: P,
+  opts?: { pool?: PooledLiveQueries; gcTime?: number },
+): ControllableHandle<P> {
+  const param = ref(initial) as { value: P }
+  const published = createPublicationLog()
+  const { result, scope } = runInScope(() => {
+    const query =
+      opts?.pool !== undefined || opts?.gcTime !== undefined
+        ? useLiveQuery(
+            {
+              ...opts,
+              query: (q: any) => build(q, param.value),
+            } as any,
+            [() => param.value],
+          )
+        : useLiveQuery((q: any) => build(q, param.value), [() => param.value])
+    // Vue renders the value present at each pre-flush.
+    watch(
+      () => [query.data.value, [...query.state.value.values()]],
+      ([data]) => published.record(data, query.state.value),
+      { flush: `pre`, immediate: true },
+    )
+    return query
+  })
+  const handle = makeHandle(result, scope)
+  return {
+    ...handle,
+    publications: published.values,
+    statePublications: published.stateValues,
+    async setParam(next: P, observe?: () => void) {
+      param.value = next
+      // The first paint after the change: the framework has flushed its
+      // reactive work, but no later task has run.
+      await nextTick()
+      observe?.()
+      published.record(result.data.value, result.state.value)
+      await settle()
+    },
+  }
+}
+
+export const vueDriver: LiveQueryDriver = {
+  name: `vue`,
+  parameterObservationCut: `nextTick before a later task`,
+  // Reactive reads decide when the query compiles again.
+  comparesQueryIdentity: false,
+  disabledRepresentation: `empty-reactive`,
+  ops: { eq, gt, count, sum, coalesce, groupKeys, createOptimisticAction },
+  indexTypes: { basic: BasicIndex, btree: BTreeIndex },
+  ...sources,
+  mount,
+  mountControllable,
+  mountCollection,
+  mountConfig,
+  mountDisabled,
+  limits: [],
+  features: { serverSnapshot: false, suspense: false, pooledEqFilters: true },
+}

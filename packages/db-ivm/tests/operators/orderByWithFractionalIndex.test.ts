@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'vitest'
+import { unaryOperator } from '../../src/unary-operator.js'
 import { D2 } from '../../src/d2.js'
 import { MultiSet } from '../../src/multiset.js'
 import {
+  GroupedTopKWithFractionalIndexOperator,
+  TopKWithFractionalIndexOperator,
   orderByWithFractionalIndex,
   output,
 } from '../../src/operators/index.js'
@@ -493,7 +496,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | undefined
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | undefined
 
       input.pipe(
         orderByWithFractionalIndex((item) => item.value, {
@@ -566,7 +570,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | undefined
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | undefined
 
       input.pipe(
         orderByWithFractionalIndex((item) => item.value, {
@@ -639,7 +644,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       input.pipe(
         orderByWithFractionalIndex((item) => item.value, {
@@ -727,7 +733,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       input.pipe(
         orderByWithFractionalIndex((item) => item.value, {
@@ -805,7 +812,8 @@ describe(`Operators`, () => {
       >()
 
       let windowFn:
-        ((options: { offset?: number; limit?: number }) => void) | null = null
+        | ((options: { offset?: number | null; limit?: number | null }) => void)
+        | null = null
 
       input.pipe(
         orderByWithFractionalIndex((item) => item.value, {
@@ -863,8 +871,8 @@ describe(`Operators`, () => {
       )
       expect(moveSortedValues2).toEqual([]) // No elements available at offset 5
 
-      // Move to a negative offset and limit (should show no elements)
-      windowFn!({ offset: -5, limit: 2 })
+      // A rejected negative offset keeps the prior empty window.
+      expect(() => windowFn!({ offset: -5, limit: 2 })).toThrow(RangeError)
       graph.run()
 
       const moveResult3 = tracker.getResult(compareFractionalIndex)
@@ -916,3 +924,88 @@ function sortByKeyAndIndex(results: Array<any>) {
       },
     )
 }
+
+test(`captures supported inherited ordering options without reading unrelated getters`, () => {
+  const graph = new D2()
+  const input = graph.newInput<[number, number]>()
+  const values: Array<number> = []
+  const options = Object.create({ limit: 1 }) as { limit: number }
+  Object.defineProperty(options, `unrelated`, {
+    enumerable: true,
+    get() {
+      throw new Error(`unrelated option read`)
+    },
+  })
+  const order = orderByWithFractionalIndex<[number, number], number>(
+    (value) => value,
+    options,
+  )
+  // Stable authored values leave the option capture phase free.
+  input.pipe(
+    order,
+    output((message) => {
+      for (const [[, [value]]] of message.getInner()) values.push(value)
+    }),
+  )
+  graph.finalize()
+  input.sendData(
+    new MultiSet([
+      [[1, 2], 1],
+      [[2, 1], 1],
+    ]),
+  )
+  graph.run()
+  expect(values).toEqual([1])
+})
+
+test(`dispatches consolidated input through a subclass's processElement override`, () => {
+  const graph = new D2()
+  const input = graph.newInput<[number, number]>()
+  const weights: Array<number> = []
+  class ObservedTopK extends TopKWithFractionalIndexOperator<number, number> {
+    override processElement(
+      ...args: Parameters<
+        TopKWithFractionalIndexOperator<number, number>['processElement']
+      >
+    ): void {
+      weights.push(args[2])
+      super.processElement(...args)
+    }
+  }
+  input.pipe(unaryOperator(ObservedTopK, (a: number, b: number) => a - b, {}))
+  graph.finalize()
+  input.sendData(
+    new MultiSet([
+      [[1, 2], 1],
+      [[1, 2], 1],
+    ]),
+  )
+  graph.run()
+  expect(weights).toEqual([2])
+})
+
+test(`keeps the ungrouped processElement hook out of grouped execution`, () => {
+  const graph = new D2()
+  const input = graph.newInput<[number, number]>()
+  const values: Array<number> = []
+  class GroupedTopK extends GroupedTopKWithFractionalIndexOperator<
+    number,
+    number
+  > {
+    processElement() {
+      throw new Error(`grouped operator dispatched the ungrouped hook`)
+    }
+  }
+  input.pipe(
+    unaryOperator(GroupedTopK, (a: number, b: number) => a - b, {
+      groupKeyFn: () => 0,
+    }),
+    output((message) => {
+      for (const [[, [value]]] of message.getInner()) values.push(value)
+    }),
+  )
+  graph.finalize()
+  input.sendData(new MultiSet([[[1, 2], 1]]))
+  graph.run()
+  expect(values).toEqual([2])
+})

@@ -3,11 +3,31 @@
 // functions neither compute an expected product result nor replace that helper:
 // they pass its already-computed judgment to oracleProperty without changing
 // the observation cut or catching setup, production, or cleanup failures.
-import { pass, violation } from './oracle-property'
+import {
+  OracleCheckpointFailure,
+  OracleDataError,
+  OracleFailureReport,
+  OracleModelError,
+  OracleViolation,
+  pass,
+  violation,
+} from './oracle-property'
 import type { Observation, Verdict } from './oracle-property'
 
 const comparisonFailures = new WeakMap<Error, string>()
 const judgments = new WeakMap<object, Verdict>()
+
+/** Keep framework/probe failures outside a recorded production result. */
+export function rethrowOracleFailure(error: unknown): void {
+  if (
+    error instanceof OracleDataError ||
+    error instanceof OracleModelError ||
+    error instanceof OracleViolation ||
+    error instanceof OracleCheckpointFailure ||
+    error instanceof OracleFailureReport
+  )
+    throw error
+}
 
 /** Mark an error at an explicit semantic comparison failure, preserving it. */
 export function rejectAt(checkpoint: string, error: Error): never {
@@ -46,17 +66,18 @@ export function oracleAssertion<T>(checkpoint: string, compare: () => T): T {
   }
 }
 
-function comparisonCheckpoint(
+export function comparisonCheckpoint(
   error: unknown,
+  markedComparisons: WeakMap<Error, string>,
   seen = new Set<unknown>(),
 ): string | undefined {
   if (!(error instanceof Error) || seen.has(error)) return undefined
   seen.add(error)
-  const own = comparisonFailures.get(error)
+  const own = markedComparisons.get(error)
   if (own !== undefined) return own
   if (error instanceof AggregateError) {
     const checkpoints = error.errors.map((failure: unknown) =>
-      comparisonCheckpoint(failure, new Set(seen)),
+      comparisonCheckpoint(failure, markedComparisons, new Set(seen)),
     )
     // A mixed comparison/cleanup aggregate remains the original driver error.
     return checkpoints.length > 0 &&
@@ -64,7 +85,7 @@ function comparisonCheckpoint(
       ? checkpoints[0]
       : undefined
   }
-  return comparisonCheckpoint(error.cause, seen)
+  return comparisonCheckpoint(error.cause, markedComparisons, seen)
 }
 
 /** Run the complete existing independent helper. Its authored assertions stay
@@ -80,7 +101,7 @@ export async function recordAssertionJudgment(
   try {
     await judge()
   } catch (error) {
-    const checkpoint = comparisonCheckpoint(error)
+    const checkpoint = comparisonCheckpoint(error, comparisonFailures)
     if (checkpoint === undefined) throw error
     verdict = {
       kind: `violation`,

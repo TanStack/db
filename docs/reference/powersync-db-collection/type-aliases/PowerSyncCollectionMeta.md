@@ -55,6 +55,18 @@ Serializes a collection value to the SQLite type
 
 ***
 
+### syncSignal?
+
+```ts
+optional syncSignal?: AbortSignal;
+```
+
+Defined in: [definitions.ts:299](https://github.com/TanStack/db/blob/main/packages/powersync-db-collection/src/definitions.ts#L299)
+
+The current native sync run. A transactor captures it before taking a lock.
+
+***
+
 ### tableName
 
 ```ts

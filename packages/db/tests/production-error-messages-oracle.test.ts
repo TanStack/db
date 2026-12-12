@@ -72,6 +72,7 @@ import { dirname, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, vi } from 'vitest'
+import fc from 'fast-check'
 import * as Errors from '../src/index'
 import { codedWarning } from '../src/error-message'
 import { errorSampleArguments } from './error-sample-arguments'
@@ -80,8 +81,15 @@ import { findErrorSites } from './error-sites-oracle'
 import { withErrorDocsFixture } from './generate-error-docs-fixture'
 import { oracleProperty, violation } from './oracle-config.js'
 import { flushPromises } from './utils.js'
+import { withOracleCleanup } from './oracle-cleanup.js'
+import { receiveInitialLoad } from './source-health-initial-load-driver.js'
+import {
+  checkInitialLoadSnapshot,
+  modelInitialLoad,
+} from './source-health-initial-load-oracle.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from './oracle-assertion-adapter.js'
@@ -90,6 +98,9 @@ import {
   expectCodesDocumented,
   sitesPath,
 } from './production-error-messages-docs-oracle'
+import type { InitialLoadTrace } from './source-health-initial-load-driver.js'
+import type { InitialLoadHistory } from './source-health-initial-load-oracle.js'
+import type { Observation, Verdict } from './oracle-config.js'
 
 const testsDirectory = dirname(fileURLToPath(import.meta.url))
 const devMessages: Record<string, Array<string>> = JSON.parse(
@@ -433,10 +444,14 @@ describe(`production error messages`, () => {
     // bundles drop the whole module. The bundle check proves that erasure.
     const developmentOnlyFiles = new Set([`collection/config-errors.ts`])
 
+    // Mark only the authored matcher cuts. Source reads, JSON parsing and
+    // type analysis stay outside, so their failures keep the driver path.
     function expectEverySiteCoded(): void {
-      expect(
-        sites.plain.filter(({ file }) => !developmentOnlyFiles.has(file)),
-      ).toEqual([])
+      oracleAssertion(`source sites: coded library text`, () =>
+        expect(
+          sites.plain.filter(({ file }) => !developmentOnlyFiles.has(file)),
+        ).toEqual([]),
+      )
     }
 
     function expectSiteMessagesFrozen(): void {
@@ -451,8 +466,12 @@ describe(`production error messages`, () => {
           },
         ]),
       )
-      expect(sites.coded).toHaveLength(Object.keys(current).length)
-      expect(current).toEqual(frozen)
+      oracleAssertion(`source sites: unique site codes`, () =>
+        expect(sites.coded).toHaveLength(Object.keys(current).length),
+      )
+      oracleAssertion(`source sites: frozen messages and codes`, () =>
+        expect(current).toEqual(frozen),
+      )
     }
 
     function expectShowableValuesPassed(): void {
@@ -460,17 +479,19 @@ describe(`production error messages`, () => {
         for (const interpolation of site.interpolations.filter(
           ({ showable }) => showable,
         ))
-          expect(
-            // A value covers an interpolation that contains it, such as
-            // `key` in `String(key)`, or one it contains, such as
-            // `syncFailure` in `syncFailure !== undefined`.
-            site.values.some(
-              ({ expression, parts }) =>
-                interpolation.parts.includes(expression) ||
-                parts.includes(interpolation.expression),
-            ),
-            `${site.file} error ${site.code} drops \${${interpolation.expression}}`,
-          ).toBe(true)
+          oracleAssertion(`source sites: shown interpolation values`, () =>
+            expect(
+              // A value covers an interpolation that contains it, such as
+              // `key` in `String(key)`, or one it contains, such as
+              // `syncFailure` in `syncFailure !== undefined`.
+              site.values.some(
+                ({ expression, parts }) =>
+                  interpolation.parts.includes(expression) ||
+                  parts.includes(interpolation.expression),
+              ),
+              `${site.file} error ${site.code} drops \${${interpolation.expression}}`,
+            ).toBe(true),
+          )
     }
 
     // Production lines never carry plain objects, such as rows.
@@ -480,7 +501,9 @@ describe(`production error messages`, () => {
           .filter(({ showable }) => !showable)
           .map(({ expression }) => `${file} error ${code}: ${expression}`),
       )
-      expect(hidden).toEqual([])
+      oracleAssertion(`source sites: showable code values`, () =>
+        expect(hidden).toEqual([]),
+      )
     }
 
     function expectClassGuardCodes(): void {
@@ -488,8 +511,10 @@ describe(`production error messages`, () => {
         readFileSync(codesPath, `utf8`),
       )
       for (const guard of sites.classGuards)
-        expect(guard.code, `${guard.file} ${guard.name}`).toBe(
-          codes[guard.name],
+        oracleAssertion(`source sites: class guard codes`, () =>
+          expect(guard.code, `${guard.file} ${guard.name}`).toBe(
+            codes[guard.name],
+          ),
         )
     }
 
@@ -499,17 +524,21 @@ describe(`production error messages`, () => {
     function expectDevelopmentOnlyLiteralsFrozen(): void {
       const frozenRegions: Array<{ file: string; literals: Array<string> }> =
         JSON.parse(readFileSync(developmentOnlyPath, `utf8`))
-      expect(sites.developmentOnly).toEqual(frozenRegions)
+      oracleAssertion(`source sites: frozen developer hints`, () =>
+        expect(sites.developmentOnly).toEqual(frozenRegions),
+      )
     }
 
     // The warning and sink laws read where a message is used, so a coded
     // message is used where it is written, not stored first.
     function expectCodedMessagesUsedInPlace(): void {
-      expect(
-        sites.coded
-          .filter(({ stored }) => stored)
-          .map(({ file, code }) => `${file} ${code}`),
-      ).toEqual([])
+      oracleAssertion(`source sites: coded messages are used in place`, () =>
+        expect(
+          sites.coded
+            .filter(({ stored }) => stored)
+            .map(({ file, code }) => `${file} ${code}`),
+        ).toEqual([]),
+      )
     }
 
     // A warning says so (maintainer decision, 2026-10-08): a console.warn
@@ -518,9 +547,14 @@ describe(`production error messages`, () => {
       const mismatched = sites.coded
         .filter(({ kind, inWarn }) => (kind === `warning`) !== inWarn)
         .map(({ file, code, kind }) => `${file} ${kind} ${code}`)
-      expect(mismatched).toEqual([])
-      expect(codedWarning(7, { key: 1 })).toBe(
-        `TanStack DB warning 7 (key=1): ${docsUrl}#warning-7`,
+      oracleAssertion(`source sites: warning message kind`, () =>
+        expect(mismatched).toEqual([]),
+      )
+      const warning = codedWarning(7, { key: 1 })
+      oracleAssertion(`source sites: documented warning line`, () =>
+        expect(warning).toBe(
+          `TanStack DB warning 7 (key=1): ${docsUrl}#warning-7`,
+        ),
       )
     }
 
@@ -529,7 +563,11 @@ describe(`production error messages`, () => {
         readFileSync(codesPath, `utf8`),
       )
       const classCodes = new Set(Object.values(codes))
-      expect(sites.coded.filter(({ code }) => classCodes.has(code))).toEqual([])
+      oracleAssertion(`source sites: separate class and site codes`, () =>
+        expect(sites.coded.filter(({ code }) => classCodes.has(code))).toEqual(
+          [],
+        ),
+      )
     }
 
     const siteChecks: ReadonlyArray<readonly [string, () => void]> = [
@@ -564,7 +602,15 @@ describe(`production error messages`, () => {
     oracleProperty({
       id: `production-errors.sites`,
       law: errorMessagesLaw,
-      owns: [`src/errors.ts`, `src/error-message.ts`],
+      // The census reads these messages at their source sites. Window and
+      // initial-load failures keep their diagnostic contract independently
+      // of the runtime oracles that judge error identity and publication.
+      owns: [
+        `src/errors.ts`,
+        `src/error-message.ts`,
+        `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow`,
+        `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.recordSubsetError`,
+      ],
       histories: siteChecks.map(([name]) => name),
       label: (name) => name,
       resolve: (name) => ({
@@ -685,6 +731,430 @@ describe(`production error messages`, () => {
             { actual, expected },
           )
     },
+  })
+
+  /**
+   * The frozen site law also owns the message that an actual failed initial
+   * ordered load writes. The source census cannot see a runtime-only mutation.
+   * Reuse the initial-load receiver/model for its native path and Error identity;
+   * this property adds only the declared build mode and console observation.
+   * The four required constructions enter each mode/outcome at least five times
+   * per complete campaign. Reach uses the held request and native settlement,
+   * never whether the diagnostic is correct. The completed-record callback
+   * snapshots initial diagnostics before native cleanup; the complete raw calls
+   * and cleanup diagnostics stay in the trace. Both outer restorations run even
+   * when one fails, without turning an apparatus fault into expected text.
+   */
+  type InitialDiagnosticHistory = InitialLoadHistory & {
+    mode: `development` | `production`
+    // Generator bookkeeping: the production state this construction must enter.
+    requiredState: string | null
+  }
+  type ConsoleArgument = {
+    type: string
+    value?: string | number | boolean | null
+  }
+  type InitialDiagnosticTrace = {
+    mode: string | undefined
+    load: InitialLoadTrace
+    // Full raw session calls retain native cleanup diagnostics as apparatus data.
+    calls: Array<Array<ConsoleArgument>>
+    // Only this snapshot belongs to the completed initial diagnostic phase.
+    diagnosticCalls: Array<Array<ConsoleArgument>>
+  }
+
+  // Preserve raw primitive values and argument arity/type. Original Error
+  // identity is observed through preload/health, not console serialization.
+  function captureConsoleCalls(
+    calls: ReadonlyArray<ReadonlyArray<unknown>>,
+  ): Array<Array<ConsoleArgument>> {
+    return calls.map((args) =>
+      args.map((value): ConsoleArgument => ({
+        type: typeof value,
+        ...(value === null ||
+        [`string`, `number`, `boolean`].includes(typeof value)
+          ? { value: value as string | number | boolean | null }
+          : {}),
+      })),
+    )
+  }
+  const diagnosticCells = [
+    {
+      mode: `development`,
+      outcome: `reject`,
+      state: `development initial rejection`,
+    },
+    {
+      mode: `development`,
+      outcome: `fulfill`,
+      state: `development initial fulfillment`,
+    },
+    {
+      mode: `production`,
+      outcome: `reject`,
+      state: `production initial rejection`,
+    },
+    {
+      mode: `production`,
+      outcome: `fulfill`,
+      state: `production initial fulfillment`,
+    },
+  ] as const
+  const diagnosticValues = {
+    width: fc.integer({ min: 1, max: 2 }),
+    firstId: fc.integer({ min: -3, max: 3 }),
+    extraRows: fc.integer({ min: 0, max: 3 }),
+    message: fc.oneof(
+      fc.string({ maxLength: 64 }),
+      fc.constantFrom(
+        ``,
+        `quote" and \\`,
+        `line\nbreak`,
+        `line\u2028break\u2029`,
+      ),
+    ),
+    construction: fc.constant(`random` as const),
+  }
+  // Constructed named-state histories must be members of the arbitrary too.
+  const diagnosticHistories: fc.Arbitrary<InitialDiagnosticHistory> = fc.oneof(
+    fc.record({
+      ...diagnosticValues,
+      mode: fc.constantFrom(`development` as const, `production` as const),
+      outcome: fc.constantFrom(`reject` as const, `fulfill` as const),
+      requiredState: fc.constant(null),
+    }),
+    ...diagnosticCells.map((cell) =>
+      fc.record({
+        ...diagnosticValues,
+        mode: fc.constant(cell.mode),
+        outcome: fc.constant(cell.outcome),
+        requiredState: fc.constant(cell.state),
+      }),
+    ),
+  )
+  const diagnosticConstructions = diagnosticCells.map((cell) => ({
+    name: cell.state,
+    enters: [cell.state],
+    build: (history: InitialDiagnosticHistory): InitialDiagnosticHistory => ({
+      ...history,
+      mode: cell.mode,
+      outcome: cell.outcome,
+      requiredState: cell.state,
+    }),
+  }))
+
+  // The catalog, not current source or console output, supplies the full body.
+  // The public production format shows a primitive string as one-line JSON.
+  function initialDiagnosticMessage(history: InitialDiagnosticHistory): string {
+    if (history.mode === `development`)
+      return effectConsoleSites[229]!.template.replace(
+        '${normalized.message}',
+        () => history.message,
+      )
+    const cause = JSON.stringify(history.message)
+      .replaceAll(`\u2028`, `\\u2028`)
+      .replaceAll(`\u2029`, `\\u2029`)
+    return `TanStack DB error 229 (cause=${cause}): ${docsUrl}#error-229`
+  }
+
+  function enteredDiagnosticState(
+    history: InitialDiagnosticHistory,
+    trace: InitialDiagnosticTrace,
+  ): string | undefined {
+    const held = trace.load.held
+    const active = held.loads.filter((load) => !load.aborted)
+    const request = active[0]
+    if (
+      trace.mode !== history.mode ||
+      held.status !== `loading` ||
+      held.preload.kind !== `pending` ||
+      held.sourceStatus !== `ready` ||
+      held.sourceHealth.error !== null ||
+      held.sourceHealth.failureReason !== null ||
+      active.length !== 1 ||
+      !request?.ordered ||
+      request.limit !== history.width ||
+      request.outcome !== `pending`
+    )
+      return undefined
+    const settled = trace.load.settled.loads.find(
+      (load) => load.serial === request.serial,
+    )
+    const outcome = history.outcome === `reject` ? `rejected` : `fulfilled`
+    if (settled?.outcome !== outcome) return undefined
+    if (
+      history.outcome === `reject` &&
+      !trace.load.settled.fatalEntries.some(
+        (entry) => entry.fatal && entry.status === `loading`,
+      )
+    )
+      return undefined
+    return diagnosticCells.find(
+      (cell) => cell.mode === history.mode && cell.outcome === history.outcome,
+    )!.state
+  }
+
+  function checkInitialDiagnostic(
+    history: InitialDiagnosticHistory,
+    observations: ReadonlyArray<Observation>,
+    expected: string,
+  ): Verdict {
+    const trace = observations.find(
+      (entry) => entry.checkpoint === `initial diagnostic trace`,
+    )?.value as InitialDiagnosticTrace | undefined
+    if (!trace)
+      return violation(
+        `initial diagnostic trace`,
+        `missing native receiving trace`,
+        `initial diagnostic observation`,
+      )
+    // Existing public settlement/health checks retain the original Error token.
+    // A same-message replacement Error therefore cannot pass on text alone.
+    for (const snapshot of [trace.load.settled, trace.load.later]) {
+      const result = checkInitialLoadSnapshot(
+        snapshot,
+        modelInitialLoad(history),
+        `initial diagnostic settlement`,
+      )
+      if (result.kind === `violation`) return result
+    }
+    if (
+      history.requiredState !== null &&
+      !observations.some(
+        (entry) =>
+          entry.checkpoint === `reach` && entry.value === history.requiredState,
+      )
+    )
+      return violation(
+        `reach`,
+        `the construction did not enter ${history.requiredState}`,
+        `initial diagnostic reach`,
+      )
+    if (enteredDiagnosticState(history, trace) === undefined)
+      return violation(
+        `initial diagnostic trace`,
+        `the native initial-load premise was not reached`,
+        `initial diagnostic reach`,
+      )
+    if (history.outcome === `fulfill`) {
+      if (trace.diagnosticCalls.length !== 0)
+        return violation(
+          `initial diagnostic console`,
+          `a successful initial load wrote an error diagnostic`,
+          `initial subset diagnostic text`,
+        )
+    } else {
+      if (trace.diagnosticCalls.length === 0)
+        return violation(
+          `initial diagnostic console`,
+          `the initial failure diagnostic is missing`,
+          `initial subset diagnostic text`,
+        )
+      for (const call of trace.diagnosticCalls) {
+        const first = call[0]
+        const raw = first?.type === `string` ? first.value : undefined
+        // The existing dev-only decoration is not a new exact-prefix law.
+        // Keep the complete raw argument in the trace; compare the frozen body.
+        const body =
+          typeof raw === `string` && history.mode === `development`
+            ? raw.replace(/^\[Live Query Error\] /, ``)
+            : raw
+        if (body !== expected)
+          return violation(
+            `initial diagnostic console`,
+            `the initial failure diagnostic changed`,
+            `initial subset diagnostic text`,
+            { actual: call, expected },
+          )
+      }
+    }
+    if (trace.load.cleanupErrors?.length)
+      return violation(
+        `initial diagnostic cleanup`,
+        `native initial-load cleanup failed`,
+        `initial diagnostic cleanup`,
+        { actual: trace.load.cleanupErrors, expected: [] },
+      )
+    return { kind: `pass` }
+  }
+
+  function corruptInitialDiagnostic(
+    observations: ReadonlyArray<Observation>,
+    corrupt: (trace: InitialDiagnosticTrace) => InitialDiagnosticTrace,
+  ): ReadonlyArray<Observation> {
+    return observations.map((entry) =>
+      entry.checkpoint === `initial diagnostic trace`
+        ? { ...entry, value: corrupt(entry.value as InitialDiagnosticTrace) }
+        : entry,
+    )
+  }
+
+  oracleProperty({
+    id: `production-errors.initial-subset-console`,
+    law: {
+      statement: `A real initial ordered subset failure writes its frozen development body or coded production line while preserving the original Error in preload and health.`,
+      authority: `The existing 2026-10-07/08 error-message decisions, frozen site229 and docs/errors.md; ARCHITECTURE laws10/16/17 supply the initial-load and original-cause neighbors.`,
+      limits: `One current held ordered load on a ready healthy source, primitive messages, widths1/2, Node development/production modes. No process-absent browser, build erasure, after-ready request, replay, abort, exact dev-prefix or global log-volume promise.`,
+    },
+    owns: [
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.recordSubsetError`,
+    ],
+    histories: {
+      arbitrary: diagnosticHistories,
+      runs: 24,
+      fixedSeeds: [20261203],
+      states: diagnosticCells.map((cell) => cell.state),
+      constructed: diagnosticConstructions,
+      bases: 5,
+    },
+    model: initialDiagnosticMessage,
+    driver: async (history, observe) => {
+      const consoleError = vi
+        .spyOn(console, `error`)
+        .mockImplementation(() => {})
+      await withOracleCleanup(async () => {
+        vi.stubEnv(`NODE_ENV`, history.mode)
+        const mode = process.env.NODE_ENV
+        const phases: Array<InitialDiagnosticTrace[`diagnosticCalls`]> = []
+        const load = await receiveInitialLoad(history, {
+          probeFatalEntry: true,
+          // The existing receiver marks completed recording before native
+          // cleanup. This callback records only; the check still owns text.
+          onRecorded: () => {
+            const calls = captureConsoleCalls(consoleError.mock.calls)
+            phases.push(calls)
+            observe(`initial diagnostic console`, calls)
+          },
+        })
+        if (phases.length !== 1)
+          throw new Error(`Expected exactly one initial diagnostic phase cut`)
+        const trace: InitialDiagnosticTrace = {
+          mode,
+          load,
+          calls: captureConsoleCalls(consoleError.mock.calls),
+          diagnosticCalls: phases[0]!,
+        }
+        observe(`initial diagnostic trace`, trace)
+        const state = enteredDiagnosticState(history, trace)
+        if (state !== undefined) observe(`reach`, state)
+        if (load.cleanupErrors?.length)
+          observe(`initial diagnostic cleanup`, load.cleanupErrors)
+      }, [() => consoleError.mockRestore(), () => vi.unstubAllEnvs()])
+    },
+    check: checkInitialDiagnostic,
+    calibrations: [
+      ...diagnosticConstructions.map((construction) => ({
+        name: `requires ${construction.name}`,
+        history: { constructed: construction.name },
+        law: `initial diagnostic reach`,
+        difference: `the construction did not enter ${construction.name}`,
+        corrupt: (observations: ReadonlyArray<Observation>) =>
+          observations.filter(
+            (entry) =>
+              !(
+                entry.checkpoint === `reach` &&
+                entry.value === construction.name
+              ),
+          ),
+      })),
+      ...(
+        [
+          [`development`, `development initial rejection`],
+          [`production`, `production initial rejection`],
+        ] as const
+      ).map(([mode, construction]) => ({
+        name: `rejects the other mode's initial diagnostic in ${mode}`,
+        history: { constructed: construction },
+        law: `initial subset diagnostic text`,
+        corrupt: (
+          observations: ReadonlyArray<Observation>,
+          history: InitialDiagnosticHistory,
+        ) =>
+          corruptInitialDiagnostic(observations, (trace) => ({
+            ...trace,
+            diagnosticCalls: [
+              [
+                {
+                  type: `string`,
+                  value: initialDiagnosticMessage({
+                    ...history,
+                    mode: mode === `development` ? `production` : `development`,
+                  }),
+                },
+              ],
+            ],
+          })),
+      })),
+      {
+        name: `rejects a missing initial failure diagnostic`,
+        history: { constructed: `development initial rejection` },
+        law: `initial subset diagnostic text`,
+        corrupt: (observations) =>
+          corruptInitialDiagnostic(observations, (trace) => ({
+            ...trace,
+            diagnosticCalls: [],
+          })),
+      },
+      {
+        name: `rejects a changed production cause`,
+        history: { constructed: `production initial rejection` },
+        law: `initial subset diagnostic text`,
+        corrupt: (observations, history) =>
+          corruptInitialDiagnostic(observations, (trace) => ({
+            ...trace,
+            diagnosticCalls: [
+              [
+                {
+                  type: `string`,
+                  value: initialDiagnosticMessage({
+                    ...history,
+                    message: `${history.message} changed`,
+                  }),
+                },
+              ],
+            ],
+          })),
+      },
+      {
+        name: `rejects a same-message replacement Error`,
+        history: { constructed: `development initial rejection` },
+        law: `initial preload`,
+        corrupt: (observations) =>
+          corruptInitialDiagnostic(observations, (trace) => ({
+            ...trace,
+            load: {
+              ...trace.load,
+              settled: {
+                ...trace.load.settled,
+                preload: { kind: `rejected`, cause: `unknown` },
+              },
+            },
+          })),
+      },
+      {
+        name: `keeps a diagnostic mismatch primary with cleanup diagnostics`,
+        history: { constructed: `development initial rejection` },
+        law: `initial subset diagnostic text`,
+        difference: `the initial failure diagnostic changed`,
+        corrupt: (observations, history) =>
+          corruptInitialDiagnostic(observations, (trace) => ({
+            ...trace,
+            diagnosticCalls: [
+              [
+                {
+                  type: `string`,
+                  value: `${initialDiagnosticMessage(history)} changed`,
+                },
+              ],
+            ],
+            load: {
+              ...trace.load,
+              cleanupErrors: [`secondary cleanup failure`],
+            },
+          })),
+      },
+    ],
+    timeout: 120_000,
   })
 
   oracleProperty({

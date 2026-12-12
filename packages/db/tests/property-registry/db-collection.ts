@@ -3,7 +3,7 @@
 // (2026-11-11) added. See index.ts.
 import type { ConvertedOwnerGroup } from './index.js'
 
-export const properties: ReadonlyArray<string> = [
+export const enumeratedProperties: ReadonlyArray<string> = [
   // section: publication
   `subscription-lifecycle.publication-selection`,
   `subscription-lifecycle.publication-deferral-cleanup`,

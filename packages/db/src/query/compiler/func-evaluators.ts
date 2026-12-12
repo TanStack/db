@@ -16,16 +16,11 @@ function unary(evaluate: (value: unknown) => unknown) {
       evaluate(argument!(data))
 }
 
-// Numeric functions share left-to-right argument evaluation.
-function binary(
-  evaluate: (
-    left: number | null | undefined,
-    right: number | null | undefined,
-  ) => unknown,
-) {
+// Numeric functions share left-to-right argument evaluation and nullish zeros.
+function binary(evaluate: (left: number, right: number) => unknown) {
   return ([left, right]: Array<FuncArgEvaluator>): FuncArgEvaluator =>
     (data) =>
-      evaluate(left!(data), right!(data))
+      evaluate(left!(data) ?? 0, right!(data) ?? 0)
 }
 
 /**
@@ -84,33 +79,33 @@ export function compileEq(
 }
 
 function compileComparison(
-  compiledArgs: Array<FuncArgEvaluator>,
   isGt: boolean,
   allowEq: boolean,
-): FuncArgEvaluator {
-  const argA = compiledArgs[0]!
-  const argB = compiledArgs[1]!
-  return (data) => {
-    const a = argA(data)
-    const b = argB(data)
-    if (isUnknown(a) || isUnknown(b)) return null
-    if (isUnorderable(a) || isUnorderable(b)) {
-      const primary = isGt ? a : b
-      const secondary = isGt ? b : a
-      return allowEq
-        ? isUnorderable(primary)
-        : isUnorderable(primary) && !isUnorderable(secondary)
+): (compiledArgs: Array<FuncArgEvaluator>) => FuncArgEvaluator {
+  return (compiledArgs) => {
+    const argA = compiledArgs[0]!
+    const argB = compiledArgs[1]!
+    return (data) => {
+      const a = argA(data)
+      const b = argB(data)
+      if (isUnknown(a) || isUnknown(b)) return null
+      if (isUnorderable(a) || isUnorderable(b)) {
+        const primary = isGt ? a : b
+        const secondary = isGt ? b : a
+        return allowEq
+          ? isUnorderable(primary)
+          : isUnorderable(primary) && !isUnorderable(secondary)
+      }
+      const cmp = compareValues(a, b)
+      return cmp === 0 ? allowEq : isGt ? cmp > 0 : cmp < 0
     }
-    const cmp = compareValues(a, b)
-    return cmp === 0 ? allowEq : isGt ? cmp > 0 : cmp < 0
   }
 }
 
 function compileLogical(
-  compiledArgs: Array<FuncArgEvaluator>,
   shortCircuit: boolean,
-): FuncArgEvaluator {
-  return (data) => {
+): (compiledArgs: Array<FuncArgEvaluator>) => FuncArgEvaluator {
+  return (compiledArgs) => (data) => {
     let hasUnknown = false
     for (const compiledArg of compiledArgs) {
       const result = compiledArg(data)
@@ -238,16 +233,17 @@ function evaluateLike(
 }
 
 function compileLikePattern(
-  compiledArgs: Array<FuncArgEvaluator>,
   caseInsensitive: boolean,
-): FuncArgEvaluator {
-  const valueEvaluator = compiledArgs[0]!
-  const patternEvaluator = compiledArgs[1]!
-  return (data) => {
-    const value = valueEvaluator(data)
-    const pattern = patternEvaluator(data)
-    if (isUnknown(value) || isUnknown(pattern)) return null
-    return evaluateLike(value, pattern, caseInsensitive)
+): (compiledArgs: Array<FuncArgEvaluator>) => FuncArgEvaluator {
+  return (compiledArgs) => {
+    const valueEvaluator = compiledArgs[0]!
+    const patternEvaluator = compiledArgs[1]!
+    return (data) => {
+      const value = valueEvaluator(data)
+      const pattern = patternEvaluator(data)
+      if (isUnknown(value) || isUnknown(pattern)) return null
+      return evaluateLike(value, pattern, caseInsensitive)
+    }
   }
 }
 
@@ -318,16 +314,13 @@ export function compileCaseWhen(
 }
 
 function toDateValue(value: any): Date | null {
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? null : value
-  }
-
-  if (typeof value === `string` || typeof value === `number`) {
-    const parsed = new Date(value)
-    return Number.isNaN(parsed.getTime()) ? null : parsed
-  }
-
-  return null
+  const date =
+    value instanceof Date
+      ? value
+      : typeof value === `string` || typeof value === `number`
+        ? new Date(value)
+        : null
+  return date === null || Number.isNaN(date.getTime()) ? null : date
 }
 
 function evaluateStrftime(format: string, date: Date): string {
@@ -362,16 +355,16 @@ const builtInFuncCompilers = {
   array: (args: Array<FuncArgEvaluator>) => (data: unknown) =>
     args.map((evaluate) => evaluate(data)),
   eq: compileEq,
-  gt: (args: Array<FuncArgEvaluator>) => compileComparison(args, true, false),
-  gte: (args: Array<FuncArgEvaluator>) => compileComparison(args, true, true),
-  lt: (args: Array<FuncArgEvaluator>) => compileComparison(args, false, false),
-  lte: (args: Array<FuncArgEvaluator>) => compileComparison(args, false, true),
-  and: (args: Array<FuncArgEvaluator>) => compileLogical(args, false),
-  or: (args: Array<FuncArgEvaluator>) => compileLogical(args, true),
+  gt: compileComparison(true, false),
+  gte: compileComparison(true, true),
+  lt: compileComparison(false, false),
+  lte: compileComparison(false, true),
+  and: compileLogical(false),
+  or: compileLogical(true),
   not: compileNot,
   in: compileIn,
-  like: (args: Array<FuncArgEvaluator>) => compileLikePattern(args, false),
-  ilike: (args: Array<FuncArgEvaluator>) => compileLikePattern(args, true),
+  like: compileLikePattern(false),
+  ilike: compileLikePattern(true),
   upper: unary((value) =>
     typeof value === `string` ? value.toUpperCase() : value,
   ),
@@ -384,10 +377,10 @@ const builtInFuncCompilers = {
   concat: compileConcat,
   coalesce: compileCoalesce,
   caseWhen: compileCaseWhen,
-  add: binary((a, b) => (a ?? 0) + (b ?? 0)),
-  subtract: binary((a, b) => (a ?? 0) - (b ?? 0)),
-  multiply: binary((a, b) => (a ?? 0) * (b ?? 0)),
-  divide: binary((a, b) => ((b ?? 0) !== 0 ? (a ?? 0) / b! : null)),
+  add: binary((a, b) => a + b),
+  subtract: binary((a, b) => a - b),
+  multiply: binary((a, b) => a * b),
+  divide: binary((a, b) => (b !== 0 ? a / b : null)),
   date: unary(
     (value) => toDateValue(value)?.toISOString().slice(0, 10) ?? null,
   ),

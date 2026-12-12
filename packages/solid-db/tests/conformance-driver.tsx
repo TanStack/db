@@ -1,0 +1,201 @@
+/**
+ * Solid driver for the shared live-query conformance suite.
+ * This module is the production driver; it states no expected results.
+ *
+ * Each mount runs inside a `createRoot` so `unmount` disposes via the captured
+ * dispose fn; the root stays alive between mount and reads so Solid's reactive
+ * getters stay current. Solid auto-tracks signals, so controllable inputs use a
+ * signal read inside the query fn (no deps array). Collection/config inputs are
+ * passed as accessors, per Solid's arity-based input detection.
+ *
+ */
+import {
+  BTreeIndex,
+  BasicIndex,
+  coalesce,
+  count,
+  createCollection,
+  createLiveQueryCollection,
+  createOptimisticAction,
+  eq,
+  groupKeys,
+  gt,
+  sum,
+} from '@tanstack/db'
+import { createRenderEffect, createRoot, createSignal } from 'solid-js'
+import { createStore } from 'solid-js/store'
+import { useLiveQuery } from '../src/useLiveQuery'
+import { createPublicationLog } from '../../db/tests/conformance/publication-log'
+import { conformanceSources } from '../../db/tests/conformance/source-handles'
+import { expectResultSurface } from '../../db/tests/conformance/result-laws'
+import { withScopeSetup } from '../../db/tests/conformance/scope-setup'
+import type { PooledLiveQueries } from '@tanstack/db'
+import type {
+  ConformanceResult,
+  ControllableHandle,
+  LiveQueryDriver,
+  LiveQueryHandle,
+  QueryBuild,
+} from '../../db/tests/conformance/contract'
+
+const sources = conformanceSources(
+  `conformance-solid`,
+  createCollection,
+  createLiveQueryCollection,
+)
+export const makeSource = sources.makeSource
+
+async function settle() {
+  await new Promise((resolve) => setTimeout(resolve, 10))
+}
+
+export function makeHandle(
+  getResult: () => any,
+  dispose: () => void,
+): LiveQueryHandle {
+  return {
+    collection: () => getResult()?.collection ?? null,
+    current(): ConformanceResult {
+      const result = getResult()
+      return expectResultSurface({
+        data: result?.(),
+        state: result?.state,
+        status: result?.status,
+        isReady: result?.isReady,
+        isLoadingError: result?.isLoadingError,
+        isCrashed: result?.isCrashed,
+        isSyncError: result?.isSyncError,
+        // solid-db exposes no `isEnabled`; derive it from status (status-derived).
+        isEnabled: result?.status !== `disabled`,
+        health: result?.health,
+      })
+    },
+    // The hook's flags are getters that do not read the resource, so they
+    // stay readable when reading `data` throws for an <ErrorBoundary>.
+    statusSurface() {
+      const result = getResult()
+      return {
+        status: result?.status,
+        isReady: result?.isReady,
+        isLoadingError: result?.isLoadingError,
+        isCrashed: result?.isCrashed,
+        isSyncError: result?.isSyncError,
+        health: result?.health,
+      }
+    },
+    flush: settle,
+    async apply(fn: () => void) {
+      fn()
+      await settle()
+    },
+    unmount() {
+      dispose()
+    },
+  }
+}
+
+export function inRoot(fn: () => any): {
+  getResult: () => any
+  dispose: () => void
+} {
+  let result: any
+  let dispose!: () => void
+  withScopeSetup(
+    () =>
+      createRoot((d) => {
+        dispose = d
+        result = fn()
+      }),
+    () => dispose(),
+  )
+  return { getResult: () => result, dispose }
+}
+
+function mount(build: QueryBuild) {
+  const { getResult, dispose } = inRoot(() => useLiveQuery(build as any))
+  return makeHandle(getResult, dispose)
+}
+
+function mountCollection(collection: any) {
+  // Solid accepts a pre-created collection via an accessor.
+  const { getResult, dispose } = inRoot(() => useLiveQuery(() => collection))
+  return makeHandle(getResult, dispose)
+}
+
+function mountConfig(
+  build: QueryBuild,
+  opts?: Parameters<LiveQueryDriver[`mountConfig`]>[1],
+) {
+  // Solid accepts the config-object form via an accessor.
+  const { getResult, dispose } = inRoot(() =>
+    useLiveQuery(() => ({ query: build, ...opts })),
+  )
+  return makeHandle(getResult, dispose)
+}
+
+function mountDisabled() {
+  // Disabled: an accessor returning null.
+  const { getResult, dispose } = inRoot(() => useLiveQuery(() => null))
+  return makeHandle(getResult, dispose)
+}
+
+function mountControllable<P>(
+  build: (q: any, param: P) => any,
+  initial: P,
+  opts?: { pool?: PooledLiveQueries; gcTime?: number },
+): ControllableHandle<P> {
+  const [param, setParam] = createSignal<P>(initial)
+  const published = createPublicationLog()
+  const { getResult, dispose } = inRoot(() => {
+    const query =
+      opts?.pool !== undefined || opts?.gcTime !== undefined
+        ? // Reading param() in the config accessor makes Solid recompute on change.
+          useLiveQuery(() => {
+            const value = param()
+            return { ...opts, query: (q: any) => build(q, value) }
+          })
+        : // Reading param() inside the query fn makes Solid recompute on change.
+          useLiveQuery((q: any) => build(q, param()))
+    // Solid renders the value each render effect reads.
+    createRenderEffect(() => published.record(query(), query.state))
+    return query
+  })
+  const handle = makeHandle(getResult, dispose)
+  return {
+    ...handle,
+    publications: published.values,
+    statePublications: published.stateValues,
+    async setParam(next: P, observe?: () => void) {
+      setParam(() => next)
+      observe?.()
+      // The first paint after the change: the framework ran its reactive
+      // work synchronously, but no later task has run.
+      published.record(getResult()(), getResult().state)
+      await settle()
+    },
+  }
+}
+
+export const solidDriver: LiveQueryDriver = {
+  name: `solid`,
+  parameterObservationCut: `synchronous reactive propagation`,
+  // Reactive reads decide when the query compiles again.
+  comparesQueryIdentity: false,
+  disabledRepresentation: `empty-reactive`,
+  ops: { eq, gt, count, sum, coalesce, groupKeys, createOptimisticAction },
+  indexTypes: { basic: BasicIndex, btree: BTreeIndex },
+  ...sources,
+  wrapSnapshotValue: <T extends object>(value: T) => createStore(value)[0],
+  mount,
+  mountControllable,
+  mountCollection,
+  mountConfig,
+  mountDisabled,
+  // solid-db routes errors through its createResource/Suspense path: reading an
+  // errored query throws (CollectionStateError) for an <ErrorBoundary> to catch,
+  // rather than exposing a readable isLoadingError flag. That's a framework idiom, not a
+  // gap — the error-status scenario is parametrized to assert it via the boundary.
+  errorSurface: `throw`,
+  limits: [],
+  features: { serverSnapshot: false, suspense: true, pooledEqFilters: true },
+}
