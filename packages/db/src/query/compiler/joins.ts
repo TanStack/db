@@ -671,10 +671,16 @@ export function processSource(
 
 // JSON prints non-finite numbers as null, the missing-side marker. An object
 // never collides with a source key, which is a string or a number.
-function encodeNonFiniteKey(_: string, value: unknown): unknown {
+function encodeNonFiniteKey(value: unknown): unknown {
   return typeof value === `number` && !Number.isFinite(value)
     ? { number: String(value) }
     : value
+}
+
+// Encode just the two source keys. JSON arrays already write an absent side
+// as null, and leaving out the replacer keeps ordinary pairs on the fast path.
+function joinKeyPair(main: unknown, joined: unknown): string {
+  return JSON.stringify([encodeNonFiniteKey(main), encodeNonFiniteKey(joined)])
 }
 
 function processJoinResults(
@@ -714,28 +720,18 @@ function processJoinResults(
         // Combine the main and joined keys without ambiguity: keys may contain
         // delimiters, numbers and strings may print alike, and a missing outer
         // side encodes as null, which no source key can be.
-        const resultKey = JSON.stringify(
-          [mainKey ?? null, joinedKey ?? null],
-          encodeNonFiniteKey,
-        )
+        const resultKey = joinKeyPair(mainKey, joinedKey)
 
         // A join contributes one row per pair, including an absent outer side.
         // Inherited source keys name only one member of that pair.
         if (parentRouted)
-          mergedNamespacedRow[INCLUDES_PUBLIC_KEY] = JSON.stringify(
-            [
-              (mainNamespacedRow as Record<PropertyKey, unknown> | undefined)?.[
-                INCLUDES_PUBLIC_KEY
-              ] ??
-                mainKey ??
-                null,
-              (
-                joinedNamespacedRow as Record<PropertyKey, unknown> | undefined
-              )?.[INCLUDES_PUBLIC_KEY] ??
-                joinedKey ??
-                null,
-            ],
-            encodeNonFiniteKey,
+          mergedNamespacedRow[INCLUDES_PUBLIC_KEY] = joinKeyPair(
+            (mainNamespacedRow as Record<PropertyKey, unknown> | undefined)?.[
+              INCLUDES_PUBLIC_KEY
+            ] ?? mainKey,
+            (joinedNamespacedRow as Record<PropertyKey, unknown> | undefined)?.[
+              INCLUDES_PUBLIC_KEY
+            ] ?? joinedKey,
           )
         return [resultKey, mergedNamespacedRow] as [string, NamespacedRow]
       }),

@@ -115,11 +115,13 @@ function destinationOp(
   path: Array<string>,
   compiled?: (row: NamespacedRow) => unknown,
 ): SelectOp {
+  const parent = path.slice(0, -1)
+  const key = path[path.length - 1]!
   return (row, result, owned) => {
-    const target = ownedDestination(result, path.slice(0, -1), owned)
+    const target = ownedDestination(result, parent, owned)
     const value = compiled ? unwrapVal(compiled(row)) : {}
     if (!compiled) owned.add(value)
-    defineSelectField(target, path[path.length - 1]!, value)
+    defineSelectField(target, key, value)
   }
 }
 
@@ -160,7 +162,8 @@ function compileSelectObject(
 
   return (row) => {
     const selectResults: Record<string, unknown> = {}
-    const owned = new WeakSet<object>([selectResults])
+    // Only children can be borrowed. Traversal always starts at our own root.
+    const owned = new WeakSet<object>()
     for (const op of ops) op(row, selectResults, owned)
     return selectResults
   }

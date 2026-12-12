@@ -18,14 +18,17 @@
  * comma-bearing, bracket-bearing, and quoted strings, numbers alongside the
  * strings that print the same, both infinities, and `NaN`. Rows join on a small
  * group value. Each history uses an inner, left, or full join, then applies up
- * to three synced group changes to either side.
+ * to three synced group changes to either side. A nested projection repeats
+ * both keys, including an own undefined field for a missing side.
  *
  * Production driver: two `mockSyncCollectionOptions` Collections and a public
  * `createLiveQueryCollection` join that selects both keys.
  *
  * Refinement check: after preload and after each synced change, the published
  * rows equal the model's pair multiset, and the result key count equals the
- * row count.
+ * row count. Since only group membership changes, each departing pair owes
+ * one delete and each new pair one insert. A continuing pair keeps its key.
+ * Compare the messages as a bag so callback order stays free. Keys are opaque.
  *
  * Calibration: the fixed pair (`a,b`, `c`) versus (`a`, `b,c`) and the pair
  * (1, `c`) versus (`1`, `c`) collided under the comma encoding; restoring it
@@ -42,7 +45,7 @@
  * compiler's keying of the rows it supplies, not any real adapter's behavior.
  */
 import { fc } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
+import { afterAll, beforeAll, describe, expect, vi } from 'vitest'
 import {
   Query,
   createLiveQueryCollection,
@@ -58,7 +61,10 @@ import {
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
+  rejectAt,
+  rethrowOracleFailure,
 } from '../oracle-assertion-adapter.js'
+import { asProductionError } from '../oracle-error-observation.js'
 import { mockSyncCollectionOptions, withOracleCleanup } from '../utils.js'
 import { expectedSourceMetadata } from './virtual-row-fields-source-oracle.js'
 import type { QueryBuilder } from '../../src/query/builder/index.js'
@@ -71,6 +77,7 @@ type JoinType = `inner` | `left` | `full`
 type Change = { side: `left` | `right`; index: number; g: number }
 type History = {
   join: JoinType
+  nested: boolean
   left: Array<Row>
   right: Array<Row>
   changes: Array<Change>
@@ -148,6 +155,7 @@ const rowsArbitrary = fc.uniqueArray(
 )
 
 const historyArbitrary: fc.Arbitrary<History> = fc.record({
+  nested: fc.boolean(),
   join: fc.constantFrom<JoinType>(`inner`, `left`, `full`),
   left: rowsArbitrary,
   right: rowsArbitrary,
@@ -167,6 +175,7 @@ const historyArbitrary: fc.Arbitrary<History> = fc.record({
 // once `a` moves away.
 const fixedHistories: ReadonlyArray<History> = [
   {
+    nested: false,
     join: `inner`,
     left: [
       { id: `a,b`, g: 1 },
@@ -179,6 +188,7 @@ const fixedHistories: ReadonlyArray<History> = [
     changes: [{ side: `right`, index: 0, g: 2 }],
   },
   {
+    nested: false,
     join: `left`,
     left: [
       { id: 1, g: 1 },
@@ -188,6 +198,7 @@ const fixedHistories: ReadonlyArray<History> = [
     changes: [{ side: `right`, index: 0, g: 0 }],
   },
   {
+    nested: false,
     join: `full`,
     left: [{ id: `a`, g: 1 }],
     right: [
@@ -198,6 +209,7 @@ const fixedHistories: ReadonlyArray<History> = [
   },
   {
     // The pair leaves and re-forms; the NaN-keyed left row must cancel.
+    nested: false,
     join: `inner`,
     left: [{ id: Number.NaN, g: 0 }],
     right: [{ id: `a`, g: 0 }],
@@ -214,7 +226,44 @@ const fixedHistories: ReadonlyArray<History> = [
 
 let collectionSerial = 0
 
-async function runHistory(history: History): Promise<void> {
+// Put both kinds of missing side beside a numeric match, its string
+// lookalike and an infinite peer. Move one numeric key between groups.
+// Rotate the groups using a generated row, then keep the generated suffix.
+function numericPairs(base: History, nested: boolean): History {
+  const group = base.left[0]?.g ?? 1
+  const next = (group + 1) % 3
+  return {
+    join: `full`,
+    nested,
+    left: [
+      { id: 1, g: group },
+      { id: `1`, g: group },
+      { id: 2, g: (group + 2) % 3 },
+    ],
+    right: [
+      { id: 2, g: group },
+      { id: Infinity, g: group },
+      { id: 1, g: next },
+    ],
+    changes: [{ side: `left`, index: 0, g: next }, ...base.changes.slice(0, 2)],
+  }
+}
+
+// Both root and routed queries must publish these valid inputs. Keep a
+// compiler failure at its first checkpoint, separate from teardown errors.
+async function preloadJoinedRows(load: () => Promise<unknown>) {
+  try {
+    await load()
+  } catch (error) {
+    rethrowOracleFailure(error)
+    rejectAt(`joined rows at preload`, asProductionError(error))
+  }
+}
+
+async function runHistory(
+  history: History,
+  enter: (state: string) => void,
+): Promise<void> {
   const serial = collectionSerial++
   const leftRows = history.left.map((row) => ({ ...row }))
   const rightRows = history.right.map((row) => ({ ...row }))
@@ -236,23 +285,72 @@ async function runHistory(history: History): Promise<void> {
     q
       .from({ l: left })
       .join({ r: right }, ({ l, r }) => eq(l.g, r.g), history.join)
-      .select(({ l, r }) => ({ l: l.id, r: r.id })),
+      .select(({ l, r }) => ({
+        l: l.id,
+        r: r.id,
+        ...(history.nested ? { pair: { l: l.id, r: r.id } } : {}),
+      })),
   )
+  // Associate observations with opaque keys only after checking the pairs.
+  // The model computes the delta without knowing how the compiler encodes a key.
+  const keys = new Map<string, Key>()
+  const messages: Array<{ type: string; pair: string; key: Key }> = []
+  let previous = new Set<string>()
   const check = (checkpoint: string) => {
     const published = live.toArray
       .map((row) => describePair({ l: row.l, r: row.r }))
       .sort()
+    const expected = expectedPairs(history.join, leftRows, rightRows)
     oracleAssertion(checkpoint, () =>
-      expect(published, checkpoint).toEqual(
-        expectedPairs(history.join, leftRows, rightRows),
-      ),
+      expect(published, checkpoint).toEqual(expected),
     )
     oracleAssertion(`${checkpoint} key count`, () =>
       expect(live.size, `${checkpoint} key count`).toBe(published.length),
     )
+    const current = new Set(expected)
+    const delta = [
+      ...expected
+        .filter((pair) => !previous.has(pair))
+        .map((pair) => `insert ${pair}`),
+      ...[...previous]
+        .filter((pair) => !current.has(pair))
+        .map((pair) => `delete ${pair}`),
+    ]
+    oracleAssertion(`${checkpoint} pair changes`, () => {
+      for (const [key, row] of live.entries()) {
+        const pair = describePair(row)
+        if (keys.has(pair)) expect(key).toBe(keys.get(pair))
+        keys.set(pair, key)
+        expect(row.$key).toBe(key)
+        if (history.nested)
+          expect(row.pair).toStrictEqual({ l: row.l, r: row.r })
+        else expect(Object.hasOwn(row, `pair`)).toBe(false)
+        expect(Object.hasOwn(row, `l`) && Object.hasOwn(row, `r`)).toBe(true)
+      }
+      expect(
+        messages.map(({ type, pair }) => `${type} ${pair}`).sort(),
+      ).toEqual(delta.sort())
+      for (const { pair, key } of messages) expect(key).toBe(keys.get(pair))
+    })
+    for (const { l, r, pair } of live.toArray) {
+      enter(pair ? `nested projection` : `flat projection`)
+      if (Number.isFinite(l) && Number.isFinite(r)) enter(`numeric pair`)
+      if (Number.isFinite(l) && r === undefined) enter(`missing right`)
+      if (l === undefined && Number.isFinite(r)) enter(`missing left`)
+    }
+    previous = current
+    messages.length = 0
   }
+  let subscription: { unsubscribe: () => void } | undefined
   await withOracleCleanup(async () => {
-    await live.preload()
+    await preloadJoinedRows(() => live.preload())
+    subscription = live.subscribeChanges(
+      (changes) => {
+        for (const { type, value, key } of changes)
+          messages.push({ type, pair: describePair(value), key })
+      },
+      { includeInitialState: true },
+    )
     check(`after preload`)
     for (const [step, change] of history.changes.entries()) {
       const rows = change.side === `left` ? leftRows : rightRows
@@ -269,6 +367,7 @@ async function runHistory(history: History): Promise<void> {
       check(`after change ${step}`)
     }
   }, [
+    () => subscription?.unsubscribe(),
     () => live.cleanup(),
     () => Promise.all([left.cleanup(), right.cleanup()]),
   ])
@@ -284,8 +383,21 @@ const fixedHistoryName = (history: History) =>
     .join(` `)}`
 
 describe(`joined result key oracle`, () => {
+  // These sources publish synchronously. Keep Collection garbage collection
+  // off the real clock so the runner can compare work for identical inputs.
+  beforeAll(() => {
+    vi.useFakeTimers()
+  })
+  afterAll(() => {
+    vi.useRealTimers()
+  })
+
   oracleProperty({
     id: property,
+    // On the same input, also reject extra work that leaves the pairs
+    // unchanged, such as computing routed keys for an unrouted join or
+    // copying freshly authored nested objects on the first field write.
+    work: { ratio: 1 },
     law: {
       statement: `Each joined source pair retains a distinct public row and key after preload and synced group changes.`,
       authority: `docs/guides/live-queries.md, Joins and getKey, and the established key contract above.`,
@@ -299,8 +411,23 @@ describe(`joined result key oracle`, () => {
       arbitrary: historyArbitrary,
       runs: 80,
       fixedSeeds: [44501962],
-      states: [],
-      constructed: [],
+      states: [
+        `numeric pair`,
+        `missing right`,
+        `missing left`,
+        `flat projection`,
+        `nested projection`,
+      ],
+      constructed: [false, true].map((nested) => ({
+        name: nested ? `nested numeric pairs` : `flat numeric pairs`,
+        enters: [
+          `numeric pair`,
+          `missing right`,
+          `missing left`,
+          nested ? `nested projection` : `flat projection`,
+        ],
+        build: (base: History) => numericPairs(base, nested),
+      })),
       fixed: fixedHistories.map((history) => ({
         name: fixedHistoryName(history),
         history,
@@ -310,7 +437,7 @@ describe(`joined result key oracle`, () => {
     model: recordedAssertionJudgment,
     driver: (plan: { history: History }, observe) =>
       recordAssertionJudgment(property, plan, observe, () =>
-        runHistory(plan.history),
+        runHistory(plan.history, (state) => observe(`reach`, state)),
       ),
     check: forwardAssertionJudgment,
   })
@@ -717,7 +844,9 @@ async function runSelectionHistory(
   }
   let finishMutation = async () => {}
   await withOracleCleanup(async () => {
-    await Promise.all([root.preload(), nested.preload()])
+    await preloadJoinedRows(() =>
+      Promise.all([root.preload(), nested.preload()]),
+    )
     check(`initial`)
     const source = history.selected === `left` ? left : right
     const sourceRows = () =>
