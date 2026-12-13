@@ -659,4 +659,92 @@ describe(`flat change tracking oracle`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+
+  // Store a self-linked draft before or after defining a field on the
+  // receiving row. Neither order can add a copy between the two links.
+  const cycle = fc.record({
+    source: rowArbitrary,
+    receiver: rowArbitrary,
+    link: fieldArbitrary,
+    enumerable: fc.boolean(),
+    defineFirst: fc.boolean(),
+  })
+  oracleProperty({
+    id: `flat-change-tracking.stored-cycle`,
+    work: { ratio: 1 },
+    law: {
+      statement: `For every stored draft with a self link, both trackers preserve that cycle when another row stores the draft.`,
+      authority: `The stored-draft and cycle rules of flat-change-tracking.equivalence above.`,
+      limits: `Two flat rows, one link and one accessor on the receiving row. Both trackers return detached patches.`,
+    },
+    owns: [
+      `src/proxy.ts#withFlatChangeTracking`,
+      `src/proxy.ts#withArrayChangeTracking`,
+    ],
+    histories: {
+      arbitrary: cycle,
+      states: [`define before storing`, `define after storing`],
+      constructed: [true, false].map((defineFirst) => {
+        const name = defineFirst
+          ? `define before storing`
+          : `define after storing`
+        return {
+          name,
+          enters: [name],
+          build: (
+            base: typeof cycle extends fc.Arbitrary<infer T> ? T : never,
+          ) => ({
+            ...base,
+            defineFirst,
+          }),
+        }
+      }),
+      fixed: [
+        {
+          name: `a hidden getter precedes the stored cycle`,
+          history: {
+            source: plainRow([``, ``, Number.NaN], true),
+            receiver: plainRow([-0, MISSING, MISSING]),
+            link: `a`,
+            enumerable: false,
+            defineFirst: true,
+          },
+        },
+      ],
+      runs: 40,
+      fixedSeeds: [44502101],
+    },
+    resolve: ({ source, receiver, link, enumerable, defineFirst }): History => {
+      const define: Operation = {
+        kind: `define-getter`,
+        field: `a`,
+        value: 0,
+        enumerable,
+      }
+      const store: Operation = { kind: `store-draft`, field: `d`, row: 0 }
+      return {
+        rows: [source, receiver],
+        operations: [
+          [{ kind: `store-draft`, field: link, row: 0 }],
+          defineFirst ? [define, store] : [store, define],
+        ],
+        single: false,
+        throwAfter: undefined,
+      }
+    },
+    reached: ({ operations }) => [
+      operations[1]![0]!.kind === `define-getter`
+        ? `define before storing`
+        : `define after storing`,
+    ],
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `flat change tracking equivalence`,
+        plan,
+        observe,
+        () => runHistory(plan),
+      ),
+    check: forwardAssertionJudgment,
+  })
 })

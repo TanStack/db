@@ -539,7 +539,9 @@ export function createChangeProxy<
             restored.set(value, deepClone(value))
           value = restored.get(value) ?? stored
         }
-        const resolved = resolve(unwrapDraft(value))
+        // Another row’s draft already owns its graph. Resolving its raw
+        // copy as a new container would split self links across rows.
+        const resolved = unwrapDraft(resolve(value))
         // A move in a caller array writes its original slot value back.
         const fields = slots.get(ptarget)
         value =

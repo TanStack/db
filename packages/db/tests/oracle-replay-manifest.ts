@@ -1971,6 +1971,11 @@ const ownerGroups: ReadonlyArray<
     `equivalence`,
   ],
   [
+    `db/tests/flat-change-tracking-oracle.property.test.ts`,
+    `flat-change-tracking`,
+    `stored-cycle`,
+  ],
+  [
     `db/tests/local-storage-value-fidelity-oracle.property.test.ts`,
     `local-storage`,
     `value-fidelity`,

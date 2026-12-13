@@ -1033,6 +1033,7 @@ const staticOracleProperties = [
   `group-result-key.groups`,
   `pooled-live-query.publication`,
   `flat-change-tracking.equivalence`,
+  `flat-change-tracking.stored-cycle`,
   `local-storage.value-fidelity`,
   `local-storage.peers`,
   `local-storage.write-order`,
