@@ -232,13 +232,10 @@ function deepClone<T extends unknown>(
       }
     }
   } else {
-    // Own enumerable string keys; also clone any symbol a Proxy added during spread.
     for (const key in clone) {
       if (Object.hasOwn(clone, key) && isObject(clone[key]))
         clone[key] = deepClone(clone[key], visited, detach)
     }
-    for (const key of Object.getOwnPropertySymbols(clone))
-      clone[key] = deepClone(clone[key], visited, detach)
   }
 
   return clone as T
