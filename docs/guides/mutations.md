@@ -412,9 +412,9 @@ need to keep a new caller-owned object unchanged during the callback, insert
 your own copy. A thrown callback does not roll back edits to that caller-owned
 object; it leaves existing collection data unchanged.
 
-If a getter throws while the draft copies nested data, let the error leave
-the callback. Catching it cannot rescue the update. Further draft reads,
-writes and completion throw the original error.
+If a getter throws while the draft copies nested data or an object you
+insert, let the error leave the callback. Further draft reads, writes and
+completion throw the original error even if you catch it.
 
 Use the draft's own member when you define a non-writable, non-configurable
 property. JavaScript requires that property to return the exact object you
@@ -422,6 +422,11 @@ give it. The draft throws a `TypeError` before installing a raw stored
 member there. It also rejects a stored member that it detects on a later
 property read, Map lookup or iteration after you change a shared object
 outside the draft.
+
+A fixed property that holds a fresh object returns that exact object.
+Reads inside it bypass the draft. If you later put a stored member into
+that object, editing the member can change the original row even when the
+callback throws. Use a draft handle for the member, or copy it first.
 
 Arbitrary class instances are an exception: newly assigned instances stay by
 reference so their methods, prototypes, and private fields remain intact.

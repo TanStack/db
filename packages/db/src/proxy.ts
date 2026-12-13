@@ -404,10 +404,15 @@ export function createChangeProxy<
       }
     }
     if (changed) {
-      const privateValue = deepClone(value, valueCopies, true) as Record<
-        string,
-        unknown
-      >
+      let privateValue: Record<string, unknown>
+      try {
+        privateValue = deepClone(value, valueCopies, true) as Record<
+          string,
+          unknown
+        >
+      } catch (error) {
+        invalidate(error)
+      }
       // Keep ordinary fields of a mixed wrapper live in both directions.
       // A stored edge must stay private even inside this caller-owned object.
       if (Object.getPrototypeOf(value) === Object.prototype) {
@@ -452,19 +457,24 @@ export function createChangeProxy<
         defineDataProperty(copy, key, resolve(copy[key]))
       shallow = false
     } catch (error) {
-      // Never let a caught getter failure expose a partially copied row.
-      const fail = () => {
-        throw error
-      }
-      traps.get =
-        traps.set =
-        traps.deleteProperty =
-        traps.defineProperty =
-        traps.getOwnPropertyDescriptor =
-          fail
-      report = fail
+      invalidate(error)
+    }
+  }
+
+  // An interrupted copy can leave incomplete entries in the identity
+  // table. Refuse both retry and completion after a caught getter error.
+  function invalidate(error: unknown): never {
+    const fail = () => {
       throw error
     }
+    traps.get =
+      traps.set =
+      traps.deleteProperty =
+      traps.defineProperty =
+      traps.getOwnPropertyDescriptor =
+        fail
+    report = fail
+    throw error
   }
 
   const traps: ProxyHandler<T> = {
@@ -481,8 +491,7 @@ export function createChangeProxy<
 
       // A fixed field must return its exact value. The final comparison
       // still sees edits made through this raw private member.
-      if (desc?.get || (desc?.configurable === false && !desc.writable))
-        return value
+      if (desc?.configurable === false && !desc.writable) return value
 
       if (typeof value === `function`) {
         // A function stored as data is returned as stored, like any value. A
@@ -509,8 +518,14 @@ export function createChangeProxy<
             : ArrayBuffer.isView(ptarget) && TYPED_ARRAY_WRITES.has(methodName)
         ) {
           return (...args: Array<unknown>) => {
-            if (ptarget instanceof Set) args[0] = resolve(unwrapDraft(args[0]))
-            else if (collection && methodName === `set`)
+            if (ptarget instanceof Set) {
+              // A lookup cannot take a snapshot of a future insertion.
+              const member = unwrapDraft(args[0])
+              args[0] =
+                methodName === `add`
+                  ? resolve(member)
+                  : (valueCopies.get(member as object) ?? member)
+            } else if (collection && methodName === `set`)
               args[1] = resolve(unwrapDraft(args[1]))
             const result = value.apply(ptarget, args)
             if (methodName !== `has`) modified = true
@@ -556,7 +571,12 @@ export function createChangeProxy<
 
       // Keep the current handle for equal writes. A revert restores a
       // private copy so that a later edit cannot reach the stored value.
-      if (!field || !draftValuesEqual(field.value, value)) {
+      // Array methods move identities, including distinct equal objects.
+      if (
+        Array.isArray(ptarget) ||
+        !field ||
+        !draftValuesEqual(field.value, value)
+      ) {
         ptarget[prop as keyof T] = shallow
           ? value
           : ptarget === copy && value === original[prop as keyof T]
@@ -571,7 +591,11 @@ export function createChangeProxy<
       materialize()
       if ('value' in descriptor) {
         const member = resolve(descriptor.value)
-        if (!descriptor.configurable && !descriptor.writable)
+        const previous = Object.getOwnPropertyDescriptor(ptarget, prop)
+        if (
+          !(descriptor.configurable ?? previous?.configurable) &&
+          !(descriptor.writable ?? previous?.writable)
+        )
           checkMember(descriptor.value)
         descriptor.value = member
       }

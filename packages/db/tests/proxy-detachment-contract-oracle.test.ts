@@ -745,7 +745,36 @@ type MemberRow = {
 
 // The second argument identifies the source of the reused reference. Native
 // actions use the member of a private row. The draft receives the stored one.
+// Moving two equal objects must move their identities. An edit after the
+// move distinguishes a real swap from two skipped equal assignments.
+function moveEqual(row: MemberRow, method: 'reverse' | 'shift' | 'copyWithin') {
+  row.list.push({ x: row.item.x })
+  const saved = row.list[1]
+  if (method === 'copyWithin') row.list.copyWithin(0, 1)
+  else row.list[method]()
+  row.list[0]!.x++
+  return [row.list[0] === saved, row.item.x]
+}
+
+// A membership query cannot freeze the contents of a future insertion.
+function queryBeforeAdd(
+  row: MemberRow,
+  source: MemberRow,
+  method: 'has' | 'delete',
+) {
+  const holder = { member: source.item }
+  const found = row.members[method](holder)
+  holder.member = { x: source.item.x + 1 }
+  row.members.add(holder)
+  return [found, row.members.values().next().value!.member.x]
+}
+
 const memberEdits = {
+  reverseEqual: (row) => moveEqual(row, 'reverse'),
+  shiftEqual: (row) => moveEqual(row, 'shift'),
+  copyEqual: (row) => moveEqual(row, 'copyWithin'),
+  hasBeforeAdd: (row, source) => queryBeforeAdd(row, source, 'has'),
+  deleteBeforeAdd: (row, source) => queryBeforeAdd(row, source, 'delete'),
   move(row, source) {
     const saved = row.list[0]
     row.list.unshift(source.item)
@@ -1054,6 +1083,13 @@ const firstReads = [
   `failure`,
   `lateStored`,
   `lateMixed`,
+  `lateNested`,
+  `failureAssign`,
+  `failureMap`,
+  `failureSet`,
+  `existingWritable`,
+  `existingConfigurable`,
+  `existingBoth`,
   `lateDescriptor`,
   `lateMap`,
   `lateSet`,
@@ -1065,6 +1101,7 @@ const firstReads = [
   `symbolRead`,
   `fixedStored`,
   `fixedFresh`,
+  `fixedImplicit`,
   `fixedHandle`,
   `getter`,
   `writeGetter`,
@@ -1090,6 +1127,7 @@ oracleProperty({
       x: fc.integer({ min: 0, max: 254 }),
     }),
     states: firstReads,
+    fixed: firstReads.map((path) => ({ name: path, history: { path, x: 1 } })),
     constructed: firstReads.map((path) => ({
       name: path,
       enters: [path],
@@ -1104,10 +1142,17 @@ oracleProperty({
     if (path === `symbolRead`) return [1, {}]
     if (path === `nestedEdit`) return [1, { row: { value: x + 1 } }]
     if (path.endsWith(`Getter`) && path !== `writeGetter`) return [1, {}]
-    if (path === `failure`) return [true, true, true, x]
+    if (path.startsWith(`failure`)) return [true, true, true, x]
+    if (path.startsWith(`existing`))
+      return [
+        path !== `existingWritable`,
+        path !== `existingConfigurable`,
+        x + 1,
+        x,
+      ]
     if (path === `getter` || path === `writeGetter`)
       return [1, path === `getter` ? {} : { value: x + 1 }]
-    if (path === `shared`) return [true, {}]
+    if (path === `shared`) return [1, {}]
     if (path.startsWith(`fixed`)) {
       const accepted = path !== `fixedStored`
       return [accepted, accepted, accepted, x]
@@ -1123,7 +1168,8 @@ oracleProperty({
         // The draft must refuse a newly introduced stored reference.
         const item = { x }
         const holder = {
-          other: path === `lateMixed` ? item : { x },
+          other: path === `lateMixed` || path === `lateNested` ? item : { x },
+          fresh: { slot: { x } },
           slot: { x },
         }
         const map = new Map<number, Member>()
@@ -1141,7 +1187,10 @@ oracleProperty({
         void proxy.holder.other
         let rejected = false
         try {
-          if (path === `lateMap`) {
+          if (path === `lateNested`) {
+            holder.fresh.slot = item
+            proxy.holder.fresh.slot.x++
+          } else if (path === `lateMap`) {
             map.set(0, item)
             proxy.map.get(0)!.x++
           } else if (path === `lateSet`) {
@@ -1159,28 +1208,64 @@ oracleProperty({
           rejected = error instanceof TypeError
         }
         observe(`report`, [rejected, item.x])
-      } else if (path === `failure`) {
+      } else if (path.startsWith(`existing`)) {
+        // Omitted flags retain the existing attributes. Either one allows
+        // a private value to replace a stored one without fixing identity.
+        const row: { item: Member; slot?: Member } = { item: { x } }
+        const { proxy } = createChangeProxy(row)
+        Object.defineProperty(proxy, 'slot', {
+          value: { x: x - 1 },
+          configurable: path !== 'existingWritable',
+          writable: path !== 'existingConfigurable',
+        })
+        Object.defineProperty(proxy, 'slot', { value: row.item })
+        const field = Object.getOwnPropertyDescriptor(proxy, 'slot')!
+        proxy.slot!.x++
+        observe('report', [
+          field.configurable,
+          field.writable,
+          proxy.item.x,
+          row.item.x,
+        ])
+      } else if (path.startsWith(`failure`)) {
         const fault = new Error(`snapshot`)
-        const row = {
-          bad: {
-            get value(): number {
-              throw fault
-            },
+        let fails = true
+        const holder = {
+          ok: x,
+          get value() {
+            if (fails) throw fault
+            return x + 1
           },
+        }
+        const row = {
+          bad: path === `failure` ? holder : undefined,
           safe: { x },
+          map: new Map<number, typeof holder>(),
+          set: new Set<typeof holder>(),
         }
         let caught = false
         let rejected = false
         let stopped = false
         try {
           withChangeTracking(row, (draft) => {
+            // Try the same insertion again after the getter recovers.
+            // No read or retry may expose the incomplete first copy.
+            if (path !== `failure`) void draft.safe
+            const attempt = () => {
+              if (path === `failure`) void draft.bad
+              else if (path === `failureMap`) draft.map.set(1, holder)
+              else if (path === `failureSet`) draft.set.add(holder)
+              else draft.bad = holder
+            }
             try {
-              void draft.bad
+              attempt()
             } catch (error) {
               caught = error === fault
             }
+            fails = false
             try {
-              draft.safe.x++
+              if (path === `failure`) draft.safe.x++
+              else attempt()
             } catch (error) {
               rejected = error === fault
             }
@@ -1271,7 +1356,7 @@ oracleProperty({
         const { proxy, getChanges } = createChangeProxy({ node })
         void proxy.node
         const patch = getChanges()
-        observe(`report`, [reads <= depth + 1, patch])
+        observe(`report`, [reads, patch])
       } else if (path.startsWith(`fixed`)) {
         const row: { item: Member; slot?: Member } = { item: { x } }
         const { proxy } = createChangeProxy(row)
@@ -1283,12 +1368,20 @@ oracleProperty({
               : { x }
         let accepted = false
         try {
-          Object.defineProperty(proxy, `slot`, {
-            value,
-            enumerable: true,
-            writable: false,
-            configurable: false,
-          })
+          // A fresh object keeps its identity even when both flags take
+          // the native defaults on a brand-new property.
+          Object.defineProperty(
+            proxy,
+            `slot`,
+            path === `fixedImplicit`
+              ? { value }
+              : {
+                  value,
+                  enumerable: true,
+                  writable: false,
+                  configurable: false,
+                },
+          )
           accepted = true
         } catch (error) {
           if (!(error instanceof TypeError)) throw error
@@ -1329,6 +1422,15 @@ oracleProperty({
   check: (_, trace, expected) =>
     differs(`report`, `first access`, trace[0]?.value, expected) ?? pass,
   calibrations: [
+    {
+      name: `read the shared getter twice`,
+      law: `first access`,
+      history: { constructed: `shared` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'report' ? { ...entry, value: [2, {}] } : entry,
+        ),
+    },
     {
       name: `installed a rejected property`,
       law: `first access`,

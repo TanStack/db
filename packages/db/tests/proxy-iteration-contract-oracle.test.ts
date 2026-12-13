@@ -441,6 +441,7 @@ function members(root: NativeRoot) {
     key.x,
     value.x,
     key === value,
+    Object.hasOwn(value, `x`),
   ])
 }
 function makeRoot(set: boolean, item: RootMember): NativeRoot {
@@ -508,7 +509,7 @@ oracleProperty({
       final,
       patchKind: op === `read` ? `Object` : set ? `Set` : `Map`,
       patch: op === `read` ? {} : final,
-      stored: [[x, x, true]],
+      stored: [[x, x, true, true]],
     }
   },
   driver: ({ op, set, x }, observe) => {
@@ -568,6 +569,23 @@ oracleProperty({
     differs(`report`, `native membership`, trace.at(-1)?.value, expected) ??
     pass,
   calibrations: [
+    {
+      name: `retained a deleted member field as undefined`,
+      law: `native membership`,
+      history: { constructed: `Map removeField` },
+      corrupt: (trace, { x }) =>
+        trace.map((entry) =>
+          entry.checkpoint === 'report'
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  patch: [[x, undefined, false, true]],
+                },
+              }
+            : entry,
+        ),
+    },
     {
       name: `empty Set in place of cleared Map`,
       law: `native membership`,

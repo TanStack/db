@@ -514,3 +514,104 @@ eight-run comparison. With 72 independent cases and equal odds of a
 slowdown on each run, 4.5 cases would be slower four times by chance.
 The runs share a machine and workload, so that calculation is only a
 rough check. These data do not rule out small regressions.
+
+## Review of `561ed807b`
+
+### Law and RED
+
+The native array and Set contracts give identities meaning beyond draft
+equality. An edit after a move must affect the member that moved. A lookup
+cannot capture the contents of an object the caller has yet to insert.
+The Update contract and the maintainer's failed-copy decision apply when
+the draft copies a later insertion too.
+
+Using the same six owners and `--sample 1` on `561ed807b`, report
+`49d6e028d292` failed 55 detachment checks. The native model and the
+draft executed the same move and subsequent edit on distinct, equal
+objects. Reverse, shift and copyWithin edited the wrong object on the
+draft. A Set lookup or failed deletion before add kept a stale member.
+Both failures appeared on return and abort.
+
+After the draft read a sibling, a getter interrupted an assignment,
+Map insertion or Set insertion. A retry on the same wrapper returned a
+partial copy. A nested read through a mixed wrapper could also reach a
+raw stored object. Omitting the attributes of an existing property
+rejected a safe definition. Native definitions keep omitted flags.
+
+The earlier shared-graph check accepted two getter reads at depth five.
+Deletion and a present undefined field also gave the same projection.
+Two calibrations now reject these observations. The graph comparison
+requires exactly one source read. The native, draft and patch projections
+check the member's own key after deletion.
+
+The first mutation run (`42290def496f`) crashed on two changes that
+assumed every field already had a descriptor. An additional history now
+requires defining a new fresh object with both flags omitted to succeed.
+
+### Reach and limits
+
+With seed 2491 all 145 constructions reached their required states on five
+inputs each in both campaigns. Each campaign also ran 100 generated
+histories per property. These generated counts were the same in both.
+
+| History | Generated histories per campaign |
+| --- | ---: |
+| Equal members, reverse / shift / copyWithin | 3 / 3 / 2 |
+| Set before insertion, has / delete | 1 / 6 |
+| Failed copy, initial / assignment / Map / Set | 9 / 9 / 5 / 3 |
+| Late reference under a fresh child | 1 |
+| Existing property, writable / configurable / both | 4 / 4 / 3 |
+| Fresh property with default flags | 3 |
+| Shared getter / native member deletion | 3 / 14 |
+
+A fixed property that holds a fresh object returns that object by identity.
+The draft cannot intercept reads inside the raw object. A probe put a
+stored child into that object after definition and edited it. The stored
+child changed even on abort. This is the unobservable access the maintainer
+allowed. The update guide warns callers to use the draft handle or a copy.
+The checks do not promise protection from edits outside the proxy.
+
+### GREEN and mutation check
+
+On proxy blob `14ebfddee6b1f687f01730fbc63222893bef4f46`, the full
+six-owner run `f8dbfc62429b` passed 1,219 checks. The oracles killed 524
+of 556 mutants, including all 306 in changed functions. All 196 matching
+kills from the base, all 474 from `561ed807b` and all 522 from the first
+run of this repair stayed killed. The 32 gaps outside the changed functions
+include 17 survivors, eight crashes and seven unreached mutants.
+
+Removing either guard for an absent previous descriptor failed
+`fixedImplicit` (M415 and M418). A separate control changed the builders
+to miss their requested paths. It failed all 216 constructed units of the
+three extended properties in `085b40d993b6`. Six dependent calibrations
+also failed. That control gives no mutation score. The nine ordinary
+files passed 277 tests. Type checking and changed-file lint passed.
+
+Production lost 151 lines and 114 minified bytes against the base.
+Tests and configuration gained 1,854 lines. The package gained 83 gzip
+bytes and 42 Brotli bytes. The typical app gained 96 gzip bytes and
+172 Brotli bytes. Using the same equality check for object fields and
+array slots lost the identity of moved elements. Resolving all Set
+arguments through the same path made a lookup change a later insertion.
+The two separate checks keep those paths distinct. An interrupted copy
+uses the same failure handling on initial read and on later insertion.
+
+### Timings on the repaired proxy
+
+I repeated the AB, BA, BA, AB sequence twice on this build. All eight
+comparisons of 84 cases passed the regression check. Each optimistic
+document case improved in every pair, for 48 improvements. No case took
+longer in every pair.
+
+| Median write times, geometric mean | Cases | Base (µs) | PR (µs) | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Optimistic documents | 6 | 108.59 | 71.91 | −33.8% |
+| Synced documents | 6 | 26.16 | 26.11 | −0.2% |
+| Other writes | 72 | 34.96 | 34.90 | −0.2% |
+
+The optimistic document reduction ranged from 32.4% to 35.9% across
+pairs. Two cases took longer in all four initial pairs, both with manual
+indexes at 10,000 rows. The synced issue delete took 5.4% longer at first
+and 3.2% less time on the repeat. The optimistic author update took 6.9%
+longer and then 6.8% less time. These reversals point to timing noise.
+They cannot exclude small regressions.
