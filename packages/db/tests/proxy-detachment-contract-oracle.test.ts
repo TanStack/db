@@ -18,7 +18,11 @@
  */
 import { describe, expect, vi } from 'vitest'
 import fc from 'fast-check'
-import { createChangeProxy, withChangeTracking } from '../src/proxy.js'
+import {
+  createChangeProxy,
+  withChangeTracking,
+  withFlatChangeTracking,
+} from '../src/proxy.js'
 import { asProductionError } from './oracle-error-observation'
 import { registerReplacement } from './proxy-replacement-oracle'
 import { differs, oracleProperty, pass } from './oracle-config.js'
@@ -2270,6 +2274,8 @@ const cloneBoundaryPaths = [
   `protoPolluted`,
   `symbolOrder`,
   `selfDeletingSymbol`,
+  `proxyAddedSymbol`,
+  `deletedHiddenSymbol`,
   `arrayGrowth`,
 ] as const
 type CloneBoundaryPath = (typeof cloneBoundaryPaths)[number]
@@ -2298,9 +2304,9 @@ oracleProperty({
   id: `proxy.clone-value-boundaries`,
   owns: [`src/proxy.ts`],
   law: {
-    statement: `Cloning across the draft-to-stored-row boundary preserves Temporal/TemporalLike identity regardless of prototype, detaches arbitrary class instances only by reference while isolating non-plain draft roots, ignores inherited Object.prototype enumerable keys on both root patches and nested clones, preserves mixed own symbol order and isolates values from self-deleting symbol getters, and snapshots initial array length.`,
+    statement: `Cloning across the draft-to-stored-row boundary preserves Temporal/TemporalLike identity regardless of prototype, detaches arbitrary class instances only by reference while isolating non-plain draft roots, ignores inherited Object.prototype enumerable keys on proxy root patches, nested clones, and flat rows, preserves mixed own symbol order and isolates values from self-deleting, proxy-added, or getter-deleted symbols, and snapshots initial array length.`,
     authority: `docs/guides/mutations.md#update and the draft-to-stored-row value boundary contract above.`,
-    limits: `Synchronous withChangeTracking and createChangeProxy over bounded TemporalLike values, Label/Box class instances, temporary Object.prototype pollution, two-symbol and self-deleting-symbol plain objects, and two-element arrays.`,
+    limits: `Synchronous withChangeTracking, withFlatChangeTracking, and createChangeProxy over bounded TemporalLike values, Label/Box class instances, temporary Object.prototype pollution, symbol-bearing plain objects and proxies, and two-element arrays.`,
   },
   histories: {
     arbitrary: fc.record({
@@ -2326,9 +2332,12 @@ oracleProperty({
       return [true, stamp, true, true]
     if (path === `temporalNull`) return [true, `PT${Math.abs(x)}H`, true, true]
     if (path === `classDetach`) return [true, String(x), String(x + 1)]
-    if (path === `protoPolluted`) return [false, false, x + 1, true]
+    if (path === `protoPolluted`)
+      return [false, false, x + 1, true, false, x + 1]
     if (path === `symbolOrder`) return [true, true, x, x + 1]
-    if (path === `selfDeletingSymbol`) return [true, x, x]
+    if (path === `selfDeletingSymbol` || path === `proxyAddedSymbol`)
+      return [true, x, x]
+    if (path === `deletedHiddenSymbol`) return [true, x, x + 1]
     return [true, 2, x, 1]
   },
   driver: ({ path, x }, observe) => {
@@ -2423,11 +2432,21 @@ oracleProperty({
           },
         )
         const saved = patch.nested as Record<string, unknown>
+        const flatChanges = withFlatChangeTracking(
+          [{ a: x }],
+          (draft) => {
+            ;(draft as { a: number }).a = x + 1
+          },
+          false,
+        )
+        const flatPatch = flatChanges?.[0]
         observe(`report`, [
           Object.hasOwn(patch, key),
           Object.hasOwn(saved, key),
           saved.a,
           saved !== assigned,
+          flatPatch ? Object.hasOwn(flatPatch, key) : true,
+          flatPatch?.a,
         ])
       } finally {
         delete proto[key]
@@ -2490,6 +2509,80 @@ oracleProperty({
         if (!(error instanceof Error) || error.message !== `abort`) throw error
       }
       observe(`report`, [saved[s] !== inner, saved[s]?.v, storedInner.v])
+    } else if (path === `proxyAddedSymbol`) {
+      const s = Symbol(`added`)
+      const makeProxy = (inner: { v: number }) => {
+        let calls = 0
+        return new Proxy<Record<PropertyKey, unknown>>(
+          {},
+          {
+            ownKeys() {
+              calls++
+              return calls === 1 ? [] : [s]
+            },
+            getOwnPropertyDescriptor(_target, prop) {
+              if (prop === s) {
+                return {
+                  configurable: true,
+                  enumerable: true,
+                  writable: true,
+                  value: inner,
+                }
+              }
+              return undefined
+            },
+            get(_target, prop) {
+              return prop === s ? inner : undefined
+            },
+          },
+        )
+      }
+      const inner = { v: x }
+      const patch = withChangeTracking({ box: null as unknown }, (draft) => {
+        draft.box = makeProxy(inner)
+      })
+      inner.v += 100
+      const saved = patch.box as Record<symbol, { v: number }>
+
+      const storedInner = { v: x }
+      try {
+        withChangeTracking({ box: makeProxy(storedInner) }, (draft) => {
+          ;(draft.box as Record<symbol, { v: number }>)[s]!.v = x + 50
+          throw new Error(`abort`)
+        })
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== `abort`) throw error
+      }
+      observe(`report`, [saved[s] !== inner, saved[s]?.v, storedInner.v])
+    } else if (path === `deletedHiddenSymbol`) {
+      const sHidden = Symbol(`hiddenFirst`)
+      const sTrigger = Symbol(`triggerSecond`)
+      const hiddenVal = { v: x }
+      const payload: Record<PropertyKey, unknown> = {}
+      Object.defineProperty(payload, sHidden, {
+        value: hiddenVal,
+        enumerable: false,
+        configurable: true,
+      })
+      Object.defineProperty(payload, sTrigger, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          delete payload[sHidden]
+          return x + 1
+        },
+      })
+      const patch = withChangeTracking({ box: null as unknown }, (draft) => {
+        draft.box = payload
+      })
+      hiddenVal.v += 100
+      const saved = patch.box as Record<symbol, unknown>
+      const savedHidden = saved[sHidden] as { v: number } | undefined
+      observe(`report`, [
+        savedHidden !== hiddenVal,
+        savedHidden?.v,
+        saved[sTrigger],
+      ])
     } else {
       const list: Array<number> = [0, 1]
       Object.defineProperty(list, 0, {
@@ -2541,7 +2634,7 @@ oracleProperty({
       corrupt: (trace, { x }) =>
         trace.map((entry) =>
           entry.checkpoint === `report`
-            ? { ...entry, value: [true, false, x + 1, true] }
+            ? { ...entry, value: [true, false, x + 1, true, false, x + 1] }
             : entry,
         ),
     },
@@ -2564,6 +2657,28 @@ oracleProperty({
         trace.map((entry) =>
           entry.checkpoint === `report`
             ? { ...entry, value: [false, x + 100, x + 50] }
+            : entry,
+        ),
+    },
+    {
+      name: `leaked caller mutation through proxy-added symbol`,
+      law: `clone value boundaries`,
+      history: { constructed: `proxyAddedSymbol` },
+      corrupt: (trace, { x }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? { ...entry, value: [false, x + 100, x + 50] }
+            : entry,
+        ),
+    },
+    {
+      name: `dropped hidden symbol deleted by later enumerable symbol getter`,
+      law: `clone value boundaries`,
+      history: { constructed: `deletedHiddenSymbol` },
+      corrupt: (trace, { x }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? { ...entry, value: [true, undefined, x + 1] }
             : entry,
         ),
     },

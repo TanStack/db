@@ -204,28 +204,41 @@ function deepClone<T extends unknown>(
     return obj
   }
 
-  // Capture own symbols before spreading so a getter that deletes its own
-  // symbol key cannot leave its captured value uncloned on `clone`.
-  const symbols = Object.getOwnPropertySymbols(obj)
-  const clone = { ...(obj as object) } as Record<string | symbol, unknown>
+  // Single-pass own-key traversal when symbols are present: avoids double
+  // enumeration, preserves native symbol order, and prevents an enumerable
+  // getter from deleting an earlier hidden symbol before it is read.
+  const hasSymbols = Object.getOwnPropertySymbols(obj).length > 0
+  const clone = (hasSymbols ? {} : { ...(obj as object) }) as Record<
+    string | symbol,
+    unknown
+  >
   visited.set(obj as object, clone)
 
-  // Own enumerable string keys and every own symbol key, in native order.
-  for (const key in clone) {
-    if (Object.hasOwn(clone, key)) {
-      const val = clone[key]
-      if (isObject(val)) {
-        clone[key] = deepClone(val, visited, detach)
+  if (hasSymbols) {
+    for (const key of Reflect.ownKeys(obj as object)) {
+      if (
+        typeof key === `symbol` ||
+        Object.prototype.propertyIsEnumerable.call(obj, key)
+      ) {
+        defineDataProperty(
+          clone,
+          key,
+          deepClone(
+            (obj as Record<string | symbol, unknown>)[key],
+            visited,
+            detach,
+          ),
+        )
       }
     }
-  }
-  for (const key of symbols) {
-    const val = Object.hasOwn(clone, key)
-      ? clone[key]
-      : (obj as Record<symbol, unknown>)[key]
-    // Delete before assigning so enumerable and non-enumerable symbols stay in native order.
-    delete clone[key]
-    clone[key] = deepClone(val, visited, detach)
+  } else {
+    // Own enumerable string keys; also clone any symbol a Proxy added during spread.
+    for (const key in clone) {
+      if (Object.hasOwn(clone, key) && isObject(clone[key]))
+        clone[key] = deepClone(clone[key], visited, detach)
+    }
+    for (const key of Object.getOwnPropertySymbols(clone))
+      clone[key] = deepClone(clone[key], visited, detach)
   }
 
   return clone as T
@@ -716,6 +729,7 @@ export function withArrayChangeTracking<T extends object>(
 function isFlatPlainObject(value: object): boolean {
   if (!isPlainObject(value)) return false
   for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue
     // A getter may return a new value on each read; the proxy reads it once.
     const { value: field, get } = Object.getOwnPropertyDescriptor(value, key)!
     if (get || isObject(field)) return false
@@ -743,6 +757,7 @@ export function withFlatChangeTracking<T extends object>(
     const changes: Record<string, unknown> = {}
     let assignedObject = false
     for (const key in draft) {
+      if (!Object.hasOwn(draft, key)) continue
       const value = (draft as Record<string, unknown>)[key]
       const before = original[key]
       // Compare as the proxy does; only a hidden field can hold an object.
@@ -752,7 +767,7 @@ export function withFlatChangeTracking<T extends object>(
       }
     }
     for (const key in original) {
-      if (!Object.hasOwn(draft, key))
+      if (Object.hasOwn(original, key) && !Object.hasOwn(draft, key))
         defineDataProperty(changes, key, undefined)
     }
     // A callback may assign objects; detach them as the proxy path does.
