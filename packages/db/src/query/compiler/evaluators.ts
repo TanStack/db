@@ -8,7 +8,7 @@ import {
   PARENT_PROJECTION_NOT_FOUND,
   getParentContextProjectedValue,
 } from '../equality-value-identity.js'
-import { getNamespacedRouteMetadata } from './route-metadata.js'
+import { getRouteMetadata } from './route-metadata.js'
 import {
   getBuiltInFuncCompiler,
   isCaseWhenConditionTrue,
@@ -121,7 +121,7 @@ function compileRef(ref: PropRef): CompiledExpression {
   }
 
   return (namespacedRow) => {
-    const route = getNamespacedRouteMetadata(namespacedRow, namespace)
+    const route = getRouteMetadata(namespacedRow)
     if (route !== undefined) {
       const projected = getParentContextProjectedValue(
         route.parentContext,

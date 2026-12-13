@@ -37,7 +37,6 @@ import {
   INCLUDES_PUBLIC_KEY,
   INCLUDES_ROUTING,
   attachRouteMetadata,
-  getNamespacedRouteMetadata,
   getRouteMetadata,
   getSourceRouting,
   restoreInternalRouteMetadata,
@@ -278,25 +277,23 @@ function correlationValuesEqual(left: unknown, right: unknown): boolean {
 function filterByParentCorrelation(
   pipeline: NamespacedAndKeyedStream,
   childCorrelationField: PropRef,
-  mainSource: string,
 ): NamespacedAndKeyedStream {
   const compiledChildCorrelation = compileExpression(childCorrelationField)
   return pipeline.pipe(
     filter(([, row]) =>
       correlationValuesEqual(
         compiledChildCorrelation(row),
-        getNamespacedRouteMetadata(row, mainSource)?.correlationKey,
+        getRouteMetadata(row)?.correlationKey,
       ),
     ),
   ) as NamespacedAndKeyedStream
 }
 
 function buildIncludesGroupKeyFn(
-  mainSource: string,
   valueIdentity: ValueIdentity,
 ): (_key: unknown, row: unknown) => unknown {
   return (_key: unknown, row: unknown) => {
-    const route = getNamespacedRouteMetadata(row, mainSource)
+    const route = getRouteMetadata(row)
     const correlationKey = route?.correlationKey
     const parentContext = route?.parentContext
     if (parentContext != null) {

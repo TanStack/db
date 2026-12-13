@@ -8,11 +8,7 @@ import {
 import { UnsafeAliasPathError } from '../../errors.js'
 import { compileExpression, isCaseWhenConditionTrue } from './evaluators.js'
 import type { BasicExpression, Select, SelectValueExpression } from '../ir.js'
-import type {
-  KeyedStream,
-  NamespacedAndKeyedStream,
-  NamespacedRow,
-} from '../../types.js'
+import type { NamespacedAndKeyedStream, NamespacedRow } from '../../types.js'
 
 /**
  * Type for operations array used in select processing
@@ -23,12 +19,10 @@ type SelectOp = (
   owned: WeakSet<object>,
 ) => void
 
-/**
- * Unwraps any Value expressions
- */
-function unwrapVal(input: any): any {
-  if (input instanceof ValClass) return input.value
-  return input
+// Only compiler-created Value instances are wrappers. User rows may have
+// ordinary `type` and `value` fields with the same shape.
+export function unwrapValue(input: unknown): unknown {
+  return input instanceof ValClass ? input.value : input
 }
 
 const UNSAFE_ALIAS_SEGMENTS = new Set([`__proto__`, `prototype`, `constructor`])
@@ -46,7 +40,7 @@ function assertSafeAliasSegments(segments: ReadonlyArray<string>): void {
 function mergeSourceFields(target: object, source: object): void {
   for (const key of Reflect.ownKeys(source)) {
     if (!Object.prototype.propertyIsEnumerable.call(source, key)) continue
-    defineSelectField(target, key, unwrapVal(Reflect.get(source, key)))
+    defineSelectField(target, key, unwrapValue(Reflect.get(source, key)))
   }
 }
 
@@ -117,34 +111,38 @@ function destinationOp(
   const key = path[path.length - 1]!
   if (path.length === 1 && compiled) {
     return (row, result) => {
-      result[key] = unwrapVal(compiled(row))
+      const value = unwrapValue(compiled(row))
+      // An inherited accessor can appear after compilation, even between rows.
+      if (key in Object.prototype) defineSelectField(result, key, value)
+      else result[key] = value
     }
   }
   const parent = path.slice(0, -1)
   return (row, result, owned) => {
     const target = ownedDestination(result, parent, owned)
-    const value = compiled ? unwrapVal(compiled(row)) : {}
-    if (!compiled) owned.add(value)
+    if (compiled)
+      return defineSelectField(target, key, unwrapValue(compiled(row)))
+    const value = {}
+    owned.add(value)
     defineSelectField(target, key, value)
   }
 }
 
-/**
- * Processes the SELECT clause and places results in $selected
- * while preserving the original namespaced row for ORDER BY access
- */
-export function processSelect(
-  pipeline: NamespacedAndKeyedStream,
-  select: Select,
-  _allInputs: Record<string, KeyedStream>,
-): NamespacedAndKeyedStream {
-  const compiled = isNestedSelectObject(select)
+export function compileSelect(select: Select) {
+  return isNestedSelectObject(select)
     ? compileSelectObject(select as Record<string, any>)
     : compileSelectValue(select as SelectValueExpression)
+}
+
+/** Preserve the original namespaced row for ORDER BY access. */
+export function processSelect(
+  pipeline: NamespacedAndKeyedStream,
+  compiled: (row: NamespacedRow) => unknown,
+): NamespacedAndKeyedStream {
   return pipeline.pipe(
     map(([key, namespacedRow]): [unknown, NamespacedRow] => {
       // Selections evaluate before copying the namespace.
-      const $selected = compiled(namespacedRow)
+      const $selected = compiled(namespacedRow) as Record<string, unknown>
       return [key, { ...namespacedRow, $selected }]
     }),
   )
@@ -232,8 +230,14 @@ function compileConditionalSelect(
  *   }
  * })
  */
-function isNestedSelectObject(obj: any): boolean {
-  return obj && typeof obj === `object` && !isExpressionLike(obj)
+function isNestedSelectObject(obj: unknown): boolean {
+  // A shallow copy of a conditional loses its prototype but still selects a value.
+  return (
+    obj !== null &&
+    typeof obj === `object` &&
+    !isExpressionLike(obj) &&
+    !isConditionalSelectValue(obj)
+  )
 }
 
 const SPREAD_SENTINEL = `__SPREAD_SENTINEL__`

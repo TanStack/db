@@ -32,6 +32,10 @@
  * the installed snapshot. Compare messages as a bag because each key
  * changes at most once per commit. Keys are opaque.
  *
+ * The primitive-key work bound applies during preload and each effective
+ * write. Collection keys and missing sides need no recursive JSON replacer.
+ * Raw compiler streams may contain structured keys and have no such bound.
+ *
  * Calibration: the fixed pair (`a,b`, `c`) versus (`a`, `b,c`) and the pair
  * (1, `c`) versus (`1`, `c`) collided under the comma encoding; restoring it
  * fails both fixed histories and both campaigns. Plain `JSON.stringify`
@@ -255,6 +259,7 @@ function numericPairs(base: History, nested: boolean): History {
     right: [
       { id: 2, g: group },
       { id: Infinity, g: group },
+      { id: `2`, g: group },
       { id: 1, g: next },
     ],
     changes: [{ side: `left`, index: 0, g: next }, ...base.changes.slice(0, 2)],
@@ -326,6 +331,7 @@ function capturePair(key: Key, row: Pair & { $key: Key; pair?: Pair }) {
 type Entry = ReturnType<typeof capturePair>
 type Delivery = { rows: Array<Entry>; changes: Array<Entry & { type: string }> }
 type Snapshot = {
+  replacers: number
   published: Array<string>
   rows: Array<Entry>
   size: number
@@ -364,9 +370,31 @@ async function drivePairs(
   const read = () =>
     [...live.entries()].map(([key, row]) => capturePair(key, row))
   const deliveries: Array<Delivery> = []
+  // Count calls on the actual input pair, without inspecting the serialized
+  // key or naming a compiler function. Restrict observation to this fixture's
+  // keys during production work. No recursive stream inputs occur here.
+  const keys = (rows: Array<Row>) =>
+    new Set<Key | undefined>([undefined, ...rows.map((r) => r.id)])
+  const leftKeys = keys(history.left)
+  const rightKeys = keys(history.right)
+  const stringify = JSON.stringify
+  let replacers = 0
+  const countPairs = function (...args: Parameters<typeof stringify>) {
+    const [pair, replacer] = args
+    if (
+      typeof replacer === 'function' &&
+      Array.isArray(pair) &&
+      pair.length === 2 &&
+      leftKeys.has(pair[0]) &&
+      rightKeys.has(pair[1])
+    )
+      replacers++
+    return stringify.apply(JSON, args)
+  } as typeof stringify
   const snapshot = (checkpoint: string) => {
     const rows = read()
     observe(checkpoint, {
+      replacers,
       rows,
       published: live.toArray.map(describePair).sort(),
       size: live.size,
@@ -374,6 +402,10 @@ async function drivePairs(
     })
     for (const { l, r, pair } of rows) {
       observe('reach', pair ? 'nested projection' : 'flat projection')
+      if (typeof l === 'string' && typeof r === 'string')
+        observe('reach', 'string pair')
+      if (Number.isFinite(l) && typeof r === 'string')
+        observe('reach', 'mixed pair')
       if (Number.isFinite(l) && Number.isFinite(r))
         observe('reach', 'numeric pair')
       if (Number.isFinite(l) && r === undefined)
@@ -385,11 +417,14 @@ async function drivePairs(
   let subscription: { unsubscribe: () => void } | undefined
   await withOracleCleanup(async () => {
     try {
+      JSON.stringify = countPairs
       await live.preload()
     } catch (error) {
       rethrowOracleFailure(error)
       observe('joined rows at preload', asProductionError(error))
       return
+    } finally {
+      JSON.stringify = stringify
     }
     subscription = live.subscribeChanges(
       (changes) =>
@@ -405,9 +440,15 @@ async function drivePairs(
     snapshot('after preload')
     for (const { side, value, checkpoint } of writes) {
       const collection = side === 'left' ? left : right
-      collection.utils.begin()
-      collection.utils.write({ type: 'update', value: { ...value } })
-      collection.utils.commit()
+      replacers = 0
+      JSON.stringify = countPairs
+      try {
+        collection.utils.begin()
+        collection.utils.write({ type: 'update', value: { ...value } })
+        collection.utils.commit()
+      } finally {
+        JSON.stringify = stringify
+      }
       snapshot(checkpoint)
     }
   }, [
@@ -445,7 +486,8 @@ function checkPairs(
         property,
         { actual: cut, expected: pairs },
       )
-    const { rows, size, deliveries, published } = cut.value as Snapshot
+    const { rows, size, deliveries, published, replacers } =
+      cut.value as Snapshot
     const compare = (actual: unknown, owed: unknown, why: string) =>
       differs(checkpoint, property, actual, owed, why)
     const membership =
@@ -506,6 +548,12 @@ function checkPairs(
       'change message projections and keys',
     )
     if (wrong) return wrong
+    const extra = compare(
+      replacers,
+      0,
+      'primitive key pairs must avoid the JSON replacer',
+    )
+    if (extra) return extra
     previous = current
   }
   return (
@@ -539,8 +587,8 @@ describe(`joined result key oracle`, () => {
     // copying freshly authored nested objects on the first field write.
     work: { ratio: 1 },
     law: {
-      statement: `Each joined source pair retains a distinct public row and key after preload and synced group changes.`,
-      authority: `docs/guides/live-queries.md, Joins and getKey, and the established key contract above.`,
+      statement: `Each joined source pair retains a distinct public row and key after preload and synced group changes. Primitive pairs require no JSON replacer.`,
+      authority: `docs/guides/live-queries.md, Joins and getKey, and the established key contract above. Primitive-key work bound in docs/contributing/oracle-reviews/2026-12-12-joined-result-keys.md.`,
       limits: `The unchanged bounded two-source inner, left and full join grammar with up to three synced group changes.`,
     },
     owns: [
@@ -553,6 +601,8 @@ describe(`joined result key oracle`, () => {
       fixedSeeds: [44501962],
       states: [
         `numeric pair`,
+        `string pair`,
+        `mixed pair`,
         `missing right`,
         `missing left`,
         `flat projection`,
@@ -562,6 +612,8 @@ describe(`joined result key oracle`, () => {
         name: nested ? `nested numeric pairs` : `flat numeric pairs`,
         enters: [
           `numeric pair`,
+          `string pair`,
+          `mixed pair`,
           `missing right`,
           `missing left`,
           nested ? `nested projection` : `flat projection`,
@@ -578,6 +630,7 @@ describe(`joined result key oracle`, () => {
     driver: drivePairs,
     check: checkPairs,
     calibrations: [
+      'extra replacer',
       'missing nested field',
       'wrong message key',
       'partial callback read',
@@ -594,7 +647,8 @@ describe(`joined result key oracle`, () => {
           .value as Snapshot
         const delivery = cut.deliveries[0]!
         const message = delivery.changes[0]!
-        if (name === 'split publication')
+        if (name === 'extra replacer') cut.replacers++
+        else if (name === 'split publication')
           cut.deliveries.push({
             rows: delivery.rows,
             changes: delivery.changes.splice(1),
