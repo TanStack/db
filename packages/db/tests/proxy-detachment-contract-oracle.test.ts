@@ -442,16 +442,21 @@ oracleProperty({
     // Reading the length can settle equality. Index access, enumeration
     // and reading a block's payload all visit the discarded data.
     function watch<T extends object>(value: T) {
+      function visit(key: PropertyKey) {
+        if (
+          key === 'tick' ||
+          (Array.isArray(value) && typeof key === 'string' && /^\d+$/.test(key))
+        )
+          scans++
+      }
       return new Proxy(value, {
         get(target, key, receiver) {
-          if (
-            key === `tick` ||
-            (Array.isArray(target) &&
-              typeof key === `string` &&
-              /^\d+$/.test(key))
-          )
-            scans++
+          visit(key)
           return Reflect.get(target, key, receiver)
+        },
+        getOwnPropertyDescriptor(target, key) {
+          visit(key)
+          return Reflect.getOwnPropertyDescriptor(target, key)
         },
         ownKeys(target) {
           scans++
@@ -645,12 +650,23 @@ oracleProperty({
 // Reading a buffer gives the draft a private copy. The different identity
 // alone must not put that field in a scalar patch. A failed deletion of a
 // sealed key and a successful deletion of an absent key both leave it alone.
-const deletions = [`sealed`, `absent`] as const
+// Both restrictions still allow an existing scalar write. Adding a
+// field must explain the failure just as a strict native assignment does.
+const deletions = [`sealed`, `absent`, `nonextensible`] as const
+function extensionError(row: { extra?: number; x: number }) {
+  try {
+    row.extra = row.x
+  } catch (error) {
+    if (error instanceof TypeError) return error.message
+    throw error
+  }
+  return undefined
+}
 oracleProperty({
   id: `proxy.scalar-after-read`,
   law: {
-    statement: `For every scalar replacement after a buffer read, only the scalar changes. Deleting a sealed or absent key has the native result.`,
-    authority: `The input isolation and own-field laws above and the revert owner's prohibition on reporting unwritten fields.`,
+    statement: `For every scalar replacement after a buffer read, only the scalar changes. Deleting a sealed or absent key and trying to extend a restricted row have native results.`,
+    authority: `The input isolation and own-field laws above, the native assignment diagnostics in proxy.test.ts and the revert owner's prohibition on reporting unwritten fields.`,
     limits: `A scalar, a one-byte ArrayBuffer and a sealed or absent deletion target on a plain row.`,
   },
   owns: [`src/proxy.ts`],
@@ -673,7 +689,8 @@ oracleProperty({
   },
   // Reading and deleting leave every stored value intact. Only x advances.
   model: ({ key, x }) => ({
-    deleted: key === `absent`,
+    deleted: key !== `sealed`,
+    error: extensionError(Object.preventExtensions({ x: x + 1 })),
     bytes: 1,
     stored: x,
     keys: [`x`],
@@ -684,13 +701,16 @@ oracleProperty({
       const row = { x, buffer: new ArrayBuffer(1), sealed: x }
       const { proxy, getChanges } = createChangeProxy(row)
       const bytes = proxy.buffer.byteLength
-      Object.seal(proxy)
+      if (key === `nonextensible`) Object.preventExtensions(proxy)
+      else Object.seal(proxy)
       const deleted = Reflect.deleteProperty(proxy, key)
       proxy.x++
+      const error = extensionError(proxy)
       const patch = getChanges()
       observe(`reach`, key)
       observe(`report`, {
         deleted,
+        error,
         bytes,
         stored: row.x,
         keys: Object.keys(patch),
@@ -1226,6 +1246,26 @@ oracleProperty({
 // member with its private copy. Reject that definition before installing it.
 // Fresh values and draft handles can keep their exact identity.
 const firstReads = [
+  'peerSymbol',
+  'failureRedefine',
+  'peerFirst',
+  'peerLast',
+  'peerRead',
+  'peerRevert',
+  'bytesLeft',
+  'bytesRight',
+  'bytesRead',
+  'bytesRevert',
+  'selfSet',
+  'undefinedSet',
+  'restoreSet',
+  'restoreHandle',
+  'getterDraft',
+  'getterCaller',
+  'getterSame',
+  'defaultAccessor',
+  'defaultInherited',
+  'defaultData',
   'replaceFixed',
   'replaceGetter',
   'replaceHidden',
@@ -1302,6 +1342,7 @@ const firstReads = [
   `getter`,
   `writeGetter`,
   `shared`,
+  'sharedReplacement',
   `bufferRead`,
   `bufferWrite`,
   `bufferRevert`,
@@ -1316,7 +1357,7 @@ oracleProperty({
   law: {
     statement: `For every first access, the input stays intact. Reads take one source snapshot and report no change. A changed view preserves its shared bytes. A failed copy cannot complete or expose a stored member.`,
     authority: `The Update contract in docs/guides/mutations.md, the native descriptor and read laws in proxy-oracle.test.ts, and the maintainer decision to reject unsafe access.`,
-    limits: `One synchronous callback or direct draft. The work check bounds leaf reads on a shared binary graph of depth 5 to 10.`,
+    limits: `One synchronous callback or direct draft. The work check bounds leaf reads and replacement key scans on a shared binary graph of depth 5 to 10.`,
   },
   histories: {
     arbitrary: fc.record({
@@ -1334,6 +1375,28 @@ oracleProperty({
     runs: 100,
   },
   model: ({ path, x }) => {
+    // The two fields are different entry points to one graph. Editing
+    // either must leave both paths consistent on the published row.
+    if (path.startsWith('peer') || path.startsWith('bytes')) {
+      const changed = !path.endsWith('Read') && !path.endsWith('Revert')
+      const value = changed ? x + 1 : x
+      const state = [value, value, true]
+      return [changed ? ['a', 'b'] : [], state, state, [x, x, true]]
+    }
+    if (path === 'selfSet' || path === 'undefinedSet') {
+      const present = path === 'undefinedSet'
+      return [present, present, true, 1, true]
+    }
+    if (path === 'restoreSet' || path === 'restoreHandle')
+      return [x, x + 1, true, true, 0, x, 0, x]
+    if (path !== 'getter' && path.startsWith('getter')) {
+      const same = path === 'getterSame'
+      return [x, same ? x : x + 1, same ? x : x + 1, 1, same ? 0 : 1]
+    }
+    // A descriptor without value preserves only an existing own data
+    // value. Native conversion of an accessor cannot invoke its getter.
+    if (path.startsWith('default'))
+      return [path === 'defaultData' ? x : undefined, false, 0]
     // The caller owns the new objects throughout the callback. Edits
     // through old handles affect neither field, even after an equal write
     // (maintainer decision, 2026-12-12). Only final differences publish.
@@ -1406,6 +1469,9 @@ oracleProperty({
       ]
     if (path === `getter` || path === `writeGetter`)
       return [1, path === `getter` ? {} : { value: x + 1 }]
+    // A shared graph grows by one node per level. Allow a leaf scan
+    // per node during discovery. A visit per path exceeds this bound.
+    if (path === 'sharedReplacement') return [true, true, x + 1]
     if (path === `shared`) return [1, {}]
     if (path.startsWith(`fixed`)) {
       const accepted = !path.startsWith(`fixedStored`)
@@ -1417,7 +1483,160 @@ oracleProperty({
   },
   driver: async ({ path, x }, observe) => {
     try {
-      if (path === 'copyStored') {
+      if (path.startsWith('peer') || path.startsWith('bytes')) {
+        // Read both paths during optimistic publication and after the
+        // synchronous confirmation. A patch with one missing field can
+        // look correct if we only read the edited side.
+        const link = path === 'peerSymbol' ? Symbol() : 'peer'
+        type Peer = { x: number; peer?: Peer; [k: symbol]: Peer }
+        const a: Peer = { x },
+          b: Peer = { x }
+        a[link] = b
+        b[link] = a
+        const buffer = Uint8Array.of(x, x).buffer
+        const row = path.startsWith('bytes')
+          ? {
+              id: 1,
+              a: new DataView(buffer, 0, 1),
+              b: new Uint8Array(buffer, 1, 1),
+            }
+          : { id: 1, a, b }
+        const right = path === 'bytesRight' || path === 'peerLast'
+        const read = (value: typeof row) => {
+          if (value.a instanceof DataView && value.b instanceof Uint8Array) {
+            const at = right ? 1 : 0
+            return [
+              new Uint8Array(value.a.buffer)[at],
+              new Uint8Array(value.b.buffer)[at],
+              value.a.buffer === value.b.buffer,
+            ]
+          }
+          const left = value.a as Peer,
+            other = value.b as Peer
+          return [
+            right ? other.x : left.x,
+            right ? left[link]?.x : other[link]?.x,
+            left[link] === other && other[link] === left,
+          ]
+        }
+        const collection = storedRow(row)
+        try {
+          const tx = collection.update(1, (draft) => {
+            const left = draft.a,
+              other = draft.b
+            if (path.endsWith('Read')) return
+            const write = (v: number) => {
+              if (left instanceof DataView && other instanceof Uint8Array) {
+                if (right) other[0] = v
+                else left.setUint8(0, v)
+              } else ((right ? other : left) as Peer).x = v
+            }
+            write(x + 1)
+            if (path.endsWith('Revert')) write(x)
+          })
+          const pending = read(collection.get(1)!)
+          const keys = Object.keys(tx.mutations[0]?.changes ?? {}).sort()
+          await tx.when('settled')
+          observe('report', [
+            keys,
+            pending,
+            read(collection.get(1)!),
+            read(row),
+          ])
+        } finally {
+          await collection.cleanup()
+        }
+      } else if (path === 'selfSet' || path === 'undefinedSet') {
+        const tags = new Set<unknown>()
+        tags.add(tags)
+        if (path === 'undefinedSet') tags.add(undefined)
+        let live: Array<unknown> = []
+        const patch = withChangeTracking(
+          { tags: new Set<unknown>() },
+          (draft) => {
+            draft.tags = tags
+            const t = draft.tags
+            const has = t.has(undefined),
+              deleted = t.delete(undefined)
+            live = [has, deleted, t.has(t), t.size]
+          },
+        )
+        const result = patch.tags as Set<unknown>
+        observe('report', [...live, result.has(result)])
+      } else if (path === 'restoreSet' || path === 'restoreHandle') {
+        const item = { x },
+          tags = new Set([item])
+        const { proxy, getChanges } = createChangeProxy({ item, tags })
+        const old = proxy.item
+        old.x++
+        proxy.item = item
+        const member = path === 'restoreSet' ? item : old
+        const values = [
+          proxy.item.x,
+          proxy.tags.values().next().value!.x,
+          proxy.tags.has(member),
+          proxy.tags.delete(member),
+          proxy.tags.size,
+        ]
+        const patch = getChanges()
+        observe('report', [
+          ...values,
+          (patch.item ?? item).x,
+          (patch.tags ?? tags).size,
+          item.x,
+        ])
+      } else if (path !== 'getter' && path.startsWith('getter')) {
+        let old = 0,
+          next = 0
+        const wrapper = {
+          get label() {
+            old++
+            return x
+          },
+        }
+        let live: Array<unknown> = []
+        const patch = withChangeTracking(
+          { wrapper: { label: x - 1 } },
+          (draft) => {
+            draft.wrapper = wrapper
+            const first = draft.wrapper.label
+            if (path !== 'getterSame')
+              Object.defineProperty(
+                path === 'getterCaller' ? wrapper : draft.wrapper,
+                'label',
+                {
+                  get: () => {
+                    next++
+                    return x + 1
+                  },
+                },
+              )
+            live = [first, draft.wrapper.label]
+          },
+        )
+        observe('report', [
+          ...live,
+          (patch.wrapper as { label: number }).label,
+          old,
+          next,
+        ])
+      } else if (path.startsWith('default')) {
+        const { proxy } = createChangeProxy<Record<string, unknown>>({})
+        let reads = 0
+        if (path === 'defaultAccessor')
+          Object.defineProperty(proxy, 'value', {
+            get: () => {
+              reads++
+              return x
+            },
+            configurable: true,
+          })
+        if (path === 'defaultData') proxy.value = x
+        const key = path === 'defaultInherited' ? 'toString' : 'value'
+        Object.defineProperty(proxy, key, { writable: false })
+        const field = Object.getOwnPropertyDescriptor(proxy, key)!
+        observe('report', [field.value, field.writable, reads])
+      } else if (path === 'copyStored') {
         // Moving an existing slot preserves the caller's raw reference
         // and the draft's private alias at the same time.
         const a = { x: x - 1 },
@@ -1766,7 +1985,22 @@ oracleProperty({
               retry = operations[path]!
             }
             const attempt = () => {
-              if (path === `failure`) void draft.bad
+              if (path === 'failureRedefine') {
+                const value = {
+                  ok: x,
+                  get value() {
+                    return x
+                  },
+                }
+                draft.bad = value
+                void draft.bad.value
+                Object.defineProperty(
+                  value,
+                  'value',
+                  Object.getOwnPropertyDescriptor(holder, 'value')!,
+                )
+                void draft.bad.value
+              } else if (path === `failure`) void draft.bad
               else if (path === 'failureDiscovery') draft.map = map
               else if (path === `failureMap`) draft.map.set(1, holder)
               else if (path === `failureSet`) draft.set.add(holder)
@@ -1883,6 +2117,48 @@ oracleProperty({
                 },
               )
         observe(`report`, [reads, patch])
+      } else if (path === 'sharedReplacement') {
+        // A getter would force a snapshot and hide repeated walks of
+        // ordinary data. Count key scans before reading the result.
+        let scans = 0
+        const leaf = new Proxy(
+          { x },
+          {
+            ownKeys(target) {
+              scans++
+              return Reflect.ownKeys(target)
+            },
+          },
+        )
+        const depth = 5 + (x % 6)
+        type Branch = { left: Branch; right: Branch } | { x: number }
+        let node: Branch = leaf
+        for (let i = 0; i < depth; i++) node = { left: node, right: node }
+        let bounded = false
+        const patch = withChangeTracking<{ node: Branch }>(
+          { node: { x } },
+          (draft) => {
+            draft.node = node
+            void draft.node
+            bounded = scans <= depth + 1
+            leaf.x++
+          },
+        )
+        let result = patch.node as Branch
+        let levels = 0
+        while (
+          levels < depth &&
+          'left' in result &&
+          result.left === result.right
+        ) {
+          levels++
+          result = result.left
+        }
+        observe('report', [
+          bounded,
+          levels === depth,
+          'x' in result && result.x,
+        ])
       } else if (path === `shared`) {
         // A repeated edge doubles the number of paths but adds only one node.
         let reads = 0

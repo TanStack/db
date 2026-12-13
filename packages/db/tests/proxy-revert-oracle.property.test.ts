@@ -1296,6 +1296,7 @@ oracleProperty({
       live: linkedFields(row),
       back: linkedFields(row),
       sameRoot: true,
+      reportedLink: linkedFields(row),
       stored: linkedFields(linkedRow(x)),
       x: [row.x !== x, row.x !== x ? row.x : undefined],
       added: [Object.hasOwn(row, `added`), row.added],
@@ -1316,6 +1317,11 @@ oracleProperty({
         live: linkedFields(proxy),
         back: linkedFields(proxy.self),
         sameRoot: proxy.self === proxy,
+        // Omission may preserve a link. An included link must describe
+        // the same root as the one visible at the end of the callback.
+        reportedLink: Object.hasOwn(patch, 'self')
+          ? patch.self && linkedFields(patch.self)
+          : linkedFields(proxy.self),
         stored: linkedFields(row),
         x: [Object.hasOwn(patch, `x`), patch.x],
         added: [Object.hasOwn(patch, `added`), patch.added],

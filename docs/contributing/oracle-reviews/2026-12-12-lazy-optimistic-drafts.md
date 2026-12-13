@@ -885,3 +885,169 @@ pairs. The optimistic issue delete with 100 rows and manual indexes
 was still 2.8% slower overall. Two of its repeat pairs were faster.
 No case ran slower in all eight pairs. These measurements cannot
 exclude a small slowdown.
+
+## Review of 29f6fd2f0
+
+### Law, boundaries and original failures
+
+The Update contract protects stored members and detaches the result of
+a synchronous callback. Native Set membership and property definition
+supply the rules for lookups and descriptors. A field revert restores
+the original value. It does not rewrite another container's membership.
+The cyclic snapshot and shared buffer laws require the published row to
+preserve links through every affected field. The work bound in #2491
+covers reads of discarded blocks, including their descriptors.
+
+With the full command above plus `--sample 1`, report `375cd810a17e`
+failed 31 checks on the parent. Each of these cases failed in both
+campaigns. The four other proxy files and the flat file passed.
+
+- A Set containing itself treated a search for `undefined` as a
+  search for itself. Both the absent and present cases failed. The
+  checks compare lookup, deletion, size and the detached self link.
+  Restoring a field also broke deletion by the original member. Using
+  the handle worked. The checks read the restored value and edited
+  member separately and compare the patch and input.
+- Replacing a getter on either the draft or the caller's wrapper
+  returned a stale result. The check counts invocations and compares
+  the first read, next read and detached value. A retained getter is
+  a control. A fault in the new getter must also prevent completion.
+- A descriptor that specifies only `writable: false` invoked an old
+  getter or captured an inherited method. Conversion must leave the
+  new field undefined in both cases. An existing data field keeps its
+  value. The comparison includes the value, flag and getter count.
+- Editing one node in a cycle omitted a second affected field from
+  the patch. A write outside a typed view's visible range split two
+  views of one backing buffer. The real Collection driver checks
+  mutation keys, both paths and reference identity while pending and
+  after local sync confirmation. It checks the original row separately.
+  Reversing the direction, reading and reverting distinguish those
+  failures from an implementation that publishes every field.
+
+Two test gaps needed a separate control. A scratch proxy read each
+discarded index by descriptor and reported an undefined self link
+after restoring it. The old suite passed both faults in `b740d61c2501`.
+The new observers rejected them in `7e8330f75b5a` at the detached
+work count and root report. They still permit reading the length and
+omitting a reverted link. The first repair passed both directions of
+the plain cycle but missed a symbol edge. The three symbol histories
+failed in `fa9d612368ba`.
+
+### Repair
+
+A replacement graph registers each handle before visiting its children.
+This removes the need for a placeholder that can also be a Set member.
+A field restore has its own copy, so lookup by the original still finds
+the Set member. A getter's function identifies its snapshot on the
+wrapper. An omitted descriptor value uses the previous own descriptor.
+
+The comparison first checks the local values with child pairs assumed
+equal. A changed node marks its parents changed. This continues until
+every affected parent is marked, even in cycles. Each typed view depends
+on its full buffer. A direct root edit still need not report a self link.
+
+The tests exercise the same core paths and use the ORC-001 through
+ORC-016 controls recorded above. An edit through a second path
+distinguishes shared and equal-but-separate values. A late getter
+failure shares the existing retry and completion checks. The native
+controls supply independent expected values. No provider premise or
+external host behavior enters this comparison.
+
+### Shared replacement data
+
+The first repair registered a handle when it entered an object. It
+discarded the entry if it found no stored member. A new binary graph
+with the same child on both sides then visited its leaf once per path.
+At depths 4, 8, 12 and 16, a key counter recorded 16, 256, 4,096 and
+65,536 visits. The earlier getter test exercised a stored graph. A
+getter in the new graph would also force a snapshot and mask the cost.
+
+Run `19793252205b` on proxy blob `2ebf0190a` failed three checks
+on ordinary data. At depths 5 to 10 the new history allows as many
+leaf scans on first access as there are nodes. This local regression
+check distinguishes linear work from a scan per path. It does not set
+a general time budget. After the read the caller edits the leaf. The
+detached patch must show the edit and keep both links at each level.
+Remembering the object itself when no translation is needed reduced
+the direct count to one at each depth. Run `87918d5dd335` passed
+the same comparison in a scratch copy.
+
+### Native assignment errors
+
+Two checks in `proxy.test.ts` failed on blob `be3e8b002`. Strict
+assignment of a new field to a sealed or non-extensible draft gave
+a generic proxy failure. The scalar history checked deletion and
+successful writes. It now compares the failed extension with the
+native TypeError message on this host and still requires the patch
+to include only the existing field. Report `8c0d30a76551` failed
+nine checks. Restoring direct assignment preserved the native
+diagnostic. All 277 tests in nine ordinary files then passed.
+
+### Reach and cost
+
+The final proxy blob is `903b08881b755d2f75bca6d1827986317e297235`.
+Each campaign reached all 275 constructions five times. First access
+grew from 79 to 100 constructions. Scalar edits after a read grew
+from two to three. The other counts stayed at 112 for reused members,
+16 for root edits, 14 for native membership, 20 across the four
+replacement properties, five for typed roots, three for reused blocks
+and one each for replacement work and native revert histories.
+
+The first repair added 136 minified bytes. Sharing native lookups
+and removing redundant branches kept the earlier getter-only write
+rule and brought the final proxy 64 minified bytes below the base.
+The production diff removes 136 lines. Tests and configuration add
+2,805 lines. With `pnpm size:compare --packages db --files` the DB
+package adds 330 gzip bytes and 186 Brotli bytes. The typical app
+loses 17 raw bytes and adds 321 gzip bytes and 388 Brotli bytes
+across eager and lazy chunks.
+
+### Verification
+
+The full command above passed all 1,865 checks in six files. Report
+`75a02741bdc0` killed 585 of 600 mutants, including all 398 in
+changed functions. All matching kills remained kills, including 175
+from `f92b7828d`, 432 from `29f6fd2f0` and 583 from the intermediate
+report `66690e27a161`. Removing the entry for an unchanged member,
+the call to the getter or the link from child to parent each failed.
+The 15 gaps in unchanged code comprise 11 survivors, three unreached
+mutants and one crash. Test type checking, ESLint, formatting on the
+changed TypeScript files and `pnpm lint:changed` passed.
+
+In a separate copy I made each builder miss a required state or removed
+the observation on the single-path work check. Run `d72a7077cce1`
+rejected 275 constructions in each campaign and 16 dependent
+calibrations. This control supplies no mutation score. The limits
+above still apply.
+
+### Timings on the repaired proxy
+
+The production benchmark used the same Node build and options as
+above. The order was AB, BA, BA, AB twice. Each pair covered 84 cases
+with 20 warmups, 100 timed writes and three repetitions.
+
+| Median write times, geometric mean | Cases | Base (µs) | PR (µs) | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Optimistic documents | 6 | 110.23 | 74.11 | −32.8% |
+| Synced documents | 6 | 26.31 | 27.03 | +2.7% |
+| Other writes | 72 | 35.33 | 37.07 | +4.9% |
+
+All 48 optimistic document comparisons improved. The decrease by
+pair ranged from 30.5% to 35.5%. All eight regression checks passed.
+Their thresholds are too high to exclude smaller costs. For the other
+72 cases, the first four pairs averaged 6.7% slower and the repeat
+averaged 3.2% slower. Fifteen cases were slower in every pair.
+The effect included deletes and synced writes. Neither uses the
+changed draft path.
+
+For a control, I used two copies of the base production build with
+only the second copy's ESM `proxy.js` replaced by the PR build.
+I reversed the order to BA, AB, AB, BA. Across 42 synced cases alone
+(`--mutationModes=synced`), the difference was +0.8%, with individual
+pairs ranging from −3.4% to +5.7%. With both write modes,
+optimistic documents took 34.4% less time. Synced documents took
+0.6% longer. The other writes took 0.9% longer, ranging from −3.2%
+to +4.9% by pair. Each of the 15 cases changed direction at least
+once. The benefit on optimistic documents repeated. These controls
+do not establish the cause of the other slowdowns or rule out a
+smaller regression.
