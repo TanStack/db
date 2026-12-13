@@ -72,9 +72,12 @@ interface TypedArray {
   set: (source: TypedArray) => void
 }
 
+// Repeated references and native values need the full graph comparison.
+type CloneTable<V> = Map<object, V> & { fullScan?: boolean }
+
 function deepClone<T extends unknown>(
   obj: T,
-  visited: Map<object, unknown> = new Map(),
+  visited: CloneTable<unknown> = new Map(),
   detach = false,
 ): T {
   // Handle null, undefined, and primitive types before WeakMap lookup
@@ -88,6 +91,7 @@ function deepClone<T extends unknown>(
   // If we've already cloned this object, return the cached clone
   const cached = visited.get(obj as object)
   if (cached) {
+    visited.fullScan = true
     return cached as T
   }
 
@@ -101,6 +105,7 @@ function deepClone<T extends unknown>(
   }
 
   if (!isPlainObject(obj as object)) {
+    visited.fullScan = true
     let special: unknown
     if (obj instanceof Date) special = new Date(obj.getTime())
     else if (obj instanceof URL) special = new URL(obj.href)
@@ -204,38 +209,20 @@ function deepClone<T extends unknown>(
     return obj
   }
 
-  // Single-pass own-key traversal when symbols are present: avoids double
-  // enumeration, preserves native symbol order, and prevents an enumerable
-  // getter from deleting an earlier hidden symbol before it is read.
-  const hasSymbols = Object.getOwnPropertySymbols(obj).length > 0
-  const clone = (hasSymbols ? {} : { ...(obj as object) }) as Record<
-    string | symbol,
-    unknown
-  >
+  const clone: Record<PropertyKey, unknown> = {}
   visited.set(obj as object, clone)
-
-  if (hasSymbols) {
-    for (const key of Reflect.ownKeys(obj as object)) {
-      if (
-        typeof key === `symbol` ||
-        Object.prototype.propertyIsEnumerable.call(obj, key)
-      ) {
-        defineDataProperty(
-          clone,
-          key,
-          deepClone(
-            (obj as Record<string | symbol, unknown>)[key],
-            visited,
-            detach,
-          ),
-        )
-      }
-    }
-  } else {
-    for (const key in clone) {
-      if (Object.hasOwn(clone, key) && isObject(clone[key]))
-        clone[key] = deepClone(clone[key], visited, detach)
-    }
+  const source = obj as Record<PropertyKey, unknown>
+  // Copy string keys and all own symbols in native order. Assign each
+  // detached value once.
+  const keys: Array<string | symbol> = Object.keys(source)
+  for (const symbol of Object.getOwnPropertySymbols(source)) keys.push(symbol)
+  for (const key of keys) {
+    const child = source[key]
+    defineDataProperty(
+      clone,
+      key,
+      isObject(child) ? deepClone(child, visited, detach) : child,
+    )
   }
 
   return clone as T
@@ -314,7 +301,7 @@ export function createChangeProxy<
     if (!hasOwn(original, key)) original[key as keyof T] = target[key]
   }
   const copy = plain ? { ...original } : deepClone(target, valueCopies)
-  const baselines = new Map<object, object>()
+  const baselines: CloneTable<object> = new Map()
   let before = original
 
   // Resolve stored edges before a descriptor or native method can expose
@@ -530,6 +517,8 @@ export function createChangeProxy<
     },
 
     set(ptarget, prop, value) {
+      // Assignments can introduce aliases, even before the first read.
+      if (isObject(value)) baselines.fullScan = true
       // Assignment chooses which object receives later edits. Only the
       // final comparison decides whether those edits need a patch.
       if (!shallow) {
@@ -566,6 +555,7 @@ export function createChangeProxy<
 
     defineProperty(ptarget, prop, descriptor) {
       materialize()
+      baselines.fullScan = true
       const previous = getOwnPropertyDescriptor(ptarget, prop)
       if (descriptor.writable === false && !('value' in descriptor)) {
         // Native conversion from an accessor or inherited field defaults
@@ -592,6 +582,8 @@ export function createChangeProxy<
     },
     getOwnPropertyDescriptor(obj, key) {
       materialize()
+      // A descriptor can expose the private value without a draft handle.
+      baselines.fullScan = true
       const field = getOwnPropertyDescriptor(obj, key)
       if (field && 'value' in field) field.value = member(obj, field.value, key)
       return field
@@ -603,42 +595,57 @@ export function createChangeProxy<
     if (Array.isArray(copy) || (modified && !plain))
       return draftValuesEqual(copy, target) ? {} : copy
 
-    // A direct edit leaves an untouched root link out of the patch.
-    // Nested edits can reach the root through that link.
-    // Check each node against its baseline with children provisionally
-    // paired. Propagate differences to every parent, including cycles.
+    // In a tree of plain objects and arrays, a nested edit must pass
+    // through a draft handle at each level. Leave unvisited branches paired
+    // so the field comparison can skip them. Descriptors, shared references
+    // and native values can bypass that path.
     let pairedRoots: Map<object, object> | undefined
     if (baselines.size) {
       pairedRoots = new Map(baselines)
-      const parents = new Map<object, Array<object>>()
-      for (const value of baselines.keys()) parents.set(value, [])
-      const changed = new Set<object>()
-      const bytes = (v: object) =>
-        v instanceof ArrayBuffer ||
-        (typeof SharedArrayBuffer !== `undefined` &&
-          v instanceof SharedArrayBuffer)
-          ? new Uint8Array(v)
-          : v
-      for (const [value, base] of baselines) {
-        if (value === copy && !modified) continue
-        // A view and its buffer share every byte, including the bytes
-        // outside the view's visible range. Compare the buffer only once.
-        let children
-        if (isView(value)) children = [value.buffer]
-        else {
+      if (!baselines.fullScan) {
+        for (const value of handles.keys()) pairedRoots.delete(value)
+      } else {
+        // A direct edit leaves an untouched root link out of the patch.
+        // Nested edits can reach the root through that link. Compare each
+        // node locally, then propagate differences to every parent.
+        const changed = new Set<object>()
+        const bytes = (v: object) =>
+          v instanceof ArrayBuffer ||
+          (typeof SharedArrayBuffer !== `undefined` &&
+            v instanceof SharedArrayBuffer)
+            ? new Uint8Array(v)
+            : v
+        for (const [value, base] of baselines) {
+          if (value === copy && !modified) continue
+          // A view and its buffer share every byte, including the bytes
+          // outside the view's visible range. Compare the buffer only once.
+          if (isView(value)) continue
           pairedRoots.delete(value)
           if (!draftValuesEqual(bytes(value), bytes(base), pairedRoots))
             changed.add(value)
           pairedRoots.set(value, base)
-          children = isCollection(value)
-            ? value.values()
-            : ownKeys(value).map((key) => Reflect.get(value, key))
         }
-        for (const child of children) parents.get(child)?.push(value)
-      }
-      for (const value of changed) {
-        pairedRoots.set(value, value)
-        for (const parent of parents.get(value)!) changed.add(parent)
+        // A read or a revert has no changes to propagate.
+        if (changed.size) {
+          const parents = new Map<object, Array<object>>()
+          for (const value of baselines.keys()) parents.set(value, [])
+          for (const value of baselines.keys()) {
+            if ((value === copy && !modified) || changed.has(value)) continue
+            let children
+            if (isView(value)) children = [value.buffer]
+            else if (isCollection(value)) children = value.values()
+            else {
+              children = Object.values(value)
+              for (const key of Object.getOwnPropertySymbols(value))
+                children.push(Reflect.get(value, key))
+            }
+            for (const child of children) parents.get(child)?.push(value)
+          }
+          for (const value of changed) {
+            pairedRoots.set(value, value)
+            for (const parent of parents.get(value)!) changed.add(parent)
+          }
+        }
       }
     }
     const result: Record<string, unknown> = {}
