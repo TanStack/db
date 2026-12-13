@@ -6,6 +6,10 @@
 import { DRAFT, ROW, deepEqualsInternal, isTemporal } from './utils'
 import { codedMessage, devBuild } from './error-message'
 
+const { getOwnPropertyDescriptor, hasOwn, getOwnPropertySymbols } = Object
+const { isView } = ArrayBuffer
+const { ownKeys } = Reflect
+
 // Resolve draft handles before calling native Map/Set membership methods.
 const draftCopies = new WeakMap<object, object>()
 function defineDataProperty(
@@ -30,18 +34,24 @@ function unwrapDraft(value: unknown): unknown {
 }
 
 /**
- * Typed-array methods that modify the target in place. Array methods
- * operate through the draft and already use its set and delete traps.
- */
-const TYPED_ARRAY_WRITES = [`sort`, `reverse`, `fill`, `copyWithin`, `set`]
-
-/**
  * Set of Map/Set iterator methods.
  */
-const MAP_SET_ITERATOR_METHODS = [`entries`, `keys`, `values`, `forEach`]
+const MAP_SET_ITERATOR_METHODS = [
+  `entries`,
+  `keys`,
+  `values`,
+  `forEach`,
+  Symbol.iterator,
+]
 
 function isObject(value: unknown): value is object {
   return value !== null && typeof value === `object`
+}
+
+function isCollection(
+  value: unknown,
+): value is Map<unknown, unknown> | Set<unknown> {
+  return value instanceof Map || value instanceof Set
 }
 
 function isPlainObject(value: object): boolean {
@@ -73,17 +83,18 @@ interface TypedArray {
 }
 
 // Repeated references and native values need the full graph comparison.
-type CloneTable<V> = Map<object, V> & { fullScan?: boolean }
+type CloneTable<V> = Map<object, V> & {
+  fullScan?: boolean
+  buffers?: Array<ArrayBufferLike>
+}
 
 function deepClone<T extends unknown>(
   obj: T,
   visited: CloneTable<unknown> = new Map(),
   detach = false,
 ): T {
-  // Handle null, undefined, and primitive types before WeakMap lookup
-  if (!isObject(obj)) {
-    return obj
-  }
+  // Skip primitives before consulting the identity table.
+  if (!isObject(obj)) return obj
 
   // A draft handle and its underlying copy must share one cycle identity.
   obj = unwrapDraft(obj) as T
@@ -107,107 +118,65 @@ function deepClone<T extends unknown>(
   if (!isPlainObject(obj as object)) {
     visited.fullScan = true
     let special: unknown
-    if (obj instanceof Date) special = new Date(obj.getTime())
+    if (obj instanceof Date) special = new Date(obj)
     else if (obj instanceof URL) special = new URL(obj.href)
     else if (obj instanceof RegExp) {
-      special = new RegExp(obj.source, obj.flags)
+      special = new RegExp(obj)
       ;(special as RegExp).lastIndex = obj.lastIndex
+    } else if (isView(obj)) {
+      // Native typed arrays own BYTES_PER_ELEMENT. Subclasses inherit
+      // it and may accept only a length, so copy their elements explicitly.
+      const buffer = deepClone(obj.buffer, visited, detach)
+      if ('length' in obj) {
+        const view = obj as unknown as TypedArray
+        const Constructor = Object.getPrototypeOf(obj).constructor as {
+          new (length: number): TypedArray
+          new (
+            buffer: ArrayBufferLike,
+            offset: number,
+            length: number,
+          ): TypedArray
+        }
+        if (hasOwn(Constructor, 'BYTES_PER_ELEMENT')) {
+          special = new Constructor(buffer, obj.byteOffset, view.length)
+        } else {
+          const clone = new Constructor(view.length)
+          clone.set(view)
+          special = clone
+        }
+      } else special = new DataView(buffer, obj.byteOffset, obj.byteLength)
+    } else if (isCollection(obj)) {
+      const clone =
+        obj instanceof Map ? new Map<unknown, unknown>() : new Set<unknown>()
+      visited.set(obj, clone)
+      obj.forEach((value, key) => {
+        const child = deepClone(value, visited, detach)
+        if (clone instanceof Map) clone.set(key, child)
+        else clone.add(child)
+      })
+      return clone as T
+    } else {
+      // The native slice checks the buffer brand across realms.
+      for (const Type of [ArrayBuffer, globalThis.SharedArrayBuffer]) {
+        try {
+          const slice: (start: number) => ArrayBufferLike = Type.prototype.slice
+          special = slice.call(obj, 0)
+          ;(visited.buffers ??= []).push(obj as unknown as ArrayBufferLike)
+          break
+        } catch {
+          // Only the native slice accepts a real buffer across realms.
+        }
+      }
+      if (!special && detach) return obj
     }
     if (special) {
       visited.set(obj as object, special)
       return special as T
     }
-
-    const tag = Object.prototype.toString.call(obj)
-    const BufferConstructor =
-      tag === `[object ArrayBuffer]`
-        ? ArrayBuffer
-        : tag === `[object SharedArrayBuffer]` &&
-            typeof SharedArrayBuffer !== `undefined`
-          ? SharedArrayBuffer
-          : undefined
-    if (BufferConstructor) {
-      let byteLength: number | undefined
-      try {
-        // Validate the native brand across realms; ordinary tagged data is not a buffer.
-        byteLength = Object.getOwnPropertyDescriptor(
-          BufferConstructor.prototype,
-          `byteLength`,
-        )!.get!.call(obj)
-      } catch {
-        // Continue with the ordinary-object copy for a spoofed native tag.
-      }
-      if (byteLength !== undefined) {
-        const clone = new BufferConstructor(byteLength)
-        new Uint8Array(clone).set(
-          new Uint8Array(obj as unknown as ArrayBufferLike),
-        )
-        visited.set(obj as object, clone)
-        return clone as T
-      }
-    }
-
-    if (ArrayBuffer.isView(obj)) {
-      // Clone the buffer through the same identity table regardless of traversal
-      // order, so standard views retain their ranges and shared backing bytes.
-      const buffer = deepClone(obj.buffer, visited, detach)
-      const kind = Object.getOwnPropertyDescriptor(
-        Object.getPrototypeOf(Uint8Array.prototype),
-        Symbol.toStringTag,
-      )!.get!.call(obj) as string | undefined
-      if (kind === undefined) {
-        const clone = new DataView(buffer, obj.byteOffset, obj.byteLength)
-        visited.set(obj as object, clone)
-        return clone as T
-      }
-      const Constructor = Object.getPrototypeOf(obj).constructor as new (
-        bufferOrLength: ArrayBufferLike | number,
-        byteOffset?: number,
-        length?: number,
-      ) => TypedArray
-      const length = (obj as unknown as TypedArray).length
-      // Native constructors from another realm have the same intrinsic source.
-      // Preserve the existing single numeric argument for custom constructors.
-      const native =
-        Function.prototype.toString.call(Constructor) ===
-        Function.prototype.toString.call(
-          globalThis[kind as keyof typeof globalThis],
-        )
-      const clone = native
-        ? new Constructor(buffer, obj.byteOffset, length)
-        : new Constructor(length)
-      visited.set(obj, clone)
-      clone.set(obj as unknown as TypedArray)
-      return clone as T
-    }
-
-    if (obj instanceof Map) {
-      const clone = new Map<unknown, unknown>()
-      visited.set(obj as object, clone)
-      obj.forEach((value, key) => {
-        clone.set(key, deepClone(value, visited, detach))
-      })
-      return clone as unknown as T
-    }
-
-    if (obj instanceof Set) {
-      const clone = new Set()
-      visited.set(obj as object, clone)
-      obj.forEach((value) => {
-        clone.add(deepClone(value, visited, detach))
-      })
-      return clone as unknown as T
-    }
-
-    // Arbitrary instances may carry private/native state we cannot reconstruct.
-    // Keep them by reference when detaching a change set.
-    if (detach) return obj
   }
 
   // Handle Temporal objects (including plain-object TemporalLike values)
-  if (isTemporal(obj)) {
-    return obj
-  }
+  if (isTemporal(obj)) return obj
 
   const clone: Record<PropertyKey, unknown> = {}
   visited.set(obj as object, clone)
@@ -215,7 +184,7 @@ function deepClone<T extends unknown>(
   // Copy string keys and all own symbols in native order. Assign each
   // detached value once.
   const keys: Array<string | symbol> = Object.keys(source)
-  for (const symbol of Object.getOwnPropertySymbols(source)) keys.push(symbol)
+  for (const symbol of getOwnPropertySymbols(source)) keys.push(symbol)
   for (const key of keys) {
     const child = source[key]
     defineDataProperty(
@@ -248,19 +217,11 @@ function draftValuesEqual(
 export function createChangeProxy<
   T extends Record<string | symbol, any | undefined>,
 >(target: T): { proxy: T; getChanges: () => Record<string | symbol, any> } {
-  const { getOwnPropertyDescriptor, hasOwn } = Object
-  const { isView } = ArrayBuffer
-  const { ownKeys } = Reflect
   // All handles in this graph use the same traps and identity tables.
   const valueCopies = new Map<object, object>()
   // A replacement collection can contain the caller's objects or draft
   // handles. Keep its live slots, indexed by their private identities.
   const slots = new Map<object, Map<unknown, unknown>>()
-  function isCollection(
-    value: object,
-  ): value is Map<unknown, unknown> | Set<unknown> {
-    return value instanceof Map || value instanceof Set
-  }
   const restored = new Map<object, object>()
   const handles = new Map<object, T>()
   let modified = false
@@ -287,8 +248,8 @@ export function createChangeProxy<
     return destination
   }
 
-  function track(container: object, entry: unknown) {
-    const value = member(container, entry)
+  function track(container: object, entry: unknown, key?: PropertyKey) {
+    const value = member(container, entry, key)
     return isProxiableObject(value) ? draft(value) : value
   }
 
@@ -297,7 +258,7 @@ export function createChangeProxy<
   const plain = isPlainObject(target)
   let shallow = plain
   const original = plain ? { ...target } : target
-  for (const key of Object.getOwnPropertySymbols(target)) {
+  for (const key of getOwnPropertySymbols(target)) {
     if (!hasOwn(original, key)) original[key as keyof T] = target[key]
   }
   const copy = plain ? { ...original } : deepClone(target, valueCopies)
@@ -376,14 +337,14 @@ export function createChangeProxy<
       // Compare against the normalized snapshot, never a second reading
       // of source getters. Backedges in this baseline refer to the original
       // root, including fields replaced before the first nested read.
-      before = { ...original }
+      before = {} as T
       baselines.set(copy, before)
       for (const key of ownKeys(original)) {
         const current = deepClone(original[key], valueCopies)
         defineDataProperty(before, key, deepClone(current, baselines))
       }
       for (const key of ownKeys(copy))
-        defineDataProperty(copy, key, resolve(copy[key]))
+        copy[key as keyof T] = resolve(copy[key]) as T[keyof T]
       shallow = false
     } catch (error) {
       invalidate(error)
@@ -398,9 +359,8 @@ export function createChangeProxy<
     }
     check = fail
     // Reject later operations, including reflection through absent traps.
-    for (const key in traps) Reflect.set(traps, key, fail)
+    for (const key in traps) Reflect.deleteProperty(traps, key)
     Object.setPrototypeOf(traps, new Proxy({}, { get: fail }))
-    report = fail
     throw error
   }
 
@@ -418,35 +378,28 @@ export function createChangeProxy<
         current = ptarget[prop as keyof T]
       }
 
-      const value = member(ptarget, current, prop)
-
       // A fixed field must return its exact value. The final comparison
       // still sees edits made through this raw private member.
-      if (desc?.configurable === false && !desc.writable) return value
+      if (desc?.configurable === false && !desc.writable)
+        return member(ptarget, current, prop)
 
-      if (typeof value === `function`) {
+      if (typeof current === `function`) {
+        const value = current
         // A function stored as data is returned as stored, like any value. A
         // call then sees the draft as `this`, so its writes are tracked. A
         // constructor is not a method. Only inherited methods (Array, Map,
         // Set) need the handling below.
         if (desc || prop === `constructor`) return value
 
-        const methodName = prop.toString()
-
         if (Array.isArray(ptarget)) return value.bind(receiver)
         const collection = isCollection(ptarget)
         // Use the native live iterator, but expose tracked values. Editing an entry
         // changes its owned draft copy in place; it must not delete/reinsert a Set slot.
-        if (
-          collection &&
-          (MAP_SET_ITERATOR_METHODS.includes(methodName) ||
-            prop === Symbol.iterator)
-        ) {
-          return (...args: Array<unknown>) => {
-            check()
+        return (...args: Array<unknown>) => {
+          check()
+          if (collection && MAP_SET_ITERATOR_METHODS.includes(prop)) {
             const isMap = ptarget instanceof Map
-
-            if (methodName === `forEach`) {
+            if (prop === `forEach`) {
               const callback = args[0]
               if (typeof callback !== `function`)
                 throw new TypeError(
@@ -462,58 +415,58 @@ export function createChangeProxy<
               return
             }
 
-            const entries = ptarget.entries()
-            const pairs =
-              methodName === `entries` || (isMap && prop === Symbol.iterator)
+            const entries: Iterator<unknown> = ptarget.entries()
             return {
               next() {
                 check()
                 const result = entries.next()
-                if (result.done) return result
-                const [key, entry] = result.value
-                if (isMap && methodName === `keys`)
-                  return { done: false, value: key }
-                const tracked = track(ptarget, entry)
-                return {
-                  done: false,
-                  value: pairs ? [isMap ? key : tracked, tracked] : tracked,
+                if (!result.done) {
+                  const [key, entry] = result.value as [unknown, unknown]
+                  if (isMap && prop === 'keys') result.value = key
+                  else {
+                    const tracked = track(ptarget, entry)
+                    result.value =
+                      prop === 'entries' || (isMap && prop === Symbol.iterator)
+                        ? [isMap ? key : tracked, tracked]
+                        : tracked
+                  }
                 }
+                return result
               },
               [Symbol.iterator]() {
                 return this
               },
             }
           }
-        }
-        return (...args: Array<unknown>) => {
-          check()
           if (ptarget instanceof Set) {
             // Membership tests must not take a snapshot of a future insertion.
             const input = unwrapDraft(args[0])
             const privateMember =
-              methodName === 'add'
+              prop === 'add'
                 ? resolve(input)
                 : (valueCopies.get(input as object) ?? input)
             args[0] = fields?.get(privateMember) ?? privateMember
           }
-          if (methodName === 'set') {
+          if (prop === 'set') {
             if (collection) args[1] = resolve(unwrapDraft(args[1]))
             else args[0] = unwrapDraft(args[0])
           }
           const result = value.apply(ptarget, args)
-          if (collection && methodName === 'get') return track(ptarget, result)
-          if (isView(ptarget) && methodName === 'subarray') return draft(result)
+          if (collection && prop === 'get') return track(ptarget, result)
+          if (isView(ptarget) && prop === 'subarray') return draft(result)
+          // Map, Set and typed-array mutators return their receiver
+          // except for clear, delete and typed-array set.
           if (
-            collection
-              ? ['delete', 'add', 'set', 'clear'].includes(methodName)
-              : isView(ptarget) && TYPED_ARRAY_WRITES.includes(methodName)
+            (collection || isView(ptarget)) &&
+            (['clear', 'delete', 'set'].includes(prop as string) ||
+              (result === ptarget && prop !== 'valueOf'))
           )
             modified = true
           return result === ptarget ? receiver : result
         }
       }
 
-      return isProxiableObject(value) ? draft(value) : value
+      return track(ptarget, current, prop)
     },
 
     set(ptarget, prop, value) {
@@ -544,10 +497,9 @@ export function createChangeProxy<
         const resolved = unwrapDraft(resolve(value))
         // A move in a caller array writes its original slot value back.
         const fields = slots.get(ptarget)
-        value =
-          typeof resolved === 'object'
-            ? (fields?.get(resolved) ?? resolved)
-            : resolved
+        value = isObject(resolved)
+          ? (fields?.get(resolved) ?? resolved)
+          : resolved
         fields?.set(prop, value)
       }
       ptarget[prop as keyof T] = value
@@ -591,7 +543,8 @@ export function createChangeProxy<
       return field
     },
   }
-  let report = (): Record<string | symbol, any> => {
+  function report(): Record<string | symbol, any> {
+    check()
     // Array roots report the whole array. Native mutators can change a
     // Map, Set or typed array without assigning a single property.
     if (Array.isArray(copy) || (modified && !plain))
@@ -603,74 +556,38 @@ export function createChangeProxy<
     // and native values can bypass that path.
     let pairedRoots: Map<object, object> | undefined
     if (baselines.size) {
-      pairedRoots = new Map(baselines)
       if (!baselines.fullScan) {
+        pairedRoots = new Map(baselines)
         for (const value of handles.keys()) pairedRoots.delete(value)
       } else {
-        // A direct edit leaves an untouched root link out of the patch.
-        // Nested edits can reach the root through that link. Compare each
-        // node locally, then propagate differences to every parent.
-        const changed = new Set<object>()
-        const bytes = (v: object) =>
-          v instanceof ArrayBuffer ||
-          (typeof SharedArrayBuffer !== `undefined` &&
-            v instanceof SharedArrayBuffer)
-            ? new Uint8Array(v)
-            : v
-        for (const [value, base] of baselines) {
-          if (value === copy && !modified) continue
-          // A view and its buffer share every byte, including the bytes
-          // outside the view's visible range. Compare the buffer only once.
-          if (isView(value)) continue
-          pairedRoots.delete(value)
-          if (!draftValuesEqual(bytes(value), bytes(base), pairedRoots))
-            changed.add(value)
-          pairedRoots.set(value, base)
+        // A root-only edit leaves an untouched self link out of the patch.
+        // A view exposes every byte of its backing store via .buffer.
+        pairedRoots = new Map()
+        if (!modified) pairedRoots.set(copy, before)
+        // Compare each buffer once, including bytes outside a view.
+        for (const buffer of baselines.buffers ?? []) {
+          const base = baselines.get(buffer) as ArrayBufferLike
+          pairedRoots.set(
+            buffer,
+            draftValuesEqual(new Uint8Array(buffer), new Uint8Array(base))
+              ? base
+              : buffer,
+          )
         }
-        // A read or a revert has no changes to propagate.
-        if (changed.size) {
-          const parents = new Map<object, Array<object>>()
-          for (const value of baselines.keys()) parents.set(value, [])
-          for (const value of baselines.keys()) {
-            if ((value === copy && !modified) || changed.has(value)) continue
-            let children
-            if (isView(value)) children = [value.buffer]
-            else if (isCollection(value)) children = value.values()
-            else {
-              children = Object.values(value)
-              for (const key of Object.getOwnPropertySymbols(value))
-                children.push(Reflect.get(value, key))
-            }
-            for (const child of children) parents.get(child)?.push(value)
-          }
-          for (const value of changed) {
-            pairedRoots.set(value, value)
-            for (const parent of parents.get(value)!) changed.add(parent)
-          }
+        // Reuse each child's result when comparing its parents. The
+        // equality check handles cycles and any links not yet paired.
+        for (const [value, base] of [...baselines].reverse()) {
+          if (pairedRoots.has(value)) continue
+          const same = isView(value)
+            ? pairedRoots.get(value.buffer) !== value.buffer
+            : draftValuesEqual(value, base, pairedRoots)
+          pairedRoots.set(value, same ? base : value)
         }
       }
     }
-    const result: Record<string, unknown> = {}
-    for (const key of Object.keys(copy)) {
-      const value: unknown = copy[key]
-      if (
-        !hasOwn(target, key) ||
-        !draftValuesEqual(
-          value,
-          hasOwn(before, key) ? before[key] : target[key],
-          pairedRoots,
-        )
-      ) {
-        defineDataProperty(result, key, value)
-      }
-    }
-    for (const key of Object.keys(original)) {
-      if (!hasOwn(copy, key)) defineDataProperty(result, key, undefined)
-    }
-
-    return result
+    return changes(copy, target, original, before, pairedRoots)
   }
-  return { proxy: draft(copy), getChanges: () => report() }
+  return { proxy: draft(copy), getChanges: report }
 }
 
 /**
@@ -705,11 +622,7 @@ export function withChangeTracking<T extends object>(
   target: T,
   callback: (proxy: T) => void,
 ): Record<string | symbol, unknown> {
-  const { proxy, getChanges } = createChangeProxy(target)
-
-  callback(proxy)
-
-  return deepClone(getChanges(), undefined, true)
+  return withArrayChangeTracking([target], ([proxy]) => callback(proxy!))[0]!
 }
 
 /**
@@ -735,12 +648,12 @@ export function withArrayChangeTracking<T extends object>(
 function isFlatPlainObject(value: object): boolean {
   if (!isPlainObject(value)) return false
   for (const key in value) {
-    if (!Object.hasOwn(value, key)) continue
+    if (!hasOwn(value, key)) continue
     // A getter may return a new value on each read; the proxy reads it once.
-    const { value: field, get } = Object.getOwnPropertyDescriptor(value, key)!
+    const { value: field, get } = getOwnPropertyDescriptor(value, key)!
     if (get || isObject(field)) return false
   }
-  return Object.getOwnPropertySymbols(value).length === 0
+  return getOwnPropertySymbols(value).length === 0
 }
 
 /**
@@ -758,25 +671,36 @@ export function withFlatChangeTracking<T extends object>(
   if (!targets.every(isFlatPlainObject)) return undefined
   const drafts = targets.map((target) => ({ ...target }))
   callback(asArray ? drafts : drafts[0]!)
-  return drafts.map((draft, index) => {
-    const original = targets[index] as Record<string, unknown>
-    const changes: Record<string, unknown> = {}
-    let assignedObject = false
-    for (const key in draft) {
-      if (!Object.hasOwn(draft, key)) continue
-      const value = (draft as Record<string, unknown>)[key]
-      const before = original[key]
-      // Compare as the proxy does; only a hidden field can hold an object.
-      if (!Object.hasOwn(original, key) || !draftValuesEqual(value, before)) {
-        defineDataProperty(changes, key, value)
-        if (isObject(value)) assignedObject = true
-      }
+  return drafts.map((draft, index) => changes(draft, targets[index]!))
+}
+
+function changes(
+  draft: object,
+  target: object,
+  original?: object,
+  before?: Record<string, unknown>,
+  paired?: Map<object, object>,
+) {
+  const patch: Record<string, unknown> = {}
+  let assignedObject = false
+  for (const key of Object.keys(draft)) {
+    const value = (draft as Record<string, unknown>)[key]
+    const previous =
+      before && hasOwn(before, key)
+        ? before
+        : (target as Record<string, unknown>)
+    // A hidden field still supplies its original value after a write.
+    if (
+      !hasOwn(target, key) ||
+      !draftValuesEqual(value, previous[key], paired)
+    ) {
+      defineDataProperty(patch, key, value)
+      if (!original && isObject(value)) assignedObject = true
     }
-    for (const key in original) {
-      if (Object.hasOwn(original, key) && !Object.hasOwn(draft, key))
-        defineDataProperty(changes, key, undefined)
-    }
-    // A callback may assign objects; detach them as the proxy path does.
-    return assignedObject ? deepClone(changes, undefined, true) : changes
-  })
+  }
+  for (const key of Object.keys(original ?? target)) {
+    if (!hasOwn(draft, key)) defineDataProperty(patch, key, undefined)
+  }
+  // A callback may assign objects; detach them as the proxy path does.
+  return assignedObject ? deepClone(patch, undefined, true) : patch
 }

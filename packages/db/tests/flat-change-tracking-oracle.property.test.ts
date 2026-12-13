@@ -85,6 +85,7 @@ import {
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
+  rethrowOracleFailure,
 } from './oracle-assertion-adapter.js'
 import {
   FRESH_OBJECT,
@@ -200,11 +201,15 @@ function applyOperation(
   original: Row,
   operation: Operation,
   drafts: Array<Row>,
+  assigned?: Array<object>,
 ) {
   switch (operation.kind) {
-    case `set`:
-      draft[operation.field] = domainValue(operation.value)
+    case `set`: {
+      const value = domainValue(operation.value)
+      draft[operation.field] = value
+      if (value && typeof value === `object`) assigned?.push(value)
       break
+    }
     case `define`:
       Object.defineProperty(draft, operation.field, {
         value: domainValue(operation.value),
@@ -522,6 +527,7 @@ class CallbackError extends Error {}
 
 function runHistory(history: History): void {
   const originals = history.rows.map(buildRow)
+  const assigned: Array<object> = []
   // A revert reads the row the tracker was given.
   const run = (rows: Array<Row>) => (drafts: Array<Row> | Row) => {
     const list = Array.isArray(drafts) ? drafts : [drafts]
@@ -529,7 +535,7 @@ function runHistory(history: History): void {
     list.forEach((draft, index) => {
       for (const operation of history.operations[index]!) {
         if (applied++ === history.throwAfter) throw new CallbackError()
-        applyOperation(draft, rows[index]!, operation, list)
+        applyOperation(draft, rows[index]!, operation, list, assigned)
       }
     })
     if (applied === history.throwAfter) throw new CallbackError()
@@ -586,7 +592,20 @@ function runHistory(history: History): void {
   oracleAssertion(`flat rows take the flat path`, () =>
     expect(flat, `flat rows take the flat path`).toBeDefined(),
   )
-  const proxy = track.proxy()
+  // The model completed this callback. A rejected draft has no patch
+  // and must fail the comparison at the same checkpoint.
+  let proxy: ReturnType<typeof track.proxy>
+  try {
+    proxy = track.proxy()
+  } catch (error) {
+    rethrowOracleFailure(error)
+    return oracleAssertion(`proxy returns a patch`, () => {
+      expect.fail(`Expected a patch, got ${String(error)}`)
+    })
+  }
+  // The model retains the values at return. A later edit through the
+  // caller's object must leave both patches at that same value.
+  for (const value of assigned) Reflect.set(value, `nested`, 2)
   oracleAssertion(`flat vs model`, () =>
     expect(normalize(flat), `flat vs model`).toStrictEqual(normalize(model)),
   )
@@ -711,7 +730,7 @@ describe(`flat change tracking oracle`, () => {
           },
         },
       ],
-      runs: 40,
+      runs: 200,
       fixedSeeds: [44502101],
     },
     resolve: ({ source, receiver, link, enumerable, defineFirst }): History => {
@@ -722,11 +741,12 @@ describe(`flat change tracking oracle`, () => {
         enumerable,
       }
       const store: Operation = { kind: `store-draft`, field: `d`, row: 0 }
+      const assign: Operation = { kind: `set`, field: `b`, value: FRESH_OBJECT }
       return {
         rows: [source, receiver],
         operations: [
           [{ kind: `store-draft`, field: link, row: 0 }],
-          defineFirst ? [define, store] : [store, define],
+          defineFirst ? [define, store, assign] : [store, define, assign],
         ],
         single: false,
         throwAfter: undefined,

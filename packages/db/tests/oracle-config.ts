@@ -990,6 +990,7 @@ const staticOracleProperties = [
   `collection-state.optimistic-history-partial`,
   `collection-state.mixed-transaction`,
   `collection-state.optimistic-outcomes`,
+  `collection-state.admission`,
   `collection-state.same-key`,
   `cold-join.reconciliation`,
   `cold-join.compound`,

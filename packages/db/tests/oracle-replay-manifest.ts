@@ -1448,7 +1448,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/optimistic-transaction-oracle.property.test.ts`,
     `collection-state`,
-    `mixed-transaction same-key`,
+    `admission mixed-transaction same-key`,
   ],
   [
     `db/tests/index-update-oracle.property.test.ts`,

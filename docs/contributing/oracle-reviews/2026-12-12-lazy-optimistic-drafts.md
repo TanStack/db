@@ -1133,3 +1133,88 @@ The earlier 84-case comparison above used the previous implementation.
 The proxy lost 145 source lines. With `pnpm size:compare --packages db`,
 the typical app gained 372 gzip bytes and 320 Brotli bytes across both
 chunks. The full DB package gained 398 gzip bytes and 296 Brotli bytes.
+
+## 2026-12-13 — Smaller draft and transaction code
+
+**Law.** The update contract and the flat tracking model require a
+detached patch that preserves a stored draft's self link. The public
+`PendingMutation` fields and the mutation guide distinguish the validated
+row from the fields the caller supplied. A duplicate visible before sync
+starts must fail before startup. A duplicate that startup reveals must
+fail before admission. The startup tests state both rules.
+
+**Reach.** In `flat-change-tracking.stored-cycle`, the fixed and random
+campaigns defined the getter before storing the draft 98 and 101 times.
+They defined it afterwards 102 and 99 times. Each campaign also ran five
+constructed histories per order. Both trackers now face a caller edit
+after patch return. In `collection-state.admission`, both campaigns ran
+five constructed histories in each of 14 states. The 60 generated
+histories per campaign reached every state, including two nested updates,
+three flat updates and six duplicates across both startup paths.
+
+**RED.** Report `0b39f602845d` on `31e14063e` failed the proxy comparison
+in both campaigns. Resolving the raw copy of the first draft as a new
+container added an extra node to a self link in the second patch.
+
+**GREEN.** These commands replay the checks from the repository root.
+The original runs selected the six draft files and the three transaction
+files separately. The slice config now includes both groups.
+
+```sh
+pnpm gap-report --package packages/db --source src/proxy.ts --contexts 4 --seed 2491 --config vitest.proxy-slice.config.ts --only proxy.ts:M1
+pnpm gap-report --package packages/db --source src/proxy.ts --contexts 4 --seed 2491 --config vitest.proxy-slice.config.ts --diff-base 7cb657a0d
+pnpm gap-report --package packages/db --source src/collection/mutations.ts --contexts 2 --seed 2491 --config vitest.proxy-slice.config.ts --diff-base 7cb657a0d
+```
+
+**Mutants.** The first size run (`c98833f3d167`) passed 1,941 draft
+checks and killed 183 of 183 mutations on changed lines. A separate run with `--only`
+for M471 through M487 killed all 17 (`148fb8f14041`). It caught the
+earlier array gaps at their new IDs, M475 (missing change reporter)
+and M485 (lost detachment on return). Report `1381258bafa1` passed 384
+checks and killed all 91 mutations on changed transaction lines.
+These include skipped duplicate checks, missing transaction metadata
+and switching the flat and nested update paths.
+
+**Limits.** These are partial mutation runs. The earlier allowances
+apply only to the two anchored false returns in `isFlatPlainObject`.
+The transaction histories use positive numeric keys and one synchronous
+schema. They check admission and leave provider timing and settlement to
+the existing owners.
+
+### Cost against `f92b7828d`
+
+The proxy and mutation manager lost 293 lines of production code.
+The trackers share field comparison. The full comparison reuses results
+for children instead of building a map of parents. Inserts, updates and
+deletes share transaction construction. Schema validation now has one
+error path.
+
+`pnpm size:compare --packages db --rebuild` measured both app chunks
+together. Every scenario shrank under gzip. With Brotli, seven
+scenarios shrank and the group-by build kept the same size.
+
+| Build | Raw bytes | Gzip bytes | Brotli bytes |
+| --- | ---: | ---: | ---: |
+| Typical app | −1,806 | −53 | −71 |
+| Full DB package | — | −5 | −6 |
+
+The same 20-block fixture ran eight times per build on Node 26.12.1.
+Each round ran main, the previous head and this build, then the reverse
+order. The entries are geometric means of median times in microseconds.
+Each sample includes transaction creation and the optimistic update.
+It excludes rollback, settlement and synced writes.
+
+| Operation | Main | `31e14063e` | This build |
+| --- | ---: | ---: | ---: |
+| Replace the blocks | 96.04 | 33.19 | 33.59 |
+| Edit the first block | 135.55 | 89.06 | 89.02 |
+| Edit the last block | 183.49 | 126.57 | 124.11 |
+| Change a scalar on the document | 48.01 | 6.74 | 6.84 |
+| Change two fields on a flat row | 6.57 | 5.95 | 6.05 |
+
+All five operations beat main eight times. Flat row timings have varied
+between sessions. All five results were within 2% of the previous head.
+The first size experiment allocated a second array for each object's
+keys. In that session it took 19% longer to replace the blocks and 24%
+longer to edit the first block than the previous head. The final version
+appends symbol keys to the existing key array.
