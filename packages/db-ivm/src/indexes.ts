@@ -298,10 +298,8 @@ export class Index<TKey, TValue, TPrefix = any> {
    * @returns An array of value tuples [value, multiplicity].
    */
   get(key: TKey): Array<[TValue, number]> {
-    const mapOrSingleValue = this.#inner.get(key)
-    if (mapOrSingleValue === undefined) return []
-    if (isSingleValue(mapOrSingleValue)) return [mapOrSingleValue]
-    return mapOrSingleValue.list()
+    const entry = this.#inner.get(key)
+    return entry === undefined ? [] : entriesOf(entry)
   }
 
   /**
@@ -400,18 +398,32 @@ export class Index<TKey, TValue, TPrefix = any> {
     const swap = this.size > other.size
     const outer: Index<TKey, unknown> = swap ? other : this
     const inner: Index<TKey, unknown> = swap ? this : other
-    for (const key of outer.keys()) {
-      if (!inner.has(key)) continue
-      const innerValues = inner.get(key)
-      for (const [outerValue, outerMultiplicity] of outer.get(key)) {
-        for (const [innerValue, innerMultiplicity] of innerValues) {
-          const pair = swap
-            ? [innerValue, outerValue]
-            : [outerValue, innerValue]
-          result.push([
-            [key, pair as [TValue, TValue2]],
-            outerMultiplicity * innerMultiplicity,
-          ])
+    const innerMap = inner.#inner
+    const addPair = (
+      key: TKey,
+      outerEntry: SingleValue<unknown>,
+      innerEntry: SingleValue<unknown>,
+    ) =>
+      result.push([
+        [
+          key,
+          (swap
+            ? [innerEntry[0], outerEntry[0]]
+            : [outerEntry[0], innerEntry[0]]) as [TValue, TValue2],
+        ],
+        outerEntry[1] * innerEntry[1],
+      ])
+    for (const [key, outerEntry] of outer.#inner) {
+      const innerEntry = innerMap.get(key)
+      if (innerEntry === undefined) continue
+      if (isSingleValue(outerEntry) && isSingleValue(innerEntry)) {
+        addPair(key, outerEntry, innerEntry)
+        continue
+      }
+      const innerValues = entriesOf(innerEntry)
+      for (const outerValue of entriesOf(outerEntry)) {
+        for (const innerValue of innerValues) {
+          addPair(key, outerValue, innerValue)
         }
       }
     }
@@ -449,4 +461,10 @@ function isSingleValue<TValue>(
   value: SingleValue<TValue> | unknown,
 ): value is SingleValue<TValue> {
   return Array.isArray(value)
+}
+
+function entriesOf<TValue, TPrefix>(
+  entry: SingleValue<TValue> | PrefixMap<TValue, TPrefix> | ValueMap<TValue>,
+): Array<SingleValue<TValue>> {
+  return isSingleValue(entry) ? [entry] : entry.list()
 }

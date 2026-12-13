@@ -8,11 +8,7 @@ import {
   supportsOrderedRange,
 } from '../indexes/index-runtime.js'
 import { getPropRefPropertyPath } from '../query/ir.js'
-import {
-  equalityConjunct,
-  equalityKey,
-  readPath,
-} from '../query/equality-conjunct.js'
+import { equalityPrefilter, readPath } from '../query/equality-conjunct.js'
 import { makeComparator } from '../utils/comparison.js'
 import { buildCompareOptions } from '../query/compiler/order-by'
 import { codedMessage, codedWarning, devBuild } from '../error-message.js'
@@ -49,12 +45,8 @@ export function compileStoredRowPrefilter(
       ? expression.args
       : [expression]
   for (const conjunct of conjuncts) {
-    const eq = equalityConjunct(conjunct, getPropRefPropertyPath)
-    if (eq) {
-      return (row) =>
-        equalityKey(readPath(row as Record<string, unknown>, eq.path)) ===
-        eq.literalKey
-    }
+    const prefilter = equalityPrefilter(conjunct, getPropRefPropertyPath)
+    if (prefilter) return prefilter
   }
   return undefined
 }
@@ -146,19 +138,16 @@ export function currentStateAsChanges<
     )
   }
 
+  const compileWhere = () => createFilterFunctionFromExpression(options.where!)
+
   // First check if orderBy is present (optionally with limit)
   if (options.orderBy) {
-    // Create where filter function if present
-    const whereFilter = options.where
-      ? createFilterFunctionFromExpression(options.where)
-      : undefined
-
     // Get ordered keys using index optimization when possible
     const orderedKeys = getOrderedKeys(
       collection,
       options.orderBy,
       options.limit,
-      whereFilter,
+      options.where ? compileWhere() : undefined,
       options.optimizedOnly,
     )
 
@@ -171,13 +160,11 @@ export function currentStateAsChanges<
     return collectFilteredResults()
   }
 
-  const expression = options.where
-  const scan = () =>
-    collectFilteredResults(createFilterFunctionFromExpression(expression))
+  const scan = () => collectFilteredResults(compileWhere())
   try {
     // Try to optimize the query using indexes
     const optimizationResult = optimizeCollectionExpression(
-      expression,
+      options.where,
       collection,
     )
 
@@ -185,10 +172,10 @@ export function currentStateAsChanges<
       // Use index optimization. When the index lookup is inexact, the keys
       // are a superset of the true result (some conditions could not be
       // served by an index), so re-check each row against the full expression.
-      const filterFn = optimizationResult.isExact
-        ? undefined
-        : createFilterFunctionFromExpression(expression)
-      return collectByKeys(optimizationResult.matchingKeys, filterFn)
+      return collectByKeys(
+        optimizationResult.matchingKeys,
+        optimizationResult.isExact ? undefined : compileWhere(),
+      )
     }
     if (!options.optimizedOnly) return scan()
   } catch (error) {
@@ -199,8 +186,7 @@ export function currentStateAsChanges<
         : codedWarning(213, { id: collection.id }),
       error,
     )
-    const filter = createFilterFunctionFromExpression(expression)
-    if (!options.optimizedOnly) return collectFilteredResults(filter)
+    if (!options.optimizedOnly) return scan()
   }
 }
 
