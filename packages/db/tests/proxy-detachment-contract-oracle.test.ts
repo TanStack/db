@@ -561,14 +561,14 @@ registerReplacement({
 // Editing a reused block must change the patch without writing through to
 // the input. A hidden symbol forces the full key-copy contract. At an array
 // root getChanges returns the whole array even for a single index write.
-const roots = [`plain`, `symbol`, `array`] as const
+const roots = [`plain`, `symbol`, `array`, `sibling`] as const
 oracleProperty({
   id: `proxy.reused-block`,
   work: { ratio: 1 },
   law: {
     statement: `For every array replacement retaining an old block, editing the block through the draft changes the draft and patch alone.`,
     authority: `The input isolation, alias and array-root change laws of createChangeProxy and proxy-oracle.test.ts.`,
-    limits: `An indexed replacement at a plain, hidden-symbol or array root. One reused block and one fresh block.`,
+    limits: `An indexed replacement at a plain, hidden-symbol or array root. One fresh block and one block from the replaced list or its unread sibling.`,
   },
   owns: [`src/proxy.ts`],
   histories: {
@@ -592,8 +592,9 @@ oracleProperty({
     runs: 100,
   },
   // Replacing [x] by [x, x+2] and incrementing its first element yields
-  // [x+1, x+2]. The sibling survives in the report only for an array root.
-  // Writing the original field back must clear the patch on every root.
+  // [x+1, x+2]. When the block came from the sibling, both fields now
+  // reach the edit. Only an array root reports an unchanged sibling.
+  // Undoing the edit and the replacement must clear the patch.
   model: ({ root, x }) => ({
     stored: x,
     same: true,
@@ -601,15 +602,21 @@ oracleProperty({
     patch: x + 1,
     added: x + 2,
     whole: root === `array`,
-    sibling: root === `array` ? x : undefined,
+    sibling: root === `sibling` ? x + 1 : root === `array` ? x : undefined,
     hidden: root === `symbol` ? x : undefined,
     reverted: [],
   }),
   driver: ({ root, x }, observe) => {
     try {
       const blocks = [{ x }]
+      // Start with distinct lists. Only the assignment creates the alias.
+      const other = [{ x }]
       const row =
-        root === `array` ? [blocks, [{ x }]] : { 0: blocks, 1: [{ x }] }
+        root === `array`
+          ? [blocks, other]
+          : root === `sibling`
+            ? { 0: other, 1: blocks }
+            : { 0: blocks, 1: other }
       const hidden = Symbol()
       if (root === `symbol`) Object.defineProperty(row, hidden, { value: x })
       const { proxy, getChanges } = createChangeProxy(row)
@@ -628,7 +635,8 @@ oracleProperty({
         sibling: changes[1]?.[0].x,
         hidden: Reflect.get(proxy, hidden),
       }
-      proxy[0] = blocks
+      if (root === `sibling`) retained.x--
+      proxy[0] = row[0]!
       observe(`report`, { ...edited, reverted: Object.keys(getChanges()) })
     } catch (error) {
       observe(`report`, asProductionError(error))
@@ -2271,6 +2279,7 @@ const cloneBoundaryPaths = [
   `temporalPlain`,
   `temporalNull`,
   `classDetach`,
+  `sharedBufferTag`,
   `protoPolluted`,
   `symbolOrder`,
   `selfDeletingSymbol`,
@@ -2298,14 +2307,16 @@ class MockTemporalInstant {
 // plain, and null prototypes, keep arbitrary class instances by reference on
 // detachment while isolating non-plain roots during draft edits, ignore
 // inherited enumerable Object.prototype keys, keep mixed own symbol order, and
-// snapshot initial array length during element reads.
+// snapshot initial array length during element reads. A class can advertise
+// the same tag as a shared buffer. Only the buffer owns bytes to copy.
+// A class root needs the proxy even when its own fields are all strings.
 oracleProperty({
   id: `proxy.clone-value-boundaries`,
   owns: [`src/proxy.ts`],
   law: {
-    statement: `Cloning across the draft-to-stored-row boundary preserves Temporal/TemporalLike identity regardless of prototype, detaches arbitrary class instances only by reference while isolating non-plain draft roots, ignores inherited Object.prototype enumerable keys on proxy root patches, nested clones, and flat rows, preserves mixed own symbol order and isolates values from self-deleting or getter-deleted symbols, and snapshots initial array length.`,
+    statement: `Cloning across the draft-to-stored-row boundary preserves Temporal/TemporalLike identity regardless of prototype, copies shared buffer bytes, detaches arbitrary class instances only by reference while isolating non-plain draft roots, ignores inherited Object.prototype enumerable keys on proxy root patches, nested clones, and flat rows, preserves mixed own symbol order and isolates values from self-deleting or getter-deleted symbols, and snapshots initial array length.`,
     authority: `docs/guides/mutations.md#update and the draft-to-stored-row value boundary contract above.`,
-    limits: `Synchronous withChangeTracking, withFlatChangeTracking, and createChangeProxy over bounded TemporalLike values, Label/Box class instances, temporary Object.prototype pollution, symbol-bearing plain objects, and two-element arrays; stateful Proxies that change ownKeys between enumerations are excluded.`,
+    limits: `Synchronous withChangeTracking, withFlatChangeTracking, and createChangeProxy over bounded TemporalLike values, Label/Box class instances, one-byte shared buffers and labels with the same tag, temporary Object.prototype pollution, symbol-bearing plain objects, and two-element arrays; stateful Proxies that change ownKeys between enumerations are excluded.`,
   },
   histories: {
     arbitrary: fc.record({
@@ -2330,7 +2341,9 @@ oracleProperty({
     if (path === `temporalClass` || path === `temporalPlain`)
       return [true, stamp, true, true]
     if (path === `temporalNull`) return [true, `PT${Math.abs(x)}H`, true, true]
-    if (path === `classDetach`) return [true, String(x), String(x + 1)]
+    if (path === `classDetach`) return [true, String(x), String(x + 1), true, 0]
+    // The label keeps its identity. The saved byte keeps its earlier value.
+    if (path === `sharedBufferTag`) return [true, true, x]
     if (path === `protoPolluted`)
       return [false, false, x + 1, true, false, x + 1]
     if (path === `symbolOrder`) return [true, true, x, x + 1]
@@ -2411,12 +2424,48 @@ oracleProperty({
         draft.item = assigned
       })
       const root = new Box(String(x))
+      // The flat tracker must decline before it invokes the callback.
+      let calls = 0
+      const flat = withFlatChangeTracking(
+        [root],
+        () => {
+          calls++
+        },
+        false,
+      )
       const { proxy, getChanges } = createChangeProxy(
         root as unknown as Record<string, unknown>,
       )
       proxy.text = String(x + 1)
       const rootChanges = getChanges()
-      observe(`report`, [patch.item === assigned, root.text, rootChanges.text])
+      observe(`report`, [
+        patch.item === assigned,
+        root.text,
+        rootChanges.text,
+        flat === undefined,
+        calls,
+      ])
+    } else if (path === `sharedBufferTag`) {
+      const label = Object.assign(new Label(String(x)), {
+        [Symbol.toStringTag]: `SharedArrayBuffer`,
+      })
+      const buffer = new SharedArrayBuffer(1)
+      const bytes = new Int8Array(buffer)
+      bytes[0] = x
+      const patch = withChangeTracking(
+        { label: null as unknown, buffer: null as unknown },
+        (draft) => {
+          draft.label = label
+          draft.buffer = buffer
+        },
+      )
+      bytes[0] = x + 1
+      const saved: unknown = patch.buffer
+      observe(`report`, [
+        patch.label === label,
+        saved instanceof SharedArrayBuffer,
+        saved instanceof SharedArrayBuffer ? new Int8Array(saved)[0] : null,
+      ])
     } else if (path === `protoPolluted`) {
       const proto = Object.prototype as Record<string, unknown>
       const key = `__oraclePolluted`
@@ -2446,6 +2495,9 @@ oracleProperty({
           flatPatch ? Object.hasOwn(flatPatch, key) : true,
           flatPatch?.a,
         ])
+      } catch (error) {
+        // An inherited field must not make an ordinary edit throw.
+        observe(`report`, asProductionError(error))
       } finally {
         delete proto[key]
       }

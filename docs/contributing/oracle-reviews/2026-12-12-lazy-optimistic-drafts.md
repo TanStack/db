@@ -1051,3 +1051,85 @@ to +4.9% by pair. Each of the 15 cases changed direction at least
 once. The benefit on optimistic documents repeated. These controls
 do not establish the cause of the other slowdowns or rule out a
 smaller regression.
+
+## 2026-12-13 — Comparing only visited branches
+
+Production commit `4b4e6907ef9fd1e7a44c83239e6c30d2072bddbb` uses a
+shallow root copy and compares visited branches of a tree. Each path to
+an edited leaf must pass through a draft handle. Repeated references,
+native values, object assignments and descriptors can break that premise.
+They retain the full graph comparison. An experiment that skipped it
+unconditionally failed 73 checks, including cycles and shared buffers.
+
+### Coverage of assignments, buffers and flat rows
+
+The [update contract](../../guides/mutations.md#update) and the existing
+detachment laws require input isolation and consistent edits through
+aliases. The first run on this code missed several distinctions. The new
+histories use the existing model and the synchronous production driver
+in `proxy-detachment-contract-oracle.test.ts`.
+
+- `proxy.reused-block` now constructs `sibling`. The initial lists are
+  distinct. Assigning a new list with a block from the second list makes
+  both fields reach that block. An edit through the first list must reach
+  the second field in the patch before a draft read of the second list.
+  The original block keeps its value. Undoing both changes clears the patch.
+  Reusing only a block from the replaced list cannot expose a missing
+  parent. The histories vary the integer payload and retain the plain,
+  hidden-symbol and array roots.
+- `proxy.clone-value-boundaries` now constructs `sharedBufferTag`. A
+  one-byte shared buffer and a class instance advertise the same tag.
+  Detachment must retain the class instance and snapshot the byte. The
+  caller changes the signed byte after the callback. The saved byte must
+  still equal the input in the range −8 through 8. A plain record alone
+  skips native classification. A real buffer alone cannot expose a false
+  match. This history does not model concurrent writes.
+
+The existing `classDetach` history also checks that the flat tracker
+declines a class row before calling the updater. In `protoPolluted`, a
+throw during a flat edit now reaches the report comparison as an error.
+The original driver let that error escape without a verdict.
+
+The fixed and random campaigns reached each of these four states on five constructed
+inputs apiece. The seed was 2491 for the fixed campaign. Run `610e3f956dbf`
+rechecked four survivors with the expanded histories on the same production
+code. The report comparison rejected both missing assignment guards
+(`M373`, `M374`) and both incorrect buffer checks (`M75`, `M80`). All
+1,928 unmutated oracle checks passed. These checks cover synchronous
+draft operations. They make no claim about an adapter or provider.
+
+The full six-file run `41a0d22f4c3e` used seed 2491 and six contexts.
+It killed 613 of 624 mutants before the test extensions. The focused
+rerun `7e1f2ccbdd5e` used the same production blob and seed, four contexts
+and the detachment oracle blob `81ea762ba47fc39af9bfd582ee07b8e45dda0479`.
+It selected all nine gaps in changed functions by ID. The comparisons
+rejected the four faults above and three more in flat-row selection
+(`M572`, `M576` and `M578`). The two other gaps in the original report
+fall in unchanged array helpers. Removing the array reporter crashed
+the run for `M556`. The array detachment fault `M570` survived.
+
+Maintainer decision on 2026-12-13 for #2574 permits only `src/proxy.ts#isFlatPlainObject:return-undefined:return false` (M575, non-plain prototype) and `src/proxy.ts#isFlatPlainObject:return-undefined:return false~2` (M586, getter or object field). The sole caller, `targets.every(isFlatPlainObject)`, rejects both `false` and `undefined`. Recheck this allowance if the caller observes the return value directly.
+
+### Timing and size
+
+Eight alternating runs compared minified builds against `f92b7828d` on
+Node 26.12.1. The fixture had 20 blocks with text, marks and attributes.
+The timer included transaction creation and the optimistic update.
+It excluded rollback and settlement. Each entry is the geometric mean
+of eight medians after warmup, in microseconds.
+
+| Operation | Main | This change |
+| --- | ---: | ---: |
+| Replace the blocks | 89.4 | 29.5 |
+| Edit the first block | 128.7 | 81.3 |
+| Edit the last block | 169.5 | 118.8 |
+| Change a scalar on the document | 44.4 | 5.6 |
+| Change two fields on a flat row | 4.88 | 4.95 |
+
+The flat row went in both directions. The four document operations
+improved in all eight runs. These timings do not measure synced writes.
+The earlier 84-case comparison above used the previous implementation.
+
+The proxy lost 145 source lines. With `pnpm size:compare --packages db`,
+the typical app gained 372 gzip bytes and 320 Brotli bytes across both
+chunks. The full DB package gained 398 gzip bytes and 296 Brotli bytes.
