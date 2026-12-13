@@ -268,6 +268,7 @@ const staticOracleProperties = [
   `notification-laws.publication-histories`,
   `notification-laws.corrupt-prior-values`,
   `proxy.first-read`,
+  `proxy.clone-value-boundaries`,
   `proxy.native-membership`,
   `proxy.typed-root`,
   `proxy.reused-member`,

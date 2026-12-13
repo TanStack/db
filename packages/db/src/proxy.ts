@@ -40,6 +40,15 @@ const TYPED_ARRAY_WRITES = [`sort`, `reverse`, `fill`, `copyWithin`, `set`]
  */
 const MAP_SET_ITERATOR_METHODS = [`entries`, `keys`, `values`, `forEach`]
 
+function isObject(value: unknown): value is object {
+  return value !== null && typeof value === `object`
+}
+
+function isPlainObject(value: object): boolean {
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
 /**
  * Check if a value is a proxiable object (not Date, RegExp, or Temporal)
  */
@@ -47,10 +56,9 @@ function isProxiableObject(
   value: unknown,
 ): value is Record<string | symbol, unknown> {
   return (
-    value !== null &&
-    typeof value === `object` &&
-    !((value as any) instanceof Date) &&
-    !((value as any) instanceof RegExp) &&
+    isObject(value) &&
+    !(value instanceof Date) &&
+    !(value instanceof RegExp) &&
     !isTemporal(value)
   )
 }
@@ -66,169 +74,152 @@ interface TypedArray {
 
 function deepClone<T extends unknown>(
   obj: T,
-  visited = new WeakMap<object, unknown>(),
+  visited: Map<object, unknown> = new Map(),
   detach = false,
 ): T {
+  // Handle null, undefined, and primitive types before WeakMap lookup
+  if (!isObject(obj)) {
+    return obj
+  }
+
   // A draft handle and its underlying copy must share one cycle identity.
   obj = unwrapDraft(obj) as T
-  // Handle null and undefined
-  if (obj === null || obj === undefined) {
-    return obj
-  }
-
-  // Handle primitive types
-  if (typeof obj !== `object`) {
-    return obj
-  }
 
   // If we've already cloned this object, return the cached clone
-  if (visited.has(obj as object)) {
-    return visited.get(obj as object) as T
-  }
-
-  if (obj instanceof Date) {
-    const clone = new Date(obj.getTime())
-    visited.set(obj, clone)
-    return clone as T
-  }
-
-  if (obj instanceof RegExp) {
-    const clone = new RegExp(obj.source, obj.flags)
-    clone.lastIndex = obj.lastIndex
-    visited.set(obj, clone)
-    return clone as T
-  }
-
-  if (obj instanceof URL) {
-    const clone = new URL(obj.href)
-    visited.set(obj, clone)
-    return clone as T
+  const cached = visited.get(obj as object)
+  if (cached) {
+    return cached as T
   }
 
   if (Array.isArray(obj)) {
     const arrayClone = new Array<unknown>(obj.length)
     visited.set(obj as object, arrayClone)
-    obj.forEach((item, index) => {
-      arrayClone[index] = deepClone(item, visited, detach)
-    })
+    for (let i = 0, len = obj.length; i < len; i++) {
+      if (i in obj) arrayClone[i] = deepClone(obj[i], visited, detach)
+    }
     return arrayClone as unknown as T
   }
 
-  const tag = Object.prototype.toString.call(obj)
-  const BufferConstructor =
-    tag === `[object ArrayBuffer]`
-      ? ArrayBuffer
-      : tag === `[object SharedArrayBuffer]` &&
-          typeof SharedArrayBuffer !== `undefined`
-        ? SharedArrayBuffer
-        : undefined
-  if (BufferConstructor) {
-    let byteLength: number | undefined
-    try {
-      // Validate the native brand across realms; ordinary tagged data is not a buffer.
-      byteLength = Object.getOwnPropertyDescriptor(
-        BufferConstructor.prototype,
-        `byteLength`,
-      )!.get!.call(obj)
-    } catch {
-      // Continue with the ordinary-object copy for a spoofed native tag.
+  if (!isPlainObject(obj as object)) {
+    let special: unknown
+    if (obj instanceof Date) special = new Date(obj.getTime())
+    else if (obj instanceof URL) special = new URL(obj.href)
+    else if (obj instanceof RegExp) {
+      special = new RegExp(obj.source, obj.flags)
+      ;(special as RegExp).lastIndex = obj.lastIndex
     }
-    if (byteLength !== undefined) {
-      const clone = new BufferConstructor(byteLength)
-      new Uint8Array(clone).set(
-        new Uint8Array(obj as unknown as ArrayBufferLike),
-      )
+    if (special) {
+      visited.set(obj as object, special)
+      return special as T
+    }
+
+    const tag = Object.prototype.toString.call(obj)
+    const BufferConstructor =
+      tag === `[object ArrayBuffer]`
+        ? ArrayBuffer
+        : tag === `[object SharedArrayBuffer]` &&
+            typeof SharedArrayBuffer !== `undefined`
+          ? SharedArrayBuffer
+          : undefined
+    if (BufferConstructor) {
+      let byteLength: number | undefined
+      try {
+        // Validate the native brand across realms; ordinary tagged data is not a buffer.
+        byteLength = Object.getOwnPropertyDescriptor(
+          BufferConstructor.prototype,
+          `byteLength`,
+        )!.get!.call(obj)
+      } catch {
+        // Continue with the ordinary-object copy for a spoofed native tag.
+      }
+      if (byteLength !== undefined) {
+        const clone = new BufferConstructor(byteLength)
+        new Uint8Array(clone).set(
+          new Uint8Array(obj as unknown as ArrayBufferLike),
+        )
+        visited.set(obj as object, clone)
+        return clone as T
+      }
+    }
+
+    if (ArrayBuffer.isView(obj)) {
+      // Clone the buffer through the same identity table regardless of traversal
+      // order, so standard views retain their ranges and shared backing bytes.
+      const buffer = deepClone(obj.buffer, visited, detach)
+      const kind = Object.getOwnPropertyDescriptor(
+        Object.getPrototypeOf(Uint8Array.prototype),
+        Symbol.toStringTag,
+      )!.get!.call(obj) as string | undefined
+      if (kind === undefined) {
+        const clone = new DataView(buffer, obj.byteOffset, obj.byteLength)
+        visited.set(obj as object, clone)
+        return clone as T
+      }
+      const Constructor = Object.getPrototypeOf(obj).constructor as new (
+        bufferOrLength: ArrayBufferLike | number,
+        byteOffset?: number,
+        length?: number,
+      ) => TypedArray
+      const length = (obj as unknown as TypedArray).length
+      // Native constructors from another realm have the same intrinsic source.
+      // Preserve the existing single numeric argument for custom constructors.
+      const native =
+        Function.prototype.toString.call(Constructor) ===
+        Function.prototype.toString.call(
+          globalThis[kind as keyof typeof globalThis],
+        )
+      const clone = native
+        ? new Constructor(buffer, obj.byteOffset, length)
+        : new Constructor(length)
       visited.set(obj, clone)
+      clone.set(obj as unknown as TypedArray)
       return clone as T
     }
-  }
 
-  if (ArrayBuffer.isView(obj)) {
-    // Clone the buffer through the same identity table regardless of traversal
-    // order, so standard views retain their ranges and shared backing bytes.
-    const buffer = deepClone(obj.buffer, visited, detach)
-    const kind = Object.getOwnPropertyDescriptor(
-      Object.getPrototypeOf(Uint8Array.prototype),
-      Symbol.toStringTag,
-    )!.get!.call(obj) as string | undefined
-    if (kind === undefined) {
-      const clone = new DataView(buffer, obj.byteOffset, obj.byteLength)
-      visited.set(obj, clone)
-      return clone as T
+    if (obj instanceof Map) {
+      const clone = new Map<unknown, unknown>()
+      visited.set(obj as object, clone)
+      for (const [key, value] of obj)
+        clone.set(key, deepClone(value, visited, detach))
+      return clone as unknown as T
     }
-    const Constructor = Object.getPrototypeOf(obj).constructor as new (
-      bufferOrLength: ArrayBufferLike | number,
-      byteOffset?: number,
-      length?: number,
-    ) => TypedArray
-    const length = (obj as unknown as TypedArray).length
-    // Native constructors from another realm have the same intrinsic source.
-    // Preserve the existing single numeric argument for custom constructors.
-    const native =
-      Function.prototype.toString.call(Constructor) ===
-      Function.prototype.toString.call(
-        globalThis[kind as keyof typeof globalThis],
-      )
-    const clone = native
-      ? new Constructor(buffer, obj.byteOffset, length)
-      : new Constructor(length)
-    visited.set(obj, clone)
-    clone.set(obj as unknown as TypedArray)
-    return clone as T
+
+    if (obj instanceof Set) {
+      const clone = new Set()
+      visited.set(obj as object, clone)
+      for (const value of obj) clone.add(deepClone(value, visited, detach))
+      return clone as unknown as T
+    }
+
+    // Arbitrary instances may carry private/native state we cannot reconstruct.
+    // Keep them by reference when detaching a change set.
+    if (detach) return obj
   }
 
-  if (obj instanceof Map) {
-    const clone = new Map() as Map<unknown, unknown>
-    visited.set(obj as object, clone)
-    obj.forEach((value, key) => {
-      clone.set(key, deepClone(value, visited, detach))
-    })
-    return clone as unknown as T
-  }
-
-  if (obj instanceof Set) {
-    const clone = new Set()
-    visited.set(obj as object, clone)
-    obj.forEach((value) => {
-      clone.add(deepClone(value, visited, detach))
-    })
-    return clone as unknown as T
-  }
-
-  // Handle Temporal objects
+  // Handle Temporal objects (including plain-object TemporalLike values)
   if (isTemporal(obj)) {
-    // Temporal objects are immutable, so we can return them directly
-    // This preserves all their internal state correctly
     return obj
   }
 
-  // Arbitrary instances may carry private/native state we cannot reconstruct.
-  // Keep them by reference when detaching a change set.
-  if (detach) {
-    const prototype = Object.getPrototypeOf(obj)
-    if (prototype !== Object.prototype && prototype !== null) return obj
-  }
-
-  const clone = {} as Record<string | symbol, unknown>
+  const clone = { ...(obj as object) } as Record<string | symbol, unknown>
   visited.set(obj as object, clone)
 
   // Own enumerable string keys and every own symbol key, in native order.
-  for (const key of Reflect.ownKeys(obj)) {
-    if (
-      typeof key === `symbol` ||
-      Object.prototype.propertyIsEnumerable.call(obj, key)
-    ) {
-      // Copy data properties without invoking Object.prototype.__proto__.
-      defineDataProperty(
-        clone,
-        key,
-        deepClone(
-          (obj as Record<string | symbol, unknown>)[key],
-          visited,
-          detach,
-        ),
-      )
+  for (const key in clone) {
+    if (Object.hasOwn(clone, key)) {
+      const val = clone[key]
+      if (isObject(val)) {
+        clone[key] = deepClone(val, visited, detach)
+      }
     }
+  }
+  for (const key of Object.getOwnPropertySymbols(obj)) {
+    const val = Object.hasOwn(clone, key)
+      ? clone[key]
+      : (obj as Record<symbol, unknown>)[key]
+    // Delete before assigning so enumerable and non-enumerable symbols stay in native order.
+    delete clone[key]
+    clone[key] = deepClone(val, visited, detach)
   }
 
   return clone as T
@@ -300,12 +291,11 @@ export function createChangeProxy<
 
   // Take a single snapshot of source getters. Do not evaluate them again
   // when the callback writes a field or the final patch compares values.
-  const proto = Object.getPrototypeOf(target)
-  const plain = proto === Object.prototype || proto === null
+  const plain = isPlainObject(target)
   let shallow = plain
   const original = plain ? { ...target } : target
   for (const key of Object.getOwnPropertySymbols(target)) {
-    if (!hasOwn(original, key)) defineDataProperty(original, key, target[key])
+    if (!hasOwn(original, key)) original[key as keyof T] = target[key]
   }
   const copy = plain ? { ...original } : deepClone(target, valueCopies)
   const baselines = new Map<object, object>()
@@ -315,8 +305,7 @@ export function createChangeProxy<
   // them. A caller-owned graph with no such edge stays shared. Register
   // the node before descending so a cycle cannot restart the walk.
   function resolve(value: unknown): unknown {
-    if (!value || typeof value !== `object` || draftCopies.has(value))
-      return value
+    if (!isObject(value) || draftCopies.has(value)) return value
     try {
       // A cycle points to the eventual handle. Undefined is a valid Set member.
       const existing = valueCopies.get(value)
@@ -412,71 +401,6 @@ export function createChangeProxy<
     throw error
   }
 
-  /**
-   * Use the native live iterator, but expose tracked values. Editing an entry
-   * changes its owned draft copy in place; it must not delete/reinsert a Set slot.
-   */
-  function createMapSetIteratorHandler(
-    methodName: string,
-    prop: string | symbol,
-    collection: Map<unknown, unknown> | Set<unknown>,
-    collectionProxy: unknown,
-  ): ((...args: Array<unknown>) => unknown) | undefined {
-    if (
-      !MAP_SET_ITERATOR_METHODS.includes(methodName) &&
-      prop !== Symbol.iterator
-    ) {
-      return undefined
-    }
-
-    return (...args) => {
-      check()
-      const isMap = collection instanceof Map
-
-      if (methodName === `forEach`) {
-        const callback = args[0]
-        if (typeof callback !== `function`)
-          throw new TypeError(
-            devBuild() && process.env.NODE_ENV !== `production`
-              ? `forEach callback must be a function`
-              : codedMessage(109),
-          )
-        collection.forEach((value, key) => {
-          check()
-          const tracked = track(collection, value)
-          callback.call(
-            args[1],
-            tracked,
-            isMap ? key : tracked,
-            collectionProxy,
-          )
-        })
-        return
-      }
-
-      const entries = collection.entries()
-      const pairs =
-        methodName === `entries` || (isMap && prop === Symbol.iterator)
-      return {
-        next() {
-          check()
-          const result = entries.next()
-          if (result.done) return result
-          const [key, value] = result.value
-          if (isMap && methodName === `keys`) return { done: false, value: key }
-          const tracked = track(collection, value)
-          return {
-            done: false,
-            value: pairs ? [isMap ? key : tracked, tracked] : tracked,
-          }
-        },
-        [Symbol.iterator]() {
-          return this
-        },
-      }
-    }
-  }
-
   const traps: ProxyHandler<T> = {
     get(ptarget, prop, receiver) {
       // Inherited methods such as valueOf can expose the target too.
@@ -508,14 +432,55 @@ export function createChangeProxy<
 
         if (Array.isArray(ptarget)) return value.bind(receiver)
         const collection = isCollection(ptarget)
-        if (collection) {
-          const iterator = createMapSetIteratorHandler(
-            methodName,
-            prop,
-            ptarget,
-            receiver,
-          )
-          if (iterator) return iterator
+        // Use the native live iterator, but expose tracked values. Editing an entry
+        // changes its owned draft copy in place; it must not delete/reinsert a Set slot.
+        if (
+          collection &&
+          (MAP_SET_ITERATOR_METHODS.includes(methodName) ||
+            prop === Symbol.iterator)
+        ) {
+          return (...args: Array<unknown>) => {
+            check()
+            const isMap = ptarget instanceof Map
+
+            if (methodName === `forEach`) {
+              const callback = args[0]
+              if (typeof callback !== `function`)
+                throw new TypeError(
+                  devBuild() && process.env.NODE_ENV !== `production`
+                    ? `forEach callback must be a function`
+                    : codedMessage(109),
+                )
+              ptarget.forEach((entry, key) => {
+                check()
+                const tracked = track(ptarget, entry)
+                callback.call(args[1], tracked, isMap ? key : tracked, receiver)
+              })
+              return
+            }
+
+            const entries = ptarget.entries()
+            const pairs =
+              methodName === `entries` || (isMap && prop === Symbol.iterator)
+            return {
+              next() {
+                check()
+                const result = entries.next()
+                if (result.done) return result
+                const [key, entry] = result.value
+                if (isMap && methodName === `keys`)
+                  return { done: false, value: key }
+                const tracked = track(ptarget, entry)
+                return {
+                  done: false,
+                  value: pairs ? [isMap ? key : tracked, tracked] : tracked,
+                }
+              },
+              [Symbol.iterator]() {
+                return this
+              },
+            }
+          }
         }
         return (...args: Array<unknown>) => {
           check()
@@ -549,14 +514,14 @@ export function createChangeProxy<
     },
 
     set(ptarget, prop, value) {
-      // An accessor the callback defined behaves as on a plain object; a
-      // getter without a setter rejects even a write of its own value.
-      if (getOwnPropertyDescriptor(ptarget, prop)?.get)
-        return Reflect.set(ptarget, prop, value)
-
       // Assignment chooses which object receives later edits. Only the
       // final comparison decides whether those edits need a patch.
       if (!shallow) {
+        // An accessor the callback defined behaves as on a plain object; a
+        // getter without a setter rejects even a write of its own value.
+        if (getOwnPropertyDescriptor(ptarget, prop)?.get)
+          return Reflect.set(ptarget, prop, value)
+
         const stored = restored.get(value) ?? valueCopies.get(value)
         if (
           ptarget === copy &&
@@ -609,13 +574,12 @@ export function createChangeProxy<
       if (ptarget !== copy) modified = true
       return Reflect.deleteProperty(ptarget, prop)
     },
-  }
-
-  traps.getOwnPropertyDescriptor = (obj, key) => {
-    materialize()
-    const field = getOwnPropertyDescriptor(obj, key)
-    if (field && 'value' in field) field.value = member(obj, field.value, key)
-    return field
+    getOwnPropertyDescriptor(obj, key) {
+      materialize()
+      const field = getOwnPropertyDescriptor(obj, key)
+      if (field && 'value' in field) field.value = member(obj, field.value, key)
+      return field
+    },
   }
   let report = (): Record<string | symbol, any> => {
     // Array roots report the whole array. Native mutators can change a
@@ -627,36 +591,39 @@ export function createChangeProxy<
     // Nested edits can reach the root through that link.
     // Check each node against its baseline with children provisionally
     // paired. Propagate differences to every parent, including cycles.
-    const pairedRoots = new Map(baselines)
-    const parents = new Map<object, Array<object>>()
-    for (const value of baselines.keys()) parents.set(value, [])
-    const changed = new Set<object>()
-    const bytes = (v: object) =>
-      v instanceof ArrayBuffer ||
-      (typeof SharedArrayBuffer !== 'undefined' &&
-        v instanceof SharedArrayBuffer)
-        ? new Uint8Array(v)
-        : v
-    for (const [value, base] of baselines) {
-      if (value === copy && !modified) continue
-      // A view and its buffer share every byte, including the bytes
-      // outside the view's visible range. Compare the buffer only once.
-      let children
-      if (isView(value)) children = [value.buffer]
-      else {
-        pairedRoots.delete(value)
-        if (!draftValuesEqual(bytes(value), bytes(base), pairedRoots))
-          changed.add(value)
-        pairedRoots.set(value, base)
-        children = isCollection(value)
-          ? value.values()
-          : ownKeys(value).map((key) => Reflect.get(value, key))
+    let pairedRoots: Map<object, object> | undefined
+    if (baselines.size) {
+      pairedRoots = new Map(baselines)
+      const parents = new Map<object, Array<object>>()
+      for (const value of baselines.keys()) parents.set(value, [])
+      const changed = new Set<object>()
+      const bytes = (v: object) =>
+        v instanceof ArrayBuffer ||
+        (typeof SharedArrayBuffer !== `undefined` &&
+          v instanceof SharedArrayBuffer)
+          ? new Uint8Array(v)
+          : v
+      for (const [value, base] of baselines) {
+        if (value === copy && !modified) continue
+        // A view and its buffer share every byte, including the bytes
+        // outside the view's visible range. Compare the buffer only once.
+        let children
+        if (isView(value)) children = [value.buffer]
+        else {
+          pairedRoots.delete(value)
+          if (!draftValuesEqual(bytes(value), bytes(base), pairedRoots))
+            changed.add(value)
+          pairedRoots.set(value, base)
+          children = isCollection(value)
+            ? value.values()
+            : ownKeys(value).map((key) => Reflect.get(value, key))
+        }
+        for (const child of children) parents.get(child)?.push(value)
       }
-      for (const child of children) parents.get(child)?.push(value)
-    }
-    for (const value of changed) {
-      pairedRoots.set(value, value)
-      for (const parent of parents.get(value)!) changed.add(parent)
+      for (const value of changed) {
+        pairedRoots.set(value, value)
+        for (const parent of parents.get(value)!) changed.add(parent)
+      }
     }
     const result: Record<string, unknown> = {}
     for (const key in copy) {
@@ -741,12 +708,11 @@ export function withArrayChangeTracking<T extends object>(
 
 // Whether every own field of a plain object holds a primitive or a function.
 function isFlatPlainObject(value: object): boolean {
-  const prototype = Object.getPrototypeOf(value)
-  if (prototype !== Object.prototype && prototype !== null) return false
+  if (!isPlainObject(value)) return false
   for (const key in value) {
     // A getter may return a new value on each read; the proxy reads it once.
     const { value: field, get } = Object.getOwnPropertyDescriptor(value, key)!
-    if (get || (field !== null && typeof field === `object`)) return false
+    if (get || isObject(field)) return false
   }
   return Object.getOwnPropertySymbols(value).length === 0
 }
@@ -776,7 +742,7 @@ export function withFlatChangeTracking<T extends object>(
       // Compare as the proxy does; only a hidden field can hold an object.
       if (!Object.hasOwn(original, key) || !draftValuesEqual(value, before)) {
         defineDataProperty(changes, key, value)
-        if (value !== null && typeof value === `object`) assignedObject = true
+        if (isObject(value)) assignedObject = true
       }
     }
     for (const key in original) {

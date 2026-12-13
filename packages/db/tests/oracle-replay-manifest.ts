@@ -2030,7 +2030,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/proxy-detachment-contract-oracle.test.ts`,
     `proxy`,
-    `ordinary-field-copies json-data-keys first-read reused-member reused-block scalar-after-read replacement-work replacement-detachment`,
+    `ordinary-field-copies json-data-keys first-read clone-value-boundaries reused-member reused-block scalar-after-read replacement-work replacement-detachment`,
   ],
   [
     `db/tests/proxy-iteration-contract-oracle.test.ts`,

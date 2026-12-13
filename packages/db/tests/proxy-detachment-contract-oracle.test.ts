@@ -2261,3 +2261,260 @@ oracleProperty({
     },
   ],
 })
+
+const cloneBoundaryPaths = [
+  `temporalClass`,
+  `temporalPlain`,
+  `temporalNull`,
+  `classDetach`,
+  `protoPolluted`,
+  `symbolOrder`,
+  `arrayGrowth`,
+] as const
+type CloneBoundaryPath = (typeof cloneBoundaryPaths)[number]
+type CloneBoundary = { path: CloneBoundaryPath; x: number }
+
+class MockTemporalInstant {
+  readonly [Symbol.toStringTag] = `Temporal.Instant`
+  readonly epoch: number
+  constructor(epoch: number) {
+    this.epoch = epoch
+  }
+  toString(): string {
+    return `2026-01-01T00:00:0${Math.abs(this.epoch) % 10}Z`
+  }
+  equals(other: unknown): boolean {
+    return other instanceof MockTemporalInstant && other.epoch === this.epoch
+  }
+}
+
+// Draft cloning must preserve Temporal / TemporalLike identity across class,
+// plain, and null prototypes, keep arbitrary class instances by reference on
+// detachment while isolating non-plain roots during draft edits, ignore
+// inherited enumerable Object.prototype keys, keep mixed own symbol order, and
+// snapshot initial array length during element reads.
+oracleProperty({
+  id: `proxy.clone-value-boundaries`,
+  owns: [`src/proxy.ts`],
+  law: {
+    statement: `Cloning across the draft-to-stored-row boundary preserves Temporal/TemporalLike identity regardless of prototype, detaches arbitrary class instances only by reference while isolating non-plain draft roots, ignores inherited Object.prototype enumerable keys, preserves mixed own symbol order, and snapshots initial array length.`,
+    authority: `docs/guides/mutations.md#update and the draft-to-stored-row value boundary contract above.`,
+    limits: `Synchronous withChangeTracking and createChangeProxy over bounded TemporalLike values, Label class instances, temporary Object.prototype pollution, two-symbol nested plain objects, and two-element arrays.`,
+  },
+  histories: {
+    arbitrary: fc.record({
+      path: fc.constantFrom(...cloneBoundaryPaths),
+      x: fc.integer({ min: -8, max: 8 }),
+    }),
+    states: cloneBoundaryPaths,
+    fixed: cloneBoundaryPaths.map((path) => ({
+      name: path,
+      history: { path, x: 1 },
+    })),
+    constructed: cloneBoundaryPaths.map((path) => ({
+      name: path,
+      enters: [path],
+      build: (base: CloneBoundary) => ({ ...base, path }),
+    })),
+    fixedSeeds: [2491],
+    runs: 100,
+  },
+  model: ({ path, x }) => {
+    const stamp = `2026-01-01T00:00:0${Math.abs(x) % 10}Z`
+    if (path === `temporalClass` || path === `temporalPlain`)
+      return [true, stamp, true, true]
+    if (path === `temporalNull`) return [true, `PT${Math.abs(x)}H`, true, true]
+    if (path === `classDetach`) return [true, String(x), String(x + 1)]
+    if (path === `protoPolluted`) return [false, x + 1, true]
+    if (path === `symbolOrder`) return [true, true, x, x + 1]
+    return [true, 2, x, 1]
+  },
+  driver: ({ path, x }, observe) => {
+    const stamp = `2026-01-01T00:00:0${Math.abs(x) % 10}Z`
+    if (path === `temporalClass`) {
+      const value = new MockTemporalInstant(x)
+      const original = { t: value as unknown, other: x }
+      const read = { same: false }
+      const patch = withChangeTracking(original, (draft) => {
+        read.same = draft.t === value
+        draft.t = value
+        draft.other = x + 1
+      })
+      const assigned = withChangeTracking({ t: null as unknown }, (draft) => {
+        draft.t = value
+      })
+      const saved = assigned.t as MockTemporalInstant | undefined
+      observe(`report`, [
+        read.same && saved === value && !Object.hasOwn(patch, `t`),
+        saved === value ? saved.toString() : null,
+        typeof saved?.equals === `function`,
+        original.t === value,
+      ])
+    } else if (path === `temporalPlain`) {
+      const value = Object.defineProperties(
+        {},
+        {
+          [Symbol.toStringTag]: {
+            value: `Temporal.Instant`,
+            enumerable: false,
+          },
+          toString: { value: () => stamp, enumerable: false },
+          equals: { value: () => true, enumerable: false },
+        },
+      ) as { toString: () => string; equals?: () => boolean }
+      const original = { t: null as unknown }
+      const patch = withChangeTracking(original, (draft) => {
+        draft.t = value
+      })
+      const saved = patch.t as typeof value | undefined
+      observe(`report`, [
+        saved === value,
+        saved === value ? saved.toString() : null,
+        typeof saved?.equals === `function`,
+        original.t === null,
+      ])
+    } else if (path === `temporalNull`) {
+      const value = Object.create(null) as Record<PropertyKey, unknown>
+      Object.defineProperties(value, {
+        [Symbol.toStringTag]: { value: `Temporal.Duration`, enumerable: false },
+        toString: { value: () => `PT${Math.abs(x)}H`, enumerable: false },
+      })
+      const original = { t: null as unknown }
+      const patch = withChangeTracking(original, (draft) => {
+        draft.t = value
+      })
+      const saved = patch.t as { toString: () => string } | undefined
+      observe(`report`, [
+        saved === value,
+        saved === value ? saved.toString() : null,
+        true,
+        original.t === null,
+      ])
+    } else if (path === `classDetach`) {
+      class Box {
+        text: string
+        constructor(text: string) {
+          this.text = text
+        }
+      }
+      const assigned = new Label(String(x))
+      const patch = withChangeTracking({ item: null as unknown }, (draft) => {
+        draft.item = assigned
+      })
+      const root = new Box(String(x))
+      const { proxy, getChanges } = createChangeProxy(
+        root as unknown as Record<string, unknown>,
+      )
+      proxy.text = String(x + 1)
+      const rootChanges = getChanges()
+      observe(`report`, [patch.item === assigned, root.text, rootChanges.text])
+    } else if (path === `protoPolluted`) {
+      const proto = Object.prototype as Record<string, unknown>
+      const key = `__oraclePolluted`
+      proto[key] = { leaked: x }
+      try {
+        const assigned = { a: x + 1 }
+        const patch = withChangeTracking(
+          { nested: { a: x } as Record<string, unknown> },
+          (draft) => {
+            draft.nested = assigned
+          },
+        )
+        const saved = patch.nested as Record<string, unknown>
+        observe(`report`, [
+          Object.hasOwn(saved, key),
+          saved.a,
+          saved !== assigned,
+        ])
+      } finally {
+        delete proto[key]
+      }
+    } else if (path === `symbolOrder`) {
+      const s1 = Symbol(`hidden`)
+      const s2 = Symbol(`visible`)
+      const first = { v: x }
+      const second = { v: x + 1 }
+      const payload: Record<PropertyKey, unknown> = {}
+      Object.defineProperty(payload, s1, { value: first, enumerable: false })
+      payload[s2] = second
+      const patch = withChangeTracking({ box: null as unknown }, (draft) => {
+        draft.box = payload
+      })
+      first.v += 100
+      second.v += 100
+      const saved = patch.box as Record<symbol, { v: number }>
+      const syms = Object.getOwnPropertySymbols(saved)
+      observe(`report`, [
+        syms[0] === s1,
+        syms[1] === s2,
+        saved[s1]?.v,
+        saved[s2]?.v,
+      ])
+    } else {
+      const list: Array<number> = [0, 1]
+      Object.defineProperty(list, 0, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          list.push(x)
+          return x
+        },
+      })
+      const patch = withChangeTracking(
+        { list: [] as Array<number> },
+        (draft) => {
+          draft.list = list
+        },
+      )
+      const saved = patch.list as Array<number>
+      observe(`report`, [
+        Array.isArray(saved),
+        saved.length,
+        saved[0],
+        saved[1],
+      ])
+    }
+    observe(`reach`, path)
+  },
+  check: (_, trace, expected) =>
+    differs(`report`, `clone value boundaries`, trace[0]?.value, expected) ??
+    pass,
+  calibrations: [
+    {
+      name: `cloned a plain TemporalLike instead of preserving identity`,
+      law: `clone value boundaries`,
+      history: { constructed: `temporalPlain` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? {
+                ...entry,
+                value: [false, `[object Temporal.Instant]`, false, true],
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `leaked inherited Object.prototype property onto clone`,
+      law: `clone value boundaries`,
+      history: { constructed: `protoPolluted` },
+      corrupt: (trace, { x }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? { ...entry, value: [true, x + 1, true] }
+            : entry,
+        ),
+    },
+    {
+      name: `reversed mixed own symbol order`,
+      law: `clone value boundaries`,
+      history: { constructed: `symbolOrder` },
+      corrupt: (trace, { x }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? { ...entry, value: [false, false, x, x + 1] }
+            : entry,
+        ),
+    },
+  ],
+})
