@@ -26,9 +26,7 @@ function defineDataProperty(
 }
 
 function unwrapDraft(value: unknown): unknown {
-  return value !== null && typeof value === `object`
-    ? (draftCopies.get(value) ?? value)
-    : value
+  return draftCopies.get(value as object) ?? value
 }
 
 /**
@@ -66,77 +64,6 @@ function isProxiableObject(
     !((value as any) instanceof RegExp) &&
     !isTemporal(value)
   )
-}
-
-/**
- * Use the native live iterator, but expose tracked values. Editing an entry
- * changes its owned draft copy in place; it must not delete/reinsert a Set slot.
- */
-function createMapSetIteratorHandler<T extends object>(
-  methodName: string,
-  prop: string | symbol,
-  changeTracker: ChangeTracker<T>,
-  collectionProxy: unknown,
-  memoizedCreateChangeProxy: (
-    obj: Record<string | symbol, unknown>,
-    parent: ChangeParent,
-  ) => { proxy: Record<string | symbol, unknown> },
-): ((...args: Array<unknown>) => unknown) | undefined {
-  if (!MAP_SET_ITERATOR_METHODS.has(methodName) && prop !== Symbol.iterator) {
-    return undefined
-  }
-
-  return (...args) => {
-    const copy = changeTracker.copy_ as Map<unknown, unknown> | Set<unknown>
-    const isMap = copy instanceof Map
-    if (isMap && methodName === `keys`) return copy.keys()
-
-    const track = (value: unknown) => {
-      changeTracker.checkMember(value)
-      return isProxiableObject(value)
-        ? memoizedCreateChangeProxy(value, changeTracker).proxy
-        : value
-    }
-
-    if (methodName === `forEach`) {
-      const callback = args[0]
-      if (typeof callback !== `function`)
-        throw new TypeError(
-          devBuild() && process.env.NODE_ENV !== `production`
-            ? `forEach callback must be a function`
-            : codedMessage(109),
-        )
-      return copy.forEach((value, key) => {
-        const tracked = track(value)
-        callback.call(args[1], tracked, isMap ? key : tracked, collectionProxy)
-      })
-    }
-
-    const entries = copy.entries()
-    const pairs =
-      methodName === `entries` || (isMap && prop === Symbol.iterator)
-    return {
-      next() {
-        const result = entries.next()
-        if (result.done) return result
-        const [key, value] = result.value
-        const tracked = track(value)
-        return {
-          done: false,
-          value: pairs ? [isMap ? key : tracked, tracked] : tracked,
-        }
-      },
-      [Symbol.iterator]() {
-        return this
-      },
-    }
-  }
-}
-
-type ChangeParent = ChangeTracker<object>
-interface ChangeTracker<T extends object> {
-  copy_: T
-  checkMember: (value: unknown) => void
 }
 
 /**
@@ -338,26 +265,46 @@ function draftValuesEqual(
 export function createChangeProxy<
   T extends Record<string | symbol, any | undefined>,
 >(target: T): { proxy: T; getChanges: () => Record<string | symbol, any> } {
+  const { getOwnPropertyDescriptor } = Object
   // All handles in this graph use the same traps and identity tables.
   const valueCopies = new Map<object, object>()
-  const handles = new Map<object, { proxy: T }>()
+  // A replacement collection can contain the caller's objects or draft
+  // handles. Keep its live slots, indexed by their private identities.
+  const slots = new Map<object, Map<unknown, unknown>>()
+  const handles = new Map<object, T>()
   let modified = false
-  function draft(value: object): { proxy: T } {
-    // Array methods may move an existing handle to another slot.
+  let check = () => {}
+  function draft(value: object): T {
     value = unwrapDraft(value) as object
     let handle = handles.get(value)
     if (!handle) {
-      const proxy = new Proxy(value as T, traps)
-      draftCopies.set(proxy, value)
-      handle = { proxy }
+      handle = new Proxy(value as T, traps)
+      draftCopies.set(handle, value)
       handles.set(value, handle)
+      valueCopies.set(value, value)
     }
     return handle
   }
 
+  // A caller can insert a raw stored object after the first read.
+  // Only references recorded on insertion have a private destination.
+  function member(container: object, value: unknown, key?: PropertyKey) {
+    const destination = valueCopies.get(value as object) ?? value
+    const inserted = slots.get(container)?.get(key ?? destination)
+    if (!Object.is(destination, value) && inserted !== value)
+      throw new TypeError()
+    return destination
+  }
+
+  function track(container: object, entry: unknown) {
+    const value = member(container, entry)
+    return isProxiableObject(value) ? draft(value) : value
+  }
+
   // Take a single snapshot of source getters. Do not evaluate them again
   // when the callback writes a field or the final patch compares values.
-  const plain = Object.getPrototypeOf(target) === Object.prototype
+  const proto = Object.getPrototypeOf(target)
+  const plain = proto === Object.prototype || proto === null
   let shallow = plain
   const original = plain ? { ...target } : target
   for (const key of Object.getOwnPropertySymbols(target)) {
@@ -366,14 +313,7 @@ export function createChangeProxy<
   }
   const copy = plain ? { ...original } : deepClone(target, valueCopies)
   const baselines = new Map<object, object>()
-
-  // A caller can add a raw stored member to a shared object after its
-  // first read. Reject the raw value before a read, descriptor or native
-  // iterator exposes it. Fresh members can still share their identity.
-  function checkMember(value: unknown) {
-    const member = valueCopies.get(value as object)
-    if (member && member !== value) throw new TypeError()
-  }
+  let before = original
 
   // Resolve stored edges before a descriptor or native method can expose
   // them. A caller-owned graph with no such edge stays shared. Register
@@ -381,58 +321,43 @@ export function createChangeProxy<
   function resolve(value: unknown, seen = new Set<object>()): unknown {
     if (!value || typeof value !== `object` || draftCopies.has(value))
       return value
-    const existing = valueCopies.get(value)
-    if (existing) return existing
-    if (seen.has(value)) return value
-    seen.add(value)
-    let changed = false
-    const children =
-      value instanceof Map || value instanceof Set
-        ? value.values()
-        : Reflect.ownKeys(value).map((key) => {
-            const field = Object.getOwnPropertyDescriptor(value, key)!
-            if (field.get) changed = true
-            return field.value
-          })
-    // A backedge to an unfinished parent may still need a private
-    // destination. Cache a shared subtree only after all its edges settle.
-    let complete = true
-    for (const child of children) {
-      if (child && typeof child === `object`) {
-        if (resolve(child, seen) !== child) changed = true
-        if (!valueCopies.has(child)) complete = false
-      }
-    }
-    if (changed) {
-      let privateValue: Record<string, unknown>
-      try {
-        privateValue = deepClone(value, valueCopies, true) as Record<
-          string,
-          unknown
-        >
-      } catch (error) {
-        invalidate(error)
-      }
-      // Keep ordinary fields of a mixed wrapper live in both directions.
-      // A stored edge must stay private even inside this caller-owned object.
-      if (Object.getPrototypeOf(value) === Object.prototype) {
-        const source = value as Record<string, unknown>
-        for (const key of Object.keys(source)) {
-          const field = Object.getOwnPropertyDescriptor(source, key)!
-          if (field.writable && field.value === privateValue[key]) {
-            Object.defineProperty(privateValue, key, {
-              get: () => source[key],
-              set: (next) => {
-                source[key] = next
-              },
-            })
-          }
+    try {
+      const existing = valueCopies.get(value)
+      if (existing) return existing
+      // An unfinished backedge needs a translated reference as well.
+      if (seen.has(value)) return
+      seen.add(value)
+      if (ArrayBuffer.isView(value))
+        return valueCopies.has(value.buffer)
+          ? deepClone(value, valueCopies)
+          : value
+      const members = new Map<unknown, unknown>()
+      if (value instanceof Map || value instanceof Set) {
+        for (const child of value.values()) {
+          const dest = resolve(unwrapDraft(child), seen)
+          if (dest !== child) members.set(dest, child)
+        }
+      } else {
+        for (const key of Reflect.ownKeys(value)) {
+          const field = getOwnPropertyDescriptor(value, key)!
+          // Snapshot the getter alone so the caller's writable slots stay live.
+          const child = field.get ? field.get.call(value) : field.value
+          const dest = resolve(child, seen)
+          if (field.get || dest !== child) members.set(key, child)
+          if (dest !== child) members.set(dest, child)
         }
       }
-      return privateValue
+      if (!members.size) return value
+      slots.set(value, members)
+      // A mixed container must still consult the caller's live slots when
+      // detaching. Keep this handle intact until deepClone reads its entries.
+      const live = new Proxy(value as T, traps)
+      handles.set(live, live)
+      valueCopies.set(value, live)
+      return live
+    } catch (error) {
+      invalidate(error)
     }
-    if (complete) valueCopies.set(value, value)
-    return value
   }
 
   // Index even replaced children for reads through a new container.
@@ -441,17 +366,14 @@ export function createChangeProxy<
     if (!shallow) return
     valueCopies.set(target, copy)
     try {
-      for (const key of Reflect.ownKeys(original))
-        deepClone(original[key], valueCopies)
-      // Keep the first values of nested getters for the final comparison.
-      for (const [source, snapshot] of valueCopies) {
-        if (
-          source !== target &&
-          Object.keys(source).some(
-            (key) => Object.getOwnPropertyDescriptor(source, key)!.get,
-          )
-        )
-          baselines.set(source, deepClone(snapshot))
+      // Compare against the normalized snapshot, never a second reading
+      // of source getters. Backedges in this baseline refer to the original
+      // root, including fields replaced before the first nested read.
+      before = { ...original }
+      baselines.set(copy, before)
+      for (const key of Reflect.ownKeys(original)) {
+        const current = deepClone(original[key], valueCopies)
+        defineDataProperty(before, key, deepClone(current, baselines))
       }
       for (const key of Reflect.ownKeys(copy))
         defineDataProperty(copy, key, resolve(copy[key]))
@@ -467,27 +389,91 @@ export function createChangeProxy<
     const fail = () => {
       throw error
     }
-    traps.get =
-      traps.set =
-      traps.deleteProperty =
-      traps.defineProperty =
-      traps.getOwnPropertyDescriptor =
-        fail
+    check = fail
+    // Reject later operations, including reflection through absent traps.
+    for (const key in traps) Reflect.set(traps, key, fail)
+    Object.setPrototypeOf(traps, new Proxy({}, { get: fail }))
     report = fail
     throw error
+  }
+
+  /**
+   * Use the native live iterator, but expose tracked values. Editing an entry
+   * changes its owned draft copy in place; it must not delete/reinsert a Set slot.
+   */
+  function createMapSetIteratorHandler(
+    methodName: string,
+    prop: string | symbol,
+    collection: Map<unknown, unknown> | Set<unknown>,
+    collectionProxy: unknown,
+  ): ((...args: Array<unknown>) => unknown) | undefined {
+    if (!MAP_SET_ITERATOR_METHODS.has(methodName) && prop !== Symbol.iterator) {
+      return undefined
+    }
+
+    return (...args) => {
+      check()
+      const isMap = collection instanceof Map
+
+      if (methodName === `forEach`) {
+        const callback = args[0]
+        if (typeof callback !== `function`)
+          throw new TypeError(
+            devBuild() && process.env.NODE_ENV !== `production`
+              ? `forEach callback must be a function`
+              : codedMessage(109),
+          )
+        collection.forEach((value, key) => {
+          check()
+          const tracked = track(collection, value)
+          callback.call(
+            args[1],
+            tracked,
+            isMap ? key : tracked,
+            collectionProxy,
+          )
+        })
+        return
+      }
+
+      const entries = collection.entries()
+      const pairs =
+        methodName === `entries` || (isMap && prop === Symbol.iterator)
+      return {
+        next() {
+          check()
+          const result = entries.next()
+          if (result.done) return result
+          const [key, value] = result.value
+          if (isMap && methodName === `keys`) return { done: false, value: key }
+          const tracked = track(collection, value)
+          return {
+            done: false,
+            value: pairs ? [isMap ? key : tracked, tracked] : tracked,
+          }
+        },
+        [Symbol.iterator]() {
+          return this
+        },
+      }
+    }
   }
 
   const traps: ProxyHandler<T> = {
     get(ptarget, prop, receiver) {
       // Inherited methods such as valueOf can expose the target too.
-      let value = ptarget[prop as keyof T]
-      if (shallow && Object(value) === value) {
+      const desc = getOwnPropertyDescriptor(ptarget, prop)
+      const fields = slots.get(ptarget)
+      let current =
+        desc?.get && fields?.has(prop)
+          ? fields.get(prop)
+          : ptarget[prop as keyof T]
+      if (shallow && Object(current) === current) {
         materialize()
-        value = ptarget[prop as keyof T]
+        current = ptarget[prop as keyof T]
       }
 
-      checkMember(value)
-      const desc = Object.getOwnPropertyDescriptor(ptarget, prop)
+      const value = member(ptarget, current, prop)
 
       // A fixed field must return its exact value. The final comparison
       // still sees edits made through this raw private member.
@@ -502,102 +488,99 @@ export function createChangeProxy<
 
         const methodName = prop.toString()
 
-        // A subarray shares the buffer, so it is a draft whose writes mark
-        // this value changed, like a Map value.
-        if (methodName === `subarray` && ArrayBuffer.isView(ptarget)) {
-          return (...args: Array<unknown>) =>
-            draft(value.apply(ptarget, args)).proxy
-        }
-
-        // Array methods visit the draft, including their callback elements.
         if (Array.isArray(ptarget)) return value.bind(receiver)
         const collection = ptarget instanceof Map || ptarget instanceof Set
-        if (
-          collection
-            ? [`has`, `delete`, `add`, `set`, `clear`].includes(methodName)
-            : ArrayBuffer.isView(ptarget) && TYPED_ARRAY_WRITES.has(methodName)
-        ) {
-          return (...args: Array<unknown>) => {
-            if (ptarget instanceof Set) {
-              // A lookup cannot take a snapshot of a future insertion.
-              const member = unwrapDraft(args[0])
-              args[0] =
-                methodName === `add`
-                  ? resolve(member)
-                  : (valueCopies.get(member as object) ?? member)
-            } else if (collection && methodName === `set`)
-              args[1] = resolve(unwrapDraft(args[1]))
-            const result = value.apply(ptarget, args)
-            if (methodName !== `has`) modified = true
-            return result === ptarget ? receiver : result
-          }
-        }
         if (collection) {
-          if (ptarget instanceof Map && methodName === `get`) {
-            return (key: unknown) => {
-              const entry = ptarget.get(key)
-              checkMember(entry)
-              return isProxiableObject(entry) ? draft(entry).proxy : entry
-            }
-          }
-
-          const iteratorHandler = createMapSetIteratorHandler(
+          const iterator = createMapSetIteratorHandler(
             methodName,
             prop,
-            { copy_: ptarget, checkMember },
+            ptarget,
             receiver,
-            draft,
           )
-          if (iteratorHandler) {
-            return iteratorHandler
-          }
+          if (iterator) return iterator
         }
-        return value.bind(ptarget)
+        return (...args: Array<unknown>) => {
+          check()
+          if (ptarget instanceof Set) {
+            // Membership tests must not take a snapshot of a future insertion.
+            const input = unwrapDraft(args[0])
+            const privateMember =
+              methodName === 'add'
+                ? resolve(input)
+                : (valueCopies.get(input as object) ?? input)
+            args[0] = slots.get(ptarget)?.get(privateMember) ?? privateMember
+          }
+          if (methodName === 'set') {
+            if (collection) args[1] = resolve(unwrapDraft(args[1]))
+            else args[0] = unwrapDraft(args[0])
+          }
+          const result = value.apply(ptarget, args)
+          if (collection && methodName === 'get') return track(ptarget, result)
+          if (ArrayBuffer.isView(ptarget) && methodName === 'subarray')
+            return draft(result)
+          if (
+            collection
+              ? ['delete', 'add', 'set', 'clear'].includes(methodName)
+              : ArrayBuffer.isView(ptarget) &&
+                TYPED_ARRAY_WRITES.has(methodName)
+          )
+            modified = true
+          return result === ptarget ? receiver : result
+        }
       }
 
-      // If the value is an object (but not Date, RegExp, or Temporal), create a proxy for it
-      if (isProxiableObject(value)) {
-        return draft(value).proxy
-      }
-
-      return value
+      return isProxiableObject(value) ? draft(value) : value
     },
 
     set(ptarget, prop, value) {
       // An accessor the callback defined behaves as on a plain object; a
       // getter without a setter rejects even a write of its own value.
-      const field = Object.getOwnPropertyDescriptor(ptarget, prop)
+      const field = getOwnPropertyDescriptor(ptarget, prop)
       if (field?.get) return Reflect.set(ptarget, prop, value)
 
-      // Keep the current handle for equal writes. A revert restores a
-      // private copy so that a later edit cannot reach the stored value.
-      // Array methods move identities, including distinct equal objects.
-      if (
-        Array.isArray(ptarget) ||
-        !field ||
-        !draftValuesEqual(field.value, value)
-      ) {
-        ptarget[prop as keyof T] = shallow
-          ? value
-          : ptarget === copy && value === original[prop as keyof T]
-            ? deepClone(value)
-            : (resolve(value) as T[keyof T])
-        if (ptarget !== copy) modified = true
+      // Assignment chooses which object receives later edits. Only the
+      // final comparison decides whether those edits need a patch.
+      if (!shallow) {
+        const stored = valueCopies.get(value)
+        if (
+          ptarget === copy &&
+          value !== target &&
+          value === original[prop as keyof T] &&
+          stored &&
+          !draftValuesEqual(stored, value)
+        ) {
+          valueCopies.set(value, deepClone(value))
+        }
+        const resolved = resolve(unwrapDraft(value))
+        // A move in a caller array writes its original slot value back.
+        const fields = slots.get(ptarget)
+        value =
+          (typeof resolved === 'object' && fields
+            ? fields.get(resolved)
+            : undefined) ?? resolved
+        fields?.set(prop, value)
       }
+      ptarget[prop as keyof T] = value
+      if (ptarget !== copy) modified = true
       return true
     },
 
     defineProperty(ptarget, prop, descriptor) {
       materialize()
-      if ('value' in descriptor) {
-        const member = resolve(descriptor.value)
-        const previous = Object.getOwnPropertyDescriptor(ptarget, prop)
+      if (descriptor.writable === false && !('value' in descriptor)) {
+        const current = ptarget[prop as keyof T]
+        descriptor.value =
+          current === copy ? draft(copy) : member(ptarget, current, prop)
+      } else if ('value' in descriptor) {
+        const resolved = resolve(descriptor.value)
+        const previous = getOwnPropertyDescriptor(ptarget, prop)
         if (
           !(descriptor.configurable ?? previous?.configurable) &&
-          !(descriptor.writable ?? previous?.writable)
+          !(descriptor.writable ?? previous?.writable) &&
+          !Object.is(resolved, descriptor.value)
         )
-          checkMember(descriptor.value)
-        descriptor.value = member
+          throw new TypeError()
+        descriptor.value = resolved
       }
       if (ptarget !== copy) modified = true
       return Reflect.defineProperty(ptarget, prop, descriptor)
@@ -610,8 +593,8 @@ export function createChangeProxy<
 
   traps.getOwnPropertyDescriptor = (obj, key) => {
     materialize()
-    const field = Object.getOwnPropertyDescriptor(obj, key)
-    checkMember(field?.value)
+    const field = getOwnPropertyDescriptor(obj, key)
+    if (field && 'value' in field) field.value = member(obj, field.value, key)
     return field
   }
   let report = (): Record<string | symbol, any> => {
@@ -623,11 +606,19 @@ export function createChangeProxy<
     // A direct edit leaves an untouched root link out of the patch.
     // Nested edits can reach the root through that link.
     const pairedRoots = new Map<object, object>()
-    if (!modified) pairedRoots.set(copy, target)
-    // Compare leaves before parents, so repeated references to an
-    // unchanged subtree do not recompare the same descendants.
-    for (const [source, snapshot] of Array.from(valueCopies).reverse()) {
-      if (source === target || source === snapshot) continue
+    if (!modified) pairedRoots.set(copy, before)
+    // Compare children before their parents. Discovery order alone cannot
+    // do this when a row lists both a shared leaf and its parents.
+    function compare(value: object) {
+      const base = baselines.get(value)
+      if (!base || pairedRoots.has(value)) return
+      pairedRoots.set(value, base)
+      const children =
+        value instanceof Map || value instanceof Set
+          ? value.values()
+          : Object.values(value)
+      for (const child of children) compare(child)
+      pairedRoots.delete(value)
       const bytes = (v: object) =>
         v instanceof DataView
           ? new Uint8Array(v.buffer)
@@ -636,13 +627,12 @@ export function createChangeProxy<
                 v instanceof SharedArrayBuffer)
             ? new Uint8Array(v)
             : v
-      const before = baselines.get(source) ?? source
-      if (draftValuesEqual(bytes(snapshot), bytes(before), pairedRoots))
-        pairedRoots.set(snapshot, source)
-      // A changed node cannot match its old source. Mark the mismatch
-      // before comparing parents so they never re-read a stored getter.
-      else pairedRoots.set(snapshot, snapshot)
+      pairedRoots.set(
+        value,
+        draftValuesEqual(bytes(value), bytes(base), pairedRoots) ? base : value,
+      )
     }
+    for (const value of baselines.keys()) compare(value)
     const result: Record<string, unknown> = {}
     for (const key in copy) {
       const value: unknown = copy[key]
@@ -650,7 +640,7 @@ export function createChangeProxy<
         !Object.hasOwn(target, key) ||
         !draftValuesEqual(
           value,
-          Object.hasOwn(original, key) ? original[key] : target[key],
+          Object.hasOwn(before, key) ? before[key] : target[key],
           pairedRoots,
         )
       ) {
@@ -663,7 +653,7 @@ export function createChangeProxy<
 
     return result
   }
-  return { proxy: draft(copy).proxy, getChanges: () => report() }
+  return { proxy: draft(copy), getChanges: () => report() }
 }
 
 /**

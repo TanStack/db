@@ -406,6 +406,12 @@ todoCollection.update(todoId, (draft) => {
 tag.label = 'later' // does not change the stored row
 ```
 
+Assigning a new object or array replaces the previous one even if their
+contents match. For example, if `draft.blocks` is an empty array and you assign
+`draft.blocks = next` with another empty array, `next.push(block)` updates the
+draft. Pushing through a reference saved from `draft.blocks` before the
+assignment no longer changes that field.
+
 The completed changes are copied when the callback returns. This applies to
 new Map values, Set members, and objects assigned to draft properties. If you
 need to keep a new caller-owned object unchanged during the callback, insert

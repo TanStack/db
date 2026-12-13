@@ -615,3 +615,273 @@ indexes at 10,000 rows. The synced issue delete took 5.4% longer at first
 and 3.2% less time on the repeat. The optimistic author update took 6.9%
 longer and then 6.8% less time. These reversals point to timing noise.
 They cannot exclude small regressions.
+
+## Recheck after fe97aa226
+
+### Law and methods
+
+The update guide promises that draft edits leave the stored row intact
+and that edits to a newly inserted object stay visible during the
+callback. The section on equal replacements records the maintainer decision.
+The native method and revert laws require the right final
+values, shared members, and no patch for an untouched field. The
+original error must stop a failed copy, every later draft operation and
+completion. No new law covers writes made outside the draft.
+
+I kept these rules and changed which histories reach them. The design
+grammar applies because more than five laws interact here. A stored
+member supplies the private identity. A caller-owned container supplies
+live slots. A second operation changes the slot or the member. A saved
+handle lets us check which identity survived. Checking the detached
+patch alone missed a correct value in the wrong caller slot. Copying the
+whole wrapper also lost caller edits made after a read.
+
+- The native model and draft both insert, remove and reinsert a wrapper.
+  A caller or draft can change its keys or add an element. The check
+  compares caller references, callback reads, original rows on both
+  exits, and the reconstructed row on return. The Set histories use
+  original objects and iterator handles. Repeating a fill must restore
+  the original value once while keeping the slots shared.
+- Typed-array copies overlap to the left or right. The source bytes
+  before the write determine the result. A new typed view or DataView
+  can refer to a stored buffer. On return the patch must show the edit.
+  On both exits the original bytes must survive.
+- A graph can list each parent before or after its shared children.
+  A getter can have a child, a sibling, a symbol key or a root link.
+  The check counts reads and checks the patch. At depths 5, 8, 10,
+  12, 14 and 16, a separate probe counted one enumeration per node
+  and one getter call in either order after the repair.
+- An actual Collection with synchronous confirmation exercises a
+  read-only callback, a scalar edit and a nested edit with deletion.
+  The driver checks mutation keys, the pending row and the row after
+  settlement. The controls use an ordinary label and an ordinary root.
+  An unwritten top-level class instance must keep its identity. This
+  check makes no claim about nested class reconstruction in #2349.
+- Captured methods and iterators must reject calls after a failed
+  insertion even if the callback catches the error. The check records
+  error identity, completion and the caller's Map size and bytes.
+  A separate discovery fault uses a safe entry to isolate the getter.
+
+These checks extend the same oracle properties and preserve their
+earlier histories and run budgets. They follow ORC-001 through ORC-016
+as in the initial review above. The native model uses the corresponding
+member of a separate row. Assigning the same raw stored member to that
+row would couple the expected and actual values. The grammar varies
+both directions of the overlapping copy, but it cannot generate an
+out-of-range destination. There is no provider or host assumption.
+
+### RED and neighboring histories
+
+The same command as the previous repair with `--sample 1` gave report
+`c7ee59b49bc0` on production from `fe97aa226`. The new histories failed
+186 detachment checks, five iteration checks, five native-method checks
+and five revert checks. The flat and proxy checks passed. These are
+failing test units, including fixed and constructed histories. They do
+not measure the prevalence of a defect in user code.
+
+An intermediate repair passed those histories but still lost a restored
+root link after a prior read. An original object could miss a Set built
+from draft handles. Mixed Maps and Sets lost later insertions. A discovery
+fault had a second way to throw. I replaced the Map entry with a safe
+value to isolate the failing getter. These changes and a root identity
+check failed 33 units in `10aa45a5db27`. The root check also caught the
+wrong handle after a freeze.
+
+A separate mutant skipped the guard for new fixed properties with both
+flags omitted. All six files originally passed it. After crossing the
+value source with both flag styles, the stored value failed both
+constructions and the fixed history. The fresh and handle cases passed.
+
+The first complete mutation run found 15 gaps in changed functions. It
+also lost a previous kill on recording a typed view. The new checks
+compare repeated view identity, the iterator's `done` flag, a failure
+between two callback visits, and invalid callbacks on empty collections.
+The error text comes from site 109 in the error catalog. The build modes
+are controlled inputs. The missing process global simulates an unbundled
+browser and makes no host claim. The work check rejects a redundant
+copy of a fresh Map. A repeated run of those 16 mutants killed 14
+(`1339ab359455`). The final two concerned a guard that threw the same
+error type by accident and the return value of a void method. The code
+now looks up the inserted member for ordinary reads as well and lets
+`forEach` return normally after its visits.
+
+### Reach
+
+In the report with seed 2491, each construction entered its declared
+states on five generated inputs per campaign. All 253 ran in each of
+the fixed and reseeded campaigns. The native revert property ran 400
+generated histories in each campaign with fixed seed 2026101. Each other property
+listed here also ran 100 generated histories per campaign. Some states received no additional
+random hits. The minimum comes from construction.
+
+| Property | Constructions per campaign |
+| --- | ---: |
+| Reused member, 56 actions with normal return and throw | 112 |
+| First read | 79 |
+| Root edits | 16 |
+| Native membership, seven actions for Map and Set | 14 |
+| Replacement, detachment / iteration / native / revert | 8 / 7 / 3 / 2 |
+| Typed root | 5 |
+| Native revert, equal array replacement | 1 |
+| Reused block / scalar after read / replacement work | 3 / 2 / 1 |
+
+The generated member histories returned 41 times and threw 59 times
+per campaign. The generated root histories reached ten null-prototype
+deletions and ten self restorations. Overlapping copies ran 19 times to
+the left and 26 times to the right at a typed root.
+
+A separate check of the container fixes found no mismatch in 160
+filtered Set histories, 64 reinsertion histories, 96 moves in shared
+arrays, 256 typed-view writes and 128 overlapping copies. The bounded
+counts come from sizes 2–6 for filtered Sets, six array operations,
+eight starting values and byte lengths 3–10. They give no estimate
+for arbitrary graphs.
+
+
+### Intermediate GREEN before the equal replacement decision
+
+The production blob is `7558ef41dcdd270fe4ec9a246095071a975a6e6e`.
+I ran the following command without sampling.
+
+```sh
+pnpm gap-report --package packages/db --source src/proxy.ts --contexts 2 --seed 2491 --config vitest.proxy-slice.config.ts
+```
+
+Report `a4333bc469e4` passed 1,654 checks in six files. The oracles
+killed 568 of 583 mutants, including all 381 in changed functions. All
+175 matching kills from the base and all 304 from `fe97aa226` remained
+killed. All 516 matching kills from the intermediate run also held.
+Removing the entry for a copied typed view (M93) now fails the identity
+check. The 15 gaps in unchanged functions comprise 11 survivors, three
+unreached mutants and one crash.
+
+## Equal replacements
+
+The maintainer decided on 2026-12-12 that a fresh object replaces the
+old object even if their contents match. Draft equality governs the
+final patch. It cannot tell which reference the callback will edit next.
+For example, retain the empty list, assign another empty list, then push
+1 through the old handle and 2 through the new reference. The previous
+model gives `[1]`. The new rule gives `[2]`. Any other field that still
+points to the earlier object keeps its own reference.
+
+The native revert model now assigns the new array in both assignment
+actions. Its driver already supplied a fresh array for both. A construction
+retains the handle, installs an equal list of up to three numbers and
+pushes through the old handle. Three actions use record generators so
+the arbitrary accepts those inputs during replay. The same property
+still draws 400 histories of one to eight operations per campaign.
+
+The detachment owner exercises `Collection.update` with arrays and
+records in the same row. Seven histories distinguish a first assignment,
+a prior read, different values, a getter, a fixed field, a hidden field
+and no edit to the new objects. Each one
+compares the callback read, the mutation, the pending and settled rows
+and the input. Editing the caller objects again after return checks the
+detached result. The case with no edit to the replacements requires an
+empty patch even after a write through the old handles. The lengths and
+numeric values stay inside the model's grammar. There is no write through
+a saved handle before it exists.
+
+### Before the decision took effect in production
+
+In a first attempt the native arbitrary could generate the actions but
+could not take a constructed history back. That setup error supplied no
+evidence. After the generator change the same six-file command with
+`--sample 1` produced `5797a43a4edc` on proxy blob `7558ef41dcdd270fe4ec9a246095071a975a6e6e`.
+Eleven detachment checks failed at the report and four revert checks
+failed at the final row. The unequal control passed. This also tests
+the narrower repair that moves equal objects only in array slots.
+The previous implementation had that rule.
+
+The repair removes the structural comparison on assignment. The final
+patch still compares values. The earlier handle can no longer write to
+a replaced field.
+
+### Checks on the first implementation of that decision
+
+All 1,677 checks passed on `c1a76d48b1b40fd31341396805038245d9c89063`.
+A further independent review still found two failures. A getter or
+fixed field made the draft lose edits to writable siblings. Moving a
+stored object in the caller's array wrote a private copy into its slot.
+In one case `copyWithin` left two references to the same member in the
+draft but two different objects in the caller's array.
+
+With the same command and `--sample 1`, report `0a0a6ded5f10` failed
+52 detachment checks. These included six moves with a stored member
+on both exits and a copy between two stored elements. A separate
+check compares both directions of an edit to a writable sibling of a
+getter or fixed field. The ordinary equal and unequal controls passed.
+
+A first repair used only the private identity to find the caller's
+member. That admitted a newly introduced stored reference on a different
+key. It also missed a cycle. Eleven checks failed. The proxy now keeps
+the source slot for reads and the original object for moves. Only the
+getter result is captured at insertion. Writable fields stay live.
+The additional probes passed 128 checks of draft and caller writes
+and 96 moves involving stored objects. The earlier 704 container
+probes also passed.
+
+### Final GREEN and mutation checks
+
+The same full command on proxy blob
+`3095ed2ddd575d71f2322f58d8771101f0648ad4` produced `7065b816f041`.
+Both baseline runs passed all 1,757 checks. The six files killed 570
+of 585 mutants. All 383 mutants in changed functions failed. Every
+matching kill remained a kill, including 175 from `f92b7828d`, 304
+from `fe97aa226` and 537 from the intermediate run `a4333bc469e4`.
+The 15 gaps were in unchanged functions. Eleven mutants survived,
+three were unreached and one crashed. The tested faults include
+omitting the getter call (M206), the source field entry (M212) or
+the mapping back to the original object (M216). The nine ordinary
+test files passed all 277 tests. Test type checking, ESLint and
+`pnpm lint:changed` passed.
+
+In a scratch copy I changed the builders to miss their required
+states. For the property with only one possible path I removed its
+reach observation. Run `084dfab0f15e` rejected all 506 constructed
+units and 16 dependent calibrations. This control supplies no mutation
+score.
+
+### Code weight
+
+The production diff against `f92b7828d` removes 161 lines and 63 minified
+bytes. Tests and configuration add 2,523 lines. With
+`pnpm size:compare --packages db --files`, the DB package gains 218 gzip
+bytes and 249 Brotli bytes. The typical app loses 47 raw bytes and gains
+218 gzip bytes and 276 Brotli bytes across eager and lazy chunks.
+
+An earlier repair with separate handlers added 631 minified bytes.
+Sharing the traps, native calls and descriptor lookup removed that
+increase. Copying mixed containers lost additions and deletions by the
+caller. Looking up values only at insertion missed new references to
+stored members. The live slot lookup and checks at invocation keep the
+two cases distinct. The compressed build still costs more.
+
+### Limits
+
+These checks cover synchronous updates and local sync confirmation.
+They do not cover mutations through Map keys, arbitrary class internals,
+or later reads inside a fixed fresh object that bypass the proxy.
+
+### Timings after the last review
+
+The same production benchmark ran in AB, BA, BA, AB order twice.
+Each of the eight pairs covered 84 cases. All eight regression checks
+passed. Every optimistic document case improved in every pair. The
+reduction across the six cases ranged from 33.6% to 36.3% by pair.
+
+| Median write times, geometric mean | Cases | Base (µs) | PR (µs) | Change |
+| --- | ---: | ---: | ---: | ---: |
+| Optimistic documents | 6 | 107.09 | 69.48 | −35.1% |
+| Synced documents | 6 | 25.74 | 25.83 | +0.3% |
+| Other writes | 72 | 34.48 | 34.29 | −0.5% |
+
+Five cases ran slower in each of the first four pairs. Four were
+outside the document queries. In the repeat, all five changed
+direction at least once. In particular, the optimistic author update
+with 1,000 rows and manual indexes was faster in all four repeat
+pairs. The optimistic issue delete with 100 rows and manual indexes
+was still 2.8% slower overall. Two of its repeat pairs were faster.
+No case ran slower in all eight pairs. These measurements cannot
+exclude a small slowdown.

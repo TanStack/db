@@ -1,4 +1,4 @@
-import { describe, expect } from 'vitest'
+import { describe, expect, vi } from 'vitest'
 import fc from 'fast-check'
 import { createCollection } from '../src/collection/index.js'
 import { createChangeProxy, withChangeTracking } from '../src/proxy.js'
@@ -408,6 +408,20 @@ registerReplacement({
       ])
       row.lookup.get(1)!.x++
     },
+    deleteOriginal: (row, original) => {
+      row.set.add(row.spare)
+      row.set = new Set([...row.set].filter((item) => item === row.item))
+      row.set.delete(original.item)
+      row.item.x++
+    },
+    filteredSet: (row) => {
+      row.set.add(row.spare)
+      row.set = new Set([...row.set].filter((item) => item === row.item))
+      const member = row.set.values().next().value!
+      row.set.add(member)
+      row.set.delete(member)
+      row.item.x++
+    },
     reusedSet: (row, original) => {
       row.set = new Set([original.item, original.spare])
       row.set.values().next().value!.x++
@@ -424,6 +438,27 @@ registerReplacement({
 // its draft handle. Map keys keep their native identity.
 type RootMember = { x: number }
 type NativeRoot = Map<RootMember, RootMember> | Set<RootMember>
+// An empty collection must still reject a non-callable callback. Error
+// site 109 keeps the full message in development and the code in a
+// production build or an unbundled browser without a process global.
+function invalidCallback(
+  set: boolean,
+  mode: 'development' | 'production' | 'browser',
+) {
+  const { proxy } = createChangeProxy(set ? new Set() : new Map())
+  const run = proxy.forEach
+  try {
+    if (mode === 'browser') vi.stubGlobal('process', undefined)
+    else vi.stubEnv('NODE_ENV', mode)
+    Reflect.apply(run, proxy, [null])
+    return 'accepted'
+  } catch (error) {
+    return error instanceof TypeError ? error.message : 'wrong error'
+  } finally {
+    if (mode === 'browser') vi.unstubAllGlobals()
+    else vi.unstubAllEnvs()
+  }
+}
 const rootOperations = [
   `read`,
   `delete`,
@@ -454,7 +489,7 @@ oracleProperty({
   law: {
     statement: `For every Map or Set draft, reads preserve membership and the empty patch. A member edit, insertion, deletion or clear reports the native final contents and leaves the input intact.`,
     authority: `The draft iteration and isolated member contracts above and the native root change law in proxy-native-methods-oracle.property.test.ts.`,
-    limits: `A one-member root, original Map keys and one operation. No writes through Map keys.`,
+    limits: `A one-member root, original Map keys and one operation. Invalid callbacks use empty roots and controlled build modes. No writes through Map keys.`,
   },
   histories: {
     arbitrary: fc.record({
@@ -500,6 +535,15 @@ oracleProperty({
       has: true,
       tag: root.toString(),
       firstKey: true,
+      done: [false, false, true, true],
+      errors:
+        op === 'read'
+          ? [
+              'forEach callback must be a function',
+              'TanStack DB error 109: https://tanstack.com/db/latest/docs/errors#error-109',
+              'TanStack DB error 109: https://tanstack.com/db/latest/docs/errors#error-109',
+            ]
+          : [],
       visits: [[true, true]],
       same: true,
       missing: false,
@@ -518,9 +562,22 @@ oracleProperty({
       const fresh = { x: x + 2 }
       const row = makeRoot(set, original)
       const { proxy, getChanges } = createChangeProxy(row)
-      const value = proxy.values().next().value!
+      const values = proxy.values()
+      const keys = proxy.keys()
+      const first = values.next()
+      const key = keys.next()
+      const value = first.value!
+      const done = [first.done, key.done, values.next().done, keys.next().done]
+      const errors =
+        op === 'read'
+          ? [
+              invalidCallback(set, 'development'),
+              invalidCallback(set, 'production'),
+              invalidCallback(set, 'browser'),
+            ]
+          : []
       const tag = proxy.toString()
-      const firstKey = proxy.keys().next().value === (set ? value : original)
+      const firstKey = key.value === (set ? value : original)
       const visits: Array<Array<boolean>> = []
       proxy.forEach((member, _key, receiver) => {
         visits.push([member === value, receiver === proxy])
@@ -549,6 +606,8 @@ oracleProperty({
         has,
         tag,
         firstKey,
+        done,
+        errors,
         visits,
         same,
         missing,

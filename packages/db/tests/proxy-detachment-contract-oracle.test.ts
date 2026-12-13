@@ -23,6 +23,7 @@ import { asProductionError } from './oracle-error-observation'
 import { registerReplacement } from './proxy-replacement-oracle'
 import { differs, oracleProperty, pass } from './oracle-config.js'
 import {
+  Label,
   cycleContainer,
   cycleKinds,
   expectCycleSnapshot,
@@ -769,7 +770,135 @@ function queryBeforeAdd(
   return [found, row.members.values().next().value!.member.x]
 }
 
+// The caller keeps the inserted container. Edits can come through either
+// reference and can change its shape, even after the draft first reads it.
+function editList(row: MemberRow, source: MemberRow, caller: boolean) {
+  const list = [source.item, { x: 0 }]
+  row.list = list
+  void row.list.length
+  const target = caller ? list : row.list
+  target.push({ x: 3 })
+  return [list.length, row.list.length, list[0] === source.item]
+}
+
+function editWrapper(row: MemberRow, source: MemberRow, caller: boolean) {
+  const wrapper = { label: 'a', member: source.item }
+  row.wrapper = wrapper
+  void row.wrapper.member
+  const target = caller ? wrapper : row.wrapper
+  Reflect.deleteProperty(target, 'label')
+  const keys = [Object.keys(wrapper), Object.keys(row.wrapper)]
+  target.label = 'b'
+  target.member = { x: source.item.x + 1 }
+  return [
+    keys,
+    wrapper.label,
+    row.wrapper.label,
+    wrapper.member.x,
+    row.wrapper.member.x,
+  ]
+}
+
+// A second insertion must see the caller's current member. Re-adding
+// the handle returned by the iterator must leave a Set the same size.
+function reinsert(
+  row: MemberRow,
+  source: MemberRow,
+  set: boolean,
+  clear: boolean,
+) {
+  const holder = { label: 'a', member: source.item }
+  const insert = () =>
+    set ? row.members.add(holder) : row.entries.set(1, holder)
+  const first = insert().values().next().value!
+  if (set) row.members.add(first)
+  const size = row.members.size
+  if (clear) (set ? row.members : row.entries).clear()
+  else if (set) row.members.delete(holder)
+  else row.entries.delete(1)
+  holder.member = { x: source.item.x + 1 }
+  const next = insert().values().next().value!
+  return [size, next.member.x]
+}
+
+// Caller slots contain the caller's objects after a move. Equality of the
+// patch alone cannot detect that a slot now holds a draft handle.
+function moveCaller(
+  row: MemberRow,
+  method: 'reverse' | 'shift' | 'splice' | 'sort' | 'copyWithin' | 'unshift',
+  source?: MemberRow,
+) {
+  const b = source?.item ?? { x: 2 }
+  const a = { x: b.x - 1 }
+  const list = [a, b]
+  row.list = list
+  if (method === 'copyWithin') row.list.copyWithin(0, 1)
+  else if (method === 'splice') row.list.splice(0, 1)
+  else if (method === 'sort') row.list.sort((u, v) => v.x - u.x)
+  else if (method === 'unshift') row.list.unshift(a)
+  else row.list[method]()
+  return list.map((v) => [v === a, v === b])
+}
+
+// The inserted collection, like an inserted list, remains live. Move one
+// member through each side and check both size and the private member.
+function changeMembers(row: MemberRow, source: MemberRow, set: boolean) {
+  const first = { member: source.item }
+  const second = { member: { x: 2 } }
+  const third = { member: { x: 3 } }
+  if (set) {
+    const members = new Set([first])
+    row.members = members
+    const item = row.members.values().next().value!
+    members.add(second)
+    row.members.add(third)
+    item.member.x++
+    return [
+      members.size,
+      row.members.size,
+      item.member === row.item,
+      row.members.has(first),
+    ]
+  }
+  const entries = new Map([[1, first]])
+  row.entries = entries
+  const item = row.entries.get(1)!
+  entries.set(2, second)
+  row.entries.set(3, third)
+  item.member.x++
+  return [entries.size, row.entries.size, item.member === row.item]
+}
 const memberEdits = {
+  sharedMapInsert: (row, source) => changeMembers(row, source, false),
+  sharedSetInsert: (row, source) => changeMembers(row, source, true),
+
+  restoreAlias(row, source) {
+    const list = source.list
+    row.list = []
+    row.list = list
+    row.list[0]!.x++
+    return row.item.x
+  },
+  callerAdd: (row, source) => editList(row, source, true),
+  draftAdd: (row, source) => editList(row, source, false),
+  callerShape: (row, source) => editWrapper(row, source, true),
+  draftShape: (row, source) => editWrapper(row, source, false),
+  reinsertSet: (row, source) => reinsert(row, source, true, false),
+  reinsertMap: (row, source) => reinsert(row, source, false, false),
+  clearSet: (row, source) => reinsert(row, source, true, true),
+  clearMap: (row, source) => reinsert(row, source, false, true),
+  storedReverse: (row, source) => moveCaller(row, 'reverse', source),
+  storedShift: (row, source) => moveCaller(row, 'shift', source),
+  storedSplice: (row, source) => moveCaller(row, 'splice', source),
+  storedSort: (row, source) => moveCaller(row, 'sort', source),
+  storedCopy: (row, source) => moveCaller(row, 'copyWithin', source),
+  storedUnshift: (row, source) => moveCaller(row, 'unshift', source),
+  callerReverse: (row) => moveCaller(row, 'reverse'),
+  callerShift: (row) => moveCaller(row, 'shift'),
+  callerSplice: (row) => moveCaller(row, 'splice'),
+  callerSort: (row) => moveCaller(row, 'sort'),
+  callerCopy: (row) => moveCaller(row, 'copyWithin'),
+  callerUnshift: (row) => moveCaller(row, 'unshift'),
   reverseEqual: (row) => moveEqual(row, 'reverse'),
   shiftEqual: (row) => moveEqual(row, 'shift'),
   copyEqual: (row) => moveEqual(row, 'copyWithin'),
@@ -832,6 +961,12 @@ const memberEdits = {
     }
     row.holder.entry!.x++
     return reads
+  },
+  getterBox(row, source) {
+    const box = new MemberBox(source.item)
+    Object.defineProperty(box, 'label', { get: () => 'new' })
+    row.box = box
+    return row.box instanceof MemberBox
   },
   box(row, source) {
     const box = new MemberBox(source.item)
@@ -1005,12 +1140,23 @@ oracleProperty({
         }
       }),
     ),
-    fixed: memberPaths.flatMap((path) =>
-      [false, true].map((abort) => ({
-        name: `${path} abort=${abort}`,
-        history: { path, x: 0, abort, warm: false },
-      })),
-    ),
+    fixed: [
+      {
+        name: 'restore after a read',
+        history: {
+          path: 'restoreAlias' as const,
+          x: 1,
+          abort: false,
+          warm: true,
+        },
+      },
+      ...memberPaths.flatMap((path) =>
+        [false, true].map((abort) => ({
+          name: `${path} abort=${abort}`,
+          history: { path, x: 0, abort, warm: false },
+        })),
+      ),
+    ],
     fixedSeeds: [2491],
     runs: 100,
   },
@@ -1080,6 +1226,56 @@ oracleProperty({
 // member with its private copy. Reject that definition before installing it.
 // Fresh values and draft handles can keep their exact identity.
 const firstReads = [
+  'replaceFixed',
+  'replaceGetter',
+  'replaceHidden',
+  'replaceEqual',
+  'copyStored',
+  'replaceCold',
+  'replaceDifferent',
+  'replaceUnchanged',
+  `objectGetter`,
+  `parentGetter`,
+  `nestedSymbolGetter`,
+  `cycleGetter`,
+  `sharedLeaf`,
+  `sharedParent`,
+  `sharedMap`,
+  `fixedStoredImplicit`,
+  `fixedHandleImplicit`,
+  `failureDiscovery`,
+  `failureCapturedGet`,
+  `failureCapturedSet`,
+  `failureCapturedClear`,
+  `failureCapturedDelete`,
+  `failureCapturedHas`,
+  `failureCapturedEach`,
+  `failureCapturedKeys`,
+  `failureCapturedNext`,
+  `failureCapturedMethod`,
+  `failureCapturedDuring`,
+  `failureCapturedOwn`,
+  `failureCapturedIn`,
+  `failureCapturedView`,
+  `failureCapturedEmpty`,
+  `repeatView`,
+  `insertView`,
+  `insertData`,
+  `abortView`,
+  `abortData`,
+  `overlapLeft`,
+  `overlapRight`,
+  `fillStored`,
+  `fillEdited`,
+  `filterSet`,
+  `filterDelete`,
+  `filterOriginal`,
+  `readSecret`,
+  `writeSecret`,
+  `deleteNull`,
+  `deleteRecord`,
+  `readObject`,
+
   `failure`,
   `lateStored`,
   `lateMixed`,
@@ -1115,6 +1311,7 @@ type FirstRead = { path: (typeof firstReads)[number]; x: number }
 
 oracleProperty({
   id: `proxy.first-read`,
+  work: { ratio: 1.02 },
   owns: [`src/proxy.ts`],
   law: {
     statement: `For every first access, the input stays intact. Reads take one source snapshot and report no change. A changed view preserves its shared bytes. A failed copy cannot complete or expose a stored member.`,
@@ -1137,6 +1334,63 @@ oracleProperty({
     runs: 100,
   },
   model: ({ path, x }) => {
+    // The caller owns the new objects throughout the callback. Edits
+    // through old handles affect neither field, even after an equal write
+    // (maintainer decision, 2026-12-12). Only final differences publish.
+    if (path === 'copyStored') return [true, true, x + 1, x, x + 1, x + 1, true]
+    if (path.startsWith('replace')) {
+      const edited = path !== 'replaceUnchanged'
+      const values = [edited ? [x + 1] : [], edited ? x + 1 : x]
+      return [
+        values,
+        edited ? x + 2 : x,
+        edited ? { list: [x + 1], item: { x: x + 1, tag: 1 } } : {},
+        values,
+        values,
+        [],
+        x,
+      ]
+    }
+    if (path === 'repeatView') return [true, true, x + 1, x]
+    if (path.startsWith('filter')) {
+      const removed = path === 'filterDelete'
+      return [true, 1, removed, removed ? 0 : 1, removed ? [] : [x], 2]
+    }
+    if (path.startsWith('fill')) return [x, true, x + 1, x + 1, x]
+    if (path.startsWith('overlap'))
+      return [
+        [x, x + 1, x],
+        path === 'overlapRight' ? [x, x, x + 1] : [x + 1, x, x],
+      ]
+    if (/^(insert|abort)(View|Data)$/.test(path))
+      return [x, x + 1, path.startsWith('abort') ? undefined : x + 1]
+    if (
+      path === 'sharedLeaf' ||
+      path === 'sharedParent' ||
+      path === 'sharedMap' ||
+      path === 'objectGetter' ||
+      path === 'parentGetter' ||
+      path === 'nestedSymbolGetter' ||
+      path === 'cycleGetter'
+    )
+      return [1, []]
+    if (
+      path === 'readSecret' ||
+      path === 'writeSecret' ||
+      path === 'deleteNull' ||
+      path === 'deleteRecord' ||
+      path === 'readObject'
+    ) {
+      const removed = path.startsWith('delete')
+      const wrote = path === 'writeSecret'
+      const row = [
+        true,
+        removed ? undefined : wrote ? x + 1 : x,
+        removed ? x + 1 : x,
+      ]
+      return [removed ? ['old', 'profile'] : wrote ? ['old'] : [], row, row]
+    }
+    if (path.startsWith('failureCaptured')) return [true, true, true, x, 1, x]
     if (path.startsWith(`late`)) return [true, x]
     if (path === `combinedGetter`) return [2, {}]
     if (path === `symbolRead`) return [1, {}]
@@ -1154,16 +1408,240 @@ oracleProperty({
       return [1, path === `getter` ? {} : { value: x + 1 }]
     if (path === `shared`) return [1, {}]
     if (path.startsWith(`fixed`)) {
-      const accepted = path !== `fixedStored`
+      const accepted = !path.startsWith(`fixedStored`)
       return [accepted, accepted, accepted, x]
     }
     const changed = path === `bufferWrite` || path === `viewWrite`
     const byte = changed ? x + 1 : x
     return [changed, changed, true, byte, byte, x]
   },
-  driver: ({ path, x }, observe) => {
+  driver: async ({ path, x }, observe) => {
     try {
-      if (path.startsWith(`late`)) {
+      if (path === 'copyStored') {
+        // Moving an existing slot preserves the caller's raw reference
+        // and the draft's private alias at the same time.
+        const a = { x: x - 1 },
+          b = { x }
+        const list = [a, b]
+        let live: Array<unknown> = []
+        const patch = withChangeTracking({ list: [a, b] }, (draft) => {
+          const old = draft.list
+          draft.list = list
+          draft.list.copyWithin(0, 1)
+          draft.list[0]!.x++
+          live = [list[0] === b, list[1] === b, draft.list[1]!.x, b.x]
+          old.pop()
+        })
+        const result = patch.list as Array<Member>
+        observe('report', [
+          ...live,
+          result[0]!.x,
+          result[1]!.x,
+          result[0] === result[1],
+        ])
+      } else if (path.startsWith('replace')) {
+        const row = { id: 1, list: [] as Array<number>, item: { x, tag: 1 } }
+        const collection = storedRow(row)
+        try {
+          const different = path === 'replaceDifferent'
+          const list: Array<number> = different ? [x - 1] : []
+          const item = { x: different ? x - 1 : x, tag: 1 }
+          if (path === 'replaceGetter')
+            Object.defineProperty(item, 'tag', { get: () => 1 })
+          if (path === 'replaceFixed')
+            Object.defineProperty(item, 'tag', {
+              writable: false,
+              configurable: false,
+            })
+          if (path === 'replaceHidden')
+            Object.defineProperty(item, 'hidden', { value: 1 })
+          let caller: number | undefined
+          const read = (value: typeof row) => [[...value.list], value.item.x]
+          let live: ReturnType<typeof read> | undefined
+          const tx = collection.update(1, (draft) => {
+            const old =
+              path === 'replaceCold'
+                ? undefined
+                : { list: draft.list, item: draft.item }
+            draft.list = list
+            draft.item = item
+            if (old) {
+              old.list.push(x + 2)
+              old.item.x = x + 2
+            }
+            if (path !== 'replaceUnchanged') {
+              list.splice(0, list.length, x + 1)
+              item.x = x + 1
+            }
+            live = read(draft)
+            if (path !== 'replaceUnchanged') draft.item.x++
+            caller = item.x
+            if (path !== 'replaceUnchanged') draft.item.x--
+          })
+          const pending = read(collection.get(1)!)
+          list.push(x + 3)
+          item.x = x + 3
+          await tx.when('settled')
+          observe('report', [
+            live,
+            caller,
+            tx.mutations[0]?.changes ?? {},
+            pending,
+            read(collection.get(1)!),
+            row.list,
+            row.item.x,
+          ])
+        } finally {
+          await collection.cleanup()
+        }
+      } else if (path === 'repeatView') {
+        const bytes = Uint8Array.of(x)
+        let same = false
+        const changes = withChangeTracking({ bytes, alias: bytes }, (draft) => {
+          same = draft.bytes === draft.alias
+          draft.alias[0] = x + 1
+        })
+        observe('report', [
+          same,
+          changes.alias === changes.bytes,
+          (changes.bytes as Uint8Array)[0],
+          bytes[0],
+        ])
+      } else if (path.startsWith('filter')) {
+        const first = { x }
+        const tags = new Set([first, { x: x + 1 }])
+        const { proxy, getChanges } = createChangeProxy({ tags })
+        proxy.tags = new Set([...proxy.tags].filter((t) => t.x === x))
+        const handle = proxy.tags.values().next().value!
+        const lookup = path === 'filterOriginal' ? first : handle
+        const found = proxy.tags.has(lookup)
+        proxy.tags.add(lookup)
+        const count = proxy.tags.size
+        const deleted = path === 'filterDelete' && proxy.tags.delete(handle)
+        observe('report', [
+          found,
+          count,
+          deleted,
+          proxy.tags.size,
+          Array.from(getChanges().tags as Set<Member>, (v) => v.x),
+          tags.size,
+        ])
+      } else if (path.startsWith('fill')) {
+        const a = { x }
+        const { proxy, getChanges } = createChangeProxy([a, a])
+        if (path === 'fillEdited') proxy[0]!.x++
+        proxy.fill(a)
+        const before = proxy[0]!.x
+        proxy[0]!.x++
+        const changes = getChanges()
+        observe('report', [
+          before,
+          proxy[0] === proxy[1],
+          proxy[1]!.x,
+          changes[1]?.x,
+          a.x,
+        ])
+      } else if (path.startsWith('overlap')) {
+        const bytes = Uint8Array.of(x, x + 1, x)
+        const patch = withChangeTracking({ bytes }, ({ bytes: view }) => {
+          if (path === 'overlapRight') view.set(view.subarray(0, 2), 1)
+          else view.set(view.subarray(1), 0)
+        })
+        observe('report', [[...bytes], Array.from(patch.bytes as Uint8Array)])
+      } else if (/^(insert|abort)(View|Data)$/.test(path)) {
+        // The view is new but its backing bytes belong to the stored row.
+        const bytes = Uint8Array.of(0, x)
+        const stop = new Error('discard')
+        const row: { bytes: Uint8Array; view?: DataView | Uint8Array } = {
+          bytes,
+        }
+        let observed, saved
+        try {
+          const changes = withChangeTracking(row, (draft) => {
+            if (path.endsWith('Data')) {
+              draft.view = new DataView(bytes.buffer, 1)
+              draft.view.setUint8(0, x + 1)
+            } else {
+              draft.view = bytes.subarray(1)
+              draft.view[0] = x + 1
+            }
+            observed = draft.bytes[1]
+            if (path.startsWith('abort')) throw stop
+          })
+          saved = (changes.bytes as Uint8Array)[1]
+        } catch (error) {
+          if (error !== stop) throw error
+        }
+        observe('report', [bytes[1], observed, saved])
+      } else if (
+        path === 'sharedLeaf' ||
+        path === 'sharedParent' ||
+        path === 'sharedMap' ||
+        path === 'objectGetter' ||
+        path === 'parentGetter' ||
+        path === 'nestedSymbolGetter' ||
+        path === 'cycleGetter'
+      ) {
+        // Keep intermediate parents as well as the root. The order in which
+        // the callback reaches a shared leaf cannot change the snapshot.
+        let reads = 0
+        const key = path === 'nestedSymbolGetter' ? Symbol() : 'value'
+        const leaf: object = {
+          get [key]() {
+            reads++
+            return path === 'objectGetter' ? { x } : x
+          },
+          ...(path === 'parentGetter' && { child: { x } }),
+        }
+        const all = [leaf]
+        if (path === 'cycleGetter') Object.assign(leaf, { all })
+        if (path.startsWith('shared')) {
+          for (let i = 0; i < 5 + (x % 6); i++) {
+            const child = all.at(-1)!
+            all.push({ left: child, right: child })
+          }
+          if (path === 'sharedParent') all.reverse()
+          if (path === 'sharedMap') all.push(new Map([[1, leaf]]))
+        }
+        const graph = { all, leaf }
+        if (path === 'cycleGetter') Object.assign(leaf, { graph })
+        const patch = withChangeTracking(graph, (d) => {
+          void d.all
+        })
+        observe('report', [reads, Object.keys(patch)])
+      } else if (
+        path === 'readSecret' ||
+        path === 'writeSecret' ||
+        path === 'deleteNull' ||
+        path === 'deleteRecord' ||
+        path === 'readObject'
+      ) {
+        // Check the update a real Collection sees at both publication cuts.
+        const label = path.endsWith('Secret') ? new Label(String(x)) : { x }
+        const row = { id: 1, old: x, profile: { x }, label }
+        if (path === 'deleteNull') Object.setPrototypeOf(row, null)
+        const collection = storedRow(row)
+        try {
+          const tx = collection.update(1, (draft) => {
+            void draft.profile
+            if (path.startsWith('delete')) {
+              draft.profile.x++
+              Reflect.deleteProperty(draft, 'old')
+            }
+            if (path === 'writeSecret') draft.old++
+          })
+          const read = () => {
+            const value = collection.get(1)!
+            return [value.label === label, value.old, value.profile.x]
+          }
+          const pending = read()
+          const keys = Object.keys(tx.mutations[0]?.changes ?? {}).sort()
+          await tx.when('settled')
+          observe('report', [keys, pending, read()])
+        } finally {
+          await collection.cleanup()
+        }
+      } else if (path.startsWith('late')) {
         // The caller can still edit a fresh wrapper after its first use.
         // The draft must refuse a newly introduced stored reference.
         const item = { x }
@@ -1243,19 +1721,76 @@ oracleProperty({
           map: new Map<number, typeof holder>(),
           set: new Set<typeof holder>(),
         }
+        const map = new Map([[1, { ok: x, value: x }]])
+        const fresh = new Map([[0, { ok: x, value: x }]])
+        const bytes = Uint8Array.of(x)
+        Object.defineProperty(map, 'values', {
+          get() {
+            throw fault
+          },
+        })
         let caught = false
         let rejected = false
         let stopped = false
+        const saved = path.startsWith('failureCaptured')
         try {
           withChangeTracking(row, (draft) => {
-            // Try the same insertion again after the getter recovers.
-            // No read or retry may expose the incomplete first copy.
             if (path !== `failure`) void draft.safe
+            let retry: (() => unknown) | undefined
+            if (saved) {
+              draft.map = fresh
+              const m = draft.map
+              const { get, set, has, delete: remove, clear, forEach } = m
+              const values = m.values
+              const keys = m.keys()
+              const entries = m.values()
+              const empty = draft.set.values()
+              const view = Object.assign(draft, { bytes }).bytes
+              const fill = view.fill
+              const operations: Record<string, () => unknown> = {
+                failureCapturedMethod: () => values(),
+
+                failureCapturedGet: () => get(0),
+                failureCapturedSet: () => set(2, holder),
+                failureCapturedHas: () => has(0),
+                failureCapturedClear: () => clear(),
+                failureCapturedDelete: () => remove(0),
+                failureCapturedKeys: () => keys.next(),
+                failureCapturedEach: () => forEach(() => {}),
+                failureCapturedOwn: () => Reflect.ownKeys(m),
+                failureCapturedIn: () => 'size' in m,
+                failureCapturedView: () => fill(x + 1),
+                failureCapturedEmpty: () => empty.next(),
+                failureCapturedNext: () => entries.next(),
+              }
+              retry = operations[path]!
+            }
             const attempt = () => {
               if (path === `failure`) void draft.bad
+              else if (path === 'failureDiscovery') draft.map = map
               else if (path === `failureMap`) draft.map.set(1, holder)
               else if (path === `failureSet`) draft.set.add(holder)
               else draft.bad = holder
+            }
+            if (path === 'failureCapturedDuring') {
+              // The next visit is itself a draft read, even with no new lookup.
+              const items = new Map([
+                [0, { x }],
+                [1, { x: x + 1 }],
+              ])
+              const live = Object.assign(draft, { items }).items
+              try {
+                live.forEach(() => {
+                  try {
+                    attempt()
+                  } catch (error) {
+                    caught = error === fault
+                  }
+                })
+              } catch (error) {
+                rejected = error === fault
+              }
+              return
             }
             try {
               attempt()
@@ -1265,6 +1800,7 @@ oracleProperty({
             fails = false
             try {
               if (path === `failure`) draft.safe.x++
+              else if (retry) retry()
               else attempt()
             } catch (error) {
               rejected = error === fault
@@ -1273,7 +1809,13 @@ oracleProperty({
         } catch (error) {
           stopped = error === fault
         }
-        observe(`report`, [caught, rejected, stopped, row.safe.x])
+        observe(`report`, [
+          caught,
+          rejected,
+          stopped,
+          row.safe.x,
+          ...(saved ? [fresh.size, bytes[0]] : []),
+        ])
       } else if (
         path === `symbolRead` ||
         path === `combinedGetter` ||
@@ -1360,12 +1902,11 @@ oracleProperty({
       } else if (path.startsWith(`fixed`)) {
         const row: { item: Member; slot?: Member } = { item: { x } }
         const { proxy } = createChangeProxy(row)
-        const value =
-          path === `fixedStored`
-            ? row.item
-            : path === `fixedHandle`
-              ? proxy.item
-              : { x }
+        const value = path.startsWith(`fixedStored`)
+          ? row.item
+          : path.startsWith(`fixedHandle`)
+            ? proxy.item
+            : { x }
         let accepted = false
         try {
           // A fresh object keeps its identity even when both flags take
@@ -1373,7 +1914,7 @@ oracleProperty({
           Object.defineProperty(
             proxy,
             `slot`,
-            path === `fixedImplicit`
+            path.endsWith(`Implicit`)
               ? { value }
               : {
                   value,

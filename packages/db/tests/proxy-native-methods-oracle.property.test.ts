@@ -336,6 +336,10 @@ registerReplacement({
   id: `proxy.replacement-native`,
   owns: [`src/proxy.ts`],
   edits: {
+    fill: (row, original) => {
+      row.list.fill(original.item)
+      row.list[0]!.x++
+    },
     at: (row) => row.list.at(0)!.x++,
     reverse: (row) => row.list.reverse()[1]!.x++,
   },
@@ -344,13 +348,13 @@ registerReplacement({
 // At a typed-array root there is no containing field. A native mutator
 // reports the whole copy. A direct index write reports that index alone.
 // Distinct adjacent values ensure that all three operations change the first byte.
-const operations = [`reverse`, `index`, `subarray`] as const
+const operations = [`reverse`, `index`, `subarray`, 'left', 'right'] as const
 oracleProperty({
   id: `proxy.typed-root`,
   law: {
-    statement: `For every two-byte draft, reversing the root or its full subarray reports the native array and a single index write reports that index. The input bytes survive both.`,
+    statement: `For every byte draft, reversing the root or its full subarray and copying overlapping ranges report the native array. A single index write reports that index. The input bytes survive each edit.`,
     authority: `The native method law above and createChangeProxy's whole-copy report for a native mutation with no assigned property.`,
-    limits: `A Uint8Array root with two consecutive bytes and one edit.`,
+    limits: `A Uint8Array root with two consecutive bytes and one edit. An overlapping copy adds a third byte equal to the first.`,
   },
   owns: [`src/proxy.ts`],
   histories: {
@@ -367,25 +371,41 @@ oracleProperty({
         op,
       }),
     })),
+    fixed: [{ name: 'right overlap', history: { op: 'right' as const, x: 1 } }],
     runs: 100,
     fixedSeeds: [2491],
   },
-  model: ({ op, x }) => ({
-    stored: [x, x + 1],
-    kind: op === `index` ? `record` : `Uint8Array`,
-    entries:
-      op !== `index`
-        ? [
-            [`0`, x + 1],
-            [`1`, x],
-          ]
-        : [[`0`, x + 1]],
-  }),
+  // Native set takes its source before the first write, in either direction.
+  model: ({ op, x }) =>
+    op === 'left' || op === 'right'
+      ? {
+          stored: [x, x + 1, x],
+          kind: 'Uint8Array',
+          entries: Object.entries(
+            op === 'left' ? [x + 1, x, x] : [x, x, x + 1],
+          ),
+        }
+      : {
+          stored: [x, x + 1],
+          kind: op === `index` ? `record` : `Uint8Array`,
+          entries:
+            op !== `index`
+              ? [
+                  [`0`, x + 1],
+                  [`1`, x],
+                ]
+              : [[`0`, x + 1]],
+        },
   driver: ({ op, x }, observe) => {
     try {
-      const stored = Uint8Array.of(x, x + 1)
+      const stored =
+        op === 'left' || op === 'right'
+          ? Uint8Array.of(x, x + 1, x)
+          : Uint8Array.of(x, x + 1)
       const { proxy, getChanges } = createChangeProxy(stored)
-      if (op === `reverse`) proxy.reverse()
+      if (op === 'left') proxy.set(proxy.subarray(1), 0)
+      else if (op === 'right') proxy.set(proxy.subarray(0, 2), 1)
+      else if (op === `reverse`) proxy.reverse()
       else if (op === `subarray`) proxy.subarray(0).reverse()
       else proxy[0] = x + 1
       const patch = getChanges()

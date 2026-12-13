@@ -103,9 +103,9 @@ import type {
  *   retained handle, and checks when that permission ends. Map and Set
  *   mutators are not mixed with assignments. Each mutator's own result
  *   belongs to `proxy-native-methods-oracle.property.test.ts`.
- * - An assignment of a value draft-equal to the current one is a no-op, so a
- *   handle retained before it stays attached. Native JavaScript would detach
- *   it; no law here decides that case.
+ * - A fresh replacement detaches an earlier handle even when the values
+ *   are draft-equal (maintainer decision, 2026-12-12). Draft equality
+ *   still determines whether the final value needs a patch.
  * - Top-level symbol keys are not written. `getChanges()` does not report
  *   them; the coverage map lists symbol writes as unsupported. Symbol keys
  *   inside nested objects are written.
@@ -834,10 +834,9 @@ describe(`draft revert oracle`, () => {
 //
 // Model: plain JavaScript values. A row is `{ x, f: { arr, g: { a } } }`. Each
 // step runs on a native copy. A retained handle is the array object it was
-// taken from; once `f.arr` holds another array, the handle is detached. An assignment of a value equal to the current one changes
-// nothing, as the set trap documents: the draft keeps its array, so the handle
-// and any native write stay attached. Native JavaScript would detach the
-// handle there; that difference is an open question, not a law of this block.
+// taken from. Both assignment actions supply a new array. A later push
+// through the old handle distinguishes the arrays even when their contents
+// match at assignment time (maintainer decision, 2026-12-12).
 //
 // Law, checked after the last step:
 // - `x` is reported exactly when it differs from the original.
@@ -878,9 +877,6 @@ function nativeModel(history: NativeHistory): {
       case `restoreArr`: {
         const next =
           action.op === `assignArr` ? action.items : history.original.f.arr
-        // An assignment of an equal value is a no-op: the draft keeps its
-        // array, so a retained handle stays attached.
-        if (sameRowPart(next, row.f.arr)) break
         wroteF = true
         row.f.arr = [...next]
         break
@@ -1011,7 +1007,7 @@ function checkNativeHistory(
 
 const nativeRevertLaw = {
   ...revertLaw,
-  statement: `Array mutators, assignments, and detached handles preserve the existing final row and permitted change-report law.`,
+  statement: `A fresh array detaches the old handle even when equal. Array mutators and assignments preserve the native final row and permitted change report.`,
   limits: `The existing bounded numeric native-history grammar; Map and Set mutators are not mixed with assignments.`,
 }
 
@@ -1042,9 +1038,31 @@ describe(`draft revert oracle: native mutators mixed with assignments`, () => {
     owns: [`src/proxy.ts`],
     histories: {
       arbitrary: nativeHistoryArb,
+      states: ['equal replacement'],
+      constructed: [
+        {
+          name: 'equal replacement',
+          enters: ['equal replacement'],
+          build: ({ original }: NativeHistory): NativeHistory => ({
+            original,
+            ops: [
+              { op: 'retain' },
+              { op: 'assignArr', items: [...original.f.arr] },
+              { op: 'pushHandle', v: original.x },
+            ],
+          }),
+        },
+      ],
       runs: 400,
       fixedSeeds: [FIXED_SEED],
     },
+    reached: ({ original, ops }) =>
+      ops[0]?.op === 'retain' &&
+      ops[1]?.op === 'assignArr' &&
+      sameRowPart(original.f.arr, ops[1].items) &&
+      ops[2]?.op === 'pushHandle'
+        ? ['equal replacement']
+        : [],
     model: nativeModel,
     driver: (history, observe) => observe(`final`, driveNative(history)),
     check: checkNativeHistory,
@@ -1145,9 +1163,29 @@ type LinkedRow = {
   self: LinkedRow
 }
 const rootEdits = {
+  restoreSelf(row, x, source) {
+    void row.item
+    Reflect.deleteProperty(row, 'self')
+    row.self = source
+    row.x = x + 1
+  },
+  nullDelete: (row) => {
+    row.item.x++
+    delete row.x
+  },
+  nestedDelete: (row) => {
+    row.item.x++
+    delete row.x
+  },
   frozenRead: (row) => {
     Object.freeze(row)
     void row.item.x
+  },
+  mapBuffer: (row) => {
+    row.item.x++
+  },
+  setBuffer: (row) => {
+    row.item.x++
   },
   nestedBuffer: (row) => {
     row.item.x++
@@ -1184,7 +1222,10 @@ const rootEdits = {
     row.item.x--
     row.x = x + 1
   },
-} satisfies Record<string, (row: LinkedRow, x: number) => void>
+} satisfies Record<
+  string,
+  (row: LinkedRow, x: number, source: LinkedRow) => void
+>
 type RootEdit = keyof typeof rootEdits
 const rootPaths = Object.keys(rootEdits) as Array<RootEdit>
 function linkedRow(x: number, opaque = true, path?: RootEdit) {
@@ -1193,9 +1234,12 @@ function linkedRow(x: number, opaque = true, path?: RootEdit) {
     item: { x },
     ...(opaque && { buffer: new ArrayBuffer(4) }),
   } as LinkedRow
+  if (path === 'mapBuffer') row.buffer = new Map([[1, new ArrayBuffer(1)]])
+  if (path === 'setBuffer') row.buffer = new Set([new ArrayBuffer(1)])
   if (path === `nestedBuffer`) row.buffer = { data: new ArrayBuffer(1) }
   if (path === `sharedBuffer`) row.buffer = new SharedArrayBuffer(1)
   if (path === `view`) row.buffer = new DataView(new ArrayBuffer(1))
+  if (path === 'nullDelete') Object.setPrototypeOf(row, null)
   row.self = row
   return row
 }
@@ -1247,10 +1291,11 @@ oracleProperty({
   },
   model: ({ path, x }) => {
     const row = linkedRow(x)
-    rootEdits[path](row, x)
+    rootEdits[path](row, x, row)
     return {
       live: linkedFields(row),
       back: linkedFields(row),
+      sameRoot: true,
       stored: linkedFields(linkedRow(x)),
       x: [row.x !== x, row.x !== x ? row.x : undefined],
       added: [Object.hasOwn(row, `added`), row.added],
@@ -1264,12 +1309,13 @@ oracleProperty({
     try {
       const row = linkedRow(x, opaque, path)
       const { proxy, getChanges } = createChangeProxy(row)
-      rootEdits[path](proxy, x)
+      rootEdits[path](proxy, x, row)
       const patch = getChanges()
       observe(`reach`, path)
       observe(`report`, {
         live: linkedFields(proxy),
         back: linkedFields(proxy.self),
+        sameRoot: proxy.self === proxy,
         stored: linkedFields(row),
         x: [Object.hasOwn(patch, `x`), patch.x],
         added: [Object.hasOwn(patch, `added`), patch.added],
