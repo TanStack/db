@@ -2269,6 +2269,7 @@ const cloneBoundaryPaths = [
   `classDetach`,
   `protoPolluted`,
   `symbolOrder`,
+  `selfDeletingSymbol`,
   `arrayGrowth`,
 ] as const
 type CloneBoundaryPath = (typeof cloneBoundaryPaths)[number]
@@ -2297,9 +2298,9 @@ oracleProperty({
   id: `proxy.clone-value-boundaries`,
   owns: [`src/proxy.ts`],
   law: {
-    statement: `Cloning across the draft-to-stored-row boundary preserves Temporal/TemporalLike identity regardless of prototype, detaches arbitrary class instances only by reference while isolating non-plain draft roots, ignores inherited Object.prototype enumerable keys, preserves mixed own symbol order, and snapshots initial array length.`,
+    statement: `Cloning across the draft-to-stored-row boundary preserves Temporal/TemporalLike identity regardless of prototype, detaches arbitrary class instances only by reference while isolating non-plain draft roots, ignores inherited Object.prototype enumerable keys on both root patches and nested clones, preserves mixed own symbol order and isolates values from self-deleting symbol getters, and snapshots initial array length.`,
     authority: `docs/guides/mutations.md#update and the draft-to-stored-row value boundary contract above.`,
-    limits: `Synchronous withChangeTracking and createChangeProxy over bounded TemporalLike values, Label class instances, temporary Object.prototype pollution, two-symbol nested plain objects, and two-element arrays.`,
+    limits: `Synchronous withChangeTracking and createChangeProxy over bounded TemporalLike values, Label/Box class instances, temporary Object.prototype pollution, two-symbol and self-deleting-symbol plain objects, and two-element arrays.`,
   },
   histories: {
     arbitrary: fc.record({
@@ -2325,8 +2326,9 @@ oracleProperty({
       return [true, stamp, true, true]
     if (path === `temporalNull`) return [true, `PT${Math.abs(x)}H`, true, true]
     if (path === `classDetach`) return [true, String(x), String(x + 1)]
-    if (path === `protoPolluted`) return [false, x + 1, true]
+    if (path === `protoPolluted`) return [false, false, x + 1, true]
     if (path === `symbolOrder`) return [true, true, x, x + 1]
+    if (path === `selfDeletingSymbol`) return [true, x, x]
     return [true, 2, x, 1]
   },
   driver: ({ path, x }, observe) => {
@@ -2422,6 +2424,7 @@ oracleProperty({
         )
         const saved = patch.nested as Record<string, unknown>
         observe(`report`, [
+          Object.hasOwn(patch, key),
           Object.hasOwn(saved, key),
           saved.a,
           saved !== assigned,
@@ -2450,6 +2453,43 @@ oracleProperty({
         saved[s1]?.v,
         saved[s2]?.v,
       ])
+    } else if (path === `selfDeletingSymbol`) {
+      const s = Symbol(`selfDelete`)
+      const inner = { v: x }
+      const payload: Record<PropertyKey, unknown> = {}
+      Object.defineProperty(payload, s, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          delete payload[s]
+          return inner
+        },
+      })
+      const patch = withChangeTracking({ box: null as unknown }, (draft) => {
+        draft.box = payload
+      })
+      inner.v += 100
+      const saved = patch.box as Record<symbol, { v: number }>
+
+      const storedInner = { v: x }
+      const storedBox: Record<PropertyKey, unknown> = {}
+      Object.defineProperty(storedBox, s, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          delete storedBox[s]
+          return storedInner
+        },
+      })
+      try {
+        withChangeTracking({ box: storedBox }, (draft) => {
+          ;(draft.box as Record<symbol, { v: number }>)[s]!.v = x + 50
+          throw new Error(`abort`)
+        })
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== `abort`) throw error
+      }
+      observe(`report`, [saved[s] !== inner, saved[s]?.v, storedInner.v])
     } else {
       const list: Array<number> = [0, 1]
       Object.defineProperty(list, 0, {
@@ -2495,13 +2535,13 @@ oracleProperty({
         ),
     },
     {
-      name: `leaked inherited Object.prototype property onto clone`,
+      name: `leaked inherited Object.prototype property onto root patch`,
       law: `clone value boundaries`,
       history: { constructed: `protoPolluted` },
       corrupt: (trace, { x }) =>
         trace.map((entry) =>
           entry.checkpoint === `report`
-            ? { ...entry, value: [true, x + 1, true] }
+            ? { ...entry, value: [true, false, x + 1, true] }
             : entry,
         ),
     },
@@ -2513,6 +2553,17 @@ oracleProperty({
         trace.map((entry) =>
           entry.checkpoint === `report`
             ? { ...entry, value: [false, false, x, x + 1] }
+            : entry,
+        ),
+    },
+    {
+      name: `leaked caller mutation through self-deleting symbol getter`,
+      law: `clone value boundaries`,
+      history: { constructed: `selfDeletingSymbol` },
+      corrupt: (trace, { x }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? { ...entry, value: [false, x + 100, x + 50] }
             : entry,
         ),
     },

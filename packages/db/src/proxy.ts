@@ -179,15 +179,18 @@ function deepClone<T extends unknown>(
     if (obj instanceof Map) {
       const clone = new Map<unknown, unknown>()
       visited.set(obj as object, clone)
-      for (const [key, value] of obj)
+      obj.forEach((value, key) => {
         clone.set(key, deepClone(value, visited, detach))
+      })
       return clone as unknown as T
     }
 
     if (obj instanceof Set) {
       const clone = new Set()
       visited.set(obj as object, clone)
-      for (const value of obj) clone.add(deepClone(value, visited, detach))
+      obj.forEach((value) => {
+        clone.add(deepClone(value, visited, detach))
+      })
       return clone as unknown as T
     }
 
@@ -201,6 +204,9 @@ function deepClone<T extends unknown>(
     return obj
   }
 
+  // Capture own symbols before spreading so a getter that deletes its own
+  // symbol key cannot leave its captured value uncloned on `clone`.
+  const symbols = Object.getOwnPropertySymbols(obj)
   const clone = { ...(obj as object) } as Record<string | symbol, unknown>
   visited.set(obj as object, clone)
 
@@ -213,7 +219,7 @@ function deepClone<T extends unknown>(
       }
     }
   }
-  for (const key of Object.getOwnPropertySymbols(obj)) {
+  for (const key of symbols) {
     const val = Object.hasOwn(clone, key)
       ? clone[key]
       : (obj as Record<symbol, unknown>)[key]
@@ -626,7 +632,7 @@ export function createChangeProxy<
       }
     }
     const result: Record<string, unknown> = {}
-    for (const key in copy) {
+    for (const key of Object.keys(copy)) {
       const value: unknown = copy[key]
       if (
         !hasOwn(target, key) ||
