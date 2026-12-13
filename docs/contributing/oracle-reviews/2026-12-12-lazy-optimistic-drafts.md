@@ -1218,3 +1218,14 @@ The first size experiment allocated a second array for each object's
 keys. In that session it took 19% longer to replace the blocks and 24%
 longer to edit the first block than the previous head. The final version
 appends symbol keys to the existing key array.
+
+### Final proxy check
+
+After restoring the key array, report `30f67f323eb8` passed all 2,325
+checks and killed 181 of 182 mutations against `7cb657a0d`. M543 let
+the flat tracker turn an assigned class instance into a plain object.
+The class identity rule applies to both trackers. The existing
+`classDetach` history now checks the returned flat patch too. Both
+campaigns reached it nine times plus five constructed histories each.
+The same proxy command with `--only proxy.ts:M543` in place of
+`--diff-base 7cb657a0d` killed that mutation (report `c8d15ec92c02`).

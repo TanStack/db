@@ -2341,7 +2341,8 @@ oracleProperty({
     if (path === `temporalClass` || path === `temporalPlain`)
       return [true, stamp, true, true]
     if (path === `temporalNull`) return [true, `PT${Math.abs(x)}H`, true, true]
-    if (path === `classDetach`) return [true, String(x), String(x + 1), true, 0]
+    if (path === `classDetach`)
+      return [true, true, String(x), String(x + 1), true, 0]
     // The label keeps its identity. The saved byte keeps its earlier value.
     if (path === `sharedBufferTag`) return [true, true, x]
     if (path === `protoPolluted`)
@@ -2423,6 +2424,13 @@ oracleProperty({
       const patch = withChangeTracking({ item: null as unknown }, (draft) => {
         draft.item = assigned
       })
+      // An initially flat row can acquire a class instance during the
+      // callback. Both trackers must return that same instance.
+      const flatPatch = withFlatChangeTracking(
+        [{ item: null as unknown }],
+        (draft) => Object.assign(draft, { item: assigned }),
+        false,
+      )
       const root = new Box(String(x))
       // The flat tracker must decline before it invokes the callback.
       let calls = 0
@@ -2440,6 +2448,7 @@ oracleProperty({
       const rootChanges = getChanges()
       observe(`report`, [
         patch.item === assigned,
+        flatPatch?.[0]?.item === assigned,
         root.text,
         rootChanges.text,
         flat === undefined,
