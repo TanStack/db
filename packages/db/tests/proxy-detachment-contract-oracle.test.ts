@@ -729,6 +729,9 @@ class MemberBox {
   constructor(readonly item: Member) {}
 }
 type MemberRow = {
+  entries: Map<number, { member: Member }>
+  members: Set<{ member: Member }>
+  wrapper?: { label: string; member: Member }
   box?: MemberBox
   group?: { item: Member; fresh: { child: Member } }
   item: Member
@@ -743,6 +746,39 @@ type MemberRow = {
 // The second argument identifies the source of the reused reference. Native
 // actions use the member of a private row. The draft receives the stored one.
 const memberEdits = {
+  move(row, source) {
+    const saved = row.list[0]
+    row.list.unshift(source.item)
+    row.list[1]!.x++
+    return saved === row.list[1]
+  },
+  push(row, source) {
+    row.list.push(source.item)
+    row.list[1]!.x++
+  },
+  splice(row, source) {
+    row.list.splice(0, 1, source.item)
+    row.list[0]!.x++
+  },
+  map(row, source) {
+    row.entries.set(1, { member: source.item })
+    row.entries.get(1)!.member.x++
+  },
+  set(row, source) {
+    const member = { member: source.item }
+    row.members.add(member)
+    row.members.values().next().value!.member.x++
+    return row.members.has(member)
+  },
+  caller(row, source) {
+    const wrapper = { label: 'a', member: source.item }
+    row.wrapper = wrapper
+    void row.wrapper.member
+    wrapper.label = 'b'
+    const observed = row.wrapper.label
+    row.wrapper.label = 'c'
+    return [observed, wrapper.label]
+  },
   loop(row, source) {
     const linked: LinkedMember = { item: source.item }
     linked.loop = { back: linked }
@@ -869,6 +905,8 @@ function memberRow(x: number): MemberRow {
   return {
     item,
     list: [item],
+    entries: new Map(),
+    members: new Set(),
     urls: [new URL(`https://example.com/${x}`)],
     dates: [new Date(x)],
     patterns: [/a/g],
@@ -881,6 +919,9 @@ function memberValues(row: MemberRow) {
   const holder = row.holder
   return {
     item: row.item.x,
+    wrapper: row.wrapper && [row.wrapper.label, row.wrapper.member.x],
+    entries: Array.from(row.entries.values(), (v) => v.member.x),
+    members: Array.from(row.members, (v) => v.member.x),
     box: row.box && [row.box instanceof MemberBox, row.box.item.x],
     group: row.group?.fresh.child.x,
     linked: row.linked && [
@@ -915,7 +956,7 @@ oracleProperty({
   law: {
     statement: `For every replacement that retains stored members, draft edits agree with a private native row. Reads preserve caller slots, fresh members stay shared during the callback, and the stored input survives return and throw.`,
     authority: `docs/guides/mutations.md, Update, and the alias, key and detachment laws above.`,
-    limits: `One reused member in an array or record, including nested symbol keys, URL, Date and RegExp. Map and Set iteration use the shared replacement grammar.`,
+    limits: `One reused member in an array or record, including nested symbol keys, URL, Date and RegExp. Insertion into existing containers uses one shared member. Map and Set iteration use the shared replacement grammar.`,
   },
   histories: {
     arbitrary: fc.record({
@@ -999,6 +1040,303 @@ oracleProperty({
                   },
                 },
               }
+            : entry,
+        ),
+    },
+  ],
+})
+
+// The first nested read must not expose a stored member, even if a getter
+// interrupts the copy. A fixed data property cannot replace a raw stored
+// member with its private copy. Reject that definition before installing it.
+// Fresh values and draft handles can keep their exact identity.
+const firstReads = [
+  `failure`,
+  `lateStored`,
+  `lateMixed`,
+  `lateDescriptor`,
+  `lateMap`,
+  `lateSet`,
+  `symbolGetter`,
+  `hiddenGetter`,
+  `nestedGetter`,
+  `combinedGetter`,
+  `nestedEdit`,
+  `symbolRead`,
+  `fixedStored`,
+  `fixedFresh`,
+  `fixedHandle`,
+  `getter`,
+  `writeGetter`,
+  `shared`,
+  `bufferRead`,
+  `bufferWrite`,
+  `bufferRevert`,
+  `viewWrite`,
+] as const
+type FirstRead = { path: (typeof firstReads)[number]; x: number }
+
+oracleProperty({
+  id: `proxy.first-read`,
+  owns: [`src/proxy.ts`],
+  law: {
+    statement: `For every first access, the input stays intact. Reads take one source snapshot and report no change. A changed view preserves its shared bytes. A failed copy cannot complete or expose a stored member.`,
+    authority: `The Update contract in docs/guides/mutations.md, the native descriptor and read laws in proxy-oracle.test.ts, and the maintainer decision to reject unsafe access.`,
+    limits: `One synchronous callback or direct draft. The work check bounds leaf reads on a shared binary graph of depth 5 to 10.`,
+  },
+  histories: {
+    arbitrary: fc.record({
+      path: fc.constantFrom(...firstReads),
+      x: fc.integer({ min: 0, max: 254 }),
+    }),
+    states: firstReads,
+    constructed: firstReads.map((path) => ({
+      name: path,
+      enters: [path],
+      build: (base: FirstRead) => ({ ...base, path }),
+    })),
+    fixedSeeds: [2491],
+    runs: 100,
+  },
+  model: ({ path, x }) => {
+    if (path.startsWith(`late`)) return [true, x]
+    if (path === `combinedGetter`) return [2, {}]
+    if (path === `symbolRead`) return [1, {}]
+    if (path === `nestedEdit`) return [1, { row: { value: x + 1 } }]
+    if (path.endsWith(`Getter`) && path !== `writeGetter`) return [1, {}]
+    if (path === `failure`) return [true, true, true, x]
+    if (path === `getter` || path === `writeGetter`)
+      return [1, path === `getter` ? {} : { value: x + 1 }]
+    if (path === `shared`) return [true, {}]
+    if (path.startsWith(`fixed`)) {
+      const accepted = path !== `fixedStored`
+      return [accepted, accepted, accepted, x]
+    }
+    const changed = path === `bufferWrite` || path === `viewWrite`
+    const byte = changed ? x + 1 : x
+    return [changed, changed, true, byte, byte, x]
+  },
+  driver: ({ path, x }, observe) => {
+    try {
+      if (path.startsWith(`late`)) {
+        // The caller can still edit a fresh wrapper after its first use.
+        // The draft must refuse a newly introduced stored reference.
+        const item = { x }
+        const holder = {
+          other: path === `lateMixed` ? item : { x },
+          slot: { x },
+        }
+        const map = new Map<number, Member>()
+        const set = new Set<Member>()
+        const row: {
+          item: Member
+          holder?: typeof holder
+          map?: typeof map
+          set?: typeof set
+        } = { item }
+        const { proxy } = createChangeProxy(row)
+        proxy.holder = holder
+        proxy.map = map
+        proxy.set = set
+        void proxy.holder.other
+        let rejected = false
+        try {
+          if (path === `lateMap`) {
+            map.set(0, item)
+            proxy.map.get(0)!.x++
+          } else if (path === `lateSet`) {
+            set.add(item)
+            proxy.set.values().next().value!.x++
+          } else {
+            holder.slot = item
+            const slot: Member =
+              path === `lateDescriptor`
+                ? Object.getOwnPropertyDescriptor(proxy.holder, `slot`)!.value
+                : proxy.holder.slot
+            slot.x++
+          }
+        } catch (error) {
+          rejected = error instanceof TypeError
+        }
+        observe(`report`, [rejected, item.x])
+      } else if (path === `failure`) {
+        const fault = new Error(`snapshot`)
+        const row = {
+          bad: {
+            get value(): number {
+              throw fault
+            },
+          },
+          safe: { x },
+        }
+        let caught = false
+        let rejected = false
+        let stopped = false
+        try {
+          withChangeTracking(row, (draft) => {
+            try {
+              void draft.bad
+            } catch (error) {
+              caught = error === fault
+            }
+            try {
+              draft.safe.x++
+            } catch (error) {
+              rejected = error === fault
+            }
+          })
+        } catch (error) {
+          stopped = error === fault
+        }
+        observe(`report`, [caught, rejected, stopped, row.safe.x])
+      } else if (
+        path === `symbolRead` ||
+        path === `combinedGetter` ||
+        path === `nestedEdit`
+      ) {
+        let reads = 0
+        const key = Symbol()
+        const row = {
+          get value() {
+            return x + reads++
+          },
+        }
+        const patch =
+          path === `symbolRead`
+            ? withChangeTracking(
+                {
+                  get [key]() {
+                    return x + reads++
+                  },
+                },
+                (draft) => {
+                  void draft[key]
+                },
+              )
+            : path === `nestedEdit`
+              ? withChangeTracking<{ row: { value: number } }>(
+                  { row },
+                  (draft) => {
+                    draft.row.value++
+                  },
+                )
+              : withChangeTracking(
+                  {
+                    row,
+                    get sibling() {
+                      return x + reads++
+                    },
+                  },
+                  (draft) => {
+                    void draft.row.value
+                  },
+                )
+        observe(`report`, [reads, patch])
+      } else if (path === `getter` || path.endsWith(`Getter`)) {
+        let reads = 0
+        const row = {
+          get value() {
+            return x + reads++
+          },
+        }
+        if (path === `symbolGetter`)
+          Object.defineProperty(row, Symbol(), { value: x })
+        if (path === `hiddenGetter`)
+          Object.defineProperty(row, `hidden`, { value: x })
+        const patch =
+          path === `nestedGetter`
+            ? withChangeTracking({ row }, (draft) => {
+                void draft.row.value
+              })
+            : withChangeTracking<{ value: number; hidden?: number }>(
+                row,
+                (draft) => {
+                  if (path === `writeGetter`) draft.value = x + 1
+                  if (path === `hiddenGetter`) draft.hidden = x
+                },
+              )
+        observe(`report`, [reads, patch])
+      } else if (path === `shared`) {
+        // A repeated edge doubles the number of paths but adds only one node.
+        let reads = 0
+        let node: object = {
+          get x() {
+            reads++
+            return x
+          },
+        }
+        const depth = 5 + (x % 6)
+        for (let level = 0; level < depth; level++)
+          node = { left: node, right: node }
+        const { proxy, getChanges } = createChangeProxy({ node })
+        void proxy.node
+        const patch = getChanges()
+        observe(`report`, [reads <= depth + 1, patch])
+      } else if (path.startsWith(`fixed`)) {
+        const row: { item: Member; slot?: Member } = { item: { x } }
+        const { proxy } = createChangeProxy(row)
+        const value =
+          path === `fixedStored`
+            ? row.item
+            : path === `fixedHandle`
+              ? proxy.item
+              : { x }
+        let accepted = false
+        try {
+          Object.defineProperty(proxy, `slot`, {
+            value,
+            enumerable: true,
+            writable: false,
+            configurable: false,
+          })
+          accepted = true
+        } catch (error) {
+          if (!(error instanceof TypeError)) throw error
+        }
+        observe(`report`, [
+          accepted,
+          Object.hasOwn(proxy, `slot`),
+          proxy.slot === value,
+          row.item.x,
+        ])
+      } else {
+        const bytes = Uint8Array.of(x)
+        const buffer =
+          path === `viewWrite` ? new DataView(bytes.buffer) : bytes.buffer
+        const row = { buffer, view: bytes }
+        const patch = withChangeTracking(row, (draft) => {
+          void draft.view[0]
+          if (path !== `bufferRead`) draft.view[0] = x + 1
+          if (path === `bufferRevert`) draft.view[0] = x
+        })
+        const next = { ...row, ...patch }
+        const backing =
+          next.buffer instanceof DataView ? next.buffer.buffer : next.buffer
+        observe(`report`, [
+          Object.hasOwn(patch, `buffer`),
+          Object.hasOwn(patch, `view`),
+          next.view.buffer === backing,
+          new Uint8Array(backing)[0],
+          next.view[0],
+          bytes[0],
+        ])
+      }
+      observe(`reach`, path)
+    } catch (error) {
+      observe(`report`, asProductionError(error))
+    }
+  },
+  check: (_, trace, expected) =>
+    differs(`report`, `first access`, trace[0]?.value, expected) ?? pass,
+  calibrations: [
+    {
+      name: `installed a rejected property`,
+      law: `first access`,
+      history: { constructed: `fixedStored` },
+      corrupt: (trace, { x }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? { ...entry, value: [false, true, false, x] }
             : entry,
         ),
     },

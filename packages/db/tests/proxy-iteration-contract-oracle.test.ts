@@ -424,7 +424,15 @@ registerReplacement({
 // its draft handle. Map keys keep their native identity.
 type RootMember = { x: number }
 type NativeRoot = Map<RootMember, RootMember> | Set<RootMember>
-const rootOperations = [`read`, `delete`, `insert`, `clear`, `member`] as const
+const rootOperations = [
+  `read`,
+  `delete`,
+  `insert`,
+  `clear`,
+  `member`,
+  `removeField`,
+  `defineField`,
+] as const
 type RootOperation = (typeof rootOperations)[number]
 type NativePlan = { x: number; op: RootOperation; set: boolean }
 
@@ -483,6 +491,9 @@ oracleProperty({
     if (op === `delete`) root.delete(set ? value : original)
     if (op === `clear`) root.clear()
     if (op === `member`) value.x++
+    if (op === `removeField`) Reflect.deleteProperty(value, `x`)
+    if (op === `defineField`)
+      Object.defineProperty(value, `x`, { value: x + 1 })
     const final = members(root)
     return {
       has: true,
@@ -527,6 +538,9 @@ oracleProperty({
       const removed = op === `delete` && proxy.delete(set ? value : original)
       if (op === `clear`) proxy.clear()
       if (op === `member`) value.x++
+      if (op === `removeField`) Reflect.deleteProperty(value, `x`)
+      if (op === `defineField`)
+        Object.defineProperty(value, `x`, { value: x + 1 })
       const patch = getChanges()
       observe(`reach`, proxy instanceof Set ? `Set` : `Map`)
       observe(`reach`, op)

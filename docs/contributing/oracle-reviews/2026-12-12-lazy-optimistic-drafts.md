@@ -365,3 +365,152 @@ in `be4b1b0c3c86`. All four duplicate-reference constructions failed
 in both campaigns, including on abort. These controls establish sensitivity
 at those checkpoints. They do not cover later writes through a newly
 inserted container or recovery from a getter that throws.
+
+## Review of `ca28f34e0`
+
+### Law
+
+The [update contract](../../guides/mutations.md#update) protects the stored
+row on return and on failure. A caller can put the same stored member in an
+array, a Map or a Set. The draft must isolate the member in each case.
+New fields of a plain wrapper stay shared with the caller during the
+callback. The native model edits its own copy of the stored member. The
+driver edits through the draft and inspects the original object separately.
+
+The maintainer chose to reject unsafe operations that the draft can detect.
+A fixed data property must return its exact value. A raw stored member
+would expose the input, so the draft rejects the definition before installing
+it. A fresh object and a draft handle can keep their exact identity.
+After a nested getter interrupts the copy, a second read and completion
+must both throw the original error. A caller who catches it cannot publish
+a partial update.
+
+### RED
+
+Run the six owners with the same seed. For RED, use the test files from
+the repair with `packages/db/src/proxy.ts` from `ca28f34e0`. The counts
+below separate the experiments as the history choices grew.
+
+```sh
+pnpm gap-report --package packages/db --source src/proxy.ts --contexts 2 --seed 2491 --config vitest.proxy-slice.config.ts --sample 1
+```
+
+- On the parent, `6990f6bfebe5` failed 49 detachment checks and ten
+  iteration checks. A push, splice, Map insertion or Set insertion could
+  change the stored member even on abort. A mixed wrapper lost edits to
+  its label. A failed copy let the next read expose a sibling. A rejected
+  fixed definition still installed a field. Reading a getter could create
+  a patch. A write through a view lost its shared backing buffer. Defining
+  or deleting a field on a Map or Set member returned a plain record.
+- Reading a shared binary graph at depths 4, 8, 12 and 16 caused 16,
+  256, 4,096 and 65,536 reads of the leaf during patch extraction.
+  The work check counts reads for depths 5 through 10. Each level adds
+  one node and two references to the previous node.
+- On the first repair, `112694558aa4` failed 14 checks. Inserting a raw
+  stored member in a shared wrapper after the first access bypassed
+  isolation through a field read or its descriptor. Copying getters
+  also failed with hidden keys, symbols and nested objects.
+- A separate attempt to use a second copy as the reference reported a
+  self link after a nested edit and revert. Another attempt read a
+  nested getter twice if the root also had a getter. The combined case
+  failed four checks in `098f3e45842a`.
+- After the first read, the caller could insert a stored value in a
+  shared Map or Set. Reading it through the draft leaked the original.
+  Both constructions and the generated checks failed in each campaign
+  on the prior repair (six failures in `79bc8e1e4186`).
+
+### Reach
+
+Seed 2491 reached all 127 constructions on five inputs each in both
+campaigns. The three extended properties each ran 100 generated histories
+per campaign. Their generated counts were the same in both campaigns.
+The return and abort choices are independent of the operation.
+
+| Observation | Generated histories per campaign |
+| --- | ---: |
+| First access, failed copy / fixed stored / fixed fresh / fixed handle | 7 / 4 / 2 / 3 |
+| Late stored member, plain / mixed / descriptor / Map / Set | 4 / 6 / 5 / 6 / 6 |
+| Getter, read / write / nested read / nested edit / combined | 5 / 1 / 3 / 8 / 1 |
+| Getter, hidden key / symbol sibling / symbol read | 1 / 4 / 5 |
+| Shared graph | 4 |
+| Buffer, read / write / revert / DataView | 7 / 5 / 6 / 7 |
+| Reused member, push / splice / unshift / Map / Set / caller label | 2 / 5 / 6 / 5 / 6 / 1 |
+| Reused member, return / abort | 41 / 59 |
+| Native root, Map / Set | 41 / 59 |
+| Native member, define / delete / increment | 16 / 14 / 14 |
+
+### GREEN and mutation check
+
+Without `--sample 1`, report `b651e6d04339` passed all 1,083 checks in
+the six owners on proxy blob `e39786d869a01ec170d5a4bb48e6c214d52fe3c1`.
+The nine ordinary test files passed 277 tests. Changed-file lint and the
+DB test TypeScript project passed. All 1,976 registered properties have a
+replay owner, including the 12 covered here.
+
+The checks killed 514 of 546 mutants. The 296 in the changed functions
+all failed. Removing the guard inside the iterator's `track` callback
+(M42) failed `lateSet`. Removing it from Map lookup (M361) failed
+`lateMap`. The fixed property, ordinary read and descriptor histories
+also detected removal of their respective guards. The shared graph probe
+read the leaf once at report at each of the four depths.
+
+All 196 matching kills from the base and 293 from the prior full review
+run still failed by stable key. There were 17 survivors, eight crashes
+and seven unreached mutants elsewhere. Eight of those 32 gaps belong to
+the unchanged dispatch and callback handling in the enclosing iterator
+helper. The changed nested `track` callback had three kills in three
+attempts. Crashes do not count as kills.
+
+A control changed each builder in the three extended properties to
+miss a requested state. It swapped return and abort, Map and Set, or
+the selected first access. In `654ad7af2bc3`, all 180 constructed units
+failed across the two campaigns. Four calibrations also depended on the
+changed builders. This control supplies no mutation score.
+
+The checks cover synchronous draft reads, writes and patch extraction.
+They do not cover writes through Map keys, private class state, concurrent
+shared memory or edits made outside the proxy that the draft cannot
+observe. The new histories do not follow each patch through settlement.
+
+### Size after the repairs
+
+Against `f92b7828d`, `pnpm size:compare --packages db --files` measured
+276 fewer minified bytes. Production lost 175 lines. Tests and configuration
+gained 1,734 lines. The full package gained two gzip bytes and lost five
+Brotli bytes. The typical app gained 28 gzip bytes and 53 Brotli bytes
+across both chunks.
+
+One set of traps now serves the whole graph. Array methods use the
+draft's native property traps. This removes a second path for mutating
+arrays. Checks for failed copies, unsafe reads and shared bytes still add
+compressed code. Dropping the guard lets a late insertion reach the stored
+object. A second full copy as the baseline lost the cycle revert check.
+
+### Timings after the repairs
+
+The same eight-run benchmark used the base build and the repaired proxy
+above in order AB, BA, BA, AB. Each pair compared all 84 cases. All four
+regression checks passed. All 24 optimistic document comparisons improved.
+
+| Median write times, geometric mean | Cases | Base (µs) | PR (µs) | Change by pair |
+| --- | ---: | ---: | ---: | --- |
+| Optimistic documents | 6 | 108.66 | 72.42 | −33.2%, −33.1%, −32.7%, −34.3% |
+| Synced documents | 6 | 26.73 | 26.52 | +3.6%, −4.4%, −3.3%, +1.3% |
+| Other writes | 72 | 35.53 | 35.64 | +3.2%, −2.2%, +0.2%, +0.1% |
+
+Four cases took longer in all four pairs. The ranges give the smallest
+and largest increases over the base.
+
+| Operation | Rows | Index | Mode | Mean increase | Range |
+| --- | ---: | --- | --- | ---: | ---: |
+| Visible comment insert, list with count | 100 | None | Optimistic | 4.8% | 0.5–13.2% |
+| Visible issue delete, newest 50 | 1,000 | Manual | Synced | 2.4% | 0.6–6.3% |
+| Visible issue delete, newest 50 | 10,000 | None | Optimistic | 5.7% | 1.4–14.8% |
+| Selected comment insert, detail | 10,000 | None | Optimistic | 4.2% | 1.5–9.3% |
+
+These cases use insert or delete. The benchmark calls the draft updater
+on a different path. All four cases changed direction in the earlier
+eight-run comparison. With 72 independent cases and equal odds of a
+slowdown on each run, 4.5 cases would be slower four times by chance.
+The runs share a machine and workload, so that calculation is only a
+rough check. These data do not rule out small regressions.

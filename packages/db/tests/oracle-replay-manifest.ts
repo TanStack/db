@@ -2030,7 +2030,12 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/proxy-detachment-contract-oracle.test.ts`,
     `proxy`,
-    `ordinary-field-copies json-data-keys`,
+    `ordinary-field-copies json-data-keys first-read reused-member reused-block scalar-after-read replacement-work replacement-detachment`,
+  ],
+  [
+    `db/tests/proxy-iteration-contract-oracle.test.ts`,
+    `proxy`,
+    `native-membership replacement-iteration`,
   ],
   [
     `db-ivm/tests/operators/topKWithFractionalIndex-oracle.test.ts`,
@@ -2062,7 +2067,12 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/proxy-revert-oracle.property.test.ts`,
     `proxy`,
-    `revert-history revert-signed-zero revert-nested-round-trips revert-class-writes revert-partial-reverts revert-native-histories`,
+    `revert-history revert-signed-zero revert-nested-round-trips revert-class-writes revert-partial-reverts revert-native-histories replacement-revert root-edits`,
+  ],
+  [
+    `db/tests/proxy-native-methods-oracle.property.test.ts`,
+    `proxy`,
+    `typed-root replacement-native`,
   ],
   [
     `db/tests/proxy-native-methods-oracle.property.test.ts`,
