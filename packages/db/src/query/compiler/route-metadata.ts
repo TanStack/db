@@ -14,17 +14,17 @@ export type RowMetadata = Partial<
 >
 
 export const INCLUDES_ROUTING = Symbol(`includesRouting`)
-const INTERNAL_ROUTE_KEYS = new Set<PropertyKey>([
+const INTERNAL_ROUTE_KEYS: ReadonlyArray<PropertyKey> = [
   ROUTE_METADATA,
   INCLUDES_PUBLIC_KEY,
   SOURCE_METADATA,
   ROW_METADATA,
   SOURCE_ROUTING,
-])
-const INTERNAL_CALLBACK_KEYS = new Set<PropertyKey>([
+]
+const INTERNAL_CALLBACK_KEYS: ReadonlyArray<PropertyKey> = [
   ...INTERNAL_ROUTE_KEYS,
   INCLUDES_ROUTING,
-])
+]
 
 type RoutedResult = {
   [ROUTED_SCALAR_VALUE]: unknown
@@ -59,20 +59,17 @@ export function attachRouteMetadata<T extends object>(
   correlationKey: unknown,
   parentContext: unknown,
 ): T {
-  return Object.assign(value, {
-    [ROUTE_METADATA]: { correlationKey, parentContext } satisfies RouteMetadata,
-  })
+  ;(value as Record<PropertyKey, unknown>)[ROUTE_METADATA] = {
+    correlationKey,
+    parentContext,
+  } satisfies RouteMetadata
+  return value
 }
 
 export function getRouteMetadata(value: unknown): RouteMetadata | undefined {
-  if (
-    value == null ||
-    typeof value !== `object` ||
-    !(ROUTE_METADATA in value)
-  ) {
-    return undefined
-  }
-  return (value as { [ROUTE_METADATA]: RouteMetadata })[ROUTE_METADATA]
+  return value != null && typeof value === `object`
+    ? (value as { [ROUTE_METADATA]?: RouteMetadata })[ROUTE_METADATA]
+    : undefined
 }
 
 export function getNamespacedRouteMetadata(
@@ -139,27 +136,26 @@ export function wrapInputRow(
   if (!hasInternalState) return { [alias]: row } as NamespacedRow
   const scalar = getRoutedScalarMetadata(row)
   const route = scalar ?? getRouteMetadata(row)
-  const namespaced = {
-    ...getParentContextValue(route?.parentContext),
-    [alias]: scalar ? scalar.value : stripInternalCallbackMetadata(row),
-  } as NamespacedRow
-  if (route)
-    attachRouteMetadata(namespaced, route.correlationKey, route.parentContext)
-  if (route)
-    Object.assign(namespaced, {
-      [INCLUDES_PUBLIC_KEY]:
-        scalar?.publicKey ??
-        (row as Record<PropertyKey, unknown>)[INCLUDES_PUBLIC_KEY],
-    })
+  const namespaced: Record<PropertyKey, unknown> = route
+    ? {
+        ...getParentContextValue(route.parentContext),
+        [alias]: scalar ? scalar.value : stripInternalCallbackMetadata(row),
+        [ROUTE_METADATA]: {
+          correlationKey: route.correlationKey,
+          parentContext: route.parentContext,
+        },
+        [INCLUDES_PUBLIC_KEY]:
+          scalar?.publicKey ??
+          (row as Record<PropertyKey, unknown>)[INCLUDES_PUBLIC_KEY],
+      }
+    : { [alias]: stripInternalCallbackMetadata(row) }
   if (metadata !== undefined)
-    Object.assign(namespaced, { [SOURCE_METADATA]: { [alias]: metadata } })
+    namespaced[SOURCE_METADATA] = { [alias]: metadata }
   if (row !== null && typeof row === `object` && INCLUDES_ROUTING in row)
-    Object.assign(namespaced, {
-      [SOURCE_ROUTING]: {
-        [alias]: (row as Record<PropertyKey, unknown>)[INCLUDES_ROUTING],
-      },
-    })
-  return namespaced
+    namespaced[SOURCE_ROUTING] = {
+      [alias]: (row as Record<PropertyKey, unknown>)[INCLUDES_ROUTING],
+    }
+  return namespaced as NamespacedRow
 }
 
 /** Attribution and include routing belong to the namespace, never source data. */
@@ -220,11 +216,11 @@ export function stripInternalCallbackMetadata(value: unknown): unknown {
 
 function stripInternalMetadata(
   value: unknown,
-  keys: ReadonlySet<PropertyKey>,
+  keys: ReadonlyArray<PropertyKey>,
 ): unknown {
   if (!isPublicContainer(value)) return value
   for (const key of keys)
-    if (Object.hasOwn(value, key)) {
+    if (key in value && Object.hasOwn(value, key)) {
       const properties: Record<PropertyKey, PropertyDescriptor> =
         Object.getOwnPropertyDescriptors(value)
       for (const omitted of keys) delete properties[omitted]

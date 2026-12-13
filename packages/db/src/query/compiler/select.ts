@@ -20,7 +20,7 @@ import type {
 type SelectOp = (
   row: NamespacedRow,
   result: Record<string, unknown>,
-  owned: WeakSet<object>,
+  owned?: WeakSet<object>,
 ) => void
 
 /**
@@ -45,8 +45,12 @@ function assertSafeAliasSegments(segments: ReadonlyArray<string>): void {
 // fields avoids invoking inherited setters for ordinary source property names.
 function mergeSourceFields(target: object, source: object): void {
   for (const key of Reflect.ownKeys(source)) {
-    if (!Object.prototype.propertyIsEnumerable.call(source, key)) continue
-    defineSelectField(target, key, unwrapVal(Reflect.get(source, key)))
+    if (Object.prototype.propertyIsEnumerable.call(source, key))
+      defineSelectField(
+        target,
+        key,
+        unwrapVal((source as Record<PropertyKey, unknown>)[key]),
+      )
   }
 }
 
@@ -87,15 +91,16 @@ function defineSelectField(
   key: PropertyKey,
   value: unknown,
 ): void {
-  // Owned fields are normalized data. Preserve intrinsic array-length attributes
-  // when replacing its value; only newly created fields need ordinary defaults.
-  Object.defineProperty(
-    target,
-    key,
-    Object.hasOwn(target, key)
-      ? { value }
-      : { value, enumerable: true, configurable: true, writable: true },
-  )
+  if (key !== `__proto__`) {
+    ;(target as Record<PropertyKey, unknown>)[key] = value
+    return
+  }
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  })
 }
 
 // Destination paths are fixed by compilation. Only a merge evaluates its
@@ -107,7 +112,7 @@ function mergeOp(
   return (row, result, owned) => {
     const value = source(row)
     if (value && typeof value === `object`)
-      mergeSourceFields(ownedDestination(result, path, owned), value)
+      mergeSourceFields(ownedDestination(result, path, owned!), value)
   }
 }
 
@@ -115,11 +120,15 @@ function destinationOp(
   path: Array<string>,
   compiled?: (row: NamespacedRow) => unknown,
 ): SelectOp {
+  const leafKey = path[path.length - 1]!
+  const parentPath = path.length > 1 ? path.slice(0, -1) : undefined
   return (row, result, owned) => {
-    const target = ownedDestination(result, path.slice(0, -1), owned)
+    const target = parentPath
+      ? ownedDestination(result, parentPath, owned!)
+      : result
     const value = compiled ? unwrapVal(compiled(row)) : {}
-    if (!compiled) owned.add(value)
-    defineSelectField(target, path[path.length - 1]!, value)
+    if (!compiled) owned!.add(value)
+    defineSelectField(target, leafKey, value)
   }
 }
 
@@ -132,17 +141,9 @@ export function processSelect(
   select: Select,
   _allInputs: Record<string, KeyedStream>,
 ): NamespacedAndKeyedStream {
-  if (!isNestedSelectObject(select)) {
-    const compiled = compileSelectValue(select as SelectValueExpression)
-    return pipeline.pipe(
-      map(([key, namespacedRow]) => [
-        key,
-        { ...namespacedRow, $selected: compiled(namespacedRow) },
-      ]),
-    ) as NamespacedAndKeyedStream
-  }
-
-  const compiled = compileSelectObject(select as Record<string, any>)
+  const compiled = isNestedSelectObject(select)
+    ? compileSelectObject(select as Record<string, any>)
+    : compileSelectValue(select as SelectValueExpression)
   return pipeline.pipe(
     map(([key, namespacedRow]): [unknown, NamespacedRow] => {
       // Object selections evaluate before copying the namespace.
@@ -156,11 +157,11 @@ function compileSelectObject(
   obj: Record<string, any>,
 ): (row: NamespacedRow) => any {
   const ops: Array<SelectOp> = []
-  addFromObject([], obj, ops)
+  const needsOwned = addFromObject([], obj, ops)
 
   return (row) => {
     const selectResults: Record<string, unknown> = {}
-    const owned = new WeakSet<object>([selectResults])
+    const owned = needsOwned ? new WeakSet<object>([selectResults]) : undefined
     for (const op of ops) op(row, selectResults, owned)
     return selectResults
   }
@@ -178,7 +179,8 @@ function compileSelectValue(
   }
 
   if (value instanceof ValClass) {
-    return () => value.value
+    const val = value.value
+    return () => val
   }
 
   if (value.type === `includesSubquery`) {
@@ -241,64 +243,51 @@ function addFromObject(
   prefixPath: Array<string>,
   obj: any,
   ops: Array<SelectOp>,
-) {
+): boolean {
+  let needsOwned = false
   // Each destination segment is validated once, before private operations
   // capture its path. A spread uses only the already-validated parent path.
   for (const [key, value] of Object.entries(obj)) {
-    if (!key.startsWith(`__SPREAD_SENTINEL__`)) {
-      assertSafeAliasSegments(key.split(`.`))
-    }
     if (key.startsWith(`__SPREAD_SENTINEL__`)) {
-      const rest = key.slice(`__SPREAD_SENTINEL__`.length)
+      needsOwned = true
+      const rest = key.slice(19)
       const splitIndex = rest.lastIndexOf(`__`)
       const pathStr = splitIndex >= 0 ? rest.slice(0, splitIndex) : rest
       const isRefExpr =
-        value &&
-        typeof value === `object` &&
-        `type` in (value as any) &&
-        (value as any).type === `ref`
-      if (pathStr.includes(`.`) || isRefExpr) {
-        // Merge into the current destination (prefixPath) from the referenced source path
-        const targetPath = [...prefixPath]
-        const path = pathStr.split(`.`)
-        const expr = isRefExpr
-          ? (value as BasicExpression)
-          : (new PropRef(path, path[0]) as BasicExpression)
-        const compiled = compileExpression(expr)
-        ops.push(mergeOp(targetPath, compiled))
-      } else {
-        // Table-level: pathStr is the alias; merge from namespaced row at the current prefix
-        const tableAlias = pathStr
-        const targetPath = [...prefixPath]
-        ops.push(mergeOp(targetPath, (row) => row[tableAlias]))
-      }
+        value && typeof value === `object` && (value as any).type === `ref`
+      const targetPath = [...prefixPath]
+      ops.push(
+        mergeOp(
+          targetPath,
+          pathStr.includes(`.`) || isRefExpr
+            ? compileExpression(
+                isRefExpr
+                  ? (value as BasicExpression)
+                  : (new PropRef(
+                      pathStr.split(`.`),
+                      pathStr.split(`.`)[0],
+                    ) as BasicExpression),
+              )
+            : (row) => row[pathStr],
+        ),
+      )
       continue
     }
 
-    const expression = value as any
-    let compiled: (row: NamespacedRow) => unknown
-    if (isConditionalSelectValue(expression)) {
-      compiled = compileConditionalSelect(expression)
-    } else if (expression && expression.type === `includesSubquery`) {
-      // The output layer supplies the child Collection.
-      compiled = () => null
-    } else if (isNestedSelectObject(expression)) {
+    const segments = key.split(`.`)
+    assertSafeAliasSegments(segments)
+    const targetPath = [...prefixPath, ...segments]
+    if (isNestedSelectObject(value)) {
       // An authored object replaces any value supplied by an earlier spread.
-      const targetPath = [...prefixPath, ...key.split(`.`)]
+      needsOwned = true
       ops.push(destinationOp(targetPath))
-      addFromObject(targetPath, expression, ops)
+      addFromObject(targetPath, value, ops)
       continue
-    } else if (expression === undefined || !isExpressionLike(expression)) {
-      compiled = () => expression
-    } else if (expression instanceof ValClass) {
-      // Capture the literal at compilation, as the field path requires.
-      const val = expression.value
-      compiled = () => val
-    } else {
-      compiled = compileExpression(expression as BasicExpression)
     }
-    ops.push(destinationOp([...prefixPath, ...key.split(`.`)], compiled))
+    if (targetPath.length > 1) needsOwned = true
+    ops.push(destinationOp(targetPath, compileSelectValue(value as any)))
   }
+  return needsOwned
 }
 
 function isConditionalSelectValue(value: unknown): value is ConditionalSelect {

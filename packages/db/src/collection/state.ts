@@ -329,6 +329,7 @@ export class CollectionStateManager<
     keys: Iterable<TKey>,
   ): Map<TKey, VirtualOrigin> {
     const rowOrigins = new Map<TKey, VirtualOrigin>()
+    if (this.rowOrigins.size === 0) return rowOrigins
 
     for (const key of keys) {
       const origin = this.rowOrigins.get(key)
@@ -1236,10 +1237,12 @@ export class CollectionStateManager<
       if (currentVisibleState.size === 0) {
         // No pre-captured state, capture it now for pure sync operations
         currentVisibleState = new Map<TKey, TOutput | undefined>()
-        for (const key of changedKeys) {
-          const currentValue = this.get(key)
-          if (currentValue !== undefined) {
-            currentVisibleState.set(key, currentValue)
+        if (this.size > 0) {
+          for (const key of changedKeys) {
+            const currentValue = this.get(key)
+            if (currentValue !== undefined) {
+              currentVisibleState.set(key, currentValue)
+            }
           }
         }
       }
@@ -1331,7 +1334,8 @@ export class CollectionStateManager<
 
           // A sync source may reuse a live-reading row object, making an
           // enriched snapshot cached for an earlier publication stale.
-          this.virtualPropsCache.delete(key)
+          if (this.virtualPropsCache.size > 0)
+            this.virtualPropsCache.delete(key)
 
           if (operation.type === `delete`) {
             this.syncedData.delete(key, deferOrder)
@@ -1351,7 +1355,8 @@ export class CollectionStateManager<
           // deferred transaction on the key still holds its settled row.
           this.pendingLocalChanges.delete(key)
           this.pendingLocalOrigins.delete(key)
-          if (!this.isDeferredSyncKey(key)) this.heldOptimisticRows.delete(key)
+          if (this.heldOptimisticRows.size > 0 && !this.isDeferredSyncKey(key))
+            this.heldOptimisticRows.delete(key)
           if (!transaction.preserveHydrationSeedKeys?.has(key)) {
             this.hydrationSeedKeys.delete(key)
             this.hydratedKeys.delete(key)
