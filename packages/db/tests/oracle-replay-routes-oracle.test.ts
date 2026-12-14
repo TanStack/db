@@ -201,7 +201,8 @@ const resultShapeDrivers = [
   `angular`,
   `svelte`,
 ]
-const bindingDrivers = [`react`, `preact`, `vue`, `solid`, `angular`, `svelte`]
+// The six hooks that register the binding retention and pooling families.
+const hookDrivers = [`react`, `preact`, `vue`, `solid`, `angular`, `svelte`]
 const keyedDrivers = [
   `react`,
   `react-dependency-list`,
@@ -296,7 +297,7 @@ const familyRows: ReadonlyArray<FamilyRow> = [
   },
   {
     family: `binding-retention`,
-    drivers: bindingDrivers,
+    drivers: hookDrivers,
     laws: [
       `retention-policy`,
       `release`,
@@ -308,10 +309,24 @@ const familyRows: ReadonlyArray<FamilyRow> = [
     needle: () => `framework.\${id}.binding-retention.`,
     product: true,
   },
+  {
+    family: `pooling`,
+    drivers: hookDrivers,
+    laws: [
+      `pool-sharing`,
+      `pooled-rows`,
+      `group-switch`,
+      `pool-option-boundary`,
+    ],
+    module: `pooling-oracle`,
+    registration: `registerPoolingOracle(`,
+    needle: () => `framework.\${id}.pooling.`,
+    product: true,
+  },
 ]
 
 // Every originating-driver product: the driver and family pairs that the
-// removed it.each enumerated, with binding-retention expanded to its laws.
+// removed it.each enumerated, with each family that has laws expanded to them.
 const frameworkProducts: ReadonlyArray<string> = familyRows
   .filter((row) => row.product)
   .flatMap((row) =>
@@ -329,14 +344,18 @@ function frameworkRoute(property: string): {
 } {
   const [, driver = ``, ...rest] = property.split(`.`)
   const tail = rest.join(`.`)
-  const law = tail.startsWith(`binding-retention.`)
-    ? tail.slice(`binding-retention.`.length)
-    : undefined
-  return {
-    driver,
-    family: law === undefined ? tail : `binding-retention`,
-    law,
-  }
+  // A family with laws (binding retention, pooling) puts the law after its
+  // name; any other family is the whole tail.
+  const lawFamily = familyRows.find(
+    (row) => row.laws !== undefined && tail.startsWith(`${row.family}.`),
+  )
+  return lawFamily === undefined
+    ? { driver, family: tail, law: undefined }
+    : {
+        driver,
+        family: lawFamily.family,
+        law: tail.slice(lawFamily.family.length + 1),
+      }
 }
 
 // A driver module that the owner directory names: the owner file registers
@@ -542,7 +561,7 @@ const routeRules: ReadonlyArray<Rule> = [
     select: (property) => property.startsWith(`framework.`),
     expect: (history) => {
       const route = frameworkRoute(history.property)
-      // A binding-retention property names one of the row's laws; any other
+      // A property of a family with laws names one of the row's laws; any other
       // family takes no law suffix.
       const row = familyRows.find(
         (candidate) =>
@@ -559,9 +578,6 @@ const routeRules: ReadonlyArray<Rule> = [
           driverText(lawDriverName, includes(name)),
         ),
         ownerText(lawRegistration, includes(row.registration)),
-        ...(row.family === `binding-retention`
-          ? [driverText(lawRegistration, includes(row.registration))]
-          : []),
         sourceText(lawFamilySource, includes(row.needle(route.family))),
       ]
       return {

@@ -148,7 +148,7 @@ function mountControllable<P>(
   const published = createPublicationLog()
   const { getResult, dispose } = inRoot(() => {
     const query =
-      opts?.pool !== undefined || opts?.gcTime !== undefined
+      opts !== undefined && Object.keys(opts).length > 0
         ? // Reading param() in the config accessor makes Solid recompute on change.
           useLiveQuery(() => {
             const value = param()
