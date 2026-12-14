@@ -8,8 +8,12 @@ import {
   supportsOrderedRange,
 } from '../indexes/index-runtime.js'
 import { getPropRefPropertyPath } from '../query/ir.js'
-import { equalityPrefilter, readPath } from '../query/equality-conjunct.js'
-import { makeComparator } from '../utils/comparison.js'
+import { equalityConjunct, readPath } from '../query/equality-conjunct.js'
+import {
+  areSameValueZeroEqual,
+  makeComparator,
+  normalizeValue,
+} from '../utils/comparison.js'
 import { buildCompareOptions } from '../query/compiler/order-by'
 import { codedMessage, codedWarning, devBuild } from '../error-message.js'
 import type {
@@ -45,8 +49,18 @@ export function compileStoredRowPrefilter(
       ? expression.args
       : [expression]
   for (const conjunct of conjuncts) {
-    const prefilter = equalityPrefilter(conjunct, getPropRefPropertyPath)
-    if (prefilter) return prefilter
+    const eq = equalityConjunct(conjunct, getPropRefPropertyPath)
+    if (eq) {
+      const { path, value, direct } = eq
+      return (row) => {
+        const field = readPath(row as Record<string, unknown>, path)
+        // Unchanged primitive literals cannot collide with encoded keys.
+        // NaN, reserved strings and object values need normalized equality.
+        return direct && typeof field !== `object`
+          ? field === value
+          : areSameValueZeroEqual(normalizeValue(field), value)
+      }
+    }
   }
   return undefined
 }

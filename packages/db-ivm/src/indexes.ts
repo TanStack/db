@@ -34,8 +34,6 @@ import type { Hash } from './hashing/index.js'
 
 const VALUE_MAP_HASH_THRESHOLD = 2
 
-// We use a symbol to represent the absence of a prefix, unprefixed values a stored
-// against this key.
 // The key of the unprefixed bucket. `getPrefix` yields a prefix only for a
 // string, number, or bigint first element, so `undefined` never collides
 // with a real prefix.
@@ -50,6 +48,11 @@ type IndexMap<TKey, TValue, TPrefix> = Map<
   TKey,
   SingleValue<TValue> | PrefixMap<TValue, TPrefix> | ValueMap<TValue>
 >
+
+/** The key identity of a Map: SameValueZero, so NaN equals NaN. */
+export function sameKey(left: unknown, right: unknown): boolean {
+  return left === right || (left !== left && right !== right)
+}
 
 // Add `entry` to the equal value that `map` holds alone under `key`.
 function mergeSingleValue<K, V>(
@@ -341,9 +344,7 @@ export class Index<TKey, TValue, TPrefix = any> {
       // value; otherwise the key moves to a ValueMap or a PrefixMap.
       const prefix = getPrefix<TValue, TPrefix>(value)
       const currentPrefix = getPrefix<TValue, TPrefix>(mapOrSingleValue[0])
-      // Prefixes are Map keys, so they compare as a Map does: NaN equals NaN.
-      const samePrefix =
-        currentPrefix === prefix || Object.is(currentPrefix, prefix)
+      const samePrefix = sameKey(currentPrefix, prefix)
       if (
         samePrefix &&
         ((this.#prefixIdentity && prefix !== undefined) ||
@@ -384,37 +385,37 @@ export class Index<TKey, TValue, TPrefix = any> {
     }
   }
 
-  /**
-   * This method joins two indexes.
-   * @param other - The index to join with the current index.
-   * @returns A multiset of the joined values.
-   */
+  /** Append the pairs to one output shared by all terms of a join. */
+  join<V>(other: Index<TKey, V>): MultiSet<[TKey, [TValue, V]]>
+  join<V>(
+    other: Index<TKey, V>,
+    output: MultiSet<[TKey, [TValue | null, V | null]]>,
+  ): MultiSet<[TKey, [TValue | null, V | null]]>
   join<TValue2>(
     other: Index<TKey, TValue2>,
-  ): MultiSet<[TKey, [TValue, TValue2]]> {
-    const result: Array<[[TKey, [TValue, TValue2]], number]> = []
-    // We want to iterate over the smaller of the two indexes to reduce the
-    // number of operations we need to do.
+    output = new MultiSet<[TKey, [TValue | null, TValue2 | null]]>(),
+  ) {
+    if (!this.size || !other.size) return output
+    const result = output.getInner()
+    // Probe from the smaller side, preserving the original pair order.
     const swap = this.size > other.size
     const outer: Index<TKey, unknown> = swap ? other : this
     const inner: Index<TKey, unknown> = swap ? this : other
-    const innerMap = inner.#inner
     const addPair = (
       key: TKey,
       outerEntry: SingleValue<unknown>,
       innerEntry: SingleValue<unknown>,
-    ) =>
+    ) => {
+      const pair = swap
+        ? [innerEntry[0], outerEntry[0]]
+        : [outerEntry[0], innerEntry[0]]
       result.push([
-        [
-          key,
-          (swap
-            ? [innerEntry[0], outerEntry[0]]
-            : [outerEntry[0], innerEntry[0]]) as [TValue, TValue2],
-        ],
+        [key, pair as [TValue, TValue2]],
         outerEntry[1] * innerEntry[1],
       ])
+    }
     for (const [key, outerEntry] of outer.#inner) {
-      const innerEntry = innerMap.get(key)
+      const innerEntry = inner.#inner.get(key)
       if (innerEntry === undefined) continue
       if (isSingleValue(outerEntry) && isSingleValue(innerEntry)) {
         addPair(key, outerEntry, innerEntry)
@@ -428,28 +429,17 @@ export class Index<TKey, TValue, TPrefix = any> {
       }
     }
 
-    return new MultiSet(result)
+    return output
   }
 }
 
-/**
- * This function extracts the prefix from a value.
- * @param value - The value to extract the prefix from.
- * @returns The prefix and the suffix.
- */
+/** Only string, number and bigint prefixes get their own bucket. */
 function getPrefix<TValue, TPrefix>(value: TValue): TPrefix | NO_PREFIX {
-  // If the value is an array and the first element is a string or number, then the
-  // first element is the prefix. This is used to distinguish between values without
-  // the need for hashing unless there are multiple values for the same prefix.
-  if (
-    Array.isArray(value) &&
-    (typeof value[0] === `string` ||
-      typeof value[0] === `number` ||
-      typeof value[0] === `bigint`)
-  ) {
-    return value[0] as TPrefix
-  }
-  return undefined
+  const prefix: unknown = Array.isArray(value) ? value[0] : undefined
+  const type = typeof prefix
+  return type === `string` || type === `number` || type === `bigint`
+    ? (prefix as TPrefix)
+    : undefined
 }
 
 /**

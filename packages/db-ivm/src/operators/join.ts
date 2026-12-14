@@ -92,39 +92,23 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
     // Early-out if nothing changed
     if (deltaA.size === 0 && deltaB.size === 0) return
 
-    const results = new MultiSet<any>()
+    const results = new MultiSet<[K, [V1 | null, V2 | null]]>()
     const indexA = this.#indexA
     const indexB = this.#indexB
 
-    // Emit inner results (all modes except anti)
-    if (this.#mode !== `anti`) {
-      // Emit the three standard delta terms: ΔA⋈B_old, A_old⋈ΔB, ΔA⋈ΔB
-      if (deltaA.size > 0 && indexB.size > 0)
-        results.extend(deltaA.join(indexB))
-      if (deltaB.size > 0 && indexA.size > 0)
-        results.extend(indexA.join(deltaB))
-      if (deltaA.size > 0 && deltaB.size > 0)
-        results.extend(deltaA.join(deltaB))
+    // All three terms and both outer sides see the pre-append indexes.
+    const mode = this.#mode
+    if (mode !== `anti`) {
+      deltaA.join(indexB, results)
+      indexA.join(deltaB, results)
+      deltaA.join(deltaB, results)
     }
-
-    // Emit left outer/anti results
-    if (
-      this.#mode === `left` ||
-      this.#mode === `full` ||
-      this.#mode === `anti`
-    ) {
+    if (mode === `left` || mode === `full` || mode === `anti`)
       emitOuterResults(deltaA, indexA, deltaB, indexB, results, true)
-    }
-
-    // Emit right outer results
-    if (this.#mode === `right` || this.#mode === `full`) {
+    if (mode === `right` || mode === `full`)
       emitOuterResults(deltaB, indexB, deltaA, indexA, results, false)
-    }
 
-    // Update state and send results
-    // IMPORTANT: All emissions use pre-append snapshots of indexA/indexB.
-    // Now append ALL deltas to indices - this happens unconditionally for every key,
-    // regardless of whether presence flipped. Consolidated multiplicity tracking is automatic.
+    // An empty side can keep the delta itself.
     if (indexA.size === 0) this.#indexA = deltaA
     else indexA.append(deltaA)
     if (indexB.size === 0) this.#indexB = deltaB
