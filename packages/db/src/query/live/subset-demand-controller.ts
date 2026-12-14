@@ -23,7 +23,7 @@ type DemandSegment = {
 
 type DemandState = {
   keys: Map<string, unknown>
-  rawKeys?: Set<unknown>
+  rawKeys?: ReadonlySet<unknown>
   segments: Array<DemandSegment>
 }
 
@@ -67,10 +67,15 @@ export class SubsetDemandController {
       for (const key of state.keys.keys()) this.onKeyOutcome?.(planId, key)
   }
 
+  /**
+   * Aligns lazy demand with `keys`. Callers must pass a fresh `ReadonlySet`
+   * whenever membership changes; reusing an identical reference short-circuits
+   * canonicalization while no segment is failed.
+   */
   setDemand(
     subscription: CollectionSubscription,
     plan: LazyDemandPlan,
-    keys: Set<unknown>,
+    keys: ReadonlySet<unknown>,
   ): DemandUpdate {
     const previous = this.states.get(plan.id)
     if (

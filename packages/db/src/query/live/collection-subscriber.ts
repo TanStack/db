@@ -240,7 +240,7 @@ export class CollectionSubscriber<
   setDemand(
     subscription: CollectionSubscription,
     plan: LazyDemandPlan,
-    keys: Set<unknown>,
+    keys: ReadonlySet<unknown>,
   ): void {
     const demand = (this.demand ??= new plan.SubsetDemandController(
       (planId, key, error) => {

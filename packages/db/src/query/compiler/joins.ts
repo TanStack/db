@@ -80,7 +80,7 @@ export type LazyDemandPlan = {
 /** Callbacks for managing lazy-loaded collections in optimized joins */
 export type LazyCollectionCallbacks = {
   plans?: Array<LazyDemandPlan>
-  setDemand?: (plan: LazyDemandPlan, keys: Set<unknown>) => void
+  setDemand?: (plan: LazyDemandPlan, keys: ReadonlySet<unknown>) => void
 }
 
 type JoinInputValue = [

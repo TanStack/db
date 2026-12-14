@@ -83,8 +83,9 @@ export class BTree<K = any, V = any> {
   }
 
   /**
-   * Adds or overwrites a key-value pair in the B+ tree. Overwriting also
-   * replaces the stored key.
+   * Adds or, when `overwrite` is true, overwrites a key-value pair in the B+
+   * tree. Overwriting also replaces the stored key. When `overwrite` is false
+   * and an equal key already exists, the tree is left unchanged.
    * @returns true if a new key-value pair was added.
    * @description Computational complexity: O(log size)
    */

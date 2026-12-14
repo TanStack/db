@@ -286,6 +286,7 @@ describe(`ascComparator property-based tests`, () => {
         const ab = ascComparator(a, b, lexicalOpts)
         const ba = ascComparator(b, a, lexicalOpts)
         expect(checkAntisymmetry(ab, ba)).toBe(true)
+        expect(Math.sign(ab)).toBe(a < b ? -1 : a > b ? 1 : 0)
       },
     )
   })

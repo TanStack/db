@@ -42,10 +42,11 @@ type PendingSyncedKeyState<T extends object> = {
   value: T | undefined
 }
 
-const ABSENT_SYNCED_KEY_STATE: PendingSyncedKeyState<any> = {
-  exists: false,
-  value: undefined,
-}
+const ABSENT_SYNCED_KEY_STATE: Readonly<PendingSyncedKeyState<never>> =
+  Object.freeze({
+    exists: false,
+    value: undefined,
+  })
 
 type PendingSyncedProjection<T extends object, TKey extends string | number> = {
   states: Map<TKey, PendingSyncedKeyState<T>>
@@ -865,9 +866,7 @@ export class CollectionStateManager<
     const value = this.syncedData.get(key)
     return value !== undefined
       ? { exists: true, value }
-      : this.syncedData.has(key)
-        ? { exists: true, value }
-        : ABSENT_SYNCED_KEY_STATE
+      : ABSENT_SYNCED_KEY_STATE
   }
 
   /**

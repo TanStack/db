@@ -13,7 +13,7 @@ export type Payload = { v: number }
 export type Stored = Readonly<{ reference: Payload; v: number }>
 export type ReferenceModel = Map<number, Stored>
 export type Action =
-  | { type: `put`; key: number; v: number }
+  | { type: `put`; key: number; v: number; overwrite?: boolean }
   | { type: `delete` | `read` | `clear`; key: number }
 export type ActionResult = boolean | undefined
 
@@ -22,6 +22,7 @@ export const arbitraryAction: fc.Arbitrary<Action> = fc.oneof(
     type: fc.constant(`put` as const),
     key: fc.integer({ min: 0, max: 199 }),
     v: fc.integer(),
+    overwrite: fc.boolean(),
   }),
   fc.record({
     type: fc.constantFrom(`delete` as const, `read` as const, `clear` as const),
@@ -61,7 +62,9 @@ export function stepModel(
 ): ActionResult {
   if (action.type === `put`) {
     const inserted = !model.has(action.key)
-    model.set(action.key, Object.freeze({ reference: value!, v: action.v }))
+    if (inserted || action.overwrite !== false) {
+      model.set(action.key, Object.freeze({ reference: value!, v: action.v }))
+    }
     return inserted
   }
   if (action.type === `delete`) return model.delete(action.key)
@@ -76,7 +79,8 @@ export function stepTree(
   action: Action,
   value: Payload | undefined,
 ): ActionResult {
-  if (action.type === `put`) return tree.set(action.key, value!)
+  if (action.type === `put`)
+    return tree.set(action.key, value!, action.overwrite)
   if (action.type === `delete`) return tree.delete(action.key)
   if (action.type === `clear`) tree.clear()
   return undefined
