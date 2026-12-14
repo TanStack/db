@@ -6528,8 +6528,7 @@ async function runLazyHistory(
     // that subscription's status notification, the reacquired rows belong to
     // the fresh run before the explicit row below is committed.
     synchronousRestartRows = []
-    captureSynchronousRestartRows =
-      at === `subscription-status` && !dependents
+    captureSynchronousRestartRows = at === `subscription-status` && !dependents
     // The direct subscriber's view across cleanup belongs to the
     // subscription lifecycle oracle.
     watcher?.stop()
