@@ -173,7 +173,11 @@ async function runCompiledDemandHistory(
 }
 
 describe(`compiled lazy demand oracle`, () => {
-  oracleProperty<History, Verdict, { joinType: `left` | `right`; steps: Array<DemandStep> }>({
+  oracleProperty<
+    History,
+    Verdict,
+    { joinType: `left` | `right`; steps: Array<DemandStep> }
+  >({
     id: `lazy-demand.compiled-presence`,
     law: {
       statement: `Public compileQuery setDemand callbacks observe the exact active non-null join keys across single- and multi-delta batches even when the callback mutates its received Set.`,
