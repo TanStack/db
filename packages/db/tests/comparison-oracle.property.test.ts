@@ -95,12 +95,10 @@ const campaignRuns = 100
 // replay selects one with TANSTACK_DB_ORACLE_PROPERTY=comparison.<number>.
 let nextPropertyId = 0
 
-function comparisonProperty<
-  Ts extends [unknown, ...Array<unknown>],
->(arbitraries: { [K in keyof Ts]: fc.Arbitrary<Ts[K]> }): (
-  name: string,
-  check: (...values: Ts) => void,
-) => void {
+function comparisonProperty<Ts extends [unknown, ...Array<unknown>]>(
+  arbitraries: { [K in keyof Ts]: fc.Arbitrary<Ts[K]> },
+  work?: { ratio: number },
+): (name: string, check: (...values: Ts) => void) => void {
   return (name: string, check: (...values: Ts) => void): void => {
     const id = ++nextPropertyId
     const property = `comparison.${id}`
@@ -161,6 +159,7 @@ function comparisonProperty<
         // utils/comparison.ts, which the comparison-laws-oracle companion's
         // checks and models judge through this file's properties.
         owns: [`src/utils/comparison.ts`],
+        work,
         histories: { arbitrary, runs: campaignRuns, fixedSeeds: [fixedSeed] },
         resolve: (history) => ({ history }),
         model: recordedAssertionJudgment,
@@ -190,7 +189,9 @@ function comparisonProperty<
 
 describe(`ascComparator property-based tests`, () => {
   describe(`comparator laws`, () => {
-    comparisonProperty([arbitraryComparablePrimitive])(
+    // The numeric fast path owes a cost law as well as its value law. Site
+    // counts distinguish its removal without depending on elapsed time.
+    comparisonProperty([arbitraryComparablePrimitive], { ratio: 1 })(
       `reflexivity: compare(a, a) === 0`,
       (a) => {
         expect(ascComparator(a, a, defaultOpts)).toBe(0)

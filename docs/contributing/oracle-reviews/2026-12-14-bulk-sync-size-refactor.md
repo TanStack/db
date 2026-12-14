@@ -131,3 +131,42 @@ The production-path-and-bytes fingerprint, including the refreshed cache, is
 The benchmark above predates only this cache correction. It was not repeated
 for the cache-only change. The consumer checks judge the renamed properties;
 the broader source-level mutation runs remain separate and pending.
+
+## Receiving size and deterministic comparison work
+
+This follow-up changes tests over production head
+`b46028d45988383c4d65ebc82e19697ad8116b1c`. Shipped bytes and benchmark inputs
+remain unchanged.
+
+The shared optimistic-history checker already requires public size to equal
+visible-row cardinality. Its real RxDB receiving driver omitted that public
+observation. CI and a local unchanged-driver run both rejected the initial cut
+(`undefined`, owed `0`). Recording `collection.size` repairs the driver without
+changing the model, histories or comparison. The complete receiving oracle
+passes **107/107**; each of its 15 CRUD/outcome/source-order constructions
+reaches five histories in each fixed/random campaign. The mutation-cleanup
+comparison also passes its focused test. The complete cleanup file's separate
+native-process test needs a built DB package, which this local checkout lacks.
+A scoped TypeScript check of both changed test modules passes with workspace
+source aliases; the whole RxDB project still reports unbuilt-package imports.
+
+The older comparison-only mutation run `f1a3cb6d9df5` has completed:
+**310 mutants, 205 law kills, six production crashes and 105 gaps**. It is
+not evidence of gap closure. Nineteen gaps are in `ascComparator`; the rest
+are in other comparison helpers. The array first-difference contract remains
+an open authority question, with no new expectation adopted here.
+
+Five extra-work gaps in `ascComparator` share the existing scalar reflexivity
+campaign. Under the framework's 2026-11-12 decision that a speed shortcut owes
+a cost law, the property now declares `work: { ratio: 1 }`. This compares
+instrumented production site evaluations, never elapsed time. No history,
+semantic judgment, seed or run budget changes. The design-grammar trigger
+(three or more gaps in one function) was checked: values/options determine
+the immediate return, with no added model state or mixed-kind policy.
+
+Targeted run `e8ad561aee49`, seed `20261214`, passes both **205-test** baselines
+with zero nondeterministic tests. It rejects all five selected mutants under
+`work bound`: removal of the numeric shortcut, three changes to its type
+guards, and widening the Temporal conjunction. This is a partial five-mutant
+check, not a full-function closure claim. The other gaps and the two running
+all-owner mutation jobs remain open.
