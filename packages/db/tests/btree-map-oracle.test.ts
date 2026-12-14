@@ -426,17 +426,48 @@ describe(`BTree Map oracle`, () => {
     | { type: `put`; key: number; overwrite: boolean }
     | { type: `delete`; key: number }
 
+  const objectKey = fc.integer({ min: 0, max: 15 })
   const arbitraryObjectKeyAction: fc.Arbitrary<ObjectKeyAction> = fc.oneof(
-    fc.record({
-      type: fc.constant(`put` as const),
-      key: fc.integer({ min: 0, max: 31 }),
-      overwrite: fc.boolean(),
-    }),
-    fc.record({
-      type: fc.constant(`delete` as const),
-      key: fc.integer({ min: 0, max: 31 }),
-    }),
+    {
+      weight: 5,
+      arbitrary: fc.record({
+        type: fc.constant(`put` as const),
+        key: objectKey,
+        overwrite: fc.boolean(),
+      }),
+    },
+    {
+      weight: 1,
+      arbitrary: fc.record({
+        type: fc.constant(`delete` as const),
+        key: objectKey,
+      }),
+    },
   )
+  const generatedOverwriteReachPrefix = (
+    nodeSize: number,
+  ): Array<ObjectKeyAction> => {
+    const count = nodeSize * 2 + 1
+    const prefix = Array.from({ length: count }, (_, key): ObjectKeyAction => ({
+      type: `put`,
+      key,
+      overwrite: true,
+    }))
+    prefix.push(
+      { type: `put`, key: count - 1, overwrite: true },
+      { type: `put`, key: count - 1, overwrite: false },
+    )
+    return prefix
+  }
+  const withoutGeneratedOverwriteReach = (
+    value: unknown,
+  ): [number, Array<ObjectKeyAction>] => {
+    const [nodeSize, actions] = value as [number, Array<ObjectKeyAction>]
+    return [
+      nodeSize,
+      actions.slice(generatedOverwriteReachPrefix(nodeSize).length),
+    ]
+  }
 
   oracleProperty<
     [number, Array<ObjectKeyAction>],
@@ -447,14 +478,22 @@ describe(`BTree Map oracle`, () => {
     law: {
       statement: `When a comparator treats two distinct key objects as equal, set(..., overwrite = true) replaces both the stored key object and payload across leaf and internal router observations (including maxKey() and nextLowerPair(undefined)), whereas overwrite = false preserves both.`,
       authority: btreeAuthority,
-      limits: `Object keys { key: 0..31, rev } ordered by key with node sizes 4 through 6.`,
+      limits: `Object keys { key: 0..15, rev } ordered by key with node sizes 4 through 6.`,
     },
     owns: [`src/utils/btree.ts`],
     histories: {
-      arbitrary: fc.tuple(
-        fc.integer({ min: 4, max: 6 }),
-        fc.array(arbitraryObjectKeyAction, { minLength: 1, maxLength: 48 }),
-      ),
+      arbitrary: fc
+        .tuple(
+          fc.integer({ min: 4, max: 6 }),
+          fc.array(arbitraryObjectKeyAction, { minLength: 1, maxLength: 48 }),
+        )
+        .map(
+          ([nodeSize, actions]) => [
+            nodeSize,
+            [...generatedOverwriteReachPrefix(nodeSize), ...actions],
+          ],
+          withoutGeneratedOverwriteReach,
+        ),
       runs: 60,
       fixedSeeds: [20261213],
       states: [
@@ -463,7 +502,7 @@ describe(`BTree Map oracle`, () => {
       ],
       constructed: [
         {
-          name: `overwrite max key in a multi-level tree and overwrite: false on existing key`,
+          name: `overwrite endpoint and interior child maxima in a multi-level tree`,
           enters: [
             `overwrite max key in multi-level tree`,
             `overwrite false on existing key`,
@@ -476,6 +515,14 @@ describe(`BTree Map oracle`, () => {
             }
             prefix.push({ type: `put`, key: count - 1, overwrite: true })
             prefix.push({ type: `put`, key: count - 1, overwrite: false })
+            // Replace a key below the rightmost child, then remove every
+            // larger key. A stale internal router key becomes a public
+            // endpoint after those deletes.
+            const interior = nodeSize + Math.floor(nodeSize / 2) - 1
+            prefix.push({ type: `put`, key: interior, overwrite: true })
+            for (let k = count - 1; k > interior; k--) {
+              prefix.push({ type: `delete`, key: k })
+            }
             return [nodeSize, [...prefix, ...actions]]
           },
         },
@@ -550,6 +597,28 @@ describe(`BTree Map oracle`, () => {
                 maxEntry ? [maxEntry.key, maxEntry.value] : undefined,
               ),
             )
+            const actualEntries: Array<[KeyedObject, Payload]> = []
+            tree.forRange(
+              { key: Number.NEGATIVE_INFINITY, rev: 0 },
+              { key: Number.POSITIVE_INFINITY, rev: 0 },
+              true,
+              (key, value) => actualEntries.push([key, value]),
+            )
+            oracleAssertion(`comparator-equal.entries.length`, () =>
+              expect(actualEntries).toHaveLength(sortedKeys.length),
+            )
+            for (let index = 0; index < sortedKeys.length; index++) {
+              const expected = model.get(sortedKeys[index]!)!
+              oracleAssertion(`comparator-equal.entries.key`, () =>
+                expect(actualEntries[index]![0]).toBe(expected.key),
+              )
+              oracleAssertion(`comparator-equal.entries.value`, () =>
+                expect(actualEntries[index]![1]).toBe(expected.value),
+              )
+              oracleAssertion(`comparator-equal.get`, () =>
+                expect(tree.get(expected.key)).toBe(expected.value),
+              )
+            }
           }
         },
       ),

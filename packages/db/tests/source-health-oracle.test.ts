@@ -6059,7 +6059,7 @@ describe(`on-demand demand grammar`, () => {
 // the next load the query requests throw synchronously, which is a
 // rejection (maintainer decision).
 type LazyStep =
-  | { kind: `parent` | `unparent`; key: RowKey }
+  | { kind: `parent` | `unparent` | `parent-update`; key: RowKey }
   // The provider deletes the child of parent `key`, and no stream event
   // tells the Collection, which keeps its row.
   | { kind: `remote-delete`; key: RowKey }
@@ -6126,6 +6126,11 @@ function applyLazyStep(
       parkDemandChange(model, step.kind)
       return
     }
+    case `parent-update`:
+      // A non-join-key update leaves logical demand unchanged. Production
+      // still presents the same active-demand Set to the demand controller,
+      // which must retry any failed coverage for a held key.
+      return
     // Settle steps reach the model one load at a time, from the driver.
     case `settle-ok`:
     case `settle-fail`:
@@ -6205,7 +6210,13 @@ const lazyReachStates = [
   `replay verdict lists an open failure again`,
   `synchronous retry clears request error`,
 ] as const
-type LazyReach = { reach: (state: (typeof lazyReachStates)[number]) => void }
+type LazyReachState =
+  | (typeof lazyReachStates)[number]
+  | `same-reference demand retries failed coverage`
+type LazyReach = { reach: (state: LazyReachState) => void }
+type GeneratedLazyReach = {
+  reach: (state: (typeof lazyReachStates)[number]) => void
+}
 
 // `asyncChildReady`: the child Collection's reload calls markReady() after
 // sync() returns, so its loads in flight settle before the replay exists.
@@ -6503,6 +6514,16 @@ async function runLazyHistory(
   let effect: ReturnType<typeof createEffect> | undefined
   const endWithCleanupDuringReload = async ({ at, dependents }: LazyEnding) => {
     const label = `ending ${JSON.stringify({ at, dependents })}`
+    // A query subscription survives cleanup and reacquires its held demand.
+    // When the next adapter request is synchronous and cleanup begins from
+    // that subscription's status notification, the reacquired rows belong to
+    // the fresh run before the explicit row below is committed.
+    const synchronousRestartRows =
+      at === `subscription-status` && syncNext && !dependents
+        ? [...model.demand.held]
+            .filter((key) => !model.gone.has(key))
+            .map((key) => key * 10)
+        : []
     // The direct subscriber's view across cleanup belongs to the
     // subscription lifecycle oracle.
     watcher?.stop()
@@ -6578,13 +6599,13 @@ async function runLazyHistory(
       expect(
         children.toArray.map((row) => row.id),
         `${label}: fresh run rows`,
-      ).toEqual([99]),
+      ).toEqual([...synchronousRestartRows, 99]),
     )
     oracleAssertion(`runLazyHistory:5885`, () =>
       expect(
         [...children._state.acceptedSyncedEntries()].map(([key]) => key),
         `${label}: fresh run baseline`,
-      ).toEqual([99]),
+      ).toEqual([...synchronousRestartRows, 99]),
     )
   }
   try {
@@ -6656,7 +6677,10 @@ async function runLazyHistory(
       const announcedBefore = announcements
       // Only a demand change can leave every fact as it was; a reload, a
       // settled load, or a source call can change a fact and change it back.
-      const demandOnly = step.kind === `parent` || step.kind === `unparent`
+      const demandOnly =
+        step.kind === `parent` ||
+        step.kind === `unparent` ||
+        step.kind === `parent-update`
       // Open (see the request error check below): a demand change during a
       // replay can show a request error and clear it at once.
       const replayBefore = model.demand.replayActive
@@ -6670,6 +6694,10 @@ async function runLazyHistory(
         step.kind === `truncate` &&
         model.gate !== `crashed` &&
         !adapterStopped(model.source)
+      const retryFailedKey =
+        step.kind === `parent-update` &&
+        model.demand.held.has(step.key) &&
+        model.demand.failed.has(step.key)
       applyLazyStep(model, step, holdChildReady)
       if (step.kind === `parent` || step.kind === `unparent`) {
         parentParams.begin()
@@ -6678,6 +6706,15 @@ async function runLazyHistory(
           value: { id: step.key, parentId: step.key },
         })
         parentParams.commit()
+      } else if (step.kind === `parent-update`) {
+        if (model.demand.held.has(step.key)) {
+          parentParams.begin()
+          parentParams.write({
+            type: `update`,
+            value: { id: step.key, parentId: step.key, tag: index + 1 },
+          })
+          parentParams.commit()
+        }
       } else if (step.kind === `settle-ok`) {
         for (let round = 0; round < 5 && loads.length > 0; round++) {
           settle([...loads], true)
@@ -6732,6 +6769,16 @@ async function runLazyHistory(
       }
       await flushPromises()
       const stepRequests = [...requests]
+      if (retryFailedKey) {
+        oracleAssertion(`failed demand retries after parent update`, () =>
+          expect(
+            stepRequests.some((request) => request.keys.has(step.key)),
+            `${label}: retry request for failed held key`,
+          ).toBe(true),
+        )
+        if (stepRequests.some((request) => request.keys.has(step.key)))
+          reach?.reach(`same-reference demand retries failed coverage`)
+      }
       if (expectedRequests?.[index])
         oracleAssertion(`runLazyHistory:6026`, () =>
           expect(
@@ -7862,6 +7909,14 @@ describe(`lazy join demand grammar`, () => {
       steps: [{ kind: `settle-ok` }] as ReadonlyArray<LazyStep>,
       options: { ending: { at: `subscription-status`, dependents } } as const,
     })),
+    // A synchronous next request can refill only while the query subscription
+    // survives cleanup. Dependent cleanup ends that subscription before the
+    // fresh run, so it cannot reacquire the held row.
+    ...[false, true].map((dependents) => ({
+      name: `a synchronous request during subscription cleanup refills only a surviving query (dependents: ${String(dependents)})`,
+      steps: [{ kind: `sync-next` }] as ReadonlyArray<LazyStep>,
+      options: { ending: { at: `subscription-status`, dependents } } as const,
+    })),
   ]
   // Each named history, fixed regression, and cleanup case replays through
   // the lazy driver and its independent demand model, as the generated
@@ -8106,7 +8161,7 @@ describe(`lazy join demand grammar`, () => {
   let counts = new Map(lazyReachStates.map((state) => [state, 0]))
   let fixed = new Set<(typeof lazyReachStates)[number]>()
   let campaign = false
-  const run = (history: LazyHistory, reach: LazyReach) => {
+  const run = (history: LazyHistory, reach: GeneratedLazyReach) => {
     const [
       { prefix, rest },
       {
@@ -8126,7 +8181,13 @@ describe(`lazy join demand grammar`, () => {
         directSubscriber,
         withEffect,
         window: windowed ? 2 : undefined,
-        reach,
+        reach: {
+          reach(state) {
+            if (state === `same-reference demand retries failed coverage`)
+              throw new Error(`focused retry reach entered the broad grammar`)
+            reach.reach(state)
+          },
+        },
         deferredStart,
         ending,
       }),
@@ -8180,6 +8241,61 @@ describe(`lazy join demand grammar`, () => {
       ),
     check: forwardAssertionJudgment,
     timeout: 120_000,
+  })
+
+  type FailedRetryHistory = { key: 2 | 3 }
+  oracleProperty<FailedRetryHistory, Verdict>({
+    id: `source-health.same-reference-failed-retry`,
+    law: {
+      statement: `A non-join-key update that keeps the active join-key set unchanged retries failed lazy-demand coverage for every still-held key.`,
+      authority: `ARCHITECTURE.md lazy-demand adapter boundary and the source-health request-error law stated above.`,
+      limits: `One held numeric join key after initial readiness, a failed subset request, and a non-join-key parent update through the compiled left-join path.`,
+    },
+    owns: [
+      `src/query/compiler/joins.ts`,
+      `src/query/live/subset-demand-controller.ts`,
+    ],
+    histories: {
+      arbitrary: fc.record({ key: fc.constantFrom<2 | 3>(2, 3) }),
+      runs: 20,
+      fixedSeeds: [20261214],
+      states: [`same-reference demand retries failed coverage`],
+      constructed: [
+        {
+          name: `retry failed coverage after a non-join-key parent update`,
+          enters: [`same-reference demand retries failed coverage`],
+          build: (): FailedRetryHistory => ({ key: 2 }),
+        },
+      ],
+    },
+    model: recordedAssertionJudgment,
+    driver: (history, observe) =>
+      recordAssertionJudgment(
+        `source-health.same-reference-failed-retry`,
+        history,
+        observe,
+        async () => {
+          const { key } = history
+          await runLazyHistory(
+            [
+              { kind: `settle-ok` },
+              { kind: `parent`, key },
+              { kind: `settle-fail` },
+              { kind: `parent-update`, key },
+            ],
+            {
+              reach: {
+                reach(state) {
+                  if (state === `same-reference demand retries failed coverage`)
+                    observe(`reach`, state)
+                },
+              },
+            },
+          )
+        },
+      ),
+    check: forwardAssertionJudgment,
+    timeout: 30_000,
   })
 })
 

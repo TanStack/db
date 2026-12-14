@@ -86,13 +86,9 @@ const nullsLastOpts: CompareOptions = {
 // These properties judge immediate comparator and normalization results; there
 // is no mutable history or cleanup. Each function return is its observation cut.
 // The fixed campaign preserves one sample set, while the random campaign explores
-// new values. Copy complete printed Replay: coordinates, including
-// TANSTACK_DB_ORACLE_UNIT, for a current generated replay. The original pre-unit
-// example below has no construction prefix; its path needs no shift when adding
-// UNIT='random seed: generated' to replay that source revision:
-// TANSTACK_DB_ORACLE_PROPERTY=comparison.1 TANSTACK_DB_ORACLE_SEED=123
-// TANSTACK_DB_ORACLE_PATH='0:0' pnpm --filter @tanstack/db exec vitest run
-// --configLoader runner tests/comparison-oracle.property.test.ts.
+// new values. To replay a failure, run the printed Replay: line as it is: it
+// sets every coordinate, including TANSTACK_DB_ORACLE_UNIT, and runs
+// `pnpm exec oracle-replay` on this file.
 const fixedSeed = 20260911
 const campaignRuns = 100
 // Each property registers as `comparison.<number>`, in file order. A path
