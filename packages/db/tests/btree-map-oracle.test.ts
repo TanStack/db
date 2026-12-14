@@ -493,10 +493,7 @@ describe(`BTree Map oracle`, () => {
             (a, b) => a.key - b.key,
             plan.nodeSize,
           )
-          const model = new Map<
-            number,
-            { key: KeyedObject; value: Payload }
-          >()
+          const model = new Map<number, { key: KeyedObject; value: Payload }>()
           let rev = 0
           for (const action of plan.actions) {
             if (action.type === `put`) {
