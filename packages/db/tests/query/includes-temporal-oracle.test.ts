@@ -1,4 +1,4 @@
-import { fc, test as fcTest } from '@fast-check/vitest'
+import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
@@ -14,15 +14,7 @@ import {
   toArray,
 } from '../../src/query/index.js'
 import { runTrace } from '../trace-runner.js'
-import {
-  oracleFixedSeed,
-  oracleProperty,
-  oraclePropertyOptions,
-  oracleReplayTest,
-  oracleRoute,
-  oracleRouteOf,
-  oracleRuns,
-} from '../oracle-config.js'
+import { oracleProperty } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -1448,27 +1440,15 @@ async function expectLaggingSourceTraceMatches(
   })
 }
 
-// Each generated campaign uses one grammar and one check in both campaigns. A
-// seed-and-path replay selects only its requested random campaign.
-function temporalCampaigns(property: string, fixedSeed: number) {
-  return [
-    {
-      label: `fixed seed ${fixedSeed}`,
-      test: oracleReplayTest(fcTest),
-      options: oracleFixedSeed(fixedSeed, { numRuns: oracleRuns(20) }),
-    },
-    {
-      label: `random or replayed seed`,
-      test: oracleReplayTest(fcTest, property),
-      options: oraclePropertyOptions(20, property),
-    },
-  ]
-}
+// Each generated campaign is an `oracleProperty` with one grammar and one
+// check in its fixed-seed and random campaigns.
 
 const readinessLaw = `Initial preload completes when every reachable demand is covered by a settled request: an empty outer relation does not wait for an undemanded child, and a demanded child loads before readiness.`
 const demandSchedulingLaw = `An obsolete acquisition's settlement cannot add its child row or settle current readiness, in either completion order.`
 const releaseReentryLaw = `A failed adapter release never suppresses the reacquisition of a later demand incarnation.`
 const laggingSourceLaw = `Source Collection readiness gates initial-query readiness only for an eager source. An on-demand source reaches readiness when its current demand settles, even while an obsolete aborted transport remains unresolved.`
+const partialValuesLaw = `While a child acquisition is pending, each delivered child prefix is published to its parent in both inline forms, an empty sibling stays empty, and the query is not ready until the acquisition settles.`
+const temporalAuthority = `The demand, cancellation, progressive timing, and source readiness contracts in packages/db/src/query/live/ARCHITECTURE.md (initial readiness, stale demand, and applied settlement laws), stated at the start of this owner.`
 
 const readinessFixedHistories = [
   { name: `an empty outer does not wait for an undemanded child`, posts: [] },
@@ -1488,24 +1468,32 @@ describe(`includes temporal oracle`, () => {
   // law; fixed orders below reconstruct both schedules. The two-task bound
   // excludes a third incarnation. A canceled source write is forbidden by the
   // fixture's signal guard, not treated as a valid completion.
-  const demandScheduler = fc.scheduler()
-
-  for (const campaign of temporalCampaigns(
-    `includes-temporal.demand-scheduling`,
-    1_658_301,
-  )) {
-    campaign.test.prop([demandScheduler], campaign.options)(
-      `acquisition settlements preserve current demand with ${campaign.label}`,
-      (
-        ...args: Parameters<
-          typeof expectScheduledAcquisitionsRespectCurrentDemand
-        >
-      ) => {
-        oracleRoute(oracleRouteOf(campaign.options))
-        return expectScheduledAcquisitionsRespectCurrentDemand(...args)
-      },
-    )
-  }
+  oracleProperty({
+    id: `includes-temporal.demand-scheduling`,
+    law: {
+      statement: demandSchedulingLaw,
+      authority: temporalAuthority,
+      limits: `One retired and one reactivated route: one obsolete and one current acquisition, with the scheduler permuting their two completions.`,
+    },
+    owns: [
+      `src/collection/index.ts#createCollection`,
+      `src/indexes/basic-index.ts`,
+      `src/query/effect.ts#createEffect`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/query-once.ts#queryOnce`,
+    ],
+    histories: { arbitrary: fc.scheduler(), runs: 20, fixedSeeds: [1_658_301] },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(demandSchedulingLaw, plan, observe, () =>
+        expectScheduledAcquisitionsRespectCurrentDemand(
+          fc.cloneIfNeeded(plan.history),
+        ),
+      ),
+    check: forwardAssertionJudgment,
+  })
 
   oracleProperty({
     id: `includes-temporal.demand-scheduling-orders`,
@@ -1606,22 +1594,30 @@ describe(`includes temporal oracle`, () => {
     maxLength: 5,
   })
 
-  for (const campaign of temporalCampaigns(
-    `includes-temporal.release-reentry`,
-    1_658_302,
-  )) {
-    campaign.test.prop([releaseKeys], campaign.options)(
-      `failed release never suppresses a later demand incarnation with ${campaign.label}`,
-      (
-        ...args: Parameters<
-          typeof expectDemandReactivationRetriesAfterReleaseFailure
-        >
-      ) => {
-        oracleRoute(oracleRouteOf(campaign.options))
-        return expectDemandReactivationRetriesAfterReleaseFailure(...args)
-      },
-    )
-  }
+  oracleProperty({
+    id: `includes-temporal.release-reentry`,
+    law: {
+      statement: releaseReentryLaw,
+      authority: temporalAuthority,
+      limits: `1..5 distinct integer keys in [-3, 3], acquired, retired through a failed adapter unload, then reacquired unchanged.`,
+    },
+    owns: [
+      `src/collection/index.ts#createCollection`,
+      `src/indexes/basic-index.ts`,
+      `src/query/effect.ts#createEffect`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/query-once.ts#queryOnce`,
+    ],
+    histories: { arbitrary: releaseKeys, runs: 20, fixedSeeds: [1_658_302] },
+    resolve: (keys) => ({ keys }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(releaseReentryLaw, plan, observe, () =>
+        expectDemandReactivationRetriesAfterReleaseFailure(plan.keys),
+      ),
+    check: forwardAssertionJudgment,
+  })
 
   describe(`source Collection readiness gates only an eager source`, () => {
     const consumers: Record<
@@ -1727,143 +1723,159 @@ describe(`includes temporal oracle`, () => {
     maxLength: 4,
   })
 
-  for (const campaign of temporalCampaigns(
-    `includes-temporal.partial-values`,
-    1_658_303,
-  )) {
-    campaign.test.prop([partialBodies], campaign.options)(
-      `publishes each partial child prefix before the acquisition promise fulfills with ${campaign.label}`,
-      async (bodies) => {
-        oracleRoute(oracleRouteOf(campaign.options))
-        for (const form of [`array`, `materialized`] as const) {
-          const parents = createMutablePosts([
-            { id: 1, authorId: `selected`, title: `Receiving children` },
-            { id: 2, authorId: `selected`, title: `Empty sibling` },
-          ])
-          const acquired = createDeferred<void>()
-          const settled = createDeferred<void>()
-          const requested = new Set<number>()
-          let deliver!: (row: Comment) => Promise<void>
-          let complete!: () => void
-          const children = createCollection<Comment>({
-            id: nextCollectionId(`partial-children`),
-            getKey: (row) => row.id,
-            syncMode: `on-demand`,
-            sync: {
-              sync: ({ begin, write, commit, markReady }) => {
-                deliver = async (value) => {
-                  begin()
-                  write({ type: `insert`, value })
-                  await commit()
-                }
-                complete = () => {
-                  markReady()
-                  settled.resolve()
-                }
-                return {
-                  loadSubset: (options) => {
-                    for (const key of correlationKeys([options], `postId`))
-                      requested.add(key)
-                    acquired.resolve()
-                    return settled.promise
-                  },
-                }
-              },
-            },
-          })
-          // Keep wrappers concrete at compilation. The query builder does not
-          // accept a union of wrapper types as its result.
-          const live =
-            form === `array`
-              ? createLiveQueryCollection((q) =>
-                  q.from({ post: parents.collection }).select(({ post }) => ({
-                    id: post.id,
-                    children: toArray(
-                      q
-                        .from({ child: children })
-                        .where(({ child }) => eq(child.postId, post.id))
-                        .orderBy(({ child }) => child.id),
-                    ),
-                  })),
-                )
-              : createLiveQueryCollection((q) =>
-                  q.from({ post: parents.collection }).select(({ post }) => ({
-                    id: post.id,
-                    children: materialize(
-                      q
-                        .from({ child: children })
-                        .where(({ child }) => eq(child.postId, post.id))
-                        .orderBy(({ child }) => child.id),
-                    ),
-                  })),
-                )
-          const preload: PreloadState = { preloadSettled: false }
-          startPreload(live, preload)
-          const expected: Array<Comment> = []
-          const observe = () =>
-            live.toArray
-              .map((row) => ({
-                id: row.id,
-                children: row.children.map(({ id, postId, body }) => ({
-                  id,
-                  postId,
-                  body,
-                })),
-              }))
-              .sort((a, b) => a.id - b.id)
-          const assertRows = (actual: ReturnType<typeof observe>) => {
-            expect(actual).toEqual([
-              { id: 1, children: expected },
-              { id: 2, children: [] },
-            ])
-          }
-          let primaryFailure: CapturedFailure | undefined
-          try {
-            await acquired.promise
-            await flushPromises()
-            expect([...requested].sort()).toEqual([1, 2])
-            for (let count = 0; count <= bodies.length; count++) {
-              if (count > 0) {
-                const row = { id: count, postId: 1, body: bodies[count - 1]! }
-                expected.push(row)
-                await deliver(row)
-              }
-              const actual = observe()
-              assertRows(actual)
-              if (count === 1) {
-                const lostPrefix = structuredClone(actual)
-                lostPrefix[0]!.children = []
-                const wrongValue = structuredClone(actual)
-                wrongValue[0]!.children[0]!.body += `corrupt`
-                for (const bad of [
-                  lostPrefix,
-                  wrongValue,
-                  actual.slice(0, 1),
-                ]) {
-                  expect(() => assertRows(bad)).toThrowError(
-                    expect.objectContaining({ name: `AssertionError` }),
-                  )
-                }
-              }
-              expect(live.isReady()).toBe(false)
-              expect(preload.preloadSettled).toBe(false)
-            }
-            complete()
-            await finishPreload(preload)
-            expect(live.isReady()).toBe(true)
-            assertRows(observe())
-          } catch (error) {
-            primaryFailure = { error }
-          }
-          settled.resolve()
-          await finishTemporalCleanup(primaryFailure, [
-            () => live.cleanup(),
-            () => preload.preloadOutcome,
-            () => parents.collection.cleanup(),
-            () => children.cleanup(),
-          ])
-        }
-      },
-    )
-  }
+  oracleProperty({
+    id: `includes-temporal.partial-values`,
+    law: {
+      statement: partialValuesLaw,
+      authority: temporalAuthority,
+      limits: `One parent receiving 2..4 distinct-key children (bodies of length 0..8) while its acquisition is pending, beside an empty sibling, in the array and materialized inline forms.`,
+    },
+    owns: [
+      `src/collection/index.ts#createCollection`,
+      `src/indexes/basic-index.ts`,
+      `src/query/effect.ts#createEffect`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/query-once.ts#queryOnce`,
+    ],
+    histories: { arbitrary: partialBodies, runs: 20, fixedSeeds: [1_658_303] },
+    resolve: (bodies) => ({ bodies }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(partialValuesLaw, plan, observe, () =>
+        expectPartialPrefixesPublished(plan.bodies),
+      ),
+    check: forwardAssertionJudgment,
+  })
 })
+
+// Publishes each partial child prefix, in both inline forms, before the
+// acquisition promise fulfills; see the partial-values grammar above.
+async function expectPartialPrefixesPublished(
+  bodies: ReadonlyArray<string>,
+): Promise<void> {
+  for (const form of [`array`, `materialized`] as const) {
+    const parents = createMutablePosts([
+      { id: 1, authorId: `selected`, title: `Receiving children` },
+      { id: 2, authorId: `selected`, title: `Empty sibling` },
+    ])
+    const acquired = createDeferred<void>()
+    const settled = createDeferred<void>()
+    const requested = new Set<number>()
+    let deliver!: (row: Comment) => Promise<void>
+    let complete!: () => void
+    const children = createCollection<Comment>({
+      id: nextCollectionId(`partial-children`),
+      getKey: (row) => row.id,
+      syncMode: `on-demand`,
+      sync: {
+        sync: ({ begin, write, commit, markReady }) => {
+          deliver = async (value) => {
+            begin()
+            write({ type: `insert`, value })
+            await commit()
+          }
+          complete = () => {
+            markReady()
+            settled.resolve()
+          }
+          return {
+            loadSubset: (options) => {
+              for (const key of correlationKeys([options], `postId`))
+                requested.add(key)
+              acquired.resolve()
+              return settled.promise
+            },
+          }
+        },
+      },
+    })
+    // Keep wrappers concrete at compilation. The query builder does not
+    // accept a union of wrapper types as its result.
+    const live =
+      form === `array`
+        ? createLiveQueryCollection((q) =>
+            q.from({ post: parents.collection }).select(({ post }) => ({
+              id: post.id,
+              children: toArray(
+                q
+                  .from({ child: children })
+                  .where(({ child }) => eq(child.postId, post.id))
+                  .orderBy(({ child }) => child.id),
+              ),
+            })),
+          )
+        : createLiveQueryCollection((q) =>
+            q.from({ post: parents.collection }).select(({ post }) => ({
+              id: post.id,
+              children: materialize(
+                q
+                  .from({ child: children })
+                  .where(({ child }) => eq(child.postId, post.id))
+                  .orderBy(({ child }) => child.id),
+              ),
+            })),
+          )
+    const preload: PreloadState = { preloadSettled: false }
+    startPreload(live, preload)
+    const expected: Array<Comment> = []
+    const observe = () =>
+      live.toArray
+        .map((row) => ({
+          id: row.id,
+          children: row.children.map(({ id, postId, body }) => ({
+            id,
+            postId,
+            body,
+          })),
+        }))
+        .sort((a, b) => a.id - b.id)
+    const assertRows = (actual: ReturnType<typeof observe>) => {
+      expect(actual).toEqual([
+        { id: 1, children: expected },
+        { id: 2, children: [] },
+      ])
+    }
+    let primaryFailure: CapturedFailure | undefined
+    try {
+      await acquired.promise
+      await flushPromises()
+      expect([...requested].sort()).toEqual([1, 2])
+      for (let count = 0; count <= bodies.length; count++) {
+        if (count > 0) {
+          const row = { id: count, postId: 1, body: bodies[count - 1]! }
+          expected.push(row)
+          await deliver(row)
+        }
+        const actual = observe()
+        assertRows(actual)
+        if (count === 1) {
+          const lostPrefix = structuredClone(actual)
+          lostPrefix[0]!.children = []
+          const wrongValue = structuredClone(actual)
+          wrongValue[0]!.children[0]!.body += `corrupt`
+          for (const bad of [lostPrefix, wrongValue, actual.slice(0, 1)]) {
+            expect(() => assertRows(bad)).toThrowError(
+              expect.objectContaining({ name: `AssertionError` }),
+            )
+          }
+        }
+        expect(live.isReady()).toBe(false)
+        expect(preload.preloadSettled).toBe(false)
+      }
+      complete()
+      await finishPreload(preload)
+      expect(live.isReady()).toBe(true)
+      assertRows(observe())
+    } catch (error) {
+      primaryFailure = { error }
+    }
+    settled.resolve()
+    await finishTemporalCleanup(primaryFailure, [
+      () => live.cleanup(),
+      () => preload.preloadOutcome,
+      () => parents.collection.cleanup(),
+      () => children.cleanup(),
+    ])
+  }
+}
