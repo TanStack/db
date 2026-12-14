@@ -33,8 +33,8 @@ export const arbitraryAction: fc.Arbitrary<Action> = fc.oneof(
 // replay of this property runs only its random campaign from the recorded seed
 // and shrink path. Copy complete printed Replay: coordinates, including
 // TANSTACK_DB_ORACLE_UNIT, TANSTACK_DB_ORACLE_SEED, TANSTACK_DB_ORACLE_PATH, and
-// TANSTACK_DB_ORACLE_PROPERTY=btree-map.history with
-// `pnpm exec vitest run packages/db/tests/btree-map-oracle.test.ts`.
+// TANSTACK_DB_ORACLE_PROPERTY=btree-map.history, and its
+// `pnpm exec oracle-replay packages/db/tests/btree-map-oracle.test.ts` command.
 
 export function runMapHistory(nodeSize: number, actions: Array<Action>): void {
   const tree = new BTree<number, Payload>((a, b) => a - b, nodeSize)
