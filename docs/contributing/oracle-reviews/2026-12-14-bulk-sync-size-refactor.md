@@ -106,3 +106,28 @@ row counts use the same model at neighboring cuts. ORC-014: no new real-provider
 claim is made. ORC-015: no generated state or construction was removed, and
 new aggregate reach is not claimed. ORC-016: changes extend shared comparisons
 and a calibration; they add no ordinary example test.
+
+## Minifier cache follow-up
+
+CI on `0790ae076` rejected four stale cache entries for the removed BTree
+methods. Commit `9181c71e7bb6e91164e9617508ec17b6fd5ac5b8` refreshes the
+generated cache. It changes no TypeScript production code. The cache checker
+passes with 660 names. The rebuilt consumer check passes 113 error names,
+index metadata, query rows and live updates. The production-error check passes
+266 literals, including 22 shared literals, in ESM and CommonJS builds.
+
+The refreshed cache gives the following measured sizes against the same
+merge base, with the same size command:
+
+| Build | Raw delta | Gzip delta | Brotli delta |
+| --- | ---: | ---: | ---: |
+| DB package | — | -116 B | -41 B |
+| Eager app | -192 B | -46 B | +39 B |
+| Eager app with Effect | -184 B | -49 B | +44 B |
+| Eager app with includes | -199 B | +1 B | +7 B |
+
+The production-path-and-bytes fingerprint, including the refreshed cache, is
+`e6be56a37431d468dd5d605b8daadc0251a6b5f880066c5a1508aeb0db336dd3`.
+The benchmark above predates only this cache correction. It was not repeated
+for the cache-only change. The consumer checks judge the renamed properties;
+the broader source-level mutation runs remain separate and pending.
