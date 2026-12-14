@@ -116,8 +116,7 @@ function makeManualCollection<T extends object, TKey extends string | number>(
   let write: Parameters<SyncConfig<T, TKey>[`sync`]>[0][`write`] | undefined
   let commit: Parameters<SyncConfig<T, TKey>[`sync`]>[0][`commit`] | undefined
   let markReady:
-    | Parameters<SyncConfig<T, TKey>[`sync`]>[0][`markReady`]
-    | undefined
+    Parameters<SyncConfig<T, TKey>[`sync`]>[0][`markReady`] | undefined
 
   const utils: ManualSyncUtils<T, TKey> = {
     begin: () => begin!(),
@@ -167,7 +166,10 @@ function buildQuery(
   issues: ManualCollection<Issue, number>,
   users: ManualCollection<User, number>,
   comments: ManualCollection<Comment, number>,
-): { query: Collection<any, any, any, any, any>; extraCleanup?: () => Promise<void> } {
+): {
+  query: Collection<any, any, any, any, any>
+  extraCleanup?: () => Promise<void>
+} {
   if (scenario.queryKind === `groupBy`) {
     return {
       query: createLiveQueryCollection((q) =>
@@ -198,9 +200,7 @@ function buildQuery(
 
   if (scenario.queryKind === `chained`) {
     const inner = createLiveQueryCollection((q) =>
-      q
-        .from({ issue: issues })
-        .where(({ issue }) => eq(issue.status, `open`)),
+      q.from({ issue: issues }).where(({ issue }) => eq(issue.status, `open`)),
     )
     const outer = createLiveQueryCollection((q) => {
       const base = q.from({ issue: inner })
@@ -566,7 +566,10 @@ async function measureAtScale(
         scenario.queryKind === `multiJoin` ||
         scenario.queryKind === `include`)
 
-    if (useRight && (scenario.queryKind === `join` || scenario.queryKind === `multiJoin`)) {
+    if (
+      useRight &&
+      (scenario.queryKind === `join` || scenario.queryKind === `multiJoin`)
+    ) {
       const uniqueUserIds = [...new Set(targetUserIds)]
       const prev = uniqueUserIds.map((id) => userById.get(id)!)
       if (scenario.mutationKind === `insert`) {
@@ -884,7 +887,10 @@ async function measureAtScale(
 
   forceGc()
   const heapAfter = process.memoryUsage().heapUsed
-  const leakBytesPerCycle = Math.max(0, (heapAfter - heapBefore) / measuredIters)
+  const leakBytesPerCycle = Math.max(
+    0,
+    (heapAfter - heapBefore) / measuredIters,
+  )
 
   await Promise.all([
     query.cleanup(),
@@ -1071,7 +1077,9 @@ async function main() {
   inspector.disconnect()
 
   const byWrite = [...findings].sort((a, b) => b.writeRatio - a.writeRatio)
-  console.log(`\n=== [I5] Top 12 by Write Timing Ratio (N=${largeN} / N=${smallN}) ===`)
+  console.log(
+    `\n=== [I5] Top 12 by Write Timing Ratio (N=${largeN} / N=${smallN}) ===`,
+  )
   for (const f of byWrite.slice(0, 12)) {
     console.log(
       `${f.writeRatio.toFixed(1).padStart(5)}×  wS=${f.small.writeMs.toFixed(3)}ms → wL=${f.large.writeMs.toFixed(3)}ms  alloc=${fmtKB(f.large.allocBytesPerOp).padStart(8)} (${f.allocRatio.toFixed(1)}×)  ${f.label}`,
@@ -1079,7 +1087,9 @@ async function main() {
   }
 
   const byAlloc = [...findings].sort((a, b) => b.allocRatio - a.allocRatio)
-  console.log(`\n=== [I2] Top 12 by Per-Op Allocation Ratio (N=${largeN} / N=${smallN}) ===`)
+  console.log(
+    `\n=== [I2] Top 12 by Per-Op Allocation Ratio (N=${largeN} / N=${smallN}) ===`,
+  )
   for (const f of byAlloc.slice(0, 12)) {
     console.log(
       `${f.allocRatio.toFixed(1).padStart(5)}×  aS=${fmtKB(f.small.allocBytesPerOp).padStart(7)} → aL=${fmtKB(f.large.allocBytesPerOp).padStart(8)}  wRatio=${f.writeRatio.toFixed(1)}×  ${f.label}`,
@@ -1087,9 +1097,13 @@ async function main() {
   }
 
   const inversions = findings
-    .filter((f) => f.indexInversionRatio !== null && f.indexInversionRatio > 1.5)
+    .filter(
+      (f) => f.indexInversionRatio !== null && f.indexInversionRatio > 1.5,
+    )
     .sort((a, b) => (b.indexInversionRatio ?? 0) - (a.indexInversionRatio ?? 0))
-  console.log(`\n=== [I4] Index Dominance Inversions (indexed / unindexed at N=${largeN}) ===`)
+  console.log(
+    `\n=== [I4] Index Dominance Inversions (indexed / unindexed at N=${largeN}) ===`,
+  )
   for (const f of inversions.slice(0, 10)) {
     console.log(
       `${f.indexInversionRatio!.toFixed(1).padStart(5)}×  indexed=${f.large.writeMs.toFixed(3)}ms vs none=${f.unindexedWriteMs!.toFixed(3)}ms  ${f.label}`,
@@ -1100,7 +1114,9 @@ async function main() {
     const byLeak = [...findings].sort(
       (a, b) => b.large.leakBytesPerCycle - a.large.leakBytesPerCycle,
     )
-    console.log(`\n=== [I3] Top 8 by Post-GC Retained Heap Slope (N=${largeN}) ===`)
+    console.log(
+      `\n=== [I3] Top 8 by Post-GC Retained Heap Slope (N=${largeN}) ===`,
+    )
     for (const f of byLeak.slice(0, 8)) {
       console.log(
         `${fmtKB(f.large.leakBytesPerCycle).padStart(8)}/cyc  ${f.label}`,
@@ -1111,7 +1127,9 @@ async function main() {
   const byTail = [...findings]
     .filter((f) => f.large.maxMs >= 1.0)
     .sort((a, b) => b.tailRatio - a.tailRatio)
-  console.log(`\n=== [I6] Top 8 by Tail-Latency Spike (max / p50 at N=${largeN}) ===`)
+  console.log(
+    `\n=== [I6] Top 8 by Tail-Latency Spike (max / p50 at N=${largeN}) ===`,
+  )
   for (const f of byTail.slice(0, 8)) {
     console.log(
       `${f.tailRatio.toFixed(1).padStart(5)}×  p50=${f.large.writeMs.toFixed(3)}ms  p95=${f.large.p95Ms.toFixed(3)}ms  max=${f.large.maxMs.toFixed(3)}ms  ${f.label}`,
@@ -1119,7 +1137,9 @@ async function main() {
   }
 
   const flagged = findings.filter((f) => f.flags.length > 0)
-  console.log(`\n=== All Multi-Spectrum Flagged Findings (${flagged.length}/${findings.length}) ===`)
+  console.log(
+    `\n=== All Multi-Spectrum Flagged Findings (${flagged.length}/${findings.length}) ===`,
+  )
   for (const f of flagged) {
     console.log(
       `[${f.flags.join(`, `)}]  w=${f.small.writeMs.toFixed(2)}→${f.large.writeMs.toFixed(2)}ms  a=${fmtKB(f.small.allocBytesPerOp)}→${fmtKB(f.large.allocBytesPerOp)}  ${f.label}`,

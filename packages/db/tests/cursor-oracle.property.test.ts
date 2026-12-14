@@ -6,12 +6,7 @@ import { readExactBucket } from '../src/indexes/index-runtime.js'
 import { createTransaction } from '../src/transactions.js'
 import { Func, PropRef, Value } from '../src/query/ir.js'
 import { buildCursor } from '../src/utils/cursor.js'
-import {
-  differs,
-  oracleProperty,
-  pass,
-  violation,
-} from './oracle-config.js'
+import { differs, oracleProperty, pass, violation } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -875,14 +870,15 @@ describe(`buildCursor properties`, () => {
     autoEager: fc.boolean(),
   })
 
-  function buildSelectiveRows(plan: SelectiveSnapshotPlan): Array<SelectiveRow> {
+  function buildSelectiveRows(
+    plan: SelectiveSnapshotPlan,
+  ): Array<SelectiveRow> {
     if (plan.predicateKind === `high-match-small-limit`) {
       // 400 rows where the top 40 rows (by createdAt) all match authorId=1.
       const total = 400
       return Array.from({ length: total }, (_, i) => {
         const id = i + 1
-        const isTop =
-          plan.direction === `desc` ? id > total - 40 : id <= 40
+        const isTop = plan.direction === `desc` ? id > total - 40 : id <= 40
         return {
           id,
           status: `open` as const,
@@ -1019,13 +1015,15 @@ describe(`buildCursor properties`, () => {
     }
   }
 
-  function makeSelectiveCollection<T extends object, TKey extends string | number>(
-    id: string,
-    getKey: (row: T) => TKey,
-    autoIndex: `off` | `eager`,
-  ) {
+  function makeSelectiveCollection<
+    T extends object,
+    TKey extends string | number,
+  >(id: string, getKey: (row: T) => TKey, autoIndex: `off` | `eager`) {
     let begin!: () => void
-    let write!: (msg: { type: `insert` | `update` | `delete`; value: T }) => void
+    let write!: (msg: {
+      type: `insert` | `update` | `delete`
+      value: T
+    }) => void
     let commit!: () => void
     let markReady!: () => void
     const utils = {
@@ -1205,7 +1203,8 @@ describe(`buildCursor properties`, () => {
       if (baselineCol) {
         if (!plan.autoEager) baselineCol.createIndex((r) => r.createdAt)
         baselineCol.utils.begin()
-        for (const r of rows) baselineCol.utils.write({ type: `insert`, value: r })
+        for (const r of rows)
+          baselineCol.utils.write({ type: `insert`, value: r })
         baselineCol.utils.commit()
         baselineCol.utils.markReady()
       }

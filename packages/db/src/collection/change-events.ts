@@ -401,7 +401,10 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
           if (limit === 0) return []
           const maxKeys =
             limit !== undefined
-              ? Math.min(Math.floor(collectionSize / 8), Math.max(limit * 2, 16))
+              ? Math.min(
+                  Math.floor(collectionSize / 8),
+                  Math.max(limit * 2, 16),
+                )
               : Math.floor(collectionSize / 8)
           const selectiveKeys = lookupSelectiveNonOrderByKeys(
             whereExpression,
@@ -419,7 +422,11 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
                 continue
               matched.push({
                 key,
-                term: readPath(value as Record<string, unknown>, fieldPath, true),
+                term: readPath(
+                  value as Record<string, unknown>,
+                  fieldPath,
+                  true,
+                ),
               })
             }
             matched.sort(

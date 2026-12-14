@@ -28,11 +28,7 @@ import { createCollection } from '../../../src/collection/index.js'
 import { BTreeIndex } from '../../../src/indexes/btree-index.js'
 import { compileQuery } from '../../../src/query/compiler/index.js'
 import { createEffect } from '../../../src/query/effect.js'
-import {
-  and,
-  createLiveQueryCollection,
-  eq,
-} from '../../../src/query/index.js'
+import { and, createLiveQueryCollection, eq } from '../../../src/query/index.js'
 import { CollectionRef, Func, PropRef } from '../../../src/query/ir.js'
 import {
   differs,
@@ -283,9 +279,7 @@ describe(`compiled lazy demand oracle`, () => {
     | { kind: `delete`; index: number }
     | { kind: `reload` }
   type CompoundAction =
-    | `none`
-    | `shared-date-delete`
-    | `sole-row-secondary-update`
+    `none` | `shared-date-delete` | `sole-row-secondary-update`
   type EagerPlan = {
     rowCount: number
     schedule: `preloaded-source` | `post-subscribe`
@@ -502,7 +496,10 @@ describe(`compiled lazy demand oracle`, () => {
     getKey: (row: T) => number,
   ) {
     let begin!: () => void
-    let write!: (msg: { type: `insert` | `update` | `delete`; value: T }) => void
+    let write!: (msg: {
+      type: `insert` | `update` | `delete`
+      value: T
+    }) => void
     let commit!: () => void
     let markReady!: () => void
     const utils = {
@@ -746,7 +743,12 @@ describe(`compiled lazy demand oracle`, () => {
 
       if (plan.compoundAction !== `none`) {
         type CompoundEvent = { id: number; day: Date; tag: string }
-        type CompoundSlot = { id: number; day: Date; tag: string; label: string }
+        type CompoundSlot = {
+          id: number
+          day: Date
+          tag: string
+          label: string
+        }
         const events = makeEagerCollection<CompoundEvent>(
           `lazy-delta-events-${plan.dateOffset}`,
           (r) => r.id,

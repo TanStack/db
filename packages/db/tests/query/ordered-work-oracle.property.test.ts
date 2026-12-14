@@ -10371,7 +10371,10 @@ async function driveEagerOrderedUpdates(
 ): Promise<void> {
   function makeManual<T extends object>(id: string, getKey: (r: T) => number) {
     let begin!: () => void
-    let write!: (msg: { type: `insert` | `update` | `delete`; value: T }) => void
+    let write!: (msg: {
+      type: `insert` | `update` | `delete`
+      value: T
+    }) => void
     let commit!: () => void
     let markReady!: () => void
     const utils = {

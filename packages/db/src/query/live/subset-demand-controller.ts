@@ -117,7 +117,11 @@ export class SubsetDemandController {
       }
       if (previous) previous.rawKeys = keys
       else
-        this.states.set(plan.id, { keys: new Map(), rawKeys: keys, segments: [] })
+        this.states.set(plan.id, {
+          keys: new Map(),
+          rawKeys: keys,
+          segments: [],
+        })
       requestEager(delta.added)
       return { changed: true, empty: false, ready: true }
     }
