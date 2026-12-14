@@ -6,9 +6,8 @@ import type { ConvertedOwnerGroup } from './index.js'
 export const generatedProperties: ReadonlyArray<string> = [
   `btree-map.comparator-equal-overwrite`,
   `lazy-demand.compiled-presence`,
-  `demand-work.eager-join-delta`,
-  `demand-work.selective-ordered-snapshot`,
-  `demand-work.intra-prefix-order-update`,
+  `lazy-demand.eager-delta-work`,
+  `cursor.selective-ordered-snapshot`,
 ]
 
 // The framework drivers that register the shared window-history oracle, with
@@ -134,7 +133,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/cursor-oracle.property.test.ts`,
     `cursor`,
-    `scalar-matrix composite-width-matrix leading-boundary-matrix local-order-fixed`,
+    `scalar-matrix composite-width-matrix leading-boundary-matrix local-order-fixed selective-ordered-snapshot`,
   ],
   [
     `db/tests/duration-query-equality-oracle.test.ts`,
@@ -154,12 +153,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/compiler/lazy-demand-oracle.test.ts`,
     `lazy-demand`,
-    `compiled-presence`,
-  ],
-  [
-    `db/tests/query/demand-work-oracle.test.ts`,
-    `demand-work`,
-    `eager-join-delta selective-ordered-snapshot intra-prefix-order-update`,
+    `compiled-presence eager-delta-work`,
   ],
   [
     `db/tests/comparison-oracle.property.test.ts`,

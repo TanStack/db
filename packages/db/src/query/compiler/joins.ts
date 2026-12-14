@@ -459,25 +459,41 @@ export function processJoins(
               }
             }
 
-            let added: Array<unknown> | undefined
-            let removed: Array<unknown> | undefined
+            // Net ref-count transitions per canonical demand key before emitting
+            // the batch delta so updating a compound join's secondary key with
+            // an unchanged canonical first key emits no spurious remove+add.
+            const canonicalDeltas = new Map<
+              string,
+              { key: unknown; delta: number }
+            >()
             for (const [joinKey, info] of touchedBefore) {
               const current = demandWeights.get(joinKey)
               const isPositive = current !== undefined && current.weight > 0
               if (info.wasPositive === isPositive) continue
               const key = isPositive ? current.key : info.key
               const canonical = valueIdentity.serializeEquality(key)
+              const step = isPositive ? 1 : -1
+              const pending = canonicalDeltas.get(canonical)
+              if (pending) pending.delta += step
+              else canonicalDeltas.set(canonical, { key, delta: step })
+            }
+
+            let added: Array<unknown> | undefined
+            let removed: Array<unknown> | undefined
+            for (const [canonical, { key, delta: step }] of canonicalDeltas) {
+              if (step === 0) continue
               const entry = activeKeyRefCounts.get(canonical)
-              if (isPositive) {
+              if (step > 0) {
                 if (entry) {
-                  entry.count++
+                  entry.count += step
                 } else {
-                  activeKeyRefCounts.set(canonical, { key, count: 1 })
+                  activeKeyRefCounts.set(canonical, { key, count: step })
                   activeDemandKeys.add(key)
                   ;(added ??= []).push(key)
                 }
               } else if (entry) {
-                if (--entry.count <= 0) {
+                entry.count += step
+                if (entry.count <= 0) {
                   activeKeyRefCounts.delete(canonical)
                   activeDemandKeys.delete(entry.key)
                   ;(removed ??= []).push(entry.key)

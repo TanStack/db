@@ -31,6 +31,7 @@ export const convertedEnumeratedProperties: ReadonlySet<string> = new Set(
 )
 // The converted areas that retain arbitrary histories register generated campaigns.
 export const convertedGeneratedProperties: ReadonlySet<string> = new Set([
+  ...dbCollection.generatedProperties,
   ...dbCore.generatedProperties,
   ...dbQueryOrdered.generatedProperties,
 ])

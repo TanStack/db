@@ -273,11 +273,11 @@ export class OrderedSourceLoader {
         )
           continue
       }
-      // A sent row that leaves or moves. An update whose old and new leading
-      // sort values both stay strictly before the settled prefix boundary
-      // preserves prefix coverage without a repair read. An optimistic overlay
-      // may still revert, so it only checks the local supply; any other source
-      // move invalidates the order.
+      // A sent row that leaves or moves. On an eager source (all rows local),
+      // an update whose old and new leading sort values both stay strictly
+      // before the settled prefix boundary preserves prefix coverage without a
+      // local repair read. An optimistic overlay may still revert, so it only
+      // checks the local supply; any other source move invalidates the order.
       if (
         change.type !== `insert` &&
         previous !== undefined &&
@@ -285,6 +285,7 @@ export class OrderedSourceLoader {
           this.info.comparator(previous, change.value) !== 0)
       ) {
         if (
+          this.info.sourceHoldsAllRows &&
           change.type === `update` &&
           this.work.kind === `idle` &&
           !this.needsOrderingRepair &&

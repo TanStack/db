@@ -3,6 +3,10 @@
 // (2026-11-11) added. See index.ts.
 import type { ConvertedOwnerGroup } from './index.js'
 
+export const generatedProperties: ReadonlyArray<string> = [
+  `subscription-lifecycle.replaces-retention`,
+]
+
 export const enumeratedProperties: ReadonlyArray<string> = [
   // section: publication
   `subscription-lifecycle.publication-selection`,
@@ -119,7 +123,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/collection-subscription-lifecycle-oracle.test.ts`,
     `subscription-lifecycle`,
-    `async-restart-regimes startup-retirement unavailable-demand queued-cancel aborted-replay-release release-reentry three-generations start-cleanup resume-retirement`,
+    `async-restart-regimes startup-retirement unavailable-demand queued-cancel aborted-replay-release release-reentry three-generations start-cleanup resume-retirement replaces-retention`,
   ],
   [
     `db/tests/collection-subscription-replay-oracle.property.test.ts`,

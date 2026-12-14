@@ -10,8 +10,11 @@ import {
   flushPromises,
 } from './utils.js'
 import {
+  differs,
   oraclePropertyOptions,
   oracleReplayRequested,
+  pass,
+  violation,
 } from './oracle-config.js'
 import { oracleProperty } from './oracle-property.js'
 import {
@@ -27,6 +30,7 @@ import {
   subscriberStartCleanupHistories,
 } from './collection-subscription-lifecycle-grammar-oracle.js'
 import type { LoadSubsetOptions, SyncConfig } from '../src/types.js'
+import type { Observation, Verdict } from './oracle-config.js'
 
 /**
  * This is the boundary matrix for subscription acquisition and retirement.
@@ -2283,5 +2287,236 @@ describe(`resumption notification error and surviving demand`, () => {
         () => runResumeRetirementCase(plan.history),
       ),
     check: forwardAssertionJudgment,
+  })
+})
+
+describe(`SubsetDemand.replaces retention space law`, () => {
+  // --- Space law: SubsetDemand.replaces pruning on releaseDemands (Law 13) ---
+  // Pure independent model: tracks live demand indices across chained
+  // replaceSnapshots + releaseSnapshot operations and requires zero retained
+  // references from active or released demands to any released demand.
+  type ReplacesPlan = {
+    chainLength: number
+    releaseOrder: Array<number>
+  }
+  type ReplacesObservation = {
+    releasedWithOwnReplaces: number
+    activeReferencingReleased: number
+    liveDemandCount: number
+  }
+  type ReplacesExpectation = {
+    releasedWithOwnReplaces: number
+    activeReferencingReleased: number
+    liveDemandCount: number
+  }
+
+  const replacesPlanArb: fc.Arbitrary<ReplacesPlan> = fc.record({
+    chainLength: fc.integer({ min: 3, max: 8 }),
+    releaseOrder: fc.uniqueArray(fc.integer({ min: 0, max: 7 }), {
+      minLength: 1,
+      maxLength: 6,
+    }),
+  })
+
+  function modelReplacesRetention(plan: ReplacesPlan): ReplacesExpectation {
+    const released = new Set(
+      plan.releaseOrder
+        .map((idx) => idx % plan.chainLength)
+        .filter((idx) => idx >= 0 && idx < plan.chainLength),
+    )
+    return {
+      releasedWithOwnReplaces: 0,
+      activeReferencingReleased: 0,
+      liveDemandCount: plan.chainLength - released.size,
+    }
+  }
+
+  async function driveReplacesRetention(
+    plan: ReplacesPlan,
+    observe: (checkpoint: string, value: unknown) => void,
+  ): Promise<void> {
+    const collection = createCollection<{ id: number; k: number }, number>({
+      id: `sub-replaces-retention`,
+      getKey: (row) => row.id,
+      syncMode: `on-demand`,
+      sync: {
+        sync: ({ markReady }) => {
+          markReady()
+          return {
+            loadSubset: () => new Promise<void>(() => {}),
+          }
+        },
+      },
+    })
+    const subscription = collection.subscribeChanges(() => {})
+    try {
+      const wheres = Array.from(
+        { length: plan.chainLength },
+        (_, i) => new Func(`eq`, [new PropRef([`k`]), new Value(i + 1)]),
+      )
+      for (let i = 0; i < wheres.length; i++) {
+        subscription.requestSnapshot({ where: wheres[i]! })
+        if (i > 0) {
+          subscription.replaceSnapshots(wheres[i]!, [wheres[i - 1]!])
+        }
+      }
+
+      // Diagnostic read of internal subsetDemands retention graph (Law 13).
+      type DemandRef = { replaces?: Array<DemandRef> }
+      const internal = subscription as unknown as {
+        subsetDemands: Array<DemandRef>
+      }
+      const allDemands = [...internal.subsetDemands]
+      const releaseIndices = [
+        ...new Set(plan.releaseOrder.map((idx) => idx % plan.chainLength)),
+      ]
+      const releasedDemands = new Set<DemandRef>()
+      for (const idx of releaseIndices) {
+        const demand = allDemands[idx]!
+        releasedDemands.add(demand)
+        subscription.releaseSnapshot(wheres[idx]!)
+      }
+
+      if (releaseIndices.some((idx) => idx < plan.chainLength - 1)) {
+        observe(`reach`, `replaced demand released while replacement active`)
+      }
+      if (releaseIndices.some((idx) => idx > 0)) {
+        observe(`reach`, `replacing demand released`)
+      }
+
+      const activeSet = new Set(internal.subsetDemands)
+      let releasedWithOwnReplaces = 0
+      for (const demand of releasedDemands) {
+        if (demand.replaces !== undefined) releasedWithOwnReplaces++
+      }
+      let activeReferencingReleased = 0
+      for (const active of activeSet) {
+        if (active.replaces?.some((ref) => releasedDemands.has(ref))) {
+          activeReferencingReleased++
+        }
+      }
+
+      observe(`retention`, {
+        releasedWithOwnReplaces,
+        activeReferencingReleased,
+        liveDemandCount: activeSet.size,
+      } satisfies ReplacesObservation)
+    } finally {
+      subscription.unsubscribe()
+      await collection.cleanup()
+    }
+  }
+
+  function checkReplacesRetention(
+    _plan: ReplacesPlan,
+    trace: ReadonlyArray<Observation>,
+    expected: ReplacesExpectation,
+  ): Verdict {
+    const entry = trace.find((item) => item.checkpoint === `retention`)
+    if (!entry) {
+      return violation(
+        `retention`,
+        `missing retention observation`,
+        `replaces retention`,
+      )
+    }
+    const actual = entry.value as ReplacesObservation
+    return (
+      differs(
+        `retention.releasedWithOwnReplaces`,
+        `replaces retention`,
+        actual.releasedWithOwnReplaces,
+        expected.releasedWithOwnReplaces,
+      ) ??
+      differs(
+        `retention.activeReferencingReleased`,
+        `replaces retention`,
+        actual.activeReferencingReleased,
+        expected.activeReferencingReleased,
+      ) ??
+      differs(
+        `retention.liveDemandCount`,
+        `replaces retention`,
+        actual.liveDemandCount,
+        expected.liveDemandCount,
+      ) ??
+      pass
+    )
+  }
+
+  oracleProperty<ReplacesPlan, ReplacesExpectation, ReplacesPlan>({
+    id: `subscription-lifecycle.replaces-retention`,
+    law: {
+      statement: `For every chain of replaceSnapshots demands, releasing any subset clears demand.replaces on each released demand and prunes released demands from every remaining active demand's replaces array so retired demands and their AbortSignals are never retained.`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md Law 13 (Space), approved by maintainer (2026-12-14).`,
+      limits: `In-flight on-demand replacement chains of length 3..8 with diagnostic inspection of subscription.subsetDemands.`,
+    },
+    owns: [`src/collection/subscription.ts`],
+    histories: {
+      arbitrary: replacesPlanArb,
+      runs: 40,
+      fixedSeeds: [20261214],
+      states: [
+        `replaced demand released while replacement active`,
+        `replacing demand released`,
+      ],
+      constructed: [
+        {
+          name: `release middle and head of a 4-link replacement chain`,
+          enters: [
+            `replaced demand released while replacement active`,
+            `replacing demand released`,
+          ],
+          build: (): ReplacesPlan => ({
+            chainLength: 4,
+            releaseOrder: [0, 2],
+          }),
+        },
+      ],
+    },
+    resolve: (plan) => plan,
+    model: modelReplacesRetention,
+    driver: driveReplacesRetention,
+    check: checkReplacesRetention,
+    calibrations: [
+      {
+        name: `rejects active demand still retaining a released replaced demand`,
+        history: {
+          constructed: `release middle and head of a 4-link replacement chain`,
+        },
+        law: `replaces retention`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retention`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReplacesObservation),
+                    activeReferencingReleased: 1,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects released demand still retaining its own replaces chain`,
+        history: {
+          constructed: `release middle and head of a 4-link replacement chain`,
+        },
+        law: `replaces retention`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retention`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReplacesObservation),
+                    releasedWithOwnReplaces: 1,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 })

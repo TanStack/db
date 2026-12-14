@@ -1,4 +1,6 @@
 import { compareKeys } from '@tanstack/db-ivm'
+import { compareKeysReversed } from '../utils/array-utils.js'
+import { ReverseIndex } from '../indexes/reverse-index.js'
 import { compileSingleRowExpression } from '../query/compiler/public-evaluators.js'
 import { toBooleanPredicate } from '../query/compiler/evaluators.js'
 import {
@@ -363,27 +365,8 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
   optimizedOnly?: boolean,
   whereExpression?: BasicExpression<boolean>,
 ): Array<TKey> | undefined {
-  // When `where` contains a selective equality/`inArray` filter on a DIFFERENT
-  // field than `orderBy` (e.g. `inArray(authorId, [...])` with `orderBy(createdAt)`),
-  // sorting those few matching keys avoids walking the entire orderBy index
-  // without copying large non-selective buckets or touching the orderBy suffix.
-  const orderByPath =
-    orderBy.length === 1 && orderBy[0]!.expression.type === `ref`
-      ? orderBy[0]!.expression.path
-      : undefined
-  const collectionSize = (collection as { size?: number }).size
-  const selectiveKeys =
-    whereExpression && collectionSize
-      ? lookupSelectiveNonOrderByKeys(
-          whereExpression,
-          collection,
-          orderByPath,
-          Math.floor(collectionSize / 8),
-        )
-      : undefined
-
   // For single-column orderBy on a ref expression, try index optimization
-  if (!selectiveKeys && orderBy.length === 1) {
+  if (orderBy.length === 1) {
     const clause = orderBy[0]!
     const orderByExpression = clause.expression
 
@@ -410,6 +393,46 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
       )
 
       if (index) {
+        // When `where` has a selective indexed eq/inArray filter on a different
+        // field than `orderBy`, sorting those few matching keys avoids walking
+        // the full orderBy index while matching BTreeIndex/ReverseIndex tie order.
+        const collectionSize = (collection as { size?: number }).size
+        if (whereExpression && collectionSize) {
+          if (limit === 0) return []
+          const maxKeys =
+            limit !== undefined
+              ? Math.min(Math.floor(collectionSize / 8), Math.max(limit * 2, 16))
+              : Math.floor(collectionSize / 8)
+          const selectiveKeys = lookupSelectiveNonOrderByKeys(
+            whereExpression,
+            collection,
+            fieldPath,
+            maxKeys,
+          )
+          if (selectiveKeys) {
+            const compareValues = makeComparator(compareOpts)
+            const reversed = index instanceof ReverseIndex
+            const matched: Array<{ key: TKey; term: unknown }> = []
+            for (const key of selectiveKeys) {
+              const value = collection.get(key)
+              if (value === undefined || whereFilter?.(value) === false)
+                continue
+              matched.push({
+                key,
+                term: readPath(value as Record<string, unknown>, fieldPath, true),
+              })
+            }
+            matched.sort(
+              (a, b) =>
+                compareValues(a.term, b.term) ||
+                (reversed && a.term != null
+                  ? compareKeysReversed(a.key, b.key)
+                  : compareKeys(a.key, b.key)),
+            )
+            return matched.slice(0, limit).map(({ key }) => key)
+          }
+        }
+
         // Use index optimization
         const filterFn = (key: TKey): boolean => {
           const value = collection.get(key)
@@ -427,7 +450,7 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
     }
   }
 
-  if (!selectiveKeys && optimizedOnly) {
+  if (optimizedOnly) {
     return
   }
 
@@ -456,17 +479,16 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
       const order = compareValues(a.terms[index], b.terms[index])
       if (order !== 0) return order
     }
-    return compareKeys(a.key, b.key)
+    return 0
   }
 
-  const pushRow = (key: TKey, value: T | undefined) => {
-    if (value === undefined || whereFilter?.(value) === false) return
-    rows.push({ key, value: value as Record<string, unknown>, terms: [] })
-  }
-  if (selectiveKeys) {
-    for (const key of selectiveKeys) pushRow(key, collection.get(key))
-  } else {
-    for (const [key, value] of collection.entries()) pushRow(key, value)
+  for (const [key, value] of collection.entries()) {
+    if (whereFilter?.(value) === false) continue
+    rows.push({
+      key,
+      value: value as Record<string, unknown>,
+      terms: [],
+    })
   }
 
   rows.sort(compare)

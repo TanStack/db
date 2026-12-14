@@ -457,10 +457,7 @@ export class CollectionSubscription
     }
     // Eager demand is satisfied by the complete ready snapshot, never by a
     // subset acquisition or the partial state of a loading sync run.
-    if (
-      this.collection.config.syncMode !== `on-demand` &&
-      this.collection.status !== `ready`
-    ) {
+    if (this.isEagerSync && this.collection.status !== `ready`) {
       return
     }
 
@@ -1149,7 +1146,7 @@ export class CollectionSubscription
   ): SubsetAcquisitionRecord {
     // Detached demand has no physical work. Eager sync never passes subset
     // options to an adapter. Neither needs an abortable acquisition yet.
-    if (detached || this.collection.config.syncMode !== `on-demand`) {
+    if (detached || this.isEagerSync) {
       return {
         options: requestOptions,
         syncRunGeneration: this.collection._sync.getSyncRunGeneration(),
@@ -1784,10 +1781,7 @@ export class CollectionSubscription
     }
     // Cleanup discards rows without publishing deletes. Eager sources publish
     // their installed state; subset sources must first finish reacquisition.
-    if (
-      this.collection.config.syncMode !== `on-demand` &&
-      !this.isBufferingForTruncate
-    ) {
+    if (this.isEagerSync && !this.isBufferingForTruncate) {
       for (const [key, value] of this.stalePublishedRows) {
         if (this.collection.has(key)) continue
         this.stalePublishedRows.delete(key)

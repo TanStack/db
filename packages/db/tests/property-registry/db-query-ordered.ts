@@ -8,6 +8,7 @@ import type { ConvertedOwnerGroup } from './index.js'
 export const generatedProperties: ReadonlyArray<string> = [
   `pagination.eager-window-direct-return`,
   `pagination.eager-window-settlement`,
+  `ordered-work.eager-intra-prefix-update`,
 ]
 
 // pagination-oracle.property.test.ts
@@ -88,7 +89,7 @@ const orderedWorkOwners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/query/ordered-work-oracle.property.test.ts`,
     `ordered-work`,
-    `work-order-term-parity work-finite-prefix-parity work-value-update work-anti-join-existing-row work-none-filter-bound work-left-join-bound work-joined-demand-settles work-joined-demand-waits work-joined-filter-refill work-joined-filter-stops work-underfilled-source work-eager-fixed work-optimistic-window work-installed-departure work-compiler-cache work-joined-plan`,
+    `work-order-term-parity work-finite-prefix-parity work-value-update work-anti-join-existing-row work-none-filter-bound work-left-join-bound work-joined-demand-settles work-joined-demand-waits work-joined-filter-refill work-joined-filter-stops work-underfilled-source work-eager-fixed work-optimistic-window work-installed-departure work-compiler-cache work-joined-plan eager-intra-prefix-update`,
   ],
 ]
 

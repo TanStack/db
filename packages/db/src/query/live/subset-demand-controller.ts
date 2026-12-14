@@ -36,8 +36,10 @@ export type DemandUpdate = {
 
 /**
  * Keeps lazy subset requests aligned with the current relation of demanded
- * keys. Growth loads only new keys. Churn replaces fragmented coverage after
- * the replacement applies, so prior coverage remains live in the meantime.
+ * keys. For on-demand sources, growth loads only new keys and churn replaces
+ * fragmented coverage after the replacement applies, keeping prior coverage
+ * live in the meantime. For eager non-deferred sources (all rows local),
+ * newly added keys are snapshotted directly without retaining segment churn.
  */
 export class SubsetDemandController {
   private readonly states = new Map<string, DemandState>()

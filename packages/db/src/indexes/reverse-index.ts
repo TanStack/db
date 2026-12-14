@@ -1,10 +1,15 @@
 import { compareKeys } from '@tanstack/db-ivm'
-import { INDEX_RUNTIME, reversedRangeOperation } from './index-runtime.js'
+import {
+  INDEX_RUNTIME,
+  readExactBucket,
+  reversedRangeOperation,
+} from './index-runtime.js'
 import type { IndexRuntime } from './index-runtime.js'
 import type {
   IndexInterface,
   IndexOperation,
   IndexReader,
+  KeyBucket,
   RangeOperation,
 } from './base-index'
 import type { RangeQueryOptions } from './btree-index'
@@ -46,6 +51,10 @@ export class ReverseIndex<
 
   lookup(operation: IndexOperation, value: any): Set<TKey> {
     return this.originalIndex.lookup(originalOperation(operation), value)
+  }
+
+  [readExactBucket](value: unknown): KeyBucket<TKey> | undefined {
+    return this.originalIndex[readExactBucket]?.(value)
   }
 
   rangeQuery(options: RangeQueryOptions = {}): Set<TKey> {

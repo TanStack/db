@@ -859,24 +859,28 @@ async function measureAtScale(
   const measuredIters = 15
   forceGc()
   const heapBefore = process.memoryUsage().heapUsed
-  await inspector.post(`HeapProfiler.startSampling`, {
-    samplingInterval: 2048,
-  })
 
   const samples: Array<number> = []
+  let totalAllocBytes = 0
   for (let i = 0; i < measuredIters; i++) {
+    await inspector.post(`HeapProfiler.startSampling`, {
+      samplingInterval: 2048,
+      includeObjectsCollectedByMajorGC: true,
+      includeObjectsCollectedByMinorGC: true,
+    })
     const t0 = performance.now()
     const cleanup = runWrite(100 + i)
     await flushMicrotasks()
     samples.push(performance.now() - t0)
+    const { profile } = (await inspector.post(`HeapProfiler.stopSampling`)) as {
+      profile: { head: SamplingProfileNode }
+    }
+    totalAllocBytes += sumSampledBytes(profile.head)
     cleanup()
     await flushMicrotasks()
   }
 
-  const { profile } = (await inspector.post(`HeapProfiler.stopSampling`)) as {
-    profile: { head: SamplingProfileNode }
-  }
-  const allocBytesPerOp = sumSampledBytes(profile.head) / measuredIters
+  const allocBytesPerOp = totalAllocBytes / measuredIters
 
   forceGc()
   const heapAfter = process.memoryUsage().heapUsed
