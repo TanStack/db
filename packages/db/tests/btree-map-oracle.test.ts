@@ -4,6 +4,7 @@ import { BTree } from '../src/utils/btree.js'
 import { oracleProperty } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
   rejectAt,
@@ -224,12 +225,32 @@ describe(`BTree Map oracle`, () => {
       ),
       runs: 100,
       fixedSeeds: [20260930],
+      states: [`overwrite false on existing key`],
+      constructed: [
+        {
+          name: `overwrite: false on an existing key`,
+          enters: [`overwrite false on existing key`],
+          build: ([nodeSize, actions]) => {
+            const key = actions[0]?.key ?? 0
+            return [
+              nodeSize,
+              [
+                { type: `put`, key, v: 1, overwrite: true },
+                { type: `put`, key, v: 2, overwrite: false },
+                ...actions,
+              ],
+            ]
+          },
+        },
+      ],
     },
     resolve: ([nodeSize, actions]) => ({ nodeSize, actions }),
     model: recordedAssertionJudgment,
     driver: (plan, observe) =>
       recordAssertionJudgment(`BTree Map refinement`, plan, observe, () =>
-        runMapHistory(plan.nodeSize, plan.actions),
+        runMapHistory(plan.nodeSize, plan.actions, () =>
+          observe(`reach`, `overwrite false on existing key`),
+        ),
       ),
     check: forwardAssertionJudgment,
     // Each calibration replays its old body. The refinement check must reject
@@ -393,6 +414,147 @@ describe(`BTree Map oracle`, () => {
     driver: (plan, observe) =>
       recordAssertionJudgment(`BTree Map refinement`, plan, observe, () =>
         runDenseCuts(plan.nodeSize),
+      ),
+    check: forwardAssertionJudgment,
+  })
+
+  // Comparator-equal object keys distinguish key replacement from key
+  // preservation across internal router nodes: overwriting the maximum key in a
+  // multi-level tree must update internal router maxKey() as well as leaf data.
+  type KeyedObject = { key: number; rev: number }
+  type ObjectKeyAction =
+    | { type: `put`; key: number; overwrite: boolean }
+    | { type: `delete`; key: number }
+
+  const arbitraryObjectKeyAction: fc.Arbitrary<ObjectKeyAction> = fc.oneof(
+    fc.record({
+      type: fc.constant(`put` as const),
+      key: fc.integer({ min: 0, max: 31 }),
+      overwrite: fc.boolean(),
+    }),
+    fc.record({
+      type: fc.constant(`delete` as const),
+      key: fc.integer({ min: 0, max: 31 }),
+    }),
+  )
+
+  oracleProperty<
+    [number, Array<ObjectKeyAction>],
+    Verdict,
+    { nodeSize: number; actions: Array<ObjectKeyAction> }
+  >({
+    id: `btree-map.comparator-equal-overwrite`,
+    law: {
+      statement: `When a comparator treats two distinct key objects as equal, set(..., overwrite = true) replaces both the stored key object and payload across leaf and internal router observations (including maxKey() and nextLowerPair(undefined)), whereas overwrite = false preserves both.`,
+      authority: btreeAuthority,
+      limits: `Object keys { key: 0..31, rev } ordered by key with node sizes 4 through 6.`,
+    },
+    owns: [`src/utils/btree.ts`],
+    histories: {
+      arbitrary: fc.tuple(
+        fc.integer({ min: 4, max: 6 }),
+        fc.array(arbitraryObjectKeyAction, { minLength: 1, maxLength: 48 }),
+      ),
+      runs: 60,
+      fixedSeeds: [20261213],
+      states: [
+        `overwrite max key in multi-level tree`,
+        `overwrite false on existing key`,
+      ],
+      constructed: [
+        {
+          name: `overwrite max key in a multi-level tree and overwrite: false on existing key`,
+          enters: [
+            `overwrite max key in multi-level tree`,
+            `overwrite false on existing key`,
+          ],
+          build: ([nodeSize, actions]) => {
+            const count = nodeSize * 2 + 1
+            const prefix: Array<ObjectKeyAction> = []
+            for (let k = 0; k < count; k++) {
+              prefix.push({ type: `put`, key: k, overwrite: true })
+            }
+            prefix.push({ type: `put`, key: count - 1, overwrite: true })
+            prefix.push({ type: `put`, key: count - 1, overwrite: false })
+            return [nodeSize, [...prefix, ...actions]]
+          },
+        },
+      ],
+    },
+    resolve: ([nodeSize, actions]) => ({ nodeSize, actions }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `BTree comparator-equal overwrite`,
+        plan,
+        observe,
+        () => {
+          const tree = new BTree<KeyedObject, Payload>(
+            (a, b) => a.key - b.key,
+            plan.nodeSize,
+          )
+          const model = new Map<
+            number,
+            { key: KeyedObject; value: Payload }
+          >()
+          let rev = 0
+          for (const action of plan.actions) {
+            if (action.type === `put`) {
+              const nextKey: KeyedObject = { key: action.key, rev: ++rev }
+              const nextVal: Payload = { v: rev }
+              const existing = model.get(action.key)
+              const currentMax =
+                model.size > 0 ? Math.max(...model.keys()) : undefined
+              if (existing && !action.overwrite) {
+                observe(`reach`, `overwrite false on existing key`)
+              }
+              if (
+                existing &&
+                action.overwrite &&
+                model.size > plan.nodeSize &&
+                action.key === currentMax
+              ) {
+                observe(`reach`, `overwrite max key in multi-level tree`)
+              }
+              const inserted = !existing
+              if (inserted || action.overwrite) {
+                model.set(action.key, { key: nextKey, value: nextVal })
+              }
+              const actualInserted = tree.set(
+                nextKey,
+                nextVal,
+                action.overwrite,
+              )
+              oracleAssertion(`comparator-equal.set`, () =>
+                expect(actualInserted).toBe(inserted),
+              )
+            } else {
+              const expectedDeleted = model.delete(action.key)
+              const actualDeleted = tree.delete({ key: action.key, rev: 0 })
+              oracleAssertion(`comparator-equal.delete`, () =>
+                expect(actualDeleted).toBe(expectedDeleted),
+              )
+            }
+            const sortedKeys = [...model.keys()].sort((a, b) => a - b)
+            const minEntry =
+              sortedKeys.length > 0 ? model.get(sortedKeys[0]!) : undefined
+            const maxEntry =
+              sortedKeys.length > 0
+                ? model.get(sortedKeys[sortedKeys.length - 1]!)
+                : undefined
+            oracleAssertion(`comparator-equal.minKey`, () =>
+              expect(tree.minKey()).toBe(minEntry?.key),
+            )
+            oracleAssertion(`comparator-equal.maxKey`, () =>
+              expect(tree.maxKey()).toBe(maxEntry?.key),
+            )
+            oracleAssertion(`comparator-equal.nextLowerPair`, () =>
+              expect(tree.nextLowerPair(undefined)).toEqual(
+                maxEntry ? [maxEntry.key, maxEntry.value] : undefined,
+              ),
+            )
+          }
+        },
       ),
     check: forwardAssertionJudgment,
   })

@@ -23,7 +23,7 @@ type DemandSegment = {
 
 type DemandState = {
   keys: Map<string, unknown>
-  rawKeys?: ReadonlySet<unknown>
+  rawKeys: ReadonlySet<unknown>
   segments: Array<DemandSegment>
 }
 
@@ -292,7 +292,7 @@ export function hasPendingJoinedWork(
 }
 
 function canonicalizeKeys(
-  keys: Set<unknown>,
+  keys: ReadonlySet<unknown>,
   valueIdentity: ValueIdentity,
 ): Map<string, unknown> {
   return new Map(
@@ -351,6 +351,12 @@ function startSegment(
       observed = true
       if (!(result instanceof Promise)) {
         segment.state = `settled`
+        if (
+          !options.signal?.aborted &&
+          !subscription.pendingTruncateReplacement
+        ) {
+          onOutcome()
+        }
         return
       }
       segment.state = `pending`

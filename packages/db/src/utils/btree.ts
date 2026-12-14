@@ -437,7 +437,10 @@ class BNodeInternal<K, V> extends BNode<K, V> {
     }
 
     const result = child.set(key, value, tree, overwrite)
-    if (result === false) return false
+    if (result === false) {
+      if (overwrite) this.keys[i] = child.maxKey()!
+      return false
+    }
     this.keys[i] = child.maxKey()!
     if (result === true) return true
 

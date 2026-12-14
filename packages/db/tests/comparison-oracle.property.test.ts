@@ -281,12 +281,24 @@ describe(`ascComparator property-based tests`, () => {
     )
 
     comparisonProperty([fc.string(), fc.string()])(
-      `lexical sort: antisymmetry holds for strings`,
+      `lexical sort: antisymmetry and UTF-16 code-unit order hold for strings`,
       (a, b) => {
         const ab = ascComparator(a, b, lexicalOpts)
         const ba = ascComparator(b, a, lexicalOpts)
         expect(checkAntisymmetry(ab, ba)).toBe(true)
-        expect(Math.sign(ab)).toBe(a < b ? -1 : a > b ? 1 : 0)
+        const len = Math.min(a.length, b.length)
+        let expected: -1 | 0 | 1 = 0
+        for (let i = 0; i < len; i++) {
+          const diff = a.charCodeAt(i) - b.charCodeAt(i)
+          if (diff !== 0) {
+            expected = diff < 0 ? -1 : 1
+            break
+          }
+        }
+        if (expected === 0 && a.length !== b.length) {
+          expected = a.length < b.length ? -1 : 1
+        }
+        expect(sign(ab)).toBe(expected)
       },
     )
   })

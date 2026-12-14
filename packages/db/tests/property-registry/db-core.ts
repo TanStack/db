@@ -35,6 +35,8 @@ export const enumeratedProperties: ReadonlyArray<string> = [
   `btree-map.infinite-comparator`,
   `btree-map.long-campaign`,
   `btree-map.dense-cuts`,
+  `btree-map.comparator-equal-overwrite`,
+  `lazy-demand.compiled-presence`,
   `comparison.non-finite-witnesses`,
   `comparison.signed-infinity-custom`,
   `comparison.temporal-witnesses`,

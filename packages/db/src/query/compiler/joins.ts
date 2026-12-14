@@ -77,10 +77,23 @@ export type LazyDemandPlan = {
   SubsetDemandController: typeof SubsetDemandController
 }
 
+/**
+ * Internal zero-copy demand callback for trusted receivers (`CollectionConfigBuilder`,
+ * `Effect`) that never mutate the received `ReadonlySet`. Public `compileQuery`
+ * callers receive a fresh `Set` via `setDemand`.
+ * @internal
+ */
+export const INTERNAL_SET_DEMAND = Symbol(`internalSetDemand`)
+
 /** Callbacks for managing lazy-loaded collections in optimized joins */
 export type LazyCollectionCallbacks = {
   plans?: Array<LazyDemandPlan>
-  setDemand?: (plan: LazyDemandPlan, keys: ReadonlySet<unknown>) => void
+  setDemand?: (plan: LazyDemandPlan, keys: Set<unknown>) => void
+  /** @internal */
+  [INTERNAL_SET_DEMAND]?: (
+    plan: LazyDemandPlan,
+    keys: ReadonlySet<unknown>,
+  ) => void
 }
 
 type JoinInputValue = [
@@ -446,10 +459,16 @@ export function processJoins(
             }
             for (let index = 0; index < lazyTargets.length; index++) {
               const target = lazyTargets[index]!
-              callbacks[target.sourceId]?.setDemand?.(
-                demandPlans[index]!,
-                activeDemandKeys,
-              )
+              const targetCallbacks = callbacks[target.sourceId]
+              const internalSetDemand = targetCallbacks?.[INTERNAL_SET_DEMAND]
+              if (internalSetDemand) {
+                internalSetDemand(demandPlans[index]!, activeDemandKeys)
+              } else if (targetCallbacks?.setDemand) {
+                targetCallbacks.setDemand(
+                  demandPlans[index]!,
+                  new Set(activeDemandKeys),
+                )
+              }
             }
           }),
         )

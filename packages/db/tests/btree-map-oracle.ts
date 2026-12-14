@@ -37,11 +37,22 @@ export const arbitraryAction: fc.Arbitrary<Action> = fc.oneof(
 // TANSTACK_DB_ORACLE_PROPERTY=btree-map.history with
 // `pnpm exec vitest run packages/db/tests/btree-map-oracle.test.ts`.
 
-export function runMapHistory(nodeSize: number, actions: Array<Action>): void {
+export function runMapHistory(
+  nodeSize: number,
+  actions: Array<Action>,
+  onOverwriteBlocked?: () => void,
+): void {
   const tree = new BTree<number, Payload>((a, b) => a - b, nodeSize)
   const model: ReferenceModel = new Map()
   expectRefinement(tree, model, 0)
   for (const action of actions) {
+    if (
+      action.type === `put` &&
+      action.overwrite === false &&
+      model.has(action.key)
+    ) {
+      onOverwriteBlocked?.()
+    }
     applyAction(tree, model, action)
     expectRefinement(tree, model, action.key)
   }
@@ -50,7 +61,7 @@ export function runMapHistory(nodeSize: number, actions: Array<Action>): void {
 export const mapHistoryProperty = fc.property(
   fc.integer({ min: 4, max: 8 }),
   fc.array(arbitraryAction, { minLength: 1, maxLength: 64 }),
-  runMapHistory,
+  (nodeSize, actions) => runMapHistory(nodeSize, actions),
 )
 
 // The model uses only Map operations and the declared numeric order. It does

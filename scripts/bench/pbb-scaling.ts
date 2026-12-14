@@ -321,20 +321,27 @@ async function measureAtScale(
   await flushMicrotasks()
   const hydrateMs = performance.now() - h0
 
-  // Pick visible open issue IDs (newest)
-  const targetIssueIds: Array<number> = []
-  for (
-    let i = issuesData.length - 1;
-    i >= 0 && targetIssueIds.length < scenario.batchSize;
-    i--
-  ) {
-    if (issuesData[i]!.status === `open`) {
-      targetIssueIds.push(issuesData[i]!.id)
-    }
-  }
+  // Pick target issue IDs from the actual visible query window so both
+  // `createdAt` (desc) and `title` (asc) queries mutate visible rows.
   const issueById = new Map(issuesData.map((r) => [r.id, r]))
   const userById = new Map(usersData.map((r) => [r.id, r]))
   const commentById = new Map(commentsData.map((r) => [r.id, r]))
+  const visibleIds = query.toArray
+    .map((row) => {
+      const candidate = row as { id?: number; issue?: { id?: number } }
+      return typeof candidate.id === `number`
+        ? candidate.id
+        : candidate.issue?.id
+    })
+    .filter((id): id is number => id !== undefined && issueById.has(id))
+    .slice(0, scenario.batchSize)
+  const targetIssueIds: Array<number> =
+    visibleIds.length > 0
+      ? visibleIds
+      : issuesData
+          .filter((r) => r.status === `open`)
+          .slice(0, scenario.batchSize)
+          .map((r) => r.id)
   const targetUserIds = targetIssueIds.map((id) => issueById.get(id)!.authorId)
   const targetCommentIds = commentsData
     .filter((c) => targetIssueIds.includes(c.issueId))
@@ -355,7 +362,10 @@ async function measureAtScale(
           if (scenario.mutationKind === `delete`) {
             users.utils.write({ type: `delete`, value: u })
           } else {
-            const next = { ...u, name: `User ${u.id} t${iter}` }
+            const next =
+              scenario.mutationKind === `keyUpdate`
+                ? { ...u, name: `User ${u.id} t${iter}` }
+                : { ...u, reputation: u.reputation + 1 }
             userById.set(u.id, next)
             users.utils.write({ type: `update`, value: next })
           }
@@ -381,7 +391,11 @@ async function measureAtScale(
             users.delete(u.id)
           } else {
             users.update(u.id, (d) => {
-              d.name = `User ${u.id} t${iter}`
+              if (scenario.mutationKind === `keyUpdate`) {
+                d.name = `User ${u.id} t${iter}`
+              } else {
+                d.reputation += 1
+              }
             })
           }
         }
@@ -457,6 +471,10 @@ async function measureAtScale(
                   ...issue,
                   authorId: 1 + (issue.authorId % n),
                   createdAt: issue.createdAt + 1,
+                  title:
+                    scenario.sortField === `title`
+                      ? `Issue ${String(issue.id).padStart(5, `0`)} t${iter}`
+                      : issue.title,
                   updateTick: iter,
                 }
               : {
@@ -493,6 +511,9 @@ async function measureAtScale(
             if (scenario.mutationKind === `keyUpdate`) {
               d.authorId = 1 + (d.authorId % n)
               d.createdAt += 1
+              if (scenario.sortField === `title`) {
+                d.title = `Issue ${String(issue.id).padStart(5, `0`)} t${iter}`
+              }
             } else {
               d.body = `Body ${issue.id} t${iter}`
             }

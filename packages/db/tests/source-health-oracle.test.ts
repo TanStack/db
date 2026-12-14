@@ -4742,6 +4742,7 @@ function reportRequests(
     serial: number
     keys: Set<number>
     thrown: boolean
+    sync?: boolean
   }>,
   aborted: ReadonlySet<number>,
   replayMade: boolean,
@@ -4764,7 +4765,7 @@ function reportRequests(
     demand.requested.set(load.serial, load.keys)
     demand.pending.push(load)
     if (load.replay) demand.replayActive = true
-    return { load, thrown: request.thrown }
+    return { load, thrown: request.thrown, sync: request.sync ?? false }
   })
   // An aborted load is over: it decides nothing and holds nothing. The
   // replay succeeds only as a replacement for the demand that remains, and
@@ -4775,11 +4776,14 @@ function reportRequests(
     demand.requested.delete(serial)
     demand.replayFailedLoads.delete(serial)
   }
-  // A load that threw is a rejection, which core sees once the step's
+  // A load that threw is a rejection, and a load that returned synchronously
+  // (`true`) is an immediate success; core sees both once the step's
   // synchronous work, including its aborts, is done.
-  for (const { load, thrown } of reported)
-    if (thrown && demand.pending.includes(load))
-      settleDemandLoad(model, load, false)
+  for (const { load, thrown, sync } of reported) {
+    if (!demand.pending.includes(load)) continue
+    if (thrown) settleDemandLoad(model, load, false)
+    else if (sync) settleDemandLoad(model, load, true)
+  }
   settleReplay(model)
 }
 
@@ -6068,6 +6072,7 @@ type LazyStep =
         | `settle-last-ok`
         | `settle-last-fail`
         | `throw-next`
+        | `sync-next`
         | `reload-in-load`
         | `reload`
         | `truncate`
@@ -6129,6 +6134,7 @@ function applyLazyStep(
     case `settle-last-ok`:
     case `settle-last-fail`:
     case `throw-next`:
+    case `sync-next`:
     case `reload-in-load`:
       // A reload from inside the adapter's loadSubset call rejects and
       // changes nothing, as one from inside sync() does.
@@ -6197,6 +6203,7 @@ const lazyReachStates = [
   `failed replay lists several failed loads`,
   `reload keeps a row the provider deleted`,
   `replay verdict lists an open failure again`,
+  `synchronous retry clears request error`,
 ] as const
 type LazyReach = { reach: (state: (typeof lazyReachStates)[number]) => void }
 
@@ -6264,6 +6271,7 @@ async function runLazyHistory(
     serial: number
     keys: Set<number>
     thrown: boolean
+    sync?: boolean
   }> = []
   const aborted = new Set<number>()
   // Adapter loads not yet settled or aborted: what the adapter still serves.
@@ -6275,6 +6283,7 @@ async function runLazyHistory(
   let run = 0
   let serials = 0
   let throwNext = false
+  let syncNext = false
   // The next load the query requests calls children.reload() from inside
   // the adapter's loadSubset, and the driver keeps what it returned.
   let reloadInLoad = false
@@ -6351,6 +6360,8 @@ async function runLazyHistory(
             const serial = ++serials
             const thrown = throwNext
             throwNext = false
+            const sync = !thrown && syncNext
+            syncNext = false
             if (reloadInLoad) {
               reloadInLoad = false
               // Read at the call, from the public node: the call's own
@@ -6362,7 +6373,7 @@ async function runLazyHistory(
               promise.catch(() => undefined)
               reentrantReloads.push({ promise, inFlight })
             }
-            requests.push({ serial, keys, thrown })
+            requests.push({ serial, keys, thrown, sync })
             loadKeys.set(serial, keys)
             loadRuns.set(serial, thisRun)
             // The adapter sees every abort, also of a request that threw:
@@ -6373,18 +6384,7 @@ async function runLazyHistory(
               causes.set(serial, cause)
               throw cause
             }
-            const deferred = createDeferred<void>()
-            loads.push({ serial, deferred })
-            live.set(serial, keys)
-            // The adapter honours an abort: it stops the request and rejects
-            // it.
-            options.signal?.addEventListener(`abort`, () => {
-              live.delete(serial)
-              const index = loads.findIndex((load) => load.serial === serial)
-              if (index !== -1) loads.splice(index, 1)
-              deferred.reject(new DOMException(`aborted`, `AbortError`))
-            })
-            return deferred.promise.then(() => {
+            const writeServedRows = () => {
               params.begin()
               // A diffing adapter: an update for a child the Collection
               // holds, such as one a reload kept, and an insert otherwise.
@@ -6404,7 +6404,23 @@ async function runLazyHistory(
                 })
               }
               params.commit()
+            }
+            if (sync) {
+              writeServedRows()
+              return true
+            }
+            const deferred = createDeferred<void>()
+            loads.push({ serial, deferred })
+            live.set(serial, keys)
+            // The adapter honours an abort: it stops the request and rejects
+            // it.
+            options.signal?.addEventListener(`abort`, () => {
+              live.delete(serial)
+              const index = loads.findIndex((load) => load.serial === serial)
+              if (index !== -1) loads.splice(index, 1)
+              deferred.reject(new DOMException(`aborted`, `AbortError`))
             })
+            return deferred.promise.then(writeServedRows)
           },
         }
       },
@@ -6427,7 +6443,25 @@ async function runLazyHistory(
   const report = (replayMade = false) => {
     const reported = requests.splice(0)
     if (reported.some((request) => request.thrown)) reach?.reach(`load throws`)
+    const hadRequestErrors = expectedRequestError(model.demand) !== null
+    for (const request of reported) {
+      if (
+        request.sync &&
+        !aborted.has(request.serial) &&
+        loadRuns.get(request.serial) === run
+      ) {
+        const written = [...request.keys].filter((key) => !model.gone.has(key))
+        commitLoad(model, model.source, written)
+      }
+    }
     reportRequests(model, reported, aborted, replayMade)
+    if (
+      hadRequestErrors &&
+      reported.some((request) => request.sync) &&
+      expectedRequestError(model.demand) === null
+    ) {
+      reach?.reach(`synchronous retry clears request error`)
+    }
     aborted.clear()
   }
   // Settle loads at the adapter and report each outcome to the model. A
@@ -6668,6 +6702,8 @@ async function runLazyHistory(
         }
       } else if (step.kind === `throw-next`) {
         throwNext = true
+      } else if (step.kind === `sync-next`) {
+        syncNext = true
       } else if (step.kind === `reload-in-load`) {
         reloadInLoad = true
       } else if (step.kind === `reload`) {
@@ -6897,6 +6933,7 @@ describe(`lazy join demand grammar`, () => {
         `settle-last-ok` as const,
         `settle-last-fail` as const,
         `throw-next` as const,
+        `sync-next` as const,
         `reload-in-load` as const,
         `reload` as const,
         `truncate` as const,
@@ -7947,6 +7984,18 @@ describe(`lazy join demand grammar`, () => {
         { kind: `unparent`, key: 1 },
         { kind: `reload` },
         { kind: `settle-last-fail` },
+      ],
+      holdChildReady: false,
+    },
+    // A failed lazy load followed by a synchronous retry (`loadSubset` returns
+    // `true`) clears the query's request error.
+    {
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `parent`, key: 2 },
+        { kind: `settle-fail` },
+        { kind: `sync-next` },
+        { kind: `parent`, key: 3 },
       ],
       holdChildReady: false,
     },

@@ -9,6 +9,7 @@ import { buildHealthTree, healthNode } from '../collection/health-tree.js'
 import { isFailedStatus } from '../live-query-primitives.js'
 import { getIndexRuntimeFromReader } from '../indexes/index-runtime.js'
 import { compileQuery } from './compiler/index.js'
+import { INTERNAL_SET_DEMAND } from './compiler/joins.js'
 import { normalizeExpressionPaths } from './compiler/expressions.js'
 import { getBuilderFromConfig } from './live/collection-registry.js'
 import { scheduleQueryGraphRun } from './live/graph-scheduler.js'
@@ -735,13 +736,15 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
 
       const lazyCallbacks = this.lazySourcesCallbacks[sourceId]
       if (lazyCallbacks) {
-        lazyCallbacks.setDemand = (
+        const handleDemand = (
           plan: LazyDemandPlan,
           keys: ReadonlySet<unknown>,
         ) => this.setDemand(subscription, plan, keys)
+        lazyCallbacks.setDemand = handleDemand
+        lazyCallbacks[INTERNAL_SET_DEMAND] = handleDemand
         for (const plan of lazyCallbacks.plans ?? []) {
           if (plan.initialKeys.size > 0) {
-            lazyCallbacks.setDemand(plan, plan.initialKeys)
+            handleDemand(plan, plan.initialKeys)
           }
         }
       }
