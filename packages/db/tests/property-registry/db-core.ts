@@ -3,6 +3,11 @@
 // (2026-11-11) added. See index.ts.
 import type { ConvertedOwnerGroup } from './index.js'
 
+export const generatedProperties: ReadonlyArray<string> = [
+  `btree-map.comparator-equal-overwrite`,
+  `lazy-demand.compiled-presence`,
+]
+
 // The framework drivers that register the shared window-history oracle, with
 // the test file that registers each (the same list as the replay manifest's
 // window-history owners).
@@ -35,8 +40,6 @@ export const enumeratedProperties: ReadonlyArray<string> = [
   `btree-map.infinite-comparator`,
   `btree-map.long-campaign`,
   `btree-map.dense-cuts`,
-  `btree-map.comparator-equal-overwrite`,
-  `lazy-demand.compiled-presence`,
   `comparison.non-finite-witnesses`,
   `comparison.signed-infinity-custom`,
   `comparison.temporal-witnesses`,
@@ -143,7 +146,12 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/btree-map-oracle.test.ts`,
     `btree-map`,
-    `split-comparator infinite-comparator long-campaign dense-cuts`,
+    `split-comparator infinite-comparator long-campaign dense-cuts comparator-equal-overwrite`,
+  ],
+  [
+    `db/tests/query/compiler/lazy-demand-oracle.test.ts`,
+    `lazy-demand`,
+    `compiled-presence`,
   ],
   [
     `db/tests/comparison-oracle.property.test.ts`,
