@@ -30,9 +30,10 @@ export const convertedEnumeratedProperties: ReadonlySet<string> = new Set(
   groups.flatMap((group) => group.enumeratedProperties),
 )
 // The converted areas that retain arbitrary histories register generated campaigns.
-export const convertedGeneratedProperties: ReadonlySet<string> = new Set(
-  [...dbCore.generatedProperties, ...dbQueryOrdered.generatedProperties],
-)
+export const convertedGeneratedProperties: ReadonlySet<string> = new Set([
+  ...dbCore.generatedProperties,
+  ...dbQueryOrdered.generatedProperties,
+])
 export const convertedProperties: ReadonlyArray<string> = [
   ...convertedEnumeratedProperties,
   ...convertedGeneratedProperties,
