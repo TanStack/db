@@ -23,6 +23,7 @@ type DemandSegment = {
 
 type DemandState = {
   keys: Map<string, unknown>
+  rawKeys?: Set<unknown>
   segments: Array<DemandSegment>
 }
 
@@ -71,8 +72,15 @@ export class SubsetDemandController {
     plan: LazyDemandPlan,
     keys: Set<unknown>,
   ): DemandUpdate {
-    const nextKeys = canonicalizeKeys(keys, this.valueIdentity)
     const previous = this.states.get(plan.id)
+    if (
+      previous &&
+      previous.rawKeys === keys &&
+      !previous.segments.some((segment) => segment.state === `failed`)
+    ) {
+      return { changed: false, empty: previous.keys.size === 0, ready: true }
+    }
+    const nextKeys = canonicalizeKeys(keys, this.valueIdentity)
     const hasFailedCoverage = previous?.segments.some(
       (segment) =>
         segment.state === `failed` && intersects(segment.keys, nextKeys),
@@ -82,6 +90,7 @@ export class SubsetDemandController {
       equalKeySets(previous.keys, nextKeys) &&
       !hasFailedCoverage
     ) {
+      previous.rawKeys = keys
       return { changed: false, empty: nextKeys.size === 0, ready: true }
     }
 
@@ -100,7 +109,7 @@ export class SubsetDemandController {
         segment.state === `failed` &&
         equalKeySets(segment.keys, nextKeys),
     )
-    const state: DemandState = { keys: nextKeys, segments }
+    const state: DemandState = { keys: nextKeys, rawKeys: keys, segments }
     this.states.set(plan.id, state)
     // A key the plan no longer needs shows no request error.
     for (const key of previous?.keys.keys() ?? [])

@@ -377,6 +377,7 @@ export function processJoins(
           string,
           { key: unknown; weight: number }
         >()
+        let activeDemandKeys = new Set<unknown>()
 
         const activePipeline =
           activeSource === `main` ? mainPipeline : joinedPipeline
@@ -398,12 +399,22 @@ export function processJoins(
           [key: string, value: JoinInputValue]
         > = activePipeline.pipe(
           tap((data) => {
+            const wasEmpty = demandWeights.size === 0
+            const touchedBefore = wasEmpty
+              ? undefined
+              : new Map<string, boolean>()
+            let demandChanged = false
             for (const [
               [joinKey, [, , joinValue]],
               weight,
             ] of data.getInner()) {
               if (joinValue == null) continue
               const previous = demandWeights.get(joinKey)
+              if (touchedBefore && !touchedBefore.has(joinKey))
+                touchedBefore.set(
+                  joinKey,
+                  previous !== undefined && previous.weight > 0,
+                )
               const nextWeight = (previous?.weight ?? 0) + weight
               if (nextWeight === 0) {
                 demandWeights.delete(joinKey)
@@ -412,17 +423,33 @@ export function processJoins(
                   key: previous?.key ?? joinValue,
                   weight: nextWeight,
                 })
+                if (wasEmpty && nextWeight > 0) demandChanged = true
               }
             }
 
-            const keys = new Set(
-              [...demandWeights.values()]
-                .filter(({ weight }) => weight > 0)
-                .map(({ key }) => key),
-            )
+            if (touchedBefore) {
+              for (const [joinKey, wasPositive] of touchedBefore) {
+                const current = demandWeights.get(joinKey)
+                const isPositive = current !== undefined && current.weight > 0
+                if (wasPositive !== isPositive) {
+                  demandChanged = true
+                  break
+                }
+              }
+            }
+            if (demandChanged) {
+              const nextKeys = new Set<unknown>()
+              for (const entry of demandWeights.values()) {
+                if (entry.weight > 0) nextKeys.add(entry.key)
+              }
+              activeDemandKeys = nextKeys
+            }
             for (let index = 0; index < lazyTargets.length; index++) {
               const target = lazyTargets[index]!
-              callbacks[target.sourceId]?.setDemand?.(demandPlans[index]!, keys)
+              callbacks[target.sourceId]?.setDemand?.(
+                demandPlans[index]!,
+                activeDemandKeys,
+              )
             }
           }),
         )
