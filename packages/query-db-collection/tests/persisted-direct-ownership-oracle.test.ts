@@ -1,6 +1,7 @@
 /** Controlled and real SQLite receivers of the primary ownership judgment. */
 import { describe } from 'vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
+import { oracleCellId } from '../../db/tests/oracle-config'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { createStartupHost } from '../../db-adapter-conformance/tests/persisted-startup-host'
 import { persistedDirectOwnershipOptions } from './persisted-direct-ownership-oracle'
@@ -22,6 +23,8 @@ for (const host of ['controlled', 'node-sqlite'] as const)
     oracleProperty({
       owns: ['src/query.ts#queryCollectionOptions'],
       ...options,
+      // One law per storage host, each with its own cell id.
+      id: oracleCellId(options.id, host),
       check: (h, trace, expected) => options.check(h, trace, expected),
     })
   })

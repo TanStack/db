@@ -444,6 +444,21 @@ describe(`BTree Map oracle`, () => {
       }),
     },
   )
+  const generatedOverwriteReachPrefix = (
+    nodeSize: number,
+  ): Array<ObjectKeyAction> => {
+    const count = nodeSize * 2 + 1
+    const prefix = Array.from<ObjectKeyAction>({ length: count }, (_, key) => ({
+      type: `put`,
+      key,
+      overwrite: true,
+    }))
+    prefix.push(
+      { type: `put`, key: count - 1, overwrite: true },
+      { type: `put`, key: count - 1, overwrite: false },
+    )
+    return prefix
+  }
 
   oracleProperty<
     [number, Array<ObjectKeyAction>],
@@ -458,10 +473,21 @@ describe(`BTree Map oracle`, () => {
     },
     owns: [`src/utils/btree.ts`],
     histories: {
-      arbitrary: fc.tuple(
-        fc.integer({ min: 4, max: 6 }),
-        fc.array(arbitraryObjectKeyAction, { minLength: 1, maxLength: 48 }),
-      ),
+      arbitrary: fc
+        .tuple(
+          fc.integer({ min: 4, max: 6 }),
+          fc.array(arbitraryObjectKeyAction, { minLength: 1, maxLength: 48 }),
+        )
+        .map(
+          ([nodeSize, actions]) => [
+            nodeSize,
+            [...generatedOverwriteReachPrefix(nodeSize), ...actions],
+          ],
+          ([nodeSize, actions]) => [
+            nodeSize,
+            actions.slice(generatedOverwriteReachPrefix(nodeSize).length),
+          ],
+        ),
       runs: 60,
       fixedSeeds: [20261213],
       states: [

@@ -12,6 +12,7 @@ import {
   oracleProperty,
   pass,
 } from '../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../db/tests/oracle-config.js'
 import { createCursorPager } from '../src/index.js'
 import { rejectsAs } from '../../db/tests/calibration-rejection'
 import { createBackend } from './cursor-pagination/backend.js'
@@ -413,7 +414,8 @@ describe(`cursor cache lifecycle`, () => {
     [`key`, `both`],
   ] as const)(`defaults %s %s`, (level, mode) => {
     oracleProperty({
-      id: `cursor-pagination.defaults`,
+      // One law per level and mode, each with its own cell id.
+      id: oracleCellId(`cursor-pagination.defaults`, level, mode),
       law: {
         ...cacheLaw,
         statement: `Inherited maxPages and select defaults cannot truncate a pager's requested window or move its offset origin.`,
@@ -502,7 +504,8 @@ describe(`cursor cache lifecycle`, () => {
     `cancel %s`,
     (phase) => {
       oracleProperty({
-        id: `cursor-pagination.cancellation`,
+        // One law per phase, each with its own cell id.
+        id: oracleCellId(`cursor-pagination.cancellation`, phase),
         law: {
           ...cacheLaw,
           statement: `Cancellation rejects held readers and fences late delivery while preserving cached rows and later recovery.`,

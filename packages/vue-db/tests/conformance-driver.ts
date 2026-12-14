@@ -129,7 +129,7 @@ function mountControllable<P>(
   const published = createPublicationLog()
   const { result, scope } = runInScope(() => {
     const query =
-      opts?.pool !== undefined || opts?.gcTime !== undefined
+      opts !== undefined && Object.keys(opts).length > 0
         ? useLiveQuery(
             {
               ...opts,

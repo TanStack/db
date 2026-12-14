@@ -28,7 +28,12 @@ import {
 import { ScenarioLifetime } from '../../db/tests/conformance/scenario-lifetime'
 import { OracleCheckpointFailure } from '../../db/tests/oracle-failure-fidelity'
 import { selectedRow } from '../../db/tests/conformance/result-laws'
-import { oracleProperty, pass, violation } from '../../db/tests/oracle-config'
+import {
+  oracleCellId,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-config'
 import type { Observation, Verdict } from '../../db/tests/oracle-config'
 import type {
   InitialQueryBuilder,
@@ -461,7 +466,8 @@ describe(`Svelte client page identity`, () => {
   for (const keyed of [false, true])
     describe(keyed ? `keyed` : `derived`, () =>
       oracleProperty({
-        id: `svelte.client-window`,
+        // One law per input form, each with its own cell id.
+        id: oracleCellId(`svelte.client-window`, keyed ? `keyed` : `derived`),
         law: {
           statement: `Transported page seeds survive an outer window move until local readiness, independent peers retain their page, and returning to the first page follows local rows.`,
           authority: `packages/db/tests/conformance/window-history-oracle.ts outer window contract and docs/guides/ssr.md transported page contract`,
