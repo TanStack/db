@@ -1,0 +1,108 @@
+# Bulk-sync size refactor evidence
+
+This record covers the follow-up to `d0512090b5c697daaf3ea279daa3bcfaea22df4a`
+on PR #2582. The production changes preserve the adopted Collection, demand,
+comparison and BTree laws. They remove redundant projected-row wrappers,
+duplicate event enrichment, duplicated BTree paths and duplicate demand
+dispatch machinery. A healthy sync drain returns progress as a boolean;
+only failure needs an error wrapper.
+
+## Shipped bytes
+
+`pnpm size:compare --packages db --files`, Node 24 on Linux, compared with
+merge base `e0825097fabd4752e73d9c78ce5bf6555cf0a604`:
+
+| Build | Raw delta | Gzip delta | Brotli delta |
+| --- | ---: | ---: | ---: |
+| DB package | — | -82 B | -2 B |
+| Eager app | -157 B | -36 B | +120 B |
+| Eager app with Effect | -139 B | -45 B | +118 B |
+| Eager app with includes | -164 B | +15 B | +111 B |
+
+The package is below baseline in both compression formats, and the typical
+app is below baseline in gzip. The app's Brotli output remains above baseline,
+and not every scenario shrinks.
+Tests and contract documentation are outside these shipped-byte measurements.
+
+The measured production snapshot is `457dcf9b7`. Its production files and
+mangle cache match the working production tree used for this record. A SHA-256
+over each changed production path, NUL, its bytes, NUL, in Git path order is
+`d607d1334c84b634556a8d39dc5f7e7addc6fb2bf23f75ffa5a951ea1d111201`.
+
+## Speed
+
+A quiet Linux host ran the pushed head, candidate, then the unchanged pushed
+head as a control. Each run used the production build, 1,000 and 10,000 issues,
+20 warmup writes, 100 measured writes and three independent fixture repetitions:
+
+```sh
+node scripts/bench/production.mjs scripts/bench/incremental-update.ts \
+  --levels=1000,10000 --warmup=20 --iterations=100 --repetitions=3 \
+  --outFile=<report.json>
+```
+
+Across 64 cases, candidate write geometric means were 0.97x and 0.98x the
+controls. Cold-hydration means were 0.98x and 0.97x. Both comparisons passed
+the existing regression gate, with no significant write or cold regressions.
+These measurements do not
+prove zero slowdown for every workload or runtime.
+
+The generated scaling campaign (`--runs=40 --seed=42`, 35 admitted scenarios)
+kept the same optimistic right-delete join cliff in all three runs. Its
+2,000-row write time was 7.595 ms for the candidate, versus 7.880 and 7.894 ms
+for the controls. This refactor does not close that larger scaling class.
+
+## Oracle evidence and remaining work
+
+- **Law:** Public membership and size agree with the independently modeled
+  visible rows. Authority: Collection's keyed-container contract and the
+  source/optimistic laws in `optimistic-history-oracle.ts`. The existing Map
+  models, histories and run budgets are retained.
+- **Reach:** The retention comparison reads present model keys, generated keys
+  0–3 and absent key 9 at every cut. The optimistic comparison reads public
+  size at every existing checkpoint, including optimistic deletions and
+  settlement. This observation extension adds no claimed history dimension.
+- **RED:** No product defect is claimed; these are refactors and stronger
+  observations over correct production. A defect RED is not applicable.
+- **GREEN:** The diagnostic owner set passed 4,282 checks before the BTree
+  error-observation extension. Core typechecking with `--rootDir .` passes.
+  The complete owner set and final mutation judgments remain pending.
+- **Mutant:** The `CollectionStateManager.has` return-undefined mutant changed
+  from a later production crash to a law rejection at `retained public
+  membership` (run `6f63dbbeefa3`, one selected mutant, zero gaps). A bound
+  wrong-size calibration changes only the initial public count and must fail
+  the existing `rows` judgment. The next diagnostic run killed the three
+  `calculateSize` guard mutants that had survived without the size observation.
+- **Limits:** Diagnostic owner subsets and changed-line mutation selections
+  are partial evidence. Run `a0394f24d4fa` judged 147 mutants: 107 law kills,
+  nine production crashes and 40 gaps. It is not a completion gate. A further
+  run uses every registered owner for the changed production lines. No gap is
+  closed here by a coverage-map entry or by the speed measurements.
+
+Legal BTree histories now reject a thrown production error as an outcome.
+Existing assertion and framework failures retain their original checkpoint;
+the independent Map and numeric ordering stay unchanged.
+
+The framework pooling fixture also fixes a timing premise. A framework flush
+does not guarantee that a replaced query's 1 ms GC timer fired. After a switch,
+the fixture waits for the unobserved replaced Collection to retire, bounded by
+the binding-retention owner's existing 500 ms allowance. It waits on that
+Collection's status, never on the expected subscriber count, and keeps every
+intervening row publication. Partition release timing remains with the
+binding-retention and pooled-query owners.
+
+## Rubric outcomes
+
+ORC-001/002: adopted laws and independent Maps are unchanged. ORC-003/005:
+prose and observations now name membership, size and the GC premise.
+ORC-004/007: histories, fixed seeds, random campaigns, replay interfaces and
+budgets are unchanged. ORC-006: membership mutant and bound size calibration
+are recorded above; broader mutation closure remains pending. ORC-008/009:
+no model state or domain vocabulary changed. ORC-010: BTree comparison errors
+are preserved, and cleanup behavior is unchanged. ORC-011: no new shared-model
+fault hypothesis is claimed. ORC-012: this record deliberately leaves the
+readiness verdict open. ORC-013: present/absent membership and visible/deleted
+row counts use the same model at neighboring cuts. ORC-014: no new real-provider
+claim is made. ORC-015: no generated state or construction was removed, and
+new aggregate reach is not claimed. ORC-016: changes extend shared comparisons
+and a calibration; they add no ordinary example test.

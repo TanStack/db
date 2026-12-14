@@ -78,22 +78,17 @@ export class SubsetDemandController {
     keys: ReadonlySet<unknown>,
   ): DemandUpdate {
     const previous = this.states.get(plan.id)
+    const nextKeys =
+      previous?.rawKeys === keys
+        ? previous.keys
+        : canonicalizeKeys(keys, this.valueIdentity)
     if (
       previous &&
-      previous.rawKeys === keys &&
-      !previous.segments.some((segment) => segment.state === `failed`)
-    ) {
-      return { changed: false, empty: previous.keys.size === 0, ready: true }
-    }
-    const nextKeys = canonicalizeKeys(keys, this.valueIdentity)
-    const hasFailedCoverage = previous?.segments.some(
-      (segment) =>
-        segment.state === `failed` && intersects(segment.keys, nextKeys),
-    )
-    if (
-      previous &&
-      equalKeySets(previous.keys, nextKeys) &&
-      !hasFailedCoverage
+      (previous.keys === nextKeys || equalKeySets(previous.keys, nextKeys)) &&
+      !previous.segments.some(
+        (segment) =>
+          segment.state === `failed` && intersects(segment.keys, nextKeys),
+      )
     ) {
       previous.rawKeys = keys
       return { changed: false, empty: nextKeys.size === 0, ready: true }
@@ -131,12 +126,9 @@ export class SubsetDemandController {
       return { changed: true, empty: true, ready: true }
     }
 
-    const coveredKeys = new Set(
-      segments.flatMap((segment) => [...segment.keys.keys()]),
-    )
-    const added = new Map(
-      [...nextKeys].filter(([key]) => !coveredKeys.has(key)),
-    )
+    const added = new Map(nextKeys)
+    for (const segment of segments)
+      for (const key of segment.keys.keys()) added.delete(key)
     const removed = previous
       ? [...previous.keys.keys()].some((key) => !nextKeys.has(key))
       : false

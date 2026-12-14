@@ -4394,6 +4394,12 @@ The post-merge review added three missing domains to existing owners:
   receipt held by its own transaction, such as an on-demand load of its own
   Collection, waits for itself; that history is outside the generated grammar.
 
+The [bulk-sync refactor record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
+adds public membership observations to the retained-state Map comparison and
+public size to the optimistic model's visible-row comparison. Both run at the
+owners' existing cuts, with unchanged histories and budgets. The record keeps
+the selected membership mutant kill separate from pending broader gap closure.
+
 Issue #2071 adds two focused checks to this acceptance map:
 
 - The [issue #2071 review](oracle-reviews/issue-2071-refused-insert.md)

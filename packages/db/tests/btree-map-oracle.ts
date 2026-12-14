@@ -7,7 +7,10 @@
 import { expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { BTree } from '../src/utils/btree.js'
-import { oracleAssertion } from './oracle-assertion-adapter.js'
+import {
+  oracleAssertion,
+  rethrowOracleFailure,
+} from './oracle-assertion-adapter.js'
 
 export type Payload = { v: number }
 export type Stored = Readonly<{ reference: Payload; v: number }>
@@ -44,17 +47,28 @@ export function runMapHistory(
 ): void {
   const tree = new BTree<number, Payload>((a, b) => a - b, nodeSize)
   const model: ReferenceModel = new Map()
-  expectRefinement(tree, model, 0)
-  for (const action of actions) {
-    if (
-      action.type === `put` &&
-      action.overwrite === false &&
-      model.has(action.key)
-    ) {
-      onOverwriteBlocked?.()
+  // Every operation in this grammar is legal. A thrown production error is
+  // an outcome to reject, not a crash outside the Map comparison. Preserve
+  // existing comparison and framework failures at their original checkpoint.
+  try {
+    expectRefinement(tree, model, 0)
+    for (const action of actions) {
+      if (
+        action.type === `put` &&
+        action.overwrite === false &&
+        model.has(action.key)
+      ) {
+        onOverwriteBlocked?.()
+      }
+      applyAction(tree, model, action)
+      expectRefinement(tree, model, action.key)
     }
-    applyAction(tree, model, action)
-    expectRefinement(tree, model, action.key)
+  } catch (error) {
+    rethrowOracleFailure(error)
+    if (error instanceof Error && error.name === `AssertionError`) throw error
+    oracleAssertion(`legal BTree history returns`, () =>
+      expect({ threw: true, error }).toEqual({ threw: false }),
+    )
   }
 }
 

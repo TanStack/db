@@ -37,7 +37,7 @@ import type { Collection } from '../src/collection/index.js'
  * model owns accepted local snapshots, rollback, and settlement. Neither model
  * borrows CollectionState's merge bookkeeping.
  *
- * The oracle compares retained source data, public rows, indexes, events, and
+ * The oracle compares retained source data, public rows and membership, indexes, events, and
  * sync-run ownership after every cut. This makes stale-sync-run writes and rows
  * that vanish or reappear only after unrelated work observable. After a plain
  * restart, and while a reentrant restart's new transaction is still open, the
@@ -237,6 +237,18 @@ function expectRetainedState(
   oracleAssertion('expectRetainedState', () =>
     expect(retainedRows).toEqual(expectedRows),
   )
+  oracleAssertion('retained public size', () =>
+    expect(collection.size).toBe(model.size),
+  )
+  // Membership must agree even for absent keys. Observe it before another
+  // operation can turn a wrong has() result into a production exception.
+  for (const key of new Set([0, 1, 2, 3, 9, ...model.keys()])) {
+    oracleAssertion('retained public membership', () =>
+      expect(collection.has(key), `membership of key ${key}`).toBe(
+        model.has(key),
+      ),
+    )
+  }
   oracleAssertion('expectRetainedState', () =>
     expect(
       [...collection._state.rowOrigins.keys()]

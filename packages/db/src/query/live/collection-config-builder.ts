@@ -1,6 +1,5 @@
 import { D2, normalizeWindowCount, output } from '@tanstack/db-ivm'
 import { compileCollectionQuery } from '../compiler/index.js'
-import { INTERNAL_SET_DEMAND } from '../compiler/joins.js'
 import {
   LoadSubsetOperationAbortedError,
   MissingAliasInputsError,
@@ -1695,17 +1694,16 @@ export class CollectionConfigBuilder<
 
       const lazyCallbacks = this.lazySourcesCallbacks[sourceId]
       if (lazyCallbacks) {
-        const handleDemand = (
+        lazyCallbacks.setDemand = (
           plan: Parameters<typeof collectionSubscriber.setDemand>[1],
           keys: ReadonlySet<unknown>,
         ) => collectionSubscriber.setDemand(subscription, plan, keys)
-        lazyCallbacks.setDemand = handleDemand
-        lazyCallbacks[INTERNAL_SET_DEMAND] = handleDemand
+        lazyCallbacks.readonlyKeys = true
         for (const plan of lazyCallbacks.plans ?? []) {
           // A window requested before start with a nonzero offset can drop
           // the rows a static filter names, so it gets no static demand.
           if (plan.initialKeys.size > 0 && !this.currentWindow?.offset) {
-            handleDemand(plan, plan.initialKeys)
+            lazyCallbacks.setDemand(plan, plan.initialKeys)
           }
         }
       }

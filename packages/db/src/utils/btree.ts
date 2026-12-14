@@ -91,7 +91,7 @@ export class BTree<K = any, V = any> {
    */
   set(key: K, value: V, overwrite = true): boolean {
     const result = this._root.set(key, value, this, overwrite)
-    if (result === true || result === false) return result
+    if (typeof result === `boolean`) return result
     // Root node has split, so create a new root node.
     this._root = new BNodeInternal<K, V>([this._root, result])
     return true
@@ -105,7 +105,7 @@ export class BTree<K = any, V = any> {
   delete(key: K): boolean {
     const size = this._size
     let root = this._root
-    root.forRange(key, key, true, true, this)
+    root.forRange(key, key, true, this)
     // Collapse roots left with at most one child by the deletion.
     while (root.keys.length <= 1 && !root.isLeaf) {
       this._root = root =
@@ -131,8 +131,8 @@ export class BTree<K = any, V = any> {
    */
   nextHigherPair(key: K | undefined): [K, V] | undefined {
     return key === undefined
-      ? this._root.minPair()
-      : this._root.getPairOrNextHigher(key, this._compare)
+      ? this._root.endPair(false)
+      : this._root.getPairOrNext(key, this._compare, 1)
   }
 
   /** Returns the next pair whose key is smaller than the specified key (or undefined if there is none).
@@ -140,8 +140,8 @@ export class BTree<K = any, V = any> {
    */
   nextLowerPair(key: K | undefined): [K, V] | undefined {
     return key === undefined
-      ? this._root.maxPair()
-      : this._root.getPairOrNextLower(key, this._compare)
+      ? this._root.endPair(true)
+      : this._root.getPairOrNext(key, this._compare, -1)
   }
 
   /**
@@ -161,7 +161,7 @@ export class BTree<K = any, V = any> {
     includeHigh: boolean,
     onFound: (k: K, v: V) => void,
   ): void {
-    this._root.forRange(low, high, includeHigh, false, this, onFound)
+    this._root.forRange(low, high, includeHigh, this, onFound)
   }
 }
 
@@ -219,12 +219,8 @@ class BNode<K, V> {
       : undefined
   }
 
-  minPair(): [K, V] | undefined {
-    return this.pairAt(0)
-  }
-
-  maxPair(): [K, V] | undefined {
-    return this.pairAt(this.keys.length - 1)
+  endPair(high: boolean): [K, V] | undefined {
+    return this.pairAt(high ? this.keys.length - 1 : 0)
   }
 
   get(key: K, defaultValue: V | undefined, tree: BTree<K, V>): V | undefined {
@@ -233,20 +229,13 @@ class BNode<K, V> {
   }
 
   // Strictly lower / higher neighbours of `key` within this leaf.
-  getPairOrNextLower(
+  getPairOrNext(
     key: K,
     compare: (a: K, b: K) => number,
+    direction: 1 | -1,
   ): [K, V] | undefined {
     const i = this.indexOf(key, -1, compare)
-    return this.pairAt(i < 0 ? ~i - 1 : i - 1)
-  }
-
-  getPairOrNextHigher(
-    key: K,
-    compare: (a: K, b: K) => number,
-  ): [K, V] | undefined {
-    const i = this.indexOf(key, -1, compare)
-    return this.pairAt(i < 0 ? ~i : i + 1)
+    return this.pairAt(i < 0 ? ~i - (direction < 0 ? 1 : 0) : i + direction)
   }
 
   // ///////////////////////////////////////////////////////////////////////////
@@ -256,7 +245,7 @@ class BNode<K, V> {
     key: K,
     value: V,
     tree: BTree<K, V>,
-    overwrite = true,
+    overwrite: boolean,
   ): boolean | BNode<K, V> {
     let i = this.indexOf(key, -1, tree._compare)
     if (i >= 0) {
@@ -304,13 +293,11 @@ class BNode<K, V> {
   // ///////////////////////////////////////////////////////////////////////////
   // Leaf Node: scanning & deletions //////////////////////////////////////////
 
-  // Visits [low, high] (or [low, high)) with `onFound`, or deletes that range
-  // when `deleteMode` is set.
+  // A callback visits the range; its absence is the internal point-delete path.
   forRange(
     low: K,
     high: K,
     includeHigh: boolean,
-    deleteMode: boolean,
     tree: BTree<K, V>,
     onFound?: (k: K, v: V) => void,
   ): void {
@@ -327,15 +314,13 @@ class BNode<K, V> {
       if (iHigh < 0) iHigh = ~iHigh
       else if (includeHigh) iHigh++
     }
-    if (deleteMode) {
-      if (iHigh > iLow) {
-        this.keys.splice(iLow, iHigh - iLow)
-        this.values.splice(iLow, iHigh - iLow)
-        tree._size -= iHigh - iLow
-      }
+    if (onFound) {
+      for (let i = iLow; i < iHigh; i++) onFound(this.keys[i]!, this.values[i]!)
     } else {
-      for (let i = iLow; i < iHigh; i++)
-        onFound!(this.keys[i]!, this.values[i]!)
+      // Only BTree.delete omits the callback, and it requests one exact key.
+      this.keys.splice(iLow, 1)
+      this.values.splice(iLow, 1)
+      tree._size--
     }
   }
 
@@ -362,12 +347,8 @@ class BNodeInternal<K, V> extends BNode<K, V> {
     return this.children[0]!.minKey()
   }
 
-  minPair(): [K, V] | undefined {
-    return this.children[0]!.minPair()
-  }
-
-  maxPair(): [K, V] | undefined {
-    return this.children[this.children.length - 1]!.maxPair()
+  endPair(high: boolean): [K, V] | undefined {
+    return this.children[high ? this.children.length - 1 : 0]!.endPair(high)
   }
 
   get(key: K, defaultValue: V | undefined, tree: BTree<K, V>): V | undefined {
@@ -378,29 +359,16 @@ class BNodeInternal<K, V> extends BNode<K, V> {
       : defaultValue
   }
 
-  getPairOrNextLower(
+  getPairOrNext(
     key: K,
     compare: (a: K, b: K) => number,
+    direction: 1 | -1,
   ): [K, V] | undefined {
     const i = this.indexOf(key, 0, compare),
       children = this.children
-    if (i >= children.length) return this.maxPair()
     return (
-      children[i]!.getPairOrNextLower(key, compare) ??
-      (i > 0 ? children[i - 1]!.maxPair() : undefined)
-    )
-  }
-
-  getPairOrNextHigher(
-    key: K,
-    compare: (a: K, b: K) => number,
-  ): [K, V] | undefined {
-    const i = this.indexOf(key, 0, compare),
-      children = this.children
-    if (i >= children.length) return undefined
-    return (
-      children[i]!.getPairOrNextHigher(key, compare) ??
-      children[i + 1]?.minPair()
+      children[i]?.getPairOrNext(key, compare, direction) ??
+      children[i + direction]?.endPair(direction < 0)
     )
   }
 
@@ -411,7 +379,7 @@ class BNodeInternal<K, V> extends BNode<K, V> {
     key: K,
     value: V,
     tree: BTree<K, V>,
-    overwrite = true,
+    overwrite: boolean,
   ): boolean | BNodeInternal<K, V> {
     const c = this.children,
       max = tree._maxNodeSize,
@@ -437,12 +405,8 @@ class BNodeInternal<K, V> extends BNode<K, V> {
     }
 
     const result = child.set(key, value, tree, overwrite)
-    if (result === false) {
-      if (overwrite) this.keys[i] = child.maxKey()!
-      return false
-    }
     this.keys[i] = child.maxKey()!
-    if (result === true) return true
+    if (typeof result === `boolean`) return result
 
     // The child has split and `result` is a new right child... does it fit?
     let target: BNodeInternal<K, V> = this
@@ -486,7 +450,6 @@ class BNodeInternal<K, V> extends BNode<K, V> {
     low: K,
     high: K,
     includeHigh: boolean,
-    deleteMode: boolean,
     tree: BTree<K, V>,
     onFound?: (k: K, v: V) => void,
   ): void {
@@ -501,12 +464,12 @@ class BNodeInternal<K, V> extends BNode<K, V> {
       keys.length - 1,
     )
     for (; i <= iHigh; i++) {
-      children[i]!.forRange(low, high, includeHigh, deleteMode, tree, onFound)
+      children[i]!.forRange(low, high, includeHigh, tree, onFound)
       // Note: if children[i] is empty then keys[i]=undefined.
       //       This is an invalid state, but it is fixed below.
-      if (deleteMode) keys[i] = children[i]!.maxKey()!
+      if (!onFound) keys[i] = children[i]!.maxKey()!
     }
-    if (deleteMode) {
+    if (!onFound) {
       // Deletions may have occurred, so look for opportunities to merge nodes.
       const half = tree._maxNodeSize >> 1
       if (iLow > 0) iLow--

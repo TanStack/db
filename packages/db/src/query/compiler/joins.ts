@@ -77,23 +77,12 @@ export type LazyDemandPlan = {
   SubsetDemandController: typeof SubsetDemandController
 }
 
-/**
- * Internal zero-copy demand callback for trusted receivers (`CollectionConfigBuilder`,
- * `Effect`) that never mutate the received `ReadonlySet`. Public `compileQuery`
- * callers receive a fresh `Set` via `setDemand`.
- * @internal
- */
-export const INTERNAL_SET_DEMAND = Symbol(`internalSetDemand`)
-
 /** Callbacks for managing lazy-loaded collections in optimized joins */
 export type LazyCollectionCallbacks = {
   plans?: Array<LazyDemandPlan>
   setDemand?: (plan: LazyDemandPlan, keys: Set<unknown>) => void
-  /** @internal */
-  [INTERNAL_SET_DEMAND]?: (
-    plan: LazyDemandPlan,
-    keys: ReadonlySet<unknown>,
-  ) => void
+  /** @internal Trusted receivers promise not to mutate the demand Set. */
+  readonlyKeys?: true
 }
 
 type JoinInputValue = [
@@ -412,23 +401,19 @@ export function processJoins(
           [key: string, value: JoinInputValue]
         > = activePipeline.pipe(
           tap((data) => {
-            const wasEmpty = demandWeights.size === 0
-            const touchedBefore = wasEmpty
-              ? undefined
-              : new Map<string, boolean>()
-            let demandChanged = false
+            // Crossing zero twice restores the batch's original membership.
+            // Only keys with a net positivity change invalidate the cached Set.
+            const changedKeys = new Set<string>()
             for (const [
               [joinKey, [, , joinValue]],
               weight,
             ] of data.getInner()) {
               if (joinValue == null) continue
               const previous = demandWeights.get(joinKey)
-              if (touchedBefore && !touchedBefore.has(joinKey))
-                touchedBefore.set(
-                  joinKey,
-                  previous !== undefined && previous.weight > 0,
-                )
               const nextWeight = (previous?.weight ?? 0) + weight
+              if ((previous?.weight ?? 0) > 0 !== nextWeight > 0) {
+                if (!changedKeys.delete(joinKey)) changedKeys.add(joinKey)
+              }
               if (nextWeight === 0) {
                 demandWeights.delete(joinKey)
               } else {
@@ -436,21 +421,10 @@ export function processJoins(
                   key: previous?.key ?? joinValue,
                   weight: nextWeight,
                 })
-                if (wasEmpty && nextWeight > 0) demandChanged = true
               }
             }
 
-            if (touchedBefore) {
-              for (const [joinKey, wasPositive] of touchedBefore) {
-                const current = demandWeights.get(joinKey)
-                const isPositive = current !== undefined && current.weight > 0
-                if (wasPositive !== isPositive) {
-                  demandChanged = true
-                  break
-                }
-              }
-            }
-            if (demandChanged) {
+            if (changedKeys.size > 0) {
               const nextKeys = new Set<unknown>()
               for (const entry of demandWeights.values()) {
                 if (entry.weight > 0) nextKeys.add(entry.key)
@@ -460,15 +434,12 @@ export function processJoins(
             for (let index = 0; index < lazyTargets.length; index++) {
               const target = lazyTargets[index]!
               const targetCallbacks = callbacks[target.sourceId]
-              const internalSetDemand = targetCallbacks?.[INTERNAL_SET_DEMAND]
-              if (internalSetDemand) {
-                internalSetDemand(demandPlans[index]!, activeDemandKeys)
-              } else if (targetCallbacks?.setDemand) {
-                targetCallbacks.setDemand(
-                  demandPlans[index]!,
-                  new Set(activeDemandKeys),
-                )
-              }
+              targetCallbacks?.setDemand?.(
+                demandPlans[index]!,
+                targetCallbacks.readonlyKeys
+                  ? activeDemandKeys
+                  : new Set(activeDemandKeys),
+              )
             }
           }),
         )

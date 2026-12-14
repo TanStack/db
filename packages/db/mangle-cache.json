@@ -176,7 +176,7 @@
   "gcGraceUntil": "cl",
   "generateGlobalKey": "cm",
   "getPreloadError": "cn",
-  "getProjectedSyncedKeyState": "co",
+  "getProjectedSyncedRow": "co",
   "getVisibleEntries": "cp",
   "hasAppliedAdapterTruncate": "cq",
   "hasPendingSourceRecovery": "cr",
