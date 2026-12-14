@@ -448,7 +448,7 @@ describe(`BTree Map oracle`, () => {
     nodeSize: number,
   ): Array<ObjectKeyAction> => {
     const count = nodeSize * 2 + 1
-    const prefix = Array.from<ObjectKeyAction>({ length: count }, (_, key) => ({
+    const prefix = Array.from({ length: count }, (_, key): ObjectKeyAction => ({
       type: `put`,
       key,
       overwrite: true,
@@ -458,6 +458,15 @@ describe(`BTree Map oracle`, () => {
       { type: `put`, key: count - 1, overwrite: false },
     )
     return prefix
+  }
+  const withoutGeneratedOverwriteReach = (
+    value: unknown,
+  ): [number, Array<ObjectKeyAction>] => {
+    const [nodeSize, actions] = value as [number, Array<ObjectKeyAction>]
+    return [
+      nodeSize,
+      actions.slice(generatedOverwriteReachPrefix(nodeSize).length),
+    ]
   }
 
   oracleProperty<
@@ -483,10 +492,7 @@ describe(`BTree Map oracle`, () => {
             nodeSize,
             [...generatedOverwriteReachPrefix(nodeSize), ...actions],
           ],
-          ([nodeSize, actions]) => [
-            nodeSize,
-            actions.slice(generatedOverwriteReachPrefix(nodeSize).length),
-          ],
+          withoutGeneratedOverwriteReach,
         ),
       runs: 60,
       fixedSeeds: [20261213],
