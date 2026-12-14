@@ -160,6 +160,9 @@ async function runCompiledDemandHistory(
         // Two distinct rows enter one previously absent key in the same D2
         // message. The first delta, not a later delta for the same key, owns
         // the pre-batch presence used to decide whether demand changed.
+        const keyWasAbsent = ![...model.values()].some(
+          (row) => row.key === step.key,
+        )
         const otherId = (step.id % 4) + 1
         const existingOther = model.get(otherId)
         if (existing) batch.push([[existing.id, existing], -1])
@@ -169,7 +172,7 @@ async function runCompiledDemandHistory(
         model.set(step.id, first)
         model.set(otherId, second)
         batch.push([[first.id, first], 1], [[second.id, second], 1])
-        reach(`two rows enter one absent key in one batch`)
+        if (keyWasAbsent) reach(`two rows enter one absent key in one batch`)
       }
 
       if (batch.length === 0) continue

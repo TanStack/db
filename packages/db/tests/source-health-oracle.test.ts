@@ -6519,7 +6519,7 @@ async function runLazyHistory(
     // that subscription's status notification, the reacquired rows belong to
     // the fresh run before the explicit row below is committed.
     const synchronousRestartRows =
-      at === `subscription-status` && syncNext
+      at === `subscription-status` && syncNext && !dependents
         ? [...model.demand.held]
             .filter((key) => !model.gone.has(key))
             .map((key) => key * 10)
@@ -7907,6 +7907,14 @@ describe(`lazy join demand grammar`, () => {
     ...[false, true].map((dependents) => ({
       name: `a cleanup from a subscription's status listener during a reload leaves no replacement armed (dependents: ${String(dependents)})`,
       steps: [{ kind: `settle-ok` }] as ReadonlyArray<LazyStep>,
+      options: { ending: { at: `subscription-status`, dependents } } as const,
+    })),
+    // A synchronous next request can refill only while the query subscription
+    // survives cleanup. Dependent cleanup ends that subscription before the
+    // fresh run, so it cannot reacquire the held row.
+    ...[false, true].map((dependents) => ({
+      name: `a synchronous request during subscription cleanup refills only a surviving query (dependents: ${String(dependents)})`,
+      steps: [{ kind: `sync-next` }] as ReadonlyArray<LazyStep>,
       options: { ending: { at: `subscription-status`, dependents } } as const,
     })),
   ]
