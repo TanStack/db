@@ -6568,6 +6568,7 @@ async function runLazyHistory(
         )
     }
     // A fresh start: its run's commit is the child's rows and baseline.
+    syncNext = false
     void children.preload().catch(() => undefined)
     await flushPromises()
     childParams.begin()

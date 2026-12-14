@@ -369,6 +369,11 @@ export class CollectionSubscription
     if (replays) this.handleTruncate(true)
   }
 
+  /** Whether this subscription reads an eager (non-on-demand) source collection. */
+  get isEagerSync(): boolean {
+    return this.collection.config.syncMode !== `on-demand`
+  }
+
   /** Whether a truncate acquires this subscription's demand again. */
   private replaysDemand(): boolean {
     // Eager demand is satisfied by source readiness, even when the adapter
@@ -1542,7 +1547,9 @@ export class CollectionSubscription
   private releaseDemands(demands: Array<SubsetDemand>): void {
     const replayState = this.truncateReplayState
     const releaseCallbacks: Array<() => void> = []
+    const released = new Set(demands)
     for (const demand of demands) {
+      demand.replaces = undefined
       const acquisition = demand.acquisition
       this.subsetDemands.splice(this.subsetDemands.indexOf(demand), 1)
       demand.initialResult?.reject(new LoadSubsetOperationAbortedError())
@@ -1551,6 +1558,14 @@ export class CollectionSubscription
       // from unload joins this replacement before completion.
       if (demand.acquisitionState === `active`)
         releaseCallbacks.push(() => this.releaseAcquisition(acquisition))
+    }
+    for (const active of this.subsetDemands) {
+      if (active.replaces) {
+        const remaining = active.replaces.filter(
+          (demand) => !released.has(demand),
+        )
+        active.replaces = remaining.length > 0 ? remaining : undefined
+      }
     }
     runAllCallbacks([
       ...releaseCallbacks,

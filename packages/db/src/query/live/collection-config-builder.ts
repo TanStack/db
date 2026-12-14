@@ -1698,7 +1698,8 @@ export class CollectionConfigBuilder<
         const handleDemand = (
           plan: Parameters<typeof collectionSubscriber.setDemand>[1],
           keys: ReadonlySet<unknown>,
-        ) => collectionSubscriber.setDemand(subscription, plan, keys)
+          delta?: Parameters<typeof collectionSubscriber.setDemand>[3],
+        ) => collectionSubscriber.setDemand(subscription, plan, keys, delta)
         lazyCallbacks.setDemand = handleDemand
         lazyCallbacks[INTERNAL_SET_DEMAND] = handleDemand
         for (const plan of lazyCallbacks.plans ?? []) {

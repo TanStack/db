@@ -41,6 +41,7 @@ import type { OrderByOptimizationInfo } from './compiler/order-by.js'
 import type { GraphDependency } from './live/graph-scheduler.js'
 import type {
   LazyCollectionCallbacks,
+  LazyDemandDelta,
   LazyDemandPlan,
 } from './compiler/joins.js'
 import type {
@@ -739,7 +740,8 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
         const handleDemand = (
           plan: LazyDemandPlan,
           keys: ReadonlySet<unknown>,
-        ) => this.setDemand(subscription, plan, keys)
+          delta?: LazyDemandDelta,
+        ) => this.setDemand(subscription, plan, keys, delta)
         lazyCallbacks.setDemand = handleDemand
         lazyCallbacks[INTERNAL_SET_DEMAND] = handleDemand
         for (const plan of lazyCallbacks.plans ?? []) {
@@ -951,9 +953,10 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
     subscription: CollectionSubscription,
     plan: LazyDemandPlan,
     keys: ReadonlySet<unknown>,
+    delta?: LazyDemandDelta,
   ): void {
     const demand = (this.demand ??= new plan.SubsetDemandController())
-    const update = demand.setDemand(subscription, plan, keys)
+    const update = demand.setDemand(subscription, plan, keys, delta)
     if (update.ready instanceof Promise) {
       this.trackInitialLoad(update.ready)
       // Each segment reports its own failure through the subscription. Consume

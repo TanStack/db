@@ -1,26 +1,32 @@
 /**
- * Property-Based Benchmark (PBB) for TanStack DB scaling laws.
+ * Multi-Spectrum Property-Based Benchmark (PBB) for TanStack DB performance laws.
  *
  * Uses fast-check to generate combinations of:
- *   (queryShape × joinType × selectShape × sortField × indexMode × mutationMode × mutationSide × mutationKind × batchSize)
- * and measures each scenario at two scales (N=200 and N=2,000 — a 10× jump).
- *
- * Flags scaling cliffs:
- *   - Indexed incremental write ratio (N=2000 / N=200) > 4.5×  → hidden O(N) scan
- *   - Bulk sync hydration ratio (N=2000 / N=200)       > 18×   → hidden O(N²) hydration
+ *   (queryShape × joinType × windowMode × selectShape × sortField × indexMode × mutationMode × mutationSide × mutationKind × targetScope × batchSize)
+ * and measures each scenario across 5 distinct instruments:
+ *   1. Two-scale wall-clock scaling (N=small → N=large): write & hydration ratios
+ *   2. Per-op allocation bytes (V8 HeapProfiler sampling, immune to minor GC)
+ *   3. Steady-state post-GC heap retention / leak slope (requires --expose-gc)
+ *   4. Index-dominance inversion check (indexed vs idx=none on the same scenario)
+ *   5. Tail-latency spike ratio (max / p50 across sustained writes)
  *
  * Run via production bundle:
- *   node scripts/bench/production.mjs scripts/bench/pbb-scaling.ts [--runs=40] [--seed=42]
+ *   node --expose-gc scripts/bench/production.mjs scripts/bench/pbb-scaling.ts [--runs=60] [--seed=42] [--small=500] [--large=5000]
  */
+import { Session } from 'node:inspector/promises'
 import fc from 'fast-check'
 import {
   BTreeIndex,
+  avg,
   count,
   createCollection,
   createLiveQueryCollection,
   createTransaction,
   eq,
+  gt,
+  inArray,
   include,
+  sum,
 } from '../../packages/db/src/index.js'
 import type {
   ChangeMessageOrDeleteKeyMessage,
@@ -32,6 +38,8 @@ type Issue = {
   id: number
   status: `open` | `closed`
   authorId: number
+  assigneeId: number
+  points: number
   createdAt: number
   title: string
   body: string
@@ -52,25 +60,38 @@ type Comment = {
   body: string
 }
 
-type QueryKind = `flat` | `join` | `groupBy` | `include`
-type JoinKind = `inner` | `left`
+type QueryKind =
+  | `flat`
+  | `join`
+  | `multiJoin`
+  | `groupBy`
+  | `include`
+  | `distinct`
+  | `chained`
+  | `rangeFilter`
+  | `inArrayFilter`
+type JoinKind = `inner` | `left` | `right` | `full`
+type WindowMode = `limit` | `offsetLimit` | `unbounded`
 type SelectKind = `flat` | `spread` | `nested`
 type SortField = `createdAt` | `title`
-type IndexMode = `manual` | `none`
+type IndexMode = `manual` | `autoEager` | `none`
 type MutationMode = `synced` | `optimistic`
 type MutationSide = `left` | `right`
-type MutationKind = `nonKeyUpdate` | `keyUpdate` | `delete`
+type MutationKind = `nonKeyUpdate` | `keyUpdate` | `delete` | `insert`
+type TargetScope = `inWindow` | `outOfWindow`
 type BatchSize = 1 | 10
 
 type Scenario = {
   queryKind: QueryKind
   joinKind: JoinKind
+  windowMode: WindowMode
   selectKind: SelectKind
   sortField: SortField
   indexMode: IndexMode
   mutationMode: MutationMode
   mutationSide: MutationSide
   mutationKind: MutationKind
+  targetScope: TargetScope
   batchSize: BatchSize
 }
 
@@ -89,12 +110,14 @@ type ManualCollection<
 function makeManualCollection<T extends object, TKey extends string | number>(
   id: string,
   getKey: (item: T) => TKey,
+  autoIndex: `off` | `eager`,
 ): ManualCollection<T, TKey> {
   let begin: Parameters<SyncConfig<T, TKey>[`sync`]>[0][`begin`] | undefined
   let write: Parameters<SyncConfig<T, TKey>[`sync`]>[0][`write`] | undefined
   let commit: Parameters<SyncConfig<T, TKey>[`sync`]>[0][`commit`] | undefined
   let markReady:
-    Parameters<SyncConfig<T, TKey>[`sync`]>[0][`markReady`] | undefined
+    | Parameters<SyncConfig<T, TKey>[`sync`]>[0][`markReady`]
+    | undefined
 
   const utils: ManualSyncUtils<T, TKey> = {
     begin: () => begin!(),
@@ -108,7 +131,7 @@ function makeManualCollection<T extends object, TKey extends string | number>(
     getKey,
     utils,
     startSync: true,
-    autoIndex: `off`,
+    autoIndex,
     defaultIndexType: BTreeIndex,
     sync: {
       rowUpdateMode: `full`,
@@ -140,111 +163,239 @@ function bulkSync<T extends object, TKey extends string | number>(
 
 function buildQuery(
   scenario: Scenario,
+  n: number,
   issues: ManualCollection<Issue, number>,
   users: ManualCollection<User, number>,
   comments: ManualCollection<Comment, number>,
-) {
+): { query: Collection<any, any, any, any, any>; extraCleanup?: () => Promise<void> } {
   if (scenario.queryKind === `groupBy`) {
-    return createLiveQueryCollection((q) =>
-      q
-        .from({ issue: issues })
-        .groupBy(({ issue }) => issue.status)
-        .select(({ issue }) => ({
-          status: issue.status,
-          total: count(issue.id),
-        })),
-    )
+    return {
+      query: createLiveQueryCollection((q) =>
+        q
+          .from({ issue: issues })
+          .groupBy(({ issue }) => issue.status)
+          .select(({ issue }) => ({
+            status: issue.status,
+            total: count(issue.id),
+            totalPoints: sum(issue.points),
+            avgPoints: avg(issue.points),
+          })),
+      ),
+    }
   }
 
-  if (scenario.queryKind === `include`) {
-    return createLiveQueryCollection((q) =>
-      q
-        .from({ issue: issues })
-        .where(({ issue }) => eq(issue.status, `open`))
-        .orderBy(({ issue }) => issue.createdAt, `desc`)
-        .limit(20)
-        .select(({ issue }) => ({
-          id: issue.id,
-          title: issue.title,
-          recentComments: include(
-            q
-              .from({ comment: comments })
-              .where(({ comment }) => eq(comment.issueId, issue.id))
-              .orderBy(({ comment }) => comment.createdAt, `desc`)
-              .limit(3)
-              .select(({ comment }) => ({
-                id: comment.id,
-                body: comment.body,
-              })),
-          ),
-        })),
-    )
+  if (scenario.queryKind === `distinct`) {
+    return {
+      query: createLiveQueryCollection((q) =>
+        q
+          .from({ issue: issues })
+          .where(({ issue }) => eq(issue.status, `open`))
+          .select(({ issue }) => ({ authorId: issue.authorId }))
+          .distinct(),
+      ),
+    }
   }
 
-  if (scenario.queryKind === `join`) {
-    return createLiveQueryCollection((q) => {
-      const base = q
+  if (scenario.queryKind === `chained`) {
+    const inner = createLiveQueryCollection((q) =>
+      q
         .from({ issue: issues })
-        .where(({ issue }) => eq(issue.status, `open`))
-        .join(
-          { author: users },
-          ({ issue, author }) => eq(issue.authorId, author.id),
-          scenario.joinKind,
-        )
+        .where(({ issue }) => eq(issue.status, `open`)),
+    )
+    const outer = createLiveQueryCollection((q) => {
+      const base = q.from({ issue: inner })
       const ordered =
         scenario.sortField === `title`
-          ? base.orderBy(({ issue }) => issue.title, `asc`).limit(50)
-          : base.orderBy(({ issue }) => issue.createdAt, `desc`).limit(50)
-
-      if (scenario.selectKind === `spread`) {
-        return ordered.select(({ issue, author }) => ({
-          ...issue,
-          authorName: author.name,
-        }))
-      }
-      if (scenario.selectKind === `nested`) {
-        return ordered.select(({ issue, author }) => ({
-          id: issue.id,
-          meta: { title: issue.title, authorName: author.name },
-        }))
-      }
-      return ordered.select(({ issue, author }) => ({
+          ? base.orderBy(({ issue }) => issue.title, `asc`)
+          : base.orderBy(({ issue }) => issue.createdAt, `desc`)
+      return ordered.limit(50).select(({ issue }) => ({
         id: issue.id,
         title: issue.title,
         createdAt: issue.createdAt,
-        authorName: author.name,
       }))
     })
+    return { query: outer, extraCleanup: () => inner.cleanup() }
+  }
+
+  if (scenario.queryKind === `rangeFilter`) {
+    const cutoff = Math.floor(n / 2)
+    return {
+      query: createLiveQueryCollection((q) =>
+        q
+          .from({ issue: issues })
+          .where(({ issue }) => gt(issue.createdAt, cutoff))
+          .orderBy(({ issue }) => issue.createdAt, `desc`)
+          .limit(50)
+          .select(({ issue }) => ({
+            id: issue.id,
+            title: issue.title,
+            createdAt: issue.createdAt,
+          })),
+      ),
+    }
+  }
+
+  if (scenario.queryKind === `inArrayFilter`) {
+    const hotAuthors = [1, 2, 3, 4, 5, 6, 7, 8]
+    return {
+      query: createLiveQueryCollection((q) =>
+        q
+          .from({ issue: issues })
+          .where(({ issue }) => inArray(issue.authorId, hotAuthors))
+          .orderBy(({ issue }) => issue.createdAt, `desc`)
+          .limit(50)
+          .select(({ issue }) => ({
+            id: issue.id,
+            title: issue.title,
+            authorId: issue.authorId,
+            createdAt: issue.createdAt,
+          })),
+      ),
+    }
+  }
+
+  if (scenario.queryKind === `include`) {
+    return {
+      query: createLiveQueryCollection((q) =>
+        q
+          .from({ issue: issues })
+          .where(({ issue }) => eq(issue.status, `open`))
+          .orderBy(({ issue }) => issue.createdAt, `desc`)
+          .limit(20)
+          .select(({ issue }) => ({
+            id: issue.id,
+            title: issue.title,
+            recentComments: include(
+              q
+                .from({ comment: comments })
+                .where(({ comment }) => eq(comment.issueId, issue.id))
+                .orderBy(({ comment }) => comment.createdAt, `desc`)
+                .limit(3)
+                .select(({ comment }) => ({
+                  id: comment.id,
+                  body: comment.body,
+                })),
+            ),
+          })),
+      ),
+    }
+  }
+
+  if (scenario.queryKind === `multiJoin`) {
+    return {
+      query: createLiveQueryCollection((q) =>
+        q
+          .from({ issue: issues })
+          .where(({ issue }) => eq(issue.status, `open`))
+          .leftJoin({ author: users }, ({ issue, author }) =>
+            eq(issue.authorId, author.id),
+          )
+          .leftJoin({ assignee: users }, ({ issue, assignee }) =>
+            eq(issue.assigneeId, assignee.id),
+          )
+          .orderBy(({ issue }) => issue.createdAt, `desc`)
+          .limit(50)
+          .select(({ issue, author, assignee }) => ({
+            id: issue.id,
+            title: issue.title,
+            authorName: (author as User | undefined)?.name ?? null,
+            assigneeName: (assignee as User | undefined)?.name ?? null,
+          })),
+      ),
+    }
+  }
+
+  if (scenario.queryKind === `join`) {
+    return {
+      query: createLiveQueryCollection((q) => {
+        const base = q
+          .from({ issue: issues })
+          .where(({ issue }) => eq(issue.status, `open`))
+          .join(
+            { author: users },
+            ({ issue, author }) => eq(issue.authorId, author.id),
+            scenario.joinKind,
+          )
+        const ordered =
+          scenario.sortField === `title`
+            ? base.orderBy(({ issue }) => issue.title, `asc`).limit(50)
+            : base.orderBy(({ issue }) => issue.createdAt, `desc`).limit(50)
+
+        if (scenario.selectKind === `spread`) {
+          return ordered.select(({ issue, author }) => {
+            const i = issue as Issue | undefined
+            const a = author as User | undefined
+            return {
+              id: i?.id ?? -(a?.id ?? 0),
+              title: i?.title ?? null,
+              body: i?.body ?? null,
+              authorName: a?.name ?? null,
+            }
+          })
+        }
+        if (scenario.selectKind === `nested`) {
+          return ordered.select(({ issue, author }) => {
+            const i = issue as Issue | undefined
+            const a = author as User | undefined
+            return {
+              id: i?.id ?? -(a?.id ?? 0),
+              meta: {
+                title: i?.title ?? null,
+                authorName: a?.name ?? null,
+              },
+            }
+          })
+        }
+        return ordered.select(({ issue, author }) => {
+          const i = issue as Issue | undefined
+          const a = author as User | undefined
+          return {
+            id: i?.id ?? -(a?.id ?? 0),
+            title: i?.title ?? null,
+            createdAt: i?.createdAt ?? null,
+            authorName: a?.name ?? null,
+          }
+        })
+      }),
+    }
   }
 
   // flat
-  return createLiveQueryCollection((q) => {
-    const base = q
-      .from({ issue: issues })
-      .where(({ issue }) => eq(issue.status, `open`))
-    const ordered =
-      scenario.sortField === `title`
-        ? base.orderBy(({ issue }) => issue.title, `asc`).limit(50)
-        : base.orderBy(({ issue }) => issue.createdAt, `desc`).limit(50)
+  return {
+    query: createLiveQueryCollection((q) => {
+      const base = q
+        .from({ issue: issues })
+        .where(({ issue }) => eq(issue.status, `open`))
+      const sorted =
+        scenario.sortField === `title`
+          ? base.orderBy(({ issue }) => issue.title, `asc`)
+          : base.orderBy(({ issue }) => issue.createdAt, `desc`)
+      const windowed =
+        scenario.windowMode === `offsetLimit`
+          ? sorted.offset(50).limit(50)
+          : scenario.windowMode === `unbounded`
+            ? sorted
+            : sorted.limit(50)
 
-    if (scenario.selectKind === `spread`) {
-      return ordered.select(({ issue }) => ({
-        ...issue,
-        extra: issue.updateTick,
-      }))
-    }
-    if (scenario.selectKind === `nested`) {
-      return ordered.select(({ issue }) => ({
+      if (scenario.selectKind === `spread`) {
+        return windowed.select(({ issue }) => ({
+          ...issue,
+          extra: issue.updateTick,
+        }))
+      }
+      if (scenario.selectKind === `nested`) {
+        return windowed.select(({ issue }) => ({
+          id: issue.id,
+          meta: { title: issue.title, createdAt: issue.createdAt },
+        }))
+      }
+      return windowed.select(({ issue }) => ({
         id: issue.id,
-        meta: { title: issue.title, createdAt: issue.createdAt },
+        title: issue.title,
+        createdAt: issue.createdAt,
       }))
-    }
-    return ordered.select(({ issue }) => ({
-      id: issue.id,
-      title: issue.title,
-      createdAt: issue.createdAt,
-    }))
-  })
+    }),
+  }
 }
 
 async function flushMicrotasks(): Promise<void> {
@@ -252,18 +403,50 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve()
 }
 
-function median(values: Array<number>): number {
+function percentile(values: Array<number>, p: number): number {
   const sorted = [...values].sort((a, b) => a - b)
-  const mid = Math.floor(sorted.length / 2)
-  return sorted.length % 2 === 0
-    ? (sorted[mid - 1]! + sorted[mid]!) / 2
-    : sorted[mid]!
+  const idx = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil((p / 100) * sorted.length) - 1),
+  )
+  return sorted[idx]!
+}
+
+type SamplingProfileNode = {
+  selfSize: number
+  children?: Array<SamplingProfileNode>
+}
+
+function sumSampledBytes(node: SamplingProfileNode): number {
+  let total = node.selfSize || 0
+  if (node.children) {
+    for (const child of node.children) total += sumSampledBytes(child)
+  }
+  return total
+}
+
+function forceGc(): void {
+  const gc = (globalThis as { gc?: () => void }).gc
+  if (gc) {
+    gc()
+    gc()
+  }
+}
+
+type ScaleMeasurement = {
+  hydrateMs: number
+  writeMs: number
+  p95Ms: number
+  maxMs: number
+  allocBytesPerOp: number
+  leakBytesPerCycle: number
 }
 
 async function measureAtScale(
   scenario: Scenario,
   n: number,
-): Promise<{ hydrateMs: number; writeMs: number }> {
+  inspector: Session,
+): Promise<ScaleMeasurement> {
   const usersData: Array<User> = Array.from({ length: n }, (_, i) => ({
     id: i + 1,
     name: `User ${String(i + 1).padStart(5, `0`)}`,
@@ -273,6 +456,8 @@ async function measureAtScale(
     id: i + 1,
     status: (i + 1) % 3 === 0 ? `closed` : `open`,
     authorId: 1 + ((i + 1) % n),
+    assigneeId: 1 + ((i * 7 + 3) % n),
+    points: (i % 8) + 1,
     createdAt: i + 1,
     title: `Issue ${String(i + 1).padStart(5, `0`)}`,
     body: `Body ${i + 1}`,
@@ -289,17 +474,28 @@ async function measureAtScale(
         }))
       : []
 
-  const issues = makeManualCollection<Issue, number>(`pbb-issues`, (r) => r.id)
-  const users = makeManualCollection<User, number>(`pbb-users`, (r) => r.id)
+  const autoIndex = scenario.indexMode === `autoEager` ? `eager` : `off`
+  const issues = makeManualCollection<Issue, number>(
+    `pbb-issues`,
+    (r) => r.id,
+    autoIndex,
+  )
+  const users = makeManualCollection<User, number>(
+    `pbb-users`,
+    (r) => r.id,
+    autoIndex,
+  )
   const comments = makeManualCollection<Comment, number>(
     `pbb-comments`,
     (r) => r.id,
+    autoIndex,
   )
 
   if (scenario.indexMode === `manual`) {
     issues.createIndex((r) => r.id)
     issues.createIndex((r) => r.status)
     issues.createIndex((r) => r.authorId)
+    issues.createIndex((r) => r.assigneeId)
     issues.createIndex((r) => r.createdAt)
     issues.createIndex((r) => r.title)
     users.createIndex((r) => r.id)
@@ -309,7 +505,13 @@ async function measureAtScale(
     }
   }
 
-  const query = buildQuery(scenario, issues, users, comments)
+  const { query, extraCleanup } = buildQuery(
+    scenario,
+    n,
+    issues,
+    users,
+    comments,
+  )
   const preloadPromise = query.preload()
 
   const h0 = performance.now()
@@ -321,41 +523,84 @@ async function measureAtScale(
   await flushMicrotasks()
   const hydrateMs = performance.now() - h0
 
-  // Pick target issue IDs from the actual visible query window so both
-  // `createdAt` (desc) and `title` (asc) queries mutate visible rows.
   const issueById = new Map(issuesData.map((r) => [r.id, r]))
   const userById = new Map(usersData.map((r) => [r.id, r]))
   const commentById = new Map(commentsData.map((r) => [r.id, r]))
-  const visibleIds = query.toArray
-    .map((row) => {
-      const candidate = row as { id?: number; issue?: { id?: number } }
-      return typeof candidate.id === `number`
-        ? candidate.id
-        : candidate.issue?.id
-    })
-    .filter((id): id is number => id !== undefined && issueById.has(id))
-    .slice(0, scenario.batchSize)
+
+  const visibleSet = new Set(
+    query.toArray
+      .map((row) => {
+        const candidate = row as { id?: number; issue?: { id?: number } }
+        return typeof candidate.id === `number`
+          ? candidate.id
+          : candidate.issue?.id
+      })
+      .filter((id): id is number => id !== undefined && issueById.has(id)),
+  )
+
   const targetIssueIds: Array<number> =
-    visibleIds.length > 0
-      ? visibleIds
-      : issuesData
-          .filter((r) => r.status === `open`)
+    scenario.targetScope === `outOfWindow`
+      ? issuesData
+          .filter((r) => !visibleSet.has(r.id))
           .slice(0, scenario.batchSize)
           .map((r) => r.id)
+      : visibleSet.size > 0
+        ? [...visibleSet].slice(0, scenario.batchSize)
+        : issuesData
+            .filter((r) => r.status === `open`)
+            .slice(-scenario.batchSize)
+            .map((r) => r.id)
+
   const targetUserIds = targetIssueIds.map((id) => issueById.get(id)!.authorId)
   const targetCommentIds = commentsData
     .filter((c) => targetIssueIds.includes(c.issueId))
     .slice(0, scenario.batchSize)
     .map((c) => c.id)
 
+  let nextInsertId = n + 10_000
+
   const runWrite = (iter: number): (() => void) => {
     const useRight =
       scenario.mutationSide === `right` &&
-      (scenario.queryKind === `join` || scenario.queryKind === `include`)
+      (scenario.queryKind === `join` ||
+        scenario.queryKind === `multiJoin` ||
+        scenario.queryKind === `include`)
 
-    if (useRight && scenario.queryKind === `join`) {
+    if (useRight && (scenario.queryKind === `join` || scenario.queryKind === `multiJoin`)) {
       const uniqueUserIds = [...new Set(targetUserIds)]
       const prev = uniqueUserIds.map((id) => userById.get(id)!)
+      if (scenario.mutationKind === `insert`) {
+        const added: Array<User> = Array.from(
+          { length: scenario.batchSize },
+          (_, k) => ({
+            id: nextInsertId + k,
+            name: `NewUser ${nextInsertId + k}`,
+            reputation: k,
+          }),
+        )
+        nextInsertId += scenario.batchSize
+        if (scenario.mutationMode === `synced`) {
+          users.utils.begin()
+          for (const u of added) users.utils.write({ type: `insert`, value: u })
+          users.utils.commit()
+          return () => {
+            users.utils.begin()
+            for (const u of added)
+              users.utils.write({ type: `delete`, value: u })
+            users.utils.commit()
+          }
+        }
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        tx.mutate(() => {
+          for (const u of added) users.insert(u)
+        })
+        return () => tx.rollback()
+      }
+
       if (scenario.mutationMode === `synced`) {
         users.utils.begin()
         for (const u of prev) {
@@ -406,8 +651,43 @@ async function measureAtScale(
     if (
       useRight &&
       scenario.queryKind === `include` &&
-      targetCommentIds.length > 0
+      (targetCommentIds.length > 0 || scenario.mutationKind === `insert`)
     ) {
+      if (scenario.mutationKind === `insert`) {
+        const added: Array<Comment> = Array.from(
+          { length: scenario.batchSize },
+          (_, k) => ({
+            id: nextInsertId + k,
+            issueId: targetIssueIds[k % targetIssueIds.length]!,
+            authorId: 1,
+            createdAt: n * 3 + iter * 100 + k,
+            body: `NewComment ${nextInsertId + k}`,
+          }),
+        )
+        nextInsertId += scenario.batchSize
+        if (scenario.mutationMode === `synced`) {
+          comments.utils.begin()
+          for (const c of added)
+            comments.utils.write({ type: `insert`, value: c })
+          comments.utils.commit()
+          return () => {
+            comments.utils.begin()
+            for (const c of added)
+              comments.utils.write({ type: `delete`, value: c })
+            comments.utils.commit()
+          }
+        }
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        tx.mutate(() => {
+          for (const c of added) comments.insert(c)
+        })
+        return () => tx.rollback()
+      }
+
       const prev = targetCommentIds.map((id) => commentById.get(id)!)
       if (scenario.mutationMode === `synced`) {
         comments.utils.begin()
@@ -458,6 +738,45 @@ async function measureAtScale(
     }
 
     // Left side: issues
+    if (scenario.mutationKind === `insert`) {
+      const added: Array<Issue> = Array.from(
+        { length: scenario.batchSize },
+        (_, k) => ({
+          id: nextInsertId + k,
+          status: `open`,
+          authorId: 1 + (k % 8),
+          assigneeId: 1 + (k % n),
+          points: 5,
+          createdAt: n + iter * 100 + k,
+          title: `Issue 00000_${iter}_${k}`,
+          body: `NewBody ${nextInsertId + k}`,
+          updateTick: iter,
+        }),
+      )
+      nextInsertId += scenario.batchSize
+      if (scenario.mutationMode === `synced`) {
+        issues.utils.begin()
+        for (const issue of added)
+          issues.utils.write({ type: `insert`, value: issue })
+        issues.utils.commit()
+        return () => {
+          issues.utils.begin()
+          for (const issue of added)
+            issues.utils.write({ type: `delete`, value: issue })
+          issues.utils.commit()
+        }
+      }
+      const tx = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      void tx.when(`settled`).catch(() => undefined)
+      tx.mutate(() => {
+        for (const issue of added) issues.insert(issue)
+      })
+      return () => tx.rollback()
+    }
+
     const prev = targetIssueIds.map((id) => issueById.get(id)!)
     if (scenario.mutationMode === `synced`) {
       issues.utils.begin()
@@ -469,8 +788,9 @@ async function measureAtScale(
             scenario.mutationKind === `keyUpdate`
               ? {
                   ...issue,
-                  authorId: 1 + (issue.authorId % n),
+                  authorId: 1 + (issue.authorId % Math.min(n, 200)),
                   createdAt: issue.createdAt + 1,
+                  points: (issue.points % 8) + 1,
                   title:
                     scenario.sortField === `title`
                       ? `Issue ${String(issue.id).padStart(5, `0`)} t${iter}`
@@ -509,8 +829,9 @@ async function measureAtScale(
         } else {
           issues.update(issue.id, (d) => {
             if (scenario.mutationKind === `keyUpdate`) {
-              d.authorId = 1 + (d.authorId % n)
+              d.authorId = 1 + (d.authorId % Math.min(n, 200))
               d.createdAt += 1
+              d.points = (d.points % 8) + 1
               if (scenario.sortField === `title`) {
                 d.title = `Issue ${String(issue.id).padStart(5, `0`)} t${iter}`
               }
@@ -526,16 +847,24 @@ async function measureAtScale(
   }
 
   // Warmup
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 4; i++) {
     const cleanup = runWrite(i)
     await flushMicrotasks()
     cleanup()
     await flushMicrotasks()
   }
 
-  // Measure
+  // Instrument 3 (Retention baseline) + Instrument 2 (V8 HeapProfiler sampling)
+  // + Instrument 5 & 6 (Wall-clock p50 / p95 / max)
+  const measuredIters = 15
+  forceGc()
+  const heapBefore = process.memoryUsage().heapUsed
+  await inspector.post(`HeapProfiler.startSampling`, {
+    samplingInterval: 2048,
+  })
+
   const samples: Array<number> = []
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < measuredIters; i++) {
     const t0 = performance.now()
     const cleanup = runWrite(100 + i)
     await flushMicrotasks()
@@ -544,29 +873,59 @@ async function measureAtScale(
     await flushMicrotasks()
   }
 
+  const { profile } = (await inspector.post(`HeapProfiler.stopSampling`)) as {
+    profile: { head: SamplingProfileNode }
+  }
+  const allocBytesPerOp = sumSampledBytes(profile.head) / measuredIters
+
+  forceGc()
+  const heapAfter = process.memoryUsage().heapUsed
+  const leakBytesPerCycle = Math.max(0, (heapAfter - heapBefore) / measuredIters)
+
   await Promise.all([
     query.cleanup(),
+    extraCleanup?.(),
     issues.cleanup(),
     users.cleanup(),
     comments.cleanup(),
   ])
 
-  return { hydrateMs, writeMs: median(samples) }
+  return {
+    hydrateMs,
+    writeMs: percentile(samples, 50),
+    p95Ms: percentile(samples, 95),
+    maxMs: Math.max(...samples),
+    allocBytesPerOp,
+    leakBytesPerCycle,
+  }
 }
 
 const scenarioArb: fc.Arbitrary<Scenario> = fc.record({
-  queryKind: fc.constantFrom<QueryKind>(`flat`, `join`, `groupBy`, `include`),
-  joinKind: fc.constantFrom<JoinKind>(`inner`, `left`),
+  queryKind: fc.constantFrom<QueryKind>(
+    `flat`,
+    `join`,
+    `multiJoin`,
+    `groupBy`,
+    `include`,
+    `distinct`,
+    `chained`,
+    `rangeFilter`,
+    `inArrayFilter`,
+  ),
+  joinKind: fc.constantFrom<JoinKind>(`inner`, `left`, `right`, `full`),
+  windowMode: fc.constantFrom<WindowMode>(`limit`, `offsetLimit`, `unbounded`),
   selectKind: fc.constantFrom<SelectKind>(`flat`, `spread`, `nested`),
   sortField: fc.constantFrom<SortField>(`createdAt`, `title`),
-  indexMode: fc.constantFrom<IndexMode>(`manual`, `none`),
+  indexMode: fc.constantFrom<IndexMode>(`manual`, `autoEager`, `none`),
   mutationMode: fc.constantFrom<MutationMode>(`synced`, `optimistic`),
   mutationSide: fc.constantFrom<MutationSide>(`left`, `right`),
   mutationKind: fc.constantFrom<MutationKind>(
     `nonKeyUpdate`,
     `keyUpdate`,
     `delete`,
+    `insert`,
   ),
+  targetScope: fc.constantFrom<TargetScope>(`inWindow`, `outOfWindow`),
   batchSize: fc.constantFrom<BatchSize>(1, 10),
 })
 
@@ -575,19 +934,40 @@ function formatScenario(s: Scenario): string {
     s.queryKind === `join`
       ? `join(${s.joinKind},${s.selectKind},${s.sortField})`
       : s.queryKind === `flat`
-        ? `flat(${s.selectKind},${s.sortField})`
-        : s.queryKind
-  return `${q} idx=${s.indexMode} ${s.mutationMode} ${s.mutationSide}.${s.mutationKind} x${s.batchSize}`
+        ? `flat(${s.windowMode},${s.selectKind},${s.sortField})`
+        : s.queryKind === `chained`
+          ? `chained(${s.sortField})`
+          : s.queryKind
+  const side =
+    s.queryKind === `join` ||
+    s.queryKind === `multiJoin` ||
+    s.queryKind === `include`
+      ? s.mutationSide
+      : `left`
+  const scope = s.mutationKind === `insert` ? `new` : s.targetScope
+  return `${q} idx=${s.indexMode} ${s.mutationMode} ${side}.${s.mutationKind}(${scope}) x${s.batchSize}`
+}
+
+function fmtKB(bytes: number): string {
+  return `${(bytes / 1024).toFixed(1)}KB`
 }
 
 async function main() {
-  const runsArg = process.argv.find((a) => a.startsWith(`--runs=`))
-  const seedArg = process.argv.find((a) => a.startsWith(`--seed=`))
-  const numRuns = runsArg ? Number(runsArg.split(`=`)[1]) : 40
-  const seed = seedArg ? Number(seedArg.split(`=`)[1]) : 42
+  const getNumArg = (name: string, fallback: number): number => {
+    const arg = process.argv.find((a) => a.startsWith(`--${name}=`))
+    return arg ? Number(arg.split(`=`)[1]) : fallback
+  }
+  const numRuns = getNumArg(`runs`, 60)
+  const seed = getNumArg(`seed`, 20261214)
+  const smallN = getNumArg(`small`, 500)
+  const largeN = getNumArg(`large`, 5_000)
+
+  const hasGc = typeof (globalThis as { gc?: () => void }).gc === `function`
+  const inspector = new Session()
+  inspector.connect()
+  await inspector.post(`HeapProfiler.enable`)
 
   const sampled = fc.sample(scenarioArb, { seed, numRuns })
-  // Deduplicate formatted scenarios
   const seen = new Set<string>()
   const unique = sampled.filter((s) => {
     const k = formatScenario(s)
@@ -599,60 +979,146 @@ async function main() {
   type Finding = {
     label: string
     scenario: Scenario
-    w200: number
-    w2000: number
+    small: ScaleMeasurement
+    large: ScaleMeasurement
     writeRatio: number
-    h200: number
-    h2000: number
     hydrateRatio: number
-    cliff: string
+    allocRatio: number
+    tailRatio: number
+    indexInversionRatio: number | null
+    unindexedWriteMs: number | null
+    flags: Array<string>
   }
 
   const findings: Array<Finding> = []
   console.log(
-    `Running PBB across ${unique.length} generated scenarios (seed=${seed}, N=200 vs N=2000)...`,
+    `Running Multi-Spectrum PBB across ${unique.length} scenarios (seed=${seed}, N=${smallN} vs N=${largeN}, gc=${hasGc ? `on` : `off`})...`,
   )
 
   for (const s of unique) {
-    const small = await measureAtScale(s, 200)
-    const large = await measureAtScale(s, 2_000)
+    const small = await measureAtScale(s, smallN, inspector)
+    const large = await measureAtScale(s, largeN, inspector)
     const writeRatio = large.writeMs / Math.max(small.writeMs, 0.01)
     const hydrateRatio = large.hydrateMs / Math.max(small.hydrateMs, 0.1)
+    const allocRatio =
+      large.allocBytesPerOp / Math.max(small.allocBytesPerOp, 4096)
+    const tailRatio = large.maxMs / Math.max(large.writeMs, 0.05)
+
+    // Instrument 4: Index-dominance check at N=large (did adding an index make writes slower?)
+    let indexInversionRatio: number | null = null
+    let unindexedWriteMs: number | null = null
+    if (s.indexMode !== `none` && large.writeMs >= 0.25) {
+      const unindexed = await measureAtScale(
+        { ...s, indexMode: `none` },
+        largeN,
+        inspector,
+      )
+      unindexedWriteMs = unindexed.writeMs
+      indexInversionRatio = large.writeMs / Math.max(unindexed.writeMs, 0.01)
+    }
 
     const flags: Array<string> = []
-    // Only flag write scaling cliff if large write is actually >= 0.3ms
-    if (writeRatio > 4.5 && large.writeMs >= 0.3) {
+    if (writeRatio > 4.5 && large.writeMs >= 0.4) {
       flags.push(`WRITE_CLIFF(${writeRatio.toFixed(1)}×)`)
     }
-    if (hydrateRatio > 18 && large.hydrateMs >= 10) {
+    if (allocRatio > 4.5 && large.allocBytesPerOp >= 64 * 1024) {
+      flags.push(`ALLOC_CLIFF(${allocRatio.toFixed(1)}×)`)
+    }
+    if (hydrateRatio > 18 && large.hydrateMs >= 15) {
       flags.push(`HYDRATE_CLIFF(${hydrateRatio.toFixed(1)}×)`)
     }
+    if (hasGc && large.leakBytesPerCycle >= 16 * 1024) {
+      flags.push(`LEAK_SLOPE(${fmtKB(large.leakBytesPerCycle)}/cyc)`)
+    }
+    if (
+      indexInversionRatio !== null &&
+      indexInversionRatio > 2.5 &&
+      large.writeMs >= 0.4
+    ) {
+      flags.push(`INDEX_INVERSION(${indexInversionRatio.toFixed(1)}×)`)
+    }
+    if (tailRatio > 5 && large.maxMs >= 1.5) {
+      flags.push(`TAIL_SPIKE(${tailRatio.toFixed(1)}×)`)
+    }
+    if (
+      s.targetScope === `outOfWindow` &&
+      s.mutationKind !== `insert` &&
+      large.writeMs >= 0.4 &&
+      writeRatio > 3.5
+    ) {
+      flags.push(`OUT_OF_WINDOW(${writeRatio.toFixed(1)}×)`)
+    }
+
     findings.push({
       label: formatScenario(s),
       scenario: s,
-      w200: small.writeMs,
-      w2000: large.writeMs,
+      small,
+      large,
       writeRatio,
-      h200: small.hydrateMs,
-      h2000: large.hydrateMs,
       hydrateRatio,
-      cliff: flags.join(` `),
+      allocRatio,
+      tailRatio,
+      indexInversionRatio,
+      unindexedWriteMs,
+      flags,
     })
   }
 
-  findings.sort((a, b) => b.writeRatio - a.writeRatio)
-  console.log(`\n=== Top 15 by Write Scaling Ratio (N=2000 / N=200) ===`)
-  for (const f of findings.slice(0, 15)) {
+  inspector.disconnect()
+
+  const byWrite = [...findings].sort((a, b) => b.writeRatio - a.writeRatio)
+  console.log(`\n=== [I5] Top 12 by Write Timing Ratio (N=${largeN} / N=${smallN}) ===`)
+  for (const f of byWrite.slice(0, 12)) {
     console.log(
-      `${f.writeRatio.toFixed(1).padStart(5)}×  w200=${f.w200.toFixed(3)}ms  w2000=${f.w2000.toFixed(3)}ms  hRatio=${f.hydrateRatio.toFixed(1)}×  ${f.label}  ${f.cliff}`,
+      `${f.writeRatio.toFixed(1).padStart(5)}×  wS=${f.small.writeMs.toFixed(3)}ms → wL=${f.large.writeMs.toFixed(3)}ms  alloc=${fmtKB(f.large.allocBytesPerOp).padStart(8)} (${f.allocRatio.toFixed(1)}×)  ${f.label}`,
     )
   }
 
-  const cliffs = findings.filter((f) => f.cliff.length > 0)
-  console.log(`\n=== Flagged Cliffs (${cliffs.length}/${findings.length}) ===`)
-  for (const f of cliffs) {
+  const byAlloc = [...findings].sort((a, b) => b.allocRatio - a.allocRatio)
+  console.log(`\n=== [I2] Top 12 by Per-Op Allocation Ratio (N=${largeN} / N=${smallN}) ===`)
+  for (const f of byAlloc.slice(0, 12)) {
     console.log(
-      `${f.cliff.padEnd(22)} w200=${f.w200.toFixed(3)}ms → w2000=${f.w2000.toFixed(3)}ms | h200=${f.h200.toFixed(1)}ms → h2000=${f.h2000.toFixed(1)}ms | ${f.label}`,
+      `${f.allocRatio.toFixed(1).padStart(5)}×  aS=${fmtKB(f.small.allocBytesPerOp).padStart(7)} → aL=${fmtKB(f.large.allocBytesPerOp).padStart(8)}  wRatio=${f.writeRatio.toFixed(1)}×  ${f.label}`,
+    )
+  }
+
+  const inversions = findings
+    .filter((f) => f.indexInversionRatio !== null && f.indexInversionRatio > 1.5)
+    .sort((a, b) => (b.indexInversionRatio ?? 0) - (a.indexInversionRatio ?? 0))
+  console.log(`\n=== [I4] Index Dominance Inversions (indexed / unindexed at N=${largeN}) ===`)
+  for (const f of inversions.slice(0, 10)) {
+    console.log(
+      `${f.indexInversionRatio!.toFixed(1).padStart(5)}×  indexed=${f.large.writeMs.toFixed(3)}ms vs none=${f.unindexedWriteMs!.toFixed(3)}ms  ${f.label}`,
+    )
+  }
+
+  if (hasGc) {
+    const byLeak = [...findings].sort(
+      (a, b) => b.large.leakBytesPerCycle - a.large.leakBytesPerCycle,
+    )
+    console.log(`\n=== [I3] Top 8 by Post-GC Retained Heap Slope (N=${largeN}) ===`)
+    for (const f of byLeak.slice(0, 8)) {
+      console.log(
+        `${fmtKB(f.large.leakBytesPerCycle).padStart(8)}/cyc  ${f.label}`,
+      )
+    }
+  }
+
+  const byTail = [...findings]
+    .filter((f) => f.large.maxMs >= 1.0)
+    .sort((a, b) => b.tailRatio - a.tailRatio)
+  console.log(`\n=== [I6] Top 8 by Tail-Latency Spike (max / p50 at N=${largeN}) ===`)
+  for (const f of byTail.slice(0, 8)) {
+    console.log(
+      `${f.tailRatio.toFixed(1).padStart(5)}×  p50=${f.large.writeMs.toFixed(3)}ms  p95=${f.large.p95Ms.toFixed(3)}ms  max=${f.large.maxMs.toFixed(3)}ms  ${f.label}`,
+    )
+  }
+
+  const flagged = findings.filter((f) => f.flags.length > 0)
+  console.log(`\n=== All Multi-Spectrum Flagged Findings (${flagged.length}/${findings.length}) ===`)
+  for (const f of flagged) {
+    console.log(
+      `[${f.flags.join(`, `)}]  w=${f.small.writeMs.toFixed(2)}→${f.large.writeMs.toFixed(2)}ms  a=${fmtKB(f.small.allocBytesPerOp)}→${fmtKB(f.large.allocBytesPerOp)}  ${f.label}`,
     )
   }
 }

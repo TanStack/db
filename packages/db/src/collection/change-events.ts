@@ -4,6 +4,7 @@ import {
   ensureCollectionIndexForField,
   findCollectionIndex,
   optimizeCollectionExpression,
+  readExactBucket,
   supportsOrderedIndexStructure,
   supportsOrderedRange,
 } from '../indexes/index-runtime.js'
@@ -160,6 +161,7 @@ export function currentStateAsChanges<
       options.limit,
       whereFilter,
       options.optimizedOnly,
+      options.where,
     )
 
     return orderedKeys && collectByKeys(orderedKeys)
@@ -279,15 +281,115 @@ export function createFilteredCallback<
  * @param whereFilter - Optional filter function to apply while traversing
  * @returns Array of keys in sorted order
  */
+function lookupSelectiveNonOrderByKeys<
+  T extends object,
+  TKey extends string | number,
+>(
+  expr: BasicExpression<boolean>,
+  collection: CollectionLike<T, TKey>,
+  orderByPath: ReadonlyArray<string> | undefined,
+  maxKeys: number,
+): { keys: ReadonlySet<TKey>; isExact: boolean } | undefined {
+  if (expr.type !== `func`) return undefined
+  if (expr.name === `and`) {
+    for (const arg of expr.args) {
+      const match = lookupSelectiveNonOrderByKeys(
+        arg as BasicExpression<boolean>,
+        collection,
+        orderByPath,
+        maxKeys,
+      )
+      if (match) return { keys: match.keys, isExact: false }
+    }
+    return undefined
+  }
+  if (expr.name !== `eq` && expr.name !== `in`) return undefined
+  if (expr.args.length !== 2) return undefined
+  const [a, b] = expr.args
+  const refArg = a?.type === `ref` ? a : b?.type === `ref` ? b : undefined
+  const valArg = a?.type === `val` ? a : b?.type === `val` ? b : undefined
+  if (!refArg || !valArg) return undefined
+  if (
+    orderByPath &&
+    refArg.path.length === orderByPath.length &&
+    refArg.path.every((seg, i) => seg === orderByPath[i])
+  ) {
+    return undefined
+  }
+  const index = findCollectionIndex(collection, refArg.path)
+  if (!index) return undefined
+  const readBucket = (val: unknown): ReadonlySet<TKey> | undefined => {
+    const bucket = index[readExactBucket]?.(val) ?? index.lookup(`eq`, val)
+    if (bucket instanceof Set) {
+      return bucket.size <= maxKeys ? bucket : undefined
+    }
+    const set = new Set<TKey>()
+    for (const key of bucket.keys()) {
+      set.add(key)
+      if (set.size > maxKeys) return undefined
+    }
+    return set
+  }
+  if (expr.name === `eq`) {
+    const bucket = readBucket(valArg.value)
+    if (!bucket) return undefined
+    return { keys: bucket, isExact: true }
+  }
+  if (!Array.isArray(valArg.value)) return undefined
+  let total = 0
+  const buckets: Array<ReadonlySet<TKey>> = []
+  for (const v of valArg.value) {
+    const bucket = readBucket(v)
+    if (!bucket) return undefined
+    if (bucket.size === 0) continue
+    total += bucket.size
+    if (total > maxKeys) return undefined
+    buckets.push(bucket)
+  }
+  if (buckets.length === 0) return { keys: new Set(), isExact: true }
+  if (buckets.length === 1) return { keys: buckets[0]!, isExact: true }
+  const combined = new Set<TKey>()
+  for (const bucket of buckets) {
+    for (const key of bucket) combined.add(key)
+  }
+  return { keys: combined, isExact: true }
+}
+
 function getOrderedKeys<T extends object, TKey extends string | number>(
   collection: CollectionLike<T, TKey>,
   orderBy: OrderBy,
   limit?: number,
   whereFilter?: (item: T) => boolean,
   optimizedOnly?: boolean,
+  whereExpression?: BasicExpression<boolean>,
 ): Array<TKey> | undefined {
+  // When `where` contains a selective equality/`inArray` filter on a DIFFERENT
+  // field than `orderBy` (e.g. `inArray(authorId, [...])` with `orderBy(createdAt)`),
+  // sorting those few matching keys avoids walking the entire orderBy index
+  // without copying large non-selective buckets or touching the orderBy suffix.
+  const orderByPath =
+    orderBy.length === 1 && orderBy[0]!.expression.type === `ref`
+      ? orderBy[0]!.expression.path
+      : undefined
+  let selectiveKeys: ReadonlySet<TKey> | undefined
+  let selectiveExact = false
+  const collectionSize = (collection as { size?: number }).size
+  if (whereExpression && collectionSize !== undefined && collectionSize > 0) {
+    const match = lookupSelectiveNonOrderByKeys(
+      whereExpression,
+      collection,
+      orderByPath,
+      Math.floor(collectionSize / 8),
+    )
+    if (match) {
+      if (match.keys.size === 0) return []
+      selectiveKeys = match.keys
+      selectiveExact = match.isExact
+    }
+  }
+
   // For single-column orderBy on a ref expression, try index optimization
-  if (orderBy.length === 1) {
+  if (!selectiveKeys && orderBy.length === 1) {
     const clause = orderBy[0]!
     const orderByExpression = clause.expression
 
@@ -331,7 +433,7 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
     }
   }
 
-  if (optimizedOnly) {
+  if (!selectiveKeys && optimizedOnly) {
     return
   }
 
@@ -363,13 +465,27 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
     return 0
   }
 
-  for (const [key, value] of collection.entries()) {
-    if (whereFilter?.(value) === false) continue
-    rows.push({
-      key,
-      value: value as Record<string, unknown>,
-      terms: [],
-    })
+  if (selectiveKeys) {
+    const postFilter = selectiveExact ? undefined : whereFilter
+    for (const key of selectiveKeys) {
+      const value = collection.get(key)
+      if (value === undefined) continue
+      if (postFilter?.(value) === false) continue
+      rows.push({
+        key,
+        value: value as Record<string, unknown>,
+        terms: [],
+      })
+    }
+  } else {
+    for (const [key, value] of collection.entries()) {
+      if (whereFilter?.(value) === false) continue
+      rows.push({
+        key,
+        value: value as Record<string, unknown>,
+        terms: [],
+      })
+    }
   }
 
   rows.sort(compare)

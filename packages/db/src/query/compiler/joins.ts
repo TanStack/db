@@ -78,6 +78,20 @@ export type LazyDemandPlan = {
 }
 
 /**
+ * Incremental key membership delta for trusted internal demand receivers.
+ * @internal
+ */
+export type LazyDemandDelta = {
+  readonly added: ReadonlyArray<unknown>
+  readonly removed: ReadonlyArray<unknown>
+}
+
+const EMPTY_DEMAND_DELTA: LazyDemandDelta = Object.freeze({
+  added: Object.freeze([]),
+  removed: Object.freeze([]),
+})
+
+/**
  * Internal zero-copy demand callback for trusted receivers (`CollectionConfigBuilder`,
  * `Effect`) that never mutate the received `ReadonlySet`. Public `compileQuery`
  * callers receive a fresh `Set` via `setDemand`.
@@ -93,6 +107,7 @@ export type LazyCollectionCallbacks = {
   [INTERNAL_SET_DEMAND]?: (
     plan: LazyDemandPlan,
     keys: ReadonlySet<unknown>,
+    delta?: LazyDemandDelta,
   ) => void
 }
 
@@ -390,7 +405,7 @@ export function processJoins(
           string,
           { key: unknown; weight: number }
         >()
-        let activeDemandKeys = new Set<unknown>()
+        const activeDemandKeys = new Set<unknown>()
 
         const activePipeline =
           activeSource === `main` ? mainPipeline : joinedPipeline
@@ -406,28 +421,29 @@ export function processJoins(
           }
         }
 
-        // Set up lazy loading: intercept active side's stream and dynamically load
-        // matching rows from lazy side based on join keys.
+        // Track active demand keys incrementally so unchanged or small-delta
+        // batches stay O(|batch|) instead of scanning all N demanded keys.
+        const activeKeyRefCounts = new Map<unknown, number>()
         const activePipelineWithLoading: IStreamBuilder<
           [key: string, value: JoinInputValue]
         > = activePipeline.pipe(
           tap((data) => {
-            const wasEmpty = demandWeights.size === 0
-            const touchedBefore = wasEmpty
-              ? undefined
-              : new Map<string, boolean>()
-            let demandChanged = false
+            const touchedBefore = new Map<
+              string,
+              { wasPositive: boolean; key: unknown }
+            >()
             for (const [
               [joinKey, [, , joinValue]],
               weight,
             ] of data.getInner()) {
               if (joinValue == null) continue
               const previous = demandWeights.get(joinKey)
-              if (touchedBefore && !touchedBefore.has(joinKey))
-                touchedBefore.set(
-                  joinKey,
-                  previous !== undefined && previous.weight > 0,
-                )
+              if (!touchedBefore.has(joinKey)) {
+                touchedBefore.set(joinKey, {
+                  wasPositive: previous !== undefined && previous.weight > 0,
+                  key: previous?.key ?? joinValue,
+                })
+              }
               const nextWeight = (previous?.weight ?? 0) + weight
               if (nextWeight === 0) {
                 demandWeights.delete(joinKey)
@@ -436,33 +452,47 @@ export function processJoins(
                   key: previous?.key ?? joinValue,
                   weight: nextWeight,
                 })
-                if (wasEmpty && nextWeight > 0) demandChanged = true
               }
             }
 
-            if (touchedBefore) {
-              for (const [joinKey, wasPositive] of touchedBefore) {
-                const current = demandWeights.get(joinKey)
-                const isPositive = current !== undefined && current.weight > 0
-                if (wasPositive !== isPositive) {
-                  demandChanged = true
-                  break
+            let added: Array<unknown> | undefined
+            let removed: Array<unknown> | undefined
+            for (const [joinKey, info] of touchedBefore) {
+              const current = demandWeights.get(joinKey)
+              const isPositive = current !== undefined && current.weight > 0
+              if (info.wasPositive === isPositive) continue
+              if (isPositive) {
+                const key = current.key
+                const nextCount = (activeKeyRefCounts.get(key) ?? 0) + 1
+                activeKeyRefCounts.set(key, nextCount)
+                if (nextCount === 1) {
+                  activeDemandKeys.add(key)
+                  ;(added ??= []).push(key)
+                }
+              } else {
+                const key = info.key
+                const nextCount = (activeKeyRefCounts.get(key) ?? 1) - 1
+                if (nextCount <= 0) {
+                  activeKeyRefCounts.delete(key)
+                  activeDemandKeys.delete(key)
+                  ;(removed ??= []).push(key)
+                } else {
+                  activeKeyRefCounts.set(key, nextCount)
                 }
               }
             }
-            if (demandChanged) {
-              const nextKeys = new Set<unknown>()
-              for (const entry of demandWeights.values()) {
-                if (entry.weight > 0) nextKeys.add(entry.key)
-              }
-              activeDemandKeys = nextKeys
-            }
+
+            const delta: LazyDemandDelta =
+              added || removed
+                ? { added: added ?? [], removed: removed ?? [] }
+                : EMPTY_DEMAND_DELTA
+
             for (let index = 0; index < lazyTargets.length; index++) {
               const target = lazyTargets[index]!
               const targetCallbacks = callbacks[target.sourceId]
               const internalSetDemand = targetCallbacks?.[INTERNAL_SET_DEMAND]
               if (internalSetDemand) {
-                internalSetDemand(demandPlans[index]!, activeDemandKeys)
+                internalSetDemand(demandPlans[index]!, activeDemandKeys, delta)
               } else if (targetCallbacks?.setDemand) {
                 targetCallbacks.setDemand(
                   demandPlans[index]!,

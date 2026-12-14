@@ -892,7 +892,8 @@ export class OrderedSourceLoader {
         : [this.info.valueExtractorForRawRow(biggest)]
     const boundary = minValues?.[0]
     if (
-      this.lastPage?.count === count &&
+      this.lastPage !== undefined &&
+      this.lastPage.count >= count &&
       sameBoundaryValue(this.lastPage.boundary, boundary)
     ) {
       // A non-repair page runs only with idle work, where finishing is a no-op.
@@ -909,8 +910,12 @@ export class OrderedSourceLoader {
           limit: count,
           minValues,
           // Local rows seen before the first provider request prove neither
-          // a cursor nor a remote offset. Start the first acquisition at zero.
-          offset: startsFromSourcePrefix ? 0 : this.countAcquiredRows(),
+          // a cursor nor a remote offset. Eager sources never issue a remote
+          // offset request, so skip the prefix count scan on eager sync.
+          offset:
+            startsFromSourcePrefix || this.subscription.isEagerSync
+              ? 0
+              : this.countAcquiredRows(),
         }),
       `ordered`,
       windowOperationGeneration,

@@ -8,6 +8,7 @@ import type { ValueIdentity } from '../equality-value-identity.js'
 import type { CollectionSubscription } from '../../collection/subscription.js'
 import type {
   LazyCollectionCallbacks,
+  LazyDemandDelta,
   LazyDemandPlan,
 } from '../compiler/joins.js'
 import type { BasicExpression } from '../ir.js'
@@ -68,23 +69,81 @@ export class SubsetDemandController {
   }
 
   /**
-   * Aligns lazy demand with `keys`. Callers must pass a fresh `ReadonlySet`
-   * whenever membership changes; reusing an identical reference short-circuits
-   * canonicalization while no segment is failed.
+   * Aligns lazy demand with `keys`. When `delta` is supplied by an internal
+   * caller, unchanged batches short-circuit in O(1) and eager collections
+   * request only newly added keys without rebuilding the full demanded key set.
    */
   setDemand(
     subscription: CollectionSubscription,
     plan: LazyDemandPlan,
     keys: ReadonlySet<unknown>,
+    delta?: LazyDemandDelta,
   ): DemandUpdate {
     const previous = this.states.get(plan.id)
+    const unchangedByRef =
+      delta !== undefined
+        ? delta.added.length === 0 && delta.removed.length === 0
+        : previous?.rawKeys === keys
     if (
       previous &&
-      previous.rawKeys === keys &&
+      unchangedByRef &&
       !previous.segments.some((segment) => segment.state === `failed`)
     ) {
       return { changed: false, empty: previous.keys.size === 0, ready: true }
     }
+
+    // Eager collections already hold all rows locally and never replay or
+    // unload server-side subset demands; load only newly added keys in O(|delta|).
+    const isEager =
+      subscription.isEagerSync &&
+      !subscription.isDeferringAcquisition() &&
+      (!previous || previous.segments.length === 0)
+    if (isEager) {
+      let state = previous
+      let addedValues: Array<unknown>
+      if (state && delta) {
+        for (const key of delta.removed) {
+          state.keys.delete(this.valueIdentity.serializeEquality(key))
+        }
+        addedValues = []
+        for (const key of delta.added) {
+          const canonical = this.valueIdentity.serializeEquality(key)
+          if (!state.keys.has(canonical)) {
+            state.keys.set(canonical, key)
+            addedValues.push(key)
+          }
+        }
+        state.rawKeys = keys
+      } else {
+        const nextKeys = canonicalizeKeys(keys, this.valueIdentity)
+        if (state && equalKeySets(state.keys, nextKeys)) {
+          state.rawKeys = keys
+          return { changed: false, empty: nextKeys.size === 0, ready: true }
+        }
+        addedValues = []
+        for (const [canonical, key] of nextKeys) {
+          if (!state?.keys.has(canonical)) addedValues.push(key)
+        }
+        state = { keys: nextKeys, rawKeys: keys, segments: [] }
+        this.states.set(plan.id, state)
+      }
+
+      if (state.keys.size === 0) {
+        this.states.delete(plan.id)
+        return { changed: true, empty: true, ready: true }
+      }
+      if (addedValues.length > 0) {
+        const where = inArray(new PropRef(plan.path), addedValues)
+        subscription.requestSnapshot({
+          where,
+          trackLoadSubsetPromise: false,
+          onUnoptimized: () => this.warnUnoptimized(plan),
+        })
+        subscription.releaseSnapshot(where)
+      }
+      return { changed: true, empty: false, ready: true }
+    }
+
     const nextKeys = canonicalizeKeys(keys, this.valueIdentity)
     const hasFailedCoverage = previous?.segments.some(
       (segment) =>
