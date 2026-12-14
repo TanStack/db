@@ -6,6 +6,7 @@ import type { ConvertedOwnerGroup } from './index.js'
 export const generatedProperties: ReadonlyArray<string> = [
   `btree-map.comparator-equal-overwrite`,
   `lazy-demand.compiled-presence`,
+  `source-health.same-reference-failed-retry`,
 ]
 
 // The framework drivers that register the shared window-history oracle, with

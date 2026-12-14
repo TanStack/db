@@ -43,6 +43,7 @@ type DemandStep =
   | { kind: `delete`; id: number }
   | { kind: `same-key-update`; id: number }
   | { kind: `retract-and-reinsert`; id: number; key: string }
+  | { kind: `shared-key-batch`; id: number; key: string }
 
 const keyArb = fc.constantFrom<string | null>(`a`, `b`, `c`, null)
 const idArb = fc.integer({ min: 1, max: 4 })
@@ -53,6 +54,11 @@ const stepArb: fc.Arbitrary<DemandStep> = fc.oneof(
   fc.record({ kind: fc.constant(`same-key-update` as const), id: idArb }),
   fc.record({
     kind: fc.constant(`retract-and-reinsert` as const),
+    id: idArb,
+    key: fc.constantFrom(`a`, `b`, `c`),
+  }),
+  fc.record({
+    kind: fc.constant(`shared-key-batch` as const),
     id: idArb,
     key: fc.constantFrom(`a`, `b`, `c`),
   }),
@@ -138,7 +144,7 @@ async function runCompiledDemandHistory(
         if (existing.key !== null) {
           reach(`same-key update after caller Set.clear()`)
         }
-      } else {
+      } else if (step.kind === `retract-and-reinsert`) {
         // Multi-delta batch on one key: retract existing (if any), insert, retract, reinsert.
         if (existing) batch.push([[existing.id, existing], -1])
         const temp: Row = { id: step.id, key: step.key, rev: ++rev }
@@ -150,6 +156,20 @@ async function runCompiledDemandHistory(
           [[finalRow.id, finalRow], 1],
         )
         reach(`multi-delta same-key transition`)
+      } else {
+        // Two distinct rows enter one previously absent key in the same D2
+        // message. The first delta, not a later delta for the same key, owns
+        // the pre-batch presence used to decide whether demand changed.
+        const otherId = (step.id % 4) + 1
+        const existingOther = model.get(otherId)
+        if (existing) batch.push([[existing.id, existing], -1])
+        if (existingOther) batch.push([[existingOther.id, existingOther], -1])
+        const first: Row = { id: step.id, key: step.key, rev: ++rev }
+        const second: Row = { id: otherId, key: step.key, rev: ++rev }
+        model.set(step.id, first)
+        model.set(otherId, second)
+        batch.push([[first.id, first], 1], [[second.id, second], 1])
+        reach(`two rows enter one absent key in one batch`)
       }
 
       if (batch.length === 0) continue
@@ -195,6 +215,7 @@ describe(`compiled lazy demand oracle`, () => {
       states: [
         `same-key update after caller Set.clear()`,
         `multi-delta same-key transition`,
+        `two rows enter one absent key in one batch`,
       ],
       constructed: [
         {
@@ -202,6 +223,7 @@ describe(`compiled lazy demand oracle`, () => {
           enters: [
             `same-key update after caller Set.clear()`,
             `multi-delta same-key transition`,
+            `two rows enter one absent key in one batch`,
           ],
           build: ([joinType, steps]) => [
             joinType,
@@ -209,6 +231,8 @@ describe(`compiled lazy demand oracle`, () => {
               { kind: `upsert`, id: 1, key: `a` },
               { kind: `same-key-update`, id: 1 },
               { kind: `retract-and-reinsert`, id: 1, key: `a` },
+              { kind: `upsert`, id: 1, key: `b` },
+              { kind: `shared-key-batch`, id: 2, key: `a` },
               ...steps,
             ],
           ],

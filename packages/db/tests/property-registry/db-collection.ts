@@ -108,7 +108,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/source-health-oracle.test.ts`,
     `source-health`,
-    `history-fixed overlap on-demand-reload on-demand-fixed lazy-demand-fixed`,
+    `history-fixed overlap on-demand-reload on-demand-fixed lazy-demand-fixed same-reference-failed-retry`,
   ],
   // section: lifecycle
   [
