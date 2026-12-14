@@ -6295,6 +6295,8 @@ async function runLazyHistory(
   let serials = 0
   let throwNext = false
   let syncNext = false
+  let captureSynchronousRestartRows = false
+  let synchronousRestartRows: Array<number> = []
   // The next load the query requests calls children.reload() from inside
   // the adapter's loadSubset, and the driver keeps what it returned.
   let reloadInLoad = false
@@ -6396,6 +6398,7 @@ async function runLazyHistory(
               throw cause
             }
             const writeServedRows = () => {
+              const writtenRows: Array<number> = []
               params.begin()
               // A diffing adapter: an update for a child the Collection
               // holds, such as one a reload kept, and an insert otherwise.
@@ -6413,11 +6416,15 @@ async function runLazyHistory(
                   type: held.has(key * 10) ? `update` : `insert`,
                   value: { id: key * 10, parentId: key, tag: thisRun },
                 })
+                writtenRows.push(key * 10)
               }
               params.commit()
+              return writtenRows
             }
             if (sync) {
-              writeServedRows()
+              const writtenRows = writeServedRows()
+              if (captureSynchronousRestartRows)
+                synchronousRestartRows = writtenRows
               return true
             }
             const deferred = createDeferred<void>()
@@ -6431,7 +6438,9 @@ async function runLazyHistory(
               if (index !== -1) loads.splice(index, 1)
               deferred.reject(new DOMException(`aborted`, `AbortError`))
             })
-            return deferred.promise.then(writeServedRows)
+            return deferred.promise.then(() => {
+              writeServedRows()
+            })
           },
         }
       },
@@ -6518,12 +6527,9 @@ async function runLazyHistory(
     // When the next adapter request is synchronous and cleanup begins from
     // that subscription's status notification, the reacquired rows belong to
     // the fresh run before the explicit row below is committed.
-    const synchronousRestartRows =
-      at === `subscription-status` && syncNext && !dependents
-        ? [...model.demand.held]
-            .filter((key) => !model.gone.has(key))
-            .map((key) => key * 10)
-        : []
+    synchronousRestartRows = []
+    captureSynchronousRestartRows =
+      at === `subscription-status` && !dependents
     // The direct subscriber's view across cleanup belongs to the
     // subscription lifecycle oracle.
     watcher?.stop()
@@ -7917,6 +7923,29 @@ describe(`lazy join demand grammar`, () => {
       steps: [{ kind: `sync-next` }] as ReadonlyArray<LazyStep>,
       options: { ending: { at: `subscription-status`, dependents } } as const,
     })),
+    {
+      name: `a synchronous restart writes only the first of several held demands`,
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `parent`, key: 2 },
+        { kind: `settle-ok` },
+        { kind: `sync-next` },
+      ] as ReadonlyArray<LazyStep>,
+      options: {
+        ending: { at: `subscription-status`, dependents: false },
+      } as const,
+    },
+    {
+      name: `a throwing synchronous restart writes no held demand`,
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `throw-next` },
+        { kind: `sync-next` },
+      ] as ReadonlyArray<LazyStep>,
+      options: {
+        ending: { at: `subscription-status`, dependents: false },
+      } as const,
+    },
   ]
   // Each named history, fixed regression, and cleanup case replays through
   // the lazy driver and its independent demand model, as the generated
