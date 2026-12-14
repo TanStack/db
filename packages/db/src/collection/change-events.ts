@@ -1,3 +1,4 @@
+import { compareKeys } from '@tanstack/db-ivm'
 import { compileSingleRowExpression } from '../query/compiler/public-evaluators.js'
 import { toBooleanPredicate } from '../query/compiler/evaluators.js'
 import {
@@ -24,6 +25,7 @@ import type {
   SubscribeChangesOptions,
 } from '../types'
 import type { CollectionImpl } from './index.js'
+import type { KeyBucket } from '../indexes/base-index.js'
 import type { BasicExpression, OrderBy } from '../query/ir.js'
 import type { WithVirtualProps } from '../virtual-props.js'
 
@@ -289,7 +291,7 @@ function lookupSelectiveNonOrderByKeys<
   collection: CollectionLike<T, TKey>,
   orderByPath: ReadonlyArray<string> | undefined,
   maxKeys: number,
-): { keys: ReadonlySet<TKey>; isExact: boolean } | undefined {
+): Iterable<TKey> | undefined {
   if (expr.type !== `func`) return undefined
   if (expr.name === `and`) {
     for (const arg of expr.args) {
@@ -299,16 +301,21 @@ function lookupSelectiveNonOrderByKeys<
         orderByPath,
         maxKeys,
       )
-      if (match) return { keys: match.keys, isExact: false }
+      if (match) return match
     }
     return undefined
   }
-  if (expr.name !== `eq` && expr.name !== `in`) return undefined
-  if (expr.args.length !== 2) return undefined
+  if ((expr.name !== `eq` && expr.name !== `in`) || expr.args.length !== 2)
+    return undefined
   const [a, b] = expr.args
-  const refArg = a?.type === `ref` ? a : b?.type === `ref` ? b : undefined
-  const valArg = a?.type === `val` ? a : b?.type === `val` ? b : undefined
-  if (!refArg || !valArg) return undefined
+  const refArg =
+    a?.type === `ref`
+      ? a
+      : expr.name === `eq` && b?.type === `ref`
+        ? b
+        : undefined
+  const valArg = refArg === a ? b : a
+  if (!refArg || valArg?.type !== `val`) return undefined
   if (
     orderByPath &&
     refArg.path.length === orderByPath.length &&
@@ -316,43 +323,36 @@ function lookupSelectiveNonOrderByKeys<
   ) {
     return undefined
   }
-  const index = findCollectionIndex(collection, refArg.path)
+  const index = findCollectionIndex(
+    collection,
+    refArg.path,
+    undefined,
+    (candidate) => candidate.supports(`eq`),
+  )
   if (!index) return undefined
-  const readBucket = (val: unknown): ReadonlySet<TKey> | undefined => {
-    const bucket = index[readExactBucket]?.(val) ?? index.lookup(`eq`, val)
-    if (bucket instanceof Set) {
-      return bucket.size <= maxKeys ? bucket : undefined
-    }
-    const set = new Set<TKey>()
-    for (const key of bucket.keys()) {
-      set.add(key)
-      if (set.size > maxKeys) return undefined
-    }
-    return set
-  }
-  if (expr.name === `eq`) {
-    const bucket = readBucket(valArg.value)
-    if (!bucket) return undefined
-    return { keys: bucket, isExact: true }
-  }
-  if (!Array.isArray(valArg.value)) return undefined
+  const values =
+    expr.name === `eq`
+      ? [valArg.value]
+      : Array.isArray(valArg.value)
+        ? valArg.value
+        : undefined
+  if (!values) return undefined
   let total = 0
-  const buckets: Array<ReadonlySet<TKey>> = []
-  for (const v of valArg.value) {
-    const bucket = readBucket(v)
-    if (!bucket) return undefined
+  const buckets: Array<KeyBucket<TKey>> = []
+  for (const val of values) {
+    const bucket = index[readExactBucket]?.(val) ?? index.lookup(`eq`, val)
     if (bucket.size === 0) continue
     total += bucket.size
     if (total > maxKeys) return undefined
     buckets.push(bucket)
   }
-  if (buckets.length === 0) return { keys: new Set(), isExact: true }
-  if (buckets.length === 1) return { keys: buckets[0]!, isExact: true }
+  if (buckets.length === 0) return []
+  if (buckets.length === 1) return buckets[0]!.keys()
   const combined = new Set<TKey>()
   for (const bucket of buckets) {
-    for (const key of bucket) combined.add(key)
+    for (const key of bucket.keys()) combined.add(key)
   }
-  return { keys: combined, isExact: true }
+  return combined
 }
 
 function getOrderedKeys<T extends object, TKey extends string | number>(
@@ -371,22 +371,16 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
     orderBy.length === 1 && orderBy[0]!.expression.type === `ref`
       ? orderBy[0]!.expression.path
       : undefined
-  let selectiveKeys: ReadonlySet<TKey> | undefined
-  let selectiveExact = false
   const collectionSize = (collection as { size?: number }).size
-  if (whereExpression && collectionSize !== undefined && collectionSize > 0) {
-    const match = lookupSelectiveNonOrderByKeys(
-      whereExpression,
-      collection,
-      orderByPath,
-      Math.floor(collectionSize / 8),
-    )
-    if (match) {
-      if (match.keys.size === 0) return []
-      selectiveKeys = match.keys
-      selectiveExact = match.isExact
-    }
-  }
+  const selectiveKeys =
+    whereExpression && collectionSize
+      ? lookupSelectiveNonOrderByKeys(
+          whereExpression,
+          collection,
+          orderByPath,
+          Math.floor(collectionSize / 8),
+        )
+      : undefined
 
   // For single-column orderBy on a ref expression, try index optimization
   if (!selectiveKeys && orderBy.length === 1) {
@@ -462,30 +456,17 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
       const order = compareValues(a.terms[index], b.terms[index])
       if (order !== 0) return order
     }
-    return 0
+    return compareKeys(a.key, b.key)
   }
 
+  const pushRow = (key: TKey, value: T | undefined) => {
+    if (value === undefined || whereFilter?.(value) === false) return
+    rows.push({ key, value: value as Record<string, unknown>, terms: [] })
+  }
   if (selectiveKeys) {
-    const postFilter = selectiveExact ? undefined : whereFilter
-    for (const key of selectiveKeys) {
-      const value = collection.get(key)
-      if (value === undefined) continue
-      if (postFilter?.(value) === false) continue
-      rows.push({
-        key,
-        value: value as Record<string, unknown>,
-        terms: [],
-      })
-    }
+    for (const key of selectiveKeys) pushRow(key, collection.get(key))
   } else {
-    for (const [key, value] of collection.entries()) {
-      if (whereFilter?.(value) === false) continue
-      rows.push({
-        key,
-        value: value as Record<string, unknown>,
-        terms: [],
-      })
-    }
+    for (const [key, value] of collection.entries()) pushRow(key, value)
   }
 
   rows.sort(compare)

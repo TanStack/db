@@ -421,9 +421,13 @@ export function processJoins(
           }
         }
 
-        // Track active demand keys incrementally so unchanged or small-delta
-        // batches stay O(|batch|) instead of scanning all N demanded keys.
-        const activeKeyRefCounts = new Map<unknown, number>()
+        // Track active demand keys incrementally by canonical equality identity
+        // so unchanged or small-delta batches stay O(|batch|) and value-equal
+        // keys (e.g. distinct Date instances) share one reference count.
+        const activeKeyRefCounts = new Map<
+          string,
+          { key: unknown; count: number }
+        >()
         const activePipelineWithLoading: IStreamBuilder<
           [key: string, value: JoinInputValue]
         > = activePipeline.pipe(
@@ -461,23 +465,22 @@ export function processJoins(
               const current = demandWeights.get(joinKey)
               const isPositive = current !== undefined && current.weight > 0
               if (info.wasPositive === isPositive) continue
+              const key = isPositive ? current.key : info.key
+              const canonical = valueIdentity.serializeEquality(key)
+              const entry = activeKeyRefCounts.get(canonical)
               if (isPositive) {
-                const key = current.key
-                const nextCount = (activeKeyRefCounts.get(key) ?? 0) + 1
-                activeKeyRefCounts.set(key, nextCount)
-                if (nextCount === 1) {
+                if (entry) {
+                  entry.count++
+                } else {
+                  activeKeyRefCounts.set(canonical, { key, count: 1 })
                   activeDemandKeys.add(key)
                   ;(added ??= []).push(key)
                 }
-              } else {
-                const key = info.key
-                const nextCount = (activeKeyRefCounts.get(key) ?? 1) - 1
-                if (nextCount <= 0) {
-                  activeKeyRefCounts.delete(key)
-                  activeDemandKeys.delete(key)
-                  ;(removed ??= []).push(key)
-                } else {
-                  activeKeyRefCounts.set(key, nextCount)
+              } else if (entry) {
+                if (--entry.count <= 0) {
+                  activeKeyRefCounts.delete(canonical)
+                  activeDemandKeys.delete(entry.key)
+                  ;(removed ??= []).push(entry.key)
                 }
               }
             }

@@ -89,58 +89,34 @@ export class SubsetDemandController {
       unchangedByRef &&
       !previous.segments.some((segment) => segment.state === `failed`)
     ) {
-      return { changed: false, empty: previous.keys.size === 0, ready: true }
+      return { changed: false, empty: keys.size === 0, ready: true }
     }
 
     // Eager collections already hold all rows locally and never replay or
-    // unload server-side subset demands; load only newly added keys in O(|delta|).
+    // unload server-side subset demands; load only newly added keys.
     const isEager =
       subscription.isEagerSync &&
       !subscription.isDeferringAcquisition() &&
       (!previous || previous.segments.length === 0)
-    if (isEager) {
-      let state = previous
-      let addedValues: Array<unknown>
-      if (state && delta) {
-        for (const key of delta.removed) {
-          state.keys.delete(this.valueIdentity.serializeEquality(key))
-        }
-        addedValues = []
-        for (const key of delta.added) {
-          const canonical = this.valueIdentity.serializeEquality(key)
-          if (!state.keys.has(canonical)) {
-            state.keys.set(canonical, key)
-            addedValues.push(key)
-          }
-        }
-        state.rawKeys = keys
-      } else {
-        const nextKeys = canonicalizeKeys(keys, this.valueIdentity)
-        if (state && equalKeySets(state.keys, nextKeys)) {
-          state.rawKeys = keys
-          return { changed: false, empty: nextKeys.size === 0, ready: true }
-        }
-        addedValues = []
-        for (const [canonical, key] of nextKeys) {
-          if (!state?.keys.has(canonical)) addedValues.push(key)
-        }
-        state = { keys: nextKeys, rawKeys: keys, segments: [] }
-        this.states.set(plan.id, state)
-      }
-
-      if (state.keys.size === 0) {
+    const requestEager = (values: ReadonlyArray<unknown>) => {
+      if (values.length === 0) return
+      const where = inArray(new PropRef(plan.path), [...values])
+      subscription.requestSnapshot({
+        where,
+        trackLoadSubsetPromise: false,
+        onUnoptimized: () => this.warnUnoptimized(plan),
+      })
+      subscription.releaseSnapshot(where)
+    }
+    if (isEager && delta) {
+      if (keys.size === 0) {
         this.states.delete(plan.id)
-        return { changed: true, empty: true, ready: true }
+        return { changed: previous !== undefined, empty: true, ready: true }
       }
-      if (addedValues.length > 0) {
-        const where = inArray(new PropRef(plan.path), addedValues)
-        subscription.requestSnapshot({
-          where,
-          trackLoadSubsetPromise: false,
-          onUnoptimized: () => this.warnUnoptimized(plan),
-        })
-        subscription.releaseSnapshot(where)
-      }
+      if (previous) previous.rawKeys = keys
+      else
+        this.states.set(plan.id, { keys: new Map(), rawKeys: keys, segments: [] })
+      requestEager(delta.added)
       return { changed: true, empty: false, ready: true }
     }
 
@@ -188,6 +164,15 @@ export class SubsetDemandController {
       this.states.delete(plan.id)
       release()
       return { changed: true, empty: true, ready: true }
+    }
+
+    if (isEager) {
+      requestEager(
+        [...nextKeys]
+          .filter(([key]) => !previous?.keys.has(key))
+          .map(([, value]) => value),
+      )
+      return { changed: true, empty: false, ready: true }
     }
 
     const coveredKeys = new Set(

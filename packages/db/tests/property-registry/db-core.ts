@@ -39,6 +39,7 @@ export const enumeratedProperties: ReadonlyArray<string> = [
   `lazy-demand.compiled-presence`,
   `demand-work.eager-join-delta`,
   `demand-work.selective-ordered-snapshot`,
+  `demand-work.intra-prefix-order-update`,
   `comparison.non-finite-witnesses`,
   `comparison.signed-infinity-custom`,
   `comparison.temporal-witnesses`,

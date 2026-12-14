@@ -273,15 +273,28 @@ export class OrderedSourceLoader {
         )
           continue
       }
-      // A sent row that leaves or moves. An optimistic overlay may still
-      // revert, so it only checks the local supply; a source move invalidates
-      // the order.
+      // A sent row that leaves or moves. An update whose old and new leading
+      // sort values both stay strictly before the settled prefix boundary
+      // preserves prefix coverage without a repair read. An optimistic overlay
+      // may still revert, so it only checks the local supply; any other source
+      // move invalidates the order.
       if (
         change.type !== `insert` &&
         previous !== undefined &&
         (change.type === `delete` ||
           this.info.comparator(previous, change.value) !== 0)
       ) {
+        if (
+          change.type === `update` &&
+          this.work.kind === `idle` &&
+          !this.needsOrderingRepair &&
+          !this.pending &&
+          this.settledSourceBoundary !== undefined &&
+          this.info.comparator(previous, this.settledSourceBoundary) < 0 &&
+          this.info.comparator(change.value, this.settledSourceBoundary) < 0
+        ) {
+          continue
+        }
         if (hasOptimisticOverlay(change.key)) hasOptimisticDeparture = true
         else {
           this.invalidateSourceOrdering()
