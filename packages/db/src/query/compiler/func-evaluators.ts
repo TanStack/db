@@ -81,10 +81,17 @@ export function compileEq(
 function compileComparison(
   isGt: boolean,
   allowEq: boolean,
-): (compiledArgs: Array<FuncArgEvaluator>) => FuncArgEvaluator {
-  return (compiledArgs) => {
+): (compiledArgs: Array<FuncArgEvaluator>, func: Func) => FuncArgEvaluator {
+  return (compiledArgs, func) => {
     const argA = compiledArgs[0]!
     const argB = compiledArgs[1]!
+    const collation = func.collation
+    const order = collation
+      ? (a: any, b: any) =>
+          typeof a === `string` && typeof b === `string`
+            ? collation.compare(a, b)
+            : compareValues(a, b)
+      : compareValues
     return (data) => {
       const a = argA(data)
       const b = argB(data)
@@ -96,7 +103,7 @@ function compileComparison(
           ? isUnorderable(primary)
           : isUnorderable(primary) && !isUnorderable(secondary)
       }
-      const cmp = compareValues(a, b)
+      const cmp = order(a, b)
       return cmp === 0 ? allowEq : isGt ? cmp > 0 : cmp < 0
     }
   }
