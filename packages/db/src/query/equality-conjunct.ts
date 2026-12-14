@@ -48,7 +48,9 @@ function parseEqualityConjunct(
   const path = rowPath(ref)
   if (!path?.length || isVirtualPropName(path[0]!)) return undefined
   const literalKey = equalityKey(literal.value)
-  return literalKey === undefined ? undefined : [path, literal.value, literalKey]
+  return literalKey === undefined
+    ? undefined
+    : [path, literal.value, literalKey]
 }
 
 /**
