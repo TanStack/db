@@ -12860,12 +12860,30 @@ Open transactions, truncate, metadata and external provider delivery remain
 outside this component witness.
 
 `lazy-demand.compiled-presence` retains its independent membership model,
-histories and public caller-isolation comparison, and adds a deterministic
+all prior batch histories and public caller-isolation comparison, and adds a deterministic
 site-work bound for unchanged key membership. It imposes no Set identity or
 iteration-order promise. The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
 records the accepted-source mutant, four cached-key work kills, and all 11
 selected final-drain kills. It also records the remaining refactor/comparison
 anchors and the typed-direction framework evidence; broad closure remains open.
+
+The same compiler owner registers `lazy-demand.optional-handler` for the public
+optional `setDemand` function. Left and right outer joins run the same generated
+row batches without installing that function. The existing active-row Map
+predicts the selected `id`, `key`, and `rev` values before graph execution;
+the recorder accumulates actual weighted output and compares rows, multiplicity,
+and the undefined opposite alias after each batch. The callback record remains
+intact. No callback-record mutation or Set-identity promise is added.
+
+Both compiler properties use an optional prepared prelude outside the bounded
+generated tail. This reconstructs every former raw or prepared batch history
+without dropping its final actions. Fixed maximum-length tails exercise both
+forms. Each direction's handler-free construction reaches five histories per
+campaign. Installing a handler instead fails its missing-state control; a
+missing-row calibration fails the shared comparison. Run `995e17588f66` rejects
+all five selected mutants, preserving the four earlier demand/work rejections
+and rejecting an unconditional call of the absent handler. This is a targeted
+follow-up; the outer callback-record guard M179 remains open.
 
 
 The temporal owner's `includes-temporal.unchanged-demand-work` property

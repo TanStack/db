@@ -1183,3 +1183,78 @@ Evidence is retained in `/tmp/pr2582-angular-diagnostic-evidence`,
 The first directory contains original/projected diagnostic controls. The second
 contains all six receiver logs, typechecks and matching hashes. Both managed
 jobs completed and their results were retrieved.
+
+## Optional compiler demand handler (2026-12-15)
+
+This tests-only follow-up uses production parent
+`a17c7867daf4036d502378fc6892cdb960453b08`. The unchanged join source SHA256 is
+`5d7b29572ff1ae4ee520f976357826a08e01cf0454e8db7cea54cb43b3e9f951`.
+The tested oracle SHA256 is
+`d56cbf2ff6ca0cff00c08abb5e204f6a8604dd323acf5dcd12a74d1f55aabf3a`.
+
+- **Law:** `LazyCollectionCallbacks.setDemand?` permits omitting the function.
+  A left/right outer join still retains its active-side rows when the opposite
+  input is empty. The live-query guide's Basic Joins and `isUndefined` example
+  specify that the missing opposite side is undefined. The callback record
+  remains present throughout execution.
+- **Model and path:** the existing active-row Map now also supplies immutable
+  row expectations before each production batch. The real `compileQuery`/D2
+  pipeline receives the same generated upserts, deletions, same-key updates and
+  multi-delta batches. A weighted fold of actual selected rows preserves
+  duplicates and negative multiplicities. The comparison checks `id`, `key`,
+  `rev`, multiplicity, and the undefined opposite alias after every graph run.
+  It makes no row-order promise and borrows no production join-key classifier.
+- **Grammar:** a prepared flag moves the existing five-step setup into resolve,
+  keeping every generated tail action. Every former raw history maps to
+  `prepared: false`; every former construction maps to `prepared: true`.
+  Two maximum-length fixed tails prove reconstruction at the 24-step boundary.
+  Both properties retain 60 generated histories and seed 20261213 plus the
+  random campaign. Historical seed/path coordinates refer to the earlier
+  history representation; the semantic histories remain representable.
+- **Reach:** left and right handler-free constructions each reach five
+  histories in both campaigns. Generated histories additionally reach 31/27
+  left/right cases under the fixed seed in the local run. The sibling caller
+  isolation property retains all three states and its five constructed
+  histories per campaign. Two controls install a real handler instead of
+  omitting it; each selected construction fails only its intended missing
+  absent-handler state. Sources restore to the tested hash.
+- **GREEN:** unchanged production passes all **29 oracle checks**, plus 19
+  neighboring ordinary compiler checks: **48 total**, locally and remotely.
+  Core typechecking and focused ESLint pass without errors or warnings.
+  The first recorder attempt incorrectly unpacked the compiler's
+  `[key, [selectedRow, ...]]` output tuple and failed seven checks. That run is
+  an instrument failure, not production RED. Correcting the recorder preserves
+  the expected rows and production.
+- **Mutants:** partial run `995e17588f66` rejects **5/5** selected mutations,
+  with zero gaps, production crashes, excluded tests or nondeterminism. The
+  three earlier cached-key work mutations and lost-public-key mutation remain
+  rejected. Removing only the optional function-call guard fails the fixed-seed
+  left construction under `optional demand handler`, at the legal graph
+  execution checkpoint. The outer record guard remains intact. A bound
+  wrong-row calibration separately proves row-comparison sensitivity.
+- **Limits:** one empty opposite input, four active row IDs, keys `a/b/c/null`,
+  up to 24 generated steps and an optional five-step prelude. This does not
+  promise callback-record mutation, demand Set identity, delivery order,
+  adapter acquisition, or arbitrary value classes. It does not close M179 or
+  establish whole-function/whole-PR mutation coverage. Production is unchanged,
+  so no new size or speed result is claimed.
+
+ORC-001/002 reuse the optional callback type, documented outer-join law and
+independent Map. ORC-003/009 describe the prepared history axis and weighted
+recorder beside their code. ORC-004 reconstructs the maximal tails and preserves
+all old histories without narrowing the typed step grammar. ORC-005 uses the
+real compiled pipeline. ORC-006 rejects missing rows and a required-handler
+mutation. ORC-007 preserves fixed/random budgets and direct replay. ORC-008 adds
+no model state: revision and row values already existed. ORC-010 preserves
+framework failures and uses the shared failure-preserving cleanup helper.
+ORC-011 has no identified shared model/production semantic helper.
+ORC-012 ties this record to the tested source and owner hashes. ORC-013 exercises
+handler presence/absence with neighboring valid callback histories. ORC-014 is
+limited to this direct compiler boundary. ORC-015 enforces both new states and
+retains the three old ones. ORC-016 runs maximal inputs and corruption controls
+through the shared model, driver and judgment without separate expected rows.
+
+Evidence: `/tmp/pr2582-optional-handler-final-evidence`,
+`/tmp/pr2582-optional-handler-controls`, and local baseline/type/lint logs with
+that prefix. Before/after source and owner hashes match the tested snapshot.
+The full-source audit's optional-chain instrumentation problem remains open.
