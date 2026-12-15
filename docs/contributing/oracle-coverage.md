@@ -8600,11 +8600,12 @@ supplied Collection may also use createLiveQueryCollection's documented 5 s
 default. A pooled controllable input passes `pooledLiveQueries` and filters
 by an equal age, a shape a shared partition serves, so its Collection is a
 pooled view. Six constructed histories enter its nineteen declared states on
-every production path, and five fixed histories keep the review and campaign
+every production path, and six fixed histories keep the review and campaign
 histories (a 100 ms caller delay, a caller `gcTime` 0, caller-owned reactive
 inputs with a positive and a zero delay whose plan changes, and a 2 ms caller
 delay on an unchanged reactive input, which keeps the regression for a
-survival sample taken during a step that does not release the Collection).
+survival sample taken during a step that does not release the Collection,
+and an unsubscribed caller-owned Collection unmounted before its first flush).
 Survival is observed by a timer armed before release, so timer order decides
 it rather than a wall-clock margin. The driver brackets each release between
 the start and end of its step and records, per Collection, whether it retired
@@ -8652,8 +8653,11 @@ only for a Collection that had a subscriber before its release, because
 from its sync start, with a 50 ms minimum; a preload of the ready Collection
 restarts that period, and a pending preload holds it. Such a Collection still
 owes that startup retention, `max(gcTime, 50 ms)`, which the oracle counts
-from the start of the mount, before any sync start. A release is known only to
-within its step: the retirement deadline runs from the step's end and the
+from the start of the mount, before any sync start. Its survival observation
+therefore retains `startupKept` without the release-relative `retired` sample,
+which can legally differ between executions. Subscribed Collections still
+record `retired`; their release-relative survival check is unchanged. A release
+is known only to within its step: the retirement deadline runs from the step's end and the
 300 ms horizon from its start, so a slow step loosens either check by at most
 that step's duration. React's dependency-list registration keeps its
 historical result-shape and window ids but does not register binding

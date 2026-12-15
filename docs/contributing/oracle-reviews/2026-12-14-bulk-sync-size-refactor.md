@@ -1108,3 +1108,78 @@ preserve the optional chain before this audit can resume on the final snapshot.
 Local evidence is in `/tmp/pr2582-whole-pr-framework-blocker.md` and
 `/tmp/pr2582-whole-pr-baseline-progress`. The multi-gigabyte raw captures remain
 with the managed job and its saved-job archive.
+
+## Framework retention observation repair (2026-12-15)
+
+This test-only follow-up checks the shared retention owner on production parent
+`dd94b0e6b95ed353ba56eb9ffe21579de2d824f6`. The tested owner SHA256 is
+`fa3e10b0ad2d56ba13d8aeb3e2f1dfb13797a58c35741bba5f5a873445898413`.
+Production, the independent history model, and every refinement check stay
+unchanged. No source byte or benchmark measurement changes.
+
+- **Law:** `CollectionConfig.gcTime` counts retention after the last subscriber
+  leaves. A Collection whose sync starts without a subscriber instead keeps
+  its startup retention, with the documented 50 ms minimum. The shared owner
+  already distinguishes these obligations. Before the first flush, an
+  unsubscribed Collection owes its startup verdict, not a release-relative
+  survival sample.
+- **RED:** the Angular CI history with ages `[1]`, projected rows, an immediate
+  unmount, and a caller delay of 84 ms records `subscribed: false` and
+  `startupKept: true` in both runs. Only its release-relative `retired` field
+  differs. A controlled real Angular receiver alternates that unused diagnostic
+  alone, preserving actual retirement events and the complete model/check.
+  The original recorder reproduces the exact determinism failure at observation
+  4, `survival`. The projected recorder passes the same unit under both values.
+  The control restores the original source and verifies its hash.
+  The next CI head independently reproduces the same exact diagnostic difference
+  in the Svelte receiver. Its complete job log is retained separately.
+- **Repair:** serialize `startupKept` for unsubscribed survival samples, omitting
+  their unpromised release-relative diagnostic. Subscribed samples still expose
+  `retired`. No fabricated retirement value, deadline adjustment, or relaxed
+  comparison is involved. The exact CI history is a sixth fixed input to the
+  same model, production driver and comparison as generated histories.
+- **GREEN:** all four retention laws pass through Angular, React, Preact, Vue,
+  Solid and Svelte in their normal receiving test configurations: **172 checks
+  each, 1,032 total**. Other conformance properties are outside this selection.
+  Core and Angular package typechecks pass. The tested before/after owner hashes
+  equal the local owner. Formatting, `lint:changed`, and `git diff --check` pass.
+  Focused ESLint has no errors and retains one existing `no-shadow` warning.
+- **Controls:** existing bound calibrations still reject premature startup
+  retirement, premature subscribed retirement before the first flush, a settled
+  binding that never subscribes, immediate caller-owned retirement, failure to
+  retire, and retirement under a disabling policy. The original diagnostic
+  fault is an instrument control, not a production mutation kill. This repair
+  makes no new whole-function mutation-closure claim.
+- **Reach:** all nineteen declared states remain, with the same six
+  constructions, fixed seed 2172, random campaign and run budget. Every state
+  enters at least five constructed histories per campaign. The observed minimum
+  across all six receivers, four laws, and both campaigns is five for callback,
+  omitted/undefined config, changed-plan release, disabled input, enable,
+  negative policy, pooling, positive/default supplied policy, and unchanged
+  input. The other minima are caller `gcTime: 0` 15, caller-owned plan changes
+  10, non-finite policy 10, positive policy 20, projected rows 12, multi-binding
+  release 35, disabling supplied policy 10, and early unmount 7. Generated
+  histories contribute to those observed totals, separately from the enforced
+  constructed minimum.
+- **Limits:** these are framework receiving tests, not browser or arbitrary host
+  scheduling proofs. The established startup lower bound, deadline slack,
+  horizon, exposure freedom and owner limits stay unchanged. Other review gaps,
+  the full-scope instrumentation blocker, and final-head CI remain open.
+
+ORC-001/002 preserve the existing authority and pure history model. ORC-003/009
+keep the startup/release distinction beside the recorder and in the coverage
+map. ORC-004/007 retain the complete arbitrary and campaigns, and reconstruct
+the exact failure as a shared fixed input. ORC-005/014 run every affected real
+framework binding. ORC-006/010 retain the wrong-retirement controls and the exact
+original determinism failure. ORC-008 has no changed model state. ORC-011 adds
+no second formulation because the demonstrated fault is an unused recorder
+field, not a shared product/model semantic assumption. ORC-012 ties this record
+to the tested parent and owner hash. ORC-013 preserves the existing boundary
+calibrations. ORC-015 preserves all declared reach and its enforcement.
+ORC-016 adds no separate expected answer or ordinary example test.
+
+Evidence is retained in `/tmp/pr2582-angular-diagnostic-evidence`,
+`/tmp/pr2582-angular-receivers-evidence`, and the latter's `summary.json`.
+The first directory contains original/projected diagnostic controls. The second
+contains all six receiver logs, typechecks and matching hashes. Both managed
+jobs completed and their results were retrieved.
