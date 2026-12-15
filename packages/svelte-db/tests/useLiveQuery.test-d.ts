@@ -10,7 +10,6 @@ type Person = {
 }
 
 describe(`useLiveQuery type assertions`, () => {
-
   it(`preserves findOne cardinality`, () => {
     const collection = createCollection(
       mockSyncCollectionOptions<Person>({
