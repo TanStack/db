@@ -6,7 +6,11 @@ import {
 import { assertCollectionKey } from '../utils'
 import { normalizeError } from '../utils/error.js'
 import { safeRandomUUID } from '../utils/uuid'
-import { createTransaction, getActiveTransaction } from '../transactions'
+import {
+  applyTransactionMutationsAndCollect,
+  createTransaction,
+  getActiveTransaction,
+} from '../transactions'
 import {
   DeleteKeyNotFoundError,
   DuplicateKeyError,
@@ -230,8 +234,12 @@ export class CollectionMutationsManager<
     // The Collection owns the request before its handler can write through
     // sync, so a confirmation written by the handler waits for settlement.
     this.state.trackTransaction(transaction)
-    transaction.applyMutations(mutations)
-    this.state.recomputeOptimisticState(true)
+    const merged = applyTransactionMutationsAndCollect(transaction, mutations)
+    if (merged !== null) {
+      this.state.applyOptimisticMutationsDelta(transaction, merged, true)
+    } else {
+      this.state.recomputeOptimisticState(true)
+    }
   }
 
   /** Commit mutations in a new transaction that calls the operation's handler. */

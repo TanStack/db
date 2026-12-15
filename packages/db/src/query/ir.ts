@@ -278,10 +278,19 @@ export class Aggregate<T = any> extends BaseExpression<T> {
 export function collectPropRefs(
   expression: BasicExpression | Aggregate,
 ): Array<PropRef> {
-  if (expression.type === `ref`) return [expression]
-  return expression.type === `func` || expression.type === `agg`
-    ? expression.args.flatMap(collectPropRefs)
-    : []
+  const refs: Array<PropRef> = []
+  const stack: Array<BasicExpression | Aggregate> = [expression]
+  while (stack.length > 0) {
+    const current = stack.pop()!
+    if (current.type === `ref`) {
+      refs.push(current)
+    } else if (current.type === `func` || current.type === `agg`) {
+      for (let i = current.args.length - 1; i >= 0; i--) {
+        stack.push(current.args[i]!)
+      }
+    }
+  }
+  return refs
 }
 
 export class IncludesSubquery extends BaseExpression {

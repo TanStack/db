@@ -163,6 +163,20 @@ export class BTree<K = any, V = any> {
   ): void {
     this._root.forRange(low, high, includeHigh, false, this, onFound)
   }
+
+  /**
+   * Walks entries strictly after `from` (or from the first key when `from` is
+   * undefined) in ascending order, or strictly before `from` (or from the last
+   * key) when `reversed` is true. Stops early as soon as `onFound` returns
+   * `false`. Runs in O(log size + visited) with a single root-to-leaf seek.
+   */
+  forEachFrom(
+    from: K | undefined,
+    reversed: boolean,
+    onFound: (k: K, v: V) => boolean,
+  ): void {
+    this._root.forEachFrom(from, reversed, this._compare, onFound)
+  }
 }
 
 /** Leaf node / base class. **************************************************/
@@ -337,6 +351,33 @@ class BNode<K, V> {
       for (let i = iLow; i < iHigh; i++)
         onFound!(this.keys[i]!, this.values[i]!)
     }
+  }
+
+  forEachFrom(
+    from: K | undefined,
+    reversed: boolean,
+    cmp: (a: K, b: K) => number,
+    onFound: (k: K, v: V) => boolean,
+  ): boolean {
+    if (!reversed) {
+      let i = 0
+      if (from !== undefined) {
+        i = this.indexOf(from, -1, cmp)
+        i = i < 0 ? ~i : i + 1
+      }
+      for (; i < this.keys.length; i++) {
+        if (!onFound(this.keys[i]!, this.values[i]!)) return false
+      }
+      return true
+    }
+    let i = this.keys.length - 1
+    if (from !== undefined) {
+      i = this.indexOf(from, 0, cmp) - 1
+    }
+    for (; i >= 0; i--) {
+      if (!onFound(this.keys[i]!, this.values[i]!)) return false
+    }
+    return true
   }
 
   /** Adds entire contents of right-hand sibling (rhs is left unchanged) */
@@ -522,6 +563,44 @@ class BNodeInternal<K, V> extends BNode<K, V> {
         }
       }
     }
+  }
+
+  forEachFrom(
+    from: K | undefined,
+    reversed: boolean,
+    cmp: (a: K, b: K) => number,
+    onFound: (k: K, v: V) => boolean,
+  ): boolean {
+    const children = this.children
+    if (!reversed) {
+      let i = 0
+      if (from !== undefined) {
+        i = this.indexOf(from, -1, cmp)
+        i = i < 0 ? ~i : i + 1
+      }
+      let bound = from
+      for (; i < children.length; i++) {
+        if (!children[i]!.forEachFrom(bound, false, cmp, onFound)) return false
+        bound = undefined
+      }
+      return true
+    }
+    let i = children.length - 1
+    let bound = from
+    if (from !== undefined) {
+      const idx = this.indexOf(from, 0, cmp)
+      if (idx < children.length) {
+        i = idx
+      } else {
+        // `from` is strictly greater than every key in this subtree.
+        bound = undefined
+      }
+    }
+    for (; i >= 0; i--) {
+      if (!children[i]!.forEachFrom(bound, true, cmp, onFound)) return false
+      bound = undefined
+    }
+    return true
   }
 
   /** Merges child i with child i+1 if their combined size is not too large */

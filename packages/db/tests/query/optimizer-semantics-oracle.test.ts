@@ -30,8 +30,10 @@ import { createCollection } from '../../src/collection/index.js'
 import { optimizeQuery } from '../../src/query/optimizer.js'
 import {
   add,
+  and,
   caseWhen,
   eq,
+  gte,
   isUndefined,
   max,
   or,
@@ -606,6 +608,67 @@ describe(`optimizer residual convergence`, () => {
     driver: (plan, observe) =>
       recordAssertionJudgment(`optimizer semantics`, plan, observe, () =>
         runTwoActiveSourcesHistory(),
+      ),
+    check: forwardAssertionJudgment,
+  })
+
+  oracleProperty({
+    id: `optimizer-semantics.deep-and-stack-safety`,
+    law: {
+      statement: `Deep left-nested AND chains (up to 4,000 conjuncts) optimize without overflowing the JavaScript call stack and publish the exact rows matching every conjunct.`,
+      authority: `AGENTS.md Algorithm Efficiency rule and src/query/optimizer.ts splitAndClauses contract.`,
+      limits: `Enumerated depths 50, 500, and 4,000 on a single-source query.`,
+    },
+    owns: [
+      `src/query/optimizer.ts#optimizeQuery`,
+      `src/query/ir.ts#collectPropRefs`,
+      `src/query/compiler/evaluators.ts`,
+    ],
+    histories: [50, 500, 4000],
+    label: (depth) =>
+      `optimizes ${depth} nested AND conjuncts without stack overflow`,
+    resolve: (depth) => ({ depth }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `optimizer semantics`,
+        plan,
+        observe,
+        async () => {
+          const col = createCollection<{ id: number; v: number }, number>({
+            id: `deep-and-stack-${plan.depth}`,
+            getKey: (row) => row.id,
+            startSync: true,
+            sync: {
+              sync: ({ begin, write, commit, markReady }) => {
+                begin()
+                write({ type: `insert`, value: { id: 1, v: 1 } })
+                write({ type: `insert`, value: { id: 2, v: 0 } })
+                commit()
+                markReady()
+                return () => {}
+              },
+            },
+          })
+          const q = createLiveQueryCollection((qb) =>
+            qb.from({ r: col }).where(({ r }) => {
+              let expr = eq(r.v, 1)
+              for (let i = 0; i < plan.depth; i++) {
+                expr = and(expr, gte(r.id, 0))
+              }
+              return expr
+            }),
+          )
+          try {
+            await q.preload()
+            expect(q.toArray.map(({ id, v }) => ({ id, v }))).toEqual([
+              { id: 1, v: 1 },
+            ])
+          } finally {
+            await q.cleanup()
+            await col.cleanup()
+          }
+        },
       ),
     check: forwardAssertionJudgment,
   })

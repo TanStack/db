@@ -165,9 +165,9 @@ export class CollectionChangesManager<
     // Skip batching for user actions (forceEmit=true) to keep UI responsive
     if (this.shouldBatchEvents && !forceEmit) {
       // Snapshot virtual properties before later state changes can replace them.
-      this.batchedEvents.push(
-        ...changes.map((change) => this.enrichChangeWithVirtualProps(change)),
-      )
+      for (const change of changes) {
+        this.batchedEvents.push(this.enrichChangeWithVirtualProps(change))
+      }
       return
     }
 

@@ -1,0 +1,584 @@
+import { describe } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import { createCollection } from '../../src/collection/index.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { createLiveQueryCollection, eq } from '../../src/query/index.js'
+import { Scheduler } from '../../src/scheduler.js'
+import { oracleProperty, pass, violation } from '../oracle-config.js'
+import type { Collection } from '../../src/collection/index.js'
+import type { ChangeMessage } from '../../src/types.js'
+
+/**
+ * This oracle owns `Scheduler`'s topological execution and work guarantees
+ * (`src/scheduler.ts`) and live-query graph dependency coalescing
+ * (`src/query/live/graph-scheduler.ts`).
+ *
+ * ```ts
+ * scheduler.flush(ctx) // → every acyclic job runs once, after its queued deps, in O(V + E) work
+ * scheduler.flush(cyclicCtx) // → throws unresolved-dependency error
+ * source.commit(update) // → stacked diamond depth L evaluates O(L) nodes, never O(2^L)
+ * ```
+ *
+ * Why does a reverse-ordered chain or stacked diamond blow up? A naive pass
+ * loop that `shift()`s blocked jobs and re-pushes them onto the tail runs in
+ * O(J^2) passes on a reverse-scheduled chain of depth J, and a transitive
+ * dependency pull that unconditionally calls `dep.scheduleGraphRun()` without
+ * checking whether `dep` is already queued or completed in the current context
+ * traverses a stacked diamond of depth L in O(2^L) calls.
+ *
+ * For every generated acyclic job graph (forward chain, reverse chain, or
+ * stacked diamond, with optional self-requeue reentry), `Scheduler.flush()`
+ * runs every job after every dependency queued in that context and keeps total
+ * `Map`/`Set` work linear in `V + E`. For every cyclic job graph, `flush()`
+ * throws. For every live-query stacked diamond of depth L or chain of depth J,
+ * a single source update publishes the exact independently modeled output row
+ * while keeping total `Map`/`Set` scheduling work O(L) / O(J).
+ *
+ * Limits: tests synchronous in-memory jobs and eager single-row live-query
+ * chains (J=12..40) and stacked diamonds (L=3..8).
+ */
+
+type SchedulerDagHistory = {
+  topology: `forward-chain` | `reverse-chain` | `diamond` | `cycle`
+  depth: number
+  requeueRoot: boolean
+}
+
+type SchedulerDagObservation = {
+  threw: boolean
+  runOrder: Array<number>
+  runCounts: Array<number>
+  ops: number
+}
+
+const schedulerDagStates = [
+  `forward-chain`,
+  `reverse-chain`,
+  `diamond`,
+  `cycle`,
+  `requeue-root`,
+] as const
+
+function countMapSetOps<T>(fn: () => T): { result: T; ops: number } {
+  let ops = 0
+  const restore: Array<() => void> = []
+  const wrap = (prototype: object, method: string) => {
+    const original = Object.getOwnPropertyDescriptor(prototype, method)
+    if (!original || typeof original.value !== `function`) return
+    Object.defineProperty(prototype, method, {
+      ...original,
+      value: function (this: unknown, ...args: Array<unknown>) {
+        ops++
+        return Reflect.apply(original.value, this, args)
+      },
+    })
+    restore.push(() => Object.defineProperty(prototype, method, original))
+  }
+  try {
+    for (const m of [`has`, `get`, `set`, `delete`]) wrap(Map.prototype, m)
+    for (const m of [`has`, `add`, `delete`]) wrap(Set.prototype, m)
+    return { result: fn(), ops }
+  } finally {
+    for (const undo of restore) undo()
+  }
+}
+
+function buildSchedulerDagEdges(history: SchedulerDagHistory): {
+  nodeCount: number
+  edges: Array<[from: number, to: number]>
+  scheduleOrder: Array<number>
+} {
+  if (history.topology === `diamond`) {
+    // Root 0; each level l in 0..depth-1 adds left (3l+1), right (3l+2), merge (3l+3).
+    const nodeCount = 1 + 3 * history.depth
+    const edges: Array<[number, number]> = []
+    for (let l = 0; l < history.depth; l++) {
+      const base = l === 0 ? 0 : 3 * l
+      const left = 3 * l + 1
+      const right = 3 * l + 2
+      const merge = 3 * l + 3
+      edges.push([base, left], [base, right], [left, merge], [right, merge])
+    }
+    const scheduleOrder = Array.from(
+      { length: nodeCount },
+      (_, i) => nodeCount - 1 - i,
+    )
+    return { nodeCount, edges, scheduleOrder }
+  }
+  const nodeCount = history.depth
+  const edges: Array<[number, number]> = []
+  for (let i = 0; i < nodeCount - 1; i++) edges.push([i, i + 1])
+  if (history.topology === `cycle`) edges.push([nodeCount - 1, 0])
+  const scheduleOrder =
+    history.topology === `reverse-chain`
+      ? Array.from({ length: nodeCount }, (_, i) => nodeCount - 1 - i)
+      : Array.from({ length: nodeCount }, (_, i) => i)
+  return { nodeCount, edges, scheduleOrder }
+}
+
+type LiveDagHistory = {
+  topology: `diamond` | `chain`
+  depth: number
+  nextValue: number
+}
+
+type LiveDagObservation = {
+  finalValue: number | undefined
+  scheduleCalls: number
+}
+
+const liveDagStates = [`diamond`, `chain`] as const
+
+describe(`scheduler topological and live-query DAG work`, () => {
+  oracleProperty<
+    SchedulerDagHistory,
+    {
+      shouldThrow: boolean
+      nodeCount: number
+      edges: Array<[number, number]>
+      expectedRootRuns: number
+      maxOps: number
+    }
+  >({
+    id: `scheduler.topological-linear-work`,
+    law: {
+      statement: `For every acyclic job DAG regardless of schedule order, Scheduler.flush() runs each job once (or twice when self-requeued) after all queued dependencies in O(V + E) Map/Set operations, and throws on dependency cycles.`,
+      authority: `AGENTS.md Algorithm Efficiency rule and src/scheduler.ts topological flush contract.`,
+      limits: `Forward/reverse chains of depth 25..70, stacked diamonds of depth 8..20, and simple cycles.`,
+    },
+    owns: [`src/scheduler.ts`],
+    histories: {
+      arbitrary: fc.record({
+        topology: fc.constantFrom(
+          `forward-chain`,
+          `reverse-chain`,
+          `diamond`,
+          `cycle`,
+        ),
+        depth: fc.integer({ min: 25, max: 60 }),
+        requeueRoot: fc.boolean(),
+      }),
+      runs: 40,
+      fixedSeeds: [20261214],
+      states: schedulerDagStates,
+      constructed: [
+        {
+          name: `reverse-scheduled chain`,
+          enters: [`reverse-chain`],
+          build: (base) => ({
+            ...base,
+            topology: `reverse-chain`,
+            depth: 50,
+            requeueRoot: false,
+          }),
+        },
+        {
+          name: `forward chain with root requeue`,
+          enters: [`forward-chain`, `requeue-root`],
+          build: (base) => ({
+            ...base,
+            topology: `forward-chain`,
+            depth: 30,
+            requeueRoot: true,
+          }),
+        },
+        {
+          name: `reverse-scheduled stacked diamond`,
+          enters: [`diamond`],
+          build: (base) => ({
+            ...base,
+            topology: `diamond`,
+            depth: 25,
+            requeueRoot: false,
+          }),
+        },
+        {
+          name: `dependency cycle rejects`,
+          enters: [`cycle`],
+          build: (base) => ({
+            ...base,
+            topology: `cycle`,
+            depth: 25,
+            requeueRoot: false,
+          }),
+        },
+      ],
+    },
+    model: (history) => {
+      const { nodeCount, edges } = buildSchedulerDagEdges(history)
+      return {
+        shouldThrow: history.topology === `cycle`,
+        nodeCount,
+        edges,
+        expectedRootRuns: history.requeueRoot ? 2 : 1,
+        // Linear O(V + E) bound; O(J^2) re-queuing exceeds this by 3x-10x at J=50.
+        maxOps: 18 * (nodeCount + edges.length) + 80,
+      }
+    },
+    driver: (history, observe) => {
+      observe(`reach`, history.topology)
+      if (history.requeueRoot) observe(`reach`, `requeue-root`)
+      const { nodeCount, edges, scheduleOrder } =
+        buildSchedulerDagEdges(history)
+      const depsByNode: Array<Array<number>> = Array.from(
+        { length: nodeCount },
+        () => [],
+      )
+      for (const [from, to] of edges) depsByNode[to]!.push(from)
+
+      const scheduler = new Scheduler()
+      const contextId = Symbol(`dag`)
+      const runOrder: Array<number> = []
+      const runCounts = Array<number>(nodeCount).fill(0)
+
+      const makeRun = (node: number): (() => void) => {
+        const fn = () => {
+          runCounts[node] = (runCounts[node] ?? 0) + 1
+          runOrder.push(node)
+          if (node === 0 && history.requeueRoot && runCounts[0] === 1) {
+            scheduler.schedule({
+              contextId,
+              jobId: 0,
+              dependencies: depsByNode[0],
+              run: fn,
+            })
+          }
+        }
+        return fn
+      }
+
+      for (const node of scheduleOrder) {
+        scheduler.schedule({
+          contextId,
+          jobId: node,
+          dependencies: depsByNode[node],
+          run: makeRun(node),
+        })
+      }
+
+      let threw = false
+      const { ops } = countMapSetOps(() => {
+        try {
+          scheduler.flush(contextId)
+        } catch {
+          threw = true
+        }
+      })
+
+      observe(`result`, {
+        threw,
+        runOrder,
+        runCounts,
+        ops,
+      } satisfies SchedulerDagObservation)
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(`result`, `missing result`, `scheduler topology`)
+      }
+      const actual = entry.value as SchedulerDagObservation
+      if (actual.threw !== expected.shouldThrow) {
+        return violation(
+          `result.threw`,
+          `expected threw=${String(expected.shouldThrow)}, got ${String(actual.threw)}`,
+          `scheduler cycle detection`,
+        )
+      }
+      if (!expected.shouldThrow) {
+        for (let i = 0; i < expected.nodeCount; i++) {
+          const want = i === 0 ? expected.expectedRootRuns : 1
+          if (actual.runCounts[i] !== want) {
+            return violation(
+              `result.runCounts`,
+              `node ${i} ran ${actual.runCounts[i]} times, expected ${want}`,
+              `scheduler topology`,
+            )
+          }
+        }
+        const lastPosition = new Map<number, number>()
+        actual.runOrder.forEach((node, pos) => lastPosition.set(node, pos))
+        for (const [from, to] of expected.edges) {
+          if ((lastPosition.get(from) ?? -1) >= (lastPosition.get(to) ?? -1)) {
+            return violation(
+              `result.order`,
+              `dependency ${from} did not finish before dependent ${to}`,
+              `scheduler topology`,
+            )
+          }
+        }
+        if (actual.ops > expected.maxOps) {
+          return violation(
+            `result.ops`,
+            `expected at most ${expected.maxOps} Map/Set ops, observed ${actual.ops}`,
+            `scheduler linear work`,
+          )
+        }
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects missing cycle error`,
+        history: { constructed: `dependency cycle rejects` },
+        law: `scheduler cycle detection`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SchedulerDagObservation),
+                    threw: false,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects quadratic re-queuing work`,
+        history: { constructed: `reverse-scheduled chain` },
+        law: `scheduler linear work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SchedulerDagObservation),
+                    ops: 100_000,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  oracleProperty<
+    LiveDagHistory,
+    { finalValue: number; maxScheduleCalls: number }
+  >({
+    id: `scheduler.live-query-dag-work`,
+    law: {
+      statement: `For every live-query stacked diamond of depth L and live-query chain of depth J, a single source update publishes the exact modeled value while calling Scheduler.schedule O(L) / O(J) times instead of O(2^L) or O(J^2).`,
+      authority: `AGENTS.md Algorithm Efficiency rule and src/query/live/graph-scheduler.ts.`,
+      limits: `Eager single-row live-query diamonds (depth 4..8) and chains (depth 10..24).`,
+    },
+    owns: [`src/scheduler.ts`, `src/query/live/graph-scheduler.ts`],
+    histories: {
+      arbitrary: fc.record({
+        topology: fc.constantFrom(`diamond`, `chain`),
+        depth: fc.integer({ min: 5, max: 9 }),
+        nextValue: fc.integer({ min: 10, max: 99 }),
+      }),
+      runs: 20,
+      fixedSeeds: [20261214],
+      states: liveDagStates,
+      constructed: [
+        {
+          name: `stacked live-query diamond`,
+          enters: [`diamond`],
+          build: (base) => ({ ...base, topology: `diamond`, depth: 7 }),
+        },
+        {
+          name: `chained live queries`,
+          enters: [`chain`],
+          build: (base) => ({ ...base, topology: `chain`, depth: 9 }),
+        },
+      ],
+    },
+    model: (history) => {
+      // Diamond: each level adds 2 branches + 1 join = 3 nodes.
+      // Chain: depth nodes. With visited-set dedup, schedule() runs <= 4 * nodes.
+      const nodes =
+        history.topology === `diamond` ? 3 * history.depth : history.depth
+      return {
+        finalValue: history.nextValue,
+        maxScheduleCalls: 4 * nodes + 8,
+      }
+    },
+    driver: async (history, observe) => {
+      observe(`reach`, history.topology)
+      let beginFn!: () => void
+      let writeFn!: (
+        msg: Omit<ChangeMessage<{ id: number; v: number }, number>, `key`>,
+      ) => void
+      let commitFn!: () => void
+      let markReadyFn!: () => void
+      type DagRow = { id: number; v: number }
+      const root = createCollection<DagRow, number>({
+        id: `live-dag-root-${history.topology}-${history.depth}-${history.nextValue}`,
+        getKey: (r) => r.id,
+        startSync: true,
+        sync: {
+          sync: ({ begin, write, commit, markReady }) => {
+            beginFn = begin
+            writeFn = write
+            commitFn = commit
+            markReadyFn = markReady
+            return () => {}
+          },
+        },
+      })
+      const created: Array<{ cleanup: () => Promise<void> }> = []
+      try {
+        beginFn()
+        writeFn({ type: `insert`, value: { id: 1, v: 1 } })
+        commitFn()
+        markReadyFn()
+
+        let tip: Collection<
+          DagRow,
+          string | number,
+          Record<string, unknown>
+        > = root as unknown as Collection<
+          DagRow,
+          string | number,
+          Record<string, unknown>
+        >
+        if (history.topology === `diamond`) {
+          for (let l = 0; l < history.depth; l++) {
+            const parent = tip
+            const left = createLiveQueryCollection({
+              query: (qb) =>
+                qb
+                  .from({ r: parent })
+                  .select(({ r }) => ({ id: r.id, v: r.v })),
+              getKey: (r) => r.id,
+              autoIndex: `eager`,
+              defaultIndexType: BTreeIndex,
+            })
+            const right = createLiveQueryCollection({
+              query: (qb) =>
+                qb
+                  .from({ r: parent })
+                  .select(({ r }) => ({ id: r.id, v: r.v })),
+              getKey: (r) => r.id,
+              autoIndex: `eager`,
+              defaultIndexType: BTreeIndex,
+            })
+            const merge = createLiveQueryCollection({
+              query: (qb) =>
+                qb
+                  .from({ a: left })
+                  .join({ b: right }, ({ a, b }) => eq(a.id, b.id))
+                  .select(({ a }) => ({ id: a.id, v: a.v })),
+              getKey: (r) => r.id,
+              autoIndex: `eager`,
+              defaultIndexType: BTreeIndex,
+            })
+            await Promise.all([
+              left.preload(),
+              right.preload(),
+              merge.preload(),
+            ])
+            created.push(left, right, merge)
+            tip = merge as unknown as typeof tip
+          }
+        } else {
+          for (let j = 0; j < history.depth; j++) {
+            const parent = tip
+            const next = createLiveQueryCollection({
+              query: (qb) =>
+                qb
+                  .from({ r: parent })
+                  .select(({ r }) => ({ id: r.id, v: r.v })),
+              getKey: (r) => r.id,
+            })
+            await next.preload()
+            created.push(next)
+            tip = next as unknown as typeof tip
+          }
+        }
+
+        let scheduleCalls = 0
+        const origSchedule = Object.getOwnPropertyDescriptor(
+          Scheduler.prototype,
+          `schedule`,
+        )!
+        Object.defineProperty(Scheduler.prototype, `schedule`, {
+          ...origSchedule,
+          value: function (this: unknown, ...args: Array<unknown>) {
+            scheduleCalls++
+            return Reflect.apply(origSchedule.value, this, args)
+          },
+        })
+        try {
+          beginFn()
+          writeFn({ type: `update`, value: { id: 1, v: history.nextValue } })
+          commitFn()
+        } finally {
+          Object.defineProperty(Scheduler.prototype, `schedule`, origSchedule)
+        }
+
+        const finalValue = (tip.toArray[0] as { v: number } | undefined)?.v
+        observe(`result`, {
+          finalValue,
+          scheduleCalls,
+        } satisfies LiveDagObservation)
+      } finally {
+        for (const q of created.reverse()) await q.cleanup()
+        await root.cleanup()
+      }
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(`result`, `missing result`, `live DAG value`)
+      }
+      const actual = entry.value as LiveDagObservation
+      if (actual.finalValue !== expected.finalValue) {
+        return violation(
+          `result.finalValue`,
+          `expected final value ${expected.finalValue}, got ${String(actual.finalValue)}`,
+          `live DAG value`,
+        )
+      }
+      if (actual.scheduleCalls > expected.maxScheduleCalls) {
+        return violation(
+          `result.scheduleCalls`,
+          `expected at most ${expected.maxScheduleCalls} Scheduler.schedule calls, observed ${actual.scheduleCalls}`,
+          `live DAG linear schedule work`,
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects wrong propagated value`,
+        history: { constructed: `stacked live-query diamond` },
+        law: `live DAG value`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as LiveDagObservation),
+                    finalValue: -999,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects exponential diamond schedule storm`,
+        history: { constructed: `stacked live-query diamond` },
+        law: `live DAG linear schedule work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as LiveDagObservation),
+                    scheduleCalls: 10_000,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+})

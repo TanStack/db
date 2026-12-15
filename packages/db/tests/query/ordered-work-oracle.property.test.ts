@@ -19,6 +19,7 @@ import { DeduplicatedLoadSubset } from '../../src/query/subset-dedupe.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
 import { include } from '../../src/query/index.js'
 import {
+  and,
   eq,
   gte,
   isNull,
@@ -28,6 +29,7 @@ import {
   or,
 } from '../../src/query/builder/functions.js'
 import { PropRef, Value } from '../../src/query/ir.js'
+import { optimizeExpressionWithIndexes } from '../../src/utils/index-optimization.js'
 import { getQueryIR } from '../../src/query/builder/index.js'
 import {
   differs,
@@ -10715,6 +10717,298 @@ oracleProperty<EagerOrdPlan, Array<EagerOrdStepExp>, EagerOrdPlan>({
                 value: {
                   ...(entry.value as EagerOrdStepObs),
                   snapshotCalls: 0,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+/**
+ * Logical index combination (`and` / `or` in `src/utils/index-optimization.ts`)
+ * must stay independent of conjunct order and avoid intermediate bucket copies:
+ * intersecting a broad indexed conjunct (N rows) with a selective conjunct (S
+ * rows) visits O(min(N, S)) keys regardless of order, and unioning K indexed
+ * `eq` arms borrows each exact bucket directly instead of copying K sets.
+ */
+type LogicalIndexWorkHistory = {
+  kind: `and-broad-first` | `and-selective-first` | `or-eq-arms`
+  broadCount: number
+  selectiveCount: number
+  orArms: number
+}
+
+type LogicalIndexWorkObs = {
+  keys: Array<number>
+  setHasOps: number
+  setAddOps: number
+}
+
+const logicalIndexWorkStates = [
+  `and-broad-first`,
+  `and-selective-first`,
+  `or-eq-arms`,
+] as const
+
+const logicalIndexWorkArb: fc.Arbitrary<LogicalIndexWorkHistory> = fc.record({
+  kind: fc.constantFrom(`and-broad-first`, `and-selective-first`, `or-eq-arms`),
+  broadCount: fc.integer({ min: 150, max: 350 }),
+  selectiveCount: fc.integer({ min: 2, max: 8 }),
+  orArms: fc.integer({ min: 2, max: 5 }),
+})
+
+function countSetOps<T>(fn: () => T): {
+  result: T
+  hasOps: number
+  addOps: number
+} {
+  let hasOps = 0
+  let addOps = 0
+  const origSetHas = Object.getOwnPropertyDescriptor(Set.prototype, `has`)!
+  const origMapHas = Object.getOwnPropertyDescriptor(Map.prototype, `has`)!
+  const origSetAdd = Object.getOwnPropertyDescriptor(Set.prototype, `add`)!
+  Object.defineProperty(Set.prototype, `has`, {
+    ...origSetHas,
+    value: function (this: unknown, ...args: Array<unknown>) {
+      hasOps++
+      return Reflect.apply(origSetHas.value, this, args)
+    },
+  })
+  Object.defineProperty(Map.prototype, `has`, {
+    ...origMapHas,
+    value: function (this: unknown, ...args: Array<unknown>) {
+      hasOps++
+      return Reflect.apply(origMapHas.value, this, args)
+    },
+  })
+  Object.defineProperty(Set.prototype, `add`, {
+    ...origSetAdd,
+    value: function (this: unknown, ...args: Array<unknown>) {
+      addOps++
+      return Reflect.apply(origSetAdd.value, this, args)
+    },
+  })
+  try {
+    return { result: fn(), hasOps, addOps }
+  } finally {
+    Object.defineProperty(Set.prototype, `has`, origSetHas)
+    Object.defineProperty(Map.prototype, `has`, origMapHas)
+    Object.defineProperty(Set.prototype, `add`, origSetAdd)
+  }
+}
+
+oracleProperty<
+  LogicalIndexWorkHistory,
+  {
+    keys: Array<number>
+    maxSetHasOps: number
+    maxSetAddOps: number
+  }
+>({
+  id: `ordered-work.logical-index-work`,
+  law: {
+    statement: `For every indexed AND intersection regardless of conjunct order, optimizeExpressionWithIndexes visits O(min bucket size) keys, and for every indexed OR of eq arms, unioning borrows exact buckets without copying intermediate Sets.`,
+    authority: `AGENTS.md Algorithm Efficiency rule and src/utils/index-optimization.ts.`,
+    limits: `Single-collection BTreeIndex lookups with 150..350 broad rows, 2..8 selective rows, and 2..5 OR equality arms.`,
+  },
+  owns: [`src/utils/index-optimization.ts`],
+  histories: {
+    arbitrary: logicalIndexWorkArb,
+    runs: 40,
+    fixedSeeds: [20261214],
+    states: logicalIndexWorkStates,
+    constructed: [
+      {
+        name: `AND with broad conjunct first`,
+        enters: [`and-broad-first`],
+        build: (base) => ({
+          ...base,
+          kind: `and-broad-first`,
+          broadCount: 300,
+          selectiveCount: 3,
+        }),
+      },
+      {
+        name: `AND with selective conjunct first`,
+        enters: [`and-selective-first`],
+        build: (base) => ({
+          ...base,
+          kind: `and-selective-first`,
+          broadCount: 300,
+          selectiveCount: 3,
+        }),
+      },
+      {
+        name: `OR of equality arms`,
+        enters: [`or-eq-arms`],
+        build: (base) => ({
+          ...base,
+          kind: `or-eq-arms`,
+          broadCount: 250,
+          orArms: 4,
+        }),
+      },
+    ],
+  },
+  model: (history) => {
+    if (history.kind === `or-eq-arms`) {
+      const perArm = Math.floor(history.broadCount / (history.orArms + 1))
+      const totalMatched = perArm * history.orArms
+      const keys = Array.from({ length: totalMatched }, (_, i) => i + 1)
+      return {
+        keys,
+        maxSetHasOps: totalMatched + 20,
+        // Without borrowing, each arm copies its bucket into a Set before
+        // unionSets adds every key again (~2 * totalMatched adds).
+        maxSetAddOps: totalMatched + 12,
+      }
+    }
+    const keys = Array.from({ length: history.selectiveCount }, (_, i) => i + 1)
+    return {
+      keys,
+      // Smallest-bucket-first checks only `selectiveCount` keys, never `broadCount`.
+      maxSetHasOps: history.selectiveCount * 4 + 12,
+      maxSetAddOps: history.selectiveCount * 2 + 12,
+    }
+  },
+  driver: async (history, observe) => {
+    observe(`reach`, history.kind)
+    const col = createCollection(
+      localOnlyCollectionOptions<
+        {
+          id: number
+          broad: number
+          sel: number
+          arm: number
+        },
+        number
+      >({
+        id: `logical-idx-${history.kind}-${history.broadCount}-${history.selectiveCount}`,
+        getKey: (row) => row.id,
+        defaultIndexType: BTreeIndex,
+        autoIndex: `off`,
+      }),
+    )
+    try {
+      col.createIndex((r) => r.broad)
+      col.createIndex((r) => r.sel)
+      col.createIndex((r) => r.arm)
+      const perArm = Math.floor(history.broadCount / (history.orArms + 1))
+      const rows = Array.from({ length: history.broadCount }, (_, i) => {
+        const id = i + 1
+        const arm = Math.floor(i / perArm)
+        return {
+          id,
+          broad: 1,
+          sel: id <= history.selectiveCount ? 1 : id + 100,
+          arm,
+        }
+      })
+      col.insert(rows)
+
+      const broadEq = eq(new PropRef([`broad`]), new Value(1))
+      const selEq = eq(new PropRef([`sel`]), new Value(1))
+      const orArmExprs = Array.from({ length: history.orArms }, (_, arm) =>
+        eq(new PropRef([`arm`]), new Value(arm)),
+      )
+      const [firstOrArm, secondOrArm, ...restOrArms] = orArmExprs
+      const expr =
+        history.kind === `and-broad-first`
+          ? and(broadEq, selEq)
+          : history.kind === `and-selective-first`
+            ? and(selEq, broadEq)
+            : or(firstOrArm!, secondOrArm!, ...restOrArms)
+
+      const {
+        result,
+        hasOps: setHasOps,
+        addOps: setAddOps,
+      } = countSetOps(() => optimizeExpressionWithIndexes(expr, col))
+
+      const keys = [...result.matchingKeys].sort((a, b) => a - b)
+      observe(`result`, {
+        keys,
+        setHasOps,
+        setAddOps,
+      } satisfies LogicalIndexWorkObs)
+    } finally {
+      await col.cleanup()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const entry = trace.find((item) => item.checkpoint === `result`)
+    if (!entry) {
+      return violation(`result`, `missing result`, `logical index keys`)
+    }
+    const actual = entry.value as LogicalIndexWorkObs
+    const keyDiff = differs(
+      `result.keys`,
+      `logical index keys`,
+      actual.keys,
+      expected.keys,
+    )
+    if (keyDiff) return keyDiff
+    if (actual.setHasOps > expected.maxSetHasOps) {
+      return violation(
+        `result.setHasOps`,
+        `expected at most ${expected.maxSetHasOps} Set.has ops, observed ${actual.setHasOps}`,
+        `logical index intersection work`,
+      )
+    }
+    if (actual.setAddOps > expected.maxSetAddOps) {
+      return violation(
+        `result.setAddOps`,
+        `expected at most ${expected.maxSetAddOps} Set.add ops, observed ${actual.setAddOps}`,
+        `logical index union work`,
+      )
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: `rejects wrong matched keys`,
+      history: { constructed: `AND with broad conjunct first` },
+      law: `logical index keys`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: { ...(entry.value as LogicalIndexWorkObs), keys: [-1] },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects iterating broad bucket first in AND`,
+      history: { constructed: `AND with broad conjunct first` },
+      law: `logical index intersection work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as LogicalIndexWorkObs),
+                  setHasOps: 1000,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects copying intermediate buckets in OR`,
+      history: { constructed: `OR of equality arms` },
+      law: `logical index union work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as LogicalIndexWorkObs),
+                  setAddOps: 1000,
                 },
               }
             : entry,

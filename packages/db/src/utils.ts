@@ -97,6 +97,32 @@ export const ROW = 4
 /** An ordered Effect's publication also compares a class instance by identity. */
 const PUBLICATION = 8
 
+interface DeepEqualsMemo {
+  // Most DAG nodes match a single partner, so store it directly and promote to
+  // a WeakSet only when the same `a` proves equal to a second distinct `b`.
+  equal: WeakMap<object, object | WeakSet<object>>
+  cycleHits: number
+}
+
+function hasProvenEqual(memo: DeepEqualsMemo, a: object, b: object): boolean {
+  const entry = memo.equal.get(a)
+  if (entry === undefined) return false
+  return entry === b || (entry instanceof WeakSet && entry.has(b))
+}
+
+function recordProvenEqual(memo: DeepEqualsMemo, a: object, b: object): void {
+  const entry = memo.equal.get(a)
+  if (entry === undefined || entry === b) {
+    memo.equal.set(a, b)
+    return
+  }
+  if (entry instanceof WeakSet) {
+    entry.add(b)
+    return
+  }
+  memo.equal.set(a, new WeakSet([entry, b]))
+}
+
 /**
  * Internal implementation with cycle detection to prevent infinite recursion.
  * Internal callers can seed already-paired roots when comparing their children.
@@ -109,6 +135,7 @@ export function deepEqualsInternal(
   mode = 0,
   // Created on the first container that descends into a child.
   visited?: Map<object, object>,
+  memo?: DeepEqualsMemo,
 ): boolean {
   const draft = mode & DRAFT
   // Handle strict equality (primitives, same reference); a row value tells
@@ -133,7 +160,14 @@ export function deepEqualsInternal(
 
   // A container already paired in this comparison closes a cycle: it equals
   // only its partner.
-  if (visited?.has(a)) return visited.get(a) === b
+  if (visited?.has(a)) {
+    if (memo) memo.cycleHits++
+    return visited.get(a) === b
+  }
+
+  // Reuse pairs already proven equal without relying on an ancestor cycle
+  // assumption, keeping shared-reference DAG comparisons O(V + E).
+  if (typeof a === `object` && memo && hasProvenEqual(memo, a, b)) return true
 
   // Handle Date objects
   if (a instanceof Date) {
@@ -160,17 +194,22 @@ export function deepEqualsInternal(
     if (!(b instanceof Map)) return false
     if (a.size !== b.size) return false
     ;(visited ??= new Map()).set(a, b)
+    memo ??= { equal: new WeakMap(), cycleHits: 0 }
+    const hitsBefore = memo.cycleHits
 
     // A draft compares entries in order; general equality looks keys up.
     const bEntries = draft && Array.from(b.entries())
     const result = Array.from(a.entries()).every(([key, val], index) =>
       bEntries
         ? Object.is(key, bEntries[index]![0]) &&
-          deepEqualsInternal(val, bEntries[index]![1], mode, visited)
-        : b.has(key) && deepEqualsInternal(val, b.get(key), mode, visited),
+          deepEqualsInternal(val, bEntries[index]![1], mode, visited, memo)
+        : b.has(key) &&
+          deepEqualsInternal(val, b.get(key), mode, visited, memo),
     )
 
     visited.delete(a)
+    if (result && visited.size > 0 && memo.cycleHits === hitsBefore)
+      recordProvenEqual(memo, a, b)
     return result
   }
   // Symmetric check: if b is Map but a is not, they're not equal
@@ -181,6 +220,8 @@ export function deepEqualsInternal(
     if (!(b instanceof Set)) return false
     if (a.size !== b.size) return false
     ;(visited ??= new Map()).set(a, b)
+    memo ??= { equal: new WeakMap(), cycleHits: 0 }
+    const hitsBefore = memo.cycleHits
 
     // Convert to arrays for comparison
     const aValues = Array.from(a)
@@ -188,24 +229,31 @@ export function deepEqualsInternal(
 
     if (draft) {
       // A draft compares contents in order, as it compares arrays.
-      const result = deepEqualsInternal(aValues, bValues, mode, visited)
+      const result = deepEqualsInternal(aValues, bValues, mode, visited, memo)
       visited.delete(a)
+      if (result && visited.size > 0 && memo.cycleHits === hitsBefore)
+        recordProvenEqual(memo, a, b)
       return result
     }
 
     // Simple comparison for primitive values
     if (aValues.every((val) => typeof val !== `object`)) {
       visited.delete(a)
-      return aValues.every((val) => b.has(val))
+      const result = aValues.every((val) => b.has(val))
+      if (result && visited.size > 0 && memo.cycleHits === hitsBefore)
+        recordProvenEqual(memo, a, b)
+      return result
     }
 
     // A paired equality is already a bijection. Keep common equal inputs linear.
     if (
       aValues.every((value, index) =>
-        deepEqualsInternal(value, bValues[index], mode, visited),
+        deepEqualsInternal(value, bValues[index], mode, visited, memo),
       )
     ) {
       visited.delete(a)
+      if (visited.size > 0 && memo.cycleHits === hitsBefore)
+        recordProvenEqual(memo, a, b)
       return true
     }
 
@@ -213,7 +261,9 @@ export function deepEqualsInternal(
     // ancestor map; only failed assignments need augmenting-path search.
     const candidates = aValues.map((value) =>
       bValues.flatMap((candidate, index) =>
-        deepEqualsInternal(value, candidate, mode, visited) ? [index] : [],
+        deepEqualsInternal(value, candidate, mode, visited, memo)
+          ? [index]
+          : [],
       ),
     )
     const assigned = new Map<number, number>()
@@ -235,6 +285,8 @@ export function deepEqualsInternal(
     }
     const result = aValues.every((_, index) => match(index, new Set()))
     visited.delete(a)
+    if (result && visited.size > 0 && memo.cycleHits === hitsBefore)
+      recordProvenEqual(memo, a, b)
     return result
   }
   // Symmetric check: if b is Set but a is not, they're not equal
@@ -294,15 +346,19 @@ export function deepEqualsInternal(
   if (Array.isArray(a) && a.length !== b.length) return false
   if (Array.isArray(a) && !draft) {
     ;(visited ??= new Map()).set(a, b)
+    memo ??= { equal: new WeakMap(), cycleHits: 0 }
+    const hitsBefore = memo.cycleHits
 
     let result = true
     for (let index = 0; index < a.length; index++) {
-      if (!deepEqualsInternal(a[index], b[index], mode, visited)) {
+      if (!deepEqualsInternal(a[index], b[index], mode, visited, memo)) {
         result = false
         break
       }
     }
     visited.delete(a)
+    if (result && visited.size > 0 && memo.cycleHits === hitsBefore)
+      recordProvenEqual(memo, a, b)
     return result
   }
   // Handle objects
@@ -339,22 +395,29 @@ export function deepEqualsInternal(
     // Register for cycles only before descending, so a flat object
     // allocates no cycle map.
     let registered = false
+    let hitsBefore = 0
     let result = true
     for (const key of keysA) {
       const value = a[key]
       if (!registered && value !== null && typeof value === `object`) {
         ;(visited ??= new Map()).set(a, b)
+        memo ??= { equal: new WeakMap(), cycleHits: 0 }
+        hitsBefore = memo.cycleHits
         registered = true
       }
       if (
         !Object.prototype.propertyIsEnumerable.call(b, key) ||
-        !deepEqualsInternal(value, b[key], mode, visited)
+        !deepEqualsInternal(value, b[key], mode, visited, memo)
       ) {
         result = false
         break
       }
     }
-    if (registered) visited!.delete(a)
+    if (registered) {
+      visited!.delete(a)
+      if (result && visited!.size > 0 && memo!.cycleHits === hitsBefore)
+        recordProvenEqual(memo!, a, b)
+    }
     return result
   }
 

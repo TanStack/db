@@ -223,21 +223,21 @@ export class BTreeIndex<
     reversed: boolean,
   ): Array<TKey> {
     const result: Array<TKey> = []
-    let pair = reversed
-      ? this.orderedEntries.nextLowerPair(from)
-      : this.orderedEntries.nextHigherPair(from)
-    while (pair && result.length < n) {
-      for (const key of [...pair[1].keys.keys()].sort(
-        reversed ? compareKeysReversed : compareKeys,
-      )) {
+    if (n <= 0) return result
+    this.orderedEntries.forEachFrom(from, reversed, (_sortKey, group) => {
+      if (group.keys.size === 1) {
+        const key = group.representativeKey
         if (filterFn?.(key) ?? true) result.push(key)
-        if (result.length >= n) break
+      } else {
+        for (const key of [...group.keys.keys()].sort(
+          reversed ? compareKeysReversed : compareKeys,
+        )) {
+          if (filterFn?.(key) ?? true) result.push(key)
+          if (result.length >= n) return false
+        }
       }
-      if (result.length >= n) break
-      pair = reversed
-        ? this.orderedEntries.nextLowerPair(pair[0])
-        : this.orderedEntries.nextHigherPair(pair[0])
-    }
+      return result.length < n
+    })
     return result
   }
 

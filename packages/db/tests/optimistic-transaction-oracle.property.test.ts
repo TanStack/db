@@ -15,6 +15,7 @@ import {
   oracleProperty,
   oracleReplayRequested,
 } from './oracle-config.js'
+import { pass, violation } from './oracle-property.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -1418,4 +1419,349 @@ oracleProperty({
       runTypedKeys(plan.history),
     ),
   check: forwardAssertionJudgment,
+})
+
+/**
+ * Per-call optimistic mutations inside `tx.mutate()` and across pending
+ * transactions must scale linearly with the number of authored mutations `B`,
+ * independent of both `B^2` and the number of older unsettled transactions `P`
+ * (AGENTS.md Algorithm Efficiency rule). Rebuilding `tx.mutations` via a fresh
+ * Map per call or replaying all optimistic layers on every write inflates
+ * `B` sequential writes under `P` pending transactions to O(B^2 + B*P).
+ *
+ * The independent model computes exact final row values, size, mutation key
+ * order, and post-rollback restoration directly from the authored sequence,
+ * and bounds total Map/Set operations linearly in `B` (independent of `P`).
+ */
+type BatchDeltaWorkHistory = {
+  operation: `insert` | `update` | `delete`
+  batchSize: number
+  priorPending: number
+  seedOffset: number
+}
+
+type BatchDeltaWorkObservation = {
+  sizeAfterMutate: number
+  sampleValues: Array<number | undefined>
+  mutationKeys: Array<number>
+  sizeAfterRollback: number
+  collectionOps: number
+}
+
+const batchDeltaWorkStates = [
+  `insert-loop`,
+  `update-loop`,
+  `delete-loop`,
+  `with-prior-pending`,
+  `no-prior-pending`,
+] as const
+
+const batchDeltaWorkArbitrary: fc.Arbitrary<BatchDeltaWorkHistory> = fc.record({
+  operation: fc.constantFrom(`insert`, `update`, `delete`),
+  batchSize: fc.integer({ min: 30, max: 70 }),
+  priorPending: fc.oneof(fc.constant(0), fc.integer({ min: 1, max: 40 })),
+  seedOffset: fc.integer({ min: 1, max: 10 }),
+})
+
+function countMapSetOperations<T>(fn: () => T): {
+  result: T
+  operations: number
+} {
+  let operations = 0
+  const restore: Array<() => void> = []
+  const wrap = (prototype: object, method: string) => {
+    const original = Object.getOwnPropertyDescriptor(prototype, method)
+    if (!original || typeof original.value !== `function`) return
+    Object.defineProperty(prototype, method, {
+      ...original,
+      value: function (this: unknown, ...args: Array<unknown>): unknown {
+        operations++
+        return Reflect.apply(original.value, this, args)
+      },
+    })
+    restore.push(() => Object.defineProperty(prototype, method, original))
+  }
+  try {
+    for (const method of [`has`, `get`, `set`, `delete`]) {
+      wrap(Map.prototype, method)
+    }
+    for (const method of [`has`, `add`, `delete`]) {
+      wrap(Set.prototype, method)
+    }
+    return { result: fn(), operations }
+  } finally {
+    for (const undo of restore) undo()
+  }
+}
+
+oracleProperty<
+  BatchDeltaWorkHistory,
+  {
+    sizeAfterMutate: number
+    sampleValues: Array<number | undefined>
+    mutationKeys: Array<number>
+    sizeAfterRollback: number
+    maxCollectionOps: number
+  }
+>({
+  id: `optimistic-transaction.batch-delta-work`,
+  law: {
+    statement: `For every sequence of B per-call insert, update, or delete mutations inside tx.mutate() under P older pending transactions on disjoint keys, the collection reflects exact authored state and rollback while performing O(B) Map/Set operations independent of B^2 and P.`,
+    authority: `AGENTS.md Algorithm Efficiency rule and public Transaction.mutate / Collection optimistic mutation contracts.`,
+    limits: `Covers disjoint-key per-call insert/update/delete loops of B=30..70 with P=0..40 older pending transactions on a single in-memory collection.`,
+  },
+  owns: [
+    `src/transactions.ts#Transaction.applyMutations`,
+    `src/collection/mutations.ts`,
+    `src/collection/state.ts`,
+  ],
+  histories: {
+    arbitrary: batchDeltaWorkArbitrary,
+    runs: 30,
+    fixedSeeds: [20261214],
+    states: batchDeltaWorkStates,
+    constructed: [
+      {
+        name: `update loop under prior pending transactions`,
+        enters: [`update-loop`, `with-prior-pending`],
+        build: (base) => ({
+          ...base,
+          operation: `update`,
+          batchSize: 50,
+          priorPending: 30,
+        }),
+      },
+      {
+        name: `delete loop under prior pending transactions`,
+        enters: [`delete-loop`, `with-prior-pending`],
+        build: (base) => ({
+          ...base,
+          operation: `delete`,
+          batchSize: 50,
+          priorPending: 30,
+        }),
+      },
+      {
+        name: `insert loop without prior pending transactions`,
+        enters: [`insert-loop`, `no-prior-pending`],
+        build: (base) => ({
+          ...base,
+          operation: `insert`,
+          batchSize: 50,
+          priorPending: 0,
+        }),
+      },
+    ],
+  },
+  model: (history) => {
+    const initialSynced = history.batchSize + history.priorPending
+    const sizeAfterMutate =
+      history.operation === `insert`
+        ? initialSynced + history.batchSize
+        : history.operation === `delete`
+          ? initialSynced - history.batchSize
+          : initialSynced
+    const baseKey =
+      history.operation === `insert`
+        ? initialSynced + 1
+        : history.priorPending + 1
+    const sampleKeys = [
+      baseKey,
+      baseKey + Math.floor(history.batchSize / 2),
+      baseKey + history.batchSize - 1,
+    ]
+    const sampleValues = sampleKeys.map((key) =>
+      history.operation === `delete`
+        ? undefined
+        : history.operation === `insert`
+          ? key + history.seedOffset
+          : key + 1000 + history.seedOffset,
+    )
+    const mutationKeys = Array.from(
+      { length: history.batchSize },
+      (_, index) => baseKey + index,
+    )
+    return {
+      sizeAfterMutate,
+      sampleValues,
+      mutationKeys,
+      sizeAfterRollback: initialSynced,
+      // Strict O(B) bound independent of B^2 and P.
+      maxCollectionOps: 140 * history.batchSize + 300,
+    }
+  },
+  driver: async (history, observe) => {
+    observe(`reach`, `${history.operation}-loop`)
+    observe(
+      `reach`,
+      history.priorPending > 0 ? `with-prior-pending` : `no-prior-pending`,
+    )
+    const initialSynced = history.batchSize + history.priorPending
+    let beginFn!: () => void
+    let writeFn!: (
+      message: Omit<ChangeMessage<{ id: number; v: number }, number>, `key`>,
+    ) => void
+    let commitFn!: () => void
+    let markReadyFn!: () => void
+    const col = createCollection<{ id: number; v: number }, number>({
+      id: `batch-delta-work-${history.operation}-${history.batchSize}-${history.priorPending}`,
+      getKey: (row) => row.id,
+      startSync: true,
+      autoIndex: `off`,
+      sync: {
+        sync: ({ begin, write, commit, markReady }) => {
+          beginFn = begin
+          writeFn = write
+          commitFn = commit
+          markReadyFn = markReady
+          return () => {}
+        },
+      },
+    })
+    const priorTxs: Array<
+      ReturnType<typeof createTransaction<Record<string, unknown>>>
+    > = []
+    try {
+      beginFn()
+      for (let i = 1; i <= initialSynced; i++) {
+        writeFn({ type: `insert`, value: { id: i, v: i } })
+      }
+      commitFn()
+      markReadyFn()
+
+      for (let p = 1; p <= history.priorPending; p++) {
+        const pendingTx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void pendingTx.when(`settled`).catch(() => undefined)
+        pendingTx.mutate(() => {
+          col.update(p, (draft) => {
+            draft.v = p + 500
+          })
+        })
+        priorTxs.push(pendingTx)
+      }
+
+      const baseKey =
+        history.operation === `insert`
+          ? initialSynced + 1
+          : history.priorPending + 1
+      const tx = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      void tx.when(`settled`).catch(() => undefined)
+
+      const { operations: collectionOps } = countMapSetOperations(() => {
+        tx.mutate(() => {
+          for (let i = 0; i < history.batchSize; i++) {
+            const key = baseKey + i
+            if (history.operation === `insert`) {
+              col.insert({ id: key, v: key + history.seedOffset })
+            } else if (history.operation === `update`) {
+              col.update(key, (draft) => {
+                draft.v = key + 1000 + history.seedOffset
+              })
+            } else {
+              col.delete(key)
+            }
+          }
+        })
+      })
+
+      const sizeAfterMutate = col.size
+      const sampleKeys = [
+        baseKey,
+        baseKey + Math.floor(history.batchSize / 2),
+        baseKey + history.batchSize - 1,
+      ]
+      const sampleValues = sampleKeys.map((key) => col.get(key)?.v)
+      const mutationKeys = tx.mutations.map((m) => m.key as number)
+      tx.rollback()
+      const sizeAfterRollback = col.size
+
+      observe(`result`, {
+        sizeAfterMutate,
+        sampleValues,
+        mutationKeys,
+        sizeAfterRollback,
+        collectionOps,
+      } satisfies BatchDeltaWorkObservation)
+    } finally {
+      for (const pendingTx of priorTxs) {
+        if (pendingTx.state === `pending`) pendingTx.rollback()
+      }
+      await col.cleanup()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const entry = trace.find((item) => item.checkpoint === `result`)
+    if (!entry) {
+      return violation(
+        `result`,
+        `missing result observation`,
+        `optimistic batch semantics`,
+      )
+    }
+    const actual = entry.value as BatchDeltaWorkObservation
+    if (
+      actual.sizeAfterMutate !== expected.sizeAfterMutate ||
+      actual.sizeAfterRollback !== expected.sizeAfterRollback ||
+      JSON.stringify(actual.sampleValues) !==
+        JSON.stringify(expected.sampleValues) ||
+      JSON.stringify(actual.mutationKeys) !==
+        JSON.stringify(expected.mutationKeys)
+    ) {
+      return violation(
+        `result.state`,
+        `optimistic state mismatch after mutate/rollback`,
+        `optimistic batch semantics`,
+      )
+    }
+    if (actual.collectionOps > expected.maxCollectionOps) {
+      return violation(
+        `result.collectionOps`,
+        `expected at most ${expected.maxCollectionOps} Map/Set ops, observed ${actual.collectionOps}`,
+        `optimistic batch linear work`,
+      )
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: `rejects wrong optimistic state`,
+      history: { constructed: `update loop under prior pending transactions` },
+      law: `optimistic batch semantics`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as BatchDeltaWorkObservation),
+                  sizeAfterMutate: -1,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects quadratic optimistic recompute`,
+      history: { constructed: `update loop under prior pending transactions` },
+      law: `optimistic batch linear work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as BatchDeltaWorkObservation),
+                  collectionOps: 500_000,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

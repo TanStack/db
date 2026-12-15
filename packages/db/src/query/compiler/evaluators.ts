@@ -65,8 +65,32 @@ export function compileExpression(
     }
 
     case `func`: {
+      // Flatten associative `and`/`or` chains iteratively so deeply nested
+      // conjunctions/disjunctions compile without overflowing the call stack.
+      let rawArgs = expr.args
+      if (expr.name === `and` || expr.name === `or`) {
+        const flat: Array<BasicExpression> = []
+        const stack: Array<BasicExpression> = []
+        for (let i = expr.args.length - 1; i >= 0; i--)
+          stack.push(expr.args[i]!)
+        while (stack.length > 0) {
+          const item = stack.pop()!
+          if (
+            item.type === `func` &&
+            item.name === expr.name &&
+            item.args.length > 0
+          ) {
+            for (let i = item.args.length - 1; i >= 0; i--) {
+              stack.push(item.args[i]!)
+            }
+          } else {
+            flat.push(item)
+          }
+        }
+        rawArgs = flat
+      }
       // Compile every argument before resolving the function, as for received IR.
-      const compiledArgs = expr.args.map((arg) =>
+      const compiledArgs = rawArgs.map((arg) =>
         compileExpression(arg, isSingleRow),
       )
       const compiler = getBuiltInFuncCompiler(expr.name)

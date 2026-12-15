@@ -17,14 +17,23 @@ interface ScheduleOptions {
 }
 
 /**
- * State per context. Queue preserves order, jobs hold run functions, dependencies track
- * prerequisites. A job leaves the pending map before its callback runs, so work
- * queued by that callback is a new pending dependency.
+ * State per context. `readyQueue` (with a head index for O(1) dequeue) holds
+ * jobs whose queued dependencies have drained; `dependents` and `unmetCounts`
+ * implement Kahn's topological order in O(V + E). A job leaves `jobs` before
+ * its callback runs, so work queued by that callback is a fresh pending
+ * dependency; `completed` tracks jobs that finished in this context so
+ * transitive dependency pulls do not re-walk settled DAG ancestors.
  */
 interface SchedulerContextState {
-  queue: Array<unknown>
+  readyQueue: Array<unknown>
+  readyHead: number
+  queuedReady: Set<unknown>
   jobs: Map<unknown, () => void>
   dependencies: Map<unknown, Set<unknown>>
+  dependents: Map<unknown, Set<unknown>>
+  unmetCounts: Map<unknown, number>
+  completed: Set<unknown>
+  runningJob: { id: unknown } | undefined
 }
 
 /**
@@ -47,13 +56,34 @@ export class Scheduler {
     let context = this.contexts.get(contextId)
     if (!context) {
       context = {
-        queue: [],
+        readyQueue: [],
+        readyHead: 0,
+        queuedReady: new Set(),
         jobs: new Map(),
         dependencies: new Map(),
+        dependents: new Map(),
+        unmetCounts: new Map(),
+        completed: new Set(),
+        runningJob: undefined,
       }
       this.contexts.set(contextId, context)
     }
     return context
+  }
+
+  /**
+   * Whether `jobId` is already queued or has already completed in `contextId`.
+   * Transitive dependency pulls use this to keep DAG scheduling O(V + E).
+   */
+  hasScheduledOrCompleted(
+    contextId: SchedulerContextId,
+    jobId: unknown,
+  ): boolean {
+    const context = this.contexts.get(contextId)
+    return (
+      context !== undefined &&
+      (context.jobs.has(jobId) || context.completed.has(jobId))
+    )
   }
 
   /**
@@ -68,83 +98,146 @@ export class Scheduler {
     }
 
     const context = this.getOrCreateContext(contextId)
-
-    // If this is a new job, add it to the queue
-    if (!context.jobs.has(jobId)) {
-      context.queue.push(jobId)
-    }
-
-    // Store or replace the run function
+    const wasQueued = context.jobs.has(jobId)
+    context.completed.delete(jobId)
     context.jobs.set(jobId, run)
 
-    // Update dependencies
+    // If other already-queued jobs wait on `jobId` (reverse schedule order or
+    // another job re-queuing a previously finished dep), count this newly
+    // active dependency against them. A job re-queuing itself while running
+    // still holds its existing count in waiters' unmetCounts.
+    if (!wasQueued && context.runningJob?.id !== jobId) {
+      const waiters = context.dependents.get(jobId)
+      if (waiters) {
+        for (const waiter of waiters) {
+          if (context.jobs.has(waiter)) {
+            context.unmetCounts.set(
+              waiter,
+              (context.unmetCounts.get(waiter) ?? 0) + 1,
+            )
+          }
+        }
+      }
+    }
+
+    // Update dependencies and reverse waiter edges
     if (dependencies) {
+      const previousDeps = context.dependencies.get(jobId)
+      if (previousDeps) {
+        for (const oldDep of previousDeps) {
+          const waiters = context.dependents.get(oldDep)
+          if (waiters) {
+            waiters.delete(jobId)
+            if (waiters.size === 0) context.dependents.delete(oldDep)
+          }
+        }
+      }
+
       const depSet = new Set<unknown>(dependencies)
       depSet.delete(jobId)
       context.dependencies.set(jobId, depSet)
+
+      let unmet = 0
+      for (const dep of depSet) {
+        let waiters = context.dependents.get(dep)
+        if (!waiters) {
+          waiters = new Set()
+          context.dependents.set(dep, waiters)
+        }
+        waiters.add(jobId)
+        if (context.jobs.has(dep)) unmet++
+      }
+      context.unmetCounts.set(jobId, unmet)
     } else if (!context.dependencies.has(jobId)) {
       context.dependencies.set(jobId, new Set())
+      context.unmetCounts.set(jobId, 0)
+    }
+
+    if (
+      (context.unmetCounts.get(jobId) ?? 0) === 0 &&
+      !context.queuedReady.has(jobId)
+    ) {
+      context.queuedReady.add(jobId)
+      context.readyQueue.push(jobId)
     }
   }
 
   /**
-   * Flush all queued work for a context. Jobs with unmet dependencies are retried.
-   * Throws if a pass completes without running any job (dependency cycle).
+   * Flush all queued work for a context in O(V + E) topological order.
+   * Throws if queued jobs remain with unmet dependencies (dependency cycle).
    */
   flush(contextId: SchedulerContextId): void {
     const context = this.contexts.get(contextId)
     if (!context) return
 
-    const { queue, jobs, dependencies } = context
+    const {
+      readyQueue,
+      queuedReady,
+      jobs,
+      dependencies,
+      dependents,
+      unmetCounts,
+      completed,
+    } = context
 
-    while (queue.length > 0) {
-      let ranThisPass = false
-      const jobsThisPass = queue.length
+    while (context.readyHead < readyQueue.length) {
+      const jobId = readyQueue[context.readyHead++]!
+      queuedReady.delete(jobId)
 
-      for (let i = 0; i < jobsThisPass; i++) {
-        const jobId = queue.shift()!
-        const run = jobs.get(jobId)
-        if (!run) {
-          dependencies.delete(jobId)
-          continue
+      const run = jobs.get(jobId)
+      if (!run) continue
+      if ((unmetCounts.get(jobId) ?? 0) > 0) continue
+
+      jobs.delete(jobId)
+      unmetCounts.delete(jobId)
+      const deps = dependencies.get(jobId)
+      if (deps) {
+        for (const dep of deps) {
+          const waiters = dependents.get(dep)
+          if (waiters) {
+            waiters.delete(jobId)
+            if (waiters.size === 0) dependents.delete(dep)
+          }
         }
+        dependencies.delete(jobId)
+      }
 
-        const deps = dependencies.get(jobId)
-        let ready = !deps
-        if (deps) {
-          ready = true
-          for (const dep of deps) {
-            if (dep === jobId) continue
+      // A reentrant schedule now owns a fresh pending job; finishing this
+      // callback must not mark that replacement as complete.
+      const prevRunning = context.runningJob
+      context.runningJob = { id: jobId }
+      try {
+        run()
+      } finally {
+        context.runningJob = prevRunning
+      }
 
-            // A dependency blocks only while its job is queued in this context.
-            if (jobs.has(dep)) {
-              ready = false
-              break
+      if (!jobs.has(jobId)) {
+        completed.add(jobId)
+        const waiters = dependents.get(jobId)
+        if (waiters) {
+          dependents.delete(jobId)
+          for (const waiter of waiters) {
+            if (!jobs.has(waiter)) continue
+            const remaining = (unmetCounts.get(waiter) ?? 1) - 1
+            unmetCounts.set(waiter, remaining)
+            if (remaining === 0 && !queuedReady.has(waiter)) {
+              queuedReady.add(waiter)
+              readyQueue.push(waiter)
             }
           }
         }
-
-        if (ready) {
-          jobs.delete(jobId)
-          dependencies.delete(jobId)
-          // A reentrant schedule now owns a fresh pending job; finishing this
-          // callback must not mark that replacement as complete.
-          run()
-          ranThisPass = true
-        } else {
-          queue.push(jobId)
-        }
       }
+    }
 
-      if (!ranThisPass) {
-        throw new Error(
-          devBuild() && process.env.NODE_ENV !== `production`
-            ? `Scheduler detected unresolved dependencies for context ${String(
-                contextId,
-              )}.`
-            : codedMessage(161, { contextId }),
-        )
-      }
+    if (jobs.size > 0) {
+      throw new Error(
+        devBuild() && process.env.NODE_ENV !== `production`
+          ? `Scheduler detected unresolved dependencies for context ${String(
+              contextId,
+            )}.`
+          : codedMessage(161, { contextId }),
+      )
     }
 
     this.contexts.delete(contextId)

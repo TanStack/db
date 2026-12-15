@@ -504,30 +504,26 @@ function splitAndClauses(
   whereClauses: Array<Where>,
 ): Array<BasicExpression<boolean>> {
   const result: Array<BasicExpression<boolean>> = []
+  const stack: Array<BasicExpression<boolean>> = []
 
-  for (const whereClause of whereClauses) {
-    const clause = getWhereExpression(whereClause)
-    result.push(...splitAndClausesRecursive(clause))
+  for (let i = whereClauses.length - 1; i >= 0; i--) {
+    stack.push(getWhereExpression(whereClauses[i]!))
+  }
+
+  while (stack.length > 0) {
+    const clause = stack.pop()!
+    if (clause.type === `func` && clause.name === `and`) {
+      const args = clause.args as Array<BasicExpression<boolean>>
+      for (let i = args.length - 1; i >= 0; i--) {
+        stack.push(args[i]!)
+      }
+    } else {
+      // Preserve non-AND clauses as-is (including OR clauses)
+      result.push(clause)
+    }
   }
 
   return result
-}
-
-// Helper function for recursive splitting of BasicExpression arrays
-function splitAndClausesRecursive(
-  clause: BasicExpression<boolean>,
-): Array<BasicExpression<boolean>> {
-  if (clause.type === `func` && clause.name === `and`) {
-    // Recursively split nested AND clauses to handle complex expressions
-    const result: Array<BasicExpression<boolean>> = []
-    for (const arg of clause.args as Array<BasicExpression<boolean>>) {
-      result.push(...splitAndClausesRecursive(arg))
-    }
-    return result
-  } else {
-    // Preserve non-AND clauses as-is (including OR clauses)
-    return [clause]
-  }
 }
 
 /**
@@ -754,13 +750,7 @@ function applyOptimizations(
 
   // Combine within each group to avoid extra filters and nested ANDs.
   const combineRemaining = (clauses: Array<Where>): Where | undefined =>
-    clauses.length > 1
-      ? combineWithAnd(
-          clauses.flatMap((clause) =>
-            splitAndClausesRecursive(getWhereExpression(clause)),
-          ),
-        )
-      : clauses[0]
+    clauses.length > 1 ? combineWithAnd(splitAndClauses(clauses)) : clauses[0]
   const regularWhere = combineRemaining(remainingWhereClauses)
   const residualWhere = combineRemaining(residualWhereClauses)
   const finalWhere: Array<Where> = [

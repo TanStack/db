@@ -11,7 +11,7 @@ import {
   expectEqualityPair,
   expectRingLaw,
 } from './deep-equals-support'
-import { oracleProperty } from './oracle-property.js'
+import { oracleProperty, pass, violation } from './oracle-property.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -1231,4 +1231,230 @@ describe(`paired object Set matching work`, () => {
     10,
     pairedReachStates,
   )
+})
+
+/**
+ * Shared-reference DAGs with distinct object identities must still compare in
+ * polynomial work in the number of distinct nodes, not exponential work in
+ * depth (AGENTS.md's Algorithm Efficiency rule). Memoizing proven-equal pairs
+ * keeps both `deepEquals` and `sameRowValue` O(V + E) on object and array
+ * diamond DAGs while preserving exact leaf equality and inequality.
+ *
+ * The independent model predicts equality solely from `(leafA === leafB)` and
+ * bounds child-edge reads linearly in `depth + 1`. Each node on both sides is
+ * wrapped in a Proxy counting child reads (`a`/`b` or `0`/`1`), so an
+ * unmemoized recursive walk exceeds the bound exponentially (2^(depth + 1)).
+ */
+type SharedDagHistory = {
+  depth: number
+  leafA: number
+  leafB: number
+  kind: `object` | `array`
+  mode: `general` | `row`
+}
+
+type SharedDagObservation = {
+  equal: boolean
+  edgeReads: number
+}
+
+const sharedDagStates = [
+  `equal-dag`,
+  `unequal-dag`,
+  `object-dag`,
+  `array-dag`,
+  `general`,
+  `row`,
+] as const
+
+const sharedDagArbitrary: fc.Arbitrary<SharedDagHistory> = fc.record({
+  depth: fc.integer({ min: 4, max: 12 }),
+  leafA: fc.integer({ min: 0, max: 3 }),
+  leafB: fc.integer({ min: 0, max: 3 }),
+  kind: fc.constantFrom(`object`, `array`),
+  mode: fc.constantFrom(`general`, `row`),
+})
+
+function buildCountedDag(
+  depth: number,
+  leaf: number,
+  kind: `object` | `array`,
+  onEdgeRead: () => void,
+): unknown {
+  let node: object = kind === `object` ? { leaf } : [leaf]
+  for (let level = 0; level < depth; level++) {
+    const child = node
+    const raw: object =
+      kind === `object` ? { a: child, b: child } : [child, child]
+    node = new Proxy(raw, {
+      get(target, prop, receiver) {
+        if (
+          (kind === `object` && (prop === `a` || prop === `b`)) ||
+          (kind === `array` && (prop === `0` || prop === `1`))
+        ) {
+          onEdgeRead()
+        }
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+  }
+  return node
+}
+
+describe(`shared-reference DAG comparison work`, () => {
+  oracleProperty<SharedDagHistory, { equal: boolean; maxEdgeReads: number }>({
+    id: `utils.shared-dag-work`,
+    law: {
+      statement: `For every freshly allocated binary DAG of depth D (object or array), deepEquals and sameRowValue return the leaf equality result while reading child edges O(D) times rather than O(2^D).`,
+      authority: `AGENTS.md Algorithm Efficiency rule and src/utils.ts deepEquals / sameRowValue contract.`,
+      limits: `Bounds child-edge reads on acyclic shared-reference binary DAGs of depth 4..12; cyclic graphs remain covered by the ring and Set laws above.`,
+    },
+    owns: [`src/utils.ts#deepEqualsInternal`],
+    histories: {
+      arbitrary: sharedDagArbitrary,
+      runs: 40,
+      fixedSeeds: [fixedSeed],
+      states: sharedDagStates,
+      constructed: [
+        {
+          name: `equal object DAG`,
+          enters: [`equal-dag`, `object-dag`, `general`],
+          build: (base) => ({
+            ...base,
+            leafB: base.leafA,
+            kind: `object`,
+            mode: `general`,
+          }),
+        },
+        {
+          name: `unequal object DAG`,
+          enters: [`unequal-dag`, `object-dag`, `row`],
+          build: (base) => ({
+            ...base,
+            leafB: (base.leafA + 1) % 4,
+            kind: `object`,
+            mode: `row`,
+          }),
+        },
+        {
+          name: `equal array DAG`,
+          enters: [`equal-dag`, `array-dag`, `row`],
+          build: (base) => ({
+            ...base,
+            leafB: base.leafA,
+            kind: `array`,
+            mode: `row`,
+          }),
+        },
+        {
+          name: `unequal array DAG`,
+          enters: [`unequal-dag`, `array-dag`, `general`],
+          build: (base) => ({
+            ...base,
+            leafB: (base.leafA + 1) % 4,
+            kind: `array`,
+            mode: `general`,
+          }),
+        },
+      ],
+    },
+    model: (history) => ({
+      equal: history.leafA === history.leafB,
+      // Memoized binary DAG comparison visits each of the `depth` internal
+      // pairs at most once (2 edge reads per side = 4 * depth reads).
+      maxEdgeReads: 4 * history.depth + 4,
+    }),
+    driver: (history, observe) => {
+      observe(
+        `reach`,
+        history.leafA === history.leafB ? `equal-dag` : `unequal-dag`,
+      )
+      observe(`reach`, history.kind === `object` ? `object-dag` : `array-dag`)
+      observe(`reach`, history.mode)
+      let edgeReads = 0
+      const left = buildCountedDag(
+        history.depth,
+        history.leafA,
+        history.kind,
+        () => {
+          edgeReads++
+        },
+      )
+      const right = buildCountedDag(
+        history.depth,
+        history.leafB,
+        history.kind,
+        () => {
+          edgeReads++
+        },
+      )
+      const equal =
+        history.mode === `row`
+          ? sameRowValue(left, right)
+          : deepEquals(left, right)
+      observe(`result`, { equal, edgeReads } satisfies SharedDagObservation)
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(
+          `result`,
+          `missing result observation`,
+          `shared DAG equality`,
+        )
+      }
+      const actual = entry.value as SharedDagObservation
+      if (actual.equal !== expected.equal) {
+        return violation(
+          `result.equal`,
+          `expected equality ${String(expected.equal)}, observed ${String(actual.equal)}`,
+          `shared DAG equality`,
+        )
+      }
+      if (actual.edgeReads > expected.maxEdgeReads) {
+        return violation(
+          `result.edgeReads`,
+          `expected at most ${expected.maxEdgeReads} edge reads, observed ${actual.edgeReads}`,
+          `shared DAG linear work`,
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects wrong equality result`,
+        history: { constructed: `equal object DAG` },
+        law: `shared DAG equality`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SharedDagObservation),
+                    equal: !(entry.value as SharedDagObservation).equal,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects exponential edge revisit`,
+        history: { constructed: `equal object DAG` },
+        law: `shared DAG linear work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SharedDagObservation),
+                    edgeReads: 100_000,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
 })
