@@ -889,8 +889,8 @@ export interface HealthNode {
   readonly failureReason: HealthProblem | null
   readonly error: HealthProblem | null
   /**
-   * A reload's new sync run is in flight: the rows, status, and problem shown
-   * are the previous run's until it commits or fails.
+   * A reload's new sync run is in flight. Rows and status stay while it runs;
+   * its own reported problems show at once, replacing the retired run's.
    */
   readonly reloading: boolean
   readonly sources: ReadonlyArray<HealthNode>

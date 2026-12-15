@@ -2171,3 +2171,1157 @@ Final reports, per-runtime reach counts and byte receipts remain in
 correspondence proof is `/tmp/pr2582-r60-receiver-proof.json`. The current
 37-item independent review evaluation remains partial. The earlier completed
 26-item audit is a separate review and supplies no closure for new findings.
+
+## Recovery callback and failed-churn replay candidate (2026-12-15)
+
+This candidate extends the primary source-health grammar and its shared native
+and Chromium receiving witness. The 48 recovery-callback paths update demand
+from the actual healthy announcement. The 72 failed-churn paths continue a
+failed atomic replacement through successful truncate/reload replay and growth,
+another replay or an unchanged parent update. The adopted publication,
+covered-demand and acquisition-retirement laws remain unchanged.
+
+The pre-edit primary and real-host gate rejects all 120 intended comparisons
+on unchanged production, with 120 passing determinism checks in each runtime.
+These results preceded the production repair. A later recorder correction
+adds the actual adapter cleanup callback to the acquisition event trace.
+Cleanup ends that sync run's resources without per-demand unloads, as stated
+by Architecture's cleanup section and the stable lifecycle model. The
+input-derived expected union stays unchanged. A new calibration inserts an
+extra acquisition after cleanup, so cleanup cannot excuse a current-run leak.
+
+Paired original/repaired runs under the corrected recorder preserve the
+original 120 intended failures and 120 passing determinism checks, then pass
+all 240 repaired checks in primary, native and Chromium. Both browser phases
+have 360 matching deliveries and 124 unchanged inputs. These paired runs
+supplement, rather than replace, the original pre-edit gate. The discarded
+recorder's 36 reload mismatches remain preserved separately.
+
+The completed full candidate baseline passes:
+
+| Runtime | Passed | Failed or skipped |
+| --- | ---: | ---: |
+| Native primary, shared receiver and neighboring lifecycle/Effect owners | 2,338 | 0 |
+| Distribution/minified owner set | 4,310 | 0 |
+| Real Chromium shared receiver | 739 | 0 |
+
+All 11,837 Chromium deliveries match built, served and executed bytes; all
+124 build inputs remain unchanged. Core types and focused lint pass.
+The actual construction controls preserve 3,456 recovery bases and 5,184
+churn bases, with nine exclusion controls. All 48 recovery and 72 churn
+missing-state controls reject at their required reach boundaries.
+
+These results bind to the following exact snapshot, not a later cache refresh:
+
+| File | SHA256 |
+| --- | --- |
+| `subset-demand-controller.ts` | `dd605ede9bd259b7e5e451f93596a530920337969dfd9e1a46a3c638debb33c7` |
+| `collection-subscriber.ts` | `a0c44abb4bca5ee2ecdb5721ce6ab0cdc8d8b7263880e678a3ac72bf2da5b7d3` |
+| `source-health-oracle.test.ts` | `6d0819271c5de7c8de04e0ef2b6be202bdad62758e92e75b966932f08b2b1082` |
+| `source-health-covered-demand-driver.ts` | `f6e33eea76207015f458672e08950f363d8bef1f1861a47f4e22413a965a5c50` |
+| `source-health-covered-demand-oracle.ts` | `0ce1dfe7f57130a4e48f7401d75b8a52c4ca3e83ab414ca51cbd4e5f93633c47` |
+| `source-health-covered-demand-oracle.test.ts` | `c30198db3bb0ebdc9cfd33c274e267dddc8db1716066927ff5cb6888e86781c2` |
+| `source-health-covered-demand-oracle.browser.test.ts` | `372e6f9ddbc7324bb064a01391d03aa8815bfa4623aa754ccc1cc353f8a2f630` |
+| `mangle-cache.json` | `2f14c891fd2603494ab451657592e668b3705085a888ed5b9cc4ca9a4e540419` |
+
+Selected mutation run `4263b79e61d0` rejects five of seven authored mutations.
+Failed replay incorrectly establishing coverage and synchronous outcome after
+reentrant abort remain gaps. Changed-line run `d5b63670e312` rejects seven of
+ten mutations and leaves three gaps: an unconditional replacement predicate,
+optional demand access and deletion of root-load settlement. The selection
+does not judge 568 other mutations. Both tools exit zero while reporting
+those gaps; a process exit is not a closure verdict.
+
+The full reports, byte receipts and hash correspondence are retained in the
+native and Chromium `pr2582-r60-*-full-evidence` directories. The consolidated
+local proof is `/tmp/pr2582-r60-final-baseline-snapshot-proof.json`.
+All earlier pre-edit failures and instrument attempts remain separate.
+N1C's public pending-obligation witness, the selected gaps, wider receiving
+paths and final independent review remain open. This snapshot has no new
+source size/speed measurement and supplies no whole-function or PR closure.
+
+
+### Failed replay retains uncovered lazy demand — primary sensitivity (2026-12-15)
+
+Law: Architecture laws 9 and 10 distinguish failed authoritative replay from
+coverage. A key whose acquisition never loaded remains uncovered after replay
+fails. A parent update retries it inside the publication barrier; a previously
+loaded acquisition retains its established coverage.
+
+The existing primary retry grammar adds failed truncate/reload preparations
+through ordinary, windowed and deferred startup. Each construction retains
+its complete sampled base and earlier preparations. The comparison uses the
+shared demand model's successful-load history rather than controller state.
+Six new constructions declare the two failed-replay retry states. Full campaign
+counts, construction-preservation and missing-state controls are still pending.
+
+The selected native baseline and bound omitted-retry calibration pass 19 checks
+(1,401 unselected checks). Run `84e7a850096c` passes the same 19-check baseline
+and rejects `failed-replay-also-establishes-coverage` at
+`source-health.same-reference-failed-retry`, fixed campaign seed 20261214,
+constructed `failed-truncate-replay:ordinary`. The mutant marks retained
+segments settled even when replay failed; the comparison rejects its missing
+retry. The report records one selected kill, no gaps or nondeterminism, and
+no type diagnostics. All eight tested, restored and local hashes match. The
+primary owner SHA-256 is `c2a2903cd1de6b550bc4bcf7cdb86044f9dc79d89cb3dfce1f217a345b2695e0`.
+
+This is test-only primary sensitivity evidence. The Chromium receiving witness,
+complete campaigns and construction controls remain open. No further production
+repair, F11/N1C closure, other changed-line gap disposition or whole-function
+claim follows. The earlier complete baseline remains bound to its earlier owner
+and cache snapshot.
+
+
+### Pending acquisition before a failed replay — pre-repair evidence (2026-12-15)
+
+Architecture laws 9/10 distinguish an acquisition lease from successful
+coverage. An acquisition still pending when replay aborts it has loaded nothing.
+After the complete replay attempt fails, a non-join-key parent update must
+retry that uncovered key inside the still-held publication barrier.
+
+The primary retry grammar adds pending-acquisition preparations for truncate
+and reload through ordinary, windowed and deferred startup. Its complete
+sampled base and earlier preparations remain. The receiving projection adds
+the same initial-pending dimension through all 24 existing public paths. It
+records the failed replay's quiescent cut, issues the parent update, checks the
+required request and held public snapshot, then runs its original successful
+replay and later-update tail. Primary and receiving paths share the required-key
+retry judgment. Receiving constructions preserve their complete sampled base.
+
+Unchanged production rejects 12 selected primary histories, with six
+determinism checks passing. Native receiving rejects all 24 pending-acquisition
+fixed histories, with 24 determinism checks passing. Real Chromium rejects
+the same 24 at `failed demand retries after parent update`, law
+`retry requests for all failed held keys`, with 24 determinism checks passing.
+All 72 delivered browser scripts match their built and executed bytes. The
+124 build inputs remain unchanged. Every recorded browser trace starts with
+one pending acquisition, reaches a completed failed replay with no pending
+load, then records no retry request. Runtime and cleanup diagnostics are empty.
+The later authoritative replay still recovers; that success does not erase
+the earlier missing request. No production edit occurred during this work.
+
+The first random failure (campaign seed -1156117270, path
+`0:3:4:7:7:6:6:6:6:6`) was at a different cut: one replay load failed while
+a peer remained pending. The draft comparison omitted its completed-failure
+premise. It now requires the replay's failed verdict with no active attempt
+before adding this retry assertion. The original reduced history remains a
+passing fixed replay through the existing source-health model and comparisons.
+Its raw instrument failure and direct replay are preserved separately; they
+are not product RED evidence and establish no new early-retry timing policy.
+
+This is pre-repair evidence. Required construction counts and controls, final
+mutation sensitivity and a repaired GREEN remain open. F11, N1C, other selected
+gaps and wider receiving boundaries remain open. The exact tested/restored
+snapshot is retained with the raw reports. Later local test-only import-order,
+boundary-history and contract-prose edits are recorded separately from it;
+the production and browser driver hashes remain identical.
+
+
+### Selected mutation coverage and receiving snapshot limits (2026-12-15)
+
+Run `2305dc6db524` tests the same three earlier changed-line gaps against the
+complete two existing owners, without the former fixed-history filter. The
+739-check receiving baseline and 1,401-check primary baseline pass without
+skips. All three mutations reject reproducibly: M4 at generated
+`source-health.covered-demand-parent-update` (also a random route), M241 at
+`source-health.on-demand-reload` with an empty first commit inside sync, and
+M245 at the fixed failed-replay/root-window error comparison. The tool reports
+no gaps, crashes, nondeterminism or type diagnostics; all eight before/after
+hashes match. Source and cache still match the current draft. The later oracle
+extensions are separate snapshots. This is three selected kills, not a
+whole-function audit or judgment of the remaining 568 mutations.
+
+The earlier failed-initial-load receiving extension passes 249 Chromium checks.
+Its 48 declared states each meet at least five constructions in both normal
+campaigns. The failed-coverage mutation produces 24 intended browser law
+failures and 24 passing determinism checks. Only the controller source changes
+between baseline and mutant builds. All 4,125 baseline and 72 mutant script
+deliveries match built, served and executed bytes; both sets of 124 build
+inputs stay unchanged. Runtime and cleanup diagnostics are empty.
+
+That snapshot's selected native run has 365 passes and five failures, not a
+clean baseline. Two fixed-seed failures reduce to a failed churn/replay prefix,
+then retiring parent1 and updating parent2. Three random failures reduce to
+a failed key2 acquisition, retiring parent1, failed reload replay, then
+updating parent2. All five names, campaign seeds, paths and full reports are
+retained. Explicit histories through the existing primary model and comparison
+confirm all five under the corrected completed-failure premise. Entries 1/2
+share the churn history; entries 3/4/5 share the contraction history below.
+
+Authored run `d44b5e177ead` is explicitly provisional: its receiving baseline
+passes 49 checks while one primary baseline unit fails. Its selected mutation
+rejects through a passing receiving fixed history and a primary fixed route.
+That bounded sensitivity does not make the primary baseline green or dispose
+of the five native failures. The later pending-acquisition RED, its corrected
+premise, and its unchanged-production hashes remain separate evidence.
+
+The five native failures remain distinct audit entries:
+
+| Entry | Campaign unit | Campaign seed | Shrink path | Disposition |
+| --- | --- | ---: | --- | --- |
+| R60-NATIVE-1 | `fixed seed 20261214: other-parent:ordinary` | 20261214 | `1:0:5:6:10:7:7:7:7:7` | Confirmed open; churn history. |
+| R60-NATIVE-2 | `fixed seed 20261214: thrown:deferred` | 20261214 | `0:3:9:7:7:7:7:7:7:7:7` | Confirmed open; churn history. |
+| R60-NATIVE-3 | `random seed: thrown:deferred` | -474480480 | `3:3:2:2:5:5:5:5:5:5:5` | Confirmed open; contraction history. |
+| R60-NATIVE-4 | `random seed: sync-reload-replay:windowed` | -474480480 | `2:3:2:2:5:5:5:5:5:5:5:5` | Confirmed open; contraction history. |
+| R60-NATIVE-5 | `random seed: all retry schedules` | -474480480 | `2:4:5:6:5:5:5:5:5` | Confirmed open; contraction history. |
+
+### Failed replay after contraction or churn — pre-repair evidence (2026-12-15)
+
+The contraction history settles the first load, adds parent2, fails its load,
+removes parent1, reloads, fails replay, then updates parent2. The churn history
+settles the first load, adds parents2/3, truncates, fails the three replay loads,
+removes parent3, fails the replacement and successfully settles the oldest
+remaining load, then removes parent1 and updates parent2. Both remain fixed
+inputs to the primary model, production driver and comparison. Neither has a
+separate expected answer.
+
+The shared receiving grammar now has 120 canonical cells: 24 original successful
+replay paths and 24 each for failed initial load, pending original acquisition,
+contraction-created replacement and churn replacement. The new replacement
+paths give 24 intended primary failures and 12 passing determinism checks;
+native and Chromium each give 48 intended failures and 48 passing determinism
+checks. All 144 Chromium deliveries match built and executed bytes. All 124
+build inputs remain unchanged, and eight tested/restored/local hashes match.
+
+The first receiving judgment placed every retry at the parent-update cut.
+The combined candidate instead starts churn's retry when parent1 is removed:
+the remaining key is uncovered, so contraction already owes its acquisition
+under Architecture law 10. The shared judgment now checks that earlier request
+at `failed demand retries after contraction`, then requires the later unchanged
+update to retain that pending retry without duplication. Other prefixes retain
+their parent-update retry comparison. The primary model independently derives
+this obligation from its held keys and successful, failed and pending loads.
+The corrected earlier-cut comparison still rejects unchanged production in
+all 24 Chromium churn paths, with 24 passing determinism checks, 72 exact-byte
+deliveries, 124 unchanged inputs and eight matching hashes. The earlier
+observation-cut error is retained separately from this product RED evidence.
+
+The actual-builder controls pass 2,304 covered-owner, 5,280 retry-owner and
+3,840 receiving preservation checks; all 120 receiving fixed inputs are
+admitted. Seven, two and eight respective exclusion controls pass. Receiving
+sampling weights shorter preparation lists 20:1 while retaining the full
+unique-list branch through all 120 cells. Every construction preserves its
+complete sampled base. Existing campaign run budgets remain unchanged.
+Missing-state controls and repaired construction minima remain pending.
+
+A disposable Arca diagnosis compares the unchanged draft with each half of
+the candidate and their combination. The targeted corrected run passes 91
+checks and fails 110 on the unchanged draft and on either half alone; the
+combined candidate passes all 201 selected checks. The other 2,496 checks
+are unselected. All eight input hashes match the local snapshot.
+
+The completed full combined run has 2,648 passes and 49 failures, with no
+skips. Forty-eight failures are construction reach failures, one per churn
+cell in each campaign: the reach recorder still requires zero pending work
+before the parent update, whereas the corrected comparison requires the
+contraction retry to remain pending there. The remaining failure is a fresh-run
+row-order comparison after cleanup during reload: actual `[10, 20, 99]`,
+expected `[20, 10, 99]`. Its fixed campaign seed is 20261214 and path is
+`3:5:4:8:7:7:7:7:7:9:9`. No cause or permission to change that expectation
+follows from this mismatch. Source restoration and all eight before/after/local
+hashes match. The tool wrapper exits zero, while this test run exits one.
+There is no complete repaired GREEN.
+
+The older checker snapshot's full run has 2,414 passes and 283 failures.
+Its complete failure inventory separates 266 pending-load comparison failures,
+one calibration whose clean run fails that comparison, 14 constructed-reach
+failures, one health-announcement comparison and the same cleanup row-order
+mismatch. The health-announcement counterexample remains an investigation;
+its absence from a later random campaign is not a disposition. Both complete
+reports and outer logs are local, and both jobs restored their source hashes.
+No further production change has been applied locally. F11, N1C, these
+remaining comparisons, wider receiving paths, current size/speed and final
+review remain open.
+
+### Churn reach recording and adjacent observations (2026-12-15)
+
+The receiving reach recorder now uses the same observation cut as the
+unchanged retry law. For churn it requires the contraction's recorded request
+to contain the uncovered key, a pending load before and after the unchanged
+parent update, and no request from that update. The other failed-replay
+prefixes still require no pending load before their update. The comparison
+is unchanged. Two bound calibrations challenge a missing contraction request
+and a duplicated update request; their final candidate results remain pending.
+
+Both adjacent counterexamples are retained as fixed inputs to the existing
+primary model, driver and comparison. The fresh-start helper previously used
+the insertion order of its independently recorded provider writes as expected
+Collection order. The existing SortedMap contract orders Collection state by
+key when no compare option is present. The helper now sorts only those expected
+numeric keys; it still compares actual visible and baseline order exactly.
+This changes no query ordering, array-field comparison or production behavior.
+
+Paired native replays on the remote source candidate reject the old expectation
+and accept the corrected expectation for the same input. Controls that reverse
+the actual rows or omit one row still reject at `runLazyHistory:5881`. The
+unchanged local source also passes this row history. This is an instrument
+correction; the complete candidate baseline is still pending.
+
+The other history remains a confirmed open health-announcement violation.
+After a failed replay's demand retires, a new sync run reports a problem while
+the preceding stopped problem remains visible during reload. Its ready query
+announces the exact same health-tree object and facts that it exposed before
+the step. A temporary recorder captured facts and object identity at callback
+delivery; the earlier record also remains unchanged afterward. Thus the
+failure is not inferred from a later serialization of changed callback data.
+The existing Architecture law 17 comparison still rejects it on both the
+unchanged source and remote candidate. No health comparison or source repair
+was changed. Its governing source-problem presentation, generated reach and
+real-host receiving history need further work before a repair.
+
+The current actual builders pass 7,584 primary and 3,840 receiving preservation
+checks, with all 120 fixed receiving inputs admitted.
+The full native/minified candidate run and the complete covered-demand Chromium
+property are running separately. Missing-state controls, final reach minima,
+mutation sensitivity, size/speed and final review remain pending. Neither
+the remote candidate nor these test-only corrections have been committed.
+
+
+### Complete churn-reach validation and held-reload health limit (2026-12-15)
+
+The complete remote candidate run passes 2,898 native checks and retains one
+failure: the fixed history `a new run reports health after failed replay demand
+retires`, at `watchRequestErrorAnnouncements:4416`. Every other native primary,
+shared receiving, lifecycle, replay and Effect check in that run passes. The
+minified distribution run passes all 4,793 selected checks. Its configured
+selection includes the shared receivers, but does not include the broad
+source-health primary or its fixed health failure. It therefore supplies no
+minified GREEN for that failure.
+
+The complete covered-demand Chromium property passes 611 selected checks.
+Its 245 recovery and 366 failed-churn sibling checks are unselected in this
+run. Every one of the 120 covered-demand cells meets the five-history
+constructed minimum in each fixed and random campaign, independently in
+native, minified and Chromium runs. All six receiving calibrations pass,
+including the omitted contraction request and duplicate unchanged-update
+controls. Missing-state controls remain pending.
+
+All 4,128 Chromium deliveries match the exact built artifact, served bytes
+and executed bytes. None of their traces records a native or cleanup error.
+All 124 build inputs stay unchanged during the run. The candidate controller
+is the only build input that differs from the local snapshot. Both jobs test
+the same candidate and restore all eight recorded inputs to the local hashes.
+The complete reports, outer logs and integrity record are retained. Types,
+focused lint and the earlier changed-file lint pass. The remote candidate has
+not been applied locally or committed; these results do not measure its
+shipped size or speed.
+
+The held-reload health failure is a presentation defect under existing
+Architecture law 16: a reload's new run shows its own problems as they happen,
+and its report starts its frame at once. For an already-ready source whose
+old run stopped, a new run's report must therefore appear as its failure reason
+before readiness completes. Retaining the stopped error until readiness hides
+that report; suppressing its unchanged-node announcement alone would preserve
+the defect. The broad `HealthNode.reloading` comment omits this specific
+exception and needs alignment if the repair proceeds.
+
+A separate observation-only diagnostic records 24 native histories: direct
+source and dependent-query receivers, prior healthy/retrying/stopped state,
+and a new-run report, two reports, report followed by healthy, or fail.
+Only the six stopped/report histories keep the old stopped problem visible
+and hide the new reports; they deliver unchanged nodes at the report callbacks.
+The other histories expose their new-run problems or clear the reason, and
+all retain their supplied row. This diagnostic has no expected-answer
+assertions. It is not a generated oracle or a Chromium receiving witness.
+The primary model's stopped-problem priority can share the masking assumption;
+its model and generated histories still require correction under that authority
+and real-host RED evidence before any health source repair. No new policy for
+reportHealthy before any new-run report follows from this diagnosis.
+
+The full native candidate baseline remains red. F11, N1C, the other recorded
+anchors, wider receiving paths, current omission and mutation controls, fresh
+size/speed measurements and final independent review remain open.
+
+
+### Primary held-reload report model and native RED (2026-12-15)
+
+This checkpoint keeps published head `3f263ec3bb79c6010a32a2fa884c6cf021c1dc37`
+and the same nine dirty paths. It changes only the primary oracle and these
+existing documentation files. Both dirty production files, lifecycle, health
+tree, public types, mangle cache and receiving definitions retain their prior
+bytes. The pending-acquisition candidate remains remote.
+
+**Law.** Architecture laws 16/17 require an already-ready source to retain its
+old problem at reload start, then show a new-run report immediately as that
+run's failure reason. The primary model now drops the retired stopped error
+when the new run reports. It keeps the existing report admission and frame
+rules. This is an authority correction to the model, before health production
+repair. It introduces no healthy-before-report, request-error-priority or
+failed-first-load reporting policy.
+
+**Grammar and observations.** `source-health.held-reload-reports` adds three
+constructed prior-problem states: healthy, retrying and stopped. Each builder
+adds a separate fixture before the COMPLETE sampled structural history,
+including its prefix, suffix, shape, subscriber choice and both construction
+paths. The new property uses 25 runs and fixed seed 20261215 plus a random
+campaign. Existing structural/lazy budgets remain. Distinct and repeated
+reports, selective/all healthy after a report, and completion/failure/cleanup
+share the existing source model and driver. Actual builder extraction passes
+1,080 preservation/admission checks and five invalid-input exclusions.
+
+The primary driver now compares each source Collection's own public tree.
+A report or healthy call also records source facts at synchronous return and
+during health callback delivery. Existing query-tree, event, identity, row and
+announcement comparisons remain. This records current callback facts and
+introduces no retained callback-record mutation promise.
+
+**RED.** The new property's selected native run has 11 assertion failures:
+eight fixed/random generated units and three stopped-run fixed histories.
+Every failure's full log names `runHistory:immediate-source-report`: the old
+stopped error remains where the new failure reason is owed. Six isolated
+healthy/retrying fixed histories pass; the other 15 passes are determinism
+checks, including deterministic reproduction of failures. They are not 15
+additional GREEN product histories. The 1,479 other checks are unselected.
+Generated units named healthy or retrying can fail in a preserved stopped
+preparation or base; their unit names do not classify the failing premise.
+
+The existing structural fixed-history selection has 391 passes and six
+failures, one per shape at the same immediate report cut. Its 1,114 siblings
+are unselected. The affected history is now named `a reload keeps rows and
+status while its new run reports`; raw earlier logs keep its former name.
+A direct seed/path replay also rejects the defect at that cut. Complete logs,
+raw JSON, all failure sections and coordinates are retained in the local
+primary evidence record. The first attempt's undeclared measurement and the
+initial readonly-array type error are retained as instrument failures; later
+measurement declarations and the type fix do not relax a product comparison.
+
+**Reach and limits.** Three normal construction minima are configured at five
+histories per fixed/random campaign. They are not established by these RED
+runs, which stop on the defect. Missing-state controls, receiving comparison
+calibration and a mutation restoring the health defect remain pending. Real
+Chromium must receive the same primary judgment before any health source
+repair. Retired-callback additions, first-load neighbors, the full changed
+primary suite and wider framework/provider paths are still open. The earlier
+covered-demand Chromium GREEN is not report-during-reload evidence.
+
+No health production repair, commit, push or PR-body update occurs at this
+checkpoint. Current draft size/speed, F11, N1C, other anchored gaps and final
+independent review remain open.
+
+## Shared primary report projection and real Chromium RED (2026-12-15)
+
+Law and authority: Architecture16 requires the new run's report to replace a
+retired stopped error immediately while reload readiness is held. Architecture17
+requires the changed failure frame and its announcement. The primary model,
+report admission and healthy-after-report rules are shared through a small
+projection in the existing covered-demand companion; the complete SourceModel
+stays private. Both primary and receiving paths invoke the same strict
+presentation judgment, and the primary still performs its original full-tree
+comparison. The browser receives the shared grammar's commands through the
+existing entry point; it computes no expected answer.
+
+The receiving grammar retains each complete sampled base and every existing
+preparation. Six constructions add the source/query × healthy/retrying/stopped
+premises. The fixed corpus also exercises four dependent-query construction
+paths. Commands include distinct/repeated cause values, selective/all healthy
+after a report, late report/healthy/ready callbacks from the retired run, and
+ready/fail/cleanup endings. A direct failed-first-load neighbor checks unchanged
+report rejection and the finality of that run's failure before the ready-source
+fixture. No healthy-before-report or request-error priority policy follows.
+Source and dependent-query facts and retained rows are copied synchronously at
+return and during every report callback. Cleanup's final cut checks the source
+directly; this projection does not promise a query source node after teardown.
+
+Unchanged-production RED commands, with held-install flags exported:
+
+```sh
+pnpm exec vitest run tests/source-health-covered-demand-oracle.test.ts \
+  -t 'held-source-reports.node' --maxWorkers=1 \
+  --coverage.enabled=false --typecheck.enabled=false
+pnpm exec vitest run --config vitest.source-health-browser.config.ts \
+  tests/source-health-covered-demand-oracle.browser.test.ts \
+  -t 'held-source-reports.chromium'
+```
+
+Both run from `packages/db`. Native has 22 intended assertion failures at
+`1:report`, 16 passing healthy/retrying fixed histories, 33 passing determinism
+checks and two passing calibrations; 1,222 sibling checks are unselected.
+Chromium has 21 intended assertion failures at that same checkpoint, the same
+16 fixed neighbors/33 determinism/two calibrations, and one passing random
+constructed unit; 1,222 siblings are unselected. The names of failed construction
+units do not classify their failing prior state: their preserved base or another
+preparation can supply a stopped run. All full failure sections are inventoried
+in the local proof. Deterministic failure reproduction is not product GREEN.
+The two calibrations reject a retired frame masking a new report and a missing
+report callback, through the same comparison.
+
+Chromium executes 532 fixtures: all 532 artifact/HTTP/CDP source hashes match,
+all 124 build inputs remain unchanged, and all traces have no native or cleanup
+errors. These fixtures include 435 ready, 13 failed and 84 cleanup endings;
+247 begin with the failed-first-load neighbor. A direct replay with campaign
+seed `826030740`, path `0:0:0:0:0:1:0`, property
+`source-health.held-source-reports.chromium`, unit `random seed: source:stopped`
+runs only the requested case and reproduces `1:report`, with two exact-byte
+fixture deliveries and unchanged inputs. Native Promise settlement and real
+Chromium supply the host boundaries; the sync adapter is controlled.
+
+The primary extension still has its 11 intended report-return failures. The
+existing structural fixed selection has 391 passes and the same six failures,
+one per structural shape. While sharing the strict judgment, an initial
+structural run produced 11 extra instrument failures: the recorder supplied an
+own `cause: undefined` where the model omitted an optional, unnumbered serial.
+The recorder now omits that optional serial when none was assigned. The original
+full-tree comparison and the shared strict judgment are both retained. The
+corrected structural run restores exactly the earlier six product failures;
+no contract or comparison was relaxed. Initial grammar-admission, type and
+missing-browser setup failures remain separate from product RED evidence.
+
+Reach: the six five-history minima are configured, but failing normal campaigns
+do not establish their complete fixed/random minima. The one passing Chromium
+constructed unit records five entries for its own required query/retrying state;
+that does not discharge the other units. AST-extracted actual builder controls
+preserve 1,440 combinations and reject eight invalid inputs. These controls
+supply no production missing-state proof. The existing primary structural base,
+all earlier receiving properties and every old run budget are retained.
+
+Health production and the existing dirty controller/subscriber draft, public
+health types, mangle cache and browser entry are unchanged during this work.
+No health repair, hostile defect restoration, repaired GREEN, full changed-owner
+or minified result, final missing-state control, fresh size/speed result, wider
+framework/provider witness, readiness or closure claim follows. Earlier
+completed Arca reports and published size/speed qualifications remain separate.
+Evidence is consolidated in `/tmp/pr2582-held-receiver-proof.json`; the prior
+primary-only proof is preserved unchanged.
+
+
+### New-run report presentation: first repaired validation (2026-12-15)
+
+The unchanged-health evidence above precedes the first production repair.
+An admitted report can only come from an active run. A stopped error retained
+at that point therefore belongs to the retired run. The repair clears that
+stopped error when the report establishes its failure reason. Reload start
+still retains the old problem. The public HealthNode comment now states that
+the new run's problems show while readiness is held, as Architecture16 requires.
+No report admission, request-error priority or healthy-before-report rule changes.
+
+The unchanged receiving property passes all 73 selected native checks and all
+73 selected real Chromium checks. Each leaves 1,222 sibling checks unselected.
+The primary held-reload property and retained original health history pass
+33 selected checks, leaving 1,478 other checks unselected. All three primary
+states and all six receiving states meet their five-history constructed minimum
+in both fixed and random campaigns. Counts from the separate generated unit
+do not replace those construction counts. Both receiving calibrations pass.
+
+All 518 Chromium deliveries match the built artifact, served bytes and executed
+bytes. Its 124 build inputs remain unchanged, and no trace records a native or
+cleanup error. The current source/test snapshot differs from the preserved
+pre-repair snapshot only in lifecycle.ts and the types.ts comment. Core types,
+focused lint and the diff check pass. This is a first repaired result for the
+bounded health law, not a full native, function or PR closure claim.
+
+Separate Arca jobs now run same-driver missing-state controls, restoration of
+the original masking defect, the broader native and minified selections, and
+the complete shared Chromium receiver. They combine the already-tested remote
+pending-acquisition candidate with this health repair only in disposable
+checkouts. The extra controller candidate remains unapplied locally. Their
+full reports, current mutation sensitivity, fresh size/speed measurements and
+final review remain pending. Older remote baselines keep their original hashes
+and scope; they are not results for this repaired snapshot.
+
+### Completed held-report controls and broader validation (2026-12-15)
+
+The completed same-driver missing-state controls reject all three omitted
+primary states, all six omitted native receiving states and all six omitted
+real Chromium receiving states. The Chromium controls have 228 exact
+built/served/executed byte receipts and no runtime or cleanup errors. Restoring
+only the original stopped-error masking defect rejects 12 primary checks and
+22 native receiving checks. Eleven primary failures occur at immediate report
+return; the retained original history fails at its existing
+`watchRequestErrorAnnouncements` checkpoint. All receiving failures occur at
+`1:report`. Their complete causes remain in the raw reports; no comparison
+changed. The control-phase and browser omission proofs remain separate from
+the broader validation results.
+
+The completed nine-file native selection has 3,445 passes and seven failures,
+with no unselected tests. Both principal owners pass completely: 1,511 primary
+checks and 1,295 shared native receiving checks. The seven failures are two
+dependent-Effect cleanup checks and five ordinary source-health examples, each
+reporting an empty rejection message where its unchanged matcher expects text.
+All full failure messages, reports and outer log were retrieved. This is not a
+full native GREEN result.
+
+A separate runner calibration reproduces the empty-message failure with
+`Promise.reject(new Error("runner sentinel"))`, without invoking production.
+Synchronous `toThrow` passes. The recorded rejected Error still has its sentinel
+message; the source reload probe records `message: "sync threw"` and status
+`crashed` before the original matcher fails. The package-local Vitest executable
+targets a different peer-context copy from the Vitest module resolved by test
+imports, jest-dom and the held oracle package. Invoking that imported instance
+passes all four diagnostic checks with unchanged source/test inputs, including
+the original source-error matcher. Its complete report and outer log were
+retrieved. The seven original tests still require that rerun; their comparisons
+remain unchanged. These apparatus failures do not replace the earlier generated
+product RED or the hostile-defect result.
+
+The first dist command selects no tests: its freshness guard detects that
+control restoration rewrote lifecycle.ts after the build. Its missing JSON
+report also made the job's final summary collector fail. All completed reports
+were nevertheless collected, and a follow-up rebuilds after the last mutation.
+Mangle passes with 657 names and core types pass. All ten before/after input
+hashes match; the restored inputs match local bytes. The tested snapshot differs
+from that restored snapshot only by the retained remote controller candidate.
+That extra controller change remains unapplied locally. Complete Chromium,
+corrected broader native/dist evidence, current size/speed and final independent
+review remain pending. No commit, PR-body publication or closure follows.
+
+The rebuilt dist follow-up completes with 4,848 passes and 18 failures, with
+no unselected tests. Sixteen ordered-loader substitution cases and their
+determinism check fail the unchanged `error identity` rejection matcher; one
+ordinary retry example fails its `full-source rejected` matcher. Every full
+cause has the same empty-rejection signature as the isolated runner calibration.
+Both the full report and outer log are local, and all 12 recorded before/after
+inputs match local bytes. This remains a failed lane pending confirmation on
+the calibrated executable. A new remote job reruns the unchanged nine-file
+native selection, rebuilds, and reruns dist through that executable. It repeats
+no mutation controls or focused held-report selection. The complete shared
+Chromium job continues independently. No extra controller change was applied
+locally, and all local code/test/cache hashes still match the focused GREEN.
+
+
+### Complete native and minified runner validation (2026-12-15)
+
+The calibrated root Vitest executable passes all 3,452 checks in the same nine
+native files, with no failures or skipped checks. That includes all 1,511
+primary source-health checks, all 1,295 shared receiving checks and the cleanup,
+lifecycle, publication, replay and Effect neighbors. All 12 recorded inputs
+restore exactly and match the local snapshot. The only tested source difference
+is the remote combined controller; it is still unapplied locally.
+
+The first minified run with that executable fails before oracle execution:
+four suites cannot read the Vitest registration context. Its 215 ordinary
+checks pass, but that is not a complete minified result. The native config
+already inlines @tanstack/oracles into the tests' Vitest context, while the
+dist config externalizes it. Applying that same native rule to the actual
+dist config in a disposable checkout passes all 18 original rejection-matcher
+checks and registers all 4,866 tests. The following full run passes all 4,866
+checks, with no failures or skips. It changes no assertions or test selection.
+The local dist config now matches those exact tested bytes. The held Arca
+installation still needs the root Vitest executable; this does not claim its
+package-local shim is equivalent.
+
+The complete native, minified and calibration reports, every failed registration
+message, all restored manifests and outer logs are retained separately.
+All 14 canonical-run files/logs and all 16 inline-run files/logs match downloaded
+remote hashes. The inline job restores 13 inputs. A first inline launch on a
+host without the reused checkout exits before any source edit or test; its
+setup log remains separate. Neither setup failure is product RED.
+
+The native and minified tested code/test hashes agree. The complete shared
+Chromium run remains pending, and the extra controller remains unapplied
+locally. Size and quiet benchmark scripts are prepared but have not run; they
+supply no metric result. Current shipped bytes, speed, the remaining review
+loss audit and independent final-head review remain open. Historical reports
+and their qualifications retain their original scope.
+
+### Complete shared Chromium validation and artifact audit (2026-12-15)
+
+The complete shared real Chromium selection passes all 1,295 checks, with no
+failures or skipped checks. Its tested controller, lifecycle, subscriber,
+model, driver and test hashes match the successful native and minified runs.
+The remote job restores all ten recorded inputs. The extra tested controller
+still differs from the local draft; these results apply to the tested combined
+candidate, not to that unapplied local variant.
+
+All 43,101 downloaded files, including the outer log, match independently
+collected remote sizes and SHA256 hashes. All 14,362 history deliveries match
+the built artifact, served bytes and executed bytes. Each sealed build input
+matches the candidate's corresponding local input, including the separately
+preserved combined controller. The build records 124 unchanged inputs. No
+recorded trace has a runtime or cleanup error.
+
+Each shared receiving path meets five constructed histories in each fixed and
+random campaign: 120 covered-demand cells, 48 replay-recovery cells, 72 failed
+churn cells and six held-report cells. These minima hold separately in native,
+minified and Chromium runs. The native primary held-report property also meets
+five constructions for each of its three states in each campaign. Generated
+histories and determinism checks remain separate from these construction counts.
+The minified lane exercises the shared receiving owner; it does not select the
+primary source-health owner.
+
+The complete reports, restoration manifests, per-file transfer hashes, trace
+diagnostics and per-campaign construction counts are retained locally. The
+pending controller application, remaining mutation and receiving gaps, review
+loss audit and independent final-head review prevent any full-closure claim.
+
+### Measured combined health and replay draft (2026-12-15)
+
+The fresh size comparison uses the same tested combined controller, lifecycle,
+subscriber and cache bytes as the passing runtime checks. It compares against
+merge-base `e0825097f` on main. DB grows by 1 gzip byte and 22 Brotli bytes. The
+typical app's eager bundle grows by 24 gzip bytes and 80 Brotli bytes; its lazy
+bundle shrinks by 3 gzip bytes and 25 Brotli bytes. All 16 scenario/load rows
+and the per-file breakdown remain in the complete report. These results do
+not meet the net-negative aim. No weight-reduction source edit was attempted
+during collection; further refactoring needs the required source and owner
+reading, with the current oracle evidence preserved.
+
+The quiet benchmark brackets this exact candidate with two unchanged
+published-head `3f263ec3b` controls on one host. All 64 cases use 20 warmups,
+100 measured iterations and three fresh repetitions at 1,000 and 10,000 rows.
+Both unchanged regression gates pass. Overall write ratios are 1.004 and
+0.995; cold ratios are 0.987 and 0.998. Neither comparison flags a significant
+write or cold-hydration change. This measures the follow-up against the
+published PR head; it does not replace a final-head benchmark against main.
+
+The scaling diagnostic flags one of 35 cases in both controls and the
+candidate: an unindexed optimistic deletion of ten right rows in the flat
+inner join ordered by createdAt. The write ratios are 7.1, 7.0 and 5.0 for the
+before control, candidate and after control. This remains a qualification.
+Every downloaded metric file and outer log matches independently collected
+remote hashes, both disposable checkouts restore, and all recorded candidate
+inputs match runtime-tested bytes. No metric job remains running. Older cold
+diagnostics, measurements and attempts retain their original scope and hashes.
+
+### Applied tested controller and bounded weight trials (2026-12-15)
+
+The tested combined controller is now applied to the local draft. Its SHA256 is
+`99392bc5211a2617e91e4fe35ec433ff0dc5f9fbe7c503304772d86d692c43de`.
+All 13 recorded inputs match the successful minified snapshot at application.
+The primary owner's later change updates only its receiving-limit text: the
+shared Chromium path checks bounded source and dependent-query report cuts,
+retired callbacks and failed-first-load admission. It does not receive every
+structural shape. No model, history, comparison or run budget changed in that
+prose correction. The complete runtime and metric results above now describe
+the locally applied production bytes; the draft remains uncommitted.
+
+Weight trials preserve the accepted laws and existing guards. Two candidates
+factor the replay outcome branch and replacement release call. A third also
+removes the forwarding closure around the two existing retired-segment release
+cuts. Each disposable candidate runs the complete primary and shared native
+owners before its minified checks and shipped-size comparison. The first
+candidate passes all 2,806 selected native and 4,866 minified checks. Both
+complete reports and logs match independently collected remote hashes. Every
+shared cell meets five constructions in each fixed and random campaign in
+each runtime; native also checks the primary's three held-report states.
+The remaining results and measurements are pending. No weight-trial candidate
+is applied locally, and the measured growth above remains the current result.
+
+The 37-item independent review retains every raw claim, proposal and unique
+detail. Twenty-three repeated items now link individually to their existing
+open roots. This accounting preserves the four confirmed-open replay items,
+six earlier bounded fixes and the primitive-Symbol refutation. The public
+pending-barrier witness, nested release-flag hypothesis and unexecuted GC/JIT
+attribution still need dispositions. Duplicate accounting closes no root, and
+the review loss audit remains incomplete. The approved PostgreSQL array
+ordering decision does not adopt mixed-value array, callback-record mutation,
+Set-identity or internal cache-value promises. Existing mutation, receiving
+and historical RED gaps and the final-head review remain open.
+
+### Completed weight trials and build-executable calibration (2026-12-15)
+
+The three completed control-flow proposals each pass all 2,806 selected native
+checks and all 4,866 minified checks, with no failures or skips. Every required
+construction minimum holds separately in each fixed and random campaign and
+runtime. Complete reports, logs, tested inputs and final restoration match
+independently collected remote hashes. The flat and flat-release job has 37
+verified files, including its outer log; the direct-release job has 22.
+These proposals have no new Chromium, mutation or final speed evidence.
+None is applied locally. The local controller remains the validated combined
+repair with SHA256 `99392bc5211a2617e91e4fe35ec433ff0dc5f9fbe7c503304772d86d692c43de`.
+
+In the newly controlled build context, the unchanged combined controller gives
+DB -50 gzip bytes and +161 Brotli bytes against main's merge-base. The typical
+eager app grows by 16 gzip bytes and 130 Brotli bytes. The flat proposal grows
+that app by 22 and 149 bytes; flat-release grows it by 12 and 201 bytes; the
+direct-release proposal grows it by 2 and 89 bytes. The last proposal gives
+DB -55 gzip bytes and -54 Brotli bytes, but the typical app still grows.
+The net-negative aim remains unmet by those proposals. The separate
+closure-only proposal now passes all 2,806 native and 4,866 minified checks,
+its construction minima, mangle check and types. Its complete reports, logs
+and exact restoration are verified against remote hashes. In the same
+all-Vite-8 context, DB shrinks by 57 gzip bytes and 12 Brotli bytes. The typical
+eager app shrinks by 2 gzip bytes and grows by 69 Brotli bytes; the lazy app
+shrinks by 1 byte in each format. It remains unapplied. The validation update
+below supplies its neighboring, Chromium, paired-mutation and main-speed
+evidence. F11 remains open. This meets the
+package and eager-app gzip aims, with the eager-app Brotli increase still
+qualified. No guard was removed to obtain these measurements.
+
+The older and newer reports have different absolute baselines at the same
+clean merge-base. The older DB baseline is 112,276 gzip bytes; the newer is
+111,583. Their sources and recorded build inputs match, as do root Node, zlib,
+esbuild, Vite and build-config package bytes. The actual package build commands
+differ: the older package-local Vite shim selects 7.3.8, while the newer
+installation selects root Vite 8.4.2. Querying only the root Vite package hid
+this boundary. No installation or shim was deleted.
+
+A same-host explicit-executable calibration reproduces the older DB baseline
+with Vite 7.3.7 and the newer DB and app baselines with Vite 8.4.2. All 28
+downloaded files and the outer log match remote hashes, and all recorded
+source inputs remain unchanged. The first calibration applies one builder to
+every package; its Vite 7 app baseline therefore differs from the older mixed
+build. The exact follow-up with Vite 7.3.8 for DB and Vite 8.4.2 for the other
+packages reproduces the older DB row and all 16 app scenario/load rows exactly.
+Returning every package to Vite 8.4.2 reproduces all 17 newer rows exactly.
+Both phases rebuild the affected baseline and candidate with unchanged
+recorded source inputs; complete reports, restoration and outer log match
+remote hashes. This controlled change explains the discrepancy through the
+actual build executable. The last phase restores the all-Vite-8 build context.
+These contexts remain separate; their deltas are not subtracted. Repository
+size tooling and held installation shims remain unchanged. Older size reports
+and quiet-speed diagnostics retain their original scope.
+
+### Closure-only neighboring and main-speed validation (2026-12-15)
+
+The exact closure-only controller, SHA256
+`458dd9843f4e0fbc0c61f36b35b66ff1382083ad588dc89842daa146527ad235`,
+passes all 646 checks in the seven remaining native neighboring files, with
+no failures or skips. Together with the earlier 2,806 primary and shared
+checks, this covers 3,452 native checks across separate invocations. It is
+not a new single nine-file run. All 14 neighboring report files, including
+the outer log, match independently collected remote sizes and hashes. The
+tested inputs match the candidate and local common inputs; source restoration
+is exact. The full shared Chromium and seven-mutation paired results are
+recorded below. No mutation or receiving closure follows from the native
+neighbors alone.
+
+The quiet main-speed bracket uses merge-base
+`e0825097fabd4752e73d9c78ce5bf6555cf0a604`, then the exact candidate, then
+unchanged main on the same host. Both sides use the same benchmark harness
+and explicit root Vite 8.4.2, Node 24.22.1 and esbuild 0.28.2. Each measurement
+runs 64 cases at 1,000 and 10,000 rows, with 20 warmup writes, 100 iterations
+and three repetitions. Both regression gates pass. The candidate's write
+geometric-mean ratios are 0.816 and 0.766 against the two main controls; cold
+ratios are 0.945 and 0.901.
+
+One cold case flags only against the second main control: `open issues +
+documents`, 1,000 rows, manual source indexes and synced writes, is 17.891 ms
+against 10.024 ms. The first main control is 16.317 ms. The complete samples
+are retained; no GC or JIT cause is established. The scaling campaign retains
+the optimistic right-delete join cliff in the candidate and both controls.
+The candidate has one flagged case out of 35; each main control has four.
+These results do not close the scaling class or erase older cold diagnostics.
+
+All 54 speed files, including the outer log, match independent remote hashes
+and sizes. The tested controller matches the native candidate, the original
+controller and main's benchmark harness are restored, and both remote Git
+diffs are empty. Reports are retained under
+`.tmp/pr2582-closure-main-speed/`, including all three `speed-*.json` files,
+`before.md`, `control.md`, the three scaling reports and input manifests.
+The proposal was unapplied when this measurement finished; its later local
+application is recorded below. The eager-app Brotli increase and all open
+review, mutation and receiving limits remain in effect.
+
+### Closure-only Chromium receiving validation (2026-12-15)
+
+The same exact closure-only controller passes all 1,295 shared Chromium checks,
+with no failures or skips. All 43,202 output files, including the final outer
+log, match independently collected remote hashes and sizes. Each of the
+14,395 deliveries has identical built, served and executed artifact hashes.
+All 124 build inputs match the candidate or unchanged local sources, and the
+final input comparison reports no changed inputs. Every trace is inspected;
+there are no recorded runtime or cleanup diagnostics. The source is restored
+exactly, and remote tracked and staged diffs are empty.
+
+Every required cell reaches at least five constructions separately in both
+fixed and random campaigns: 120 covered-demand and retry cells, 48 recovery
+reentry cells, 72 failed-churn cells and six held-report cells. The shared
+judgment and production inputs match the native candidate. This establishes
+the bounded real-Chromium receiving result for this proposal; it does not
+extend the grammar's stated paths or establish whole-function closure.
+
+### Closure-only paired mutation validation (2026-12-15)
+
+The paired semantic mutation report is complete. The original controller run
+`0268056fb0b5` and closure-only run `57f9dbf99710` each pass all 2,806 baseline
+checks, with no skips, type diagnostics, exclusions or nondeterministic results.
+Both phases use the complete primary and shared owners, seed 20261215 and two
+contexts, with no test-name filter. Each rejects the same six selected
+mutations at the same named laws and reproducible witnesses. F11 survives as
+`not-observed` in both phases; its production guard stays.
+
+| Selected mutation | Result in both phases |
+| --- | --- |
+| Keep failed acquisition state after successful replay | Rejected by covered-demand checks |
+| Establish coverage after failed replay | Rejected by failed-key retry checks |
+| Clear a request error during pending replay | Rejected by same-reference failed-retry checks |
+| Decide a synchronous result after reentrant abort (F11) | Survives as `not-observed` |
+| Omit a successful synchronous retry outcome | Rejected by lazy-demand checks |
+| Announce recovery before establishing demand coverage | Rejected by recovery reentry checks |
+| Leave a failed churn replacement unfinished after replay | Rejected by failed-churn replay checks |
+
+All 31 files, including both complete reports and the final outer log, match
+independently collected remote hashes and sizes. The tested inputs differ only
+in the controller proposal; final restoration matches the original controller,
+and both remote Git diffs are empty. Both CLI exits are zero despite the F11
+gap. The six rejections use fixed reproducible routes; this report does not
+establish fresh random-route mutation sensitivity. Only these seven semantic
+mutations are judged; the other 568 remain unjudged. Wider receiving,
+full-function and review limits remain open.
+
+### Applied closure-only controller (2026-12-15)
+
+After the required contract reading, the exact tested controller
+`458dd9843f4e0fbc0c61f36b35b66ff1382083ad588dc89842daa146527ad235`
+is applied locally. The change removes one forwarding closure and calls
+`releaseSegments(subscription, retired)` directly at its two existing call
+sites. Both arguments keep the same bindings. The empty-demand branch and
+the `finally` block retain their release order and grouping; no guard,
+branch, callback, law or comparison changes.
+
+The applied file and all common inputs match the completed native,
+minified, Chromium, paired-mutation and main-speed evidence. All 124 sealed
+Chromium inputs match the local files. The earlier controller and the full
+dirty patch remain backed up. No completed heavy validation is repeated for
+this exact application.
+
+The measured result remains DB -57 gzip / -12 Brotli bytes, eager app
+-2 / +69 and lazy app -1 / -1 in the all-Vite-8 context. Eager app raw bytes
+grow by 29. Both main-speed gates pass with the recorded cold diagnostic and
+right-delete cliff. These qualifications and the separate build contexts
+remain unchanged. N1C's public pending-obligation witness, F11, the seven
+anchors, wider receiving paths, historical RED evidence, the review loss
+audit and final-head review remain open. This local application is not a
+commit or a readiness result.
+
+### Recovery pending-window instrument draft (2026-12-15)
+
+The pending distinction now has a public witness under the architecture's
+atomic-window law. After a failed load and failed replay, successful recovery
+inserts a parent whose child load remains held. A second growth loads
+synchronously. An ordered window move must still wait for the first load.
+Six scratch Node probes compare current source with two explicit in-memory
+overlays: a second replay settlement after recovery callbacks, and the older
+settlement order. Current source keeps the move pending and fulfills with
+parents `[4,3]`; both overlays fulfill early with `[4,2]` while child3 remains
+held. Both truncate and reload distinguish the outcomes. Every physical input
+stays unchanged. These are exploratory probes, not registered mutation kills.
+
+The new primary `source-health.recovery-pending-window` property adds this
+bounded public-window projection before each complete broad lazy history.
+Native and Chromium receivers share its input-only window judgment and
+compiled-query recorder. Its 48 construction cells cross truncate/reload,
+immediate/deferred startup, four Collection construction paths and held,
+settled or retired continuations. Numeric key choices exercise ascending and
+descending order. Window fixtures retain window helpers when adding caller
+utils; health-only fixtures still test complete utils replacement. The retired
+neighbor settles any new contraction replacement before its window move.
+Retiring one load does not remove another required load's obligation.
+
+The first selected instrument run exposed those two setup mistakes; its full
+failures remain preserved. With the setups corrected, 16 selected native
+checks pass, including the bound early-fulfillment calibration. Full generated
+campaigns, all construction minima, minified and Chromium results, omission
+controls and registered hostile-mutation sensitivity are pending. Production
+and the mangle cache are unchanged. Existing runtime and size/speed evidence
+still measures their recorded production candidate; it does not validate this
+new test draft or close the pending-window class.
+
+The primary selection separately passes three fixed histories and their three
+determinism checks. Its calibration initially named a checkpoint where the
+assertion wrapper reports the property law ID; that binding is corrected and
+the calibration passes in a separate run. These seven results are not a new
+single complete campaign. Generated native/minified and real Chromium runs
+with an isolated post-callback pending-clobber mutation are in progress.
+This public-window projection postdates the earlier replay repair. Its new
+probe and mutation results must not be described as an original pre-edit
+public-window RED gate for that repair.
+
+### Recovery pending-window native validation (2026-12-15)
+
+The complete selected native invocation passes 492 checks: 246 in the primary
+owner and 246 in the shared receiving property. The minified configuration
+selects only the shared receiver, which passes 246 checks. The 2,806 older
+native checks and 1,295 older minified checks are unselected; these results
+are not new unfiltered baselines. Each property reaches all 48 construction
+cells at least five times in each fixed and random campaign, separately in
+each selected runtime.
+
+An isolated source mutation settles replay demand again after recovery
+callbacks. It makes 114 shared receiving units and 113 primary units reject
+early fulfillment at the public pending-window checkpoint. The two bound
+calibrations separately reject their now-failing clean-run premise; they are
+not counted as additional mutation kills. All 229 failure bodies and their
+full log causes are retained and classified. No timeout, setup failure or
+unrelated runtime failure supplies the mutation result.
+
+All 22 files, including the final outer log, match independently collected
+remote sizes and hashes. All 12 recorded inputs match local files, the
+mutation changes only the subscriber, and exact restoration leaves both
+remote Git diffs empty. Chromium validation, missing-state and grammar-builder
+controls, and final applicable changed-owner validation remain pending.
+This evidence postdates the earlier production repair and does not establish
+its original public-window RED gate or close N1C.
+
+### Recovery pending-window Chromium current phase (2026-12-15)
+
+The selected real Chromium invocation passes all 246 pending-window checks;
+the 1,295 older receiving checks are unselected. It runs the shared receiving
+property and comparison used by native validation. All 48 construction cells
+reach at least five histories separately in the fixed and random campaigns.
+The root Vitest entry runs `vitest.source-health-browser.config.ts` with
+`--testNamePattern=source-health.recovery-pending.chromium` and one worker.
+
+All 29,162 phase files match independently collected sizes and hashes.
+All 9,717 histories have identical artifact, served and executed hashes, and
+all 132 actual build inputs remain unchanged and match the local files.
+The built artifact hash is
+`01e59b2d1a6b39fe138bf15edf2070b8234fdad991f23bf63734ed9de54c4985`.
+Every report failure body and nested runtime/cleanup diagnostic was inspected;
+none reports a failure. The runtime is Node 24.22.1 with Chromium 159.0.8154.6.
+
+The snapshot's separate bookkeeping list includes an older primary-owner
+calibration binding. That primary file is not a browser build input; every
+actual loaded input matches. This receipt covers the current phase and an
+outer-log snapshot. The hostile clobber phase and final job restoration remain
+pending. Missing-state and builder controls, final changed-owner validation,
+the original pre-edit public-window RED gate and N1C closure remain open.
+
+The shared receiver's actual arbitrary and 48 construction builders also pass
+2,880 preservation/admission checks and 2,880 successive-builder checks over
+20 sampled bases. Each builder preserves the complete base and prior
+preparations, adds its required cell exactly once, returns fresh containers,
+and produces a history the original arbitrary admits. Twelve nearby invalid
+base or preparation inputs are rejected. The extraction uses the current
+source AST; it supplies no replacement builder or model. These controls do
+not establish primary-owner builder preservation or same-driver missing-state
+rejection, which remain open.
+
+The primary pending-window builders now separately pass 8,640
+preservation/admission checks and 8,640 successive-builder checks over 20
+sampled bases, each with its original suffix, an empty suffix and a ten-step
+maximum suffix. Every builder retains the complete broad lazy base and pending
+history by identity, preserves earlier preparations and adds its required
+cell exactly once. All constructed inputs remain in the original arbitrary.
+Seven invalid inputs are rejected, including an eleven-step tail, an unknown
+action and an unknown deferred-start option. These checks use the actual
+primary and imported shared AST definitions. Same-driver missing-state
+rejection remains a separate runtime obligation.
+
+### Bounded release-callback nesting diagnostic (2026-12-15)
+
+The N5B proposal concerns reset-to-false versus save/restore for two flags in
+the ordered-loader oracle driver. Its raw finding calls current behavior
+benign and describes a latent risk from future callback or post-run changes.
+A disposable diagnostic preserved the original guard, history legality and
+reference comparisons. It selected 529 on-demand asynchronous histories from
+4,096 samples of the existing arbitrary and added the existing blocked-release
+construction's 16 bounded cases. No production code changed.
+
+Both reset variants pass all 545 histories. Their complete histories,
+observations and diagnostic traces match. Each records 1,245 callback entries
+and 1,182 guarded graph passes. Every guarded entry sees both flags false,
+and the maximum callback depth is one. All 19 result files and the final
+outer log match collected hashes; all nine recorded inputs match local and
+restored files, and both remote diffs are empty.
+
+This probe did not admit a nested callback. It therefore does not refute the
+latent hazard or close N5B. No flag refactor follows from this result. The raw
+finding and its future-change condition remain in the lossless review record.
+
+### Current-draft native phase and Chromium omission controls (2026-12-15)
+
+The unfiltered nine-file native invocation passes all 3,944 checks with no
+skips. It includes 1,757 primary source-health checks, 1,541 shared receiving
+checks and 646 neighboring checks. The new primary and shared pending-window
+properties each meet all 48 construction minima separately in fixed and random
+campaigns. The existing shared receiving minima also pass. All seven collected
+phase files match remote sizes and hashes, and all 1,018 recorded tracked
+inputs match local files before and after the native phase. This is phase
+evidence with an outer-log snapshot; minified, type and mangle results and the
+final job log remain pending.
+
+Real Chromium separately rejects all 48 missing-state controls. Each
+disposable builder removes its named required cell from a legal history; the
+original model, production driver and comparison still run. Every full cause
+names that exact constructed history and its absent state. The 1,493 other
+checks are unselected. No setup, timeout, unhandled-error or cleanup failure
+supplies these rejections. This is construction enforcement evidence, not a
+production mutation kill or a passing runtime baseline.
+
+All 22,307 omission-job files, including the final outer log, match collected
+sizes and hashes. The 7,429 browser histories match artifact, served and
+executed bytes. All 132 sealed build inputs match the intentionally changed
+shared owner and the other unchanged local inputs. The shared owner is the
+only changed test source; all 12 recorded original inputs are restored exactly,
+match local files, and leave both remote Git diffs empty. Native omission
+controls and complete final runtime validation remain pending. The original
+pre-edit public-window RED gap and N1C closure remain open.
+
+### Native pending-window omission controls (2026-12-15)
+
+The same-driver native controls reject all 96 omitted states: 48 in the
+primary owner and 48 in the shared receiver. Every full cause identifies the
+exact constructed history and its missing state. All other 3,202 checks are
+unselected. No setup, runtime, timeout, unhandled-error or cleanup failure
+supplies a rejection. These fixed-seed construction controls retain the
+original law, model and comparison; the primary also retains its complete
+broad lazy-history tail. They are not production mutation kills.
+
+All 15 files, including the final outer log, match collected sizes and hashes.
+Only the two disposable owner builders changed, and all 12 original inputs
+are restored exactly and match local files. Both remote Git diffs are empty.
+Together with the separately verified 48 Chromium controls, this establishes
+missing-state rejection for the three named primary/native/browser paths.
+Minified and complete final Chromium results, the original pre-edit
+public-window RED gap and N1C closure remain open.
+
+### Chromium pending-window mutation sensitivity (2026-12-15)
+
+The isolated post-callback replay-settlement mutation makes 114 Chromium law
+units reject early fulfillment at the public pending-window checkpoint:
+the operation fulfills while its required load is still held. One bound
+calibration separately fails its clean-run premise under the same operation
+settlement law; it is not another mutation kill. The mutant invocation has
+131 passes, 115 failures and 1,295 unselected checks. All JSON failure bodies
+and complete log causes are retained and classified.
+
+All 65,184 files, including the final outer log, match collected sizes and
+hashes. Current and mutant phases have 9,717 and 12,002 exact artifact, served
+and executed byte matches, respectively. Each phase seals 132 unchanged build
+inputs; only the subscriber input differs between variants. There are no
+runtime, unhandled-error or cleanup diagnostics. Every recorded original input
+is restored, and both remote Git diffs are empty. The older primary bookkeeping
+hash remains a recorded difference from local files; that file is not loaded
+by either browser bundle. Every actual loaded input matches its normal or
+mutant source. This completes the isolated job's restoration evidence, while
+the unfiltered final Chromium run remains pending. It does not establish the
+earlier repair's original pre-edit public-window RED gate or close N1C.
+
+### Native, minified and supplementary type validation (2026-12-15)
+
+The complete native and minified invocations pass 3,944 and 5,112 checks,
+respectively, with no skips. The minified configuration runs its eight selected
+files; the primary source-health owner is not among them. Required shared
+construction minima and the new primary pending-window minima pass separately
+in fixed and random campaigns. Mangle checks pass and retain 657 cached names.
+All 20 result files, including the final outer log, match collected hashes,
+and all 1,018 recorded tracked inputs match local and final files.
+
+The first supplementary core type command omitted `--rootDir .` and failed
+with eleven TS6059 diagnostics for cross-package imports outside the package
+root. That invocation and its full log remain preserved. The previously used
+command, `pnpm exec tsc --project packages/db/tsconfig.json --noEmit --rootDir .`,
+passes on exactly the same 1,018 inputs. All eleven files from that separate
+check, including its final outer log, match collected hashes. No source,
+configuration, input exclusion or type comparison changed. These combined
+results do not turn the first invocation into a passing run. Full Chromium,
+historical RED, broader receiving paths and final review remain open.
+
+### Pending-window seed-and-path replay validation (2026-12-15)
+
+The recorded primary and real Chromium clobber counterexamples reproduce
+through the property, seed, path and unit environment selectors on the
+canonical root Vitest entry. Each invocation selects one generated unit and
+fails at `recovery pending window`: the operation fulfills while the model
+still requires it to remain pending. Both replayed histories exactly equal
+their original shrunk counterexamples and need no further shrinking. This
+checks the environment replay interface; the emitted `oracle-replay` CLI
+executable was not invoked.
+
+Both use seed `20261215` and unit
+`random seed: truncate:windowed:standalone:held`. The primary property is
+`source-health.recovery-pending-window`, with path
+`0:0:0:0:0:0:0:0:0:0:0:0:0:0:0`. The receiving property is
+`source-health.recovery-pending.chromium`, with path `0:0:0:0:0`.
+The other 1,756 primary and 1,540 Chromium checks are unselected. These are
+isolated hostile-mutation failures, not passing runtime baselines.
+
+All 26 files, including the final outer log, match collected sizes and
+hashes. The disposable subscriber mutation is the only changed input, and
+all twelve recorded inputs are restored exactly and match local files. The
+single Chromium delivery matches artifact, served and executed bytes; all
+132 sealed build inputs match the mutant or unchanged local source as
+appropriate. No runtime or cleanup diagnostic supplies either rejection.
+Both remote Git diffs are empty. Full current-draft Chromium validation,
+the original pre-edit public-window RED gap and N1C closure remain open.

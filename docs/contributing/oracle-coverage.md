@@ -13192,6 +13192,161 @@ extend the primary generated histories and real Chromium receiving path on
 unchanged production before a repair. The receiving-observation changes above
 do not supply that evidence or close those histories.
 
+The recovery-event extension now declares 48 replay/startup/construction/action
+states in the primary owner and the shared native/Chromium receiver. It issues
+an unchanged parent update or fresh-key growth synchronously from the actual
+healthy announcement. The primary model predicts covered keys from successful
+current loads; the receiving comparison reuses its uncovered-key judgment and
+also checks the changed public parent value. Each construction preserves the
+complete sampled base and existing preparations. Fixed pre-edit native and
+Chromium histories reject the extra covered-key request at this cut. This is
+RED evidence, not a repair or a constructed-minimum GREEN result. A public
+history that distinguishes the reported loss of a new pending obligation
+remains open under this owner.
+
+The failed-churn extension adds atomic parent replacement, then successful
+truncate/reload replay followed by fresh-key growth, another replay or an
+unchanged parent update. Its 72 declared paths cross the existing receiving
+and construction paths. The primary lazy-only domain also admits growth key4;
+the eager source grammar is unchanged. Constructions preserve every sampled
+base and prior preparation. Pre-edit primary and real Chromium failures are
+preserved; repaired generated campaigns and mutation evidence remain pending.
+
+Acquisition observations distinguish an explicit unload from the adapter's
+cleanup callback. Cleanup retires the ended sync run's resources without
+per-demand unloads (Architecture, "Cleanup, restart, and detached waiters").
+Both recorders retain that actual callback in their chronological trace, so a
+reload does not leave historical acquisitions counted as current leases. The
+input-only expected union is unchanged. A bound calibration adds a superseded
+acquisition after cleanup and successful replay; that current-run leak must
+still fail. This is a recorder correction, not a new cleanup, retention or
+provider policy. N1C's public pending-obligation witness and overall replay
+closure remain open.
+
+### Replay candidate validation snapshot (2026-12-15)
+
+The completed full candidate baseline passes 2,338 native checks, 4,310
+distribution checks and 739 Chromium checks. All 11,837 Chromium deliveries
+match built, served and executed bytes, and all 124 build inputs remain
+unchanged. These results use the exact source/test/cache hashes in the
+[recovery and failed-churn record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#recovery-callback-and-failed-churn-replay-candidate-2026-12-15).
+They supersede the earlier pending full-baseline status, not the open limits.
+The separate cache-safety correction needs its own build validation.
+
+The selected semantic report rejects five of seven authored mutations.
+Treating failed replay as successful coverage and the synchronous abort guard
+remain gaps. The changed-line report rejects seven of ten mutations, leaving
+the replacement predicate, optional demand access and root-load settlement
+call unclosed; 568 other mutations are unjudged. N1C's public pending-obligation
+witness, broader receiving paths and final current-head review remain open.
+Passing candidate baselines do not close those obligations.
+
+The pending failed-replay retry extension adds truncate/reload histories to
+the existing primary retry grammar. A key that never loaded remains uncovered
+after replay fails; a parent update retries it while the authoritative
+publication barrier stays closed. The model distinguishes that key from a
+previously loaded acquisition whose replay failed. Six additive constructions
+cross ordinary, windowed and deferred startup without replacing their sampled
+bases. The selected primary checks and bound omission calibration pass 19
+checks. Selected run `84e7a850096c` rejects the mutation that treats failed
+replay as successful coverage, at the required retry comparison. Tested and
+restored hashes match. Complete campaigns, construction controls and the shared
+Chromium receiving witness remain pending. This is primary sensitivity evidence,
+not closure across receiving paths or the other selected mutation gaps.
+
+The receiving projection now records failed replay before a parent-update
+retry, then runs its original successful replay tail. The adjacent case leaves
+the original acquisition pending until replay aborts it. After the complete
+replay fails, the primary model and native/Chromium receivers require retry of
+that never-loaded key. Production still omits it: primary campaigns reject 12
+selected histories, while native and Chromium each reject all 24 receiving
+paths. Their determinism checks pass. Chromium records 72 matching byte
+deliveries with 124 unchanged build inputs. These are pre-repair RED results.
+
+The first random counterexample failed one replay load while a peer remained
+pending. The new comparison had omitted its completed-failure premise. The
+corrected premise follows the model's unit replay verdict, and the exact
+earlier history remains a passing fixed input to its existing comparisons.
+This correction adds no per-key retry timing promise during an open attempt.
+The raw earlier failure stays separate from the completed-failure product RED.
+No new production repair, repaired GREEN or construction-minimum claim follows.
+
+The earlier failed-initial-load receiving snapshot passes 249 Chromium checks.
+All 48 of its states meet five constructions in each fixed/random campaign.
+Its failed-coverage mutation rejects at all 24 fixed browser paths, with 24
+determinism checks passing. Only the controller source differs between the
+built baseline and mutant; all 4,125 baseline and 72 mutant deliveries match
+their executed bytes. That snapshot's native run has 365 passes and five
+failures, all retained for disposition under the corrected premise. Its gap
+report is provisional because one primary baseline unit fails. These results
+do not supply a current pending-acquisition GREEN or resolve those five traces.
+
+Run `2305dc6db524` removes the earlier fixed-history-only selection from the
+two existing owners. Its 739/1,401-check baselines pass, and the same three
+selected changed-line mutations now reject: M4 at generated covered demand,
+M241 at on-demand reload, and M245 at failed root-window replay settlement.
+All eight tested/restored hashes match. This diagnoses selection gaps on that
+earlier snapshot; it judges none of the other 568 mutations or the new defect.
+
+All five adjacent native failures now reproduce under the corrected
+completed-failure premise through two retained primary histories: contraction
+before failed reload and failed churn replay. Their individual audit entries
+remain open. The shared receiving grammar adds both replacement preparations
+and now declares 120 canonical cells. New native and Chromium fixed paths
+reject unchanged production before a further repair. Churn's contraction
+already owes the uncovered-key retry, so its later unchanged parent update
+must preserve that pending acquisition without duplication. The corrected
+earlier-cut comparison rejects all 24 Chromium churn paths; the existing
+parent-update comparison still judges the other retry prefixes.
+
+Actual-builder checks preserve the complete sampled base for 24 covered-owner,
+55 retry-owner and 120 receiving constructions. The receiving sampler favors
+short preparation lists without removing its full unique-list branch or
+lowering a run budget. Missing-state controls, complete repaired campaigns,
+construction minima and final mutation sensitivity remain pending. A disposable
+combined-candidate diagnosis passes 201 targeted native checks, while either
+half alone leaves 110 failures. Its completed full run has 2,648 passes and
+49 failures: 48 churn construction-reach failures still use the earlier
+zero-pending cut, and one cleanup/reload continuation fails a fresh-run row-order
+comparison. The older diagnostic also contains a health-announcement
+counterexample that remains unclassified. Both complete results and restored
+hashes are retained; no additional production repair is applied locally. The
+[replacement replay record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#failed-replay-after-contraction-or-churn--pre-repair-evidence-2026-12-15)
+separates the earlier observation-cut error, unchanged-production RED and
+targeted candidate results. No final receiving or whole-function closure follows.
+
+The churn reach recorder now credits the observed contraction request and
+retained pending acquisition at the corrected cut; missing-request and
+duplicate-update calibrations use that same shared comparison. Broader
+candidate validation remains pending. The adjacent cleanup row-order mismatch
+was an expected-value error: the fresh-start helper recorded provider insertion
+order instead of the existing Collection key order. Its corrected expected
+keys pass the paired candidate replay, while reversed actual order and a
+missing actual row still reject.
+
+The health-announcement counterexample is independently confirmed open under
+`source-health.lazy-demand-fixed`: the callback delivers the exact same ready
+health-tree object and facts that were visible before the report. Both the
+unchanged source and remote candidate reject it. The existing
+`source-health-oracle.test.ts` owner must extend generated reach and the real
+Chromium receiving path before a repair; source-problem presentation during
+reload must also be checked against Architecture laws 16/17. The
+[adjacent-observation record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#churn-reach-recording-and-adjacent-observations-2026-12-15)
+keeps that open defect separate from the two instrument corrections. No new
+callback-record mutation or ordering policy follows.
+
+The complete current remote validation now passes 2,898 native checks with
+that one retained health failure, 4,793 selected minified checks and 611
+covered-demand Chromium checks. The 120 covered-demand cells each meet five
+constructions per fixed/random campaign in all three runtimes; six calibrations
+pass. Chromium's 611 recovery/failed-churn sibling checks remain unselected.
+Architecture16 explicitly requires the new run's reports to show during held
+reload, so merely suppressing the unchanged announcement is insufficient.
+Primary model/reach and real Chromium RED for that report boundary remain open.
+The [complete validation record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#complete-churn-reach-validation-and-held-reload-health-limit-2026-12-15)
+states exact limits; missing-state controls and current mutation/size/speed
+closure are still pending. No local source repair follows from these results.
+
 ## Ordered release-pass participant classification (2026-12-15)
 
 The existing ordered-source request-authority owner also declares
@@ -13212,3 +13367,273 @@ seed/path replay. The [versioned record](oracle-reviews/2026-12-14-bulk-sync-siz
 retains exact commands, hashes, builder controls and failed instrument attempts.
 This is a component-recorder repair. It changes no production contract,
 provider or framework promise and supplies no full-source mutation closure.
+
+
+## Held-reload source reports: primary model correction (2026-12-15)
+
+The existing `source-health-oracle.test.ts` owner now applies Architecture16's
+report-time exception: a ready source's new-run report replaces its retired
+stopped error while reload readiness remains held. Its direct source read at
+report return and callback-time source facts supplement the existing query
+health, row, identity and announcement comparisons. Report admission and
+healthy-before-report policies are unchanged.
+
+The additive `source-health.held-reload-reports` grammar preserves complete
+sampled structural histories and adds healthy/retrying/stopped preparations,
+with three declared construction states. The primary native RED has 11 intended
+report-return failures, six passing healthy/retrying fixed histories and 15
+passing determinism checks; other tests are unselected. The existing structural
+fixed-history selection rejects the same defect in all six shapes and passes
+391 other checks. These failures precede health production repair.
+
+The normal five-history minima are configured but not yet established;
+missing-state controls, real Chromium receiving under this primary judgment,
+calibration, mutation sensitivity and full changed-owner validation remain
+open. The [primary model record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#primary-held-reload-report-model-and-native-red-2026-12-15)
+keeps those limits separate from earlier covered-demand receiving results.
+
+## Held-reload reports received in Chromium (2026-12-15)
+
+The primary source model remains in `source-health-oracle.test.ts`. Its accepted
+report transition, unchanged report admission, healthy-frame transition and
+problem projection now live in the existing
+`source-health-covered-demand-oracle.ts` companion. The primary and receiving
+paths use the same strict `checkSourceReportPresentation` judgment; the
+primary's existing full-tree comparison is retained. The browser receives
+commands from the shared grammar and records facts without importing a model.
+
+The receiving properties `source-health.held-source-reports.node` and
+`.chromium` cover direct source reads and a source below a live-query Collection.
+They vary healthy/retrying/stopped prior runs, all four dependent-query
+construction paths, repeated/distinct reports, healthy after a report,
+retired-run callbacks and ready/fail/cleanup endings. A failed-first-load
+neighbor checks existing report rejection and final same-run readiness directly
+before the ready-source history. No healthy-before-report or request-error
+priority policy is added. Callback-time and immediate-return cuts retain source
+and query rows, source-node identity and cause identity.
+
+On unchanged health production, native generated/fixed receiving has 22 intended
+report-return failures; real Chromium has 21 at the same first-report checkpoint.
+The healthy/retrying fixed histories and both checker calibrations pass in each
+runtime. Chromium's 532 deliveries exactly match built/served/executed bytes;
+all 124 inputs remain unchanged and no runtime or cleanup errors are recorded.
+A checked Chromium seed/path replay reproduces the same failure. Failing normal
+campaigns do not establish the six configured five-history minima. Actual-builder
+controls preserve 1,440 sampled constructions and reject eight invalid inputs;
+they are grammar evidence, not missing-state controls.
+
+The primary extension still rejects the defect, and its existing structural
+fixed histories return to 391 passes and six identical report-return failures,
+one per shape. Sharing the strict judgment exposed an instrument representation
+difference for unnumbered causes: the recorder now omits that optional model
+serial instead of supplying an own `undefined` property. Neither comparison nor
+product expectation was relaxed. The [receiving evidence record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#shared-primary-report-projection-and-real-chromium-red-2026-12-15)
+separates the initial failed apparatus attempts and final results. Health repair,
+missing-state controls, complete minima, hostile restoration, minified/full-owner
+validation and wider framework/provider receiving paths remain open.
+
+
+## Held reload report: first repaired receiving result (2026-12-15)
+
+The existing source-health primary and shared held-report receiver now reject
+the original masking behavior and pass the first repair: 33 selected primary
+checks, 73 native receiving checks and 73 Chromium receiving checks. Three
+primary and six receiving states each meet five constructions in each fixed
+and random campaign. Native/Chromium sibling selections remain untested by
+these focused commands. Two receiving comparison calibrations pass. This
+follows Architecture16/17; it introduces no report-before-ready,
+healthy-before-report or request-error-priority policy.
+
+The [versioned record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#new-run-report-presentation-first-repaired-validation-2026-12-15)
+keeps unchanged-production RED and exact receiving scope. Same-driver controls
+now reject all three omitted primary states, all six omitted native receiving
+states and all six omitted real Chromium receiving states. Restoring the
+original masking defect rejects 12 primary/original-history checks and 22
+native receiving checks at their intended report checkpoints.
+
+The complete primary owner passes 1,511 checks and the complete native shared
+receiver passes 1,295 checks on a disposable candidate combining this health
+repair with the remote pending-acquisition change. The broader nine-file native
+selection has seven failures outside those two passing owners. A separate
+runner calibration reproduces their empty-message matcher failure with a plain
+rejected Error whose recorded message is intact. Invoking the Vitest instance
+resolved by test imports passes all four diagnostic checks with unchanged
+inputs; the seven original failures still need that rerun. Dist first stopped at
+its freshness guard after control restoration advanced source mtimes. After a
+rebuild, it has 4,848 passes and 18 ordered-loader failures with the same
+empty-rejection matcher signature. Both complete reports and all failure causes
+are preserved; a broader rerun with the calibrated executable is running.
+These are not full native or minified GREEN results. The complete shared browser receiver,
+current size/speed and independent final review remain pending. The
+[validation follow-up](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#completed-held-report-controls-and-broader-validation-2026-12-15)
+retains those failures and the exact tested/restored snapshot qualifications.
+
+
+## Complete native and minified health validation (2026-12-15)
+
+The same nine native files now pass all 3,452 checks through the calibrated
+root Vitest executable. The complete minified selection passes all 4,866
+checks after the dist config adopts the existing native rule that inlines
+@tanstack/oracles into the tests' Vitest context. The preceding 18-check
+rejection calibration passes. No comparison or selected history changes.
+The [versioned record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#complete-native-and-minified-runner-validation-2026-12-15)
+keeps every failed setup and runner attempt distinct from the passing results.
+Full shared Chromium, current size/speed, remaining review evaluation and
+independent final-head review remain pending. Wider receiving and recorded
+mutation/anchor gaps remain open.
+
+## Complete held-health receiving validation (2026-12-15)
+
+The complete shared Chromium owner now passes all 1,295 checks, with no failures
+or skipped checks. Its tested source and test hashes match the successful
+3,452-check native and 4,866-check minified selections. All 14,362 browser
+deliveries match built, served and executed bytes, all 124 build inputs match
+the candidate, and no recorded trace has a runtime or cleanup error. All remote
+recorded inputs restore exactly. The extra controller candidate remains
+unapplied locally; these results qualify that tested combined candidate.
+
+Each runtime separately meets five constructed histories per fixed and random
+campaign for every shared cell: 120 covered-demand, 48 replay-recovery, 72
+failed-churn and six held-report cells. The primary native held-report property
+also meets this minimum in each of its three states. The minified lane does not
+select the primary source-health owner. The [complete validation record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#complete-shared-chromium-validation-and-artifact-audit-2026-12-15)
+keeps the passing results distinct from all failed runner and setup attempts.
+
+Fresh measurements now qualify that same tested candidate. DB grows by 1 gzip
+byte and 22 Brotli bytes against main's merge-base. The typical app's eager
+bundle grows by 24 gzip bytes and 80 Brotli bytes; its lazy bundle shrinks by
+3 gzip bytes and 25 Brotli bytes. The net-negative aim remains unmet. Both
+quiet speed gates against unchanged published-head controls pass. One scaling
+case flags in both controls and the candidate; the [measurement record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#measured-combined-health-and-replay-draft-2026-12-15)
+preserves that qualification and the comparison's published-head scope.
+The existing mutation, anchor, framework, historical RED and wider receiving
+limits remain open, as do the remaining review evaluation and final independent
+review. Passing bounded campaigns do not establish whole-function closure.
+
+The combined controller tested by those complete runs is now applied locally
+with its exact tested hash. The primary owner's receiving-limit prose now
+distinguishes the bounded Chromium source/query cuts from its six structural
+shapes. No executable law changed. Equivalent control-flow and release-call
+weight trials are running in disposable checkouts. The first candidate passes
+2,806 native and 4,866 minified checks, with all shared construction minima
+verified separately in each campaign and runtime. Size and further receiving
+results are pending. The existing measured growth and all open coverage limits
+remain in effect. The [application record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#applied-tested-controller-and-bounded-weight-trials-2026-12-15)
+also records the incomplete 37-item review accounting without closing its roots.
+
+The three completed weight proposals now each pass 2,806 native and 4,866
+minified checks with the recorded construction minima. Their complete reports,
+tested inputs and restoration are independently verified. They add no Chromium
+or mutation coverage and remain unapplied. Their typical eager app measurements
+still grow. The closure-only proposal now passes 2,806 native and 4,866 minified
+checks, mangle and types. Its DB and eager-app gzip measurements shrink, with
+69 bytes of eager-app Brotli growth. Its seven native
+neighboring files now pass 646 checks, making 3,452 native checks across
+separate invocations with the earlier primary and shared selection. Its quiet
+main-to-candidate bracket passes both gates, with one cold diagnostic against
+the second main control and the retained right-delete scaling cliff. The
+full shared Chromium run now passes all 1,295 checks. Every required cell meets
+five constructions in each fixed and random campaign, all 14,395 deliveries
+match built, served and executed bytes, and all 124 inputs match. The paired
+mutation report is complete: both original and closure-only phases pass 2,806
+baseline checks and reject the same six selected mutations at named laws.
+F11 survives as `not-observed` in both; its guard stays. Only seven semantic
+mutations are judged, and the other 568 remain unjudged. The [paired mutation record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#closure-only-paired-mutation-validation-2026-12-15)
+preserves each outcome and the complete report qualifications. The [Chromium record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#closure-only-chromium-receiving-validation-2026-12-15)
+preserves these bounded results and the open limits. The [neighboring and speed record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#closure-only-neighboring-and-main-speed-validation-2026-12-15)
+preserves the exact hashes, separate invocations and qualifications. The [weight and build-context record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#completed-weight-trials-and-build-executable-calibration-2026-12-15)
+preserves the bounds and the actual package-local Vite 7 versus root Vite 8
+measurement difference. The exact mixed-build calibration reproduces the
+older DB and all 16 scenario/load rows; restoring all-Vite-8 builds reproduces
+all 17 newer rows. This changes no law, comparison, exclusion or closure status.
+The exact closure-only controller is now applied locally after contract
+review. Its file and all common validation inputs, including all 124 sealed
+Chromium inputs, match the tested candidate. The [application record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#applied-closure-only-controller-2026-12-15)
+states the unchanged release checkpoints and all remaining limits. This adds
+no new coverage or closure claim.
+
+The source-health owner now has a draft `source-health.recovery-pending-window`
+projection, with shared native and Chromium receivers, for a required joined
+load started inside replay recovery and followed by synchronous growth and an
+ordered window move. Its [instrument record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#recovery-pending-window-instrument-draft-2026-12-15)
+states the adopted atomic-window law, exact scratch counterexamples, 48 proposed
+construction cells and current setup/validation limits. A selected native
+instrument run passes; complete campaigns, receiving evidence, omission
+controls and registered mutation sensitivity remain pending. No production
+repair or closure follows from this draft.
+
+The pending-window draft now passes 492 selected native checks across its
+primary and shared receiving properties, plus 246 selected minified receiving
+checks. Every property meets the 48-cell construction minimum separately in
+each fixed and random campaign. A post-callback pending-clobber mutation is
+rejected by 114 shared receiving units and 113 primary units at the public
+pending-window checkpoint. Two calibration clean-run premise failures are
+recorded separately. Exact inputs and source restoration are verified. The
+[native validation record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#recovery-pending-window-native-validation-2026-12-15)
+preserves the selection, failure and evidence bounds. Chromium, missing-state
+and builder controls, final changed-owner validation and N1C closure remain
+open. This new projection does not supply the earlier repair's original
+pre-edit public-window RED gate.
+
+The selected current Chromium pending-window phase now passes all 246 shared
+receiving checks, with 1,295 older checks unselected. Each of the 48 cells
+meets five constructions separately in fixed and random campaigns. All 9,717
+deliveries match built, served and executed bytes, and all 132 actual build
+inputs match unchanged local files. The [Chromium current-phase record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#recovery-pending-window-chromium-current-phase-2026-12-15)
+records the unloaded primary bookkeeping difference and the phase-only bounds.
+The hostile Chromium clobber phase, final restoration, missing-state and
+builder controls and final changed-owner validation remain pending. N1C and
+the original pre-edit public-window RED gap remain open.
+
+The shared pending-window builders pass 2,880 preservation/admission checks
+and 2,880 composed-builder checks; twelve nearby invalid inputs are rejected.
+The [current-phase record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#recovery-pending-window-chromium-current-phase-2026-12-15)
+keeps these source-only controls separate from runtime reach and primary-owner
+builder evidence. Same-driver missing-state controls remain open. A separate
+[N5B diagnostic](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#bounded-release-callback-nesting-diagnostic-2026-12-15)
+passes identical 545-history selections under both driver reset variants but
+reaches no nested callback. It supplies no refutation or closure of N5B.
+
+The primary pending-window builders separately pass 8,640
+preservation/admission checks and 8,640 successive-builder checks, including
+preservation of complete ten-step broad lazy suffixes. Seven invalid inputs
+are rejected. The [current-phase record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#recovery-pending-window-chromium-current-phase-2026-12-15)
+keeps primary and shared builder evidence distinct. Same-driver missing-state
+rejection and final changed-owner validation remain open.
+
+The unfiltered current-draft native phase now passes all 3,944 checks across
+nine files, with no skips and unchanged recorded inputs. Real Chromium rejects
+all 48 intentionally omitted construction states through the same runtime
+driver and comparison; every failure names its absent state. All 7,429
+omission-control deliveries match built, served and executed bytes. The
+[phase and omission record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#current-draft-native-phase-and-chromium-omission-controls-2026-12-15)
+preserves the input, restoration and selection bounds. Native omissions,
+minified/full Chromium validation, original pre-edit public-window RED evidence
+and N1C closure remain open.
+
+Native pending-window omission controls now reject all 48 primary and 48 shared
+missing states through their original drivers and comparisons. Each full
+failure cause names its exact absent state, and original inputs are restored.
+The [native omission record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#native-pending-window-omission-controls-2026-12-15)
+keeps these 96 controls distinct from the 48 real Chromium controls and from
+production mutation sensitivity. Complete minified/full Chromium validation,
+the original public-window RED gap and N1C closure remain open.
+
+The isolated Chromium clobber variant now has 114 intended public pending-law
+rejections and one separate calibration clean-premise failure. Exact bytes,
+unchanged bundle inputs, complete failure causes and source restoration are
+verified in the [mutation record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#chromium-pending-window-mutation-sensitivity-2026-12-15).
+Unfiltered native and minified runs pass 3,944 and 5,112 checks with no skips;
+mangle and the corrected supplementary core type command pass on unchanged
+inputs. The [runtime and type record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#native-minified-and-supplementary-type-validation-2026-12-15)
+retains the initial type-command failure and all selection bounds. Full
+Chromium, original pre-edit public-window RED evidence, broader receiving paths
+and N1C closure remain open.
+
+The primary and real Chromium pending-window counterexamples also reproduce
+through the seed/path/unit environment interface, each selecting one generated
+unit and retaining its exact original shrunk history. Both reject the isolated
+clobber mutation at the public pending checkpoint. The [replay record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#pending-window-seed-and-path-replay-validation-2026-12-15)
+preserves the selectors, bytes, source restoration and distinction from the
+uninvoked `oracle-replay` CLI executable. This adds replay evidence, not the
+earlier repair's original public-window RED gate or N1C closure.

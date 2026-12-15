@@ -8,12 +8,22 @@ import { dirname, extname, join, resolve } from 'node:path'
 import { chromium } from '@playwright/test'
 import { build } from 'esbuild'
 import { afterAll, beforeAll } from 'vitest'
-import { registerCoveredDemandReceiver } from './source-health-covered-demand-oracle.js'
+import {
+  registerCoveredDemandReceiver,
+  registerFailedChurnReceiver,
+  registerHeldSourceReportReceiver,
+  registerRecoveryPendingReceiver,
+  registerReplayRecoveryReceiver,
+} from './source-health-covered-demand-oracle.js'
 import {
   retainOracleCleanupObservation,
   withOracleCleanup,
 } from './oracle-cleanup.js'
-import type { CoveredDemandHistory } from './source-health-covered-demand-oracle.js'
+import type {
+  CoveredDemandHistory,
+  HeldSourceReportInput,
+  HeldSourceReportTrace,
+} from './source-health-covered-demand-oracle.js'
 import type { CoveredDemandTrace } from './source-health-covered-demand-driver.js'
 import type {} from '../e2e/source-health-covered-demand.js'
 
@@ -22,6 +32,9 @@ const hash = (data: string | Uint8Array) =>
   createHash(`sha256`).update(data).digest(`hex`)
 let receive:
   ((history: CoveredDemandHistory) => Promise<CoveredDemandTrace>) | undefined
+let receiveReport:
+  | ((history: HeldSourceReportInput) => Promise<HeldSourceReportTrace>)
+  | undefined
 let close: (() => Promise<void>) | undefined
 beforeAll(async () => {
   const evidence =
@@ -119,7 +132,9 @@ beforeAll(async () => {
     executable: chromium.executablePath(),
   })
   let serial = 0
-  receive = async (history) => {
+  const receiveInput = async (
+    history: CoveredDemandHistory | HeldSourceReportInput,
+  ) => {
     const folder = `history-${String(++serial).padStart(4, `0`)}`
     await mkdir(join(evidence, folder))
     await save(`${folder}/input.json`, history)
@@ -170,6 +185,18 @@ beforeAll(async () => {
       return result
     }, [() => context.close()])
   }
+  receive = async (history) => {
+    const trace = await receiveInput(history)
+    if (!(`covered` in trace))
+      throw new Error(`Covered-demand receiver returned another trace kind`)
+    return trace
+  }
+  receiveReport = async (history) => {
+    const trace = await receiveInput(history)
+    if (!(`cuts` in trace))
+      throw new Error(`Held-report receiver returned another trace kind`)
+    return trace
+  }
 }, 120_000)
 afterAll(async () => {
   await close?.()
@@ -185,5 +212,55 @@ registerCoveredDemandReceiver({
     if (!receive)
       throw new Error(`Covered-demand Chromium receiver did not start`)
     return receive(history)
+  },
+})
+
+registerRecoveryPendingReceiver({
+  id: `source-health.recovery-pending.chromium`,
+  owns: [
+    `src/query/live/subset-demand-controller.ts`,
+    `src/query/live/collection-subscriber.ts`,
+    `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow`,
+  ],
+  receive: (history) => {
+    if (!receive)
+      throw new Error(`Recovery-pending Chromium receiver did not start`)
+    return receive(history)
+  },
+})
+
+registerReplayRecoveryReceiver({
+  id: `source-health.replay-recovery.chromium`,
+  owns: [
+    `src/query/live/subset-demand-controller.ts`,
+    `src/query/live/collection-subscriber.ts`,
+  ],
+  receive: (history) => {
+    if (!receive)
+      throw new Error(`Replay-recovery Chromium receiver did not start`)
+    return receive(history)
+  },
+})
+
+registerFailedChurnReceiver({
+  id: `source-health.failed-churn.chromium`,
+  owns: [
+    `src/query/live/subset-demand-controller.ts`,
+    `src/query/live/collection-subscriber.ts`,
+  ],
+  receive: (history) => {
+    if (!receive)
+      throw new Error(`Failed-churn Chromium receiver did not start`)
+    return receive(history)
+  },
+})
+
+registerHeldSourceReportReceiver({
+  id: `source-health.held-source-reports.chromium`,
+  owns: [`src/collection/lifecycle.ts`, `src/collection/health-tree.ts`],
+  receive: (history) => {
+    if (!receiveReport)
+      throw new Error(`Held-report Chromium receiver did not start`)
+    return receiveReport(history)
   },
 })

@@ -107,7 +107,9 @@
  * `reloading`, until it completes: on a ready Collection when the new run's
  * first snapshot or truncate applies, and otherwise at the new run's
  * `markReady()`, which keeps the rows when no snapshot came (maintainer
- * decision). Completion clears the node of the retired run's problems; the
+ * decision). Before completion, a new-run report replaces the retired run's
+ * problem at once (ARCHITECTURE law 16); rows and status still stay.
+ * Completion clears the node of the retired run's problems; the
  * new run's `fail` instead shows the new error. A reload of a crashed
  * Collection rejects. `reload-ready-throws` reloads while a first-ready
  * callback throws, and the new run calls `markReady()` inside `sync()`: a
@@ -189,8 +191,13 @@
  * reload, with the complete result of the step's batch), whether the
  * Effect ended and how often it
  * reported a source error, the full projected health tree, whether the step
- * threw, and which ready callback errors were reported uncaught. Each problem in the tree projects with its listed failures:
- * their messages, their order, and, for a cause the driver reported, which
+ * threw, and which ready callback errors were reported uncaught.
+ * Each source Collection's own tree is compared too. Reports and healthy
+ * calls record that source's public facts synchronously at return and during
+ * each health callback, before any later readiness or microtask can hide a
+ * report that was masked at delivery.
+ * Each problem in the tree projects with its listed failures: their
+ * messages, their order, and, for a cause the driver reported, which
  * report it is (the same object, by the model's serial); a problem whose
  * `message`, `cause`, and `at` are not its newest failure's projects as a
  * mismatch. A legal `report` or `healthy` that changes the tree announces
@@ -291,7 +298,31 @@ import {
   selectInitialLoadProjection,
   trackInitialPreload,
 } from './source-health-initial-load-driver.js'
-import { checkCoveredDemandRequests } from './source-health-covered-demand-oracle.js'
+import {
+  checkCoveredDemandRequests,
+  checkDemandGrowthRequests,
+  checkFailedChurnTrace,
+  checkFailedDemandRequests,
+  checkRecoveryPendingTrace,
+  checkSourceReportPresentation,
+  recoveryPendingArbitrary,
+  recoveryPendingName,
+  recoveryPendingPaths,
+  reportSourceFailure,
+  reportSourceHealthy,
+  sourceAcceptsReport,
+  sourceReportProblems,
+} from './source-health-covered-demand-oracle.js'
+import { receiveCoveredDemand as receivePendingRecovery } from './source-health-covered-demand-driver.js'
+import type {
+  DemandAcquisitionEvent,
+  SourceReportProblem as ExpectedProblem,
+  FailedChurnTrace,
+  SourceReportFailure as Failure,
+  FailedChurnHistory as ReceivingChurnHistory,
+  RecoveryPendingHistory,
+  RecoveryPendingTrace,
+} from './source-health-covered-demand-oracle.js'
 import type { Verdict } from './oracle-property.js'
 import type {
   PooledView,
@@ -443,15 +474,16 @@ type ReloadNotice =
 type Gate = `loading` | `ready` | `error` | `crashed` | `cleaned-up`
 // `serial` names one reported failure. A new report is a new failure even
 // when it has the same message, so the node that shows it is a new node.
-type Failure = { message: string; serial: number }
 type Problem = null | Failure
 // `cause` is the message of what put the gate in `error` or `crashed`.
 // `reloading`: a reload's new sync run (or a query's restart) has not
-// committed yet, so everything visible is the previous run's.
+// completed yet. Rows and status stay; a new-run report can replace the
+// retired problem before completion (ARCHITECTURE law 16).
 type GateModel = { gate: Gate; cause: string | null; reloading: boolean }
 // The node shows `stopped` (from fail() after readiness) over `failures`
-// (from reportError()); a reload's new run can report while the previous
-// run's error still shows.
+// (from reportError()) within one sync run. ARCHITECTURE law 16 requires a
+// reload's new-run report to replace that retired error immediately, before
+// readiness. Retaining it until completion would hide the new run's problem.
 // `failures` is the failure reason's frame (maintainer decision): every
 // reportError() of the sync run since the slot was last clear, oldest first.
 // The node's `failureReason` is the newest of them, and its `errors` lists
@@ -1152,8 +1184,9 @@ function applySourceStep(
     }
     case `reload`:
     case `reload-cleanup-held`:
-      // Everything visible stays until the new run commits or fails. The
-      // retired run's open transaction is dropped.
+      // Rows, status and the old problem stay initially; a new-run report
+      // replaces the old problem before completion. The retired run's open
+      // transaction is dropped.
       if (!source.reloading) {
         source.reloading = true
         source.open = null
@@ -1214,36 +1247,25 @@ function applySourceStep(
       }
       break
     case `report`:
-      if (stopped || source.gate !== `ready`) outcome = `throws`
+      if (!sourceAcceptsReport(source)) outcome = `throws`
       else {
         const listed = chosenFailure(source.failures, step)
-        // A reload's new run that reports starts its own frame; the
-        // retired run's failures leave with that run.
-        if (source.reloading && !source.failureFromReload) source.failures = []
-        // A value the frame still lists is that same open failure: it keeps
-        // its place and its `at` (maintainer decision).
-        if (!listed || !source.failures.includes(listed))
-          source.failures.push({
-            message: `${label} problem`,
-            serial: ++counter.serial,
-          })
-        source.failureFromReload = source.reloading
+        // Shared with the native/Chromium report receiver. Admission remains
+        // here; the projection owns only an accepted report's frame.
+        reportSourceFailure(source, listed, () => ({
+          message: `${label} problem`,
+          serial: ++counter.serial,
+        }))
       }
       break
     case `healthy`:
-      if (stopped || source.gate !== `ready`) outcome = `throws`
-      else if (!(`cause` in step)) {
-        source.failures = []
-        source.failureFromReload = false
-      } else {
-        // Only the failure whose cause is the value leaves; a value the
-        // frame does not list changes nothing (maintainer decision).
-        const listed = chosenFailure(source.failures, step)
-        source.failures = source.failures.filter(
-          (failure) => failure !== listed,
+      if (!sourceAcceptsReport(source)) outcome = `throws`
+      else
+        reportSourceHealthy(
+          source,
+          !(`cause` in step),
+          chosenFailure(source.failures, step),
         )
-        if (source.failures.length === 0) source.failureFromReload = false
-      }
       break
     case `crash`:
       crashSource(source, `${label} crashed`)
@@ -1356,33 +1378,10 @@ function settleSelfReloads(shape: Shape, model: Model): void {
 // only) says which report. `errors` is the problem's frame, oldest first:
 // each failure's message and, when the driver reported its cause, that
 // report's serial (see `reportedSerials`). The problem shows the newest.
-type ExpectedFailure = { message: string; cause?: number }
-type ExpectedProblem = null | {
-  message: string
-  serial?: number
-  errors: Array<ExpectedFailure>
-}
 // A status cause (a failed first load or a crash) is one failure: its frame
 // is the sync run, and nothing adds to it.
 function statusCause(message: string): NonNullable<ExpectedProblem> {
   return { message, errors: [{ message }] }
-}
-// The newest failure of a frame shows, and the frame lists them all.
-function framed(
-  frame: ReadonlyArray<Failure>,
-  identity: boolean,
-): ExpectedProblem {
-  const newest = frame.at(-1)
-  return newest
-    ? {
-        message: newest.message,
-        ...(identity ? { serial: newest.serial } : {}),
-        errors: frame.map(({ message, serial }) => ({
-          message,
-          cause: serial,
-        })),
-      }
-    : null
 }
 type ExpectedNode = {
   alias: string
@@ -1405,11 +1404,12 @@ function sourceNode(
 ): ExpectedNode {
   // fail() after readiness is once per sync run, so its frame is one
   // failure.
+  const problems = sourceReportProblems(source, identity)
   const error =
     source.gate === `error` || source.gate === `crashed`
       ? statusCause(source.cause!)
-      : framed(source.stopped ? [source.stopped] : [], identity)
-  const failureReason = error ? null : framed(source.failures, identity)
+      : problems.error
+  const failureReason = error ? null : problems.failureReason
   return {
     alias,
     kind,
@@ -1659,13 +1659,19 @@ function project(node: HealthNode): ExpectedNode {
       )
     return {
       message: showsNewest ? message(info.message) : projectedCauseNotNewest,
-      errors: info.errors.map((failure) => ({
-        message: message(failure.message),
-        cause:
+      errors: info.errors.map((failure) => {
+        const cause =
           typeof failure.cause === `object` && failure.cause !== null
             ? reportedSerials.get(failure.cause)
-            : undefined,
-      })),
+            : undefined
+        // An unnumbered cause has no model serial. Omit that optional field
+        // rather than inventing an own undefined value; the shared judgment
+        // distinguishes those representations, unlike Vitest's toEqual.
+        return {
+          message: message(failure.message),
+          ...(cause === undefined ? {} : { cause }),
+        }
+      }),
     }
   }
   return {
@@ -1856,6 +1862,9 @@ const historyReachStates = [
   `fresh run commits after a cleanup during a reload`,
   `report adds a failure to an open frame`,
   `reload's new run reports over the retired run's frame`,
+  `held reload reports after a healthy run`,
+  `held reload reports after a retrying run`,
+  `held reload reports after a stopped run`,
   `failure frame clears with failures listed`,
   `report repeats a listed failure`,
   `healthy removes one failure of several`,
@@ -2109,6 +2118,25 @@ async function runHistory(
     for (const [index, step] of steps.entries()) {
       const label = `step ${index} ${JSON.stringify(step)} on ${shape}`
       const before = expectedTree(shape, model, true)
+      // The report itself must enter a ready, held reload. Classify the
+      // retired problem from the independent source model before the action;
+      // count reach only after the real adapter accepted that report while
+      // readiness remains held. A masked report still reaches the state and
+      // must fail the tree comparison below.
+      const reportSource =
+        `source` in step ? model.sources[step.source] : undefined
+      const heldReportPrior =
+        step.kind === `report` &&
+        reportSource?.gate === `ready` &&
+        reportSource.reloading &&
+        !reportSource.retired &&
+        !reportSource.failureFromReload
+          ? reportSource.stopped
+            ? `stopped`
+            : reportSource.failures.length
+              ? `retrying`
+              : `healthy`
+          : undefined
       // The run's state before the step decides what the adapter does, as a
       // real adapter decides from its own state.
       const pre =
@@ -2309,6 +2337,24 @@ async function runHistory(
       // failures, and a step that leaves it as it was announces nothing.
       const frameBefore =
         `source` in step ? [...model.sources[step.source].failures] : []
+      const reporting =
+        (step.kind === `report` || step.kind === `healthy`) &&
+        shapeSources[shape].includes(step.source)
+      const sourceBefore = reporting
+        ? sourceNode(`root`, model.sources[step.source], false)
+        : undefined
+      // Copy public facts during delivery, before any later microtask can
+      // complete a reload. This asserts callback-time visibility without
+      // making a promise about a callback record retained by application code.
+      const reportAnnouncements: Array<ExpectedNode> = []
+      const stopReportAnnouncements = reporting
+        ? sources[step.source].collection.on(`health:change`, () =>
+            reportAnnouncements.push(
+              project(sources[step.source].collection.health),
+            ),
+          )
+        : () => {}
+      let immediateSourceHealth: ExpectedNode | undefined
       const expected = applyModel(shape, model, step)
       // The write tag the model gave this step, if it wrote.
       const tag = model.serial
@@ -2530,6 +2576,7 @@ async function runHistory(
           } else if (step.kind === `healthy`) {
             if (`cause` in step) params.reportHealthy(causeOf(step))
             else params.reportHealthy()
+            immediateSourceHealth = project(params.collection.health)
           } else if (step.kind === `crash`) {
             params.collection._lifecycle.crash(
               new Error(`${step.source} crashed`),
@@ -2542,14 +2589,25 @@ async function runHistory(
                   : new Error(`${step.source} problem`),
               ),
             )
+            immediateSourceHealth = project(params.collection.health)
           }
         }
       } catch (error) {
         thrown = error
       }
+      stopReportAnnouncements()
       await flushPromises()
       globalThis.queueMicrotask = queueMicrotask
       stopReadyCallback()
+      if (
+        heldReportPrior &&
+        `source` in step &&
+        shapeSources[shape].includes(step.source) &&
+        thrown === undefined &&
+        sources[step.source].collection.status === `ready` &&
+        sources[step.source].collection.health.reloading
+      )
+        reach?.reach(`held reload reports after a ${heldReportPrior} run`)
 
       if (expected !== `ok`) {
         oracleAssertion(`runHistory:2384`, () =>
@@ -2565,6 +2623,27 @@ async function runHistory(
       } else {
         oracleAssertion(`runHistory:2386`, () =>
           expect(thrown, `${label}: legal step`).toBeUndefined(),
+        )
+      }
+      if (reporting && expected === `ok`) {
+        const current = sourceNode(`root`, model.sources[step.source], false)
+        oracleAssertion(`runHistory:immediate-source-report`, () => {
+          const verdict = checkSourceReportPresentation(
+            immediateSourceHealth,
+            current,
+            `${label}: source health when the report returns`,
+          )
+          expect(verdict, `${label}: shared report judgment`).toEqual({
+            kind: `pass`,
+          })
+          expect(immediateSourceHealth).toEqual(current)
+        })
+        const changed = JSON.stringify(sourceBefore) !== JSON.stringify(current)
+        oracleAssertion(`runHistory:source-report-announcement`, () =>
+          expect(
+            reportAnnouncements,
+            `${label}: source health during report delivery`,
+          ).toEqual(changed ? [current] : []),
         )
       }
       // A first-ready callback runs when the step makes the Collection ready
@@ -2593,6 +2672,12 @@ async function runHistory(
       for (const name of shapeSources[shape]) {
         const source = model.sources[name]
         const collection = sources[name].collection
+        oracleAssertion(`runHistory:source-health`, () =>
+          expect(
+            project(collection.health),
+            `${label}: ${name} direct health`,
+          ).toEqual(sourceNode(`root`, source, false)),
+        )
         oracleAssertion(`runHistory:2409`, () =>
           expect(tagsOf(collection.toArray), `${label}: ${name} rows`).toEqual(
             sortedTags(source.rows),
@@ -3259,7 +3344,7 @@ const namedHistories: Record<string, ReadonlyArray<Step>> = {
       on(`ready`, `A`),
       on(`ready`, `B`),
     ],
-  'a reload keeps everything visible until its new run commits': [
+  'a reload keeps rows and status while its new run reports': [
     on(`ready`, `A`),
     on(`ready`, `B`),
     on(`report`, `A`),
@@ -3654,6 +3739,20 @@ describe(`source failure and health oracle`, () => {
   // reach at the base run count; random steps follow each one.
   const reachPrefixes: ReadonlyArray<ReadonlyArray<Step>> = [
     innerReadyBatch,
+    // A held reload retains its old problem until a new run reports. The
+    // report then replaces it immediately, and repeated reports keep one
+    // failure per value. The existing retrying prefix below supplies the
+    // third prior-problem kind.
+    ...[false, true].map((stopped): ReadonlyArray<Step> => [
+      on(`ready`, `A`),
+      on(`ready`, `B`),
+      ...(stopped ? [on(`report`, `A`), on(`fail`, `A`)] : []),
+      on(`reload`, `A`),
+      on(`report`, `A`),
+      on(`report`, `A`),
+      naming(`report`, `A`, 0),
+      on(`mark-ready`, `A`),
+    ]),
     // A reload's snapshot inserts a row the Collection keeps. Before it, a
     // failure reason's frame grows and clears with failures listed, and the
     // reload's new run reports while the retired run's frame shows. The
@@ -3785,6 +3884,139 @@ describe(`source failure and health oracle`, () => {
     fc.record({ query: constructionArb, inner: constructionArb }),
   )
   type StructuralHistory = [[Shape, Array<Step>], boolean, Constructions]
+  // This adjunct retains the COMPLETE sampled structural history and every
+  // option. Each construction adds a separate held-reload fixture; it never
+  // truncates the old prefix or suffix to make room. The three prior problem
+  // kinds distinguish clearing too early, masking a report, and merging frames.
+  const heldReportPriors = [`healthy`, `retrying`, `stopped`] as const
+  type HeldReportPrior = (typeof heldReportPriors)[number]
+  type HeldReportHistory = {
+    base: StructuralHistory
+    preparations: Array<HeldReportPrior>
+    reports: Array<CauseChoice>
+    ending: `ready` | `fail` | `cleanup`
+  }
+  const heldReportState = (prior: HeldReportPrior) =>
+    `held reload reports after a ${prior} run` as const
+  const receiveHeldReports = async (
+    history: HeldReportHistory,
+    observe: (checkpoint: string, value: unknown) => void,
+  ) => {
+    const [[shape, steps], directSubscribers, construction] = history.base
+    const entered = new Set<string>()
+    const reach: HistoryReach = {
+      reach(state) {
+        if (!entered.has(state)) {
+          entered.add(state)
+          observe(`reach`, state)
+        }
+      },
+    }
+    for (const prior of history.preparations) {
+      const held: Array<Step> = [
+        on(`ready`, `A`),
+        on(`ready`, `B`),
+        ...(prior !== `healthy` ? [on(`report`, `A`), on(`report`, `A`)] : []),
+        ...(prior === `stopped` ? [on(`fail`, `A`)] : []),
+        on(`reload`, `A`),
+        on(`report`, `A`),
+        on(`report`, `A`),
+        naming(`report`, `A`, 0),
+        ...history.reports.map((cause) => naming(`report`, `A`, cause)),
+        // Healthy is exercised only AFTER a new-run report. This fixture
+        // makes no policy for a retained stopped error before any report.
+        naming(`healthy`, `A`, 0),
+        on(`healthy`, `A`),
+        on(`report`, `A`),
+        ...(history.ending === `cleanup`
+          ? [
+              { kind: `cleanup-hold`, source: `A` } as const,
+              { kind: `cleanup-settle`, source: `A` } as const,
+            ]
+          : [on(history.ending === `ready` ? `mark-ready` : `fail`, `A`)]),
+      ]
+      await withDeadline(
+        runHistory(shape, held, directSubscribers, reach, construction),
+      )
+    }
+    await withDeadline(
+      runHistory(
+        shape,
+        steps,
+        directSubscribers,
+        {
+          reach: (state) => observe(`reach`, `base:${state}`),
+        },
+        construction,
+      ),
+    )
+  }
+  oracleProperty<HeldReportHistory, Verdict>({
+    id: `source-health.held-reload-reports`,
+    law: {
+      statement: `A ready source retains its retired problem at reload start, then shows its new run's report immediately while readiness is held, with only that run's failure frame.`,
+      authority: `ARCHITECTURE normative laws 16 and 17, the glossary's sync-run failure frame, and the shared applySourceStep model above.`,
+      limits: `The six existing structural shapes, direct source health and dependent-query observations, four public query construction paths, distinct/repeated reports, healthy after a report, and completion/failure/cleanup. Controlled native adapter. The shared real Chromium receiver checks bounded direct-source and dependent-query report cuts, retired callbacks and failed-first-load admission; it does not receive all six structural shapes. Broader framework/provider timing remains open. No new healthy-before-report or first-load report admission policy.`,
+    },
+    owns: [`src/collection/health-tree.ts`, `src/collection/lifecycle.ts`],
+    histories: {
+      arbitrary: fc.record({
+        base: historyArbitrary,
+        preparations: fc.subarray([...heldReportPriors]),
+        reports: fc.array(fc.constantFrom<CauseChoice>(0, 1, 2, `unlisted`), {
+          maxLength: 5,
+        }),
+        ending: fc.constantFrom(
+          `ready` as const,
+          `fail` as const,
+          `cleanup` as const,
+        ),
+      }),
+      runs: 25,
+      fixedSeeds: [20261215],
+      states: heldReportPriors.map(heldReportState),
+      measured: [
+        ...historyReachStates.filter(
+          (state) =>
+            !heldReportPriors.some((prior) => heldReportState(prior) === state),
+        ),
+        ...Object.values(constructionReachStates),
+        ...[
+          ...historyReachStates,
+          ...Object.values(constructionReachStates),
+        ].map((state) => `base:${state}`),
+      ],
+      constructed: heldReportPriors.map((prior) => ({
+        name: prior,
+        enters: [heldReportState(prior)],
+        build: (base: HeldReportHistory): HeldReportHistory => ({
+          ...base,
+          preparations: [...new Set([...base.preparations, prior])],
+        }),
+      })),
+      fixed: heldReportPriors.flatMap((prior) =>
+        ([`ready`, `fail`, `cleanup`] as const).map((ending) => ({
+          name: `${prior} then ${ending}`,
+          history: {
+            base: [[`direct`, []], true, standaloneConstructions],
+            preparations: [prior],
+            reports: [0, 1, 0, `unlisted`],
+            ending,
+          } satisfies HeldReportHistory,
+        })),
+      ),
+    },
+    model: recordedAssertionJudgment,
+    driver: (history, observe) =>
+      recordAssertionJudgment(
+        `source-health.held-reload-reports`,
+        history,
+        observe,
+        () => receiveHeldReports(history, observe),
+      ),
+    check: forwardAssertionJudgment,
+    timeout: 120_000,
+  })
   oracleProperty<StructuralHistory, Verdict>({
     id: `source-health.history`,
     law: {
@@ -6081,11 +6313,22 @@ describe(`on-demand demand grammar`, () => {
 // `last` forms settle only the oldest or the newest one. `throw-next` makes
 // the next load the query requests throw synchronously, which is a
 // rejection (maintainer decision).
+type LazyKey = RowKey | 4
 type LazyStep =
-  | { kind: `parent` | `unparent` | `parent-update`; key: RowKey }
+  | { kind: `parent` | `unparent`; key: LazyKey }
+  | { kind: `parent-update`; key: LazyKey; tag?: number }
+  // One source transaction removes and adds a parent before demand is judged.
+  | { kind: `churn`; retire: LazyKey; key: LazyKey }
+  // Arm one ordinary parent action for the next healthy recovery event.
+  // The action is input; callback delivery is the measured production cut.
+  | {
+      kind: `on-recovery`
+      action: `parent` | `parent-update`
+      key: RowKey
+    }
   // The provider deletes the child of parent `key`, and no stream event
   // tells the Collection, which keeps its row.
-  | { kind: `remote-delete`; key: RowKey }
+  | { kind: `remote-delete`; key: LazyKey }
   | {
       kind:
         | `settle-ok`
@@ -6139,6 +6382,11 @@ function applyLazyStep(
   const { source } = model
   const failedFirstLoad = source.gate === `error`
   switch (step.kind) {
+    case `churn`:
+      changeDemand(model.demand, `unparent`, step.retire)
+      changeDemand(model.demand, `parent`, step.key)
+      parkDemandChange(model, `unparent`)
+      return
     case `parent`:
     case `unparent`: {
       // Adding a held key or removing one not held changes no demand. Every
@@ -6165,6 +6413,7 @@ function applyLazyStep(
     case `throw-next`:
     case `sync-next`:
     case `reload-in-load`:
+    case `on-recovery`:
       // A reload from inside the adapter's loadSubset call rejects and
       // changes nothing, as one from inside sync() does.
       return
@@ -6247,6 +6496,14 @@ const lazyRetryReachStates = [
   `parent update keeps coverage behind held source readiness`,
   `synchronous lazy retry during truncate replay`,
   `synchronous lazy retry during reload replay`,
+  `parent update retries uncovered demand after failed truncate replay`,
+  `parent update retries uncovered demand after failed reload replay`,
+  `parent update retries demand pending before failed truncate replay`,
+  `parent update retries demand pending before failed reload replay`,
+  `parent update retries a contraction replacement after truncate replay`,
+  `parent update retries a contraction replacement after reload replay`,
+  `parent update retains a pending churn retry after truncate replay`,
+  `parent update retains a pending churn retry after reload replay`,
 ] as const
 const synchronousClearState = `synchronous retry clears request error` as const
 const lazyRetryRequiredStates = [...lazyRetryReachStates, synchronousClearState]
@@ -6275,15 +6532,30 @@ const lazyCoveredReachStates = coveredDemandPreparations.map(
   (preparation): LazyCoveredReachState =>
     `parent update retains replay coverage:${preparation}`,
 )
+const recoveryActions = [`parent-update`, `parent`] as const
+type LazyRecoveryReachState =
+  `parent demand at replay recovery:${CoveredDemandPreparation}:${(typeof recoveryActions)[number]}`
+const lazyRecoveryReachStates = coveredDemandPreparations.flatMap(
+  (preparation) =>
+    recoveryActions.map(
+      (action): LazyRecoveryReachState =>
+        `parent demand at replay recovery:${preparation}:${action}`,
+    ),
+)
 type LazyRetryReachState = (typeof lazyRetryReachStates)[number]
 type LazyReachState =
-  (typeof lazyReachStates)[number] | LazyRetryReachState | LazyCoveredReachState
+  | (typeof lazyReachStates)[number]
+  | LazyRetryReachState
+  | LazyCoveredReachState
+  | LazyRecoveryReachState
 type LazyReach = { reach: (state: LazyReachState) => void }
 const isLazyAdditionalReach = (
   state: LazyReachState,
-): state is LazyRetryReachState | LazyCoveredReachState =>
+): state is
+  LazyRetryReachState | LazyCoveredReachState | LazyRecoveryReachState =>
   lazyRetryReachStates.includes(state as LazyRetryReachState) ||
-  lazyCoveredReachStates.includes(state as LazyCoveredReachState)
+  lazyCoveredReachStates.includes(state as LazyCoveredReachState) ||
+  lazyRecoveryReachStates.includes(state as LazyRecoveryReachState)
 
 // `asyncChildReady`: the child Collection's reload calls markReady() after
 // sync() returns, so its loads in flight settle before the replay exists.
@@ -6306,6 +6578,9 @@ const isLazyAdditionalReach = (
 // that row is both the child's rows and its diff baseline: nothing of the
 // reload stayed armed.
 type LazyEnding = { at: ReloadNotice; dependents: boolean }
+type LazyStepSnapshot = FailedChurnTrace[`covered`] & {
+  events: Array<DemandAcquisitionEvent>
+}
 async function runLazyHistory(
   steps: ReadonlyArray<LazyStep>,
   {
@@ -6320,7 +6595,9 @@ async function runLazyHistory(
     ending,
     recordRetryRequests,
     construction = `standalone`,
+    observeStep,
   }: {
+    observeStep?: (index: number, snapshot: LazyStepSnapshot) => void
     construction?: Construction
     recordRetryRequests?: (
       requests: ReadonlyArray<ReadonlySet<number>>,
@@ -6365,6 +6642,8 @@ async function runLazyHistory(
   // commits nothing.
   const loadKeys = new Map<number, Set<number>>()
   const loadRuns = new Map<number, number>()
+  const acquisitionEvents: Array<DemandAcquisitionEvent> = []
+  const acquisitionTokens = new WeakMap<AbortSignal, number>()
   let run = 0
   let serials = 0
   let throwNext = false
@@ -6430,6 +6709,7 @@ async function runLazyHistory(
         return {
           cleanup: () => {
             childRunCounts.ended++
+            acquisitionEvents.push({ kind: `cleanup`, token: null, keys: [] })
           },
           loadSubset: (options: LoadSubsetOptions) => {
             if (options.subscription)
@@ -6445,6 +6725,12 @@ async function runLazyHistory(
               return true
             const keys = requestedKeys(options)
             const serial = ++serials
+            if (options.signal) acquisitionTokens.set(options.signal, serial)
+            acquisitionEvents.push({
+              kind: `load`,
+              token: serial,
+              keys: [...keys].sort((a, b) => a - b),
+            })
             const thrown = throwNext
             throwNext = false
             const sync = !thrown && syncNext
@@ -6519,6 +6805,20 @@ async function runLazyHistory(
               writeServedRows()
             })
           },
+          unloadSubset: (options: LoadSubsetOptions) => {
+            if (
+              options.subscription !== querySubscription ||
+              boundary.owns(options)
+            )
+              return
+            acquisitionEvents.push({
+              kind: `unload`,
+              token: options.signal
+                ? (acquisitionTokens.get(options.signal) ?? null)
+                : null,
+              keys: [...requestedKeys(options)].sort((a, b) => a - b),
+            })
+          },
         }
       },
     },
@@ -6538,6 +6838,7 @@ async function runLazyHistory(
   // Requests made since the last report, tagged with whether a truncate or
   // a source reload in this step made them.
   let lastReplay: (typeof coveredDemandReplays)[number] | undefined
+  let pendingBeforeReplay = new Set<number>()
   const report = (replayMade = false) => {
     const reported = requests.splice(0)
     if (reported.some((request) => request.thrown)) reach?.reach(`load throws`)
@@ -6604,6 +6905,7 @@ async function runLazyHistory(
   let watcher: ReturnType<typeof watchDirectly> | undefined
   let watch: ReturnType<typeof watchRequestErrorAnnouncements> | undefined
   // An Effect over the same lazy join, with its delivered rows by key.
+  let stopRecovery = () => {}
   const effectRows = new Map<
     string | number,
     readonly [number, number | null]
@@ -6685,7 +6987,12 @@ async function runLazyHistory(
     childParams.write({ type: `insert`, value: { id: 99, parentId: 99 } })
     childParams.commit()
     await flushPromises()
-    const expectedFreshRows = [...(suppliedRowsByRun.get(run) ?? []), 99]
+    // Collection state promises key order without a compare option (the
+    // SortedMap oracle's opening contract). Provider delivery order can differ
+    // after reacquisition; sort only the independently recorded expected keys.
+    const expectedFreshRows = [...(suppliedRowsByRun.get(run) ?? []), 99].sort(
+      (left, right) => left - right,
+    )
     oracleAssertion(`runLazyHistory:5881`, () =>
       expect(
         children.toArray.map((row) => row.id),
@@ -6758,6 +7065,63 @@ async function runLazyHistory(
     let announcements = 0
     query.on(`health:change`, () => announcements++)
     watch = watchRequestErrorAnnouncements(query)
+    let recoveryAction: Extract<LazyStep, { kind: `on-recovery` }> | undefined
+    const recoveryCuts: Array<{
+      applicable: boolean
+      requests: Array<ReadonlySet<number>>
+      uncovered: Array<number>
+    }> = []
+    // Model settlement precedes release of the controlled adapter promise.
+    // At actual recovery delivery, its successful loads predict coverage
+    // without reading the controller. Reentry itself uses public sync writes.
+    stopRecovery = query.on(`health:change`, () => {
+      if (!recoveryAction || query.health.error !== null) return
+      const action = recoveryAction
+      recoveryAction = undefined
+      const before = [...model.demand.held]
+      const applicable =
+        model.gate === `ready` &&
+        !model.demand.replayActive &&
+        !model.demand.replayFailed &&
+        model.demand.pending.length === 0 &&
+        before.every((key) => {
+          const latest = latestLoadFor(model.demand, key)
+          return latest !== undefined && model.demand.succeeded.has(latest)
+        })
+      const uncovered =
+        action.action === `parent` && !before.includes(action.key)
+          ? [action.key]
+          : []
+      const since = requests.length
+      applyLazyStep(
+        model,
+        { kind: action.action, key: action.key },
+        holdChildReady,
+      )
+      parentParams.begin()
+      parentParams.write({
+        type: action.action === `parent` ? `insert` : `update`,
+        value: { id: action.key, parentId: action.key, tag: 1 },
+      })
+      parentParams.commit()
+      recoveryCuts.push({
+        applicable,
+        uncovered,
+        requests: requests.slice(since).map((request) => request.keys),
+      })
+      report()
+      if (applicable && lastReplay) {
+        const receiver =
+          window !== undefined
+            ? `windowed`
+            : deferredStart
+              ? `deferred`
+              : `ordinary`
+        reach?.reach(
+          `parent demand at replay recovery:${lastReplay}:${receiver}:${construction}:${action.action}`,
+        )
+      }
+    })
     for (const [index, step] of steps.entries()) {
       const label = `step ${index} ${JSON.stringify(step)}`
       watch.begin()
@@ -6789,8 +7153,13 @@ async function runLazyHistory(
       // newer pending load already supplies coverage and must not be requested
       // again. Conversely, updating any held parent presents the complete
       // unchanged demand set, so every currently failed held key needs retry.
-      // A replay-owned failure instead belongs to its authoritative replacement
-      // (law 9). Ordinary parent changes cannot reopen that publication gate.
+      // A replay-owned failure retains established acquisition coverage, but
+      // cannot establish coverage for a key that never loaded (law 10).
+      // After the whole replay attempt fails, retrying that uncovered key
+      // joins its barrier without independently reopening publication (law 9).
+      // A per-load failure with a pending replay peer has no new retry timing
+      // assertion here: that attempt still owns its verdict as one unit.
+      const failedReplayBefore = model.demand.replayFailed
       const retryFailedKeys =
         step.kind === `parent-update` &&
         model.demand.held.has(step.key) &&
@@ -6802,7 +7171,10 @@ async function runLazyHistory(
               return (
                 latest !== undefined &&
                 model.demand.failedLoads.has(latest) &&
-                !model.demand.replayLoads.has(latest)
+                (!model.demand.replayLoads.has(latest) ||
+                  (model.demand.replayFailed &&
+                    !model.demand.replayActive &&
+                    !model.demand.loaded.has(key)))
               )
             })
           : []
@@ -6810,16 +7182,34 @@ async function runLazyHistory(
         step.kind === `parent-update` &&
         model.demand.held.has(step.key) &&
         model.gate === `ready` &&
-        !model.demand.replayActive &&
-        !model.demand.replayFailed &&
         !adapterStopped(model.source)
-          ? [...model.demand.failed.keys()].filter((key) => {
+          ? [...model.demand.held].filter((key) => {
               const latest = latestLoadFor(model.demand, key)
               return (
                 model.demand.held.has(key) &&
+                latest !== undefined &&
+                !model.demand.replayLoads.has(latest) &&
                 model.demand.pending.some(
                   (load) => load.serial === latest && !load.parked,
                 )
+              )
+            })
+          : []
+      const contractionRetryKeys =
+        step.kind === `unparent` &&
+        model.demand.held.has(step.key) &&
+        model.gate === `ready` &&
+        model.source.gate !== `error` &&
+        !adapterStopped(model.source) &&
+        !model.demand.replayActive &&
+        model.demand.pending.length === 0
+          ? [...model.demand.held].filter((key) => {
+              const latest = latestLoadFor(model.demand, key)
+              return (
+                key !== step.key &&
+                latest !== undefined &&
+                model.demand.failedLoads.has(latest) &&
+                !model.demand.loaded.has(key)
               )
             })
           : []
@@ -6872,10 +7262,27 @@ async function runLazyHistory(
       const parentMembershipChanges =
         (step.kind === `parent` || step.kind === `unparent`) &&
         model.demand.held.has(step.key) !== (step.kind === `parent`)
+      if (truncates || step.kind === `reload`)
+        pendingBeforeReplay = new Set(
+          model.demand.pending.flatMap((load) =>
+            [...load.keys].filter((key) => !model.demand.loaded.has(key)),
+          ),
+        )
       applyLazyStep(model, step, holdChildReady)
       if (truncates) lastReplay = `truncate`
       else if (step.kind === `reload`) lastReplay = `reload`
-      if (step.kind === `parent` || step.kind === `unparent`) {
+      if (step.kind === `churn`) {
+        parentParams.begin()
+        parentParams.write({
+          type: `delete`,
+          value: { id: step.retire, parentId: step.retire },
+        })
+        parentParams.write({
+          type: `insert`,
+          value: { id: step.key, parentId: step.key },
+        })
+        parentParams.commit()
+      } else if (step.kind === `parent` || step.kind === `unparent`) {
         // The grammar's parent/unparent steps are idempotent. Repeating a
         // parent after its non-join update must not issue a conflicting insert.
         if (parentMembershipChanges) {
@@ -6891,7 +7298,11 @@ async function runLazyHistory(
           parentParams.begin()
           parentParams.write({
             type: `update`,
-            value: { id: step.key, parentId: step.key, tag: index + 1 },
+            value: {
+              id: step.key,
+              parentId: step.key,
+              tag: step.tag ?? index + 1,
+            },
           })
           parentParams.commit()
         }
@@ -6923,6 +7334,8 @@ async function runLazyHistory(
         syncNext = true
       } else if (step.kind === `reload-in-load`) {
         reloadInLoad = true
+      } else if (step.kind === `on-recovery`) {
+        recoveryAction = step
       } else if (step.kind === `reload`) {
         void children.reload().catch(() => undefined)
       } else if (step.kind === `remote-delete`) {
@@ -6949,6 +7362,17 @@ async function runLazyHistory(
       }
       await flushPromises()
       const stepRequests = [...requests]
+      if (contractionRetryKeys.length > 0)
+        oracleAssertion(`failed demand retries after contraction`, () =>
+          expect(
+            checkFailedDemandRequests(
+              stepRequests.map((request) => request.keys),
+              contractionRetryKeys,
+              `failed demand retries after contraction`,
+            ),
+            `${label}: contraction retries never-loaded demand`,
+          ).toEqual({ kind: `pass` }),
+        )
       if (coveredParentUpdate) {
         const requested = stepRequests.map((request) => request.keys)
         const recorded =
@@ -6966,6 +7390,22 @@ async function runLazyHistory(
         )
         if (covers) {
           reach?.reach(`same-reference demand retries failed coverage`)
+          if (failedReplayBefore && lastReplay)
+            reach?.reach(
+              lastReplay === `truncate`
+                ? `parent update retries uncovered demand after failed truncate replay`
+                : `parent update retries uncovered demand after failed reload replay`,
+            )
+          if (
+            failedReplayBefore &&
+            lastReplay &&
+            retryFailedKeys.some((key) => pendingBeforeReplay.has(key))
+          )
+            reach?.reach(
+              lastReplay === `truncate`
+                ? `parent update retries demand pending before failed truncate replay`
+                : `parent update retries demand pending before failed reload replay`,
+            )
           if (retryFailedKeys.length > 1)
             reach?.reach(`parent update retries several failed held keys`)
           if (
@@ -6987,11 +7427,9 @@ async function runLazyHistory(
         const recorded = recordRetryRequests?.(requested, `failed`) ?? requested
         oracleAssertion(`failed demand retries after parent update`, () =>
           expect(
-            retryFailedKeys.every((key) =>
-              recorded.some((keys) => keys.has(key)),
-            ),
+            checkFailedDemandRequests(recorded, retryFailedKeys),
             `${label}: retry requests for all failed held keys`,
-          ).toBe(true),
+          ).toEqual({ kind: `pass` }),
         )
       } else if (pendingRetryKeys.length > 0) {
         if (stepRequests.length === 0)
@@ -7027,6 +7465,28 @@ async function runLazyHistory(
           ).toEqual([]),
         )
       deriveDemandGate(model)
+      observeStep?.(index, {
+        status: query.status,
+        hasError: query.health.error !== null,
+        originalCause: [...causes.values()].some(
+          (cause) => cause === query.health.error?.cause,
+        ),
+        pending: loads.length,
+        rows: query.toArray
+          .map((row: { parent: Row; child?: Row }) => [
+            row.parent.id,
+            row.child?.id ?? null,
+            row.parent.tag ?? 0,
+          ])
+          .sort((a, b) => a[0]! - b[0]!),
+        requests: stepRequests.map((request) =>
+          [...request.keys].sort((a, b) => a - b),
+        ),
+        events: acquisitionEvents.map((event) => ({
+          ...event,
+          keys: [...event.keys],
+        })),
+      })
       // The child Collection holds exactly the model's rows: a row the
       // provider deleted stays, also after a reload that its new run
       // completed (maintainer decision: no reload sweep).
@@ -7186,12 +7646,34 @@ async function runLazyHistory(
           )
       }
     }
+    stopRecovery()
+    if (steps.some((step) => step.kind === `on-recovery`)) {
+      oracleAssertion(`replay recovery callback`, () =>
+        expect(recoveryCuts.length, `every armed recovery callback ran`).toBe(
+          steps.filter((step) => step.kind === `on-recovery`).length,
+        ),
+      )
+      for (const cut of recoveryCuts) {
+        oracleAssertion(`replay recovery premise`, () =>
+          expect(
+            cut.applicable,
+            `the recovery model establishes coverage`,
+          ).toBe(true),
+        )
+        oracleAssertion(`replay recovery demand`, () =>
+          expect(
+            checkDemandGrowthRequests(cut.requests, cut.uncovered),
+          ).toEqual({ kind: `pass` }),
+        )
+      }
+    }
     // The ending's cleanup and fresh start are outside the announcement
     // checks; restore the clock first.
     watch.stop()
     if (ending) await endWithCleanupDuringReload(ending)
   } finally {
     console.error = consoleError
+    stopRecovery()
     watch?.stop()
     watcher?.stop()
     await effect?.dispose()
@@ -7371,6 +7853,82 @@ describe(`lazy join demand grammar`, () => {
     options?: Omit<NonNullable<Parameters<typeof runLazyHistory>[1]>, `reach`>
   }
   const lazyFixedHistories: Array<LazyFixedHistory> = [
+    {
+      name: `fresh startup after failed replay retains every supplied row`,
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `parent`, key: 2 },
+        { kind: `settle-fail` },
+        { kind: `unparent`, key: 1 },
+        { kind: `reload` },
+        { kind: `settle-last-fail` },
+        { kind: `parent`, key: 1 },
+        { kind: `sync-next` },
+        { kind: `settle-ok` },
+      ],
+      options: { ending: { at: `loading-subset`, dependents: false } },
+    },
+    {
+      name: `a new run reports health after failed replay demand retires`,
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `fail` },
+        { kind: `truncate` },
+        { kind: `reload` },
+        { kind: `settle-fail` },
+        { kind: `parent`, key: 2 },
+        { kind: `child-ready` },
+        { kind: `unparent`, key: 2 },
+        { kind: `fail` },
+        { kind: `reload` },
+        { kind: `report` },
+      ],
+      options: { holdChildReady: true },
+    },
+    {
+      name: `a parent update retries never-loaded demand after contraction and failed reload`,
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `parent`, key: 2 },
+        { kind: `settle-fail` },
+        { kind: `unparent`, key: 1 },
+        { kind: `reload` },
+        { kind: `settle-last-fail` },
+        { kind: `parent-update`, key: 2 },
+      ],
+    },
+    {
+      name: `a parent update retries never-loaded demand left after failed churn replay`,
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `parent`, key: 2 },
+        { kind: `parent`, key: 3 },
+        { kind: `truncate` },
+        { kind: `settle-last-fail` },
+        { kind: `settle-last-fail` },
+        { kind: `settle-last-fail` },
+        { kind: `unparent`, key: 3 },
+        { kind: `settle-last-fail` },
+        { kind: `settle-first-ok` },
+        { kind: `unparent`, key: 1 },
+        { kind: `parent-update`, key: 2 },
+      ],
+    },
+    {
+      name: `a parent update during a partly settled replay keeps its pending verdict`,
+      // Retain the classifier counterexample through the shared model. A
+      // single failed replay load does not finish its still-pending attempt.
+      // This adds no per-key retry timing promise at that earlier cut.
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `reload-in-load` },
+        { kind: `parent`, key: 2 },
+        { kind: `remote-delete`, key: 2 },
+        { kind: `reload` },
+        { kind: `settle-last-fail` },
+        { kind: `parent-update`, key: 1 },
+      ],
+    },
     ...([2, 3] as const).map((key): LazyFixedHistory => ({
       name: `an unchanged parent update retries failed key ${key}`,
       steps: [
@@ -8759,6 +9317,364 @@ describe(`lazy join demand grammar`, () => {
     timeout: 120_000,
   })
 
+  // Recovery is a synchronous public callback cut. The same model that
+  // predicts settled coverage must already predict it when the callback
+  // changes a parent or adds a new key. Each construction adds its fixture
+  // before the COMPLETE prior lazy history, including every prior option.
+  type RecoveryPreparation =
+    `${CoveredDemandPreparation}:${(typeof recoveryActions)[number]}`
+  const recoveryPreparations = coveredDemandPreparations.flatMap(
+    (preparation) =>
+      recoveryActions.map(
+        (action): RecoveryPreparation => `${preparation}:${action}`,
+      ),
+  )
+  type RecoveryHistory = {
+    key: 2 | 3
+    failure: `reject` | `throw`
+    updateFailedParent: boolean
+    base: LazyHistory
+    preparations: Array<RecoveryPreparation>
+  }
+  const recoveryArbitrary: fc.Arbitrary<RecoveryHistory> = fc.record({
+    key: fc.constantFrom<2 | 3>(2, 3),
+    failure: fc.constantFrom(`reject` as const, `throw` as const),
+    updateFailedParent: fc.boolean(),
+    base: lazyArbitrary,
+    preparations: fc.oneof(
+      {
+        weight: 20,
+        arbitrary: fc.subarray(recoveryPreparations, { maxLength: 1 }),
+      },
+      { weight: 1, arbitrary: fc.subarray(recoveryPreparations) },
+    ),
+  })
+  const receiveRecovery = async (
+    history: RecoveryHistory,
+    observe: (checkpoint: string, value: unknown) => void,
+  ) => {
+    const [, options] = history.base
+    for (const preparation of history.preparations) {
+      const [replay, receiver, construction, action] = preparation.split(
+        `:`,
+      ) as [
+        (typeof coveredDemandReplays)[number],
+        (typeof coveredDemandReceivers)[number],
+        Construction,
+        (typeof recoveryActions)[number],
+      ]
+      const key =
+        action === `parent`
+          ? history.key === 2
+            ? 3
+            : 2
+          : history.updateFailedParent
+            ? history.key
+            : 1
+      await withDeadline(
+        runLazyHistory(
+          [
+            { kind: `child-ready` },
+            { kind: `settle-ok` },
+            ...(history.failure === `throw`
+              ? [{ kind: `throw-next` } as const]
+              : []),
+            { kind: `parent`, key: history.key },
+            ...(history.failure === `reject`
+              ? [{ kind: `settle-fail` } as const]
+              : []),
+            { kind: replay },
+            { kind: `child-ready` },
+            { kind: `settle-fail` },
+            { kind: `on-recovery`, action, key },
+            { kind: replay },
+            { kind: `child-ready` },
+            { kind: `settle-ok` },
+          ],
+          {
+            construction,
+            asyncChildReady: options.asyncChildReady,
+            holdChildReady: options.generatedHoldChildReady,
+            directSubscriber: options.directSubscriber,
+            withEffect: options.withEffect,
+            window: receiver === `windowed` ? 2 : undefined,
+            deferredStart:
+              receiver === `deferred`
+                ? (options.deferredStart ?? `plain`)
+                : undefined,
+            reach: { reach: (state) => observe(`reach`, state) },
+          },
+        ),
+      )
+    }
+    await run(history.base, {
+      reach: (state) => observe(`reach`, `base:${state}`),
+    })
+  }
+  oracleProperty<RecoveryHistory, Verdict>({
+    id: `source-health.replay-recovery-demand`,
+    law: {
+      statement: `A parent update or growth issued synchronously from successful replay's recovery event requests only uncovered lazy-demand keys.`,
+      authority: `ARCHITECTURE normative laws 9, 10, 16 and 17: replay success establishes its demand, growth loads only uncovered keys, and health:change exposes the current tree.`,
+      limits: `Numeric keys 1/2/3; failed load and failed replay followed by successful truncate/reload; one recovery callback update or growth; ordinary/windowed/deferred startup and four public construction paths. No private pending-state, provider or framework scheduling claim.`,
+    },
+    owns: [
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/live/collection-subscriber.ts`,
+    ],
+    histories: {
+      arbitrary: recoveryArbitrary,
+      runs: 25,
+      fixedSeeds: [20261215],
+      states: lazyRecoveryReachStates,
+      measured: [
+        ...lazyReachStates,
+        ...lazyRetryReachStates,
+        ...lazyCoveredReachStates,
+        ...[
+          ...lazyReachStates,
+          ...lazyRetryReachStates,
+          ...lazyCoveredReachStates,
+        ].map((state) => `base:${state}`),
+      ],
+      constructed: recoveryPreparations.map((preparation) => ({
+        name: preparation,
+        enters: [`parent demand at replay recovery:${preparation}`],
+        build: (base: RecoveryHistory): RecoveryHistory => ({
+          ...base,
+          preparations: recoveryPreparations.filter(
+            (candidate) =>
+              candidate === preparation ||
+              base.preparations.includes(candidate),
+          ),
+        }),
+      })),
+      fixed: recoveryPreparations.map((preparation) => ({
+        name: preparation,
+        history: {
+          key: 2,
+          failure: `reject`,
+          updateFailedParent: false,
+          base: lazyExample(null, []),
+          preparations: [preparation],
+        } satisfies RecoveryHistory,
+      })),
+    },
+    model: recordedAssertionJudgment,
+    driver: (history, observe) =>
+      recordAssertionJudgment(
+        `source-health.replay-recovery-demand`,
+        history,
+        observe,
+        () => receiveRecovery(history, observe),
+      ),
+    check: forwardAssertionJudgment,
+    timeout: 120_000,
+  })
+
+  // A failed atomic churn replacement is authoritative only after replay
+  // applies its complete union. The next growth/replay/update distinguishes
+  // completed replacement from coverage with a superseded acquisition left.
+  const churnActions = [`growth`, `replay`, `parent-update`] as const
+  type ChurnPreparation =
+    `${CoveredDemandPreparation}:${(typeof churnActions)[number]}`
+  const churnPreparations = coveredDemandPreparations.flatMap((preparation) =>
+    churnActions.map((action): ChurnPreparation => `${preparation}:${action}`),
+  )
+  type ChurnHistory = {
+    key: 2 | 3
+    failure: `reject` | `throw`
+    replayAttempts: 1 | 2
+    growthKey: 1 | 4
+    base: LazyHistory
+    preparations: Array<ChurnPreparation>
+  }
+  const receiveChurn = async (
+    history: ChurnHistory,
+    observe: (checkpoint: string, value: unknown) => void,
+  ) => {
+    const [, options] = history.base
+    for (const preparation of history.preparations) {
+      const [replay, receiver, construction, churnAction] = preparation.split(
+        `:`,
+      ) as [
+        (typeof coveredDemandReplays)[number],
+        (typeof coveredDemandReceivers)[number],
+        Construction,
+        ReceivingChurnHistory[`churnAction`],
+      ]
+      const peer = history.key === 2 ? 3 : 2
+      const steps: Array<LazyStep> = [
+        { kind: `child-ready` },
+        { kind: `settle-ok` },
+        { kind: `parent`, key: history.key },
+        { kind: `settle-ok` },
+        ...(history.failure === `throw`
+          ? [{ kind: `throw-next` } as const]
+          : []),
+      ]
+      const replacementAt = steps.length
+      steps.push(
+        { kind: `churn`, retire: 1, key: peer },
+        { kind: `settle-fail` },
+      )
+      const failedAt = steps.length - 1
+      for (let attempt = 1; attempt <= history.replayAttempts; attempt++)
+        steps.push(
+          { kind: replay },
+          { kind: `child-ready` },
+          {
+            kind:
+              attempt === history.replayAttempts ? `settle-ok` : `settle-fail`,
+          },
+        )
+      const coveredAt = steps.length - 1
+      steps.push(
+        churnAction === `growth`
+          ? { kind: `parent`, key: history.growthKey }
+          : churnAction === `parent-update`
+            ? { kind: `parent-update`, key: history.key, tag: 1 }
+            : { kind: replay },
+      )
+      if (churnAction === `replay`) steps.push({ kind: `child-ready` })
+      steps.push({ kind: `settle-ok` })
+      const cuts: Array<LazyStepSnapshot> = []
+      await withDeadline(
+        runLazyHistory(steps, {
+          construction,
+          asyncChildReady: options.asyncChildReady,
+          holdChildReady: options.generatedHoldChildReady,
+          directSubscriber: options.directSubscriber,
+          withEffect: options.withEffect,
+          window: receiver === `windowed` ? 2 : undefined,
+          deferredStart:
+            receiver === `deferred`
+              ? (options.deferredStart ?? `plain`)
+              : undefined,
+          observeStep: (index, snapshot) => {
+            cuts[index] = snapshot
+            observe(`churn step`, { preparation, index, snapshot })
+          },
+        }),
+      )
+      const failed = cuts[failedAt]!
+      const covered = cuts[coveredAt]!
+      const continued = cuts.at(-1)!
+      const trace: FailedChurnTrace = {
+        replacementRequests: cuts[replacementAt]!.requests,
+        failed,
+        covered,
+        continued,
+        continuationRequests: continued.events
+          .slice(covered.events.length)
+          .filter((event) => event.kind === `load`)
+          .map((event) => event.keys),
+        replayEvents: covered.events,
+      }
+      observe(`failed churn trace`, { preparation, trace })
+      if (
+        failed.hasError &&
+        failed.pending === 0 &&
+        !covered.hasError &&
+        covered.pending === 0 &&
+        covered.status === `ready`
+      )
+        observe(`reach`, `failed churn replay:${preparation}`)
+      oracleAssertion(`failed churn replay continuation`, () =>
+        expect(
+          checkFailedChurnTrace(
+            {
+              key: history.key,
+              failure: history.failure,
+              replayAttempts: history.replayAttempts,
+              growthKey: history.growthKey,
+              replay,
+              receiver,
+              construction,
+              churnAction,
+            },
+            trace,
+          ),
+        ).toEqual({ kind: `pass` }),
+      )
+    }
+    await run(history.base, {
+      reach: (state) => observe(`reach`, `base:${state}`),
+    })
+  }
+  oracleProperty<ChurnHistory, Verdict>({
+    id: `source-health.failed-churn-replay`,
+    law: {
+      statement: `Successful replay completes failed atomic churn coverage: only the current union acquisition remains and the next growth, replay or update requests no covered key again.`,
+      authority: `ARCHITECTURE law10, Source cancellation and applied settlement; laws9/16 give successful replay authority. The shared failed-churn checker derives its union and next rows from input keys.`,
+      limits: `Atomic {1,key}->{key,peer}, key/peer2/3; reject/throw, truncate/reload, one/two attempts; next growth1/4, replay or update; ordinary/windowed/deferred startup and four construction paths. Controlled adapter; no deletion from unload, provider or framework timing promise.`,
+    },
+    owns: [
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/live/collection-subscriber.ts`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        key: fc.constantFrom<2 | 3>(2, 3),
+        failure: fc.constantFrom(`reject` as const, `throw` as const),
+        replayAttempts: fc.constantFrom<1 | 2>(1, 2),
+        growthKey: fc.constantFrom<1 | 4>(1, 4),
+        base: lazyArbitrary,
+        preparations: fc.oneof(
+          {
+            weight: 20,
+            arbitrary: fc.subarray(churnPreparations, { maxLength: 1 }),
+          },
+          { weight: 1, arbitrary: fc.subarray(churnPreparations) },
+        ),
+      }),
+      runs: 25,
+      fixedSeeds: [20261215],
+      states: churnPreparations.map(
+        (preparation) => `failed churn replay:${preparation}`,
+      ),
+      measured: [
+        ...lazyReachStates,
+        ...lazyRetryReachStates,
+        ...lazyCoveredReachStates,
+        ...lazyRecoveryReachStates,
+      ].map((state) => `base:${state}`),
+      constructed: churnPreparations.map((preparation) => ({
+        name: preparation,
+        enters: [`failed churn replay:${preparation}`],
+        build: (base: ChurnHistory): ChurnHistory => ({
+          ...base,
+          preparations: churnPreparations.filter(
+            (candidate) =>
+              candidate === preparation ||
+              base.preparations.includes(candidate),
+          ),
+        }),
+      })),
+      fixed: churnPreparations.map((preparation) => ({
+        name: preparation,
+        history: {
+          key: 2,
+          failure: `reject`,
+          replayAttempts: 1,
+          growthKey: 4,
+          base: lazyExample(null, []),
+          preparations: [preparation],
+        } satisfies ChurnHistory,
+      })),
+    },
+    model: recordedAssertionJudgment,
+    driver: (history, observe) =>
+      recordAssertionJudgment(
+        `source-health.failed-churn-replay`,
+        history,
+        observe,
+        () => receiveChurn(history, observe),
+      ),
+    check: forwardAssertionJudgment,
+    timeout: 120_000,
+  })
+
   const retryScenarios = [
     `single`,
     `several`,
@@ -8770,6 +9686,14 @@ describe(`lazy join demand grammar`, () => {
     `parked`,
     `sync-truncate-replay`,
     `sync-reload-replay`,
+    `failed-truncate-replay`,
+    `failed-reload-replay`,
+    `pending-truncate-replay`,
+    `pending-reload-replay`,
+    `contraction-truncate-replay`,
+    `contraction-reload-replay`,
+    `churn-truncate-replay`,
+    `churn-reload-replay`,
   ] as const
   type RetryScenario = (typeof retryScenarios)[number]
   const retryReceivers = [`ordinary`, `windowed`, `deferred`] as const
@@ -8824,6 +9748,74 @@ describe(`lazy join demand grammar`, () => {
       { kind: `parent`, key },
       { kind: `settle-fail` },
     ]
+    if (
+      scenario === `contraction-truncate-replay` ||
+      scenario === `contraction-reload-replay`
+    )
+      return [
+        ...failed,
+        { kind: `unparent`, key: 1 },
+        {
+          kind:
+            scenario === `contraction-truncate-replay` ? `truncate` : `reload`,
+        },
+        { kind: `child-ready` },
+        { kind: `settle-last-fail` },
+        { kind: `parent-update`, key },
+        { kind: `settle-ok` },
+      ]
+    if (
+      scenario === `churn-truncate-replay` ||
+      scenario === `churn-reload-replay`
+    )
+      return [
+        ...start,
+        { kind: `parent`, key },
+        { kind: `parent`, key: peer },
+        { kind: scenario === `churn-truncate-replay` ? `truncate` : `reload` },
+        { kind: `child-ready` },
+        { kind: `settle-last-fail` },
+        { kind: `settle-last-fail` },
+        { kind: `settle-last-fail` },
+        { kind: `unparent`, key: peer },
+        { kind: `settle-last-fail` },
+        { kind: `settle-first-ok` },
+        { kind: `unparent`, key: 1 },
+        { kind: `parent-update`, key },
+        { kind: `settle-ok` },
+      ]
+    // This acquisition has not loaded when replay aborts it. Only after the
+    // complete replay attempt fails do we require retry of its uncovered key.
+    // A single replay load's failure with a pending peer is a different cut.
+    if (
+      scenario === `pending-truncate-replay` ||
+      scenario === `pending-reload-replay`
+    )
+      return [
+        ...start,
+        { kind: `parent`, key },
+        {
+          kind: scenario === `pending-truncate-replay` ? `truncate` : `reload`,
+        },
+        { kind: `child-ready` },
+        { kind: `settle-fail` },
+        { kind: `parent-update`, key: 1 },
+        { kind: `settle-ok` },
+      ]
+    // A failed replay cannot make the never-loaded key covered. An unchanged
+    // parent update retries that key while law 9 still owns publication.
+    if (
+      scenario === `failed-truncate-replay` ||
+      scenario === `failed-reload-replay`
+    )
+      return [
+        ...failed,
+        { kind: scenario === `failed-truncate-replay` ? `truncate` : `reload` },
+        { kind: `child-ready` },
+        { kind: `settle-fail` },
+        { kind: `parent-update`, key: 1 },
+        { kind: `settle-ok` },
+      ]
     if (
       scenario === `sync-truncate-replay` ||
       scenario === `sync-reload-replay`
@@ -8887,6 +9879,36 @@ describe(`lazy join demand grammar`, () => {
       return [`synchronous lazy retry during truncate replay`]
     if (scenario === `sync-reload-replay`)
       return [`synchronous lazy retry during reload replay`]
+    if (scenario === `failed-truncate-replay`)
+      return [
+        `parent update retries uncovered demand after failed truncate replay`,
+      ]
+    if (scenario === `failed-reload-replay`)
+      return [
+        `parent update retries uncovered demand after failed reload replay`,
+      ]
+    if (scenario === `pending-truncate-replay`)
+      return [
+        `parent update retries demand pending before failed truncate replay`,
+      ]
+    if (scenario === `pending-reload-replay`)
+      return [
+        `parent update retries demand pending before failed reload replay`,
+      ]
+    if (scenario === `contraction-truncate-replay`)
+      return [
+        `parent update retries a contraction replacement after truncate replay`,
+      ]
+    if (scenario === `contraction-reload-replay`)
+      return [
+        `parent update retries a contraction replacement after reload replay`,
+      ]
+    if (scenario === `churn-truncate-replay`)
+      return [
+        `parent update retains a pending churn retry after truncate replay`,
+      ]
+    if (scenario === `churn-reload-replay`)
+      return [`parent update retains a pending churn retry after reload replay`]
     const states: Array<LazyRetryReachState | typeof synchronousClearState> = [
       `same-reference demand retries failed coverage`,
     ]
@@ -8943,7 +9965,21 @@ describe(`lazy join demand grammar`, () => {
             receiver === `deferred`
               ? (options.deferredStart ?? `plain`)
               : undefined,
-          reach,
+          reach: {
+            reach(state) {
+              reach.reach(state)
+              // The preparation names the acquisition origin; actual adapter
+              // requests must cover the failed key before its state counts.
+              if (
+                (state === `same-reference demand retries failed coverage` &&
+                  scenario.startsWith(`contraction-`)) ||
+                (state === `parent update keeps an already pending retry` &&
+                  scenario.startsWith(`churn-`))
+              )
+                for (const enteredState of retryConstructionStates(preparation))
+                  reach.reach(enteredState)
+            },
+          },
           recordRetryRequests,
         }),
       )
@@ -9044,6 +10080,21 @@ describe(`lazy join demand grammar`, () => {
           ),
       },
       {
+        name: `a failed replay incorrectly covers a never-loaded key`,
+        history: { constructed: `failed-truncate-replay:ordinary` },
+        law: `source-health.same-reference-failed-retry`,
+        driver: (history, observe) =>
+          recordAssertionJudgment(
+            `source-health.same-reference-failed-retry`,
+            history,
+            observe,
+            () =>
+              receiveRetryHistory(history, observe, (requests, phase) =>
+                phase === `failed` ? [] : requests,
+              ),
+          ),
+      },
+      {
         name: `an already pending retry is duplicated`,
         history: { constructed: `pending:ordinary` },
         law: `source-health.same-reference-failed-retry`,
@@ -9058,6 +10109,159 @@ describe(`lazy join demand grammar`, () => {
                   ? [...requests, new Set([history.key])]
                   : requests,
               ),
+          ),
+      },
+    ],
+    timeout: 120_000,
+  })
+  // The demand model's pending-load distinction has a public continuation:
+  // an ordered move joins a required held load. This bounded projection uses
+  // the shared input-only window judgment and real compiled-query recorder;
+  // it adds no second source lifecycle machine. Every complete broad lazy
+  // history still runs after the added fixtures, with its original options.
+  type PendingPrimaryHistory = {
+    base: LazyHistory
+    pending: RecoveryPendingHistory
+    preparations: Array<(typeof recoveryPendingPaths)[number]>
+  }
+  const runPendingPrimary = async (
+    history: PendingPrimaryHistory,
+    observe: (checkpoint: string, value: unknown) => void,
+    corrupt?: (trace: RecoveryPendingTrace) => RecoveryPendingTrace,
+  ) => {
+    const reached = new Set<string>()
+    const diagnostics: Array<unknown> = []
+    for (const input of [
+      ...history.preparations.map((entry) => ({
+        ...history.pending,
+        ...entry,
+      })),
+      history.pending,
+    ]) {
+      const received = await receivePendingRecovery(input)
+      if (!received.recoveryPending)
+        throw new Error(`Primary recovery driver omitted window cuts`)
+      const trace =
+        corrupt?.(received.recoveryPending) ?? received.recoveryPending
+      observe(`recovery pending trace`, { history: input, trace })
+      const state = `recovery pending window:${recoveryPendingName(input)}`
+      if (
+        !reached.has(state) &&
+        trace.callbacks === 1 &&
+        trace.entry.status === `ready`
+      ) {
+        reached.add(state)
+        observe(`reach`, state)
+      }
+      oracleAssertion(`recovery pending window`, () =>
+        expect(checkRecoveryPendingTrace(input, trace)).toEqual({
+          kind: `pass`,
+        }),
+      )
+      if (received.cleanupErrors?.length || received.nativeErrors?.length)
+        diagnostics.push({
+          input,
+          cleanupErrors: received.cleanupErrors ?? [],
+          nativeErrors: received.nativeErrors ?? [],
+        })
+    }
+    await run(history.base, {
+      reach: (state) => observe(`reach`, `base:${state}`),
+    })
+    if (diagnostics.length)
+      throw new AggregateError(
+        diagnostics.map(
+          (cause) =>
+            new Error(`Primary recovery receiving apparatus failed`, { cause }),
+        ),
+      )
+  }
+  oracleProperty<PendingPrimaryHistory, Verdict>({
+    id: `source-health.recovery-pending-window`,
+    law: {
+      statement: `A required lazy load begun by replay recovery remains pending for a later ordered move, even after another growth; settlement or retirement removes that obligation.`,
+      authority: `ARCHITECTURE Atomic window publication and ordered joined dependencies; the shared source-health demand model ends a load only at settlement or abort.`,
+      limits: `Bounded filtered LEFT-join window projection over numeric keys1/2/3/4, limit1 growing to2, ascending/descending order, truncate/reload and four public construction paths with immediate/deferred startup. The complete broad lazy base remains separate and unchanged. No after-ready preload or provider/framework schedule claim.`,
+    },
+    owns: [
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/live/collection-subscriber.ts`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        base: lazyArbitrary,
+        pending: recoveryPendingArbitrary,
+        preparations: fc.subarray(recoveryPendingPaths),
+      }),
+      runs: 25,
+      fixedSeeds: [20261215],
+      states: recoveryPendingPaths.map(
+        (entry) => `recovery pending window:${recoveryPendingName(entry)}`,
+      ),
+      measured: [
+        ...lazyReachStates,
+        ...lazyRetryReachStates,
+        ...lazyCoveredReachStates,
+        ...lazyRecoveryReachStates,
+      ].map((state) => `base:${state}`),
+      constructed: recoveryPendingPaths.map((entry) => ({
+        name: recoveryPendingName(entry),
+        enters: [`recovery pending window:${recoveryPendingName(entry)}`],
+        build: (base: PendingPrimaryHistory): PendingPrimaryHistory => ({
+          ...base,
+          preparations: [
+            ...base.preparations,
+            ...(base.preparations.some(
+              (prior) =>
+                recoveryPendingName(prior) === recoveryPendingName(entry),
+            )
+              ? []
+              : [entry]),
+          ],
+        }),
+      })),
+      fixed: recoveryPendingPaths.map((entry) => ({
+        name: recoveryPendingName(entry),
+        history: {
+          base: lazyExample(null, []),
+          pending: {
+            ...entry,
+            key: 2,
+            failure: `reject`,
+            replayAttempts: 2,
+            updates: 1,
+            updateFailedParent: false,
+            recoveryAction: `parent`,
+          },
+          preparations: [],
+        } satisfies PendingPrimaryHistory,
+      })),
+    },
+    model: recordedAssertionJudgment,
+    driver: (history, observe) =>
+      recordAssertionJudgment(
+        `source-health.recovery-pending-window`,
+        history,
+        observe,
+        () => runPendingPrimary(history, observe),
+      ),
+    check: forwardAssertionJudgment,
+    calibrations: [
+      {
+        name: `held recovery demand fulfills the primary window early`,
+        history: { fixed: `truncate:windowed:standalone:held` },
+        law: `source-health.recovery-pending-window`,
+        driver: (history, observe) =>
+          recordAssertionJudgment(
+            `source-health.recovery-pending-window`,
+            history,
+            observe,
+            () =>
+              runPendingPrimary(history, observe, (trace) => ({
+                ...trace,
+                held: { ...trace.held, outcome: `fulfilled` },
+              })),
           ),
       },
     ],
