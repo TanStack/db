@@ -303,8 +303,8 @@ class BNode<K, V> {
   ): void {
     const cmp = tree._compare
     let iLow, iHigh
-    if (high === low) {
-      // A point range (as used by delete) needs only one search.
+    if (Object.is(high, low)) {
+      // Identical bounds, including NaN, need only one search.
       if (!includeHigh) return
       iHigh = (iLow = this.indexOf(low, -1, cmp)) + 1
       if (iLow < 0) return
@@ -458,9 +458,9 @@ class BNodeInternal<K, V> extends BNode<K, V> {
       children = this.children
     let iLow = this.indexOf(low, 0, cmp),
       i = iLow
-    // A point range (as used by delete) needs only one search.
+    // Identical bounds, including NaN, need only one search.
     const iHigh = Math.min(
-      high === low ? iLow : this.indexOf(high, 0, cmp),
+      Object.is(high, low) ? iLow : this.indexOf(high, 0, cmp),
       keys.length - 1,
     )
     for (; i <= iHigh; i++) {

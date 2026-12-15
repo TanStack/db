@@ -12924,3 +12924,20 @@ nonzero results calibrate the same comparison. This property defines no order
 between different arrays and supplies no first-difference comparison law.
 The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
 records the work rejection, reach controls and remaining open anchors.
+
+
+## BTree numeric total-order deletion (2026-12-15)
+
+Owner: [BTree/Map](../../packages/db/tests/btree-map-oracle.test.ts), with its
+[independent Map model](../../packages/db/tests/btree-map-oracle.ts).
+`btree-map.total-number-history` extends the existing supplied-comparator Map
+law to NaN, infinities and canonical zero. Caller-declared finite orders put
+NaN first, middle or last in either direction. Empty, leaf, multi-leaf and
+present-key constructions each preserve generated put/delete/read/clear tails.
+Point results, every ordered entry, size, endpoints and membership agree with
+the flat Map after every operation, including repeated absent deletion.
+Twenty-four declared cells each require five constructed histories per normal
+campaign; all have missing-state controls. Bounds and remaining mutation work
+are recorded in the [size-refactor evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#nan-point-deletion-and-final-source-measurements-2026-12-15).
+This owner does not establish arbitrary comparator validation, balance/space
+properties, all numeric universes or complete mutation closure.

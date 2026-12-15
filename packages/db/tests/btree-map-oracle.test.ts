@@ -1,7 +1,7 @@
 import { describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { BTree } from '../src/utils/btree.js'
-import { oracleProperty } from './oracle-config.js'
+import { differs, oracleProperty, pass } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -16,17 +16,30 @@ import {
   arbitraryAction,
   expectRange,
   expectRefinement,
+  modelTotalNumberHistory,
+  observeTotalNumberHistory,
+  resolveTotalNumberHistory,
   runMapHistory,
+  totalNumberHistory,
+  totalNumberReachState,
 } from './btree-map-oracle.js'
 import type { Verdict } from './oracle-config.js'
-import type { Action, Payload, ReferenceModel } from './btree-map-oracle.js'
+import type {
+  Action,
+  Payload,
+  ReferenceModel,
+  TotalNumberHistory,
+  TotalNumberObservation,
+} from './btree-map-oracle.js'
 
 /**
  * # When does the B+ tree behave like a sorted Map?
  *
  * The B+ tree can split, merge, collapse, and reuse private nodes. None of
- * those shapes are public. For numeric keys, the public contract is a Map with
- * one added rule: traversal and neighbor operations use numeric key order.
+ * those shapes are public. The public contract is a Map whose traversal uses
+ * the caller's consistent comparator. The finite-key properties below use
+ * numeric order; the total-number property declares its order explicitly to
+ * include NaN in ascending and descending histories.
  *
  * After each action, this oracle checks four laws:
  *
@@ -78,6 +91,131 @@ function runSplitComparator([size, rightKey]: [number, number]): void {
 }
 
 const btreeAuthority = `BTree public API numeric Map contract stated above`
+
+// Comparator equality, rather than JavaScript ===, decides point membership.
+// A declared caller order places NaN first, between finite keys, or last and
+// may reverse that order. Filtering the order by an independent Map predicts
+// every point return, complete scan, endpoint and size after every operation.
+// Empty/leaf/multi-leaf absence and present/repeated deletion need separate
+// constructions in all six order cells. The generated action tail survives
+// each construction and explores reuse, overwrites, infinities and signed zero.
+const totalNumberConstructions = ([`asc`, `desc`] as const).flatMap(
+  (direction) =>
+    ([`first`, `middle`, `last`] as const).flatMap((nanPosition) =>
+      ([`empty`, `leaf`, `multi-level`, `present`] as const).map((regime) => {
+        const name = totalNumberReachState({ direction, nanPosition }, regime)
+        return {
+          name,
+          enters: [name],
+          build: (base: TotalNumberHistory): TotalNumberHistory => ({
+            ...base,
+            direction,
+            nanPosition,
+            initialNaN: regime === `present`,
+            finiteCount:
+              regime === `empty`
+                ? 0
+                : regime === `leaf`
+                  ? 1 + (base.finiteCount % base.nodeSize)
+                  : regime === `multi-level`
+                    ? base.nodeSize * 2 + 3
+                    : base.finiteCount,
+          }),
+        }
+      }),
+    ),
+)
+
+oracleProperty({
+  id: `btree-map.total-number-history`,
+  law: {
+    statement: `BTree point returns, complete ordered entries, endpoints and size agree with a Map under the caller's total numeric order, including NaN keys. Deleting an absent key preserves every entry and size.`,
+    authority: `${btreeAuthority}; the supplied total-order comparator and point-operation contracts in src/utils/btree.ts; deterministic speed-shortcut work law, decision 2026-11-12.`,
+    limits: `Integer keys -8..31, NaN, signed zero and infinities; node sizes 4..8, initial finite counts 0..20 and at most 24 generated tail actions. Signed zero shares Map key zero. NaN can be first, middle or last in either direction. Payload identity, arbitrary comparator validation and other key classes remain with the existing owners.`,
+  },
+  owns: [`src/utils/btree.ts`],
+  // Range and deletion shortcuts preserve deterministic work as well as rows.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: totalNumberHistory,
+    runs: 100,
+    fixedSeeds: [20261215],
+    states: totalNumberConstructions.map(({ name }) => name),
+    constructed: totalNumberConstructions,
+    fixed: [
+      {
+        name: `absent NaN before a six-key descending tree`,
+        history: {
+          nodeSize: 4,
+          direction: `desc`,
+          nanPosition: `first`,
+          finiteCount: 6,
+          initialNaN: false,
+          valueSeed: 0,
+          tail: [],
+        },
+      },
+    ],
+  },
+  resolve: resolveTotalNumberHistory,
+  model: modelTotalNumberHistory,
+  driver: (plan, observe) => {
+    const actual = observeTotalNumberHistory(plan, (state) =>
+      observe(`reach`, state),
+    )
+    observe(`total-number history`, actual)
+  },
+  check: (_plan, trace, expected) =>
+    differs(
+      `total-number history`,
+      `total-number Map refinement`,
+      trace.find(({ checkpoint }) => checkpoint === `total-number history`)
+        ?.value,
+      expected,
+    ) ?? pass,
+  calibrations: [
+    {
+      name: `absent deletion changes size`,
+      history: { constructed: `empty asc NaN first` },
+      law: `total-number Map refinement`,
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `total-number history`) return entry
+          const value = entry.value as TotalNumberObservation
+          return {
+            ...entry,
+            value: {
+              ...value,
+              cuts: value.cuts.map((cut, index) =>
+                index === 1 ? { ...cut, size: cut.size + 1 } : cut,
+              ),
+            },
+          }
+        }),
+    },
+    {
+      name: `a scan omits a retained row`,
+      history: { constructed: `multi-level desc NaN first` },
+      law: `total-number Map refinement`,
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `total-number history`) return entry
+          const value = entry.value as TotalNumberObservation
+          return {
+            ...entry,
+            value: {
+              ...value,
+              cuts: value.cuts.map((cut) =>
+                cut.entries.length
+                  ? { ...cut, entries: cut.entries.slice(1) }
+                  : cut,
+              ),
+            },
+          }
+        }),
+    },
+  ],
+})
 
 oracleProperty({
   id: `btree-map.split-comparator`,

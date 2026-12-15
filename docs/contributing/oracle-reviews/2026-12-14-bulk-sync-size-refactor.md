@@ -638,3 +638,94 @@ This is a tests-only enforcement improvement over correct production. It
 does not provide product-defect RED, an array ordering policy, every mixed
 value pair, or general runtime speed evidence. Three refactor anchors and
 four `ascComparator` anchors remain open.
+
+
+## NaN point deletion and final-source measurements (2026-12-15)
+
+Review of production at `9aa4c1db379fcce28e8d08d1f6ec91db63d7e017` found
+that absent `NaN` deletion could decrement size or remove an unrelated key.
+`NaN === NaN` is false, so the optimized point-range path was bypassed. Both
+leaf and internal range traversal now recognize identical bounds with
+`Object.is`. No additional deletion state or recovery path is needed.
+
+- **Law:** The existing supplied-comparator BTree Map contract removes only a
+  matching key and returns whether it existed. Absent deletion preserves every
+  entry and size. A caller may supply a consistent total order containing NaN.
+- **Reach:** `btree-map.total-number-history` varies NaN first/middle/last and
+  both directions. Each of its 24 empty, leaf, multi-leaf and present-key
+  constructions reaches five histories per normal campaign. Every construction
+  retains its generated action tail. All 24 missing-state controls reject
+  the intended omitted state. A six-key descending regression uses the same
+  model, production driver and check.
+- **RED:** Before production edits, the extended owner fails on unchanged
+  `9aa4c1db3` at registered `total-number Map refinement`. The empty ascending
+  tree and split descending tree distinguish wrong size and lost live rows.
+- **GREEN:** The complete local owner passes 114 tests after adding the fixed
+  regression. The Arca snapshot before that additive regression passes both
+  112-test mutation baselines, with zero nondeterministic tests, and core types.
+- **Mutant:** Restoring the original production source against the same new
+  oracle rejects the named Map law. Full BTree run `f8b4a188faf9` reports 244
+  mutants, 220 law rejections, zero production crashes and 24 gaps. This is
+  broader than the repaired point-range branches. Its extra-work directives
+  prompted a deterministic bound of 1 on the same total-number property; the
+  follow-up report is pending and no full-function closure is claimed here.
+- **Limits:** Keys are the declared finite numeric universe, infinities, NaN
+  and canonical zero; initial counts are 0–20, node sizes 4–8, and generated
+  tails contain at most 24 actions. The independent Map filters the caller's
+  declared order; it copies no tree search logic. Object-key identity remains
+  with the existing comparator-equal owner. Open mutation anchors and the
+  separate review's enforcement findings still prevent a readiness verdict.
+
+The production BTree SHA-256 is
+`9fd828e9337fd637396b62c1ac8f575e4c38fe4cb635438d673c3a3d882207ea`.
+The unchanged mangle-cache SHA-256 is
+`ffc23038856a77e766043c94305b747f723cb820d5ed95d2d5e7cbc87e4c3a05`.
+The measured and working production files match.
+
+A quiet three-run bracket compares unchanged `9aa4c1db3`, repaired production,
+and unchanged `9aa4c1db3` again on one Linux host. The 64-case benchmark uses
+20 warmups, 100 writes, three repetitions and the same 1,000/10,000-row scales.
+Both regression gates pass. Write geometric means are 0.98x/1.00x the two
+controls; cold means are 0.95x/0.99x. One cold case is a diagnostic regression
+against the first control only; the second comparison reports none. This is
+measured evidence for those workloads, not a universal no-slowdown guarantee.
+The existing 40-run scaling command also completed in all three bracket runs.
+
+A fresh `pnpm size:compare --packages db --files` against merge base
+`e0825097fabd4752e73d9c78ce5bf6555cf0a604` gives DB **-104 B gzip / -119 B
+Brotli**. Eager app remains **-46 B gzip / +39 B Brotli**. The repair adds
+12 gzip bytes to the previous package measurement while retaining net-negative
+package output in both formats. These numbers replace the earlier package
+measurement for the repaired production. The typical app's Brotli increase
+remains explicit. Tests, drivers and contract documentation do not ship.
+
+Raw RED, GREEN, original-defect, missing-state, mutation, size and bracket
+artifacts are retained in the task evidence ledger. The initial size attempt
+failed during baseline dependency installation; the staged exact-release
+installation and completed second measurement supply the numbers above.
+
+Rubric outcomes: ORC-001/002 reuse the supplied-comparator Map contract and an
+independent flat order/membership model. ORC-003/005 compare point returns,
+full entries, endpoints, reads and size after every operation. ORC-004/007/015
+retain reconstructible bounded histories, both campaign kinds, five bases per
+construction and the 24 negative reach controls. Removing either direction or
+NaN placement loses a declared boundary; out-of-universe keys are rejected by
+the grammar. ORC-006/013 have wrong-size and omitted-entry calibrations plus
+the original-defect rejection, present/absent and repeated-delete neighbors.
+ORC-008 adds no tree state to the Map; ORC-009 maps tags to NaN/infinities and
+zero explicitly. ORC-010 preserves framework errors outside production-error
+observations and needs no asynchronous cleanup. ORC-011 has no identified
+shared semantic fault requiring another formulation. ORC-014 has no external
+provider premise. ORC-016 retains the regression as shared oracle input.
+ORC-012 records these bounded results and leaves the mutation audit open.
+
+
+The full follow-up run `1cb4965cea6d`, with the deterministic bound and fixed
+regression, passes both **114-test** baselines with zero nondeterminism. It
+reports **244 mutants, 231 law rejections, zero crashes and 13 gaps**. Every
+mutant in the two repaired `forRange` functions is law-rejected, including the
+extra internal search and delayed merge work. Remaining gaps concern node
+capacity, native append cost, other split choices and the previously reported
+typed-direction guards. Two split mutants were rejected only in the random
+campaign and still need retained fixed histories. This report supplies no
+blanket closure for the rest of BTree or the PR.
