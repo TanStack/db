@@ -12969,6 +12969,22 @@ records three value-law and two helper-work rejections. Registered-symbol
 lifetime, mixed-kind and array order, WHERE ranges and actual index/Collection
 delivery remain outside this direct-return witness.
 
+The maintainer decision [ARRAY-ORDER-2026-12-15](oracle-reviews/2026-12-15-array-order.md)
+adopts PostgreSQL native-array first-difference ordering within the existing
+TanStack DB value domains and comparison options. The comparison owner's
+`comparison.array-first-difference` property checks the direct comparator
+factory over finite numeric and reverse-numeric custom-string arrays in both
+directions. Each history compares both argument orders, an equal-prefix
+extension, and equal copies, with empty and nonempty prefixes. Four constructed
+cells each require five bases per normal campaign. Custom string comparisons
+must stop at the first unequal pair; equal copies may scan their full length.
+Length/content conflicts, opposing suffixes, callback counts and missing-state
+controls distinguish length-first, last-difference and full-scan designs.
+The new grammar excludes sparse, mixed-kind, nested and nullish-element arrays
+and makes no query/index delivery or provider claim. This decision supplies
+the formerly missing first-difference authority, without closing those broader
+receiving gaps or granting any other mutation-gap allowance.
+
 The comparison owner's `comparison.array-reflexive-work` property checks the
 already adopted reflexivity law over its existing bounded primitive-array
 grammar. It predicts only numeric zero from one array's self-comparison.

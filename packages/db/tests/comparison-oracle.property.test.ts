@@ -48,6 +48,7 @@ import {
 } from './comparison-laws-oracle'
 import type { CompareOptions } from '../src/query/builder/types'
 import type { ComparisonFailure } from './comparison-failure-support'
+import type { Observation } from './oracle-config.js'
 /**
  * Comparison defines the order and equality domains used by queries and
  * indexes. The laws are reflexivity, deterministic sign, antisymmetry, and
@@ -373,6 +374,230 @@ describe(`symbol index comparison`, () => {
       },
     ],
   })
+})
+
+// Maintainer decision ARRAY-ORDER-2026-12-15 adopts PostgreSQL native-array
+// first-difference order. The input supplies a smaller value and a positive
+// gap, so the model needs no array comparator: the shorter left operand has
+// the larger first differing number, despite its length and opposing suffix.
+// Reverse numeric string collation checks that options reach each element.
+// Both empty and nonempty equal prefixes preserve every generated prefix and
+// suffix. We compare at return, and count custom-collation calls separately:
+// no call after the decisive pair is necessary. This is a direct comparator
+// witness, not proof of query/index delivery or PostgreSQL dimension metadata.
+type ArrayOrderInput = {
+  prefix: Array<number>
+  suffix: Array<number>
+  lower: number
+  gap: number
+  mode: `number` | `custom string`
+  direction: `asc` | `desc`
+}
+const arrayOrderCells = ([`number`, `custom string`] as const).flatMap((mode) =>
+  ([`asc`, `desc`] as const).map((direction) => ({
+    mode,
+    direction,
+    name: `${mode} ${direction}`,
+  })),
+)
+oracleProperty({
+  id: `comparison.array-first-difference`,
+  law: {
+    statement: `The first unequal element decides array order under the resolved element comparison. Length decides only an equal prefix. Custom collation stops at the decisive pair.`,
+    authority: `ARRAY-ORDER-2026-12-15 in docs/contributing/oracle-reviews/2026-12-15-array-order.md; PostgreSQL native-array comparison, with existing CompareOptions.`,
+    limits: `Dense finite integer arrays and reverse-numeric custom string arrays, both directions, generated prefixes and suffixes of length 0..4. Direct makeComparator returns and callback counts only; no nested/nullish elements, PostgreSQL dimensions, query/index receiving or provider claim.`,
+  },
+  owns: [
+    `src/utils/comparison.ts#ascComparator`,
+    `src/utils/comparison.ts#descComparator`,
+    `src/utils/comparison.ts#makeComparator`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      prefix: fc.array(fc.integer({ min: -100, max: 100 }), { maxLength: 4 }),
+      suffix: fc.array(fc.integer({ min: -100, max: 100 }), { maxLength: 4 }),
+      lower: fc.integer({ min: -100, max: 100 }),
+      gap: fc.integer({ min: 1, max: 10 }),
+      mode: fc.constantFrom(`number` as const, `custom string` as const),
+      direction: fc.constantFrom(`asc` as const, `desc` as const),
+    }),
+    runs: 100,
+    fixedSeeds: [20261215],
+    states: arrayOrderCells.map(({ name }) => name),
+    constructed: arrayOrderCells.map(({ mode, direction, name }) => ({
+      name,
+      enters: [name],
+      build: (base: ArrayOrderInput) => ({ ...base, mode, direction }),
+    })),
+  },
+  // Authored ordinals determine the result, independently of the production
+  // loop. Prefix/equal cases have no differing pair and still need a scan.
+  model: ({ mode, direction, prefix }: ArrayOrderInput) => {
+    const order = (direction === `asc` ? 1 : -1) * (mode === `number` ? 1 : -1)
+    return {
+      signs: [order, -order, direction === `asc` ? -1 : 1, 0],
+      callBounds: [0, prefix.length + 1].map((length) => [
+        length + 1,
+        length + 1,
+        length,
+        length,
+      ]),
+    }
+  },
+  driver: ({ prefix, suffix, lower, gap, mode, direction }, observe) => {
+    const upper = lower + gap
+    for (const common of [[], [lower, ...prefix]]) {
+      const left = [...common, upper, lower, ...suffix]
+      const right = [...common, lower, upper, ...suffix, lower]
+      const pairs = [
+        [left, right],
+        [right, left],
+        [common, [...common, lower]],
+        [common, [...common]],
+      ] as const
+      const returns = pairs.map(([a, b]) => {
+        let calls = 0
+        const options: CompareOptions = {
+          direction,
+          nulls: `first`,
+          stringSort: `custom`,
+          compare: (x, y) => {
+            calls++
+            return Number(y) - Number(x)
+          },
+        }
+        let result: unknown
+        let error: string | null = null
+        try {
+          const compare = makeComparator(options)
+          result =
+            mode === `number`
+              ? compare(a, b)
+              : compare(a.map(String), b.map(String))
+        } catch (failure) {
+          rethrowOracleFailure(failure)
+          error = failure instanceof Error ? failure.message : String(failure)
+        }
+        return {
+          sign:
+            typeof result === `number` && !Number.isNaN(result)
+              ? result < 0
+                ? -1
+                : result > 0
+                  ? 1
+                  : 0
+              : { invalidType: typeof result },
+          calls,
+          error,
+        }
+      })
+      observe(`array returns`, returns)
+    }
+    observe(`reach`, `${mode} ${direction}`)
+  },
+  check: (history, trace, expected) => {
+    const returns = trace.filter(
+      ({ checkpoint }) => checkpoint === `array returns`,
+    )
+    for (const [index, entry] of returns.entries()) {
+      const actual = entry.value as Array<{
+        sign: unknown
+        calls: number
+        error: string | null
+      }>
+      const valueFailure = differs(
+        `array returns`,
+        `first difference decides order`,
+        actual.map(({ sign: resultSign, error }) => ({
+          sign: resultSign,
+          error,
+        })),
+        expected.signs.map((resultSign) => ({ sign: resultSign, error: null })),
+      )
+      if (valueFailure) return valueFailure
+      const bound = expected.callBounds[index]
+      const workFailure = differs(
+        `array returns`,
+        `stop at first difference`,
+        actual.every(
+          ({ calls }, pair) =>
+            bound !== undefined &&
+            Number.isInteger(calls) &&
+            calls >= 0 &&
+            calls <= bound[pair]!,
+        ),
+        true,
+      )
+      if (workFailure) return workFailure
+    }
+    return (
+      differs(
+        `array returns`,
+        `all array comparisons ran`,
+        returns.length,
+        2,
+      ) ??
+      differs(
+        `reach`,
+        `array comparison reach`,
+        trace.some(
+          ({ checkpoint, value }) =>
+            checkpoint === `reach` &&
+            value === `${history.mode} ${history.direction}`,
+        ),
+        true,
+      ) ??
+      pass
+    )
+  },
+  calibrations: [
+    {
+      name: `length-first order reverses a shorter array with a larger first element`,
+      history: { constructed: `number asc` },
+      law: `first difference decides order`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `array returns`
+            ? {
+                ...entry,
+                value: (entry.value as Array<{ sign: number }>).map(
+                  (value, index) =>
+                    index < 2 ? { ...value, sign: -value.sign } : value,
+                ),
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `a correct result still compares the suffix after the first difference`,
+      history: { constructed: `custom string asc` },
+      law: `stop at first difference`,
+      corrupt: (trace, history) =>
+        trace.map((entry, cut) =>
+          entry.checkpoint === `array returns`
+            ? {
+                ...entry,
+                value: (entry.value as Array<{ calls: number }>).map(
+                  (value, index) =>
+                    index < 2
+                      ? {
+                          ...value,
+                          calls: cut === 0 ? 2 : history.prefix.length + 3,
+                        }
+                      : value,
+                ),
+              }
+            : entry,
+        ),
+    },
+    ...arrayOrderCells.map(({ name }) => ({
+      name: `missing ${name} receiving state`,
+      history: { constructed: name },
+      law: `array comparison reach`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+  ],
 })
 
 // The existing shorter-equal-prefix law does not choose which differing
