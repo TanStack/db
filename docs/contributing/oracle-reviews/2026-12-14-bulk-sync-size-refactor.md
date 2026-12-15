@@ -2049,3 +2049,125 @@ ORC-015 enforces all four states through actual constructions and omission
 controls. ORC-016 adds no ordinary example test. No design-grammar trigger
 arises: the pure baseline model and adopted laws are unchanged, and these
 selected runs report no gaps.
+
+
+## Receiving observations and fixture error ordering (2026-12-15)
+
+This test-only follow-up evaluates NEW-3.1 and NEW-3.2 from the independent
+review of `60f10f6292d33f6fb8c12c9e1b919e8b159f7d4d`. Production, the primary
+source-health owner, the mangle cache and every history input, construction,
+run budget and earlier comparison remain unchanged.
+
+- **Law:** Public parent values must reach the joined result before an
+  unchanged-demand update earns zero-acquisition credit. This enforces the
+  existing publication and covered-demand laws. ORC-010 requires the
+  registered comparison to preserve a later product violation when an
+  earlier receiving fixture reports a runtime or cleanup error.
+- **Reach:** The same 24 replay/receiver/construction cells retain their
+  five-construction minimum in each fixed/random campaign. A receiving
+  construction still preserves its complete sampled base. No new lifecycle
+  state or provider premise is introduced.
+- **RED:** The old receiver accepts a driver that discards parent updates.
+  Its clean and corrupted runs each pass five selected checks. The original
+  multi-fixture check throws an earlier fixture error before comparing the
+  later duplicate request. It also loses the later fixture's cleanup marker.
+  These are instrument defects, separate from product RED evidence.
+- **Repair:** Record each parent's `tag` and derive its expected value from
+  the input update index. Compare all product traces before aggregating
+  standalone runtime/cleanup errors. A product violation retains diagnostics
+  from every recorded receiving fixture. Bound calibrations preserve both
+  distinctions through the registered comparison.
+- **GREEN:** Each complete receiving campaign passes 128 checks on native
+  Node, minified Node and real Chromium, with no failures or skips. Core
+  typechecking, focused lint and local `lint:changed` pass. Each of the
+  24 cells reaches at least five constructions in each campaign and runtime.
+  All 2,086 Chromium deliveries match built, served and executed bytes.
+  All 124 build inputs remain unchanged, and all seven tested file hashes
+  match the working files. The raw reports are local and fully retrieved.
+- **Mutant:** The final dropped-update control fails `rows` at
+  `covered parent update`. Five error controls plus one clean control cover
+  cleanup-only, runtime-only and three earlier-error/later-product-error
+  combinations. After repair, all three paired controls report
+  `unchanged covered demand` and preserve all supplied diagnostic markers.
+  Standalone fixture errors still fail. These are recorder/check controls,
+  not a production mutation or full-function report.
+- **Limits:** The same review reports recovery-callback reentry and failed
+  churn-replacement continuations that the current replay grammar does not
+  generate. They remain open under the primary source-health owner. No
+  production repair, full replay-class closure or readiness claim follows.
+  All earlier anchors, framework instrumentation and historical RED gaps
+  remain open.
+
+The model-change trigger prompted a design-grammar check. The preservation
+relation keeps every named product law and checkpoint, while strengthening
+what the recorder can distinguish. The input key predicts the parent/child
+IDs, and the update index predicts the public tag. Dropping the tag admits
+a discarded parent update, so it cannot be omitted. A tuple and an object
+projection can express the same public facts. The tuple extends the existing
+projection without adding model state or a competing lifecycle model. No
+new product rule, priority or scheduling freedom is introduced.
+
+ORC-001/002 reuse existing laws and input-derived expected rows.
+ORC-003/005/009 explain and compare the changed public value at its update
+cut. ORC-004/007 preserve the existing complete grammar and both campaigns.
+ORC-006/013 have bound corruptions and actual registered fault controls.
+ORC-008 introduces no stateful model field. ORC-010 has the multi-fixture
+controls. ORC-011 has no new shared-semantic-fault hypothesis. ORC-012 ties
+the evidence to tested file hashes below. ORC-014 reuses the same real-host
+receivers. ORC-015 preserves the original 24 constructions and measured
+minimums. ORC-016 adds only registered calibrations.
+
+The review's separate primitive-Symbol claim at the facade recorder is
+refuted on the actual reported catch path. Injecting
+`Symbol('product refusal marker')` reaches `facade operations` and is rejected
+by `facade retained-state space`. `String(Symbol(...))` succeeds, so neither
+a conversion TypeError nor an OracleDataError replaces the law. The clean
+fixed history and determinism check pass 2/2. The injected run has the one
+intended law failure and a passing determinism check. The committed owner
+restores exactly. This establishes no arbitrary thrown-object guarantee.
+
+Reproducible commands and reports remain in
+`/tmp/pr2582-r60-row-control.py`, `/tmp/pr2582-r60-row-final`,
+`/tmp/pr2582-r60-multifixture-controls.py`,
+`/tmp/pr2582-r60-multifixture-red2`, `/tmp/pr2582-r60-multifixture-green`,
+`/tmp/pr2582-r60-symbol-control.py` and `/tmp/pr2582-r60-symbol-control`.
+Earlier shrinking-enabled or zero-selected-test attempts remain separate
+from the decisive controls. The final validation script is
+`/tmp/pr2582-r60-receiver-validation.sh`.
+
+The final receiver run has these tested hashes:
+
+| File | SHA256 |
+| --- | --- |
+| `packages/db/tests/source-health-covered-demand-driver.ts` | `7ddad16f32417049fea3643c8b17cbefa45b2ff91c7cc21550b93201f8ed5e74` |
+| `packages/db/tests/source-health-covered-demand-oracle.browser.test.ts` | `9e4391a98703ec66a37aff298af5bd3d0b2d7cf24cd509d7853430db8460a478` |
+| `packages/db/tests/source-health-covered-demand-oracle.test.ts` | `45cc71fb90aa9dc697e7f078b2eb77e76eacf9c3ef1f5efeeb3ddb02df8a9b51` |
+| `packages/db/tests/source-health-covered-demand-oracle.ts` | `7867fe30ad21da122374cf4aab918766414d636d65386275a0bf8a96ef0fb6fd` |
+| `packages/db/src/query/live/subset-demand-controller.ts` | `03006bcabe1ebc7e3da819265191c1fd2f132e9e0cb2f84d13d8303da2e9a586` |
+| `packages/db/src/query/live/collection-subscriber.ts` | `c8fe318bff1ff3fbc0373354b79cb16a91491e97592fd81abdb75689ebcf0bbc` |
+| `packages/db/mangle-cache.json` | `2f14c891fd2603494ab451657592e668b3705085a888ed5b9cc4ca9a4e540419` |
+
+The receiving validation ran these commands after the dependency builds:
+
+```sh
+export pnpm_config_verify_deps_before_run=false npm_config_verify_deps_before_run=false
+pnpm --filter '@tanstack/db...' build
+pnpm --filter @tanstack/db exec vitest run --coverage.enabled=false --maxWorkers=1 tests/source-health-covered-demand-oracle.test.ts
+pnpm --filter @tanstack/db exec vitest run --config vitest.dist.config.ts --coverage.enabled=false --maxWorkers=1 tests/source-health-covered-demand-oracle.test.ts
+TANSTACK_DB_COVERED_DEMAND_EVIDENCE="$PWD/.tmp/receiving-evidence" pnpm --filter @tanstack/db exec vitest run --config vitest.source-health-browser.config.ts tests/source-health-covered-demand-oracle.browser.test.ts
+pnpm exec tsc --project packages/db/tsconfig.json --noEmit --rootDir .
+pnpm exec eslint packages/db/tests/source-health-covered-demand-oracle.ts packages/db/tests/source-health-covered-demand-driver.ts --max-warnings=0
+```
+
+The row control omits only the `parentSync.write` carrying `tag: index + 1`.
+The multi-fixture control supplies an earlier recorded cleanup/runtime marker,
+then a later `updates[0].requests = [[1]]` plus another cleanup marker. It uses
+the actual registrar and receiving driver. A no-shrink control keeps that
+paired fixture history intact. Clean, standalone-error and combined-error
+controls keep the old product comparisons and apparatus-failure behavior.
+
+Final reports, per-runtime reach counts and byte receipts remain in
+`/tmp/pr2582-r60-receiver-evidence/pr2582-r60-receiver-validation`; the local
+correspondence proof is `/tmp/pr2582-r60-receiver-proof.json`. The current
+37-item independent review evaluation remains partial. The earlier completed
+26-item audit is a separate review and supplies no closure for new findings.

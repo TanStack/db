@@ -145,7 +145,11 @@ export async function receiveCoveredDemand(
     hasError: query.health.error !== null,
     originalCause: query.health.error?.cause === cause,
     rows: query.toArray
-      .map(({ parent, child }) => [parent.id, child?.id ?? null])
+      .map(({ parent, child }) => [
+        parent.id,
+        child?.id ?? null,
+        parent.tag ?? 0,
+      ])
       .sort((a, b) => a[0]! - b[0]!),
     pending: pending.size,
     requests: requests.slice(since).map((keys) => [...keys]),

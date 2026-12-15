@@ -13159,6 +13159,23 @@ history remains open under this owner. The seven earlier anchors and blocked
 broad audit remain separate. No Effect retry after disposal, provider timing
 promise or framework scheduling rule follows from this controlled core boundary.
 
+The receiving projection also compares each updated parent's non-join `tag`
+before crediting zero acquisitions. A driver that discards that update must
+fail the public-row comparison. The shared registrar compares every prepared
+fixture and the complete sampled base before reporting standalone runtime or
+cleanup failures. A product violation retains diagnostics from every fixture.
+Bound calibrations and actual-driver fault controls exercise both distinctions.
+
+The independent review of `60f10f629` reports two further replay histories
+under this same primary owner. A synchronous `health:change` recovery callback
+can update demand before retained coverage settles. A failed churn replacement
+can survive successful replay without retiring its superseded acquisition.
+The reported continuations observe duplicate covered-key requests, lost pending
+coverage or duplicate later replay work. These remain open: the next work must
+extend the primary generated histories and real Chromium receiving path on
+unchanged production before a repair. The receiving-observation changes above
+do not supply that evidence or close those histories.
+
 ## Ordered release-pass participant classification (2026-12-15)
 
 The existing ordered-source request-authority owner also declares

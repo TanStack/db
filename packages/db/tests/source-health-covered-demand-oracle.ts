@@ -5,7 +5,9 @@
  * The broad source-health owner computes this premise from its demand model.
  * Its comparison below is also the Chromium receiving comparison. The bounded
  * receiving projection starts with parents 1 and key, fails key's first load,
- * then successfully replays both. It derives rows from those input keys, not
+ * then successfully replays both. Each parent update must publish its changed
+ * tag before the zero-acquisition result earns credit. It derives rows from
+ * those input keys and updates, not
  * from the controller's segments. Native Promise settlement and real compiled
  * Collection queries supply the receiving path; the adapter remains controlled.
  * This projection promises no provider transport or framework hook schedule.
@@ -50,7 +52,7 @@ export function checkCoveredDemandRequests(
 }
 
 function modelCoveredDemand(history: CoveredDemandHistory) {
-  return { rows: [1, history.key].map((key) => [key, key * 10]) }
+  return { rows: [1, history.key].map((key) => [key, key * 10, 0]) }
 }
 
 type ReceivingPath = Pick<
@@ -166,9 +168,17 @@ export function checkCoveredDemandTrace(
     ) ??
     differs(`successful replay`, `rows`, trace.covered.rows, rows)
   if (earlier) return diagnostics(earlier)
-  for (const update of trace.updates) {
+  // The changed parent value must reach publication before a zero-request
+  // result earns coverage credit. Otherwise a dropped update could pass.
+  for (const [index, update] of trace.updates.entries()) {
     const requests = checkCoveredDemandRequests(update.requests)
     if (requests.kind !== `pass`) return diagnostics(requests)
+    const changedKey = history.updateFailedParent ? history.key : 1
+    const updatedRows = rows.map(([key, child]) => [
+      key,
+      child,
+      key === changedKey ? index + 1 : 0,
+    ])
     const difference =
       differs(
         `covered parent update`,
@@ -182,7 +192,7 @@ export function checkCoveredDemandTrace(
         update.hasError,
         false,
       ) ??
-      differs(`covered parent update`, `rows`, update.rows, rows)
+      differs(`covered parent update`, `rows`, update.rows, updatedRows)
     if (difference) return diagnostics(difference)
   }
   const count = differs(
@@ -192,14 +202,8 @@ export function checkCoveredDemandTrace(
     history.updates,
   )
   if (count) return diagnostics(count)
-  if (trace.nativeErrors?.length)
-    throw new Error(`Covered-demand browser runtime failed`, {
-      cause: trace.nativeErrors,
-    })
-  if (trace.cleanupErrors?.length)
-    throw new Error(`Covered-demand receiving cleanup failed`, {
-      cause: trace.cleanupErrors,
-    })
+  // The registrar checks every fixture before reporting apparatus failures.
+  // A clean earlier fixture's cleanup must not hide a later product violation.
   return pass
 }
 
@@ -281,6 +285,13 @@ export function registerCoveredDemandReceiver(options: {
       )
       if (entries.length !== history.preparations.length + 1)
         throw new Error(`Covered-demand receiver omitted a receiving fixture`)
+      const diagnostics = entries.flatMap((entry) => {
+        const observation = entry.value as ReceivingObservation
+        const { cleanupErrors = [], nativeErrors = [] } = observation.trace
+        return cleanupErrors.length || nativeErrors.length
+          ? [{ history: observation.history, cleanupErrors, nativeErrors }]
+          : []
+      })
       for (const entry of entries) {
         const observation = entry.value as ReceivingObservation
         const verdict = checkCoveredDemandTrace(
@@ -288,11 +299,88 @@ export function registerCoveredDemandReceiver(options: {
           observation.trace,
           expected,
         )
-        if (verdict.kind !== `pass`) return verdict
+        if (verdict.kind !== `pass`)
+          return {
+            ...verdict,
+            values: {
+              actual: {
+                observation: verdict.values?.actual,
+                receivingDiagnostics: diagnostics,
+              },
+              expected: verdict.values?.expected,
+            },
+          }
       }
+      if (diagnostics.length)
+        throw new AggregateError(
+          diagnostics.map(
+            (cause) =>
+              new Error(`Covered-demand receiving fixture failed`, { cause }),
+          ),
+          `Covered-demand receiving runtime or cleanup failed`,
+        )
       return pass
     },
     calibrations: [
+      {
+        name: `earlier fixture errors do not hide a later duplicate request`,
+        history: { constructed: `truncate:ordinary:standalone` },
+        law: `unchanged covered demand`,
+        corrupt: (observations) => {
+          const entries = observations.filter(
+            (entry) => entry.checkpoint === `covered demand trace`,
+          )
+          const first = entries[0]
+          const last = entries.at(-1)
+          return observations.map((entry) => {
+            if (entry !== first && entry !== last) return entry
+            const observation = entry.value as ReceivingObservation
+            const { trace } = observation
+            return {
+              ...entry,
+              value: {
+                ...observation,
+                trace:
+                  entry === first
+                    ? {
+                        ...trace,
+                        cleanupErrors: [`earlier fixture cleanup failure`],
+                        nativeErrors: [`earlier fixture runtime failure`],
+                      }
+                    : {
+                        ...trace,
+                        updates: trace.updates.map((update, index) =>
+                          index === 0 ? { ...update, requests: [[1]] } : update,
+                        ),
+                      },
+              },
+            }
+          })
+        },
+      },
+      {
+        name: `the parent update never reaches the public row`,
+        history: { fixed: `truncate:ordinary:standalone` },
+        law: `rows`,
+        corrupt: (observations) =>
+          observations.map((entry) => {
+            if (entry.checkpoint !== `covered demand trace`) return entry
+            const observation = entry.value as ReceivingObservation
+            return {
+              ...entry,
+              value: {
+                ...observation,
+                trace: {
+                  ...observation.trace,
+                  updates: observation.trace.updates.map((update) => ({
+                    ...update,
+                    rows: update.rows.map(([key, child]) => [key, child, 0]),
+                  })),
+                },
+              },
+            }
+          }),
+      },
       {
         name: `a covered request is duplicated`,
         history: { fixed: `truncate:ordinary:standalone` },
