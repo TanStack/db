@@ -1611,8 +1611,15 @@ comparisons; that is a limit, not a law.
   `remote-subset-wire.ts` (`--diff-base`, seed 25500001): the baseline
   passed in all 27 owner files; 41 mutants were on changed lines. The run
   did not finish: after its mutant runs the runner stayed in its
-  post-baseline classification for over 90 minutes, and was stopped.
-  Those 41 mutants are not judged yet.
+  post-baseline classification for over 90 minutes, and was stopped. A
+  second run against `bd6440903` (53 mutants, the CR-30 and CR-22 lines)
+  passed its baseline again and stopped writing test output for 40
+  minutes in the same phase; it was stopped too. The CR-30 lines of the
+  adapter and the wire are not judged by a completed gap run.
+- The reference adapter conformance oracle passes 997 of 997 units. Its
+  package's gap check refuses to start: `persisted-demand-peer-oracle.test.ts`
+  owns `../convex-db-collection/src/options.ts#createConvexOptions`, a
+  file outside the package, so it ran through Vitest.
 - Shipped bytes, esbuild-minified dist files, gzip / Brotli:
   `ordered-snapshots.js` +11 / +14, `change-events.js` +34 / +30,
   `errors.js` +23 / +31, `sqlite-core-adapter.js` +100 / +108 for CR-30, `remote-subset-wire.js` +35 / +36.
