@@ -1124,9 +1124,7 @@ describe(`compiled lazy demand oracle`, () => {
   type LiveInstanceHistory = {
     dateOffset: number
     joinShape:
-      | `single`
-      | `compound-same-secondary`
-      | `compound-distinct-secondary`
+      `single` | `compound-same-secondary` | `compound-distinct-secondary`
     retireWhich: `first` | `second`
   }
 

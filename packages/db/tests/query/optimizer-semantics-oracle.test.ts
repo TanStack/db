@@ -793,11 +793,19 @@ describe(`optimizer residual convergence`, () => {
     check: (_history, trace, expected) => {
       const entry = trace.find((e) => e.checkpoint === `result`)
       if (!entry) {
-        return violation(`result`, `missing result`, `deep predicate stack safety`)
+        return violation(
+          `result`,
+          `missing result`,
+          `deep predicate stack safety`,
+        )
       }
       return (
-        differs(`result`, `deep predicate stack safety`, entry.value, expected) ??
-        pass
+        differs(
+          `result`,
+          `deep predicate stack safety`,
+          entry.value,
+          expected,
+        ) ?? pass
       )
     },
     calibrations: [

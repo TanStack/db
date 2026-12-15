@@ -821,7 +821,10 @@ type RoutingEdgeObs = {
   peerEvents: number
 }
 
-oracleProperty<RoutingEdgeHistory, { parity: true; noThrow: true; peerEvents: number }>({
+oracleProperty<
+  RoutingEdgeHistory,
+  { parity: true; noThrow: true; peerEvents: number }
+>({
   id: `notification-laws.equality-routing-edge-parity`,
   law: {
     statement: `For every primitive equality subscription, deferred same-key reinsertions, stateful nested getters, accessor-triggered peer subscriptions, and throwing equality literals behave identically to an equivalent broadcast predicate without throwing at registration.`,
@@ -891,7 +894,11 @@ oracleProperty<RoutingEdgeHistory, { parity: true; noThrow: true; peerEvents: nu
     }
     const runSide = async (
       wrapBroadcast: boolean,
-    ): Promise<{ events: Array<string>; threw: boolean; peerEvents: number }> => {
+    ): Promise<{
+      events: Array<string>
+      threw: boolean
+      peerEvents: number
+    }> => {
       let begin!: () => void
       let write!: (msg: Omit<ChangeMessage<EdgeRow, number>, `key`>) => void
       let commit!: () => void
@@ -1101,8 +1108,12 @@ oracleProperty<RoutingEdgeHistory, { parity: true; noThrow: true; peerEvents: nu
       )
     }
     return (
-      differs(`result.events`, `routing edge parity`, actual.routed, actual.broadcast) ??
-      pass
+      differs(
+        `result.events`,
+        `routing edge parity`,
+        actual.routed,
+        actual.broadcast,
+      ) ?? pass
     )
   },
   calibrations: [

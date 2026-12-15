@@ -10809,9 +10809,11 @@ function countSetOps<T>(fn: () => T): {
     ...origMapKeys,
     value: function (this: Map<unknown, unknown>) {
       return wrapIter(
-        (origMapKeys.value as (this: Map<unknown, unknown>) => MapIterator<unknown>).call(
-          this,
-        ),
+        (
+          origMapKeys.value as (
+            this: Map<unknown, unknown>,
+          ) => MapIterator<unknown>
+        ).call(this),
       )
     },
   })
@@ -10819,9 +10821,9 @@ function countSetOps<T>(fn: () => T): {
     ...origSetIter,
     value: function (this: Set<unknown>) {
       return wrapIter(
-        (origSetIter.value as (this: Set<unknown>) => SetIterator<unknown>).call(
-          this,
-        ),
+        (
+          origSetIter.value as (this: Set<unknown>) => SetIterator<unknown>
+        ).call(this),
       )
     },
   })

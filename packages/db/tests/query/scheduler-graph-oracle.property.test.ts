@@ -724,9 +724,7 @@ describe(`scheduler topological and live-query DAG work`, () => {
           tipSub.unsubscribe()
         }
 
-        const topRow = tip.toArray[0] as
-          | { v: number; rv?: number }
-          | undefined
+        const topRow = tip.toArray[0] as { v: number; rv?: number } | undefined
         const coherent =
           batches.length === 1 &&
           batches[0]!.length === 1 &&
@@ -1060,9 +1058,7 @@ describe(`scheduler topological and live-query DAG work`, () => {
       // failed-tx-retires-context
       type TxDagRow = { id: number; v: number }
       let beginFn!: () => void
-      let writeFn!: (
-        msg: Omit<ChangeMessage<TxDagRow, number>, `key`>,
-      ) => void
+      let writeFn!: (msg: Omit<ChangeMessage<TxDagRow, number>, `key`>) => void
       let commitFn!: () => void
       let markReadyFn!: () => void
       const col = createCollection<TxDagRow, number>({

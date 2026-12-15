@@ -890,7 +890,11 @@ describe(`BTree Map oracle`, () => {
     driver: (history, observe) => {
       if (history.tiedNanRemoval) {
         observe(`reach`, `tied-nan-removal`)
-        const nanIdx = new BTreeIndex<number>(0, new PropRef([`score`]), `score`)
+        const nanIdx = new BTreeIndex<number>(
+          0,
+          new PropRef([`score`]),
+          `score`,
+        )
         nanIdx.add(Number.NaN, { id: Number.NaN, score: 1 })
         nanIdx.add(2, { id: 2, score: 1 })
         nanIdx.remove(Number.NaN, { id: Number.NaN, score: 1 })

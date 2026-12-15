@@ -2085,9 +2085,11 @@ oracleProperty<
     const openTxs: Array<
       ReturnType<typeof createTransaction<Record<string, unknown>>>
     > = []
-    let peerCol: {
-      cleanup: () => Promise<void>
-    } | undefined
+    let peerCol:
+      | {
+          cleanup: () => Promise<void>
+        }
+      | undefined
     try {
       beginFn()
       writeFn({ type: `insert`, value: { id: 1, v: history.seedVal } })
@@ -2154,9 +2156,7 @@ oracleProperty<
               col.delete(keys)
             })
           })
-          mapSetOps = Math.ceil(
-            counted.operations / Math.max(1, baseCancelOps),
-          )
+          mapSetOps = Math.ceil(counted.operations / Math.max(1, baseCancelOps))
         } finally {
           Array.prototype.splice = origSplice
         }
