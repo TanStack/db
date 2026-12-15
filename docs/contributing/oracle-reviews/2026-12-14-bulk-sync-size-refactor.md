@@ -1704,3 +1704,98 @@ executed fault controls and fifteen preserved selected mutation rejections.
 ORC-011 has no new shared semantic-model hypothesis; this change repairs error
 transport. ORC-012 records exact hashes and open limits here. ORC-016 adds no
 unit tests or separate expected answers.
+
+
+## Ordered release-pass participant classification (2026-12-15)
+
+The request-authority oracle accused a blocked graph pass of losing a pending
+request's participant. The pass ran inside acquisition release, where ordered
+refinement is intentionally blocked. It started no request and the existing
+request already had a tracked result. The initiating caller's participant
+obligation still applies to ordinary, unblocked calls.
+
+- **Law:** ARCHITECTURE, Ordered requests, continuation, and recovery, blocks
+  refinement until a release pass unwinds. Atomic window publication retains
+  every participant the initiating operation owns. Neither law changes.
+- **RED:** the prior-head minified API job and an exact native replay fail at
+  `load-more-participant`. Campaign seed `-1174774473`, shrink path
+  `5799:0:0:0:0:2:8:12`, property `ordered-loader.request-authority`, unit
+  `random seed: generated`. A diagnostic confirms release reentry, no new
+  request, and an existing tracked participant. This is an oracle-classification
+  defect, not a production-defect RED.
+- **Repair:** classify calls from the driver's existing synchronous release
+  boundary. The stale finite self-release remains an ordinary graph pass.
+  Blocked calls must start no request. Unblocked calls still return the exact
+  pending participant. The driver reads no minified private member name.
+- **Histories and reach:** the existing broad arbitrary, budgets, fixed seeds
+  and comparisons remain. The exact CI history becomes a shared-driver fixed
+  regression. An adjunct grammar varies width 1/2, offset 0/1, installed extent
+  1/3, release errors and a complete zero-to-eight-command suffix. Seven setup
+  commands reach the actual blocked-release/pending-request cut before that
+  suffix. Five fresh builders enforce at least 25 constructed histories per
+  normal campaign. Generated histories use the same model, driver and check.
+- **Sensitivity:** restoring the original classifier reproduces the original
+  participant accusation. Separate faults that remove or substitute an
+  ordinary returned participant fail the same original checkpoint. Five
+  omission controls reject the missing declared boundary, one per builder.
+  All eight controls restore the exact source hash. These instrument controls
+  are separate from production-mutant kills.
+- **Grammar controls:** 240 checks exercise the five actual builders over all
+  sixteen width/offset/extent/error cells and empty, single and maximum tails.
+  Every builder preserves each base field, command reference and complete tail,
+  while allocating a fresh history and command array. Six nearby invalid
+  values are rejected. Shared constant commands retain their existing identity
+  requirement, so these builders do not claim JSON round-trip admission.
+- **Limits:** this repairs the controlled component oracle. It does not add a
+  provider, framework or public-window promise, close the seven old mutation
+  anchors or framework instrumentation blocker, or repair the separately
+  confirmed redundant lazy load after replay. Production is unchanged.
+
+**GREEN:** the final native owner passes **2,558/2,558** checks. All seven
+minified API files pass **3,571/3,571** checks. The exact original CI seed/path
+also passes directly against the minified build. Core types and focused ESLint
+pass without warnings. Each native and minified fixed/random campaign records
+exactly 25 constructed boundary histories and 32 generated boundary histories.
+The eight fault/omission controls and 240 builder checks use the final owner.
+
+Tested before/after, restored and local owner SHA256 is
+`fdda16568e9a607458e7ec8c7d8ec64983ee2f1aa56d4b4528f37f1a29fa96ed`.
+The unchanged production loader is
+`be1cb743d9fc36792e4226d35a219e032a0390cc19717402cee4778c517a7a90`.
+All final Arca results are collected in
+`/tmp/pr2582-ordered-participant-final2-evidence/pr2582-ordered-participant-final`.
+The executed script is `/tmp/pr2582-ordered-participant-final2.sh`.
+Controls and restoration hashes are in `/tmp/pr2582-ordered-participant-controls3`.
+The actual-builder script and report are
+`/tmp/pr2582-ordered-participant-builder-controls.cjs` and its adjacent JSON.
+The original CI log and native replay remain in
+`/tmp/pr2582-c7-minified-job-clean.log` and
+`/tmp/pr2582-c7-ordered-native-replay.log`.
+
+```sh
+export pnpm_config_verify_deps_before_run=false npm_config_verify_deps_before_run=false
+pnpm --filter @tanstack/db exec vitest run --coverage.enabled=false --maxWorkers=1 tests/query/ordered-source-loader-state-oracle.test.ts
+pnpm --filter @tanstack/db exec vitest run --config vitest.dist.config.ts --coverage.enabled=false --maxWorkers=1
+pnpm exec tsc --project packages/db/tsconfig.json --noEmit --rootDir .
+```
+
+The first native draft passed but its minified run failed because it read the
+internal `isRequesting` callback, which the existing cache renames. That failed
+instrument attempt is preserved separately. The final recorder uses release
+callback provenance already required by the existing continuation judgment.
+An earlier round-trip construction was rejected by the command arbitrary's
+identity requirement. No comparison, budget or prior construction was removed.
+
+ORC-001/002 retain the adopted laws and independent request ledger.
+ORC-003/009 explain the call boundary beside the driver and grammar.
+ORC-004 has original-trace reconstruction, axis ablation, maximum tails and
+six exclusions. ORC-005 observes actual callback entry, request issue and
+returned participants, without a missing-input hypothesis. ORC-006/010 have
+original-classifier, missing/wrong participant and missing-state controls at
+unchanged checkpoints. ORC-007 retains direct unit/seed/path replay and both
+normal campaigns. ORC-008 changes no semantic model state. ORC-011 introduces
+no shared semantic-model hypothesis. ORC-012 ties this record to final hashes.
+ORC-013 distinguishes blocked reentry from an initiating call and the stale
+self-release. ORC-014 makes no external-host transfer claim. ORC-015 declares
+the actual boundary and controls each builder. ORC-016 adds only shared-model
+histories, with no ordinary unit test or separate expected product answer.

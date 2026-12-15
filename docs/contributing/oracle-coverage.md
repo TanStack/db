@@ -13106,3 +13106,25 @@ This is controlled core evidence. The neighboring Effect's requests succeed;
 the witness does not give Effects a request-error retry contract. It supplies
 no provider or framework timing claim, whole-source mutation closure,
 comparative-array law, or resolution of the recorded framework anchors.
+
+
+## Ordered release-pass participant classification (2026-12-15)
+
+The existing ordered-source request-authority owner also declares
+`ordered-loader.blocked-release-participant`. Architecture blocks graph
+refinement during acquisition release, except the stale finite self-release.
+The recorder identifies that existing release boundary and requires no new
+request there. Its original exact-participant comparison still judges ordinary
+calls. The original CI counterexample stays a shared-driver fixed history.
+
+An adjunct grammar retains widths 1/2, offsets 0/1, installed extents 1/3,
+release errors and a complete generated suffix. Five fresh constructions reach
+25 blocked-release/pending-request boundaries per fixed/random campaign;
+generated histories reach 32 more. Five omission controls reject absent reach.
+Restoring the original classifier, removing an ordinary returned participant,
+and substituting another participant each fail the original comparison.
+All 2,558 native and 3,571 minified checks pass, including direct minified CI
+seed/path replay. The [versioned record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
+retains exact commands, hashes, builder controls and failed instrument attempts.
+This is a component-recorder repair. It changes no production contract,
+provider or framework promise and supplies no full-source mutation closure.
