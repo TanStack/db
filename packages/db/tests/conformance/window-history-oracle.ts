@@ -22,7 +22,7 @@
 import fc from 'fast-check'
 import { describe, expect } from 'vitest'
 import { atOracleCheckpoint } from '../oracle-failure-fidelity'
-import { oracleProperty, oracleRuns } from '../oracle-config'
+import { oracleCellId, oracleProperty, oracleRuns } from '../oracle-config'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -675,7 +675,11 @@ export function registerWindowHistoryOracle(
             // enumerated property replays each example per campaign name.
             oracleProperty({
               owns,
-              id: windowHistoryProperty(driver, `window-history-fixed`),
+              // One law per input form, each with its own cell id.
+              id: oracleCellId(
+                windowHistoryProperty(driver, `window-history-fixed`),
+                form,
+              ),
               law: {
                 statement: `An adapter-owned outer page move retains its Collection; a changed plan replaces it, and source writes keep the current page live.`,
                 authority: `conformance/contract.ts query identity and committed-window laws; maintainer window decision 2026-10-30 and independent-output decision 2026-11-03.`,
@@ -718,7 +722,10 @@ export function registerWindowHistoryOracle(
             })
             oracleProperty({
               owns,
-              id: windowHistoryProperty(driver, `window-history`),
+              id: oracleCellId(
+                windowHistoryProperty(driver, `window-history`),
+                form,
+              ),
               law: {
                 statement: `An adapter-owned outer page move retains its Collection; a changed plan replaces it, and source writes keep the current page live.`,
                 authority: `conformance/contract.ts query identity and committed-window laws; maintainer window decision 2026-10-30 and independent-output decision 2026-11-03.`,

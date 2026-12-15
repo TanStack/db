@@ -319,7 +319,8 @@ function checkRender(
   return pass
 }
 
-// Literal IDs let the replay manifest discover every receiving cell directly.
+// Each receiving cell has its own id, so a failure's printed replay line
+// names the cell that failed.
 // The tuples retain the complete source × identity × window-move grammar.
 const renderProperties = [
   [`preact.window-render.eager-derived-offset`, false, false, `offset`],

@@ -30,7 +30,7 @@ import {
   windowRows,
 } from '../../db/tests/conformance/window-history-oracle'
 import { atOracleCheckpoint } from '../../db/tests/oracle-failure-fidelity'
-import { oracleProperty } from '../../db/tests/oracle-config'
+import { oracleCellId, oracleProperty } from '../../db/tests/oracle-config'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -297,7 +297,15 @@ describe(`window changes at React commit`, () => {
           for (const move of [`offset`, `limit`, `both`] as const)
             describe(`${suspense ? `Suspense` : `ordinary`}/${scope}/${remote ? `on-demand` : `eager`}/${keyed ? `keyed` : `derived`}/${move}`, () => {
               oracleProperty({
-                id: `react.window-render`,
+                // One law per path, each with its own cell id.
+                id: oracleCellId(
+                  `react.window-render`,
+                  suspense ? `suspense` : `ordinary`,
+                  scope,
+                  remote ? `on-demand` : `eager`,
+                  keyed ? `keyed` : `derived`,
+                  move,
+                ),
                 law: {
                   statement: `Speculative page changes cannot mutate the committed Collection or acquire rows; committed page changes retain it.`,
                   authority: `packages/db/tests/conformance/contract.ts query identity and committed window laws; window-history-oracle.ts independent recomputation.`,
@@ -670,7 +678,14 @@ for (const client of [false, true])
                 order === `post-hook`),
           )
           oracleProperty({
-            id: `react.window-retry-ownership`,
+            // One law per path, each with its own cell id.
+            id: oracleCellId(
+              `react.window-retry-ownership`,
+              client ? `client` : `unscoped`,
+              keyed ? `keyed` : `derived`,
+              simultaneous ? `co-ready` : `borrower-first`,
+              order,
+            ),
             law: {
               statement: `A resumed mounted replacement owns an exclusive output and retains its page independently of a peer that finishes first.`,
               authority: `packages/db/tests/conformance/contract.ts exclusive output and retained window laws; maintainer independent Suspense-output decision 2026-11-03.`,
