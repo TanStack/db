@@ -267,7 +267,15 @@ describe(`symbol index comparison`, () => {
         observed.error =
           failure instanceof Error ? failure.message : String(failure)
       }
-      observe(`symbol comparisons`, observed)
+      // A wrong Symbol, function or cyclic object cannot enter the data
+      // trace directly. Its type is sufficient to violate a numeric result;
+      // preserve numeric values verbatim, including NaN and signed infinity.
+      observe(`symbol comparisons`, {
+        ...observed,
+        results: observed.results.map((value) =>
+          typeof value === `number` ? value : { invalidType: typeof value },
+        ),
+      })
       if (left.description === right.description)
         observe(
           `reach`,

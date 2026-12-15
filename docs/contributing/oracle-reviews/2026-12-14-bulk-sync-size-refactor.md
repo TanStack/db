@@ -387,3 +387,32 @@ returns over two local symbols. It establishes neither registered-symbol
 lifetime, mixed-kind order, array first-difference order, WHERE symbol ranges
 nor actual Collection/index delivery. Five refactor anchors and nine
 `ascComparator` anchors remain open. No full-function or readiness claim follows.
+
+
+## Invalid comparator results remain observations
+
+A self-generated authored mutant returns the original symbol from its
+self-comparison. Before this recorder change, run `a7069785b503` classified it
+as a crash: `OracleDataError` rejected the symbol before the numeric law
+could judge it. That was an observation gap, not a value-law rejection or
+a production defect on the baseline. The mutant was designed after inspecting
+the oracle and is not an independent challenge.
+
+The recorder now retains numeric results verbatim and records every nonnumeric
+result by its `typeof` tag. A symbol, function or cyclic object can therefore
+reach the existing numeric-validity check without trace serialization failing.
+The independent model, histories, sign freedoms, seeds and budgets are unchanged.
+
+Final Linux run `eb729c661f42`, seed `20261215`, passes both 13-check baselines
+with zero nondeterminism. It rejects all five original symbol anchors and
+the authored invalid-result control under registered laws. The full comparison
+owner remains **218/218**, and core TypeScript checking passes. The original
+symbol reach controls alter only identity-state observations; the normal
+numeric returns and all required states remain unchanged by the new encoding.
+
+A separate framework report records the reference-kind `>` to `>=` anchor.
+The captured kinds admit only 0, 1 and 2, and the enclosing branch requires
+different kinds. All six admitted unequal pairs produce the same signs under
+both operators. Equal-kind pairs do not reach that return. The anchored gap
+remains open, with no guard removal or new expectation. The two typed BTree
+guards, other open anchors and array-law question also remain open.
