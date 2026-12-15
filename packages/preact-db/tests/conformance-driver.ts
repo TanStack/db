@@ -70,6 +70,27 @@ function makeHandle(hook: MountedHook<any>): LiveQueryHandle {
         health: r?.health,
       })
     },
+    rows() {
+      return {
+        data: hook.result.current?.data,
+        state: hook.result.current?.state,
+        collection: hook.result.current?.collection,
+      }
+    },
+    statusSurface() {
+      return {
+        status: hook.result.current?.status,
+        isEnabled: hook.result.current?.isEnabled,
+        isLoading: hook.result.current?.isLoading,
+        isReady: hook.result.current?.isReady,
+        isIdle: hook.result.current?.isIdle,
+        isLoadingError: hook.result.current?.isLoadingError,
+        isCrashed: hook.result.current?.isCrashed,
+        isCleanedUp: hook.result.current?.isCleanedUp,
+        isSyncError: hook.result.current?.isSyncError,
+        health: hook.result.current?.health,
+      }
+    },
     flush: settle,
     async apply(fn: () => void) {
       await act(async () => {

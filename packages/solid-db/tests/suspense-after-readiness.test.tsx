@@ -5,8 +5,8 @@
  * query's initial-query readiness, a source's sync problem leaves the query's
  * status and rows alone and shows on the source's node. A Suspense boundary
  * therefore keeps showing the rows: it does not fall back, and nothing throws.
- * The shared conformance scenario `sync-errors-after-readiness` checks the
- * same law for the hook without a Suspense boundary.
+ * The shared status oracle's health and lifecycle laws check the same law for
+ * the hook without a Suspense boundary.
  */
 import { describe, expect, it } from 'vitest'
 import { render, waitFor } from '@solidjs/testing-library'

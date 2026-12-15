@@ -7,6 +7,7 @@
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
 import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
+import { registerStatusOracle } from '../../db/tests/conformance/status-oracle'
 import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
 import { angularDriver, installAngularTestBed } from './conformance-driver'
 
@@ -16,6 +17,9 @@ registerBindingRetentionOracle(angularDriver, {
   owns: [`src/index.ts#injectLiveQuery`],
 })
 registerPoolingOracle(angularDriver, {
+  owns: [`src/index.ts#injectLiveQuery`],
+})
+registerStatusOracle(angularDriver, {
   owns: [`src/index.ts#injectLiveQuery`],
 })
 registerResultShapeOracle(angularDriver, {

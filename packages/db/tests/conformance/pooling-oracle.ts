@@ -32,7 +32,8 @@
  * shares only when its config passes `pooledLiveQueries` and holds no option
  * other than `query`, `pool`, `gcTime` and the hook's `queryKey`.
  *
- * - Pool sharing: at every settled checkpoint, the source has one subscriber
+ * - Pool sharing: at every settled checkpoint, counted once a Collection a
+ *   parameter change replaced has retired, the source has one subscriber
  *   per set of equality fields among sharing bindings, plus one per other
  *   binding, and none after every binding unmounts.
  * - Pooled rows: at every settled checkpoint, each binding publishes the
@@ -680,8 +681,20 @@ function poolDriver(driver: LiveQueryDriver) {
           if (step.kind === `switch`) {
             const handle = controllable(step.binding)
             const before = handle.publications().length
+            const replaced = handle.collection()
             await handle.setParam(step.to)
             await settle()
+            // The checkpoint counts once the Collection the switch replaced
+            // has retired: when it retires is the binding retention law's,
+            // so the wait has the bound the unmount checkpoint has.
+            if (replaced && replaced !== handle.collection()) {
+              const deadline = performance.now() + UNMOUNT_BOUND_MS
+              while (
+                replaced.status !== `cleaned-up` &&
+                performance.now() < deadline
+              )
+                await new Promise((resolve) => setTimeout(resolve, 5))
+            }
             observe(
               `step ${index}`,
               seen([logOf(handle, step.binding, before)]),
@@ -1515,7 +1528,7 @@ const laws: Record<
   }
 > = {
   'pool sharing': {
-    statement: `At every settled checkpoint, a source read by equality-filtered bindings has one subscriber per set of equality fields among the bindings whose config passes pooledLiveQueries beside no option other than query, pool, gcTime and the hook's queryKey, plus one per other binding, whatever their equality values; after every binding unmounts it has none within ${UNMOUNT_BOUND_MS} ms.`,
+    statement: `At every settled checkpoint, counted after a Collection that a parameter change replaced has retired (within ${UNMOUNT_BOUND_MS} ms), a source read by equality-filtered bindings has one subscriber per set of equality fields among the bindings whose config passes pooledLiveQueries beside no option other than query, pool, gcTime and the hook's queryKey, plus one per other binding, whatever their equality values; after every binding unmounts it has none within ${UNMOUNT_BOUND_MS} ms.`,
     authority: `packages/db/tests/conformance/contract.ts features.pooledEqFilters (queries that pass pooledLiveQueries and filter only by eq on one source share one source subscription per filtered field set; pooling is opt-in per query); docs/guides/live-queries.md, pooling: "A pooled config can contain only query, pool, and gcTime, plus the hook's queryKey. Any other option, including autoIndex, defaultIndexType, or an explicitly supplied undefined field, compiles its own Collection." Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: the sharing law takes the guide's rule, and a queryKey, which the hook consumes, does not stop a config from pooling.`,
     check: checkSharing,
   },

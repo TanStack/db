@@ -59,6 +59,11 @@ const frameworkFamilies: ReadonlyArray<
     `pooling-oracle.ts`,
   ],
   [
+    hookDrivers,
+    `status.lifecycle status.flags status.rows status.health`,
+    `status-oracle.ts`,
+  ],
+  [
     Object.keys(frameworkOwners) as Array<FrameworkDriver>,
     `window-history pending-window-history publication-window-history peer-window-history`,
     `window-history-oracle.ts`,
@@ -3318,7 +3323,8 @@ function directReplayTestName(property: string): string | undefined {
   if (property.startsWith(`framework.`)) {
     if (
       property.includes(`.binding-retention.`) ||
-      property.includes(`.pooling.`)
+      property.includes(`.pooling.`) ||
+      property.includes(`.status.`)
     )
       return `${property.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)} > random seed`
     switch (property.split(`.`).at(-1)) {

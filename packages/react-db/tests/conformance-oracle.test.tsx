@@ -13,6 +13,7 @@ import { afterAll } from 'vitest'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
 import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
+import { registerStatusOracle } from '../../db/tests/conformance/status-oracle'
 import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
 import {
   mountControllableWith,
@@ -27,6 +28,9 @@ registerBindingRetentionOracle(reactDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 registerPoolingOracle(reactDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerStatusOracle(reactDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 for (const driver of [reactDriver, reactDependencyListDriver]) {

@@ -201,7 +201,8 @@ const resultShapeDrivers = [
   `angular`,
   `svelte`,
 ]
-// The six hooks that register the binding retention and pooling families.
+// The six hooks that register the binding retention, pooling and status
+// families.
 const hookDrivers = [`react`, `preact`, `vue`, `solid`, `angular`, `svelte`]
 const keyedDrivers = [
   `react`,
@@ -323,6 +324,15 @@ const familyRows: ReadonlyArray<FamilyRow> = [
     needle: () => `framework.\${id}.pooling.`,
     product: true,
   },
+  {
+    family: `status`,
+    drivers: hookDrivers,
+    laws: [`lifecycle`, `flags`, `rows`, `health`],
+    module: `status-oracle`,
+    registration: `registerStatusOracle(`,
+    needle: () => `framework.\${id}.status.`,
+    product: true,
+  },
 ]
 
 // Every originating-driver product: the driver and family pairs that the
@@ -344,7 +354,7 @@ function frameworkRoute(property: string): {
 } {
   const [, driver = ``, ...rest] = property.split(`.`)
   const tail = rest.join(`.`)
-  // A family with laws (binding retention, pooling) puts the law after its
+  // A family with laws (binding retention, pooling, status) puts the law after its
   // name; any other family is the whole tail.
   const lawFamily = familyRows.find(
     (row) => row.laws !== undefined && tail.startsWith(`${row.family}.`),

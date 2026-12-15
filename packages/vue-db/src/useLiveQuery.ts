@@ -1,10 +1,8 @@
 import { computed, reactive, ref, shallowRef, toValue, watchEffect } from 'vue'
 import {
   createLiveQueryObserver,
-  getLiveQueryStatusFlags,
   getPublicCollection,
   isCollection,
-  isSingleResultCollection,
   resolveLiveQueryValue,
 } from '@tanstack/db'
 import type {
@@ -13,11 +11,10 @@ import type {
   CollectionStatus,
   Context,
   GetResult,
-  HealthNode,
   InferResultType,
   InitialQueryBuilder,
   LiveQueryHookConfig,
-  LiveQueryObserver,
+  LiveQuerySnapshot,
   LiveQueryStatusFlags,
   NonSingleResult,
   QueryBuilder,
@@ -33,18 +30,6 @@ function snapshotRows(data: unknown): Array<any> {
   return data === undefined ? [] : [data]
 }
 
-/**
- * Return type for useLiveQuery hook
- * @property state - Reactive Map of query results (key → item)
- * @property data - Reactive array of query results in order, or single result for findOne queries
- * @property collection - The underlying query collection instance
- * @property status - Current query status
- * @property isLoading - True while initial query data is loading
- * @property isReady - True when query has received first data and is ready
- * @property isIdle - True when query hasn't started yet
- * @property isLoadingError - True when the first load failed
- * @property isCleanedUp - True when query has been cleaned up
- */
 /** The status and flag refs every `useLiveQuery` result has. */
 export type UseLiveQueryFlags = {
   status: ComputedRef<CollectionStatus>
@@ -52,30 +37,40 @@ export type UseLiveQueryFlags = {
   [K in keyof LiveQueryStatusFlags]: ComputedRef<LiveQueryStatusFlags[K]>
 }
 
+/**
+ * Return type for useLiveQuery hook
+ * @property state - Reactive Map of query results (key → item)
+ * @property data - Reactive array of query results in order, or single result for findOne queries
+ * @property collection - The underlying query collection instance
+ * @property status - Current query status
+ * @property isEnabled - False only for a disabled query
+ * @property isLoading - True while initial query data is loading
+ * @property isReady - True when query has received first data and is ready
+ * @property isIdle - True when query hasn't started yet
+ * @property isLoadingError - True when the first load failed
+ * @property isCleanedUp - True when query has been cleaned up
+ */
 export interface UseLiveQueryReturn<
   TContext extends Context,
 > extends UseLiveQueryFlags {
   state: ComputedRef<Map<string | number, GetResult<TContext>>>
   data: ComputedRef<InferResultType<TContext>>
   collection: ComputedRef<Collection<GetResult<TContext>, string | number, {}>>
+  isEnabled: ComputedRef<true>
 }
 
-type InferConditionalResultType<TContext extends Context> =
-  TContext extends SingleResult
-    ? InferResultType<TContext> | []
-    : InferResultType<TContext>
-
+/** A query that can be disabled: then it has no `data`, `state` or `collection`. */
 export type ConditionalUseLiveQueryReturn<TContext extends Context> = Omit<
   UseLiveQueryReturn<TContext>,
-  `data` | `collection` | `status`
+  `state` | `data` | `collection` | `status` | `isEnabled`
 > & {
-  data: ComputedRef<InferConditionalResultType<TContext>>
-  collection: ComputedRef<Collection<
-    GetResult<TContext>,
-    string | number,
-    {}
-  > | null>
+  state: ComputedRef<Map<string | number, GetResult<TContext>> | undefined>
+  data: ComputedRef<InferResultType<TContext> | undefined>
+  collection: ComputedRef<
+    Collection<GetResult<TContext>, string | number, {}> | undefined
+  >
   status: ComputedRef<CollectionStatus | `disabled`>
+  isEnabled: ComputedRef<boolean>
 }
 
 export interface UseLiveQueryReturnWithCollection<
@@ -86,6 +81,7 @@ export interface UseLiveQueryReturnWithCollection<
   state: ComputedRef<Map<TKey, T>>
   data: ComputedRef<Array<T>>
   collection: ComputedRef<Collection<T, TKey, TUtils>>
+  isEnabled: ComputedRef<true>
 }
 
 export interface UseLiveQueryReturnWithSingleResultCollection<
@@ -96,6 +92,7 @@ export interface UseLiveQueryReturnWithSingleResultCollection<
   state: ComputedRef<Map<TKey, T>>
   data: ComputedRef<T | undefined>
   collection: ComputedRef<Collection<T, TKey, TUtils> & SingleResult>
+  isEnabled: ComputedRef<true>
 }
 
 /**
@@ -264,7 +261,7 @@ export function useLiveQuery<
 export function useLiveQuery(
   configOrQueryOrCollection: any,
   deps: Array<MaybeRefOrGetter<unknown>> = [],
-): UseLiveQueryReturn<any> | UseLiveQueryReturnWithCollection<any, any, any> {
+): ConditionalUseLiveQueryReturn<any> {
   let previousCollection: ReturnType<typeof resolveLiveQueryValue> = null
   const resolveNext = (value: unknown) =>
     (previousCollection = resolveLiveQueryValue(value, {
@@ -302,11 +299,7 @@ export function useLiveQuery(
             `Or switch to syncMode "eager" if you want all data to sync automatically.`,
         )
       }
-      // It's already a collection, ensure sync is started for Vue hooks
-      // Only start sync if the collection is in idle state
-      if (unwrappedParam.status === `idle`) {
-        unwrappedParam.startSyncImmediate()
-      }
+      // The observer's subscription starts an idle Collection's sync.
       previousCollection = null
       return unwrappedParam
     }
@@ -344,31 +337,17 @@ export function useLiveQuery(
   // Reactive data array that maintains sorted order
   const internalData = ref<Array<any>>([])
 
-  // Returns single item for singleResult collections, array otherwise. The
-  // effect below sets `singleResult`, so reading data never compiles a query.
-  const singleResult = ref(false)
-  const data = computed(() =>
-    singleResult.value ? internalData.value[0] : internalData.value,
-  )
+  // The current observer's snapshot. Status, every flag, health and
+  // `isEnabled` project from it; a disabled input has a disabled observer.
+  // The effect below runs during setup and sets it before anything reads it.
+  const snapshot = shallowRef<LiveQuerySnapshot<any, any>>()
+  const field = <K extends keyof LiveQuerySnapshot<any, any>>(key: K) =>
+    computed(() => snapshot.value![key])
 
-  // Track collection status reactively
-  const status = ref(
-    collection.value ? collection.value.status : (`disabled` as const),
-  )
-  const health = shallowRef<HealthNode | undefined>(undefined)
-  // Every status flag comes from the shared rule; a disabled query is ready.
-  const flags = computed(() =>
-    getLiveQueryStatusFlags(status.value as CollectionStatus, health.value),
-  )
-
-  // The shared observer owns subscription, the ready-race, and status; Vue
-  // materializes into its own reactive map (granular) + ordered array.
-  const syncFromObserver = (observer: LiveQueryObserver<any, any>) => {
-    const snapshot = observer.getSnapshot()
-    status.value = snapshot.status as CollectionStatus
-    health.value = snapshot.health
-    internalData.value = snapshotRows(snapshot.data)
-  }
+  // Resolve at setup, so an input that cannot resolve throws from
+  // useLiveQuery in every build: Vue rethrows an effect's error only in
+  // development.
+  void collection.value
 
   // Watch for collection changes and subscribe to updates
   watchEffect((onInvalidate) => {
@@ -380,19 +359,18 @@ export function useLiveQuery(
 
     const { collection: currentCollection, error } = resolved.value
     if (error !== undefined) throw error
-    singleResult.value =
-      !!currentCollection && isSingleResultCollection(currentCollection)
 
-    // Handle null collection (disabled query)
-    if (!currentCollection) {
-      status.value = `disabled` as const
-      health.value = undefined
-      return
+    // The shared observer owns subscription, the ready-race, and status; Vue
+    // materializes into its own reactive map (granular) + ordered array.
+    const observer = createLiveQueryObserver(currentCollection)
+    // Write the snapshot without reading the ref: the effect must not track it.
+    const syncFromObserver = () => {
+      const next = (snapshot.value = observer.getSnapshot())
+      internalData.value = snapshotRows(next.data)
     }
 
     // Initial rows arrive as the observer's first delta (includeInitialState);
     // apply them and every subsequent delta granularly to the reactive map.
-    const observer = createLiveQueryObserver(currentCollection)
     observer.subscribe((changes: Array<ChangeMessage<any>> | undefined) => {
       if (changes) {
         for (const change of changes) {
@@ -414,9 +392,9 @@ export function useLiveQuery(
           state.set(key, value)
         }
       }
-      syncFromObserver(observer)
+      syncFromObserver()
     })
-    syncFromObserver(observer)
+    syncFromObserver()
 
     // Cleanup when effect is invalidated
     onInvalidate(() => {
@@ -425,17 +403,28 @@ export function useLiveQuery(
   })
 
   return {
-    state: computed(() => state),
-    data,
-    collection: computed(() => getPublicCollection(collection.value)),
-    status: computed(() => status.value),
-    isLoading: computed(() => flags.value.isLoading),
-    isReady: computed(() => flags.value.isReady || status.value === `disabled`),
-    isIdle: computed(() => flags.value.isIdle),
-    isLoadingError: computed(() => flags.value.isLoadingError),
-    isCrashed: computed(() => flags.value.isCrashed),
-    isCleanedUp: computed(() => flags.value.isCleanedUp),
-    isSyncError: computed(() => flags.value.isSyncError),
-    health: computed(() => health.value),
+    // A disabled query has no rows: its `data` and `state` are undefined.
+    state: computed(() => (snapshot.value!.isEnabled ? state : undefined)),
+    // An array query's snapshot data is an array. A findOne query's is its
+    // row, and a disabled query's is undefined, which the emptied ordered
+    // array gives as its first element.
+    data: computed(() =>
+      Array.isArray(snapshot.value!.data)
+        ? internalData.value
+        : internalData.value[0],
+    ),
+    collection: computed(
+      () => getPublicCollection(collection.value) ?? undefined,
+    ),
+    status: field(`status`),
+    isEnabled: field(`isEnabled`),
+    isLoading: field(`isLoading`),
+    isReady: field(`isReady`),
+    isIdle: field(`isIdle`),
+    isLoadingError: field(`isLoadingError`),
+    isCrashed: field(`isCrashed`),
+    isCleanedUp: field(`isCleanedUp`),
+    isSyncError: field(`isSyncError`),
+    health: field(`health`),
   }
 }

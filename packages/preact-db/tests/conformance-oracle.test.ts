@@ -7,6 +7,7 @@
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
 import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
+import { registerStatusOracle } from '../../db/tests/conformance/status-oracle'
 import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
 import { preactDriver } from './conformance-driver'
 
@@ -14,6 +15,9 @@ registerBindingRetentionOracle(preactDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 registerPoolingOracle(preactDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerStatusOracle(preactDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 registerResultShapeOracle(preactDriver, {

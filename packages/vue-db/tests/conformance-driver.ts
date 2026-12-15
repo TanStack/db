@@ -59,10 +59,32 @@ export function makeHandle(result: any, scope: ReturnType<typeof effectScope>) {
         isLoadingError: result.isLoadingError?.value,
         isCrashed: result.isCrashed?.value,
         isSyncError: result.isSyncError?.value,
-        // vue-db exposes no `isEnabled`; derive it from status (status-derived).
-        isEnabled: result.status?.value !== `disabled`,
+        // Read the hook's real `isEnabled` field so the suite catches a broken
+        // one instead of deriving it from status.
+        isEnabled: result.isEnabled?.value,
         health: result.health?.value,
       })
+    },
+    rows() {
+      return {
+        data: result.data?.value,
+        state: result.state?.value,
+        collection: result.collection?.value,
+      }
+    },
+    statusSurface() {
+      return {
+        status: result.status?.value,
+        isEnabled: result.isEnabled?.value,
+        isLoading: result.isLoading?.value,
+        isReady: result.isReady?.value,
+        isIdle: result.isIdle?.value,
+        isLoadingError: result.isLoadingError?.value,
+        isCrashed: result.isCrashed?.value,
+        isCleanedUp: result.isCleanedUp?.value,
+        isSyncError: result.isSyncError?.value,
+        health: result.health?.value,
+      }
     },
     flush: settle,
     async apply(fn: () => void) {
@@ -140,7 +162,15 @@ function mountControllable<P>(
         : useLiveQuery((q: any) => build(q, param.value), [() => param.value])
     // Vue renders the value present at each pre-flush.
     watch(
-      () => [query.data.value, [...query.state.value.values()]],
+      // A disabled input has no state map, whatever the overload's type says.
+      () => [
+        query.data.value,
+        [
+          ...((
+            query.state.value as Map<unknown, unknown> | undefined
+          )?.values() ?? []),
+        ],
+      ],
       ([data]) => published.record(data, query.state.value),
       { flush: `pre`, immediate: true },
     )
@@ -168,7 +198,7 @@ export const vueDriver: LiveQueryDriver = {
   parameterObservationCut: `nextTick before a later task`,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
-  disabledRepresentation: `empty-reactive`,
+  disabledRepresentation: `absent`,
   ops: { eq, gt, count, sum, coalesce, groupKeys, createOptimisticAction },
   indexTypes: { basic: BasicIndex, btree: BTreeIndex },
   ...sources,

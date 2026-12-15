@@ -246,7 +246,7 @@ function TaskList() {
 | `idle` | `isIdle` | Sync has not started. | Nothing yet. |
 | `loading` | `isLoading` | The first data is on its way. | Show a placeholder. |
 | `ready` | `isReady` | The data can be shown. | Show it. Check `isSyncError` for a banner. |
-| `error` | `isLoadingError` | The first load failed. There is nothing to show. | Show a failure screen and offer `reload()`. |
+| `error` | `isLoadingError` | The first load failed. It never became ready, so its data is not complete. | Show a failure screen and offer `reload()`. |
 | `crashed` | `isCrashed` | Local storage broke. Nothing recovers it in place. | Clean it up with its dependents and start it again (see [When a Collection crashes](#when-a-collection-crashes)). |
 | `cleaned-up` | `isCleanedUp` | The Collection was cleaned up. | Nothing. |
 
@@ -254,10 +254,16 @@ Two rules make `status` predictable:
 
 - **After a query has shown data, only a crash changes its status.** A dropped
   connection, a failed refetch, or a backend that stops answering appears in
-  `health`. `isLoadingError` therefore always means "nothing to show yet".
+  `health`. `isLoadingError` therefore always means the query never became
+  ready.
 - **A query takes the worst status of its sources until it is ready.** If any
   source fails its first load, the query's status is `error`, and `preload()`
   rejects with the cause.
+
+When a query reaches `error` or `crashed`, the rows it already showed stay;
+they no longer update. A query created after its source failed shows that
+status with no rows: nothing reloads the source for it, so call `reload()`
+(or clean up a crashed Collection) to load again.
 
 `isError` is removed. Use `isLoadingError` and `isCrashed`, which need
 different handling.

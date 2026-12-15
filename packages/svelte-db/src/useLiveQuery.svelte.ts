@@ -12,7 +12,6 @@ import {
   getStableValueHash,
   identifyLiveQuery,
   isCollection,
-  isSingleResultCollection,
   prepareLiveQueryValue,
   rejectLiveQueryInput,
   releaseDeferredOnReclaim,
@@ -41,12 +40,6 @@ import type {
 
 const DEFAULT_GC_TIME_MS = 1
 
-/** Copy a snapshot's ordered rows; a single-result query's `data` is one row. */
-function snapshotRows(data: unknown): Array<any> {
-  if (Array.isArray(data)) return [...data]
-  return data === undefined ? [] : [data]
-}
-
 /**
  * Return type for useLiveQuery hook
  * @property state - Reactive Map of query results (key → item)
@@ -60,6 +53,7 @@ function snapshotRows(data: unknown): Array<any> {
  * @property isCrashed - True when local storage or an invariant broke
  * @property isSyncError - True when data is shown and `health` has a problem
  * @property isCleanedUp - True when query has been cleaned up
+ * @property isEnabled - False while the query function returns null or undefined
  */
 export interface UseLiveQueryReturn<
   T extends object,
@@ -69,19 +63,22 @@ export interface UseLiveQueryReturn<
   data: TData
   collection: Collection<T, string | number, {}>
   status: CollectionStatus
+  isEnabled: true
 }
 
-type InferConditionalResultType<TContext extends Context> =
-  TContext extends SingleResult
-    ? InferResultType<TContext> | []
-    : InferResultType<TContext>
-
-export type ConditionalUseLiveQueryReturn<
+/**
+ * Return type for a query function that can return null or undefined. While
+ * it does, the query is disabled, and `data` and `state` are `undefined`.
+ */
+export interface ConditionalUseLiveQueryReturn<
   T extends object,
   TData = Array<T>,
-> = Omit<UseLiveQueryReturn<T, TData>, `collection` | `status`> & {
-  collection: Collection<T, string | number, {}> | null
+> extends LiveQueryStatusFlags {
+  state: Map<string | number, T> | undefined
+  data: TData | undefined
+  collection: Collection<T, string | number, {}> | undefined
   status: CollectionStatus | `disabled`
+  isEnabled: boolean
 }
 
 export interface UseLiveQueryReturnWithCollection<
@@ -94,6 +91,7 @@ export interface UseLiveQueryReturnWithCollection<
   data: TData
   collection: Collection<T, TKey, TUtils>
   status: CollectionStatus
+  isEnabled: true
 }
 
 type MaybeGetter<T> = T | (() => T)
@@ -211,10 +209,7 @@ export function useLiveQuery<TContext extends Context>(
     q: InitialQueryBuilder,
   ) => QueryBuilder<TContext> | undefined | null,
   deps?: Array<() => unknown>,
-): ConditionalUseLiveQueryReturn<
-  GetResult<TContext>,
-  InferConditionalResultType<TContext>
->
+): ConditionalUseLiveQueryReturn<GetResult<TContext>, InferResultType<TContext>>
 
 /**
  * Create a live query using configuration object
@@ -328,7 +323,7 @@ export function useLiveQuery<
 export function useLiveQuery(
   configOrQueryOrCollection: any,
   deps: Array<() => unknown> = [],
-): UseLiveQueryReturn<any> | UseLiveQueryReturnWithCollection<any, any, any> {
+): ConditionalUseLiveQueryReturn<any, unknown> {
   const context = useDbContext()
   const contextDbClient = context?.client
   // Source Collection IDs this hook's client-backed queries read, kept until
@@ -520,8 +515,8 @@ export function useLiveQuery(
   // Reactive state that gets updated granularly through change events
   const state = new SvelteMap<string | number, any>(initialSnapshot.state ?? [])
 
-  // Replace the array reactively without wrapping borrowed rows.
-  let internalData = $state.raw<Array<any>>(snapshotRows(initialSnapshot.data))
+  // Replace the result reactively without wrapping borrowed rows.
+  let internalData = $state.raw(initialSnapshot.data)
 
   // The observer already derives status flags and health coherently. Keep its
   // snapshot, then project each metadata field through its own derived value
@@ -553,7 +548,7 @@ export function useLiveQuery(
           state.set(key, value)
         }
       }
-      internalData = snapshotRows(snapshot.data)
+      internalData = snapshot.data
     })
   }
 
@@ -606,22 +601,26 @@ export function useLiveQuery(
     }
   })
 
+  // A disabled query has no keyed rows: its `state`, like its `data`, is
+  // `undefined`.
+  const isEnabled = $derived(metadata.isEnabled)
   // Every read goes through the compiled query, so a query the hook rejected
   // throws on each read instead of serving the previous query's state.
   const result = {
     get state() {
       resolved
-      return state
+      return isEnabled ? state : undefined
     },
     get data() {
-      const currentCollection = resolved.collection
-      if (currentCollection && isSingleResultCollection(currentCollection)) {
-        return internalData[0]
-      }
+      resolved
       return internalData
     },
     get collection() {
-      return getPublicCollection(resolved.collection)
+      return getPublicCollection(resolved.collection) ?? undefined
+    },
+    get isEnabled() {
+      resolved
+      return isEnabled
     },
   }
   for (const field of [
@@ -646,5 +645,8 @@ export function useLiveQuery(
     })
   }
   return result as typeof result &
-    Pick<UseLiveQueryReturn<any>, `status` | keyof LiveQueryStatusFlags>
+    Pick<
+      ConditionalUseLiveQueryReturn<any>,
+      `status` | keyof LiveQueryStatusFlags
+    >
 }

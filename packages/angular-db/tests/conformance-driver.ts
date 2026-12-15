@@ -116,10 +116,30 @@ export function makeHandle(result: any, destroy: () => void): LiveQueryHandle {
         isLoadingError: result.isLoadingError(),
         isCrashed: result.isCrashed(),
         isSyncError: result.isSyncError(),
-        // angular-db exposes no `isEnabled`; derive it from status (status-derived).
-        isEnabled: result.status() !== `disabled`,
+        isEnabled: result.isEnabled(),
         health: result.health(),
       })
+    },
+    rows() {
+      return {
+        data: result.data(),
+        state: result.state(),
+        collection: result.collection(),
+      }
+    },
+    statusSurface() {
+      return {
+        status: result.status?.(),
+        isEnabled: result.isEnabled?.(),
+        isLoading: result.isLoading?.(),
+        isReady: result.isReady?.(),
+        isIdle: result.isIdle?.(),
+        isLoadingError: result.isLoadingError?.(),
+        isCrashed: result.isCrashed?.(),
+        isCleanedUp: result.isCleanedUp?.(),
+        isSyncError: result.isSyncError?.(),
+        health: result.health?.(),
+      }
     },
     async flush() {
       await settle()
@@ -223,7 +243,7 @@ export const angularDriver: LiveQueryDriver = {
   parameterObservationCut: `synchronous Signal read before effects`,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
-  disabledRepresentation: `empty-reactive`,
+  disabledRepresentation: `absent`,
   ops: { eq, gt, count, sum, coalesce, groupKeys, createOptimisticAction },
   indexTypes: { basic: BasicIndex, btree: BTreeIndex },
   ...sources,

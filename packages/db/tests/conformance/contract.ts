@@ -163,19 +163,35 @@ export interface LaggingSourceHandle<
   settleNext: () => void
 }
 
-/**
- * A source Collection that reaches Collection readiness at once with its
- * initial rows, then lets the scenario play its sync adapter's reports.
- */
-export interface SyncSourceHandle<
+/** How a controlled source starts. */
+export interface ControlledSourceOptions<T extends { id: string } = Row> {
+  rows: ReadonlyArray<T>
+  /**
+   * `ready` and `loading` write `rows` first; `fails` calls `fail()` and
+   * `crashes` throws, both in the first sync run.
+   */
+  start: `ready` | `loading` | `fails` | `crashes`
+  syncMode: `eager` | `on-demand`
+}
+
+/** A source whose sync run a history drives (see `makeControlledSource`). */
+export interface ControlledSourceHandle<
   T extends { id: string } = Row,
 > extends SourceHandle<T> {
-  /** The sync adapter reports a problem and keeps trying: a `failureReason`. */
-  reportError: (error: unknown) => void
-  /** The sync adapter stops after readiness: the node's `error`. */
+  /** Whether `startSyncImmediate` returned, or the error it threw. */
+  startup: { returned: true } | { returned: false; error: unknown }
+  /** The value a `fails` or `crashes` start fails with. */
+  startupError: Error
+  markReady: () => void
+  /** Settle every pending on-demand subset request. */
+  settle: () => void
+  loadsPending: () => number
+  /** The sync run's `fail()`. */
   fail: (error: unknown) => void
-  /** The sync adapter reports that sync works again. */
-  reportHealthy: () => void
+  /** Reload into a run whose sync function throws `error`: a crash. */
+  crash: (error: unknown) => Promise<void>
+  reportError: (error: unknown) => void
+  reportHealthy: (...error: [] | [unknown]) => void
 }
 
 /**
@@ -229,7 +245,12 @@ export interface ConformanceResult {
 /** A query-builder callback, e.g. `(q) => q.from({ items: source.collection })`. */
 export type QueryBuild = (q: any) => any
 
-/** The status flags and health tree of a result, without its rows. */
+/**
+ * Every status field of a result, without its rows: `status`, the eight flags
+ * the guides document beside it, and the health tree. A driver reads each
+ * field from the hook as the hook gives it, and checks or repairs none, so a
+ * missing or wrong field reaches the law that owns it.
+ */
 export type ConformanceStatusSurface = Pick<
   ConformanceResult,
   | `status`
@@ -237,19 +258,30 @@ export type ConformanceStatusSurface = Pick<
   | `isLoadingError`
   | `isCrashed`
   | `isSyncError`
+  | `isEnabled`
   | `health`
->
+> & {
+  isLoading: boolean
+  isIdle: boolean
+  isCleanedUp: boolean
+}
 
 /** A mounted live query under test. */
 export interface LiveQueryHandle {
   current: () => ConformanceResult
   /**
-   * Read the status flags and health tree without reading `data`. Required
-   * when the driver's `errorSurface` is `throw`: reading `data` then throws
-   * for an error boundary, but the hook's flags stay readable, and they must
-   * still tell a loading error (`isLoadingError`) from a crash (`isCrashed`).
+   * Read the status fields without reading `data`. For a driver whose
+   * `errorSurface` is `throw`, reading `data` throws for an error boundary,
+   * but the hook's flags stay readable, and they must still tell a loading
+   * error (`isLoadingError`) from a crash (`isCrashed`).
    */
-  statusSurface?: () => ConformanceStatusSurface
+  statusSurface: () => ConformanceStatusSurface
+  /**
+   * Read `data`, `state` and `collection` as the hook gives them, with no
+   * check. For a driver whose `errorSurface` is `throw`, reading a failed
+   * result throws.
+   */
+  rows: () => { data: unknown; state: unknown; collection: unknown }
   /** Public fallback visibility for a hook that suspends before initial readiness. */
   isSuspended?: () => boolean
   /** The live-query Collection currently backing this result. */
@@ -338,12 +370,6 @@ export interface LiveQueryDriver {
   wrapSnapshotValue?: <T extends object>(value: T) => T
   /** Local-only sources return actual transactions; host proxies enter initially. */
   snapshotSourceUsesDraft?: boolean
-  /** Create a source that starts `loading` and readies on demand (keyed by `id`). */
-  makeDeferredSource: <T extends { id: string }>() => DeferredSourceHandle<T>
-  /** Create a ready source whose sync adapter reports the scenario controls. */
-  makeSyncSource: <T extends { id: string }>(
-    initialData: ReadonlyArray<T>,
-  ) => SyncSourceHandle<T>
   /** Create an on-demand source that lags behind its settled subset (keyed by `id`). */
   makeLaggingSource: <T extends { id: string }>() => LaggingSourceHandle<T>
   /**
@@ -355,15 +381,14 @@ export interface LiveQueryDriver {
     opts?: { startSync?: boolean; gcTime?: number },
   ) => { collection: Collection<any, any, any> }
   /**
-   * Create a source that fails during startup: `fail` calls `fail()` before
-   * the first ready (`status: 'error'`), `crash` throws from its sync function
-   * (`status: 'crashed'`).
+   * Create a source whose lifecycle a history plays step by step through the
+   * public sync contract (controlled-source.ts): it starts ready, loading,
+   * failed or crashed, eagerly or on demand, then takes writes, `markReady`,
+   * settled subset requests, `fail`, a crash, and the sync reports.
    */
-  makeErrorSource: (kind: `fail` | `crash`) => {
-    collection: Collection<any, any, any>
-    expectedError: Error
-    startup: { returned: true } | { returned: false; error: unknown }
-  }
+  makeControlledSource: <T extends { id: string }>(
+    options: ControlledSourceOptions<T>,
+  ) => ControlledSourceHandle<T>
   /** Mount a live query from a query-builder callback. */
   mount: (build: QueryBuild) => LiveQueryHandle
   /**
@@ -411,7 +436,7 @@ export interface LiveQueryDriver {
   /** No active waivers. Kept empty in drivers to make this boundary explicit. */
   limits?: ReadonlyArray<never>
   /**
-   * How the adapter surfaces a query error (see the `error-status` scenario):
+   * How the adapter surfaces a query error (the status oracle's rows law):
    * - `flag` (default): a readable `isLoadingError`/`status === 'error'` on the result.
    * - `throw`: reading the errored result throws, for a framework error boundary
    *   to catch (e.g. Solid's `createResource`/`<ErrorBoundary>` model).

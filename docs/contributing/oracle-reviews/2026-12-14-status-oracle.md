@@ -1,0 +1,197 @@
+# Status oracle: the third conformance-oracle slice
+
+This record covers the status slice of the move of the shared conformance
+suite to `oracleProperty` (#2541, #2553), on the branch
+`test/conformance-status-oracle`, based on `0b539501b`. Every run below used
+`@tanstack/oracles` 0.0.6, built from its release commit `745ae8901` and
+installed locally with a `file:` pin that is not committed.
+
+## What changed
+
+- `packages/db/tests/conformance/status-oracle.ts` replaces nineteen suite
+  scenarios with four laws, registered with each framework's driver and hook
+  in the six `conformance-oracle` files as `framework.<driver>.status.<law>`.
+- `packages/db/tests/conformance/controlled-source.ts` is the driver hook for
+  failures: a source that starts ready, loading, failed or crashed, eager or on
+  demand, and is failed with its sync run's `fail()` and crashed with a
+  `reload()` whose run throws, so no scenario reaches the private
+  `_lifecycle` any more. It replaces the deferred, sync and error sources.
+- Every driver gives `statusSurface()` and `rows()`, which read the hook's
+  fields raw, and every driver declares `disabledRepresentation: 'absent'`.
+- Vue, Solid, Svelte and Angular project core's live-query observer snapshot,
+  as React and Preact do. They gain `isEnabled`; a disabled query's `data`,
+  `state` and `collection` are `undefined`; Angular's reads before an effect
+  show the current input; Solid's cleanup of a loading supplied Collection
+  shows `cleaned-up`.
+- error-handling.md and ARCHITECTURE.md law 16 say that the rows a query held
+  stay at `error` and `crashed`, and that a live query created after its
+  source failed shows that status with no rows.
+- Eighteen existing tests that asserted the old disabled `[]` runtime and
+  types were removed (the unit-test ratchet allows removal, not change).
+- The pooling oracle's sharing law counts the checkpoint after a parameter
+  change once the replaced Collection has retired (see "Pooling sharing
+  checkpoint").
+
+## Laws and authority
+
+- Lifecycle: at every read, `status` is `disabled` for a disabled input, the
+  source phase for a supplied source Collection, and for a live query
+  `crashed` once its source crashed, else `ready` once its eager source was
+  ready or its on-demand request settled, else `error` when its source failed
+  its first load, else `loading`; a cleaned-up supplied Collection reads
+  `cleaned-up`; a supplied live query that was not started may read `idle`
+  before the binding settles.
+- Flags: at every read, each flag is its row of the Status table for the
+  `status` read with it, `isReady` is also true while disabled, `isSyncError`
+  is `ready` with a tree that has errors, and `isEnabled` is every status but
+  `disabled`.
+- Rows: at every read, `data` and `state` hold the selected rows the source
+  delivered, while loading, once ready, and after a failure or a crash for
+  the bindings that held them; a live query created after its source failed
+  and a cleaned-up supplied Collection hold none; a disabled binding's
+  `data`, `state` and `collection` are `undefined`.
+- Health: at every settled read, the source's node shows what its sync
+  adapter reported, with the exact values; the root `error` stays null once
+  the query is ready; the tree keeps its identity until its content changes;
+  a report before the first ready or after `fail()` throws.
+
+Authorities: docs/guides/error-handling.md (the Status table, "Two rules
+make status predictable", the health tree, the sync adapter calls),
+ARCHITECTURE.md laws 10, 16 and 17, error-surface RULES R6, the live-queries
+guide's disabled list and `startSync` row, and these decisions by Kyle
+Mathews (GitHub KyleAMathews):
+
+1. (2026-12-10) `isEnabled` is a field of every adapter.
+2. (2026-12-10) Failures are triggered through a public driver hook.
+3. (2026-12-14) Vue, Solid, Svelte and Angular project core's observer
+   snapshot.
+4. (2026-12-14) Every read shows the true status, not only the settled one.
+5. (2026-12-14) At `error` and `crashed`, the rows a binding held stay.
+6. (2026-12-14) A disabled query's `data`, `state` and `collection` are
+   `undefined` in every adapter.
+7. (2026-12-14) A live query created after its source failed shows its
+   status with no rows; nothing reloads the source.
+8. (2026-12-14) Each law is its own `oracleProperty`; running the histories
+   once per oracle is a framework change (TanStack/oracles#458).
+9. (2026-12-15) The gaps that remain in the rewritten hook functions get an
+   allowance here and are tracked in #2590.
+10. (2026-12-15) The pooling oracle's sharing law counts the checkpoint after
+    a parameter change once the replaced Collection has retired, within the
+    500 ms bound of its unmount checkpoint.
+
+The design grammar card ran before the oracle was written (trigger: the work
+replaces an existing model). Its reduced model replaces the scenarios'
+serial counter with a "changed since the last checkpoint" bit, derives the
+flags and the stopped run, and folds the scenario families into one status
+function over a readiness latch.
+
+## Reach
+
+Eighteen constructed histories, each built in front of the generated steps,
+enter all thirty-four declared states in every campaign, among them an
+on-demand query ready before its source, rows held at a failure, a failure
+after readiness, every report outcome, a live query created after its source
+failed, the four ways a supplied live-query Collection is built, and a
+cleaned-up supplied Collection.
+
+## RED, GREEN and mutants
+
+- RED, on unchanged production, local runs of each adapter's conformance
+  oracle file filtered to the status laws (logs kept outside the repository):
+  React and Preact pass 235 of 235; Vue fails 46 and Svelte 46 (no
+  `isEnabled`; disabled `[]` and an empty Map); Solid fails 50 (those, and a
+  cleanup of a loading supplied Collection that reads `error` and throws
+  "Collection preload was abandoned during cleanup"); Angular fails 90
+  (those, and `idle` with no rows before its first effect over a ready
+  query). After decision 6, the rows law also judged `collection`: Vue,
+  Solid, Svelte and Angular each failed 14 (`null`), React and Preact passed.
+- GREEN: all six pass 261 of 261 status tests.
+- Mutants, each killed by the law named:
+  - Vue: disabled `data` returning the reactive array (rows, 8); `isEnabled`
+    always `true` (flags, 7).
+  - Svelte: `state` given while disabled (rows, 8); `isEnabled` always `true`
+    (flags, 8).
+  - Solid: the rethrow in the preload catch restored, the cleanup defect
+    (rows).
+  - Angular: the snapshot read `untracked` (lifecycle and rows at the
+    `setParam` read, 6); the original mount read of `idle` with no rows
+    (lifecycle, flags and rows, 53).
+  - Core: the disabled snapshot's `isReady` set to `false`, M109's behavior
+    (flags, 11 React tests).
+
+## Regression
+
+On Arclet `arcapool-6`, each touched package's whole suite: Vue and Svelte
+pass; Solid and Angular pass every test (1091 and 809) and fail only an
+empty `describe` that the test removal left, now removed; core passes
+79603 and failed one test that lists the adapters' `@tanstack/db` imports,
+because Solid imported `isFailedStatus`, which it no longer does; React
+passes 8235 and reports eight typecheck errors from a host that had not
+built `react-db`; Preact fails one random-seed campaign of the pooling
+oracle (see "Open").
+
+## Gap reports
+
+Seed 2541, `--contexts 2`, on pool Arclets, each hook's owned file before
+(main at `0b539501b`) and after this branch, compared by stable key. No
+kill on a shared key was lost in any package. React's and Preact's hooks did
+not change, and the removed scenarios were ordinary suite tests that the gap
+check does not credit, so their reports were not rerun.
+
+| Package | Before: killed / survived / unreached / other | After: killed / survived / unreached / other |
+| --- | --- | --- |
+| Vue | 68 / 33 / 2 / 2 crashed | 77 / 14 / 1 / 0 |
+| Solid | 98 / 77 / 17 / 2 | 97 / 67 / 2 / 1 crashed |
+| Svelte | 105 / 46 / 9 / 1 crashed | 95 / 45 / 9 / 1 crashed |
+| Angular | 25 / 3 / 0 / 92 setup-error | 21 / 0 / 0 / 72 setup-error |
+
+Angular's three survivors (M57, M76, M109) are gone with the lines they
+mutated. Its setup errors are TanStack/oracles#430, which deletes the
+globals Angular installs at load after the first mutant in a context.
+
+The gap check also drove production cleanup: Vue's `data` branch for a
+disabled input, its unread initial snapshot, and its explicit start of an
+idle supplied Collection (a subscriber starts it) are removed, and so is
+Svelte's copy of the snapshot's rows. The rows law first allowed a Solid
+read at `error` to return; the survivors showed that weakened the removed
+`error-status` scenario, so it now requires the throw, with a calibration
+for each error surface.
+
+Remaining gaps, all in the hook functions this branch changed:
+
+- Vue (15): input unwrapping and Collection detection, the on-demand warning,
+  the dependency list, compile-error propagation, and rebuilding the keyed
+  map instead of applying changes; all were gaps before this branch.
+- Solid (70): the Suspense resource and its local preload wait, a pair of
+  cleanup paths that each cover for the other, dropped `publish()` calls
+  that only a reactive consumer would notice, the exact error a boundary
+  receives, and the same input and rebuild classes as Vue.
+- Svelte (55): every one was a gap before this branch; no new key survives.
+- Angular: the 72 setup errors.
+
+## Pooling sharing checkpoint
+
+The pooling oracle's sharing law failed on `main` too for seed -321949572,
+path `7:0:1:1:2:2:3:4:4:4:4` (Preact): one unpooled reactive binding with
+`pool: undefined` switched groups, and at the settled checkpoint after the
+switch the source had two subscribers, because the replaced live-query
+Collection still waited out its 1 ms `gcTime`. When that Collection retires
+belongs to the binding retention law. By decision 10 the driver now waits,
+within 500 ms, for the replaced Collection to reach `cleaned-up` before it
+records the checkpoint. The counterexample passes, and every adapter passes
+its 149 pooling tests.
+
+## Open
+
+- The remaining gaps are under the allowance of decision 9, in #2590.
+- No oracle judges the disabled result types; the removed type tests
+  asserted the old ones.
+
+## Limits
+
+One source and one binding that selects team `a`; an on-demand source starts
+loading, is marked ready only after its request settles, and binds a
+non-reactive live query; health is judged at settled reads, not after a
+cleanup, and the root `error` only once the query is ready; Solid may throw
+when `data` is read at `error` or `crashed`. Suspense, pooling and DbClient
+preloads stay with their owners.

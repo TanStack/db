@@ -11,6 +11,7 @@ import { afterAll } from 'vitest'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
 import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
+import { registerStatusOracle } from '../../db/tests/conformance/status-oracle'
 import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
 import {
   mountControllableWith,
@@ -25,6 +26,9 @@ registerBindingRetentionOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
 registerPoolingOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerStatusOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
 registerResultShapeOracle(svelteDriver, {

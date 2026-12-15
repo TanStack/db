@@ -65,20 +65,30 @@ export function makeHandle(
         isLoadingError: result?.isLoadingError,
         isCrashed: result?.isCrashed,
         isSyncError: result?.isSyncError,
-        // solid-db exposes no `isEnabled`; derive it from status (status-derived).
-        isEnabled: result?.status !== `disabled`,
+        isEnabled: result?.isEnabled,
         health: result?.health,
       })
     },
     // The hook's flags are getters that do not read the resource, so they
     // stay readable when reading `data` throws for an <ErrorBoundary>.
+    rows() {
+      return {
+        data: getResult()?.(),
+        state: getResult()?.state,
+        collection: getResult()?.collection,
+      }
+    },
     statusSurface() {
       const result = getResult()
       return {
         status: result?.status,
+        isEnabled: result?.isEnabled,
+        isLoading: result?.isLoading,
         isReady: result?.isReady,
+        isIdle: result?.isIdle,
         isLoadingError: result?.isLoadingError,
         isCrashed: result?.isCrashed,
+        isCleanedUp: result?.isCleanedUp,
         isSyncError: result?.isSyncError,
         health: result?.health,
       }
@@ -156,8 +166,10 @@ function mountControllable<P>(
           })
         : // Reading param() inside the query fn makes Solid recompute on change.
           useLiveQuery((q: any) => build(q, param()))
-    // Solid renders the value each render effect reads.
-    createRenderEffect(() => published.record(query(), query.state))
+    // Solid renders the value each render effect reads. At `error` or
+    // `crashed` the read throws for an <ErrorBoundary> (`errorSurface`), which
+    // renders no rows.
+    createRenderEffect(() => published.record(paintedData(query), query.state))
     return query
   })
   const handle = makeHandle(getResult, dispose)
@@ -170,9 +182,18 @@ function mountControllable<P>(
       observe?.()
       // The first paint after the change: the framework ran its reactive
       // work synchronously, but no later task has run.
-      published.record(getResult()(), getResult().state)
+      published.record(paintedData(getResult()), getResult().state)
       await settle()
     },
+  }
+}
+
+/** The rows a render shows: none when the read throws for an <ErrorBoundary>. */
+function paintedData(query: () => unknown): unknown {
+  try {
+    return query()
+  } catch {
+    return undefined
   }
 }
 
@@ -181,7 +202,7 @@ export const solidDriver: LiveQueryDriver = {
   parameterObservationCut: `synchronous reactive propagation`,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
-  disabledRepresentation: `empty-reactive`,
+  disabledRepresentation: `absent`,
   ops: { eq, gt, count, sum, coalesce, groupKeys, createOptimisticAction },
   indexTypes: { basic: BasicIndex, btree: BTreeIndex },
   ...sources,
@@ -194,7 +215,7 @@ export const solidDriver: LiveQueryDriver = {
   // solid-db routes errors through its createResource/Suspense path: reading an
   // errored query throws (CollectionStateError) for an <ErrorBoundary> to catch,
   // rather than exposing a readable isLoadingError flag. That's a framework idiom, not a
-  // gap — the error-status scenario is parametrized to assert it via the boundary.
+  // gap: the status oracle accepts a throw from a data read at `error` or `crashed`.
   errorSurface: `throw`,
   limits: [],
   features: { serverSnapshot: false, suspense: true, pooledEqFilters: true },

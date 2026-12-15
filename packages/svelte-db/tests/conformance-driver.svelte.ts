@@ -67,9 +67,30 @@ export function makeHandle(
         isCrashed: query?.isCrashed,
         isSyncError: query?.isSyncError,
         health: query?.health,
-        // svelte-db exposes no `isEnabled`; derive it from status (status-derived).
-        isEnabled: query?.status !== `disabled`,
+        // The hook's own field, projected from the live-query observer snapshot.
+        isEnabled: query?.isEnabled,
       })
+    },
+    rows() {
+      return {
+        data: getQuery()?.data,
+        state: getQuery()?.state,
+        collection: getQuery()?.collection,
+      }
+    },
+    statusSurface() {
+      return {
+        status: getQuery()?.status,
+        isEnabled: getQuery()?.isEnabled,
+        isLoading: getQuery()?.isLoading,
+        isReady: getQuery()?.isReady,
+        isIdle: getQuery()?.isIdle,
+        isLoadingError: getQuery()?.isLoadingError,
+        isCrashed: getQuery()?.isCrashed,
+        isCleanedUp: getQuery()?.isCleanedUp,
+        isSyncError: getQuery()?.isSyncError,
+        health: getQuery()?.health,
+      }
     },
     flush: settle,
     async apply(fn: () => void) {
@@ -191,7 +212,7 @@ export const svelteDriver: LiveQueryDriver = {
   parameterObservationCut: `flushSync before a later task`,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
-  disabledRepresentation: `empty-reactive`,
+  disabledRepresentation: `absent`,
   ops: { eq, gt, count, sum, coalesce, groupKeys, createOptimisticAction },
   indexTypes: { basic: BasicIndex, btree: BTreeIndex },
   ...sources,
