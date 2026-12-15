@@ -600,3 +600,41 @@ The result covers one self-return and bounded work, not ordering between
 different arrays, unsupported value classes, query delivery or general
 runtime speed. Three refactor anchors and five `ascComparator` anchors remain
 open, including the mixed-reference guard and three comparative-array anchors.
+
+
+## Mixed-symbol prefix enforcement — 2026-12-15
+
+The existing mixed-index public-prefix owner now includes symbols beside
+numbers and strings. Its law remains that a physical index route supplies
+the same exact public prefix as an independent unindexed Collection. It
+chooses no global precedence among unlike values. The original two-object
+and coercion-string experiment remains an unsuccessful diagnostic. These
+new histories instead distinguish a reference-kind guard that falls through
+to JavaScript relational coercion of a symbol.
+
+Four finite histories vary numeric values -1 and 1, or strings empty and z.
+Each begins with two distinct symbols sharing a description and one scalar.
+An update makes the source symbol-only, preserving a nearby indexed read.
+A scalar then re-enters and retires. Both index types and directions retain
+every direct snapshot and live-prefix comparison. The model remains the
+independent scan. Existing histories and all prior states remain unchanged.
+Eight new receiving states inspect actual source content after successful
+prefix comparisons. Each reaches two enumerated histories. Removing one
+observation makes its intended zero-count reach check fail.
+
+On unchanged production, the complete owner passes **64/64** checks and core
+TypeScript passes. Targeted run `17052c561758`, seed `20261215`, rejects
+**4/4** selected mutants under `mixed index public order`: the original
+reference-kind `||` to `&&` mutant and the three prior string, Date and
+unequal-reference-kind mutants. The new mutant fails the reproducible
+BasicIndex ascending symbol/number history. Both 62-check selected baselines
+pass, with two unrelated checks skipped and zero nondeterminism. Eight
+missing-state controls reject their intended state. Their wrapper succeeds
+and restores the exact tested source.
+
+The tested owner SHA256 is
+`f4568b878941a317b5ac5eeec030fff3a7bf4c72c54bef87b08370566cd97717`.
+This is a tests-only enforcement improvement over correct production. It
+does not provide product-defect RED, an array ordering policy, every mixed
+value pair, or general runtime speed evidence. Three refactor anchors and
+four `ascComparator` anchors remain open.

@@ -9,7 +9,7 @@
  * It holds the same keyed source rows as the indexed Collection and executes
  * the same public query. Its full scan is independent of index storage and the
  * index-only comparator being judged. The finite histories cross number,
- * bigint, boolean, string, ordinary-object, array and Date kinds, then update,
+ * bigint, boolean, string, symbol, ordinary-object, array and Date kinds, then update,
  * insert, or delete rows to enter and leave mixed domains. Ascending and
  * descending reads also exercise the reverse index adapter. Values are not
  * mutated in place. Every value set has a distinct first and second row, so
@@ -50,7 +50,19 @@ import type { BasicExpression } from '../../src/query/ir.js'
 import type { BaseIndex } from '../../src/indexes/base-index.js'
 
 type Value =
-  number | bigint | boolean | string | Date | { x: number } | Array<number>
+  | number
+  | bigint
+  | boolean
+  | string
+  | symbol
+  | Date
+  | { x: number }
+  | Array<number>
+type MixedDomain =
+  | `mixed source`
+  | `mixed Date source`
+  | `mixed symbol-number source`
+  | `mixed symbol-string source`
 type Row = { id: string; value: Value }
 type Step =
   { type: `insert` | `update`; row: Row } | { type: `delete`; id: string }
@@ -149,6 +161,23 @@ const histories: Array<Scenario> = [
       indexedReads: [false, true, false, true],
     })),
   ),
+  // Symbols are supported ordered values. A scalar/symbol prefix must return
+  // through the same paths without prescribing which kind sorts first. The
+  // homogeneous step also retains a nearby legal indexed traversal.
+  ...([-1, 1, ``, `z`] as const).map((scalar): Scenario => ({
+    name: `symbol index gains and loses ${typeof scalar} ${scalar}`,
+    initial: [
+      { id: `first-symbol`, value: Symbol(`same`) },
+      { id: `second-symbol`, value: Symbol(`same`) },
+      { id: `scalar`, value: scalar },
+    ],
+    steps: [
+      { type: `update`, row: { id: `scalar`, value: Symbol(`same`) } },
+      { type: `insert`, row: { id: `reentered`, value: scalar } },
+      { type: `delete`, id: `reentered` },
+    ],
+    indexedReads: [false, true, false, true],
+  })),
 ]
 
 // These histories owe a public prefix. Preserve failures of the production
@@ -209,7 +238,7 @@ async function expectIndexedPublicOrder(
   scenario: Scenario,
   IndexType: typeof BasicIndex | typeof BTreeIndex,
   direction: `asc` | `desc`,
-  onMixedPrefixCompared: (domain: `mixed source` | `mixed Date source`) => void,
+  onMixedPrefixCompared: (domain: MixedDomain) => void,
 ): Promise<void> {
   const scanOptions = mockSyncCollectionOptions<Row>({
     id: `mixed-order-scan-${scenario.name}-${IndexType.name}`,
@@ -309,6 +338,12 @@ async function expectIndexedPublicOrder(
       [...indexed.indexes.values()].some((index) => index instanceof IndexType)
     )
       onMixedPrefixCompared(`mixed Date source`)
+    if (indexedValues.some((value) => typeof value === `symbol`)) {
+      if (indexedValues.some((value) => typeof value === `number`))
+        onMixedPrefixCompared(`mixed symbol-number source`)
+      if (indexedValues.some((value) => typeof value === `string`))
+        onMixedPrefixCompared(`mixed symbol-string source`)
+    }
     for (const [position, step] of scenario.steps.entries()) {
       applyStep(scanOptions, scanRows, step)
       applyStep(indexedOptions, indexedRows, step)
@@ -362,6 +397,14 @@ oracleProperty({
       `BasicIndex desc mixed Date source prefix compared`,
       `BTreeIndex asc mixed Date source prefix compared`,
       `BTreeIndex desc mixed Date source prefix compared`,
+      `BasicIndex asc mixed symbol-number source prefix compared`,
+      `BasicIndex desc mixed symbol-number source prefix compared`,
+      `BTreeIndex asc mixed symbol-number source prefix compared`,
+      `BTreeIndex desc mixed symbol-number source prefix compared`,
+      `BasicIndex asc mixed symbol-string source prefix compared`,
+      `BasicIndex desc mixed symbol-string source prefix compared`,
+      `BTreeIndex asc mixed symbol-string source prefix compared`,
+      `BTreeIndex desc mixed symbol-string source prefix compared`,
     ],
   },
   label: ({ scenario, index, direction }) =>
