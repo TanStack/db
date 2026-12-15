@@ -2466,6 +2466,15 @@ independent supplied values predict direct comparator signs and ties. The
 the retired examples. Mixed-kind order, cross-realm values, modified built-ins,
 and public indexed reads are outside this transfer.
 
+The mixed-kind public-order owner records errors from physical index creation,
+initial ordered-query preload and direct ordered reads as failures of its
+existing public-prefix law. Only those production calls enter the recording
+boundary. Setup, authored comparisons and cleanup keep their existing failure
+handling. Its enumerated reach requires the initial exact direct and live
+prefix comparisons over object/string source rows for BasicIndex and BTreeIndex
+in both directions. This does not prescribe a global order among unlike values
+or establish completion of every later mutation path.
+
 The BTree Map owner's dense enumeration also declares strict neighbor reads
 above the retained maximum while more than one leaf capacity remains. It
 reuses the generated history driver's production-error observation and every

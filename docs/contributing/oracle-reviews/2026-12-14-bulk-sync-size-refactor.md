@@ -416,3 +416,46 @@ different kinds. All six admitted unequal pairs produce the same signs under
 both operators. Equal-kind pairs do not reach that return. The anchored gap
 remains open, with no guard removal or new expectation. The two typed BTree
 guards, other open anchors and array-law question also remain open.
+
+
+## Mixed-index production failures reach the public-prefix law
+
+The existing mixed-kind owner promises that a physical index supplies the same
+public ordered prefix as a separate full-source scan. The authority remains the
+`orderBy`/`limit` contract in `docs/guides/live-queries.md`. Its five finite
+histories, both index types, both directions, source steps and exact direct/live
+comparisons are unchanged. No global mixed-kind precedence law is added.
+
+The production driver now records failures from physical index creation, initial
+ordered-query preload and direct ordered reads. Each catch contains only the
+production call. The original failure remains its cause. Setup, authored
+comparisons, framework failures and cleanup retain their existing handling.
+Four enumerated states require the first direct and live public-prefix
+comparisons over actual object/string source rows, separately for BasicIndex
+and BTreeIndex in ascending and descending order. Each state reaches one
+history in the complete enumeration.
+
+Linux run `658a7bb30d93`, seed `20261215`, passes both 22-check baselines with
+zero nondeterminism. The full owner passes **24/24**, and core TypeScript
+checking passes. Both selected comparator mutants now fail `mixed index public
+order` on a reproducible BasicIndex ascending route: replacing the string-pair
+`&&` guard with `||`, and removing the unequal-reference-kind guard. These
+mutants previously crashed outside the registered judgment. This is sensitivity
+RED for a tests-only observation repair over correct production, not
+product-defect RED or the missing original parent-commit evidence.
+
+An earlier experiment recorded only index-creation failures. Its native
+baseline and core types passed, but both mutants still crashed after index
+creation succeeded. That experiment establishes no rejection. Extending the
+recording to preload and ordered reads supplies the final result. All earlier
+reports remain retained. The unchanged independent scan still predicts the
+prefix, and all existing prefix and route comparisons remain.
+
+Four missing-state controls suppress only one receiving cell's reach event.
+Each rejects that cell at count zero while the ordinary prefix comparisons
+pass. The control wrapper restores the original source. The enumeration needs
+no random campaign or constructions. No model state, legal-history filter, run
+budget, product code or compression cache changes. The repair does not claim
+completion coverage for every later mutation path, arbitrary mixed-kind pairs,
+provider delivery or array first-difference order. Five refactor anchors and
+seven `ascComparator` anchors remain open. No readiness claim follows.
