@@ -12850,3 +12850,17 @@ iteration-order promise. The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk
 records the accepted-source mutant, four cached-key work kills, and all 11
 selected final-drain kills. It also records the remaining refactor/comparison
 anchors and the typed-direction framework evidence; broad closure remains open.
+
+
+The temporal owner's `includes-temporal.unchanged-demand-work` property
+receives architecture law 10 through a direct controller and a real Collection
+subscription. It checks the complete acquisition list against one independent
+key-set request over one to four numeric keys, with one to four repeated calls
+and both reused and fresh equal Sets. Two constructions guarantee both declared
+states. A ready empty source is prepared before the campaign; each history
+releases its own subscription. Its deterministic controller-work bound rejects
+five shortcut mutants without asserting Set identity or iteration order.
+This component witness does not judge compiled/Effect forwarding, failed or
+asynchronous acquisitions, replay, source startup cost, or provider delivery.
+The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
+records the targeted result and the remaining open anchors.

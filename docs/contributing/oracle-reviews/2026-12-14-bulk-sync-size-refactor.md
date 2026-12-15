@@ -261,3 +261,49 @@ controller anchors, two initial-demand builder anchors and two Effect anchors.
 The scalar-comparison report is separate and still has 14 open anchors in
 `ascComparator` after its five work-bound kills. These are incomplete mutation
 claims; no PR-readiness conclusion follows from the passing focused runs.
+
+
+## Repeated covered demand and controller work
+
+This follow-up adds no production changes. The temporal oracle now exercises
+repeated demand through `SubsetDemandController` and a real Collection
+subscription over a ready, empty on-demand source. Architecture law 10 says
+growth loads only uncovered keys. A pure model therefore predicts one adapter
+request, including when later calls use fresh Sets with equal membership.
+The framework's 2026-11-12 cost-law decision supplies the deterministic
+`work: { ratio: 1 }` bound. Set identity and iteration order remain free.
+
+The grammar varies one to four distinct numeric keys, one to four repetitions,
+and reused versus fresh equal Sets. Two constructions force both forms, while
+100 generated histories per fixed/random campaign explore their product. Each
+construction reaches its declared state in five histories. The local generated
+campaigns reached reused/fresh states 51/49 and 45/55 times. A bound calibration
+injects a duplicate acquisition into the same comparison. The recorder keeps
+every request and captures production and cleanup errors as data.
+
+Source startup reads the GC clock even with GC disabled, so a suite fixture
+prepares the source before the campaign. The measured work begins on that ready
+source. Each history still owns and releases its own subscription and controller;
+the suite releases the empty source. This isolates controller work from source
+startup without replacing the real subscription or changing a clock. Earlier
+experiments with per-history startup, or the source-health driver's timer
+flushes, could not judge a count-only law. Their surviving results are retained
+as failed measurement experiments, not law kills.
+
+Targeted Linux run `7b7513c756b9`, seed `20261215`, passes both 12-check
+baselines with zero nondeterminism and rejects all five selected controller
+mutants under `work bound`: removing the unchanged-demand return, changing its
+key-set disjunction, omitting the content-equality check, widening the failed
+segment conjunction, and reversing its failed-state test. This is oracle
+strengthening over correct production. The mutants provide sensitivity RED;
+no product-defect RED is claimed for this test-only change.
+
+The complete temporal owner passes **983/983**, and core TypeScript checking
+passes. Each of two missing-state controls suppresses only its named reach
+observation. Both reject the intended construction with a zero count while
+the remaining comparisons pass. The direct component witness covers
+literal-true successful acquisitions. It establishes neither compiled/Effect forwarding nor failed,
+asynchronous or replayed demand, source startup cost, or real-provider behavior.
+Those paths retain their existing owners and limits. The targeted result
+closes five reported anchors only; it is not a full-function mutation result.
+Seven refactor anchors and fourteen `ascComparator` anchors remain open.

@@ -1,5 +1,5 @@
 import { fc } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
+import { afterAll, beforeAll, describe, expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
 import { BasicIndex } from '../../src/indexes/basic-index.js'
@@ -14,7 +14,8 @@ import {
   toArray,
 } from '../../src/query/index.js'
 import { runTrace } from '../trace-runner.js'
-import { oracleProperty } from '../oracle-config.js'
+import { differs, oracleProperty, pass } from '../oracle-config.js'
+import { retainOracleCleanupObservation } from '../oracle-cleanup.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -1462,6 +1463,154 @@ const readinessFixedHistories = [
 ]
 
 describe(`includes temporal oracle`, () => {
+  describe(`unchanged covered demand`, () => {
+    let comments: Collection<Comment>
+    let requests: Array<Array<number>> = []
+    // Source startup reads the GC clock even with GC disabled. Prepare its
+    // ready lifecycle before the campaign, then measure only controller work
+    // over that stable source. Each history still owns its subscription and
+    // every acquisition; the suite releases the empty source after all cuts.
+    beforeAll(() => {
+      comments = createCollection<Comment>({
+        id: nextCollectionId(`unchanged-demand`),
+        getKey: (row) => row.id,
+        gcTime: 0,
+        startSync: true,
+        syncMode: `on-demand`,
+        autoIndex: `eager`,
+        defaultIndexType: BasicIndex,
+        sync: {
+          sync: ({ markReady }) => {
+            markReady()
+            return {
+              loadSubset: (options) => {
+                requests.push(correlationKeys([options], `postId`))
+                return true
+              },
+            }
+          },
+        },
+      })
+      comments.createIndex((row) => row.postId)
+    })
+    afterAll(() => comments.cleanup())
+    // Growth loads only uncovered keys (architecture law 10). Once a literal
+    // synchronous result covers a key set, repeating that demand needs no new
+    // acquisition. The supplied Set's identity does not change this rule.
+    // The pure model reads only the requested keys; the real subscription
+    // records every adapter call, including a redundant call. No timer flush
+    // runs here, so the framework can judge the shortcut's deterministic work.
+    oracleProperty({
+      id: `includes-temporal.unchanged-demand-work`,
+      law: {
+        statement: `Repeating successfully covered lazy demand acquires no additional keys, whether the caller reuses its Set or supplies a fresh Set with the same membership.`,
+        authority: temporalAuthority,
+        limits: `Direct SubsetDemandController and real Collection subscriptions; 1..4 distinct numeric keys, 1..4 repetitions and literal-true acquisition. No failed, replayed or asynchronous acquisition, compiled forwarding, or provider behavior.`,
+      },
+      owns: [`src/query/live/subset-demand-controller.ts`],
+      work: { ratio: 1 },
+      histories: {
+        arbitrary: fc.record({
+          keys: fc.uniqueArray(fc.integer({ min: 1, max: 4 }), {
+            minLength: 1,
+            maxLength: 4,
+          }),
+          repeats: fc.integer({ min: 1, max: 4 }),
+          fresh: fc.boolean(),
+        }),
+        runs: 100,
+        fixedSeeds: [20261215],
+        states: [`reused covered demand Set`, `fresh equal covered demand Set`],
+        constructed: [
+          {
+            name: `reuse covered demand`,
+            enters: [`reused covered demand Set`],
+            build: (base) => ({ ...base, fresh: false }),
+          },
+          {
+            name: `reallocate equal covered demand`,
+            enters: [`fresh equal covered demand Set`],
+            build: (base) => ({ ...base, fresh: true }),
+          },
+        ],
+      },
+      // Numeric keys have no value-identity ambiguity. Sorting only the keys
+      // within one request leaves duplicate or extra requests observable.
+      model: ({ keys }) => ({
+        requests: [[...keys].sort((left, right) => left - right)],
+        error: null,
+      }),
+      driver: async ({ keys, repeats, fresh }, observe) => {
+        requests = []
+        const subscription = comments.subscribeChanges(() => {}, {
+          includeInitialState: false,
+        })
+        const controller = new SubsetDemandController()
+        const plan: LazyDemandPlan = {
+          id: `unchanged-demand`,
+          path: [`postId`],
+          collectionId: comments.id,
+          initialKeys: new Set(),
+          SubsetDemandController,
+        }
+        const result = await retainOracleCleanupObservation<{
+          requests: Array<Array<number>>
+          error: string | null
+          cleanupErrors?: ReadonlyArray<string>
+        }>(() => {
+          let error: string | null = null
+          try {
+            const demand = new Set(keys)
+            controller.setDemand(subscription, plan, demand)
+            for (let index = 0; index < repeats; index++)
+              controller.setDemand(
+                subscription,
+                plan,
+                fresh ? new Set(keys) : demand,
+              )
+            observe(
+              `reach`,
+              fresh
+                ? `fresh equal covered demand Set`
+                : `reused covered demand Set`,
+            )
+          } catch (failure) {
+            error = failure instanceof Error ? failure.message : String(failure)
+          }
+          return Promise.resolve({
+            requests: requests.map((request) => [...request]),
+            error,
+          })
+        }, [() => controller.clear(), () => subscription.unsubscribe()])
+        observe(`covered demand`, result)
+      },
+      check: (_plan, trace, expected) =>
+        differs(
+          `covered demand`,
+          `covered demand`,
+          trace.find(({ checkpoint }) => checkpoint === `covered demand`)
+            ?.value,
+          expected,
+        ) ?? pass,
+      calibrations: [
+        {
+          name: `a repeated demand reacquires covered keys`,
+          history: { constructed: `reuse covered demand` },
+          law: `covered demand`,
+          corrupt: (trace) =>
+            trace.map((entry) =>
+              entry.checkpoint === `covered demand`
+                ? {
+                    ...entry,
+                    value: { requests: [[1], [1]], error: null },
+                  }
+                : entry,
+            ),
+        },
+      ],
+    })
+  })
+
   // Grammar: one route is retired and reactivated, leaving one obsolete and
   // one current acquisition. The scheduler permutes their two completions.
   // Retire, reactivate, and completion order each distinguish the stale-demand
