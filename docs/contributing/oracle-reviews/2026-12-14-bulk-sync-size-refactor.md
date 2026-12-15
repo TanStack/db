@@ -459,3 +459,46 @@ budget, product code or compression cache changes. The repair does not claim
 completion coverage for every later mutation path, arbitrary mixed-kind pairs,
 provider delivery or array first-difference order. Five refactor anchors and
 seven `ascComparator` anchors remain open. No readiness claim follows.
+
+
+## Date and number values cross the existing ordered-prefix boundary
+
+The mixed-index owner's same public-prefix law now receives Date/number source
+values through both indexes and directions. This reuses `orderBy`/`limit` on
+fully loaded local queries. The homogeneous-source restriction for ordered
+on-demand pagination does not apply here. No expected relative Date/number
+order is authored: the independent scan still supplies each prefix.
+
+Six additional finite histories vary three epoch origins (one day before zero,
+zero and one day after zero) and two numeric placements (below or above the
+Date epochs). Each history begins mixed, updates its numeric row to a Date,
+inserts another number and deletes it. Existing checks require full-scan
+routing while mixed and index routing while Date-only, with exact direct and
+live IDs throughout. The original five histories and comparisons remain.
+
+Four new receiving states require successful initial direct and live prefix
+comparisons over actual Date/number rows. Each state reaches six histories.
+The four original object/string states still reach one each. Eight missing-state
+controls each suppress only one receiving event and reject its zero count.
+All 45 other selected checks pass in each control, and the wrapper restores
+the source. This is bounded enumeration, with no random campaign or new run
+budget. It claims the stated finite histories, not every mixed-kind pair.
+
+The complete owner passes **48/48**, and core TypeScript checking passes. Linux
+run `f7d006e511d5`, seed `20261215`, passes both 46-check baselines with zero
+nondeterminism. It rejects all three selected comparator mutants under
+`mixed index public order`: the string-pair and reference-kind mutations from
+the previous repair remain rejected, and changing the two-Date `&&` guard to
+`||` now fails a reproducible Date/number BasicIndex ascending history. These
+are sensitivity results over correct production, not product-defect RED.
+
+The first remote admission lost its managed host before producing a result.
+A fresh checkout then passed build, native tests and types, but its config
+writer lacked a package scratch directory. Neither environment failure counts
+as a mutation verdict. Creating that directory and resuming the unchanged
+tested snapshot produced the final report and controls.
+
+No product source or compression cache changes. The evidence does not prescribe
+SQL coercion, global mixed-kind precedence, cross-type on-demand continuation,
+array first-difference order or arbitrary later-mutation completion. Five
+refactor anchors and six `ascComparator` anchors remain open.

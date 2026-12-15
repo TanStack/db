@@ -9,7 +9,7 @@
  * It holds the same keyed source rows as the indexed Collection and executes
  * the same public query. Its full scan is independent of index storage and the
  * index-only comparator being judged. The finite histories cross number,
- * bigint, boolean, string, ordinary-object, and array kinds, then update,
+ * bigint, boolean, string, ordinary-object, array and Date kinds, then update,
  * insert, or delete rows to enter and leave mixed domains. Ascending and
  * descending reads also exercise the reverse index adapter. Values are not
  * mutated in place. Every value set has a distinct first and second row, so
@@ -49,7 +49,8 @@ import type {
 import type { BasicExpression } from '../../src/query/ir.js'
 import type { BaseIndex } from '../../src/indexes/base-index.js'
 
-type Value = number | bigint | boolean | string | { x: number } | Array<number>
+type Value =
+  number | bigint | boolean | string | Date | { x: number } | Array<number>
 type Row = { id: string; value: Value }
 type Step =
   { type: `insert` | `update`; row: Row } | { type: `delete`; id: string }
@@ -129,6 +130,25 @@ const histories: Array<Scenario> = [
     ],
     indexedReads: [false, true, false, true],
   },
+  // Date and number values can coexist in fully loaded local queries. Their
+  // relative order stays the scan's decision. Both numeric placements matter:
+  // numeric coercion can agree below these epochs but differ above them.
+  ...[-86_400_000, 0, 86_400_000].flatMap((epoch) =>
+    [-50, 50].map((placement): Scenario => ({
+      name: `Date index gains and loses a number at ${epoch}, ${placement}`,
+      initial: [
+        { id: `five`, value: new Date(epoch + 5) },
+        { id: `ten`, value: new Date(epoch + 10) },
+        { id: `three`, value: epoch + 3 },
+      ],
+      steps: [
+        { type: `update`, row: { id: `three`, value: new Date(epoch + 12) } },
+        { type: `insert`, row: { id: `number`, value: epoch + placement } },
+        { type: `delete`, id: `number` },
+      ],
+      indexedReads: [false, true, false, true],
+    })),
+  ),
 ]
 
 // These histories owe a public prefix. Preserve failures of the production
@@ -189,7 +209,7 @@ async function expectIndexedPublicOrder(
   scenario: Scenario,
   IndexType: typeof BasicIndex | typeof BTreeIndex,
   direction: `asc` | `desc`,
-  onMixedPrefixCompared: () => void,
+  onMixedPrefixCompared: (domain: `mixed source` | `mixed Date source`) => void,
 ): Promise<void> {
   const scanOptions = mockSyncCollectionOptions<Row>({
     id: `mixed-order-scan-${scenario.name}-${IndexType.name}`,
@@ -282,7 +302,13 @@ async function expectIndexedPublicOrder(
       ) &&
       [...indexed.indexes.values()].some((index) => index instanceof IndexType)
     )
-      onMixedPrefixCompared()
+      onMixedPrefixCompared(`mixed source`)
+    if (
+      indexedValues.some((value) => value instanceof Date) &&
+      indexedValues.some((value) => typeof value === `number`) &&
+      [...indexed.indexes.values()].some((index) => index instanceof IndexType)
+    )
+      onMixedPrefixCompared(`mixed Date source`)
     for (const [position, step] of scenario.steps.entries()) {
       applyStep(scanOptions, scanRows, step)
       applyStep(indexedOptions, indexedRows, step)
@@ -332,6 +358,10 @@ oracleProperty({
       `BasicIndex desc mixed source prefix compared`,
       `BTreeIndex asc mixed source prefix compared`,
       `BTreeIndex desc mixed source prefix compared`,
+      `BasicIndex asc mixed Date source prefix compared`,
+      `BasicIndex desc mixed Date source prefix compared`,
+      `BTreeIndex asc mixed Date source prefix compared`,
+      `BTreeIndex desc mixed Date source prefix compared`,
     ],
   },
   label: ({ scenario, index, direction }) =>
@@ -344,10 +374,10 @@ oracleProperty({
         scenarios.get(plan.cell.scenario)!,
         indexTypes[plan.cell.index],
         plan.cell.direction,
-        () =>
+        (domain) =>
           observe(
             `reach`,
-            `${plan.cell.index} ${plan.cell.direction} mixed source prefix compared`,
+            `${plan.cell.index} ${plan.cell.direction} ${domain} prefix compared`,
           ),
       ),
     ),
