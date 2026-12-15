@@ -12883,6 +12883,13 @@ counts are in the [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-
 This controlled core witness does not establish metadata, nested open
 transactions, provider delivery, callback timing or framework scheduling.
 
+Both source-projection drivers normalize non-data product throws after
+preserving framework failures. Facade rollback cleanup alone is an instrument
+error; a product mismatch retains its law and both secondary cleanup causes.
+Ten executed fault controls and fifteen preserved selected mutant rejections
+are recorded in the bulk-sync evidence under projection and facade failure
+reporting. Histories, product expectations and reach obligations are unchanged.
+
 
 `lazy-demand.compiled-presence` retains its independent membership model,
 all prior batch histories and public caller-isolation comparison, and adds a deterministic

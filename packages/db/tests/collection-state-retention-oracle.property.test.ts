@@ -18,6 +18,7 @@ import {
 } from './oracle-assertion-adapter.js'
 import { differs, pass, withinTurns } from './oracle-property.js'
 import { retainOracleCleanupObservation } from './oracle-cleanup.js'
+import { asProductionError } from './oracle-error-observation.js'
 import {
   historyRow,
   observeHistoryPromise,
@@ -726,7 +727,10 @@ oracleProperty({
         capture(`settled`)
       } catch (error) {
         rethrowOracleFailure(error)
-        captured.push({ checkpoint: `production error`, value: { error } })
+        captured.push({
+          checkpoint: `production error`,
+          value: { error: asProductionError(error) },
+        })
       }
       return { trace: captured }
     }, [
@@ -1196,7 +1200,7 @@ async function sourceProjectionDriver(
           rethrowOracleFailure(error)
           captured.push({
             checkpoint: projectionCheckpoint(run, mode, `production error`),
-            value: { error },
+            value: { error: asProductionError(error) },
           })
         }
         return { trace: captured }

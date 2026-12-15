@@ -1373,14 +1373,11 @@ describe(`bucket facade rollback`, () => {
             { actual: { history: h, cut, cleanupErrors }, expected: baseline },
           )
       }
-      return (
-        differs(
-          `cleanup diagnostics`,
-          `receiving cleanup`,
-          cleanupErrors,
-          [],
-        ) ?? pass
-      )
+      // Teardown alone is an instrument failure. A product mismatch above
+      // keeps its original law and cut, with these diagnostics beside it.
+      if (Array.isArray(cleanupErrors) && cleanupErrors.length)
+        throw new Error(`Oracle cleanup failed`, { cause: cleanupErrors })
+      return pass
     },
     calibrations: [
       {

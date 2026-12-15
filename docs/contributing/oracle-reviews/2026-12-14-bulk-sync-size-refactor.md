@@ -1651,3 +1651,56 @@ replacement and aborted boundaries with empty and nonempty neighbors.
 ORC-014 makes no external-provider or real-host transfer claim. ORC-015 enforces
 all 27 states and each construction's omission. ORC-016 uses only shared-model
 histories and bound calibrations, without new unit tests or fixed answers.
+
+## Projection and facade failure reporting (2026-12-15)
+
+Final-head review of `c7f1177d723441f31c8f0fa192a6fc83f9096937` found three
+instrument defects. A facade cleanup-only failure registered as a product-law
+violation. Each source-projection driver could pass a thrown non-data value to
+the framework, replacing the product failure with `OracleDataError`.
+
+- **Law:** preserve the original law and observation cut, distinguish secondary
+  cleanup diagnostics, and let framework errors escape (ORC-010). Product
+  expectations, source Maps, histories, budgets and receiving paths are unchanged.
+- **RED:** ten fault controls used the actual drivers and comparisons at `c7`.
+  Cleanup alone failed the registered `receiving cleanup` law. Symbol, function
+  and class-instance throws in each projection driver became `OracleDataError`.
+  Paired product/cleanup faults and actual framework errors supplied controls.
+  These are instrument RED results, not production-defect evidence.
+- **Repair:** use the existing `asProductionError` at both projection catches,
+  after `rethrowOracleFailure`. Throw an instrument error when facade cleanup
+  alone fails. Earlier product mismatches still carry their cleanup diagnostics.
+- **GREEN:** all ten controls preserve their intended classification. The paired
+  facade fault keeps its original law and both distinct cleanup causes. Actual
+  framework errors retain their identity. Every fault edit is restored.
+  Ten owner/neighbor files pass **7,521/7,521** checks. Core types and focused
+  ESLint pass without warnings.
+- **Mutation preservation:** partial run `5e55f565e294` retains all **9/9** cache
+  rejections; `eb70e2e55474` retains all **6/6** selected projection rejections.
+  Their 30-check and 53-check baselines pass. Both reports show zero gaps,
+  crashes, exclusions and nondeterminism. These selected runs do not replace
+  the blocked full-source audit.
+- **Reach and limits:** no grammar, declared state, construction, comparison
+  checkpoint or observation promise changes. Existing reach controls and bounds
+  still apply. This repair does not close the seven old mutation anchors,
+  replay-coverage investigation, current CI failure, historical RED-log gap,
+  wider provider/framework paths or full-function audit.
+
+Tested/restored source hashes are
+`8c96aa0f768e3806e48878a1471b80d3b52e61b43940a976a9541ce2e822cc6a`
+for the retention owner and
+`a22e09ec106134bed1c3988d8f96c7ad05348c1fc92a75a117078df02b782c24`
+for the facade rollback owner. Production state remains
+`7f448f8a77851dcbbae67003e5801e0a9d94d7ba68a4c5d2135bc5fa7760ef08`.
+The reports, exact commands, full logs and hashes are in
+`/tmp/pr2582-c7-fidelity-final-evidence/pr2582-c7-fidelity-final`; the executed
+script is `/tmp/pr2582-c7-fidelity-final.sh`. Original and repaired controls are
+in `/tmp/pr2582-c7-fidelity-red` and `/tmp/pr2582-c7-fidelity-green`.
+
+ORC-001/002/003/005/009 retain the existing laws, independent models and actual
+receivers. ORC-004/007/008/013/014/015 retain their unchanged grammar, replay,
+state distinctions, boundaries and component limits. ORC-006/010 have the ten
+executed fault controls and fifteen preserved selected mutation rejections.
+ORC-011 has no new shared semantic-model hypothesis; this change repairs error
+transport. ORC-012 records exact hashes and open limits here. ORC-016 adds no
+unit tests or separate expected answers.
