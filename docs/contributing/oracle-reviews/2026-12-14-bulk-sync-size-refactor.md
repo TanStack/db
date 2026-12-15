@@ -502,3 +502,57 @@ No product source or compression cache changes. The evidence does not prescribe
 SQL coercion, global mixed-kind precedence, cross-type on-demand continuation,
 array first-difference order or arbitrary later-mutation completion. Five
 refactor anchors and six `ascComparator` anchors remain open.
+
+
+## Compiled covered demand retains its work shortcut
+
+The temporal owner's `includes-temporal.compiled-covered-demand-work` receives
+architecture laws 9 and 10 through real compiled Collection and Effect left
+joins. Updating non-join parent fields must publish their projection without
+acquiring already covered child keys again. Its independent model derives
+every projected numeric row and requested key from width and repetition inputs.
+The driver records Collection rows or accumulated Effect events after each
+committed source batch, together with every child acquisition. It observes no
+callback Set identity and prescribes no internal representation.
+
+The grammar varies one to four parent keys, one to four repeated updates and
+both consumers. Two constructions force each consumer over five generated
+bases per fixed/random campaign, followed by 100 generated histories. The
+final generated reach was 55/45 for Collection/Effect at the fixed seed and
+43/57 in the retained random run. Every history resets parent versions to zero
+and ends nonzero, so resetting the shared fixture always changes a row. Reach
+requires the actual source keys to remain unchanged and their versions to
+reach the authored final version. Redundant acquisitions and missing Effect
+projections calibrate the shared comparison.
+
+Eight ready fixtures retain source and query startup outside the measured
+history. They own real subscriptions and release all resources after the
+campaign. No timer flush, clock patch or asynchronous operation runs inside
+the measured update sequence. Work instrumentation includes the compiler and
+controller as well as the two consumer modules, because the callback markers
+are installed at startup while their saving occurs during later forwarding.
+The already adopted speed-shortcut work bound is 1.
+
+The complete temporal owner passes **1,015/1,015**, and core TypeScript checking
+passes. Linux run `8fb7fba4b71a`, seed `20261215`, passes both 13-check baselines
+with zero nondeterminism. Both selected callback-marker mutations fail the
+registered `work bound`: Collection startup's marker on the Collection
+construction, and Effect startup's marker on the Effect construction. Both
+also fail reproducibly in the generated fixed-seed campaign. Removing these
+markers still gives correct values; the new receiving path judges their extra
+canonicalization work. These are sensitivity results over correct production,
+not product-defect RED or an elapsed-speed claim.
+
+Two missing-state controls suppress only their selected consumer's reach
+observation. Each rejects that consumer's construction at count zero, and its
+bound calibration also refuses the missing premise. Other comparisons pass.
+The wrapper restores the exact tested source. The first native run passed,
+but a fixture callback's inferred return type stopped core tsc before mutation
+checking. An explicit void type fixed that setup error; the final file was
+rerun in full. That earlier run supplies no mutation result.
+
+This covers settled literal-true child acquisitions and synchronous same-key
+source updates. It does not cover failed loads, replay, key churn, provider
+delivery, arbitrary runtime latency or intermediate callback multiplicity.
+No product source or compression cache changes. Three refactor anchors and
+six `ascComparator` anchors remain open.

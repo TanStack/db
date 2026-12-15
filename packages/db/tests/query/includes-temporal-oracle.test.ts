@@ -15,11 +15,15 @@ import {
 } from '../../src/query/index.js'
 import { runTrace } from '../trace-runner.js'
 import { differs, oracleProperty, pass } from '../oracle-config.js'
-import { retainOracleCleanupObservation } from '../oracle-cleanup.js'
+import {
+  retainOracleCleanupObservation,
+  withOracleCleanup,
+} from '../oracle-cleanup.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
   recordedAssertionJudgment,
+  rethrowOracleFailure,
 } from '../oracle-assertion-adapter.js'
 import { captureMicrotaskErrors, flushPromises } from '../utils.js'
 import {
@@ -1841,6 +1845,249 @@ describe(`includes temporal oracle`, () => {
                     ...entry,
                     value: { requests: [[1], [1]], error: null },
                   }
+                : entry,
+            ),
+        },
+      ],
+    })
+  })
+
+  describe(`compiled covered demand work`, () => {
+    type Parent = { id: number; version: number }
+    type Consumer = `collection` | `effect`
+    type Fixture = {
+      requests: Array<Array<number>>
+      initialCoverage: Array<number>
+      writeVersion: (version: number) => void
+      snapshot: () => Array<Array<number>>
+      sourceKeys: () => Array<string | number>
+      sourceVersions: () => Array<number>
+    }
+    const fixtures = new Map<string, Fixture>()
+    const cleanups: Array<() => unknown> = []
+
+    // Starting a source or query reads lifecycle clocks. Retain ready public
+    // receivers outside the work window. Every history then resets all parent
+    // versions to zero and finishes nonzero, so the reset always changes data.
+    // No graph, controller or callback Set is supplied by the fixture.
+    beforeAll(async () => {
+      for (const consumer of [`collection`, `effect`] as const) {
+        for (let width = 1; width <= 4; width++) {
+          const ids = Array.from({ length: width }, (_, index) => index + 1)
+          const requests: Array<Array<number>> = []
+          let writeVersion: (version: number) => void = (_version) => {
+            throw new Error(`parent source has not started`)
+          }
+          const parents = createCollection<Parent>({
+            id: nextCollectionId(`compiled-covered-parents`),
+            getKey: (row) => row.id,
+            startSync: true,
+            sync: {
+              sync: ({ begin, write, commit, markReady }) => {
+                begin()
+                for (const id of ids)
+                  write({ type: `insert`, value: { id, version: 1 } })
+                commit()
+                markReady()
+                writeVersion = (version) => {
+                  begin()
+                  for (const id of ids)
+                    write({ type: `update`, value: { id, version } })
+                  commit()
+                }
+              },
+            },
+          })
+          cleanups.unshift(() => parents.cleanup())
+          const children = createCollection<{ id: number; parentId: number }>({
+            id: nextCollectionId(`compiled-covered-children`),
+            getKey: (row) => row.id,
+            startSync: true,
+            syncMode: `on-demand`,
+            autoIndex: `eager`,
+            defaultIndexType: BasicIndex,
+            sync: {
+              sync: ({ markReady }) => {
+                markReady()
+                return {
+                  loadSubset: (options) => {
+                    requests.push(correlationKeys([options], `parentId`))
+                    return true
+                  },
+                }
+              },
+            },
+          })
+          cleanups.unshift(() => children.cleanup())
+          children.createIndex((row) => row.parentId)
+          const query = (q: InitialQueryBuilder) =>
+            q
+              .from({ parent: parents })
+              .leftJoin({ child: children }, ({ parent, child }) =>
+                eq(parent.id, child.parentId),
+              )
+              .select(({ parent }) => ({
+                id: parent.id,
+                version: parent.version,
+              }))
+          let snapshot: () => Array<Array<number>>
+          if (consumer === `collection`) {
+            const live = createLiveQueryCollection(query)
+            cleanups.unshift(() => live.cleanup())
+            await live.preload()
+            snapshot = () =>
+              [...live.values()]
+                .map(({ id, version }): [number, number] => [id, version])
+                .sort(([left], [right]) => left - right)
+          } else {
+            const published = new Map<number, number>()
+            const effect = createEffect<Parent>({
+              query,
+              onBatch: (events) => {
+                for (const event of events) {
+                  if (event.type === `exit`) published.delete(event.value.id)
+                  else published.set(event.value.id, event.value.version)
+                }
+              },
+            })
+            cleanups.unshift(() => effect.dispose())
+            await flushPromises()
+            snapshot = () =>
+              [...published].sort(([left], [right]) => left - right)
+          }
+          fixtures.set(`${consumer}:${width}`, {
+            requests,
+            initialCoverage: [...new Set(requests.flat())].sort(
+              (a, b) => a - b,
+            ),
+            writeVersion: (version) => writeVersion(version),
+            snapshot,
+            sourceKeys: () => [...parents.keys()].sort(),
+            sourceVersions: () =>
+              [...parents.values()].map((row) => row.version),
+          })
+        }
+      }
+    })
+    afterAll(() => withOracleCleanup(() => undefined, cleanups))
+
+    // Architecture laws 9/10 preserve parent projections and covered demand.
+    // The pure model knows only the authored row IDs and version sequence.
+    // The real receivers record public Collection rows or accumulated Effect
+    // events, plus every adapter call. No Set identity is an observation.
+    oracleProperty({
+      id: `includes-temporal.compiled-covered-demand-work`,
+      law: {
+        statement: `Non-join parent updates publish their current projection without reacquiring successfully covered lazy demand through Collection and Effect consumers.`,
+        authority: temporalAuthority,
+        limits: `Prestarted compiled left joins, 1..4 parent keys, 1..4 version updates, empty indexed child and literal-true acquisition. No failed, replayed, asynchronous or real-provider acquisition.`,
+      },
+      owns: [
+        `src/query/live/collection-config-builder.ts`,
+        `src/query/effect.ts`,
+        `src/query/compiler/joins.ts`,
+        `src/query/live/subset-demand-controller.ts`,
+      ],
+      work: { ratio: 1 },
+      histories: {
+        arbitrary: fc.record({
+          consumer: fc.constantFrom<Consumer>(`collection`, `effect`),
+          width: fc.integer({ min: 1, max: 4 }),
+          repeats: fc.integer({ min: 1, max: 4 }),
+        }),
+        runs: 100,
+        fixedSeeds: [20261215],
+        states: [
+          `collection same-key source batch`,
+          `effect same-key source batch`,
+        ],
+        constructed: [
+          {
+            name: `Collection non-join updates`,
+            enters: [`collection same-key source batch`],
+            build: (base) => ({ ...base, consumer: `collection` as const }),
+          },
+          {
+            name: `Effect non-join updates`,
+            enters: [`effect same-key source batch`],
+            build: (base) => ({ ...base, consumer: `effect` as const }),
+          },
+        ],
+      },
+      model: ({ width, repeats }) => {
+        const ids = Array.from({ length: width }, (_, index) => index + 1)
+        return {
+          initialCoverage: ids,
+          cuts: Array.from({ length: repeats + 1 }, (_, version) =>
+            ids.map((id) => [id, version]),
+          ),
+          sourceKeys: ids,
+          requests: [],
+          error: null,
+        }
+      },
+      driver: ({ consumer, width, repeats }, observe) => {
+        const fixture = fixtures.get(`${consumer}:${width}`)!
+        fixture.requests.length = 0
+        const beforeKeys = fixture.sourceKeys()
+        const cuts: Array<Array<Array<number>>> = []
+        let error: string | null = null
+        try {
+          for (let version = 0; version <= repeats; version++) {
+            fixture.writeVersion(version)
+            cuts.push(fixture.snapshot())
+          }
+          const afterKeys = fixture.sourceKeys()
+          if (
+            afterKeys.length === width &&
+            afterKeys.every((key, index) => key === beforeKeys[index]) &&
+            fixture.sourceVersions().every((version) => version === repeats)
+          )
+            observe(`reach`, `${consumer} same-key source batch`)
+        } catch (failure) {
+          rethrowOracleFailure(failure)
+          error = failure instanceof Error ? failure.message : String(failure)
+        }
+        observe(`compiled covered demand`, {
+          initialCoverage: fixture.initialCoverage,
+          cuts,
+          sourceKeys: fixture.sourceKeys(),
+          requests: fixture.requests.map((request) => [...request]),
+          error,
+        })
+      },
+      check: (_plan, trace, expected) =>
+        differs(
+          `compiled covered demand`,
+          `compiled covered demand`,
+          trace.find(
+            ({ checkpoint }) => checkpoint === `compiled covered demand`,
+          )?.value,
+          expected,
+        ) ?? pass,
+      calibrations: [
+        {
+          name: `a compiled update reacquires covered keys`,
+          history: { constructed: `Collection non-join updates` },
+          law: `compiled covered demand`,
+          corrupt: (trace) =>
+            trace.map((entry) =>
+              entry.checkpoint === `compiled covered demand`
+                ? {
+                    ...entry,
+                    value: { ...(entry.value as object), requests: [[1]] },
+                  }
+                : entry,
+            ),
+        },
+        {
+          name: `an Effect loses its parent projection`,
+          history: { constructed: `Effect non-join updates` },
+          law: `compiled covered demand`,
+          corrupt: (trace) =>
+            trace.map((entry) =>
+              entry.checkpoint === `compiled covered demand`
+                ? { ...entry, value: { ...(entry.value as object), cuts: [] } }
                 : entry,
             ),
         },

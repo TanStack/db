@@ -12877,6 +12877,18 @@ asynchronous acquisitions, replay, source startup cost, or provider delivery.
 The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
 records the targeted result and the remaining open anchors.
 
+The same temporal owner's `includes-temporal.compiled-covered-demand-work`
+receives covered demand through real compiled Collection and Effect left joins.
+Its pure model predicts projected parent versions and no new child acquisition
+while source keys stay fixed. Histories vary one to four keys and one to four
+non-join updates. Two constructions force both consumers. Eight prestarted
+fixtures keep lifecycle-clock work outside the measured history; every history
+resets its non-key fields before applying its own updates. All output cuts and
+adapter calls remain observable. The deterministic work bound rejects both
+internal callback-marker mutations without requiring any Set identity.
+This witness does not judge failed or asynchronous loads, replay, key churn,
+provider behavior, or intermediate callback multiplicity within a commit.
+
 
 The temporal owner's `includes-temporal.static-initial-demand` receives the
 architecture's static-filter child-demand rule through Collection preload and
