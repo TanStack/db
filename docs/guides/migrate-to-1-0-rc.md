@@ -405,6 +405,7 @@ const count = data?.length ?? 0 // data is undefined while userId is empty
 
 Check `isEnabled`, or read `data` with optional chaining, wherever a query can
 be disabled.
+
 ## Prepare SSR data explicitly
 
 An ordinary server hook can render empty/loading state without preloading.
@@ -506,9 +507,9 @@ Use TanStack Query Core
   the run's first `markReady()`, use `reportError(error)` while retrying, and
   `reportHealthy()` on recovery. Both throw before the run is ready or after
   `fail()`. Use `reportHealthy(error)` to clear just one reported failure if
-  other independent failures remain. Stop the run's work after `fail()`; later
-  writes and health reports are invalid. Repeated `markReady()` and `fail()`
-  calls in the same run do nothing.
+  other independent failures remain. Stop the run's work after `fail()`: a later
+  health report throws, and a write it still makes applies. Repeated
+  `markReady()` and `fail()` calls in the same run do nothing.
 - Track readiness inside each `sync` invocation. During a reload,
   `collection.status` still describes the previous run and cannot tell you
   whether the new run has reached its first ready.

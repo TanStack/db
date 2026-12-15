@@ -1,12 +1,12 @@
 ---
-'@tanstack/vue-db': patch
-'@tanstack/solid-db': patch
-'@tanstack/svelte-db': patch
-'@tanstack/angular-db': patch
+'@tanstack/vue-db': minor
+'@tanstack/solid-db': minor
+'@tanstack/svelte-db': minor
+'@tanstack/angular-db': minor
 '@tanstack/db': patch
 ---
 
-`useLiveQuery` and `injectLiveQuery` now give the same status result as the React and Preact hooks, read from core's live-query observer:
+**Breaking (1.0):** `useLiveQuery` and `injectLiveQuery` now give the same status result as the React and Preact hooks, read from core's live-query observer:
 
 - An `isEnabled` field: `false` for a disabled query, `true` otherwise. Vue's `useLiveInfiniteQuery` has it too.
 - A disabled query's `data`, `state` and `collection` are `undefined`, as the live-queries guide says. Before, Vue, Solid, Svelte and Angular returned `[]`, an empty Map and `null`, so code that reads `data.length` on a query that can be disabled must now handle `undefined`.

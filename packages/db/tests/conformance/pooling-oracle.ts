@@ -279,13 +279,13 @@ function resolvePool(history: PoolHistory): PoolPlan {
   for (const [index, step] of steps.entries()) {
     if (step.kind === `switch` || !shares[index]) continue
     const previous = steps[index - 1]
-    const next = steps[index + 1]
+    const following = steps[index + 1]
     step.settle =
       (previous !== undefined &&
         previous.kind !== `switch` &&
         !previous.settle) ||
-      next === undefined ||
-      next.kind === `switch`
+      following === undefined ||
+      following.kind === `switch`
   }
   return { history, initial, steps }
 }
@@ -345,10 +345,10 @@ const matches = (
   (fieldSet === `team` || row.age === at.age)
 // A row is compared by its selected fields with their types, keyed in sorted
 // order, so a wrong type or an extra public field differs.
-const canonical = (fields: Record<string, unknown>) =>
+const canonical = (values: Record<string, unknown>) =>
   JSON.stringify(
     Object.fromEntries(
-      Object.entries(fields).sort(([left], [right]) => (left < right ? -1 : 1)),
+      Object.entries(values).sort(([left], [right]) => (left < right ? -1 : 1)),
     ),
   )
 const rowValue = (row: PoolRow) => canonical({ ...row })
@@ -684,12 +684,16 @@ function poolDriver(driver: LiveQueryDriver) {
             const replaced = handle.collection()
             await handle.setParam(step.to)
             await settle()
-            // The checkpoint counts once the Collection the switch replaced
-            // has retired: when it retires is the binding retention law's,
-            // so the wait has the bound the unmount checkpoint has. A sharing
-            // binding replaces a pooled view, not a Collection of its own, and
-            // reading a pooled view's `status` would materialize a live-query
-            // Collection under it, so only a binding that does not share waits.
+            // The rows and the publication log are read at the settled cut.
+            const settled = seen([logOf(handle, step.binding, before)])
+            // The subscriber count counts once the Collection the switch
+            // replaced has retired: when it retires is the binding retention
+            // law's, so the wait has the bound the unmount checkpoint has, and
+            // at that bound the count is the observation, as it is there. A
+            // sharing binding replaces a pooled view, not a Collection of its
+            // own, and reading a pooled view's `status` would materialize a
+            // live-query Collection under it, so only a binding that does not
+            // share waits.
             if (
               !sharing(plan.history.bindings[step.binding]!) &&
               replaced &&
@@ -702,10 +706,10 @@ function poolDriver(driver: LiveQueryDriver) {
               )
                 await new Promise((resolve) => setTimeout(resolve, 5))
             }
-            observe(
-              `step ${index}`,
-              seen([logOf(handle, step.binding, before)]),
-            )
+            observe(`step ${index}`, {
+              ...settled,
+              subscribers: source.collection.subscriberCount,
+            })
             continue
           }
           if (step.kind === `insert`) source.insert(step.row)
@@ -1359,9 +1363,9 @@ const calibrationsFor: Record<
         editResult(0, (result) => ({
           ...result,
           rows: (result.rows ?? []).map((row) => {
-            const fields = JSON.parse(row) as PoolRow
-            return fields.id === `k01`
-              ? canonical({ ...fields, team: `b` })
+            const parsed = JSON.parse(row) as PoolRow
+            return parsed.id === `k01`
+              ? canonical({ ...parsed, team: `b` })
               : row
           }),
         })),
@@ -1376,8 +1380,8 @@ const calibrationsFor: Record<
         editResult(0, (result) => ({
           ...result,
           rows: (result.rows ?? []).map((row) => {
-            const fields = JSON.parse(row) as PoolRow
-            return canonical({ ...fields, age: String(fields.age) })
+            const parsed = JSON.parse(row) as PoolRow
+            return canonical({ ...parsed, age: String(parsed.age) })
           }),
         })),
       ),

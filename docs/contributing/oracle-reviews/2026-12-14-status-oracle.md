@@ -103,9 +103,10 @@ function over a readiness latch.
 
 ## Reach
 
-Twenty-four constructed histories, each built in front of the generated
-steps (a trailing cleanup stays last), enter all forty-one declared states in
-every campaign, among them an on-demand query ready before its source, rows
+Twenty-six constructed histories, each built in front of the generated
+steps (a trailing cleanup stays last), enter all forty-two declared states in
+every campaign (forty-one for React and Preact, which have no read before a
+flush), among them an on-demand query ready before its source, rows
 held at a failure, a failure after readiness, every report outcome, a live
 query created after its source failed (pooled and unpooled), reads before the
 first flush after a source change, a reactive `findOne`, a disabled input
@@ -252,6 +253,50 @@ on every built path), the calibrations (the root error once ready, a
 cleaned-up Collection's rows, a report before readiness, the mirror and
 published turns, each error surface), the pooling driver's wait, and the
 limits.
+
+## CodeRabbit review
+
+CodeRabbit reviewed `56ddfc5a0` and `a770f29b4`. Of its 26 findings, these
+changed the oracles, with production unchanged except for Solid:
+
+- Solid showed `ready` with empty `data` and `state` before its first effect
+  over a ready Collection, because it seeded its rows only in that effect.
+  The Solid driver now takes the mount read inside the root's setup
+  (`mountWithSetupRead`), where a component body reads the hook. RED on the
+  working tree's production: Solid fails 50 status tests, all `rows` at
+  `mount read` (shrunk: a ready eager source with one row, a callback input).
+  Solid now seeds its views at setup; GREEN 368 status tests. Mutant: the
+  setup seeds `data` but not `state` (rows, 50). This is the class that the
+  Google review reported as a torn first render (G3), which the earlier round
+  did not reproduce because the Solid mount read followed the effects.
+- `state` counts only as a keyed map (an empty array no longer passes), and a
+  health field that the tree leaves out differs from an explicit `null`; each
+  has a calibration that edits the real driver's reads, and each calibration
+  fails under the old projection.
+- Two constructed histories write after an on-demand query's source becomes
+  ready (a list and a `findOne`), the removed lagging-source scenarios'
+  update after `markReady`, with the new declared state `write after an
+  on-demand query's source is ready`.
+- Reach: `crash after readiness` needs an enabled input; `reads before the
+  first flush after a source change` needs a source change and a binding
+  with a read before the flush, and only drivers with `synchronousReads`
+  declare it.
+- The pooling oracle reads rows and the publication log at the settled cut
+  and waits for the replaced Collection only before it counts subscribers.
+
+GREEN after these changes, status and pooling laws, one adapter at a time:
+React 520, Preact 520, Vue 522, Angular 522, Svelte 522, Solid 523.
+
+Open from that review: a pooled view created over a failed source keeps its
+empty group after a successful `reload()` (probe: pooled `ready` with no
+rows, unpooled shows the row); Vue's read after an input change caches the
+new Collection's snapshot, so a source step before the flush is not seen;
+Vue's flag reads throw a `TypeError` after a rejected query callback when no
+snapshot was read before; Angular's retained signals build and subscribe a
+new observer when read after the injector is destroyed and the input
+changed; Solid's `data` throws when its Collection becomes ready and crashes
+inside one Solid `batch`; and whether the final published turn after a
+toggle must equal the settled read.
 
 ## Open
 

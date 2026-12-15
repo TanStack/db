@@ -343,6 +343,15 @@ export function useLiveQuery(
 
     setData((previous) => reconcile(nextRows, { key: null })(previous))
   }
+  // Seed the views from the first Collection, so a read before the effect
+  // below subscribes, such as the component body's, shows the rows its
+  // status describes.
+  const initialCollection = untrack(collection)
+  if (initialCollection) {
+    rowsCollection = initialCollection
+    syncState(initialCollection.entries())
+    syncDataFromCollection(initialCollection)
+  }
 
   // Generation guard for the resource's async continuations: Solid discards a
   // superseded fetch's *return value*, but the writes below are side effects

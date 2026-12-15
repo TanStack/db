@@ -63,7 +63,8 @@
  * read, whether each report throws, and whether a read routes to an error
  * boundary. The driver plays the source through `makeControlledSource`,
  * mounts the input through the framework's driver, reads the hook after
- * mount, runs the first `beforeFlush` steps before the mount flush, then
+ * mount (inside the framework's setup when the framework runs the binding's
+ * first effects before its mount returns, as Solid's root does), runs the first `beforeFlush` steps before the mount flush, then
  * flushes and reads after every step. A parameter change is also read right
  * after the input changes, and its published turns are recorded. A driver
  * whose fields read synchronously also reads the hook and its Collection
@@ -392,6 +393,7 @@ const states = [
   `live query created after its source failed`,
   `pooled live query created after its source failed`,
   `reads before the first flush after a source change`,
+  `write after an on-demand query's source is ready`,
   `supplied source`,
   `supplied live query not started`,
   `live query built with startSync`,
@@ -401,6 +403,8 @@ const states = [
   `cleaned-up supplied Collection`,
 ] as const
 type StatusState = (typeof states)[number]
+/** Judged only for a driver whose fields read synchronously (mirror reads). */
+const READS_BEFORE_FLUSH: StatusState = `reads before the first flush after a source change`
 
 const rowId = (index: number) => `r${String(index).padStart(2, `0`)}`
 const canonical = (fields: Record<string, unknown>) =>
@@ -629,6 +633,9 @@ function replay(history: StatusHistory): {
     let throws: boolean | undefined
     let planned: PlanStep | undefined
     let turnsBefore: BindingOwed | undefined
+    // Whether the step changed what a read shows: a `markReady` that does
+    // nothing changes nothing.
+    let changes = true
     switch (raw.kind) {
       case `insert`:
       case `update`:
@@ -653,6 +660,8 @@ function replay(history: StatusHistory): {
           }
         }
         if (stopped) reached.add(`rows after a failure`)
+        if (syncMode === `on-demand` && latch && phase === `ready` && enabled)
+          reached.add(`write after an on-demand query's source is ready`)
         break
       }
       case `markReady`:
@@ -662,9 +671,10 @@ function replay(history: StatusHistory): {
         if (phase === `loading` && !stopped) {
           phase = `ready`
           everReady = true
-        } else if (phase === `ready` || (phase === `error` && stopped))
+        } else if (phase === `ready` || (phase === `error` && stopped)) {
           reached.add(`markReady that does nothing`)
-        else break
+          changes = false
+        } else break
         planned = raw
         break
       case `settle`:
@@ -693,11 +703,14 @@ function replay(history: StatusHistory): {
         break
       case `crash`:
         if (phase !== `loading` && phase !== `ready` && phase !== `error`) break
-        reached.add(
-          latch || phase === `ready`
-            ? `crash after readiness`
-            : `crash before readiness`,
-        )
+        // A crash while the input is disabled reaches no binding: the next
+        // read shows a new live query, not a ready one that crashed.
+        if (enabled)
+          reached.add(
+            latch || phase === `ready`
+              ? `crash after readiness`
+              : `crash before readiness`,
+          )
         phase = `crashed`
         problem = { field: `error`, causes: [`crash`] }
         planned = raw
@@ -786,10 +799,17 @@ function replay(history: StatusHistory): {
     relatch()
     noteShown()
     steps.push(planned)
+    // Only a binding with a read before the flush (see the mirror read
+    // below) reaches a read after a source change that a read can show.
     if (early) {
       beforeFlush++
-      if (planned.kind !== `reportError` && planned.kind !== `reportHealthy`)
-        reached.add(`reads before the first flush after a source change`)
+      if (
+        changes &&
+        !pooled &&
+        planned.kind !== `reportError` &&
+        planned.kind !== `reportHealthy`
+      )
+        reached.add(READS_BEFORE_FLUSH)
     }
     if (throws !== undefined)
       checkpoints.push({
@@ -881,15 +901,20 @@ type MirrorSeen =
   | { status: unknown; rows: Array<string>; entries: Array<string> }
   | `no Collection`
 type TurnSeen = { status: unknown; data: DataSeen; state: StateSeen }
-type ProblemSeen = {
-  message: string
-  cause: string
-  failures: Array<{ message: string; cause: string }>
-} | null
+/** A field the tree leaves out, which its type requires as a problem or null. */
+const OMITTED = `(omitted)`
+type ProblemSeen =
+  | {
+      message: string
+      cause: string
+      failures: Array<{ message: string; cause: string }>
+    }
+  | null
+  | typeof OMITTED
 type HealthSeen =
   | `undefined`
   | {
-      rootError: string | null
+      rootError: string | null | typeof OMITTED
       hasErrors: unknown
       node:
         | {
@@ -943,6 +968,11 @@ const hasEntries = (
   state: unknown,
 ): state is { entries: () => Iterable<readonly [unknown, unknown]> } =>
   typeof (state as { entries?: unknown } | null)?.entries === `function`
+/** A keyed map, reactive or not: an array also has `entries`, but no `get`. */
+const isKeyedMap = (
+  state: unknown,
+): state is { entries: () => Iterable<readonly [unknown, unknown]> } =>
+  hasEntries(state) && typeof (state as { get?: unknown }).get === `function`
 const dataSeenOf = (data: unknown, findOne: boolean): DataSeen =>
   data === undefined
     ? `undefined`
@@ -984,7 +1014,7 @@ function rowsOf(
     state:
       state === undefined
         ? `undefined`
-        : hasEntries(state)
+        : isKeyedMap(state)
           ? [...state.entries()].map(entrySeen).sort()
           : `not a map`,
   }
@@ -1126,48 +1156,6 @@ function statusDriver(driver: LiveQueryDriver) {
         const pool = pooled ? { pool: pooledLiveQueries } : undefined
         let supplied: AnyCollection | undefined
         let handle: LiveQueryHandle
-        switch (bound.form) {
-          case `callback`:
-            // A pooled callback passes an option, so it takes the config form.
-            handle = pool
-              ? driver.mountConfig(query, pool)
-              : driver.mount(query)
-            break
-          case `config`:
-            handle = driver.mountConfig(query, pool)
-            break
-          case `reactive`: {
-            const disabled = bound.disabledAs === `null` ? null : undefined
-            handle = driver.mountControllable<boolean>(
-              (q, on) => (on ? query(q) : disabled),
-              bound.enabled,
-              pool,
-            )
-            break
-          }
-          case `disabled`:
-            handle = driver.mountDisabled()
-            break
-          case `supplied source`:
-            supplied = source.collection
-            handle = driver.mountCollection(source.collection)
-            break
-          case `supplied live query`: {
-            const built = buildLiveQuery(
-              driver,
-              bound.built,
-              bound.startSync,
-              query,
-            )
-            release = built.release
-            supplied = built.collection
-            handle = driver.mountCollection(built.collection)
-            break
-          }
-        }
-        unmount = () => handle.unmount()
-        let enabledNow = bound.form === `reactive` && bound.enabled
-
         let previousTree: unknown = undefined
         const healthOf = (tree: unknown): HealthSeen => {
           if (tree === undefined) {
@@ -1198,21 +1186,30 @@ function statusDriver(driver: LiveQueryDriver) {
                   (candidate) => (candidate as NodeShape).alias === `items`,
                 )
           ) as NodeShape | undefined
+          // An omitted field stays apart from an explicit null: HealthNode
+          // requires each problem field to hold a problem or null.
           const problemOf = (
             info: ProblemShape | null | undefined,
           ): ProblemSeen =>
-            info
-              ? {
-                  message: info.message,
-                  cause: labelOf(info.cause),
-                  failures: info.errors.map((failed) => ({
-                    message: failed.message,
-                    cause: labelOf(failed.cause),
-                  })),
-                }
-              : null
+            info === undefined
+              ? OMITTED
+              : info
+                ? {
+                    message: info.message,
+                    cause: labelOf(info.cause),
+                    failures: info.errors.map((failed) => ({
+                      message: failed.message,
+                      cause: labelOf(failed.cause),
+                    })),
+                  }
+                : null
           const seen: HealthSeen = {
-            rootError: root.error?.message ?? null,
+            rootError:
+              root.error === undefined
+                ? OMITTED
+                : root.error === null
+                  ? null
+                  : root.error.message,
             hasErrors: root.hasErrors,
             node: node
               ? {
@@ -1229,12 +1226,17 @@ function statusDriver(driver: LiveQueryDriver) {
         }
         // `mirror` also records the binding's Collection, read in the same
         // synchronous turn as the hook.
-        const read = (settled: boolean, mirror = false): ReadSeen => {
-          const surface = handle.statusSurface()
+        // `from` is the handle a setup read gets before the mount returns.
+        const read = (
+          settled: boolean,
+          mirror = false,
+          from: LiveQueryHandle = handle,
+        ): ReadSeen => {
+          const surface = from.statusSurface()
           let rows: RowsSeen
           let collection: unknown
           try {
-            const raw = handle.rows()
+            const raw = from.rows()
             rows = rowsOf(raw, findOne, supplied, pooled)
             collection = raw.collection
           } catch (error) {
@@ -1253,6 +1255,60 @@ function statusDriver(driver: LiveQueryDriver) {
             ...(mirror && { mirror: mirrorOf(collection) }),
           }
         }
+        // A driver whose read after mount would follow the framework's first
+        // effects takes the mount read inside the framework's setup instead,
+        // where a component body reads the hook (Solid).
+        let setupSeen: ReadSeen | undefined
+        const mounted = <H extends LiveQueryHandle>(mount: () => H): H =>
+          driver.mountWithSetupRead
+            ? driver.mountWithSetupRead(mount, (early) => {
+                setupSeen = read(false, false, early)
+              })
+            : mount()
+        switch (bound.form) {
+          case `callback`:
+            // A pooled callback passes an option, so it takes the config form.
+            handle = mounted(() =>
+              pool ? driver.mountConfig(query, pool) : driver.mount(query),
+            )
+            break
+          case `config`:
+            handle = mounted(() => driver.mountConfig(query, pool))
+            break
+          case `reactive`: {
+            const disabled = bound.disabledAs === `null` ? null : undefined
+            handle = mounted(() =>
+              driver.mountControllable<boolean>(
+                (q, on) => (on ? query(q) : disabled),
+                bound.enabled,
+                pool,
+              ),
+            )
+            break
+          }
+          case `disabled`:
+            handle = mounted(() => driver.mountDisabled())
+            break
+          case `supplied source`:
+            supplied = source.collection
+            handle = mounted(() => driver.mountCollection(source.collection))
+            break
+          case `supplied live query`: {
+            const built = buildLiveQuery(
+              driver,
+              bound.built,
+              bound.startSync,
+              query,
+            )
+            release = built.release
+            supplied = built.collection
+            handle = mounted(() => driver.mountCollection(built.collection))
+            break
+          }
+        }
+        unmount = () => handle.unmount()
+        let enabledNow = bound.form === `reactive` && bound.enabled
+
         const run = async (
           index: number,
           planned: PlanStep,
@@ -1318,7 +1374,7 @@ function statusDriver(driver: LiveQueryDriver) {
           return turns
         }
 
-        observe(`mount read`, read(false))
+        observe(`mount read`, setupSeen ?? read(false))
         for (const [index, planned] of plan.steps.entries()) {
           if (index === plan.beforeFlush) break
           await run(index, planned)
@@ -1787,6 +1843,8 @@ const reactive = (
 const ROWS_BEFORE_READINESS = `rows arrive before readiness`
 const READY_EMPTY = `ready with no selected rows`
 const ON_DEMAND = `an on-demand query settles before its source`
+const ON_DEMAND_READY = `an on-demand list query takes writes after its source is ready`
+const ON_DEMAND_READY_FIND_ONE = `an on-demand findOne query takes a write after its source is ready`
 const FAILED_HOLDING_ROWS = `a first load fails after rows arrive, then crashes`
 const SUPPLIED_FAILS = `a supplied source fails its first load`
 const CRASH_LOADING = `a query's source crashes while loading`
@@ -1860,6 +1918,39 @@ const constructed = [
           // The row leaves the selection, so the findOne result changes.
           { kind: `update`, at: 0, team: `b` },
           { kind: `fail` },
+        ],
+      }),
+  },
+  // The query settles, then its source becomes ready, and later writes still
+  // reach a binding that stays ready: a row enters and one leaves the
+  // selection (the removed lagging-source scenarios' update after markReady).
+  {
+    name: ON_DEMAND_READY,
+    enters: [`write after an on-demand query's source is ready`],
+    build: (generated: StatusHistory): StatusHistory =>
+      splice(generated, {
+        source: { syncMode: `on-demand`, start: `loading`, rows: [`a`] },
+        input: query,
+        steps: [
+          { kind: `settle` },
+          { kind: `markReady` },
+          { kind: `insert`, team: `a` },
+          { kind: `update`, at: 0, team: `b` },
+        ],
+      }),
+  },
+  {
+    name: ON_DEMAND_READY_FIND_ONE,
+    enters: [`write after an on-demand query's source is ready`],
+    build: (generated: StatusHistory): StatusHistory =>
+      splice(generated, {
+        source: { syncMode: `on-demand`, start: `loading`, rows: [`b`] },
+        input: { form: `callback`, findOne: true, pooled: false },
+        steps: [
+          { kind: `settle` },
+          { kind: `markReady` },
+          // The row enters the selection, so the findOne result appears.
+          { kind: `update`, at: 0, team: `a` },
         ],
       }),
   },
@@ -2015,10 +2106,7 @@ const constructed = [
   },
   {
     name: LATE_AFTER_CRASH,
-    enters: [
-      `live query created after its source failed`,
-      `crash after readiness`,
-    ],
+    enters: [`live query created after its source failed`],
     build: (generated: StatusHistory): StatusHistory =>
       splice(generated, {
         source: { syncMode: `eager`, start: `ready`, rows: [`a`, `b`] },
@@ -2199,7 +2287,12 @@ const healthNodeOf = (seen: Read) => {
     Exclude<HealthSeen, `undefined`>[`node`],
     `missing`
   >
-  return { health, node }
+  // The calibrations corrupt a node whose clean read shows a failure reason.
+  const reason = node.failureReason as Exclude<
+    ProblemSeen,
+    null | typeof OMITTED
+  >
+  return { health, node, reason }
 }
 
 const calibrationsFor: Record<
@@ -2411,6 +2504,15 @@ const calibrationsFor: Record<
       })),
     },
     {
+      name: `an on-demand query misses a write after its source is ready`,
+      law: `rows`,
+      history: { constructed: ON_DEMAND_READY },
+      corrupt: atRead(`step 2`, (seen) => ({
+        ...seen,
+        rows: { ...seen.rows, data: [ROW_A], state: [`r00=${ROW_A}`] },
+      })),
+    },
+    {
       name: `a live query created after a crash shows the source's rows`,
       law: `rows`,
       history: { constructed: LATE_AFTER_CRASH },
@@ -2432,14 +2534,14 @@ const calibrationsFor: Record<
       law: `health`,
       history: { constructed: REPORTS },
       corrupt: atRead(`step 0`, (seen) => {
-        const { health, node } = healthNodeOf(seen)
+        const { health, node, reason } = healthNodeOf(seen)
         return {
           ...seen,
           health: {
             ...health,
             node: {
               ...node,
-              failureReason: { ...node.failureReason!, cause: `another value` },
+              failureReason: { ...reason, cause: `another value` },
             },
           },
         }
@@ -2450,8 +2552,7 @@ const calibrationsFor: Record<
       law: `health`,
       history: { constructed: REPORTS },
       corrupt: atRead(`step 1`, (seen) => {
-        const { health, node } = healthNodeOf(seen)
-        const reason = node.failureReason!
+        const { health, node, reason } = healthNodeOf(seen)
         return {
           ...seen,
           health: {
@@ -2591,6 +2692,116 @@ function surfaceCalibrations(
       ]
 }
 
+// Two wrong bindings are wrong values the hook returns, not wrong records, so
+// they are the real driver with each mounted handle's reads edited: they
+// check the driver's projection as well as the comparison.
+type HandleEdits = {
+  rows?: (
+    raw: ReturnType<LiveQueryHandle[`rows`]>,
+  ) => ReturnType<LiveQueryHandle[`rows`]>
+  surface?: (
+    surface: ReturnType<LiveQueryHandle[`statusSurface`]>,
+  ) => ReturnType<LiveQueryHandle[`statusSurface`]>
+}
+function editedDriver(
+  driver: LiveQueryDriver,
+  edits: HandleEdits,
+): LiveQueryDriver {
+  const wrap = <H extends LiveQueryHandle>(handle: H): H =>
+    new Proxy(handle, {
+      get(target, key, receiver) {
+        if (key === `rows` && edits.rows) {
+          const { rows } = edits
+          return () => rows(target.rows())
+        }
+        if (key === `statusSurface` && edits.surface) {
+          const { surface } = edits
+          return () => surface(target.statusSurface())
+        }
+        return Reflect.get(target, key, receiver)
+      },
+    })
+  return new Proxy(driver, {
+    get(target, key, receiver) {
+      const value: unknown = Reflect.get(target, key, receiver)
+      if (typeof value !== `function` || typeof key !== `string`) return value
+      if (key === `mountWithSetupRead`)
+        return (
+          mount: () => LiveQueryHandle,
+          atSetup: (handle: LiveQueryHandle) => void,
+        ) =>
+          target.mountWithSetupRead!(mount, (handle) => atSetup(wrap(handle)))
+      if (key.startsWith(`mount`))
+        return (...args: Array<unknown>) =>
+          wrap((value as (...a: Array<unknown>) => LiveQueryHandle)(...args))
+      return value
+    },
+  })
+}
+/** The tree with each null problem field left out, one copy per tree. */
+function treeOmittingNull(): (tree: unknown) => unknown {
+  const copies = new WeakMap<object, unknown>()
+  const omit = (node: unknown): unknown => {
+    if (typeof node !== `object` || node === null) return node
+    const { error, failureReason, sources, ...rest } = node as {
+      error?: unknown
+      failureReason?: unknown
+      sources?: Array<unknown>
+    }
+    return {
+      ...rest,
+      ...(error !== null && { error }),
+      ...(failureReason !== null && { failureReason }),
+      ...(sources && { sources: sources.map(omit) }),
+    }
+  }
+  return (tree) => {
+    if (typeof tree !== `object` || tree === null) return tree
+    if (!copies.has(tree)) copies.set(tree, omit(tree))
+    return copies.get(tree)
+  }
+}
+function driverCalibrations(
+  driver: LiveQueryDriver,
+  law: StatusLaw,
+): Array<Calibration<StatusHistory, StatusPlan>> {
+  if (law === `rows`)
+    return [
+      {
+        name: `an empty state is an array, not a keyed map`,
+        law: `rows`,
+        history: { constructed: READY_EMPTY },
+        driver: statusDriver(
+          editedDriver(driver, {
+            rows: (raw) =>
+              isKeyedMap(raw.state) && [...raw.state.entries()].length === 0
+                ? { ...raw, state: [] }
+                : raw,
+          }),
+        ),
+      },
+    ]
+  if (law === `health`) {
+    const omitNull = treeOmittingNull()
+    return [
+      {
+        name: `the health tree leaves out a null problem field`,
+        law: `health`,
+        history: { constructed: REPORTS },
+        driver: statusDriver(
+          editedDriver(driver, {
+            surface: (surface) => ({
+              ...surface,
+              health: omitNull(surface.health) as typeof surface.health,
+            }),
+          }),
+        ),
+      },
+    ]
+  }
+  return []
+}
+
 // ---------------------------------------------------------------------------
 // Laws and registration
 // ---------------------------------------------------------------------------
@@ -2634,6 +2845,18 @@ export function registerStatusOracle(
   { owns }: { owns: ReadonlyArray<string> },
 ): void {
   const id = driver.name.replace(/\W+/g, `-`).replace(/-$/, ``)
+  // Reads before a flush are judged only for a driver whose fields read
+  // synchronously, so only that driver declares and credits reaching them.
+  const judged = (state: string) =>
+    driver.synchronousReads || state !== READS_BEFORE_FLUSH
+  const histories = {
+    ...statusHistories,
+    states: states.filter(judged),
+    constructed: constructed.map((history) => ({
+      ...history,
+      enters: history.enters.filter(judged),
+    })),
+  }
   for (const law of Object.keys(laws) as Array<StatusLaw>)
     oracleProperty({
       id: `framework.${id}.status.${law}`,
@@ -2643,16 +2866,18 @@ export function registerStatusOracle(
         authority: AUTHORITY,
         limits: LIMITS,
       },
-      histories: statusHistories,
+      histories,
       resolve: resolveStatus,
       model: statusModel,
-      reached: (_plan, _trace, expected) => [...expected.reached],
+      reached: (_plan, _trace, expected) =>
+        [...expected.reached].filter(judged),
       driver: statusDriver(driver),
       check: laws[law].check(driver),
       calibrations: [
         ...calibrationsFor[law],
         ...(driver.synchronousReads ? (mirrorCalibrations[law] ?? []) : []),
         ...(law === `rows` ? surfaceCalibrations(driver.errorSurface) : []),
+        ...driverCalibrations(driver, law),
       ],
       timeout: oracleRuns(120_000),
     })

@@ -105,7 +105,9 @@ function rethrowReported(result: any): void {
 
 export function makeHandle(result: any, destroy: () => void): LiveQueryHandle {
   return {
-    collection: () => result.collection(),
+    // The contract's `null` for no Collection; `rows()` keeps the hook's raw
+    // `undefined`.
+    collection: () => result.collection() ?? null,
     current(): ConformanceResult {
       rethrowReported(result)
       return expectResultSurface({

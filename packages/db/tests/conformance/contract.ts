@@ -450,6 +450,17 @@ export interface LiveQueryDriver {
   /** Mount an explicitly-disabled query (adapter's own null/undefined form). */
   mountDisabled: () => LiveQueryHandle
   /**
+   * Run `mount`, one of the mount functions above, and call `atSetup` with a
+   * handle on the binding inside the framework's setup, right after the hook
+   * returns and before the framework runs the binding's first effects, where
+   * a component body reads it. A driver whose read after mount already
+   * precedes those effects leaves this out.
+   */
+  mountWithSetupRead?: <H extends LiveQueryHandle>(
+    mount: () => H,
+    atSetup: (handle: LiveQueryHandle) => void,
+  ) => H
+  /**
    * Whether the binding compares query identity to decide when to compile
    * again (see the opening query-identity law). The driver declares the
    * adapter's documented policy for the inputs it mounts; the suite does not

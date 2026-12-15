@@ -261,9 +261,12 @@ Two rules make `status` predictable:
   rejects with the cause.
 
 When a query reaches `error` or `crashed`, the rows it already showed stay;
-they no longer update. A query created after its source failed shows that
-status with no rows: nothing reloads the source for it, so call `reload()`
-(or clean up a crashed Collection) to load again.
+they no longer update. A binding that throws to an error boundary shows the
+boundary's fallback instead: Solid's `useLiveQuery` for a query that never
+became ready, and React's `useLiveSuspenseQuery` as described below. A query
+created after its source failed shows that status with no rows: nothing
+reloads the source for it, so call `reload()` (or clean up a crashed
+Collection) to load again.
 
 `isError` is removed. Use `isLoadingError` and `isCrashed`, which need
 different handling.

@@ -109,17 +109,29 @@ export function makeHandle(
   }
 }
 
+// Set by `mountWithSetupRead` for the one mount it runs.
+let setupRead: ((handle: LiveQueryHandle) => void) | undefined
+
 export function inRoot(fn: () => any): {
   getResult: () => any
   dispose: () => void
 } {
   let result: any
   let dispose!: () => void
+  const atSetup = setupRead
+  setupRead = undefined
   withScopeSetup(
     () =>
       createRoot((d) => {
         dispose = d
         result = fn()
+        // Still inside the root: Solid runs the binding's effects after it.
+        atSetup?.(
+          makeHandle(
+            () => result,
+            () => d(),
+          ),
+        )
       }),
     () => dispose(),
   )
@@ -214,6 +226,16 @@ export const solidDriver: LiveQueryDriver = {
   name: `solid`,
   parameterObservationCut: `synchronous reactive propagation`,
   synchronousReads: true,
+  // A root runs its effects before `createRoot` returns, so a read after
+  // mount would follow them; a component body reads before them.
+  mountWithSetupRead(run, atSetup) {
+    setupRead = atSetup
+    try {
+      return run()
+    } finally {
+      setupRead = undefined
+    }
+  },
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
   disabledRepresentation: `absent`,
