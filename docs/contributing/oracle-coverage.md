@@ -13059,7 +13059,7 @@ A second construction requires nonempty current rows. A direct Collection
 receiver counts reads of a transparent value getter across two unchanged public
 reads, enforcing native enrichment work without requiring wrapper identity.
 Missing-state
-controls reject omission of each of these three states. Wrong retained-key and
+controls reject omission of each of these states. Wrong retained-key and
 wrong public-row calibrations share the same judgment. Legal-operation errors
 remain observations, framework failures escape, and cleanup diagnostics remain
 separate from the primary comparison.
@@ -13071,6 +13071,21 @@ keeps the original RED, subsequent candidates and final validation separate.
 The final changed-line check rejects all nine selected mutations, including
 the restored cache-retention defect and four native cache-work cases. It does
 not establish full source mutation closure.
+
+Nonempty baselines also update each retained key, prepare the facade
+publication, and roll it back. The comparison requires the original public
+rows and a cache key set bounded by those retained rows. It captures cache
+keys before the next public read. It does not constrain an internal cached
+value for a still-retained key. A compensating graph update publishes the
+baseline before the complete fresh-row history continues, because rollback
+keeps pending graph changes for retry.
+
+The nonempty construction requires `baseline key update rolled back` five
+times per normal campaign. Its missing-state control and a bound wrong-row
+calibration reject. A mutation that keeps the prepared updated row instead of
+restoring the baseline also rejects. The optional internal snapshot probe
+found no public-value or retained-key-bound violation. This test-only
+strengthening adds no production cache policy.
 
 ## Lazy parent updates and failed coverage (2026-12-15)
 

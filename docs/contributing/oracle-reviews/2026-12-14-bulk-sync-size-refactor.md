@@ -1960,3 +1960,92 @@ ORC-016 retains only shared-law histories and calibrations. The existing
 lifecycle's interacting laws trigger design grammar. Its parts remain held
 keys, current load outcomes, replay verdicts and public adapter calls, as
 recorded in the pre-edit inventory. No new law or model state is adopted.
+
+## Retained-key rollback witness (2026-12-15)
+
+This test-only follow-up strengthens the existing facade rollback owner on
+production head `e0a4b0d1143708771e81ae7dba558e60c50a7db3`. Production and
+the independent baseline model are unchanged.
+
+- **Law:** A failed publication restores the pre-flush public rows.
+  Architecture's Coherent publication contract supplies this promise. Law 13
+  bounds metadata keys by retained rows and unfinished work. It does not
+  require a particular internal cached value for a retained key.
+- **Reach:** Every nonempty history updates each baseline key, prepares and
+  rolls back publication, then compares the public baseline. Cache keys are
+  captured before a public read. A compensating graph update restores pending
+  graph state before the complete previous fresh-row history continues.
+  Zero to three baseline rows, one to six rounds, payloads -100 through 100,
+  and all three prior schedules remain in the grammar.
+- **Before:** The isolated four-cell probe varies one/three baseline rows
+  and one/three rounds. Current production passes public values and the
+  retained-key bound. The old cache-retention mutation leaves an updated
+  internal snapshot until the next read, but also passes those observations.
+  That diagnostic does not authorize a new cache-value policy. No production
+  defect or product RED is claimed for this follow-up.
+- **GREEN:** Eight neighboring files pass **7,229 checks**, including all
+  **31** facade rollback checks, core typechecking and focused lint.
+  Both complete fixed/random campaigns use the unchanged 50-history budget.
+  Each required state reaches at least five constructed histories per
+  campaign. Four omission controls reject their intended missing states.
+  The actual builders pass 432 checks across 216 bases, reconstruct the four
+  probe cells, preserve all other inputs and reject seven invalid inputs.
+- **Mutant:** Run `e3021b7cc9ff` preserves all nine prior selected cache
+  rejections. It selects nine of 898 mutations by changed line, including
+  the authored original cache-retention defect. The other 889 are unjudged.
+  Run `6e6bba34e693` rejects the authored
+  `rollback-keeps-updated-baseline` mutation under `facade retained-state space`.
+  Both selected baselines pass 17 checks. Both runs have zero nondeterminism,
+  exclusions or production crashes. The permanent bound calibration also
+  rejects an incorrect public value at the new rollback cut.
+- **Limits:** These are component judgments through real D2 and the facade
+  adapter. They add no complete root-query, optimistic-hold, provider,
+  framework, total-heap, cached-value identity or wrapper-identity claim.
+  The seven old anchors, F11 abort-guard sensitivity, broader instrumentation
+  blocker and historical RED gap remain open. No full-function closure follows.
+
+The final Arca run reports these reach counts. A separate construction supplies
+the enforced minimum of five for each required state in each campaign.
+
+| Required state | Fixed constructions | Random constructions | Fixed generated | Random generated |
+| --- | ---: | ---: | ---: | ---: |
+| `rollback then cancellation` | 9 | 8 | 38 | 38 |
+| `published then deletion` | 9 | 9 | 26 | 32 |
+| `current rows read repeatedly` | 8 | 8 | 36 | 36 |
+| `baseline key update rolled back` | 8 | 8 | 36 | 36 |
+
+The source, restored source and tested owner hashes match:
+
+| File | SHA256 |
+| --- | --- |
+| `collection/state.ts` | `7f448f8a77851dcbbae67003e5801e0a9d94d7ba68a4c5d2135bc5fa7760ef08` |
+| `bucket-facade-adapter.ts` | `e5489b4cb836f2755a60e25a82a85d9686c401b23d70fcfe175fc718421da0f7` |
+| `bucket-facade-rollback-oracle.property.test.ts` | `c38f2c9c2773229ecf3a8876349b42de5d65409031e5cc1594bf1435abc11ef1` |
+
+Artifacts and commands remain in `/tmp/pr2582-f17-final-evidence`,
+`/tmp/pr2582-f17-final.sh`, `/tmp/pr2582-f17-reach-controls`,
+`/tmp/pr2582-f17-builder-controls.json` and `/tmp/pr2582-f17-probe-final`.
+The earlier overlapping probe and scratch cross-realm grammar-control failure
+remain separate from product evidence. The final controls use the actual
+builder expressions and arbitrary in one runtime realm.
+
+```sh
+export pnpm_config_verify_deps_before_run=false npm_config_verify_deps_before_run=false
+pnpm --filter @tanstack/db exec vitest run --coverage.enabled=false --maxWorkers=1 tests/query/bucket-facade-rollback-oracle.property.test.ts tests/query/bucket-facade-adapter.test.ts tests/collection-state-retention-oracle.property.test.ts tests/query/virtual-row-fields-oracle.test.ts tests/query/virtual-row-fields-input-oracle.test.ts tests/query/virtual-row-fields-effect-oracle.test.ts tests/collection-row-metadata-composition-oracle.test.ts tests/collection-metadata-publication-oracle.property.test.ts
+pnpm exec tsc --project packages/db/tsconfig.json --noEmit --rootDir .
+pnpm exec eslint packages/db/tests/query/bucket-facade-rollback-oracle.property.test.ts --max-warnings=0
+```
+
+ORC-001/002 reuse adopted public rollback and key-bound laws with the unchanged
+pure baseline model. ORC-003/005/009 explain the new cut beside its driver and
+compare every public row without a missing-input hypothesis. ORC-004 has the
+four-cell reconstruction, bounded ranges, omission controls and seven invalid
+inputs. ORC-006/013 have the bound corruption and actual rollback mutation.
+ORC-007 preserves fixed/random budgets and direct replay. ORC-008 introduces
+no model state. ORC-010 retains the earlier failure-fidelity repair and
+cleanup diagnostics. ORC-011 has no new shared-semantic-fault hypothesis.
+ORC-012 ties evidence to the hashes above. ORC-014 makes no cross-host claim.
+ORC-015 enforces all four states through actual constructions and omission
+controls. ORC-016 adds no ordinary example test. No design-grammar trigger
+arises: the pure baseline model and adopted laws are unchanged, and these
+selected runs report no gaps.

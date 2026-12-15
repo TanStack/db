@@ -1114,6 +1114,10 @@ describe(`bucket facade rollback`, () => {
   // facade has only its baseline rows: all fresh rows were retracted and the
   // publication succeeded. A row-keyed metadata cache must not keep their keys.
   // The same input varies ordinary deletion and failed-root-commit rollback.
+  // Nonempty baselines also update each retained key and roll it back before
+  // the old fresh-row history. Public values must restore at that cut. Cache
+  // keys are captured before the next public read, without prescribing the
+  // cache's internal value or wrapper identity for a still-retained key.
   type CacheHistory = {
     baselineCount: number
     rounds: number
@@ -1127,7 +1131,7 @@ describe(`bucket facade rollback`, () => {
     schedule: fc.constantFrom(`rollback`, `published`, `mixed`),
   })
   type CacheCut = {
-    kind: `rollback` | `published`
+    kind: `rollback` | `published` | `baseline update rollback`
     rows: Array<{ id: number; v: number }>
     cacheKeys: Array<number>
   }
@@ -1143,9 +1147,9 @@ describe(`bucket facade rollback`, () => {
       `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
     ],
     law: {
-      statement: `After retracted fresh rows reach successful facade publication, row-keyed metadata retains only current rows, independently of settled rollback and deletion history. Public rows remain the unchanged baseline, and repeated current-row reads preserve the enrichment cache's work saving.`,
+      statement: `Rolled-back retained-key updates restore the public baseline. After retracted fresh rows reach successful facade publication, row-keyed metadata retains only current-row keys, independently of settled rollback and deletion history. Repeated current-row reads preserve the enrichment cache's work saving.`,
       authority: `ARCHITECTURE.md normative law 13 Space and Coherent publication rollback/retry contract; speed-shortcut cost law, maintainer decision 2026-11-12.`,
-      limits: `One real D2 bucket/facade, zero to three retained baseline rows and one to six rounds of fresh insert/retract, with ordinary publication or rollback after prepare. A direct Collection receiver counts native value-getter reads across two unchanged public reads. No optimistic hold, total allocation, wrapper identity, complete root-query or elapsed-time claim.`,
+      limits: `One real D2 bucket/facade, zero to three retained baseline rows and one to six rounds of fresh insert/retract, with ordinary publication or rollback after prepare. Nonempty baselines first update and roll back every retained key. A direct Collection receiver counts native value-getter reads across two unchanged public reads. No optimistic hold, total allocation, internal cached-value identity, wrapper identity, complete root-query or elapsed-time claim.`,
     },
     histories: {
       arbitrary: cacheHistory,
@@ -1155,6 +1159,7 @@ describe(`bucket facade rollback`, () => {
         `rollback then cancellation`,
         `published then deletion`,
         `current rows read repeatedly`,
+        `baseline key update rolled back`,
       ],
       constructed: [
         {
@@ -1164,7 +1169,10 @@ describe(`bucket facade rollback`, () => {
         },
         {
           name: `a nonempty baseline is read repeatedly`,
-          enters: [`current rows read repeatedly`],
+          enters: [
+            `current rows read repeatedly`,
+            `baseline key update rolled back`,
+          ],
           build: (base): CacheHistory => ({
             ...base,
             baselineCount: Math.max(1, base.baselineCount),
@@ -1238,6 +1246,32 @@ describe(`bucket facade rollback`, () => {
             number,
             unknown
           >
+          for (let round = 0; round < h.rounds; round++) {
+            for (const [rank, row] of baseline.entries()) {
+              driver.send([
+                {
+                  type: `update`,
+                  bucket: `b0`,
+                  id: row.id,
+                  v: h.payload + round + 1,
+                  rank,
+                },
+              ])
+              const publication = driver.adapter.flush()
+              publication.prepare()
+              publication.rollback()
+              const cacheKeys = [...cache.keys()]
+              cuts.push({
+                kind: `baseline update rollback`,
+                rows: facade.toArray.map(({ id, v }) => ({ id, v })),
+                cacheKeys,
+              })
+              // Rollback preserves the graph's pending write for a retry.
+              // Compensate it before the entire original history continues.
+              driver.send([{ type: `update`, bucket: `b0`, ...row, rank }])
+              driver.adapter.flush().publish()
+            }
+          }
           let key = 0
           for (let round = 0; round < h.rounds; round++) {
             const kinds =
@@ -1288,9 +1322,11 @@ describe(`bucket facade rollback`, () => {
         observe(`settled facade`, cut)
         observe(
           `reach`,
-          cut.kind === `rollback`
-            ? `rollback then cancellation`
-            : `published then deletion`,
+          cut.kind === `baseline update rollback`
+            ? `baseline key update rolled back`
+            : cut.kind === `rollback`
+              ? `rollback then cancellation`
+              : `published then deletion`,
         )
       }
       observe(`facade operations`, result.error)
@@ -1380,6 +1416,26 @@ describe(`bucket facade rollback`, () => {
       return pass
     },
     calibrations: [
+      {
+        name: `a rolled-back baseline update remains public`,
+        history: { constructed: `a nonempty baseline is read repeatedly` },
+        law: `facade retained-state space`,
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `settled facade`) return entry
+            const cut = entry.value as CacheCut
+            if (cut.kind !== `baseline update rollback`) return entry
+            return {
+              ...entry,
+              value: {
+                ...cut,
+                rows: cut.rows.map((row, index) =>
+                  index === 0 ? { ...row, v: row.v + 1 } : row,
+                ),
+              },
+            }
+          }),
+      },
       {
         name: `repeated current reads repeat native value work`,
         history: { constructed: `a nonempty baseline is read repeatedly` },
