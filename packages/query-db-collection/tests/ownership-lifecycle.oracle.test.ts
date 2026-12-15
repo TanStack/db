@@ -23,6 +23,7 @@ import {
   IR,
   collectionOptions,
   createCollection,
+  createLiveQueryCollection,
   createTransaction,
   eq,
   getLoadSubsetDemandKey,
@@ -1636,4 +1637,185 @@ oracleProperty({
   },
   check: (_history, trace, expected) =>
     checkCuts(trace, expected, 'cold startup acquisition cancellation'),
+})
+
+/**
+ * Mounting K distinct on-demand subset live queries against one
+ * `queryCollectionOptions({ syncMode: 'on-demand' })` collection must perform
+ * O(K) observer-registration and fetch-start bookkeeping rather than O(K^2)
+ * full-`observers` scans on every `subscribers:change` or QueryCache fetch event.
+ */
+type OnDemandSubsetWorkHistory = {
+  subsetCount: number
+  valueOffset: number
+}
+
+type OnDemandSubsetWorkObs = {
+  loadedCount: number
+  sampleValue: number | undefined
+  mapForEachEntries: number
+}
+
+const onDemandSubsetWorkStates = [`distinct-on-demand-subsets`] as const
+
+oracleProperty<
+  OnDemandSubsetWorkHistory,
+  { loadedCount: number; sampleValue: number; maxMapForEachEntries: number }
+>({
+  id: `ownership-lifecycle.on-demand-subset-work`,
+  law: {
+    statement: `For every sequence of K distinct on-demand subset live queries mounted on one query-db-collection, each subset loads its exact row while Map.forEach observer-scan iterations stay O(K) rather than O(K^2).`,
+    authority: `AGENTS.md Algorithm Efficiency rule and query-db-collection on-demand subset ownership contract.`,
+    limits: `K=25..50 distinct single-row eq(id, k) live queries with synchronous-resolving queryFn.`,
+  },
+  owns: [`src/query.ts#queryCollectionOptions`, `src/query-sync.ts`],
+  histories: {
+    arbitrary: fc.record({
+      subsetCount: fc.integer({ min: 25, max: 50 }),
+      valueOffset: fc.integer({ min: 1, max: 20 }),
+    }),
+    runs: 12,
+    fixedSeeds: [20261214],
+    states: onDemandSubsetWorkStates,
+    constructed: [
+      {
+        name: `40 distinct on-demand subset live queries`,
+        enters: [`distinct-on-demand-subsets`],
+        build: (base) => ({ ...base, subsetCount: 40 }),
+      },
+    ],
+  },
+  model: (history) => ({
+    loadedCount: history.subsetCount,
+    sampleValue: history.subsetCount + history.valueOffset,
+    // O(K) linear bound; O(K^2) observer scans hit K*(K+1) (~1,640 at K=40).
+    maxMapForEachEntries: 8 * history.subsetCount + 40,
+  }),
+  driver: async (history, observe) => {
+    observe(`reach`, `distinct-on-demand-subsets`)
+    const queryClient = createQueryClient()
+    const col = createCollection(
+      queryCollectionOptions<{ id: number; v: number }, number>({
+        id: `od-work-${history.subsetCount}-${history.valueOffset}`,
+        queryKey: (opts) => [
+          `od-work`,
+          history.subsetCount,
+          getLoadSubsetDemandKey(opts),
+        ],
+        queryClient,
+        syncMode: `on-demand`,
+        getKey: (row) => row.id,
+        queryFn: async (ctx) => {
+          const where = ctx.meta?.loadSubsetOptions?.where
+          const id =
+            where &&
+            where.type === `func` &&
+            where.args[1]?.type === `val` &&
+            typeof where.args[1].value === `number`
+              ? where.args[1].value
+              : 1
+          return [{ id, v: id + history.valueOffset }]
+        },
+      }),
+    )
+    const liveQueries: Array<ReturnType<typeof createLiveQueryCollection>> = []
+    let mapForEachEntries = 0
+    const origForEach = Object.getOwnPropertyDescriptor(
+      Map.prototype,
+      `forEach`,
+    )!
+    Object.defineProperty(Map.prototype, `forEach`, {
+      ...origForEach,
+      value: function (
+        this: Map<unknown, unknown>,
+        cb: (v: unknown, k: unknown, m: Map<unknown, unknown>) => void,
+        thisArg?: unknown,
+      ) {
+        mapForEachEntries += this.size
+        return Reflect.apply(origForEach.value, this, [cb, thisArg])
+      },
+    })
+    try {
+      for (let k = 1; k <= history.subsetCount; k++) {
+        const q = createLiveQueryCollection((qb) =>
+          qb.from({ r: col }).where(({ r }) => eq(r.id, k)),
+        )
+        await q.preload()
+        liveQueries.push(q)
+      }
+      const loadedCount = col.size
+      const sampleValue = col.get(history.subsetCount)?.v
+      observe(`result`, {
+        loadedCount,
+        sampleValue,
+        mapForEachEntries,
+      } satisfies OnDemandSubsetWorkObs)
+    } finally {
+      Object.defineProperty(Map.prototype, `forEach`, origForEach)
+      for (const q of liveQueries) await q.cleanup()
+      await col.cleanup()
+      queryClient.clear()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const entry = trace.find((item) => item.checkpoint === `result`)
+    if (!entry) {
+      return violation(`result`, `missing result`, `on-demand subset rows`)
+    }
+    const actual = entry.value as OnDemandSubsetWorkObs
+    if (
+      actual.loadedCount !== expected.loadedCount ||
+      actual.sampleValue !== expected.sampleValue
+    ) {
+      return violation(
+        `result.rows`,
+        `expected loadedCount=${expected.loadedCount}, sampleValue=${expected.sampleValue}, got ${JSON.stringify(actual)}`,
+        `on-demand subset rows`,
+      )
+    }
+    if (actual.mapForEachEntries > expected.maxMapForEachEntries) {
+      return violation(
+        `result.mapForEachEntries`,
+        `expected at most ${expected.maxMapForEachEntries} Map.forEach entries, observed ${actual.mapForEachEntries}`,
+        `on-demand subset linear work`,
+      )
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: `rejects missing loaded subset rows`,
+      history: { constructed: `40 distinct on-demand subset live queries` },
+      law: `on-demand subset rows`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as OnDemandSubsetWorkObs),
+                  loadedCount: 0,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects quadratic observer scans`,
+      history: { constructed: `40 distinct on-demand subset live queries` },
+      law: `on-demand subset linear work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as OnDemandSubsetWorkObs),
+                  mapForEachEntries: 5000,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

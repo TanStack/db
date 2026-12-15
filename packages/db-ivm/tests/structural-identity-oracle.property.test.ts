@@ -9,6 +9,7 @@ import {
   differs,
   oracleProperty,
   pass,
+  violation,
 } from '../../db/tests/oracle-property.js'
 import type {
   ConstructedHistory,
@@ -1389,5 +1390,163 @@ describe(`structuralIdentity`, () => {
       return Promise.resolve()
     },
     check: checkAgreement,
+  })
+
+  type SharedIdentityDagHistory = {
+    fanout: number
+    leafA: number
+    leafB: number
+  }
+
+  type SharedIdentityDagObs = {
+    bothDefined: boolean
+    identitiesEqual: boolean
+    leafReads: number
+  }
+
+  const sharedIdentityDagStates = [`equal-dag`, `unequal-dag`] as const
+
+  function buildWideSharedDag(
+    fanout: number,
+    leafValue: number,
+    onLeafRead: () => void,
+  ): object {
+    const leaf = new Proxy(
+      { v: leafValue },
+      {
+        get(target, prop, receiver) {
+          if (prop === `v`) onLeafRead()
+          return Reflect.get(target, prop, receiver)
+        },
+      },
+    )
+    const makeLevel = (child: object) => {
+      const obj: Record<string, object> = {}
+      for (let i = 0; i < fanout; i++) obj[`k${i}`] = child
+      return obj
+    }
+    return makeLevel(makeLevel(makeLevel(leaf)))
+  }
+
+  oracleProperty<
+    SharedIdentityDagHistory,
+    { equal: boolean; maxLeafReads: number }
+  >({
+    id: `structural-identity.shared-dag-work`,
+    law: {
+      statement: `For every eligible shared-reference DAG within MAX_IDENTITY_DEPTH, structuralIdentity returns defined identities agreeing with leaf equality while visiting each shared node once per depth rather than O(fanout^3) times.`,
+      authority: `AGENTS.md Algorithm Efficiency rule and src/hashing/hash.ts structuralIdentity contract.`,
+      limits: `Depth-3 shared-reference object DAGs with fanout 6..12.`,
+    },
+    owns: [`src/hashing/hash.ts#structuralIdentity`],
+    histories: {
+      arbitrary: fc.record({
+        fanout: fc.integer({ min: 6, max: 12 }),
+        leafA: fc.integer({ min: 0, max: 3 }),
+        leafB: fc.integer({ min: 0, max: 3 }),
+      }),
+      runs: 30,
+      fixedSeeds: [20261214],
+      states: sharedIdentityDagStates,
+      constructed: [
+        {
+          name: `equal wide shared DAG`,
+          enters: [`equal-dag`],
+          build: (base) => ({ ...base, leafB: base.leafA, fanout: 10 }),
+        },
+        {
+          name: `unequal wide shared DAG`,
+          enters: [`unequal-dag`],
+          build: (base) => ({
+            ...base,
+            leafB: (base.leafA + 1) % 4,
+            fanout: 10,
+          }),
+        },
+      ],
+    },
+    model: (history) => ({
+      equal: history.leafA === history.leafB,
+      // One read of leaf.v per side (2 total) instead of 2 * fanout^3 reads.
+      maxLeafReads: 4,
+    }),
+    driver: (history, observe) => {
+      observe(
+        `reach`,
+        history.leafA === history.leafB ? `equal-dag` : `unequal-dag`,
+      )
+      let leafReads = 0
+      const dagA = buildWideSharedDag(history.fanout, history.leafA, () => {
+        leafReads++
+      })
+      const dagB = buildWideSharedDag(history.fanout, history.leafB, () => {
+        leafReads++
+      })
+      const idA = structuralIdentity(dagA)
+      const idB = structuralIdentity(dagB)
+      observe(`result`, {
+        bothDefined: idA !== undefined && idB !== undefined,
+        identitiesEqual: idA === idB,
+        leafReads,
+      } satisfies SharedIdentityDagObs)
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(`result`, `missing result`, `shared DAG identity`)
+      }
+      const actual = entry.value as SharedIdentityDagObs
+      if (!actual.bothDefined || actual.identitiesEqual !== expected.equal) {
+        return violation(
+          `result.identity`,
+          `expected bothDefined=true and equal=${String(expected.equal)}, got ${JSON.stringify(actual)}`,
+          `shared DAG identity`,
+        )
+      }
+      if (actual.leafReads > expected.maxLeafReads) {
+        return violation(
+          `result.leafReads`,
+          `expected at most ${expected.maxLeafReads} leaf reads, observed ${actual.leafReads}`,
+          `shared DAG memoized work`,
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects wrong equality agreement`,
+        history: { constructed: `equal wide shared DAG` },
+        law: `shared DAG identity`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SharedIdentityDagObs),
+                    identitiesEqual: false,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects unmemoized DAG re-traversal`,
+        history: { constructed: `equal wide shared DAG` },
+        law: `shared DAG memoized work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SharedIdentityDagObs),
+                    leafReads: 2000,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 })

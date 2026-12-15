@@ -2270,7 +2270,7 @@ export function startQuerySync(
     `subscribers:change`,
     ({ subscriberCount }) => {
       if (subscriberCount > 0) {
-        subscribeToQueries()
+        if (unsubscribes.size < observers.size) subscribeToQueries()
       } else if (subscriberCount === 0) {
         unsubscribeFromQueries()
       }

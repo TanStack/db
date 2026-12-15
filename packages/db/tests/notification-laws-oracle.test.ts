@@ -17,7 +17,8 @@
  */
 import { expect } from 'vitest'
 import fc from 'fast-check'
-import { createCollection, createLiveQueryCollection } from '../src'
+import { createCollection, createLiveQueryCollection, eq } from '../src'
+import { CollectionSubscription } from '../src/collection/subscription'
 import {
   expectNotificationHistory,
   expectNotificationsStopped,
@@ -321,4 +322,341 @@ oracleProperty({
           `the prior-value history was not recorded`,
         )
   },
+})
+
+/**
+ * Equality-scoped subscriptions (`where(eq(field, literal))`) must isolate
+ * unaffected subscribers in O(1) per change rather than broadcasting every
+ * source change to all M subscriptions in O(B * M). When an update moves a row
+ * from literal A to literal B, both the A subscriber (exit) and B subscriber
+ * (enter) must still be notified in exact registration order.
+ */
+type EqualityRoutingHistory = {
+  kind: `single-update-fanout` | `bucket-move` | `bilinear-batch`
+  subscriberCount: number
+  targetIndex: number
+  nextValue: number
+}
+
+type EqualityRoutingObservation = {
+  notifiedSubscribers: Array<number>
+  targetValues: Array<number | undefined>
+  deliveredChangeCount: number
+  emitEventCalls: number
+}
+
+const equalityRoutingStates = [
+  `single-update-fanout`,
+  `bucket-move`,
+  `bilinear-batch`,
+] as const
+
+oracleProperty<
+  EqualityRoutingHistory,
+  {
+    notifiedSubscribers: Array<number>
+    targetValues: Array<number | undefined>
+    maxDeliveredChanges: number
+    maxEmitEventCalls: number
+  }
+>({
+  id: `notification-laws.equality-subscription-routing`,
+  law: {
+    statement: `For every collection with M disjoint equality-scoped subscriptions, publishing B changes delivers exact enter/update/exit notifications in registration order while calling emitEvents O(B) times with O(B) total change messages rather than O(B * M).`,
+    authority: `AGENTS.md Algorithm Efficiency rule and CollectionChangesManager subscription publication contract.`,
+    limits: `Disjoint primitive equality predicates (eq(r.group, i)) across M=30..80 subscriptions on an eager collection.`,
+  },
+  owns: [`src/collection/changes.ts`],
+  histories: {
+    arbitrary: fc.record({
+      kind: fc.constantFrom(
+        `single-update-fanout`,
+        `bucket-move`,
+        `bilinear-batch`,
+      ),
+      subscriberCount: fc.integer({ min: 30, max: 80 }),
+      targetIndex: fc.integer({ min: 0, max: 29 }),
+      nextValue: fc.integer({ min: 100, max: 999 }),
+    }),
+    runs: 30,
+    fixedSeeds: [20261214],
+    states: equalityRoutingStates,
+    constructed: [
+      {
+        name: `single update across M idle equality subscribers`,
+        enters: [`single-update-fanout`],
+        build: (base) => ({
+          ...base,
+          kind: `single-update-fanout`,
+          subscriberCount: 60,
+          targetIndex: 5,
+        }),
+      },
+      {
+        name: `bucket move notifies both old and new group in registration order`,
+        enters: [`bucket-move`],
+        build: (base) => ({
+          ...base,
+          kind: `bucket-move`,
+          subscriberCount: 60,
+          targetIndex: 5,
+        }),
+      },
+      {
+        name: `bilinear batch of M updates across M equality subscribers`,
+        enters: [`bilinear-batch`],
+        build: (base) => ({
+          ...base,
+          kind: `bilinear-batch`,
+          subscriberCount: 50,
+        }),
+      },
+    ],
+  },
+  model: (history) => {
+    const m = history.subscriberCount
+    const idx = history.targetIndex % m
+    if (history.kind === `single-update-fanout`) {
+      return {
+        notifiedSubscribers: [idx],
+        targetValues: [history.nextValue],
+        maxDeliveredChanges: 2,
+        maxEmitEventCalls: 2,
+      }
+    }
+    if (history.kind === `bucket-move`) {
+      const dest = (idx + 1) % m
+      const ordered = idx < dest ? [idx, dest] : [dest, idx]
+      return {
+        notifiedSubscribers: ordered,
+        targetValues: [undefined, history.nextValue],
+        maxDeliveredChanges: 4,
+        maxEmitEventCalls: 4,
+      }
+    }
+    return {
+      notifiedSubscribers: Array.from({ length: m }, (_, i) => i),
+      targetValues: [history.nextValue],
+      // O(M) total delivered changes across all M subscribers (not O(M^2)).
+      maxDeliveredChanges: m + 4,
+      maxEmitEventCalls: m + 4,
+    }
+  },
+  driver: async (history, observe) => {
+    observe(`reach`, history.kind)
+    const m = history.subscriberCount
+    const idx = history.targetIndex % m
+    const dest = (idx + 1) % m
+    type GroupRow = { id: number; group: number; v: number }
+    let beginFn!: () => void
+    let writeFn!: (msg: {
+      type: `insert` | `update` | `delete`
+      value: GroupRow
+    }) => void
+    let commitFn!: () => void
+    let markReadyFn!: () => void
+    const col = createCollection<GroupRow, number>({
+      id: `eq-route-${history.kind}-${m}-${idx}`,
+      getKey: (r) => r.id,
+      startSync: true,
+      autoIndex: `off`,
+      sync: {
+        sync: ({ begin, write, commit, markReady }) => {
+          beginFn = begin
+          writeFn = write
+          commitFn = commit
+          markReadyFn = markReady
+          return () => {}
+        },
+      },
+    })
+    const subs: Array<ReturnType<typeof col.subscribeChanges>> = []
+    try {
+      beginFn()
+      for (let i = 0; i < m; i++) {
+        writeFn({ type: `insert`, value: { id: i + 1, group: i, v: i } })
+      }
+      commitFn()
+      markReadyFn()
+
+      const notifiedSubscribers: Array<number> = []
+      const visibleBySub: Array<Map<number, number>> = Array.from(
+        { length: m },
+        () => new Map(),
+      )
+      for (let i = 0; i < m; i++) {
+        const subIndex = i
+        const sub = col.subscribeChanges(
+          (changes) => {
+            if (changes.length > 0) notifiedSubscribers.push(subIndex)
+            const map = visibleBySub[subIndex]!
+            for (const c of changes) {
+              if (c.type === `delete`) map.delete(c.key)
+              else map.set(c.key, c.value.v)
+            }
+          },
+          {
+            includeInitialState: true,
+            where: (r) => eq(r.group, subIndex),
+          },
+        )
+        subs.push(sub)
+      }
+      notifiedSubscribers.length = 0
+
+      let emitEventCalls = 0
+      let deliveredChangeCount = 0
+      const origEmit = Object.getOwnPropertyDescriptor(
+        CollectionSubscription.prototype,
+        `emitEvents`,
+      )!
+      Object.defineProperty(CollectionSubscription.prototype, `emitEvents`, {
+        ...origEmit,
+        value: function (
+          this: CollectionSubscription,
+          changes: Array<unknown>,
+        ) {
+          emitEventCalls++
+          deliveredChangeCount += changes.length
+          return Reflect.apply(origEmit.value, this, [changes])
+        },
+      })
+      try {
+        beginFn()
+        if (history.kind === `single-update-fanout`) {
+          writeFn({
+            type: `update`,
+            value: { id: idx + 1, group: idx, v: history.nextValue },
+          })
+        } else if (history.kind === `bucket-move`) {
+          writeFn({
+            type: `update`,
+            value: { id: idx + 1, group: dest, v: history.nextValue },
+          })
+        } else {
+          for (let i = 0; i < m; i++) {
+            writeFn({
+              type: `update`,
+              value: { id: i + 1, group: i, v: history.nextValue },
+            })
+          }
+        }
+        commitFn()
+      } finally {
+        Object.defineProperty(
+          CollectionSubscription.prototype,
+          `emitEvents`,
+          origEmit,
+        )
+      }
+
+      const targetValues =
+        history.kind === `bucket-move`
+          ? [visibleBySub[idx]!.get(idx + 1), visibleBySub[dest]!.get(idx + 1)]
+          : [visibleBySub[idx]!.get(idx + 1)]
+
+      observe(`result`, {
+        notifiedSubscribers,
+        targetValues,
+        deliveredChangeCount,
+        emitEventCalls,
+      } satisfies EqualityRoutingObservation)
+    } finally {
+      for (const s of subs) s.unsubscribe()
+      await col.cleanup()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const entry = trace.find((item) => item.checkpoint === `result`)
+    if (!entry) {
+      return violation(`result`, `missing result`, `equality routing delivery`)
+    }
+    const actual = entry.value as EqualityRoutingObservation
+    if (
+      JSON.stringify(actual.notifiedSubscribers) !==
+        JSON.stringify(expected.notifiedSubscribers) ||
+      JSON.stringify(actual.targetValues) !==
+        JSON.stringify(expected.targetValues)
+    ) {
+      return violation(
+        `result.delivery`,
+        `delivery mismatch: notified=${JSON.stringify(actual.notifiedSubscribers)} expected=${JSON.stringify(expected.notifiedSubscribers)}, values=${JSON.stringify(actual.targetValues)} expected=${JSON.stringify(expected.targetValues)}`,
+        `equality routing delivery`,
+      )
+    }
+    if (actual.emitEventCalls > expected.maxEmitEventCalls) {
+      return violation(
+        `result.emitEventCalls`,
+        `expected at most ${expected.maxEmitEventCalls} emitEvents calls, observed ${actual.emitEventCalls}`,
+        `equality routing O(1) fan-out`,
+      )
+    }
+    if (actual.deliveredChangeCount > expected.maxDeliveredChanges) {
+      return violation(
+        `result.deliveredChangeCount`,
+        `expected at most ${expected.maxDeliveredChanges} delivered changes, observed ${actual.deliveredChangeCount}`,
+        `equality routing O(B) batch delivery`,
+      )
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: `rejects missing exit/enter notification on bucket move`,
+      history: {
+        constructed: `bucket move notifies both old and new group in registration order`,
+      },
+      law: `equality routing delivery`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as EqualityRoutingObservation),
+                  notifiedSubscribers: [],
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects O(M) broadcast on single update`,
+      history: {
+        constructed: `single update across M idle equality subscribers`,
+      },
+      law: `equality routing O(1) fan-out`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as EqualityRoutingObservation),
+                  emitEventCalls: 60,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects O(B*M) full-batch delivery`,
+      history: {
+        constructed: `bilinear batch of M updates across M equality subscribers`,
+      },
+      law: `equality routing O(B) batch delivery`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as EqualityRoutingObservation),
+                  deliveredChangeCount: 2500,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

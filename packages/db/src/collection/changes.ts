@@ -7,9 +7,16 @@ import {
 } from '../query/builder/ref-proxy.js'
 import { codedMessage, devBuild } from '../error-message.js'
 import { getBuilderFromConfig } from '../query/live/collection-registry.js'
+import {
+  equalityConjunct,
+  equalityKey,
+  readPath,
+} from '../query/equality-conjunct.js'
 import { CollectionSubscription } from './subscription.js'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type { ChangeMessage, SubscribeChangesOptions } from '../types'
+import type { BasicExpression } from '../query/ir.js'
+import type { EqualityConjunct } from '../query/equality-conjunct.js'
 import type { CollectionLifecycleManager } from './lifecycle.js'
 import type { CollectionSyncManager } from './sync.js'
 import type { CollectionEventsManager } from './events.js'
@@ -20,6 +27,46 @@ import type { WithVirtualProps } from '../virtual-props.js'
 export type PublicationDeferral = {
   publish: () => void
   discard: () => void
+}
+
+type EqualityRouteGroup = {
+  path: Array<string>
+  buckets: Map<string, Set<CollectionSubscription>>
+}
+
+type SubscriptionRouteEntry = {
+  order: number
+  pathKey?: string
+  literalKey?: string
+}
+
+function extractLeadingEqualityConjunct(
+  expr: BasicExpression<boolean> | undefined,
+): EqualityConjunct | undefined {
+  if (!expr || expr.type !== `func`) return undefined
+  if (expr.name === `eq`) {
+    const conjunct = equalityConjunct(expr, (ref) => ref.path)
+    if (!conjunct) return undefined
+    const literal =
+      expr.args[0]?.type === `val`
+        ? expr.args[0].value
+        : expr.args[1]?.type === `val`
+          ? expr.args[1].value
+          : undefined
+    const type = typeof literal
+    if (type !== `string` && type !== `number` && type !== `boolean`)
+      return undefined
+    return conjunct
+  }
+  if (expr.name === `and`) {
+    for (const arg of expr.args) {
+      const found = extractLeadingEqualityConjunct(
+        arg as BasicExpression<boolean>,
+      )
+      if (found) return found
+    }
+  }
+  return undefined
 }
 
 export class CollectionChangesManager<
@@ -40,6 +87,14 @@ export class CollectionChangesManager<
   // garbage collection uses `activeSubscribersCount`.
   public acquiringSubscribersCount = 0
   public changeSubscriptions = new Set<CollectionSubscription>()
+  private unindexedSubscriptions = new Set<CollectionSubscription>()
+  private equalityRoutes = new Map<string, EqualityRouteGroup>()
+  private subscriptionRoutes = new Map<
+    CollectionSubscription,
+    SubscriptionRouteEntry
+  >()
+  private nextSubscriptionOrder = 0
+  private equalityRoutingBypass = false
   public batchedEvents: Array<ChangeMessage<TOutput, TKey>> = []
   public shouldBatchEvents = false
   private deferral:
@@ -254,6 +309,60 @@ export class CollectionChangesManager<
     }
   }
 
+  /** @internal Force broadcast delivery until truncate/cleanup stale rows drain. */
+  public markEqualityRoutingBypass(): void {
+    this.equalityRoutingBypass = true
+  }
+
+  private registerSubscriptionRoute(
+    subscription: CollectionSubscription,
+    whereExpression: BasicExpression<boolean> | undefined,
+  ): void {
+    const order = ++this.nextSubscriptionOrder
+    const conjunct = extractLeadingEqualityConjunct(whereExpression)
+    if (!conjunct) {
+      this.unindexedSubscriptions.add(subscription)
+      this.subscriptionRoutes.set(subscription, { order })
+      return
+    }
+    const pathKey = JSON.stringify(conjunct.path)
+    let group = this.equalityRoutes.get(pathKey)
+    if (!group) {
+      group = { path: conjunct.path, buckets: new Map() }
+      this.equalityRoutes.set(pathKey, group)
+    }
+    let bucket = group.buckets.get(conjunct.literalKey)
+    if (!bucket) {
+      bucket = new Set()
+      group.buckets.set(conjunct.literalKey, bucket)
+    }
+    bucket.add(subscription)
+    this.subscriptionRoutes.set(subscription, {
+      order,
+      pathKey,
+      literalKey: conjunct.literalKey,
+    })
+  }
+
+  private unregisterSubscriptionRoute(
+    subscription: CollectionSubscription,
+  ): void {
+    const entry = this.subscriptionRoutes.get(subscription)
+    if (!entry) return
+    this.subscriptionRoutes.delete(subscription)
+    if (entry.pathKey === undefined) {
+      this.unindexedSubscriptions.delete(subscription)
+      return
+    }
+    const group = this.equalityRoutes.get(entry.pathKey)
+    const bucket = group?.buckets.get(entry.literalKey!)
+    if (bucket) {
+      bucket.delete(subscription)
+      if (bucket.size === 0) group!.buckets.delete(entry.literalKey!)
+      if (group!.buckets.size === 0) this.equalityRoutes.delete(entry.pathKey)
+    }
+  }
+
   private publishEvents(
     rawEvents: Array<ChangeMessage<TOutput, TKey>>,
     layoutChanged: boolean,
@@ -271,20 +380,102 @@ export class CollectionChangesManager<
     // Every subscriber sees one committed source batch before dependent query
     // graphs run. This keeps repeated aliases and sibling subqueries coherent.
     const layoutListeners = [...this.layoutChangeListeners]
-    const subscriptions = [...this.changeSubscriptions]
-    withPublicationContext(() => {
-      const callbacks: Array<() => void> = subscriptions.map(
+
+    let useEqualityRouting =
+      this.equalityRoutes.size > 0 &&
+      rawEvents.length > 0 &&
+      !this.equalityRoutingBypass
+    if (useEqualityRouting) {
+      for (const change of enrichedEvents) {
+        if (change.type === `update` && change.previousValue === undefined) {
+          useEqualityRouting = false
+          break
+        }
+      }
+    }
+
+    let callbacks: Array<() => void>
+    if (useEqualityRouting) {
+      const deliveries = new Map<
+        CollectionSubscription,
+        Array<ChangeMessage<WithVirtualProps<TOutput, TKey>, TKey>>
+      >()
+      for (const subscription of this.unindexedSubscriptions) {
+        deliveries.set(subscription, enrichedEvents)
+      }
+      for (const group of this.equalityRoutes.values()) {
+        const { path, buckets } = group
+        for (const change of enrichedEvents) {
+          const valKey = equalityKey(
+            readPath(change.value as Record<string, unknown>, path),
+          )
+          const prevKey =
+            change.type === `update` && change.previousValue !== undefined
+              ? equalityKey(
+                  readPath(
+                    change.previousValue as Record<string, unknown>,
+                    path,
+                  ),
+                )
+              : undefined
+          const addBucket = (key: string | undefined) => {
+            if (key === undefined) return
+            const subs = buckets.get(key)
+            if (!subs) return
+            for (const sub of subs) {
+              let list = deliveries.get(sub)
+              if (!list) {
+                list = []
+                deliveries.set(sub, list)
+              }
+              list.push(change)
+            }
+          }
+          addBucket(valKey)
+          if (prevKey !== undefined && prevKey !== valKey) addBucket(prevKey)
+        }
+      }
+      const ordered = [...deliveries.entries()]
+      if (ordered.length > 1) {
+        ordered.sort(
+          (a, b) =>
+            (this.subscriptionRoutes.get(a[0])?.order ?? 0) -
+            (this.subscriptionRoutes.get(b[0])?.order ?? 0),
+        )
+      }
+      callbacks = ordered.map(
+        ([subscription, events]) =>
+          () =>
+            subscription.emitEvents(events),
+      )
+    } else {
+      const subscriptions = [...this.changeSubscriptions]
+      callbacks = subscriptions.map(
         (subscription) => () => subscription.emitEvents(enrichedEvents),
       )
       if (rawEvents.length === 0) {
         callbacks.unshift(...layoutListeners)
       }
+    }
+
+    withPublicationContext(() => {
       try {
         runAllCallbacks(callbacks)
       } catch (error) {
         recordPublicationError(error)
       }
     })
+
+    if (this.equalityRoutingBypass) {
+      let stillBypassing = false
+      for (const subscription of this.changeSubscriptions) {
+        if (subscription.requiresBroadcastEvents) {
+          stillBypassing = true
+          break
+        }
+      }
+      this.equalityRoutingBypass = stillBypassing
+    }
   }
 
   /** Subscribe to layout-only publications. Internal observer channel. */
@@ -335,10 +526,14 @@ export class CollectionChangesManager<
         whereExpression,
         deferAcquisition: defersAcquisition,
         onResumeAcquisition: () => this.resumeSubscriber(),
+        onNeedsBroadcast: () => this.markEqualityRoutingBypass(),
         onUnsubscribe: () => {
           setupState.closed = true
           this.removeSubscriber(subscription?.isDeferringAcquisition() ?? false)
-          if (subscription) this.changeSubscriptions.delete(subscription)
+          if (subscription) {
+            this.changeSubscriptions.delete(subscription)
+            this.unregisterSubscriptionRoute(subscription)
+          }
         },
       })
 
@@ -363,7 +558,10 @@ export class CollectionChangesManager<
       }
 
       // Add to batched listeners
-      if (!setupState.closed) this.changeSubscriptions.add(subscription)
+      if (!setupState.closed) {
+        this.changeSubscriptions.add(subscription)
+        this.registerSubscriptionRoute(subscription, whereExpression)
+      }
     } catch (error) {
       if (subscription) {
         try {
@@ -521,6 +719,7 @@ export class CollectionChangesManager<
     // Cleanup clears visible state without publishing row changes. Detached
     // consumers may miss every status transition before an empty restart.
     this.stateRevision++
+    this.equalityRoutingBypass = true
     this.batchedEvents = []
     this.shouldBatchEvents = false
     if (this.deferral) this.deferral.publications.length = 0

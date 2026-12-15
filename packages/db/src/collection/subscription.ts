@@ -95,6 +95,8 @@ export type CollectionSubscriptionOptions = {
   deferAcquisition?: boolean
   /** Start sync, then return the ownership notification for a live resumption. */
   onResumeAcquisition?: () => () => void
+  /** Notify the changes manager when truncate/cleanup stale rows require broadcast. */
+  onNeedsBroadcast?: () => void
   /** The live query or Effect this subscription reads for. */
   owner?: CollectionDependent
   /** The subscriber drops its rows when the Collection is cleaned up. */
@@ -404,7 +406,12 @@ export class CollectionSubscription
         this.publishedRows = new Map()
         this.sentKeys = new Set()
         this.stalePublishedRows = new Map()
-      } else this.stalePublishedRows = new Map(this.publishedRows)
+      } else {
+        this.stalePublishedRows = new Map(this.publishedRows)
+        if (this.stalePublishedRows.size > 0) {
+          this.options.onNeedsBroadcast?.()
+        }
+      }
     }
     this.pendingLoadSubsetParticipants.clear()
 
@@ -948,10 +955,16 @@ export class CollectionSubscription
     this.loadedInitialState = false
   }
 
+  /** @internal True while cleanup/truncate reconciliation requires seeing every source batch. */
+  public get requiresBroadcastEvents(): boolean {
+    return this.isBufferingForTruncate || this.stalePublishedRows.size > 0
+  }
+
   /** One replay state; only direct subscribers buffer a private replacement. */
   private createTruncateReplayState(
     privateRows: () => Map<string | number, object>,
   ): TruncateReplayState {
+    this.options.onNeedsBroadcast?.()
     return {
       syncRunGeneration: this.collection._sync.getSyncRunGeneration(),
       publicationState: {
@@ -1594,6 +1607,9 @@ export class CollectionSubscription
       return
     this.discardTruncateReplay()
     this.stalePublishedRows = new Map(this.publishedRows)
+    if (this.stalePublishedRows.size > 0) {
+      this.options.onNeedsBroadcast?.()
+    }
     this.restorePublishedSnapshotTracking()
     this.options.truncateReplayPublication?.succeed()
   }
