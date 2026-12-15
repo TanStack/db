@@ -165,13 +165,14 @@ function mountControllable<P>(
       // A disabled input has no state map, whatever the overload's type says.
       () => [
         query.data.value,
+        query.status.value,
         [
           ...((
             query.state.value as Map<unknown, unknown> | undefined
           )?.values() ?? []),
         ],
       ],
-      ([data]) => published.record(data, query.state.value),
+      ([data, status]) => published.record(data, query.state.value, status),
       { flush: `pre`, immediate: true },
     )
     return query
@@ -181,13 +182,20 @@ function mountControllable<P>(
     ...handle,
     publications: published.values,
     statePublications: published.stateValues,
-    async setParam(next: P, observe?: () => void) {
+    statusPublications: published.statusValues,
+    async setParam(next: P, observe?: () => void, observeNow?: () => void) {
       param.value = next
+      // Refs and computed values read synchronously, before Vue flushes.
+      observeNow?.()
       // The first paint after the change: the framework has flushed its
       // reactive work, but no later task has run.
       await nextTick()
       observe?.()
-      published.record(result.data.value, result.state.value)
+      published.record(
+        result.data.value,
+        result.state.value,
+        result.status.value,
+      )
       await settle()
     },
   }
@@ -196,6 +204,7 @@ function mountControllable<P>(
 export const vueDriver: LiveQueryDriver = {
   name: `vue`,
   parameterObservationCut: `nextTick before a later task`,
+  synchronousReads: true,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
   disabledRepresentation: `absent`,

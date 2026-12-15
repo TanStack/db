@@ -173,7 +173,7 @@ export const mountControllableWith = (withClient: boolean | DbClient = false) =>
           : useLiveQuery((q: any) => build(q, param), [() => param])
       // Svelte renders the value each pre-effect run reads.
       $effect.pre(() => {
-        published.record(query.data, query.state)
+        published.record(query.data, query.state, query.status)
       })
     })
     const handle = makeHandle(() => query, dispose)
@@ -181,13 +181,16 @@ export const mountControllableWith = (withClient: boolean | DbClient = false) =>
       ...handle,
       publications: published.values,
       statePublications: published.stateValues,
-      async setParam(next: P, observe?: () => void) {
+      statusPublications: published.statusValues,
+      async setParam(next: P, observe?: () => void, observeNow?: () => void) {
         param = next
+        // Getters read synchronously, before Svelte flushes.
+        observeNow?.()
         // The first paint after the change: the framework has flushed its
         // reactive work, but no later task has run.
         flushSync()
         observe?.()
-        published.record(query.data, query.state)
+        published.record(query.data, query.state, query.status)
         await settle()
       },
     }
@@ -210,6 +213,7 @@ export const mountKeyedControllableWith =
 export const svelteDriver: LiveQueryDriver = {
   name: `svelte`,
   parameterObservationCut: `flushSync before a later task`,
+  synchronousReads: true,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
   disabledRepresentation: `absent`,

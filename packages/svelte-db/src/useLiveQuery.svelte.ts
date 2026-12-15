@@ -32,6 +32,7 @@ import type {
   LiveQueryHookConfig,
   LiveQueryKey,
   LiveQueryObserver,
+  LiveQuerySnapshot,
   LiveQueryStatusFlags,
   NonSingleResult,
   QueryBuilder,
@@ -502,33 +503,53 @@ export function useLiveQuery(
     }
   })
 
-  let currentResolved = untrack(() => resolved)
-  let currentObserver = createLiveQueryObserver(
-    currentResolved.collection,
-    currentResolved,
-  )
-  const initialSnapshot =
+  // Source notifications write Svelte state. Apply moves outside the derived
+  // input. Client-backed moves replace the observer for the new page hash;
+  // other window moves retain it. A move applies once: an unchanged client key
+  // returns the same binding after a rejected read, and replaying its move
+  // would undo a later imperative window change.
+  $effect.pre(() => {
+    const next = resolved
+    const move = next.move
+    next.move = undefined
+    untrack(() => move?.())
+  })
+  const observerInput = $derived.by(() => {
+    const next = resolved
+    return next.client ? next : next.collection
+  })
+  // One observer per Collection or client page identity. Building it
+  // subscribes to nothing: the effect below attaches it and disposes it.
+  const observer = $derived.by(() => {
+    observerInput
+    const next = untrack(() => resolved)
+    return createLiveQueryObserver(next.collection, next)
+  })
+  // Resolve at the call, so a rejected input throws from it.
+  const initialObserver = untrack(() => observer)
+  // A server render and a hydrating mount show the server's view until the
+  // effect subscribes.
+  const serverSnapshot =
     typeof window === `undefined` || context?.hydrating
-      ? currentObserver.getServerSnapshot()
-      : currentObserver.getSnapshot()
+      ? initialObserver.getServerSnapshot()
+      : undefined
 
-  // Reactive state that gets updated granularly through change events
-  const state = new SvelteMap<string | number, any>(initialSnapshot.state ?? [])
+  // Keyed rows of the subscribed observer, updated granularly by its changes.
+  const state = new SvelteMap<string | number, any>(serverSnapshot?.state ?? [])
+  // The subscribed observer and its last snapshot.
+  let published = $state.raw<
+    | {
+        observer: LiveQueryObserver<any, any>
+        snapshot: LiveQuerySnapshot<any, any>
+      }
+    | undefined
+  >(serverSnapshot && { observer: initialObserver, snapshot: serverSnapshot })
 
-  // Replace the result reactively without wrapping borrowed rows.
-  let internalData = $state.raw(initialSnapshot.data)
-
-  // The observer already derives status flags and health coherently. Keep its
-  // snapshot, then project each metadata field through its own derived value
-  // so a row-only publication does not invalidate a status-only consumer.
-  let metadata = $state.raw(initialSnapshot)
-
-  const syncFromObserver = (
-    observer: LiveQueryObserver<any, any>,
+  const publish = (
+    current: LiveQueryObserver<any, any>,
     changes?: Array<ChangeMessage<any>>,
   ) => {
-    const snapshot = observer.getSnapshot()
-    metadata = snapshot
+    const snapshot = current.getSnapshot()
     untrack(() => {
       if (changes && changes.length > 0) {
         for (const change of changes) {
@@ -548,83 +569,65 @@ export function useLiveQuery(
           state.set(key, value)
         }
       }
-      internalData = snapshot.data
     })
+    published = { observer: current, snapshot }
   }
 
-  // Source notifications write Svelte state. Apply moves outside the derived
-  // input. Client-backed moves replace the observer for the new page hash;
-  // other window moves retain it. A move applies once: an unchanged client key
-  // returns the same binding after a rejected read, and replaying its move
-  // would undo a later imperative window change.
-  $effect.pre(() => {
-    const next = resolved
-    const move = next.move
-    next.move = undefined
-    untrack(() => move?.())
-  })
-  const observerInput = $derived.by(() => {
-    const next = resolved
-    return next.client ? next : next.collection
-  })
   // Subscribe when the Collection or client page identity changes.
   $effect(() => {
-    observerInput
-    const nextResolved = untrack(() => resolved)
-
-    if (nextResolved !== currentResolved) {
-      currentObserver.dispose()
-      currentResolved = nextResolved
-      currentObserver = createLiveQueryObserver(
-        nextResolved.collection,
-        nextResolved,
-      )
-      syncFromObserver(currentObserver)
-    }
-
-    const observer = currentObserver
-
-    observer.subscribe((changes: Array<ChangeMessage<any>> | undefined) => {
-      syncFromObserver(observer, changes)
+    const current = observer
+    current.subscribe((changes: Array<ChangeMessage<any>> | undefined) => {
+      publish(current, changes)
     })
     try {
-      currentResolved.onPreload()
-      syncFromObserver(observer)
+      untrack(() => resolved).onPreload()
+      publish(current)
     } catch (error) {
-      observer.dispose()
+      current.dispose()
       throw error
     }
-
-    // Cleanup when effect is invalidated
-    return () => {
-      observer.dispose()
-    }
+    return () => current.dispose()
   })
 
+  // Every read shows the current observer. Until the effect subscribes it, at
+  // mount and right after the input changes, a read asks the observer itself.
+  // Once subscribed, each field follows its publications through its own
+  // derived value, so a row-only publication does not invalidate a status-only
+  // consumer. Every read goes through the compiled query, so a query the hook
+  // rejected throws on each read instead of serving the previous query's
+  // state.
+  const unpublished = () => {
+    resolved
+    const current = observer
+    return published?.observer === current ? undefined : current.getSnapshot()
+  }
+  // An unmounted binding keeps the result it showed last, so a source write
+  // after it unmounts does not reach a read, even one it never subscribed.
+  let released: LiveQuerySnapshot<any, any> | undefined
+  $effect.pre(() => () => {
+    try {
+      released = unpublished()
+    } catch {
+      // A rejected input has no result to keep: each read throws it.
+    }
+  })
   // A disabled query has no keyed rows: its `state`, like its `data`, is
   // `undefined`.
-  const isEnabled = $derived(metadata.isEnabled)
-  // Every read goes through the compiled query, so a query the hook rejected
-  // throws on each read instead of serving the previous query's state.
+  const isEnabled = $derived(published?.snapshot.isEnabled)
   const result = {
     get state() {
-      resolved
+      const snapshot = released ?? unpublished()
+      if (snapshot) return snapshot.state
       return isEnabled ? state : undefined
-    },
-    get data() {
-      resolved
-      return internalData
     },
     get collection() {
       return getPublicCollection(resolved.collection) ?? undefined
     },
-    get isEnabled() {
-      resolved
-      return isEnabled
-    },
   }
   for (const field of [
+    `data`,
     `status`,
+    `isEnabled`,
     `isLoading`,
     `isReady`,
     `isIdle`,
@@ -634,19 +637,19 @@ export function useLiveQuery(
     `isSyncError`,
     `health`,
   ] as const) {
-    const value = $derived(metadata[field])
+    const value = $derived(published?.snapshot[field])
     Object.defineProperty(result, field, {
       enumerable: true,
       configurable: true,
       get() {
-        resolved
-        return value
+        const snapshot = released ?? unpublished()
+        return snapshot ? snapshot[field] : value
       },
     })
   }
   return result as typeof result &
     Pick<
       ConditionalUseLiveQueryReturn<any>,
-      `status` | keyof LiveQueryStatusFlags
+      `state` | `data` | `status` | `isEnabled` | keyof LiveQueryStatusFlags
     >
 }

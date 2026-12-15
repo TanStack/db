@@ -88,7 +88,6 @@ export function makeControlledSource<T extends { id: string }>(
     remove: (row) => writeRow(`delete`, row),
     markReady: () => controls!.markReady(),
     settle: () => pendingLoads.splice(0).forEach((resolve) => resolve()),
-    loadsPending: () => pendingLoads.length,
     fail: (error) => controls!.fail(error),
     crash: async (error) => {
       throwOnStart = error

@@ -69,13 +69,18 @@ export function makeHandle(
         health: result?.health,
       })
     },
-    // The hook's flags are getters that do not read the resource, so they
-    // stay readable when reading `data` throws for an <ErrorBoundary>.
+    // The hook's flags, `state` and `collection` are getters that do not
+    // read the resource, so they stay readable when reading `data` throws for
+    // an <ErrorBoundary>. They are read first, and a throw from `data` is
+    // returned as `dataError` beside them.
     rows() {
-      return {
-        data: getResult()?.(),
-        state: getResult()?.state,
-        collection: getResult()?.collection,
+      const result = getResult()
+      const state = result?.state
+      const collection = result?.collection
+      try {
+        return { data: result?.(), state, collection }
+      } catch (dataError) {
+        return { data: undefined, state, collection, dataError }
       }
     },
     statusSurface() {
@@ -169,7 +174,9 @@ function mountControllable<P>(
     // Solid renders the value each render effect reads. At `error` or
     // `crashed` the read throws for an <ErrorBoundary> (`errorSurface`), which
     // renders no rows.
-    createRenderEffect(() => published.record(paintedData(query), query.state))
+    createRenderEffect(() =>
+      published.record(paintedData(query), query.state, query.status),
+    )
     return query
   })
   const handle = makeHandle(getResult, dispose)
@@ -177,12 +184,18 @@ function mountControllable<P>(
     ...handle,
     publications: published.values,
     statePublications: published.stateValues,
-    async setParam(next: P, observe?: () => void) {
+    statusPublications: published.statusValues,
+    async setParam(next: P, observe?: () => void, observeNow?: () => void) {
       setParam(() => next)
+      observeNow?.()
       observe?.()
       // The first paint after the change: the framework ran its reactive
       // work synchronously, but no later task has run.
-      published.record(paintedData(getResult()), getResult().state)
+      published.record(
+        paintedData(getResult()),
+        getResult().state,
+        getResult().status,
+      )
       await settle()
     },
   }
@@ -200,6 +213,7 @@ function paintedData(query: () => unknown): unknown {
 export const solidDriver: LiveQueryDriver = {
   name: `solid`,
   parameterObservationCut: `synchronous reactive propagation`,
+  synchronousReads: true,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
   disabledRepresentation: `absent`,

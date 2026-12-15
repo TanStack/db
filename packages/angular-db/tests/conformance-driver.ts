@@ -215,7 +215,7 @@ function mountControllable<P>(
     })
     // Angular renders the value each effect run reads.
     effect(() => {
-      published.record(query.data(), query.state())
+      published.record(query.data(), query.state(), query.status())
     })
     return query
   })
@@ -224,15 +224,17 @@ function mountControllable<P>(
     ...handle,
     publications: published.values,
     statePublications: published.stateValues,
-    async setParam(next: P, observe?: () => void) {
+    statusPublications: published.statusValues,
+    async setParam(next: P, observe?: () => void, observeNow?: () => void) {
       param.set(next)
       // Public Signal reads can compile the new input before effects run.
       // Do not tick or await before the shared oracle makes these reads.
+      observeNow?.()
       observe?.()
       // The first paint after the change: the framework has flushed its
       // reactive work, but no later task has run.
       TestBed.tick()
-      published.record(result.data(), result.state())
+      published.record(result.data(), result.state(), result.status())
       await settle()
     },
   }
@@ -241,6 +243,7 @@ function mountControllable<P>(
 export const angularDriver: LiveQueryDriver = {
   name: `angular`,
   parameterObservationCut: `synchronous Signal read before effects`,
+  synchronousReads: true,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
   disabledRepresentation: `absent`,

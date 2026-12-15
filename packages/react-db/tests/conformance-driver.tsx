@@ -113,7 +113,12 @@ export const mountControllableWith = (
         // A layout effect records each committed value.
         useLayoutEffect(() => {
           suspended = false
-          published.record(result.data, result.state)
+          // A Suspense hook has no status field; it records undefined.
+          published.record(
+            result.data,
+            result.state,
+            (result as { status?: unknown }).status,
+          )
         })
         return result
       },
@@ -134,9 +139,11 @@ export const mountControllableWith = (
       isSuspended: () => suspended,
       publications: published.values,
       statePublications: published.stateValues,
-      async setParam(param: P, observe?: () => void) {
+      statusPublications: published.statusValues,
+      async setParam(param: P, observe?: () => void, observeNow?: () => void) {
         // renderHook's rerender commits inside its own synchronous act.
         guard(() => hook.rerender({ param }))
+        observeNow?.()
         observe?.()
         await handle.flush()
       },
@@ -249,7 +256,12 @@ export const mountKeyedControllableWith = (
         const result = usePage(config)
         useLayoutEffect(() => {
           suspended = false
-          published.record(result.data, result.state)
+          // A Suspense hook has no status field; it records undefined.
+          published.record(
+            result.data,
+            result.state,
+            (result as { status?: unknown }).status,
+          )
         })
         return result
       },
@@ -270,9 +282,11 @@ export const mountKeyedControllableWith = (
       isSuspended: () => suspended,
       publications: published.values,
       statePublications: published.stateValues,
-      async setParam(param: P, observe?: () => void) {
+      statusPublications: published.statusValues,
+      async setParam(param: P, observe?: () => void, observeNow?: () => void) {
         // renderHook's rerender commits inside its own synchronous act.
         guard(() => hook.rerender({ param }))
+        observeNow?.()
         observe?.()
         await handle.flush()
       },
@@ -282,6 +296,7 @@ export const mountKeyedControllableWith = (
 export const reactDriver: LiveQueryDriver = {
   name: `react`,
   parameterObservationCut: `committed synchronous rerender`,
+  synchronousReads: false,
   // Each render re-runs the query input and compares its identity.
   comparesQueryIdentity: true,
   disabledRepresentation: `absent`,

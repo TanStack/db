@@ -1,4 +1,12 @@
-import { computed, reactive, ref, shallowRef, toValue, watchEffect } from 'vue'
+import {
+  computed,
+  reactive,
+  ref,
+  shallowRef,
+  toValue,
+  triggerRef,
+  watchEffect,
+} from 'vue'
 import {
   createLiveQueryObserver,
   getPublicCollection,
@@ -14,6 +22,7 @@ import type {
   InferResultType,
   InitialQueryBuilder,
   LiveQueryHookConfig,
+  LiveQueryObserver,
   LiveQuerySnapshot,
   LiveQueryStatusFlags,
   NonSingleResult,
@@ -299,7 +308,9 @@ export function useLiveQuery(
             `Or switch to syncMode "eager" if you want all data to sync automatically.`,
         )
       }
-      // The observer's subscription starts an idle Collection's sync.
+      // Start an idle Collection while resolving, so a sync that throws on
+      // start throws from the setup read below in every build.
+      if (unwrappedParam.status === `idle`) unwrappedParam.startSyncImmediate()
       previousCollection = null
       return unwrappedParam
     }
@@ -310,68 +321,93 @@ export function useLiveQuery(
     // The shared resolver prepares query callbacks and disabled inputs.
     return resolveNext(unwrappedParam)
   }
-  // The input's live-query Collection, or the error resolving it threw. A
-  // Vue computed that throws serves its previous value on the next read, so
-  // this one never throws; each reader rethrows the error.
-  const resolved = computed(
+  // The input's live-query Collection and one observer over it, or the error
+  // resolving the input threw. Building the observer subscribes to nothing:
+  // the effect below attaches it. A Vue computed that throws serves its
+  // previous value on the next read, so this one never throws; each reader
+  // rethrows the error or shows no rows.
+  const binding = computed(
     (): {
       collection?: ReturnType<typeof resolveInput>
+      observer?: LiveQueryObserver<any, any>
       error?: unknown
     } => {
       try {
-        return { collection: resolveInput() }
+        const collection = resolveInput()
+        return { collection, observer: createLiveQueryObserver(collection) }
       } catch (error) {
         return { error }
       }
     },
   )
   const collection = computed(() => {
-    const { collection: current, error } = resolved.value
+    const { collection: current, error } = binding.value
     if (error !== undefined) throw error
     return current
   })
 
-  // Reactive state that gets updated granularly through change events
+  // The observer the effect below attached, at setup and then at each Vue
+  // pre-flush after the input changes. Its rows are in the reactive keyed
+  // map, updated granularly, and the ordered array.
+  const attached = shallowRef<LiveQueryObserver<any, any>>()
   const state = reactive(new Map<string | number, any>())
-
-  // Reactive data array that maintains sorted order
   const internalData = ref<Array<any>>([])
+  // Triggered by each publication of the attached observer.
+  const publications = shallowRef()
 
-  // The current observer's snapshot. Status, every flag, health and
-  // `isEnabled` project from it; a disabled input has a disabled observer.
-  // The effect below runs during setup and sets it before anything reads it.
-  const snapshot = shallowRef<LiveQuerySnapshot<any, any>>()
+  // Every read projects the current observer's snapshot, so status, every
+  // flag, health and `isEnabled` show the current input as soon as it
+  // changes: before the effect attaches the observer, a detached read catches
+  // up from the Collection itself. A rejected input keeps the last snapshot.
+  const snapshot = computed(
+    (previous?: LiveQuerySnapshot<any, any>): LiveQuerySnapshot<any, any> => {
+      void publications.value
+      return binding.value.observer?.getSnapshot() ?? previous!
+    },
+  )
   const field = <K extends keyof LiveQuerySnapshot<any, any>>(key: K) =>
-    computed(() => snapshot.value![key])
+    computed(() => snapshot.value[key])
+  // Rows come from the attached observer's map and array. Until the effect
+  // attaches the current observer they come from its snapshot; a rejected
+  // input has no observer and shows none.
+  const rows = <T>(
+    fromSnapshot: (current: LiveQuerySnapshot<any, any>) => T,
+    attachedRows: (current: LiveQuerySnapshot<any, any>) => T,
+  ) =>
+    computed(() => {
+      const { observer } = binding.value
+      if (observer === attached.value) return attachedRows(snapshot.value)
+      return observer ? fromSnapshot(snapshot.value) : undefined
+    })
 
   // Resolve at setup, so an input that cannot resolve throws from
   // useLiveQuery in every build: Vue rethrows an effect's error only in
   // development.
   void collection.value
 
-  // Watch for collection changes and subscribe to updates
+  // Attach the current observer. The shared observer owns subscription, the
+  // ready-race, and status; Vue materializes into its own reactive map
+  // (granular) + ordered array.
   watchEffect((onInvalidate) => {
     // watchEffect runs the previous observer's cleanup before this callback.
-    // Clear its rows before resolving: a compile rejection must not leave them
-    // visible through Vue's cached computed value.
+    // Clear its rows before rethrowing a compile rejection, so no later read
+    // shows them.
     state.clear()
     internalData.value = []
-
-    const { collection: currentCollection, error } = resolved.value
+    const { observer, error } = binding.value
+    attached.value = observer
     if (error !== undefined) throw error
-
-    // The shared observer owns subscription, the ready-race, and status; Vue
-    // materializes into its own reactive map (granular) + ordered array.
-    const observer = createLiveQueryObserver(currentCollection)
-    // Write the snapshot without reading the ref: the effect must not track it.
-    const syncFromObserver = () => {
-      const next = (snapshot.value = observer.getSnapshot())
-      internalData.value = snapshotRows(next.data)
+    const current = observer!
+    // Write the views and trigger readers without reading a ref: the effect
+    // must track only the binding.
+    const publish = () => {
+      internalData.value = snapshotRows(current.getSnapshot().data)
+      triggerRef(publications)
     }
 
     // Initial rows arrive as the observer's first delta (includeInitialState);
     // apply them and every subsequent delta granularly to the reactive map.
-    observer.subscribe((changes: Array<ChangeMessage<any>> | undefined) => {
+    current.subscribe((changes: Array<ChangeMessage<any>> | undefined) => {
       if (changes) {
         for (const change of changes) {
           switch (change.type) {
@@ -388,30 +424,35 @@ export function useLiveQuery(
         // Cleanup and other status-only publications carry no row deltas.
         // Rebuild the keyed view so it cannot diverge from ordered data.
         state.clear()
-        for (const [key, value] of observer.getSnapshot().state ?? []) {
+        for (const [key, value] of current.getSnapshot().state ?? []) {
           state.set(key, value)
         }
       }
-      syncFromObserver()
+      publish()
     })
-    syncFromObserver()
+    publish()
 
     // Cleanup when effect is invalidated
     onInvalidate(() => {
-      observer.dispose()
+      current.dispose()
     })
   })
 
   return {
     // A disabled query has no rows: its `data` and `state` are undefined.
-    state: computed(() => (snapshot.value!.isEnabled ? state : undefined)),
+    state: rows(
+      (current) => current.state as Map<string | number, any> | undefined,
+      (current) => (current.isEnabled ? state : undefined),
+    ),
     // An array query's snapshot data is an array. A findOne query's is its
     // row, and a disabled query's is undefined, which the emptied ordered
     // array gives as its first element.
-    data: computed(() =>
-      Array.isArray(snapshot.value!.data)
-        ? internalData.value
-        : internalData.value[0],
+    data: rows(
+      (current) => current.data,
+      (current) =>
+        Array.isArray(current.data)
+          ? internalData.value
+          : internalData.value[0],
     ),
     collection: computed(
       () => getPublicCollection(collection.value) ?? undefined,

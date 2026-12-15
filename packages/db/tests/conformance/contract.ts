@@ -185,7 +185,6 @@ export interface ControlledSourceHandle<
   markReady: () => void
   /** Settle every pending on-demand subset request. */
   settle: () => void
-  loadsPending: () => number
   /** The sync run's `fail()`. */
   fail: (error: unknown) => void
   /** Reload into a run whose sync function throws `error`: a crash. */
@@ -277,11 +276,17 @@ export interface LiveQueryHandle {
    */
   statusSurface: () => ConformanceStatusSurface
   /**
-   * Read `data`, `state` and `collection` as the hook gives them, with no
-   * check. For a driver whose `errorSurface` is `throw`, reading a failed
-   * result throws.
+   * Read `state`, `collection` and then `data` as the hook gives them, with
+   * no check. For a driver whose `errorSurface` is `throw`, reading `data`
+   * can throw for an error boundary; that driver returns the thrown value as
+   * `dataError`, beside the `state` and `collection` it read first.
    */
-  rows: () => { data: unknown; state: unknown; collection: unknown }
+  rows: () => {
+    data: unknown
+    state: unknown
+    collection: unknown
+    dataError?: unknown
+  }
   /** Public fallback visibility for a hook that suspends before initial readiness. */
   isSuspended?: () => boolean
   /** The live-query Collection currently backing this result. */
@@ -303,8 +308,18 @@ export interface LiveQueryHandle {
  * new value and settles.
  */
 export interface ControllableHandle<P> extends LiveQueryHandle {
-  /** Rejects when the adapter rejects the reconfigured query input. */
-  setParam: (param: P, observe?: () => void) => Promise<void>
+  /**
+   * Rejects when the adapter rejects the reconfigured query input.
+   * `observeNow` runs right after the input changes, before the framework
+   * flushes anything: a synchronous read for a driver with
+   * `synchronousReads`, and the committed rerender for a render-based one.
+   * `observe` runs at the driver's `parameterObservationCut`.
+   */
+  setParam: (
+    param: P,
+    observe?: () => void,
+    observeNow?: () => void,
+  ) => Promise<void>
   /**
    * The `data` value the binding left published at the end of each
    * synchronous turn since mount, in order. Drivers record at their
@@ -322,6 +337,8 @@ export interface ControllableHandle<P> extends LiveQueryHandle {
    * holds.
    */
   statePublications: () => ReadonlyArray<unknown>
+  /** The `status` the binding showed beside each published value. */
+  statusPublications: () => ReadonlyArray<unknown>
 }
 
 /**
@@ -348,6 +365,13 @@ export interface LiveQueryDriver {
    * committed synchronous rerender. These cuts are not interchangeable.
    */
   parameterObservationCut: string
+  /**
+   * Whether the hook's result can be read at any moment and shows the
+   * binding's state then (signals, computed values and getters: Vue, Solid,
+   * Svelte, Angular). A render-based hook (React, Preact) shows its last
+   * render, so only its renders are reads.
+   */
+  synchronousReads: boolean
   /** Public disabled data/state policy, not inferred from observed output. */
   disabledRepresentation: `absent` | `empty-reactive`
   /** Operators from the adapter's `@tanstack/db` realm. */

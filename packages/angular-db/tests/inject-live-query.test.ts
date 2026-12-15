@@ -567,7 +567,7 @@ describe(`injectLiveQuery`, () => {
 
       await waitForAngularUpdate()
 
-      expect(res.collection().id).toEqual(expect.any(String))
+      expect(res.collection()!.id).toEqual(expect.any(String))
       expect(res.status()).toBe(`ready`)
       expect(Array.isArray(res.data())).toBe(true)
       expect(res.state() instanceof Map).toBe(true)
@@ -600,7 +600,7 @@ describe(`injectLiveQuery`, () => {
       const res = injectLiveQuery(config)
       await waitForAngularUpdate()
 
-      expect(res.collection().id).toEqual(expect.any(String))
+      expect(res.collection()!.id).toEqual(expect.any(String))
       expect(res.isReady()).toBe(true)
     })
   })
@@ -688,7 +688,7 @@ describe(`injectLiveQuery`, () => {
 
       await waitForAngularUpdate()
 
-      expect(res.collection().id).toEqual(expect.any(String))
+      expect(res.collection()!.id).toEqual(expect.any(String))
       expect(res.status()).toBe(`ready`)
       expect(Array.isArray(res.data())).toBe(true)
       expect(res.state() instanceof Map).toBe(true)
@@ -906,7 +906,7 @@ describe(`injectLiveQuery`, () => {
         })
 
         // Start the live query sync manually
-        liveQueryCollection().preload()
+        liveQueryCollection()!.preload()
 
         await waitForAngularUpdate()
 
@@ -1018,7 +1018,7 @@ describe(`injectLiveQuery`, () => {
         })
 
         // Start the live query sync manually
-        liveQueryCollection().preload()
+        liveQueryCollection()!.preload()
 
         await waitForAngularUpdate()
 
@@ -1118,7 +1118,7 @@ describe(`injectLiveQuery`, () => {
         })
 
         // Start the live query sync manually
-        liveQueryCollection().preload()
+        liveQueryCollection()!.preload()
 
         await waitForAngularUpdate()
 

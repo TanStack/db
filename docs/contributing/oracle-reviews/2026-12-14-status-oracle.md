@@ -78,6 +78,15 @@ Mathews (GitHub KyleAMathews):
 10. (2026-12-15) The pooling oracle's sharing law counts the checkpoint after
     a parameter change once the replaced Collection has retired, within the
     500 ms bound of its unmount checkpoint.
+11. (2026-12-15) A driver whose `errorSurface` is `throw` (Solid) throws from
+    `data` to its error boundary only while the binding never showed data:
+    at `error` or `crashed` before that binding's live query, or its
+    supplied Collection, was ever ready. After it was ready, a failure keeps
+    the rows readable, and `data` does not throw.
+12. (2026-12-15) Rows that a sync adapter writes after its own `fail()` after
+    readiness still apply. The removed `sync-errors-after-readiness` scenario
+    is the prior authority. error-handling.md says that the adapter sends no
+    more updates, but that a write it still makes applies.
 
 The design grammar card ran before the oracle was written (trigger: the work
 replaces an existing model). Its reduced model replaces the scenarios'

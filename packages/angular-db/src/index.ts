@@ -1,7 +1,9 @@
 import {
+  DestroyRef,
   assertInInjectionContext,
   computed,
   effect,
+  inject,
   signal,
   untracked,
 } from '@angular/core'
@@ -20,6 +22,7 @@ import type {
   InferResultType,
   InitialQueryBuilder,
   LiveQueryHookConfig,
+  LiveQueryObserver,
   LiveQuerySnapshot,
   LiveQueryStatusFlags,
   NonSingleResult,
@@ -54,8 +57,10 @@ export interface InjectLiveQueryResult<
   state: Signal<Map<string | number, GetResult<TContext>>>
   /** A signal containing the results as an array, or single result for findOne queries */
   data: Signal<InferResultType<TContext>>
-  /** A signal containing the underlying collection instance */
-  collection: Signal<Collection<GetResult<TContext>, string | number, {}>>
+  /** A signal containing the underlying collection instance (undefined for a disabled query) */
+  collection: Signal<
+    Collection<GetResult<TContext>, string | number, {}> | undefined
+  >
 }
 
 /** A query that can be disabled has no `data` or `state` while disabled. */
@@ -202,24 +207,26 @@ export function injectLiveQuery(opts: any) {
     return { collection, move: pendingWindow }
   })
   const collection = computed(() => resolved().collection)
-  effect(() => {
-    const { move } = resolved()
-    untracked(() => move?.())
-  })
 
-  // One observer per resolved input. Building it subscribes to nothing: the
-  // effect below attaches it and disposes it when the input changes.
-  const observer = computed(() =>
-    createLiveQueryObserver<any, string | number>(collection(), {
-      mode: `wholesale`,
-    }),
-  )
   // Bumped by each publication of the attached observer.
   const publications = signal(0)
-  // Every read projects the current observer's snapshot, so it shows the
-  // current input's status and rows: before the effect attaches the observer,
-  // a detached read catches up from the Collection itself. Reading the input
-  // also lets a compile rejection propagate.
+  const publish = () => publications.update((count) => count + 1)
+  // One observer per resolved input, attached as soon as it is built, so
+  // every read, before and after the first effect, shows the current input's
+  // status and rows. Building the next one disposes the last, and the
+  // injector's destruction disposes the current one. Reading the input also
+  // lets a compile rejection propagate.
+  let attached: LiveQueryObserver<any, string | number> | undefined
+  const observer = computed(() => {
+    attached?.dispose()
+    const current = (attached = createLiveQueryObserver<any, string | number>(
+      collection(),
+      { mode: `wholesale` },
+    ))
+    untracked(() => current.subscribe(publish))
+    return current
+  })
+  inject(DestroyRef).onDestroy(() => attached?.dispose())
   const snapshot = computed(() => {
     publications()
     return observer().getSnapshot()
@@ -227,15 +234,12 @@ export function injectLiveQuery(opts: any) {
   const field = (key: keyof LiveQuerySnapshot<any, string | number>) =>
     computed(() => snapshot()[key])
 
-  // The effect owns each observer through reruns and injector destruction.
-  effect((onCleanup) => {
-    const current = observer()
-    const publish = () => publications.update((count) => count + 1)
-    current.subscribe(publish)
-    // Wholesale attach suppresses listener calls raised by synchronous sync
-    // startup. Publish once after subscribe returns to show that final state.
-    publish()
-    onCleanup(() => current.dispose())
+  // Attaches the observer at mount even when nothing reads a field, then
+  // applies a pending window move to the attached Collection.
+  effect(() => {
+    const { move } = resolved()
+    observer()
+    untracked(() => move?.())
   })
 
   return {

@@ -686,8 +686,15 @@ function poolDriver(driver: LiveQueryDriver) {
             await settle()
             // The checkpoint counts once the Collection the switch replaced
             // has retired: when it retires is the binding retention law's,
-            // so the wait has the bound the unmount checkpoint has.
-            if (replaced && replaced !== handle.collection()) {
+            // so the wait has the bound the unmount checkpoint has. A sharing
+            // binding replaces a pooled view, not a Collection of its own, and
+            // reading a pooled view's `status` would materialize a live-query
+            // Collection under it, so only a binding that does not share waits.
+            if (
+              !sharing(plan.history.bindings[step.binding]!) &&
+              replaced &&
+              replaced !== handle.collection()
+            ) {
               const deadline = performance.now() + UNMOUNT_BOUND_MS
               while (
                 replaced.status !== `cleaned-up` &&
@@ -970,6 +977,27 @@ const poolHistories = {
           { kind: `update`, at: 2, team: `b`, age: 3, shareTurn: false },
           { kind: `delete`, at: 2, shareTurn: false },
         ],
+      },
+    },
+    {
+      // Seed -321949572, path 7:0:1:1:2:2:3:4:4:4:4: the replaced
+      // live-query Collection of an unpooled switch still waited out its
+      // gcTime at the settled checkpoint, so the source had two subscribers.
+      name: `an unpooled reactive switch while its replaced Collection waits out its gcTime`,
+      history: {
+        rows: [],
+        bindings: [
+          bind(
+            `controllable`,
+            `team`,
+            [
+              { team: `a`, age: 1 },
+              { team: `b`, age: 1 },
+            ],
+            `undefined`,
+          ),
+        ],
+        steps: [{ kind: `switch`, binding: 0 }],
       },
     },
   ] satisfies Array<{ name: string; history: PoolHistory }>,
@@ -1529,7 +1557,7 @@ const laws: Record<
 > = {
   'pool sharing': {
     statement: `At every settled checkpoint, counted after a Collection that a parameter change replaced has retired (within ${UNMOUNT_BOUND_MS} ms), a source read by equality-filtered bindings has one subscriber per set of equality fields among the bindings whose config passes pooledLiveQueries beside no option other than query, pool, gcTime and the hook's queryKey, plus one per other binding, whatever their equality values; after every binding unmounts it has none within ${UNMOUNT_BOUND_MS} ms.`,
-    authority: `packages/db/tests/conformance/contract.ts features.pooledEqFilters (queries that pass pooledLiveQueries and filter only by eq on one source share one source subscription per filtered field set; pooling is opt-in per query); docs/guides/live-queries.md, pooling: "A pooled config can contain only query, pool, and gcTime, plus the hook's queryKey. Any other option, including autoIndex, defaultIndexType, or an explicitly supplied undefined field, compiles its own Collection." Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: the sharing law takes the guide's rule, and a queryKey, which the hook consumes, does not stop a config from pooling.`,
+    authority: `packages/db/tests/conformance/contract.ts features.pooledEqFilters (queries that pass pooledLiveQueries and filter only by eq on one source share one source subscription per filtered field set; pooling is opt-in per query); docs/guides/live-queries.md, pooling: "A pooled config can contain only query, pool, and gcTime, plus the hook's queryKey. Any other option, including autoIndex, defaultIndexType, or an explicitly supplied undefined field, compiles its own Collection." Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: the sharing law takes the guide's rule, and a queryKey, which the hook consumes, does not stop a config from pooling. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: the checkpoint after a parameter change counts once the Collection it replaced has retired, within the ${UNMOUNT_BOUND_MS} ms bound of the unmount checkpoint.`,
     check: checkSharing,
   },
   'pooled rows': {

@@ -10,6 +10,7 @@ import { buildHealthTree, healthNode } from '../collection/health-tree.js'
 import { makeComparator } from '../utils/comparison.js'
 import { reportUncaught, runAllCallbacks } from '../utils/callbacks.js'
 import { isVirtualPropName } from '../virtual-props.js'
+import { isFailedStatus } from '../live-query-primitives.js'
 import { getWhereExpression } from './ir.js'
 import { equalityConjunct, equalityKey, readPath } from './equality-conjunct.js'
 import { compileExpression, toBooleanPredicate } from './compiler/evaluators.js'
@@ -876,7 +877,10 @@ export function createPooledLiveQuery(
     source,
     query,
     partition,
-    shape.groupKey,
+    // A view created over a failed source holds none of its rows, as a
+    // live-query Collection created then does (law 16). No row's group key
+    // is empty, since every shape has an equality.
+    isFailedStatus(source.status) ? `` : shape.groupKey,
     gcTime,
     shape.residual.length > 0
       ? rowPredicate(shape.residual, ir.from.alias)

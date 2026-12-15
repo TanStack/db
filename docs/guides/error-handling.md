@@ -296,7 +296,7 @@ A node can show one of two problems. They follow TanStack Query's
 | Field | Meaning | What the app does |
 | --- | --- | --- |
 | `failureReason` | Something went wrong, and the sync adapter is still trying. It clears by itself when sync works again. | Show "Reconnecting…" or nothing. Wait. |
-| `error` | The sync adapter stopped, or the first load failed. The rows from this source stay but no longer update. | Show "Updates stopped" and offer `reload()`. |
+| `error` | The sync adapter stopped, or the first load failed. The rows from this source stay. The sync adapter sends no more updates, but a write it still makes applies. | Show "Updates stopped" and offer `reload()`. |
 
 `isSyncError` is `true` when the query is `ready` and any node has a
 `failureReason` or an `error`. `hasErrors` on a node says whether that node or

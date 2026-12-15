@@ -382,7 +382,7 @@ export function useLiveQuery(
       try {
         await preloader.preload()
       } catch {
-        // The settled load ends the suspense. A failed first load or a crash
+        // The settled load ends the suspense. A failure before readiness
         // shows in the status, and reading the data throws it; a cleanup that
         // abandons the load is no failure.
         if (generation === resourceGeneration) releaseLocalWait()
@@ -486,19 +486,27 @@ export function useLiveQuery(
     })
   })
 
-  // Data readers follow the rows and whether the query failed, not every
-  // publication.
-  const failed = createMemo(() => {
-    const { isLoadingError, isCrashed } = snapshot()
-    return isLoadingError || isCrashed
+  // Reading `data` throws for the nearest <ErrorBoundary> only while the
+  // current Collection was never ready. After its first ready a failure keeps
+  // the rows readable, and the flags and `health` report it. Data readers
+  // follow this memo, not every publication.
+  const readyCollections = new WeakSet<Collection<any, any, any>>()
+  const failedBeforeReady = createMemo(() => {
+    const currentCollection = collection()
+    const { isReady, isLoadingError, isCrashed } = snapshot()
+    if (!currentCollection) return false
+    if (isReady) readyCollections.add(currentCollection)
+    return (
+      (isLoadingError || isCrashed) && !readyCollections.has(currentCollection)
+    )
   })
 
-  // A disabled query has no data. A failed first load or a crash goes to the
+  // A disabled query has no data. A failure before readiness goes to the
   // nearest <ErrorBoundary>; a first load still pending suspends.
   function getData() {
     const currentCollection = collection()
     if (!currentCollection) return undefined
-    if (failed()) {
+    if (failedBeforeReady()) {
       throw toBoundaryError(untrack(snapshot).health?.error?.cause)
     }
     getDataResource()

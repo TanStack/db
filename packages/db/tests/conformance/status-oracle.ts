@@ -1,10 +1,10 @@
 /**
  * This oracle owns the status promise every framework binding makes for one
  * live query: its `status`, the eight flags beside it, its rows, and its
- * health tree, read from the hook at its synchronous read after mount, at the
- * read a parameter change allows, and once the framework and core settle.
- * Each framework's conformance oracle file registers it with that
- * framework's driver and owns that framework's hook.
+ * health tree, read from the hook after mount, right after each step and each
+ * parameter change, and once the framework and core settle. Each framework's
+ * conformance oracle file registers it with that framework's driver and owns
+ * that framework's hook.
  *
  * ```ts
  * bind((q) => q.from({ items: loadingSource }))   // → status 'loading', with the rows delivered so far
@@ -14,7 +14,7 @@
  * bind(query); source.reportError(error)          // → isSyncError true; the source's node lists the failure, oldest first
  * ```
  *
- * Why is a binding's status more than its Collection's status? A live query
+ * Why is a binding's status more than its source's status? A live query
  * takes its sources' worst status only until it is ready, and an on-demand
  * source's own readiness never gates it, so a binding that mirrors its source
  * shows `error` for a stream that stopped after the data was on screen, and
@@ -31,52 +31,47 @@
  *   source phase for a supplied source Collection, and for a live query
  *   `crashed` once its source crashes, else `ready` once latched, else its
  *   source's `error`, else `loading`; a cleaned-up supplied Collection reads
- *   `cleaned-up`.
+ *   `cleaned-up`. Right after a synchronous step, before any flush, a binding
+ *   whose fields read synchronously shows its own Collection's status.
  * - Flags: at every read, each flag is its row of the Status table for the
- *   `status` read with it, `isSyncError` is `ready` with a health tree that
- *   has errors, and `isEnabled` is every status but `disabled`.
+ *   `status` read with it, `isReady` is also true while disabled,
+ *   `isSyncError` is `ready` with a health tree that has errors, and
+ *   `isEnabled` is every status but `disabled`.
  * - Rows: at every read, `data` and `state` hold the rows the source delivered
- *   that the query selects, while loading, once ready, and after a failure or
- *   a crash; none for a live query created after its source failed, and none
+ *   that the query selects, while loading, once ready, after a failure or a
+ *   crash, and after a write the adapter still makes after its `fail()`; none
+ *   for a live query created after its source failed, pooled or not, and none
  *   once cleaned up; `data`, `state` and `collection` are `undefined` while
- *   disabled.
+ *   disabled. Before a flush they are the binding's Collection's rows, and
+ *   every value published during an input change is the state before it, the
+ *   state after it, or loading with no rows. A throw-surface binding (Solid)
+ *   throws from `data` only at `error` or `crashed` before it was ever ready.
  * - Health: at every settled read, the source's node shows the problem the
  *   sync adapter reported, with the exact values it reported, and the tree
- *   keeps its identity until its content changes; a report the sync contract
- *   forbids throws.
+ *   keeps its identity until its content changes; once the query is ready the
+ *   root's `error` stays null; a report the sync contract forbids throws.
  *
  * The authority is docs/guides/error-handling.md (the Status table, "Two rules
  * make status predictable", the health tree and the sync adapter calls),
  * packages/db/src/query/live/ARCHITECTURE.md laws 10, 16 and 17, the
  * error-surface rules (R6, tree identity), the live-queries guide's disabled
- * list and `startSync` row, and decisions by Kyle Mathews (GitHub
- * KyleAMathews): `isEnabled` is a field of every adapter (2026-12-10); every
- * read shows the true status, a disabled query's `data` and `state` are
- * `undefined` in every adapter, a disabled query's `collection` is `undefined`
- * too, the rows a source delivered stay at `error` and `crashed` for the
- * bindings that held them, and a live query created after its source failed
- * shows its status with no rows, since nothing reloads the source
- * (2026-12-14).
+ * list, `startSync` row and pooling rule, and the decisions by Kyle Mathews
+ * (GitHub KyleAMathews) that `AUTHORITY` lists.
  *
  * The model reads only the history: the source's start, its rows, the input,
  * and each step. It predicts the status, the rows and the health at every
- * read, and whether each report throws. The driver plays the source through
- * `makeControlledSource`, mounts the input through the framework's driver,
- * reads the hook synchronously after mount, then flushes and reads it again
- * after mount and after every step; a parameter change is also read at the
- * driver's `setParam` observation cut. It records each field as the hook
- * gave it, the health tree's object identity against the previous settled
- * read, and every cause by which value it is.
+ * read, whether each report throws, and whether a read routes to an error
+ * boundary. The driver plays the source through `makeControlledSource`,
+ * mounts the input through the framework's driver, reads the hook after
+ * mount, runs the first `beforeFlush` steps before the mount flush, then
+ * flushes and reads after every step. A parameter change is also read right
+ * after the input changes, and its published turns are recorded. A driver
+ * whose fields read synchronously also reads the hook and its Collection
+ * right after each synchronous step; that read owes the mirror relation, not
+ * the model, because when core propagates a change is its scheduling freedom.
  *
- * Limits: one source of up to four rows on two teams, and one binding that
- * selects team `a`; an on-demand source starts loading and is marked ready
- * only after its request settles, and a reactive input reads an eager source.
- * Health is judged at settled reads only, and not after a supplied Collection
- * is cleaned up; the root node's `error` is judged only once the query is
- * ready. A driver whose `errorSurface` is `throw` throws when `data` is read at
- * `error` or `crashed`, and only then. Suspense, pooling and DbClient preloads stay with
- * their owners; when a replaced Collection retires belongs to the binding
- * retention oracle.
+ * Limits: one source of up to four rows on two teams, one binding that
+ * selects team `a`, and no `reload()` recovery; `LIMITS` gives the rest.
  */
 import fc from 'fast-check'
 import {
@@ -84,6 +79,7 @@ import {
   collectionOptions,
   createCollection,
   liveQueryCollectionOptions,
+  pooledLiveQueries,
 } from '@tanstack/db'
 import { oracleRuns } from '../oracle-config'
 import { differs, oracleProperty, pass, violation } from '../oracle-property'
@@ -105,17 +101,19 @@ import type { Collection } from '@tanstack/db'
 // History grammar
 // ---------------------------------------------------------------------------
 //
-// A history names one source, one input that binds it, and the steps after
-// mount. The source starts ready, loading, failed or crashed, eagerly or on
-// demand, with rows on two teams. The input is a query callback or config
-// (a list or `findOne`), a reactive input that a `toggle` enables or
-// disables, an explicitly disabled input, the source Collection itself, or a
-// live-query Collection built over the source in one of the four ways an app
-// builds one. A step writes a row, marks the source ready, settles its
-// on-demand request, fails or crashes it, reports a sync problem or its
-// recovery, toggles the reactive input, or cleans up a supplied Collection.
-// `resolve` drops a step the source's phase does not allow, so every resolved
-// history is legal.
+// A history names one source, one input that binds it, how many of the first
+// steps run before the mount flush, and the steps after mount. The source
+// starts ready, loading, failed or crashed, eagerly or on demand, with rows on
+// two teams. The input is a query callback or config (a list or `findOne`,
+// pooled or not), a reactive input that a `toggle` enables or disables (its
+// build returns `null` or `undefined` while disabled), an explicitly disabled
+// input, the source Collection itself, or a live-query Collection built over
+// the source in one of the four ways an app builds one, started at creation
+// or not. A step writes a row, marks the source ready, settles its on-demand
+// request, fails or crashes it, reports a sync problem or its recovery,
+// toggles the reactive input, or cleans up a supplied Collection. `resolve`
+// drops a step the source's phase does not allow, so every resolved history
+// is legal.
 
 const TEAMS = [`a`, `b`] as const
 type Team = (typeof TEAMS)[number]
@@ -127,8 +125,15 @@ type Built =
   | `replaced utils`
   | `DbClient`
 type Input =
-  | { form: `callback` | `config`; findOne: boolean }
-  | { form: `reactive`; enabled: boolean }
+  | { form: `callback` | `config`; findOne: boolean; pooled: boolean }
+  | {
+      form: `reactive`
+      enabled: boolean
+      findOne: boolean
+      pooled: boolean
+      /** What the build returns while disabled. */
+      disabledAs: `null` | `undefined`
+    }
   | { form: `disabled` }
   | { form: `supplied source` }
   | { form: `supplied live query`; built: Built; startSync: boolean }
@@ -149,19 +154,29 @@ type Step =
 type StatusHistory = {
   source: { syncMode: `eager` | `on-demand`; start: Start; rows: Array<Team> }
   input: Input
+  /** How many of the first planned steps run after mount, before its flush. */
+  beforeFlush: number
   steps: Array<Step>
 }
 
 const MAX_ROWS = 4
 const MAX_STEPS = 12
+const MAX_BEFORE_FLUSH = 3
 const team = fc.constantFrom(...TEAMS)
 const reportIndex = fc.constantFrom<ReportIndex>(0, 1, 2)
 const input: fc.Arbitrary<Input> = fc.oneof(
   fc.record({
     form: fc.constantFrom(`callback` as const, `config` as const),
     findOne: fc.boolean(),
+    pooled: fc.boolean(),
   }),
-  fc.record({ form: fc.constant(`reactive` as const), enabled: fc.boolean() }),
+  fc.record({
+    form: fc.constant(`reactive` as const),
+    enabled: fc.boolean(),
+    findOne: fc.boolean(),
+    pooled: fc.boolean(),
+    disabledAs: fc.constantFrom(`null` as const, `undefined` as const),
+  }),
   fc.record({ form: fc.constant(`disabled` as const) }),
   fc.record({ form: fc.constant(`supplied source` as const) }),
   fc.record({
@@ -205,8 +220,24 @@ const statusHistory: fc.Arbitrary<StatusHistory> = fc.record({
     rows: fc.array(team, { maxLength: MAX_ROWS }),
   }),
   input,
+  beforeFlush: fc.nat({ max: MAX_BEFORE_FLUSH }),
   steps: fc.array(step, { maxLength: MAX_STEPS }),
 })
+
+/**
+ * The steps whose effect on the source is synchronous: each is followed by a
+ * read before any flush, and only these may run before the mount flush.
+ * `settle`, `crash`, `toggle` and `cleanup` complete through promises.
+ */
+const SYNCHRONOUS_STEPS = new Set<Step[`kind`]>([
+  `insert`,
+  `update`,
+  `delete`,
+  `markReady`,
+  `fail`,
+  `reportError`,
+  `reportHealthy`,
+])
 
 // ---------------------------------------------------------------------------
 // Model
@@ -215,13 +246,14 @@ const statusHistory: fc.Arbitrary<StatusHistory> = fc.record({
 // The model replays the history over a plain source state: its phase, its
 // rows, whether it was ever ready, whether its sync run stopped, whether an
 // on-demand request is pending, and the problem its node shows; and over the
-// binding: whether it is enabled, whether it is cleaned up, and its readiness
-// latch. `resolve` and the model are one pass, because legality depends on
+// binding: whether it is enabled, whether it is cleaned up, its readiness
+// latch, and whether its current live query or supplied Collection was ever
+// ready. `resolve` and the model are one pass, because legality depends on
 // the phase: a write needs a loading or ready source whose run did not stop
-// before readiness, `markReady` a loading one, `settle` a pending request,
-// `fail` a run that has not stopped, a crash an active source, a toggle a
-// reactive input, and a cleanup a supplied Collection, after which nothing
-// follows. Each rule cites its source:
+// before readiness, `markReady` an active run and no pending request,
+// `settle` a pending request, `fail` a run that has not stopped, a crash an
+// active source, a toggle a reactive input, and a cleanup a supplied
+// Collection, after which nothing follows. Each rule cites its source:
 //
 // - A live query takes its source's worst status (`crashed` over `error` over
 //   `loading`) until its initial-query readiness; after it only `crashed`
@@ -230,16 +262,24 @@ const statusHistory: fc.Arbitrary<StatusHistory> = fc.record({
 //   settled; an on-demand source's own readiness does not gate it (law 10).
 // - `fail()` before Collection readiness is status `error`; after it, the
 //   node's `error`, and every later report throws; a crash is `crashed` from
-//   any active status, and calls after it do nothing (law 16; the sync
-//   adapter table).
+//   any active status, and calls after it do nothing; `markReady` after the
+//   run is ready, or after its `fail`, does nothing (law 16; the sync adapter
+//   calls).
 // - `reportError(e)` adds its failure unless `e` is listed; `reportHealthy()`
 //   clears them; `reportHealthy(e)` removes `e`'s failure; reports throw
-//   before the first ready (the sync adapter table).
+//   before the first ready (the sync adapter calls).
 // - A subscriber starts a live query (live-queries guide, `startSync`), so a
-//   supplied live query is started by the settled read; at the synchronous
-//   read after mount it may still be `idle`.
-// - The rows a source delivered stay at `error` and `crashed` (decision
-//   2026-12-14); cleanup discards them (law 16).
+//   supplied live query is started by the settled read; at an earlier read,
+//   one not started at creation may still be `idle`.
+// - The rows a source delivered stay at `error` and `crashed` (decision 5),
+//   and a write the sync adapter makes after its own `fail()` after readiness
+//   still applies (decision 12); cleanup discards them (law 16).
+// - A throw-surface binding routes a read of `data` to its error boundary at
+//   `error` or `crashed` only while its current live query or supplied
+//   Collection was never ready (decision 11).
+// - A pooled query's results are the same as an unpooled one's (live-queries
+//   guide, pooling). A pool serves an eager list query, so `resolve` reads
+//   `pooled` as unpooled with an on-demand source or `findOne`.
 // - The tree keeps its identity while its content is unchanged (error-surface
 //   R6): its content is the statuses and the problem.
 
@@ -263,14 +303,18 @@ type StatusPlan = {
   history: StatusHistory
   syncMode: `eager` | `on-demand`
   start: Start
+  /** Whether the binding passes `pooledLiveQueries` and a pool can serve it. */
+  pooled: boolean
+  findOne: boolean
   initial: Array<StatusRow>
+  /** How many of `steps`, from the first, run before the mount flush. */
+  beforeFlush: number
   steps: Array<PlanStep>
 }
 
 type RowsOwed =
-  | { kind: `undefined` }
-  | { kind: `list`; rows: Array<string> }
-  | { kind: `one of`; rows: Array<string> }
+  { kind: `undefined` } | { kind: `list` | `one of`; rows: Array<string> }
+type CollectionOwed = `undefined` | `a Collection` | `the supplied Collection`
 type HealthOwed = {
   rootError: `null` | `any`
   hasErrors: boolean
@@ -278,15 +322,35 @@ type HealthOwed = {
   /** Whether the tree must be the same object as at the previous settled read. */
   same: boolean | null
 }
-type Owed = {
-  checkpoint: string
+/** What the binding shows at one moment, by the model. */
+type BindingOwed = {
   /** Every status the read may show, in order of preference. */
   status: Array<string>
   rows: RowsOwed
-  health?: HealthOwed | `undefined`
-  /** For a report step: whether it throws. */
-  throws?: boolean
+  /** Whether a throw-surface driver routes a `data` read to its boundary. */
+  boundary: boolean
+  collection: CollectionOwed
 }
+/** A read the model predicts. */
+type ReadOwed = BindingOwed & {
+  kind: `read`
+  checkpoint: string
+  health?: HealthOwed | `undefined`
+  /** For a toggle: the states its published turns may show. */
+  turns?: { before: BindingOwed; after: BindingOwed }
+}
+/** A read right after a synchronous step: it owes the mirror relation. */
+type MirrorOwed = {
+  kind: `mirror`
+  checkpoint: string
+  collection: CollectionOwed
+  findOne: boolean
+  /** Whether the current live query or supplied Collection was ever ready. */
+  readyBefore: boolean
+}
+/** A report step's outcome. */
+type ReportOwed = { kind: `report`; checkpoint: string; throws: boolean }
+type Owed = ReadOwed | MirrorOwed | ReportOwed
 type StatusExpected = {
   startup: { returned: boolean }
   checkpoints: Array<Owed>
@@ -308,6 +372,7 @@ const states = [
   `failure after readiness`,
   `on-demand source fails after the query is ready`,
   `rows after a failure`,
+  `markReady that does nothing`,
   `failure reason`,
   `failure reasons listed`,
   `listed failure reported again`,
@@ -319,11 +384,17 @@ const states = [
   `report after failure throws`,
   `report after a crash`,
   `disabled input`,
+  `disabled input returns undefined`,
   `enabled after disabled`,
   `disabled after enabled`,
+  `reactive findOne`,
+  `pooled query`,
   `live query created after its source failed`,
+  `pooled live query created after its source failed`,
+  `reads before the first flush after a source change`,
   `supplied source`,
   `supplied live query not started`,
+  `live query built with startSync`,
   `live query built by liveQueryCollectionOptions`,
   `live query with replaced utils`,
   `live query built by DbClient`,
@@ -340,13 +411,14 @@ const canonical = (fields: Record<string, unknown>) =>
   )
 const rowValue = (row: StatusRow) => canonical({ id: row.id, team: row.team })
 
-const isLiveQuery = (input: Input) =>
-  input.form === `callback` ||
-  input.form === `config` ||
-  input.form === `reactive` ||
-  input.form === `supplied live query`
-const isSupplied = (input: Input) =>
-  input.form === `supplied source` || input.form === `supplied live query`
+const isLiveQuery = (bound: Input) =>
+  bound.form === `callback` ||
+  bound.form === `config` ||
+  bound.form === `reactive` ||
+  bound.form === `supplied live query`
+const isSupplied = (bound: Input) =>
+  bound.form === `supplied source` || bound.form === `supplied live query`
+const isFailed = (status: unknown) => status === `error` || status === `crashed`
 
 function replay(history: StatusHistory): {
   plan: StatusPlan
@@ -366,6 +438,13 @@ function replay(history: StatusHistory): {
     syncMode === `on-demand` && history.source.start === `ready`
       ? `loading`
       : history.source.start
+  const queried =
+    bound.form === `callback` ||
+    bound.form === `config` ||
+    bound.form === `reactive`
+  const findOne = queried && bound.findOne
+  // A pool serves an eager list query; any other reads as unpooled.
+  const pooled = queried && bound.pooled && syncMode === `eager` && !findOne
   const reached = new Set<StatusState>()
   const initial = history.source.rows.map((rowTeam, index) => ({
     id: rowId(index),
@@ -396,12 +475,13 @@ function replay(history: StatusHistory): {
   let cleanedUp = false
   // A live-query Collection created while its source is at `error` or
   // `crashed` receives none of the rows the source still holds: nothing
-  // reloads the source for it (decision 2026-12-14; error-handling: an
-  // `error` "clears only through reload()").
+  // reloads the source for it (decision 7; error-handling: an `error`
+  // "clears only through reload()").
   let createdAfterFailure = false
   let pending = syncMode === `on-demand` && enabled
-  // Set inside `relatch`, so it is declared boolean, not narrowed to false.
+  // Set inside `relatch` and `toggle`, so they are declared boolean.
   let latch = false as boolean
+  let generationReady = false as boolean
   const relatch = () => {
     if (!isLiveQuery(bound) || !enabled) return
     if (
@@ -409,22 +489,34 @@ function replay(history: StatusHistory): {
     )
       latch = true
   }
-  relatch()
 
   if (start === `fails`) reached.add(`failed at startup`)
   if (start === `crashes`) reached.add(`crashed at startup`)
   if (bound.form === `disabled`) reached.add(`disabled input`)
-  if (bound.form === `reactive` && !bound.enabled) reached.add(`disabled input`)
+  if (bound.form === `reactive`) {
+    if (bound.findOne) reached.add(`reactive findOne`)
+    if (!bound.enabled) {
+      reached.add(`disabled input`)
+      if (bound.disabledAs === `undefined`)
+        reached.add(`disabled input returns undefined`)
+    }
+  }
+  if (pooled) reached.add(`pooled query`)
   if (bound.form === `supplied source`) reached.add(`supplied source`)
   if (bound.form === `supplied live query`) {
-    if (bound.built === `createLiveQueryCollection` && !bound.startSync)
-      reached.add(`supplied live query not started`)
+    reached.add(
+      bound.startSync
+        ? `live query built with startSync`
+        : `supplied live query not started`,
+    )
     if (bound.built === `liveQueryCollectionOptions`)
       reached.add(`live query built by liveQueryCollectionOptions`)
     if (bound.built === `replaced utils`)
       reached.add(`live query with replaced utils`)
     if (bound.built === `DbClient`) reached.add(`live query built by DbClient`)
   }
+  if (syncMode === `on-demand` && findOne)
+    reached.add(`findOne over an on-demand source`)
 
   const status = (): string => {
     if (!enabled) return `disabled`
@@ -434,20 +526,39 @@ function replay(history: StatusHistory): {
     if (latch) return `ready`
     return phase === `error` ? `error` : `loading`
   }
-  const findOne =
-    (bound.form === `callback` || bound.form === `config`) && bound.findOne
-  if (syncMode === `on-demand` && findOne)
-    reached.add(`findOne over an on-demand source`)
+  const noteShown = () => {
+    if (status() === `ready`) generationReady = true
+  }
+  relatch()
+  noteShown()
   const rowsOwed = (): RowsOwed => {
     if (!enabled) return { kind: `undefined` }
-    const selected = cleanedUp
-      ? []
-      : createdAfterFailure
+    const selected =
+      cleanedUp || createdAfterFailure
         ? []
         : (isLiveQuery(bound) ? rows.filter((row) => row.team === `a`) : rows)
             .map(rowValue)
             .sort()
     return { kind: findOne ? `one of` : `list`, rows: selected }
+  }
+  const collectionOwed = (): CollectionOwed =>
+    !enabled
+      ? `undefined`
+      : isSupplied(bound)
+        ? `the supplied Collection`
+        : `a Collection`
+  const bindingAt = (settled: boolean): BindingOwed => {
+    const current = status()
+    // Before the hook subscribes, a supplied live query that was not started
+    // at creation may still be idle (live-queries guide, `startSync`).
+    const idleAllowed =
+      !settled && bound.form === `supplied live query` && !bound.startSync
+    return {
+      status: idleAllowed ? [current, `idle`] : [current],
+      rows: rowsOwed(),
+      boundary: isFailed(current) && !generationReady,
+      collection: collectionOwed(),
+    }
   }
   let previousKey: string | null = null
   const healthOwed = (): HealthOwed | `undefined` | undefined => {
@@ -474,19 +585,8 @@ function replay(history: StatusHistory): {
       same,
     }
   }
-  const owedAt = (checkpoint: string, settled: boolean): Owed => {
-    const current = status()
-    // Before the hook subscribes, a supplied live query that was not started
-    // may still be idle (live-queries guide, `startSync`).
-    const idleAllowed =
-      !settled &&
-      bound.form === `supplied live query` &&
-      !(bound.built === `createLiveQueryCollection` && bound.startSync)
-    const owed: Owed = {
-      checkpoint,
-      status: idleAllowed ? [current, `idle`] : [current],
-      rows: rowsOwed(),
-    }
+  const readAt = (checkpoint: string, settled: boolean): ReadOwed => {
+    const owed: ReadOwed = { kind: `read`, checkpoint, ...bindingAt(settled) }
     if (settled) {
       const health = healthOwed()
       if (health !== undefined) owed.health = health
@@ -496,38 +596,39 @@ function replay(history: StatusHistory): {
   const noteRows = () => {
     const current = status()
     const owed = rowsOwed()
-    if (
-      current === `loading` &&
-      owed.kind !== `undefined` &&
-      owed.rows.length > 0
-    )
+    if (owed.kind === `undefined`) return
+    if (current === `loading` && owed.rows.length > 0)
       reached.add(`rows before readiness`)
-    if (
-      current === `ready` &&
-      owed.kind !== `undefined` &&
-      owed.rows.length === 0
-    )
+    if (current === `ready` && owed.rows.length === 0)
       reached.add(`ready with no rows`)
-    if (
-      (current === `error` || current === `crashed`) &&
-      owed.kind !== `undefined` &&
-      owed.rows.length > 0
-    )
+    if (isFailed(current) && owed.rows.length > 0)
       reached.add(`rows held at a failure`)
   }
 
-  const checkpoints: Array<Owed> = [
-    owedAt(`mount read`, false),
-    owedAt(`mount`, true),
-  ]
-  noteRows()
+  const checkpoints: Array<Owed> = [readAt(`mount read`, false)]
+  // The settled read after mount comes once the steps before the flush ran.
+  // Set inside `flush`, so it is declared boolean.
+  let flushed = false as boolean
+  const flush = () => {
+    if (flushed) return
+    flushed = true
+    checkpoints.push(readAt(`mount`, true))
+    noteRows()
+  }
   const steps: Array<PlanStep> = []
+  let beforeFlush = 0
   for (const raw of history.steps) {
     if (cleanedUp || steps.length >= MAX_STEPS) break
+    const early =
+      !flushed &&
+      steps.length < history.beforeFlush &&
+      SYNCHRONOUS_STEPS.has(raw.kind)
+    if (!early) flush()
     const index = steps.length
     const active = phase === `loading` || phase === `ready`
     let throws: boolean | undefined
     let planned: PlanStep | undefined
+    let turnsBefore: BindingOwed | undefined
     switch (raw.kind) {
       case `insert`:
       case `update`:
@@ -555,9 +656,15 @@ function replay(history: StatusHistory): {
         break
       }
       case `markReady`:
-        if (phase !== `loading` || stopped || pending) break
-        phase = `ready`
-        everReady = true
+        // Whether a source's readiness covers pending demand is open (see
+        // the limits), so `markReady` waits for the request to settle.
+        if (pending || start === `crashes`) break
+        if (phase === `loading` && !stopped) {
+          phase = `ready`
+          everReady = true
+        } else if (phase === `ready` || (phase === `error` && stopped))
+          reached.add(`markReady that does nothing`)
+        else break
         planned = raw
         break
       case `settle`:
@@ -646,18 +753,25 @@ function replay(history: StatusHistory): {
       }
       case `toggle`:
         if (bound.form !== `reactive`) break
+        turnsBefore = bindingAt(true)
         enabled = !enabled
-        reached.add(
-          enabled ? `enabled after disabled` : `disabled after enabled`,
-        )
+        if (enabled) reached.add(`enabled after disabled`)
+        else {
+          reached.add(`disabled after enabled`)
+          if (bound.disabledAs === `undefined`)
+            reached.add(`disabled input returns undefined`)
+        }
         // A new live-query Collection starts its own latch, and holds no
         // rows when its source has already failed.
         latch = false
+        generationReady = false
         createdAfterFailure =
           enabled && (phase === `error` || phase === `crashed`)
-        if (createdAfterFailure)
+        if (createdAfterFailure) {
           reached.add(`live query created after its source failed`)
-        relatch()
+          if (pooled)
+            reached.add(`pooled live query created after its source failed`)
+        }
         planned = raw
         break
       case `cleanup`:
@@ -670,16 +784,50 @@ function replay(history: StatusHistory): {
     }
     if (!planned) continue
     relatch()
+    noteShown()
     steps.push(planned)
+    if (early) {
+      beforeFlush++
+      if (planned.kind !== `reportError` && planned.kind !== `reportHealthy`)
+        reached.add(`reads before the first flush after a source change`)
+    }
+    if (throws !== undefined)
+      checkpoints.push({
+        kind: `report`,
+        checkpoint: `step ${index} report`,
+        throws,
+      })
+    // Reading a pooled binding's Collection materializes a live-query
+    // Collection under it, so a pooled binding has no mirror read.
+    if (SYNCHRONOUS_STEPS.has(planned.kind) && !pooled)
+      checkpoints.push({
+        kind: `mirror`,
+        checkpoint: `step ${index} now`,
+        collection: collectionOwed(),
+        findOne,
+        readyBefore: generationReady,
+      })
     if (planned.kind === `toggle`)
-      checkpoints.push(owedAt(`step ${index} read`, false))
-    const owed = owedAt(`step ${index}`, true)
-    if (throws !== undefined) owed.throws = throws
+      checkpoints.push(readAt(`step ${index} read`, false))
+    if (early) continue
+    const owed = readAt(`step ${index}`, true)
+    if (turnsBefore)
+      owed.turns = { before: turnsBefore, after: bindingAt(true) }
     checkpoints.push(owed)
     noteRows()
   }
+  flush()
   return {
-    plan: { history, syncMode, start, initial, steps },
+    plan: {
+      history,
+      syncMode,
+      start,
+      pooled,
+      findOne,
+      initial,
+      beforeFlush,
+      steps,
+    },
     expected: {
       startup: { returned: start !== `crashes` },
       checkpoints,
@@ -700,20 +848,39 @@ const statusModel = (plan: StatusPlan): StatusExpected =>
 // ---------------------------------------------------------------------------
 //
 // The driver records what the hook gives, without repairing it: `status` and
-// every flag from `statusSurface()`, the rows as canonical selected values
-// (sorted, so order is free), the keyed `state` entries, and at a settled read
-// the health tree: the root's `error` and `hasErrors`, the source node's
-// status and problem with each failure's message and cause by which value it
-// is, and whether the tree is the object the previous settled read saw.
+// every flag from `statusSurface()`; `state` and `collection`, then `data`,
+// from `rows()`, with the rows as canonical selected values (sorted, so order
+// is free) and the keyed `state` entries; and at a settled read the health
+// tree: the root's `error` and `hasErrors`, the source node's status and
+// problem with each failure's message and cause by which value it is, and
+// whether the tree is the object the previous settled read saw. `collection`
+// is recorded as the supplied Collection by identity, or as a Collection by
+// its shape (an `id` and `subscribeChanges`). At a read right after a
+// synchronous step it also records that Collection's own `status` and rows.
+// After a toggle it records each turn the binding published, from just
+// before the input changed until it settled.
 
-type RowsSeen =
-  | {
-      data:
-        `undefined` | `not a row list` | Array<string> | { one: string | null }
-      state: `undefined` | `not a map` | Array<string>
-      collection: `undefined` | `null` | `a Collection` | `another value`
-    }
+type DataSeen =
+  | `undefined`
+  | `not a row list`
+  | Array<string>
+  | { one: string | null }
   | { threw: string }
+type StateSeen = `undefined` | `not a map` | Array<string>
+type CollectionSeen =
+  | `undefined`
+  | `null`
+  | `the supplied Collection`
+  | `a Collection`
+  | `another value`
+type RowsSeen =
+  | { data: DataSeen; state: StateSeen; collection: CollectionSeen }
+  | { threw: string }
+/** The binding's Collection at a read before a flush. */
+type MirrorSeen =
+  | { status: unknown; rows: Array<string>; entries: Array<string> }
+  | `no Collection`
+type TurnSeen = { status: unknown; data: DataSeen; state: StateSeen }
 type ProblemSeen = {
   message: string
   cause: string
@@ -741,8 +908,10 @@ type ReadSeen = {
   hasErrors: unknown
   rows: RowsSeen
   health?: HealthSeen
-  report?: { threw: boolean }
+  mirror?: MirrorSeen
+  turns?: Array<TurnSeen>
 }
+type ReportSeen = { threw: boolean }
 
 const FLAGS = [
   `isEnabled`,
@@ -755,6 +924,8 @@ const FLAGS = [
   `isSyncError`,
 ] as const
 
+const messageOf = (error: unknown) =>
+  error instanceof Error ? error.message : String(error)
 const seenValue = (row: unknown) =>
   typeof row === `object` && row !== null
     ? canonical(
@@ -766,46 +937,96 @@ const seenValue = (row: unknown) =>
         ),
       )
     : `not a row: ${String(row)}`
+const entrySeen = ([key, row]: readonly [unknown, unknown]) =>
+  `${String(key)}=${seenValue(row)}`
 const hasEntries = (
   state: unknown,
 ): state is { entries: () => Iterable<readonly [unknown, unknown]> } =>
   typeof (state as { entries?: unknown } | null)?.entries === `function`
+const dataSeenOf = (data: unknown, findOne: boolean): DataSeen =>
+  data === undefined
+    ? `undefined`
+    : findOne && !Array.isArray(data)
+      ? { one: data === null ? null : seenValue(data) }
+      : Array.isArray(data)
+        ? data.map(seenValue).sort()
+        : `not a row list`
+const isCollectionShaped = (value: object) =>
+  typeof (value as { id?: unknown }).id === `string` &&
+  typeof (value as { subscribeChanges?: unknown }).subscribeChanges ===
+    `function`
 
-function rowsOf(handle: LiveQueryHandle, findOne: boolean): RowsSeen {
-  let read: { data: unknown; state: unknown; collection: unknown }
-  try {
-    read = handle.rows()
-  } catch (error) {
-    rethrowOracleFailure(error)
-    return { threw: error instanceof Error ? error.message : String(error) }
-  }
+function rowsOf(
+  read: ReturnType<LiveQueryHandle[`rows`]>,
+  findOne: boolean,
+  supplied: unknown,
+  pooled: boolean,
+): RowsSeen {
   const { data, state, collection } = read
   return {
+    // A pooled binding's public Collection materializes a live-query
+    // Collection on any property read, so only its kind is recorded.
     collection:
       collection === undefined
         ? `undefined`
         : collection === null
           ? `null`
-          : typeof collection === `object`
-            ? `a Collection`
-            : `another value`,
+          : collection === supplied
+            ? `the supplied Collection`
+            : typeof collection === `object` &&
+                (pooled || isCollectionShaped(collection))
+              ? `a Collection`
+              : `another value`,
     data:
-      data === undefined
-        ? `undefined`
-        : findOne && !Array.isArray(data)
-          ? { one: data === null ? null : seenValue(data) }
-          : Array.isArray(data)
-            ? data.map(seenValue).sort()
-            : `not a row list`,
+      `dataError` in read
+        ? { threw: messageOf(read.dataError) }
+        : dataSeenOf(data, findOne),
     state:
       state === undefined
         ? `undefined`
         : hasEntries(state)
-          ? [...state.entries()]
-              .map(([key, row]) => `${String(key)}=${seenValue(row)}`)
-              .sort()
+          ? [...state.entries()].map(entrySeen).sort()
           : `not a map`,
   }
+}
+
+function mirrorOf(collection: unknown): MirrorSeen {
+  if (typeof collection !== `object` || collection === null)
+    return `no Collection`
+  if (!hasEntries(collection)) return `no Collection`
+  const entries = [...collection.entries()]
+  return {
+    status: (collection as { status?: unknown }).status,
+    rows: entries.map(([, row]) => seenValue(row)).sort(),
+    entries: entries.map(entrySeen).sort(),
+  }
+}
+
+function turnsOf(
+  handle: ControllableHandle<boolean>,
+  from: number,
+  findOne: boolean,
+): Array<TurnSeen> {
+  const statuses = handle.statusPublications()
+  const stateTurns = handle.statePublications()
+  return handle
+    .publications()
+    .slice(from)
+    .map((data, at) => {
+      const state = stateTurns[from + at]
+      return {
+        status: statuses[from + at],
+        data: dataSeenOf(data, findOne),
+        state:
+          state === null || state === undefined
+            ? `undefined`
+            : Array.isArray(state)
+              ? (state as Array<readonly [unknown, unknown]>)
+                  .map(entrySeen)
+                  .sort()
+              : `not a map`,
+      }
+    })
 }
 
 type AnyCollection = Collection<any, any, any>
@@ -829,12 +1050,14 @@ function buildLiveQuery(
     const client = new DbClient()
     return {
       collection: client.collection(
-        collectionOptions(id, () => liveQueryCollectionOptions({ id, query })),
+        collectionOptions(id, () =>
+          liveQueryCollectionOptions({ id, query, startSync }),
+        ),
       ) as AnyCollection,
       release: () => client.cleanup(),
     }
   }
-  const options = liveQueryCollectionOptions({ id, query })
+  const options = liveQueryCollectionOptions({ id, query, startSync })
   const collection = createCollection(
     built === `replaced utils`
       ? { ...options, utils: { replaced: () => true } }
@@ -851,7 +1074,7 @@ function statusDriver(driver: LiveQueryDriver) {
     const lifetime = new ScenarioLifetime()
     await lifetime.run(async () => {
       try {
-        const { history } = plan
+        const { history, findOne, pooled } = plan
         const bound = history.input
         const source: ControlledSourceHandle<StatusRow> =
           driver.makeControlledSource<StatusRow>({
@@ -884,36 +1107,44 @@ function statusDriver(driver: LiveQueryDriver) {
           [source.startupError, `startup`],
         ])
         const labelOf = (cause: unknown) => labels.get(cause) ?? `another value`
-        const findOne =
-          (bound.form === `callback` || bound.form === `config`) &&
-          bound.findOne
         const query: QueryBuild = (q) => {
-          const selected = q
+          const filtered = q
             .from({ items: source.collection })
             .where(({ items }: { items: StatusRow }) =>
               driver.ops.eq(items.team, `a`),
             )
-            .select(({ items }: { items: StatusRow }) => ({
-              id: items.id,
-              team: items.team,
-            }))
+          // A pool serves a query that filters only by `eq`, so a pooled
+          // query selects the source rows, which are `{ id, team }` too.
+          const selected = pooled
+            ? filtered
+            : filtered.select(({ items }: { items: StatusRow }) => ({
+                id: items.id,
+                team: items.team,
+              }))
           return findOne ? selected.findOne() : selected
         }
+        const pool = pooled ? { pool: pooledLiveQueries } : undefined
         let supplied: AnyCollection | undefined
         let handle: LiveQueryHandle
         switch (bound.form) {
           case `callback`:
-            handle = driver.mount(query)
+            // A pooled callback passes an option, so it takes the config form.
+            handle = pool
+              ? driver.mountConfig(query, pool)
+              : driver.mount(query)
             break
           case `config`:
-            handle = driver.mountConfig(query)
+            handle = driver.mountConfig(query, pool)
             break
-          case `reactive`:
+          case `reactive`: {
+            const disabled = bound.disabledAs === `null` ? null : undefined
             handle = driver.mountControllable<boolean>(
-              (q, on) => (on ? query(q) : null),
+              (q, on) => (on ? query(q) : disabled),
               bound.enabled,
+              pool,
             )
             break
+          }
           case `disabled`:
             handle = driver.mountDisabled()
             break
@@ -996,8 +1227,20 @@ function statusDriver(driver: LiveQueryDriver) {
           previousTree = tree
           return seen
         }
-        const read = (settled: boolean): ReadSeen => {
+        // `mirror` also records the binding's Collection, read in the same
+        // synchronous turn as the hook.
+        const read = (settled: boolean, mirror = false): ReadSeen => {
           const surface = handle.statusSurface()
+          let rows: RowsSeen
+          let collection: unknown
+          try {
+            const raw = handle.rows()
+            rows = rowsOf(raw, findOne, supplied, pooled)
+            collection = raw.collection
+          } catch (error) {
+            rethrowOracleFailure(error)
+            rows = { threw: messageOf(error) }
+          }
           return {
             status: surface.status,
             flags: Object.fromEntries(
@@ -1005,16 +1248,16 @@ function statusDriver(driver: LiveQueryDriver) {
             ) as ReadSeen[`flags`],
             hasErrors: (surface.health as { hasErrors?: unknown } | undefined)
               ?.hasErrors,
-            rows: rowsOf(handle, findOne),
+            rows,
             ...(settled && { health: healthOf(surface.health) }),
+            ...(mirror && { mirror: mirrorOf(collection) }),
           }
         }
-
-        observe(`mount read`, read(false))
-        await handle.flush()
-        observe(`mount`, read(true))
-        for (const [index, planned] of plan.steps.entries()) {
-          let report: { threw: boolean } | undefined
+        const run = async (
+          index: number,
+          planned: PlanStep,
+        ): Promise<Array<TurnSeen> | undefined> => {
+          let turns: Array<TurnSeen> | undefined
           switch (planned.kind) {
             case `insert`:
               source.insert(planned.row)
@@ -1038,36 +1281,61 @@ function statusDriver(driver: LiveQueryDriver) {
               await source.crash(crash)
               break
             case `reportError`:
-            case `reportHealthy`:
+            case `reportHealthy`: {
+              let threw = false
               try {
                 if (planned.kind === `reportError`)
                   source.reportError(reports[planned.error])
                 else if (planned.error === null) source.reportHealthy()
                 else source.reportHealthy(reports[planned.error])
-                report = { threw: false }
               } catch {
-                report = { threw: true }
+                threw = true
               }
+              observe(`step ${index} report`, { threw } satisfies ReportSeen)
               break
-            case `toggle`:
+            }
+            case `toggle`: {
+              const controllable = handle as ControllableHandle<boolean>
+              const from = controllable.publications().length
               enabledNow = !enabledNow
-              await (handle as ControllableHandle<boolean>).setParam(
-                enabledNow,
-                () => observe(`step ${index} read`, read(false)),
+              await controllable.setParam(enabledNow, undefined, () =>
+                observe(`step ${index} read`, read(false)),
               )
+              await handle.flush()
+              turns = turnsOf(controllable, from, findOne)
               break
+            }
             case `cleanup`:
               await supplied!.cleanup()
               break
           }
+          if (
+            driver.synchronousReads &&
+            !pooled &&
+            SYNCHRONOUS_STEPS.has(planned.kind)
+          )
+            observe(`step ${index} now`, read(false, true))
+          return turns
+        }
+
+        observe(`mount read`, read(false))
+        for (const [index, planned] of plan.steps.entries()) {
+          if (index === plan.beforeFlush) break
+          await run(index, planned)
+        }
+        await handle.flush()
+        observe(`mount`, read(true))
+        for (const [index, planned] of plan.steps.entries()) {
+          if (index < plan.beforeFlush) continue
+          const turns = await run(index, planned)
           await handle.flush()
-          observe(`step ${index}`, { ...read(true), ...(report && { report }) })
+          observe(`step ${index}`, { ...read(true), ...(turns && { turns }) })
         }
       } catch (error) {
         rethrowOracleFailure(error)
         observe(`production error`, {
           name: error instanceof Error ? error.name : typeof error,
-          message: error instanceof Error ? error.message : String(error),
+          message: messageOf(error),
         })
       }
     })
@@ -1079,9 +1347,17 @@ function statusDriver(driver: LiveQueryDriver) {
 // ---------------------------------------------------------------------------
 //
 // `walk` visits every read the model owes, in order, and hands each recorded
-// one to the law's judge, so the first wrong observation is the one reported.
-// A read the driver never recorded is a production error when production
-// threw, and a missing observation otherwise.
+// one to the law's judge for its kind, so the first wrong observation is the
+// one reported. A read the driver never recorded is a production error when
+// production threw, and a missing observation otherwise. A read before a
+// flush is judged only for a driver whose fields read synchronously: a
+// render-based hook shows its last render there, which no law speaks about.
+
+type Judges = {
+  read?: (seen: ReadSeen, owed: ReadOwed) => Verdict | undefined
+  mirror?: (seen: ReadSeen, owed: MirrorOwed) => Verdict | undefined
+  report?: (seen: ReportSeen, owed: ReportOwed) => Verdict | undefined
+}
 
 const observed = (trace: ReadonlyArray<Observation>, checkpoint: string) =>
   trace.find((entry) => entry.checkpoint === checkpoint)?.value
@@ -1090,13 +1366,15 @@ function walk(
   law: string,
   trace: ReadonlyArray<Observation>,
   expected: StatusExpected,
-  judge: (seen: ReadSeen, owed: Owed) => Verdict | undefined,
+  synchronousReads: boolean,
+  judges: Judges,
 ): Verdict {
   const thrown = observed(trace, `production error`) as
     { name: string; message: string } | undefined
   for (const owed of expected.checkpoints) {
-    const seen = observed(trace, owed.checkpoint) as ReadSeen | undefined
-    if (!seen)
+    if (owed.kind === `mirror` && !synchronousReads) continue
+    const seen = observed(trace, owed.checkpoint)
+    if (seen === undefined)
       return violation(
         owed.checkpoint,
         thrown
@@ -1104,7 +1382,12 @@ function walk(
           : `the driver recorded no "${owed.checkpoint}"`,
         law,
       )
-    const wrong = judge(seen, owed)
+    const wrong =
+      owed.kind === `read`
+        ? judges.read?.(seen as ReadSeen, owed)
+        : owed.kind === `mirror`
+          ? judges.mirror?.(seen as ReadSeen, owed)
+          : judges.report?.(seen as ReportSeen, owed)
     if (wrong) return wrong
   }
   return thrown
@@ -1116,36 +1399,53 @@ function walk(
     : pass
 }
 
+/** The status a read before a flush owes: its Collection's, or `disabled`. */
+const mirroredStatus = (seen: ReadSeen) =>
+  seen.mirror === undefined || seen.mirror === `no Collection`
+    ? `disabled`
+    : seen.mirror.status
+
 // Lifecycle compares the startup outcome, then the status at every read.
-function checkLifecycle(
-  _plan: StatusPlan,
-  trace: ReadonlyArray<Observation>,
-  expected: StatusExpected,
-): Verdict {
-  const law = `lifecycle`
-  const startup = observed(trace, `startup`) as
-    { returned: boolean; sameError?: boolean } | undefined
-  const wrongStartup = differs(
-    `startup`,
-    law,
-    startup,
-    expected.startup.returned
-      ? { returned: true }
-      : { returned: false, sameError: true },
-    `the source's startup did not return or throw as its start owes`,
-  )
-  if (wrongStartup) return wrongStartup
-  return walk(law, trace, expected, (seen, owed) =>
-    owed.status.includes(seen.status as string)
-      ? undefined
-      : differs(
+function checkLifecycle(driver: LiveQueryDriver) {
+  return (
+    _plan: StatusPlan,
+    trace: ReadonlyArray<Observation>,
+    expected: StatusExpected,
+  ): Verdict => {
+    const law = `lifecycle`
+    const startup = observed(trace, `startup`) as
+      { returned: boolean; sameError?: boolean } | undefined
+    const wrongStartup = differs(
+      `startup`,
+      law,
+      startup,
+      expected.startup.returned
+        ? { returned: true }
+        : { returned: false, sameError: true },
+      `the source's startup did not return or throw as its start owes`,
+    )
+    if (wrongStartup) return wrongStartup
+    return walk(law, trace, expected, driver.synchronousReads, {
+      read: (seen, owed) =>
+        owed.status.includes(seen.status as string)
+          ? undefined
+          : differs(
+              owed.checkpoint,
+              law,
+              seen.status,
+              owed.status[0],
+              `the binding shows the wrong status`,
+            ),
+      mirror: (seen, owed) =>
+        differs(
           owed.checkpoint,
           law,
           seen.status,
-          owed.status[0],
-          `the binding shows the wrong status`,
+          mirroredStatus(seen),
+          `before a flush, the binding's status is not its Collection's status`,
         ),
-  )
+    })
+  }
 }
 
 // Flags judge each read against the Status table for the status read with
@@ -1160,122 +1460,213 @@ const flagsFor = (status: unknown, hasErrors: unknown) => ({
   isCleanedUp: status === `cleaned-up`,
   isSyncError: status === `ready` && hasErrors === true,
 })
-function checkFlags(
-  _plan: StatusPlan,
-  trace: ReadonlyArray<Observation>,
-  expected: StatusExpected,
-): Verdict {
-  const law = `flags`
-  return walk(law, trace, expected, (seen, owed) =>
-    differs(
-      owed.checkpoint,
-      law,
-      seen.flags,
-      flagsFor(seen.status, seen.hasErrors),
-      `a flag disagrees with the status it was read with`,
-    ),
-  )
-}
-
-// Rows compare `data` and `state` with the selected rows the source holds.
-// A `findOne` result is any one selected row, and its `state` holds that row.
-function checkRows(errorSurface: LiveQueryDriver[`errorSurface`]) {
+function checkFlags(driver: LiveQueryDriver) {
   return (
     _plan: StatusPlan,
     trace: ReadonlyArray<Observation>,
     expected: StatusExpected,
   ): Verdict => {
-    const law = `rows`
-    return walk(law, trace, expected, (seen, owed) => {
-      const rows = seen.rows
-      // A driver whose errorSurface is `throw` reads a failed result through
-      // an error boundary: reading it at `error` or `crashed` throws, and
-      // every other read returns.
-      const boundary =
-        errorSurface === `throw` &&
-        (owed.status[0] === `error` || owed.status[0] === `crashed`)
-      if (`threw` in rows)
-        return boundary
-          ? undefined
-          : violation(
-              owed.checkpoint,
-              `reading the rows threw: ${rows.threw}`,
-              law,
-            )
-      if (boundary)
-        return violation(
-          owed.checkpoint,
-          `reading a failed result returned instead of throwing for its error boundary`,
-          law,
-        )
-      const owedRows = owed.rows
-      // A supplied live query that the binding has not started yet holds
-      // no rows at the read before the binding settles.
-      if (
-        seen.status === `idle` &&
-        owed.status.includes(`idle`) &&
-        owedRows.kind !== `undefined`
-      )
-        return differs(
-          owed.checkpoint,
-          law,
-          rows,
-          owedRows.kind === `list`
-            ? { data: [], state: [], collection: `a Collection` }
-            : { data: `undefined`, state: [], collection: `a Collection` },
-          `a live query that has not started shows rows`,
-        )
-      if (owedRows.kind === `undefined`)
-        return differs(
-          owed.checkpoint,
-          law,
-          rows,
-          { data: `undefined`, state: `undefined`, collection: `undefined` },
-          `a disabled binding's data, state and collection are not undefined`,
-        )
-      const entries = (values: ReadonlyArray<string>) =>
-        values
-          .map(
-            (value) => `${(JSON.parse(value) as { id: string }).id}=${value}`,
-          )
-          .sort()
-      if (owedRows.kind === `list`)
-        return differs(
-          owed.checkpoint,
-          law,
-          rows,
-          {
-            data: owedRows.rows,
-            state: entries(owedRows.rows),
-            collection: `a Collection`,
-          },
-          `the binding's rows are not the selected rows its source holds`,
-        )
-      const one =
-        typeof rows.data === `object` && !Array.isArray(rows.data)
-          ? rows.data.one
-          : `not one row`
-      const chosen = owedRows.rows.includes(one as string)
-        ? (one as string)
-        : owedRows.rows[0]
-      return differs(
+    const law = `flags`
+    const judge = (seen: ReadSeen, owed: ReadOwed | MirrorOwed) =>
+      differs(
         owed.checkpoint,
         law,
-        rows,
-        chosen === undefined
-          ? { data: `undefined`, state: [], collection: `a Collection` }
-          : {
-              data: { one: chosen },
-              state: entries([chosen]),
-              collection: `a Collection`,
-            },
-        `a findOne binding's row is not one row its query selects`,
+        seen.flags,
+        flagsFor(seen.status, seen.hasErrors),
+        `a flag disagrees with the status it was read with`,
       )
+    return walk(law, trace, expected, driver.synchronousReads, {
+      read: judge,
+      mirror: judge,
     })
   }
 }
 
-// Health compares each settled read's tree with the owed problem, then each
+// Rows compare `data`, `state` and `collection` with the selected rows the
+// source holds. A `findOne` result is any one selected row, and its `state`
+// holds that row. Where the model routes a read to an error boundary, a
+// throw-surface driver's `data` must throw (`throws`), and a published turn
+// paints no rows (`undefined`); everywhere else `data` returns.
+type RowsExpected = {
+  data: DataSeen | `throws`
+  state: StateSeen
+  collection: CollectionSeen
+}
+const entriesOf = (values: ReadonlyArray<string>) =>
+  values
+    .map((value) => `${(JSON.parse(value) as { id: string }).id}=${value}`)
+    .sort()
+function expectedRows(
+  binding: BindingOwed,
+  seenStatus: unknown,
+  seenData: DataSeen,
+  atBoundary: `throws` | `undefined` | undefined,
+): RowsExpected {
+  const { rows, collection } = binding
+  // A supplied live query that the binding has not started yet holds no
+  // rows at a read before the binding settles; it is never a findOne.
+  if (
+    seenStatus === `idle` &&
+    binding.status.includes(`idle`) &&
+    rows.kind !== `undefined`
+  )
+    return { data: [], state: [], collection }
+  if (rows.kind === `undefined`)
+    return { data: `undefined`, state: `undefined`, collection: `undefined` }
+  if (rows.kind === `list`)
+    return {
+      data: atBoundary ?? rows.rows,
+      state: entriesOf(rows.rows),
+      collection,
+    }
+  const one =
+    typeof seenData === `object` && `one` in seenData ? seenData.one : null
+  const chosen = one !== null && rows.rows.includes(one) ? one : rows.rows.at(0)
+  return chosen === undefined
+    ? { data: atBoundary ?? `undefined`, state: [], collection }
+    : {
+        data: atBoundary ?? { one: chosen },
+        state: entriesOf([chosen]),
+        collection,
+      }
+}
+const threwData = (data: DataSeen) =>
+  typeof data === `object` && `threw` in data
+function compareRows(
+  checkpoint: string,
+  law: string,
+  rows: Exclude<RowsSeen, { threw: string }>,
+  owed: RowsExpected,
+  difference: string,
+): Verdict | undefined {
+  // The boundary's thrown value is not judged, only that `data` threw.
+  const seen =
+    owed.data === `throws` && threwData(rows.data)
+      ? { ...rows, data: `throws` }
+      : rows
+  return differs(checkpoint, law, seen, owed, difference)
+}
+const sameJson = (left: unknown, right: unknown) =>
+  JSON.stringify(left) === JSON.stringify(right)
+
+function checkRows(driver: LiveQueryDriver) {
+  const throwSurface = driver.errorSurface === `throw`
+  return (
+    plan: StatusPlan,
+    trace: ReadonlyArray<Observation>,
+    expected: StatusExpected,
+  ): Verdict => {
+    const law = `rows`
+    // A published turn is coherent when it shows the binding's state before
+    // the input change, its state after it, or a load with no rows yet.
+    const coherent = (turn: TurnSeen, binding: BindingOwed) => {
+      if (!binding.status.includes(turn.status as string)) return false
+      const owed = expectedRows(
+        binding,
+        turn.status,
+        turn.data,
+        throwSurface && binding.boundary ? `undefined` : undefined,
+      )
+      return sameJson(
+        { data: turn.data, state: turn.state },
+        { data: owed.data, state: owed.state },
+      )
+    }
+    const settling = (turn: TurnSeen) =>
+      (turn.status === `loading` || turn.status === `idle`) &&
+      sameJson(turn.data, plan.findOne ? `undefined` : []) &&
+      sameJson(turn.state, [])
+    return walk(law, trace, expected, driver.synchronousReads, {
+      read: (seen, owed) => {
+        const rows = seen.rows
+        if (`threw` in rows)
+          return violation(
+            owed.checkpoint,
+            `reading the rows threw: ${rows.threw}`,
+            law,
+          )
+        const wrong = compareRows(
+          owed.checkpoint,
+          law,
+          rows,
+          expectedRows(
+            owed,
+            seen.status,
+            rows.data,
+            throwSurface && owed.boundary ? `throws` : undefined,
+          ),
+          owed.rows.kind === `undefined`
+            ? `a disabled binding's data, state and collection are not undefined`
+            : throwSurface && owed.boundary
+              ? `a failed result that was never ready did not throw from data for its error boundary`
+              : `the binding's rows or Collection are not the selected rows its source holds`,
+        )
+        if (wrong || !owed.turns) return wrong
+        if (!seen.turns)
+          return violation(
+            owed.checkpoint,
+            `the driver recorded no published turns`,
+            law,
+          )
+        const { before, after } = owed.turns
+        const torn = seen.turns.find(
+          (turn) =>
+            !coherent(turn, before) &&
+            !coherent(turn, after) &&
+            !settling(turn),
+        )
+        return torn
+          ? violation(
+              owed.checkpoint,
+              `a value published during the input change is neither the state before it, the state after it, nor a load with no rows: ${JSON.stringify(torn)}`,
+              law,
+            )
+          : undefined
+      },
+      mirror: (seen, owed) => {
+        const rows = seen.rows
+        if (`threw` in rows)
+          return violation(
+            owed.checkpoint,
+            `reading the rows threw: ${rows.threw}`,
+            law,
+          )
+        const own = seen.mirror
+        if (own === undefined || own === `no Collection`)
+          return compareRows(
+            owed.checkpoint,
+            law,
+            rows,
+            {
+              data: `undefined`,
+              state: `undefined`,
+              collection: owed.collection,
+            },
+            `before a flush, a binding with no Collection shows rows or a Collection`,
+          )
+        const throws = throwSurface && isFailed(own.status) && !owed.readyBefore
+        const data: DataSeen | `throws` = throws
+          ? `throws`
+          : !owed.findOne
+            ? own.rows
+            : own.rows.length === 0
+              ? `undefined`
+              : own.rows.length === 1
+                ? { one: own.rows[0]! }
+                : own.rows
+        return compareRows(
+          owed.checkpoint,
+          law,
+          rows,
+          { data, state: own.entries, collection: owed.collection },
+          `before a flush, the binding's rows are not its Collection's rows`,
+        )
+      },
+    })
+  }
+}
+
+// Health compares each settled read's tree with the owed problem, and each
 // report's outcome.
 function problemSeenOf(problem: Problem | null): ProblemSeen {
   if (!problem) return null
@@ -1289,65 +1680,71 @@ function problemSeenOf(problem: Problem | null): ProblemSeen {
     })),
   }
 }
-function checkHealth(
-  _plan: StatusPlan,
-  trace: ReadonlyArray<Observation>,
-  expected: StatusExpected,
-): Verdict {
-  const law = `health`
-  return walk(law, trace, expected, (seen, owed) => {
-    if (owed.throws !== undefined) {
-      const wrong = differs(
-        owed.checkpoint,
-        law,
-        seen.report,
-        { threw: owed.throws },
-        owed.throws
-          ? `a report the sync contract forbids returned`
-          : `a report the sync contract allows threw`,
-      )
-      if (wrong) return wrong
-    }
-    if (owed.health === undefined) return undefined
-    if (owed.health === `undefined`)
-      return differs(
-        owed.checkpoint,
-        law,
-        seen.health,
-        `undefined`,
-        `a disabled binding has a health tree`,
-      )
-    const health = seen.health
-    if (health === undefined || health === `undefined`)
-      return violation(owed.checkpoint, `the binding has no health tree`, law)
-    const node = owed.health.node
-    return differs(
-      owed.checkpoint,
-      law,
-      {
-        ...(owed.health.rootError === `null` && {
-          rootError: health.rootError,
-        }),
-        hasErrors: health.hasErrors,
-        node: health.node,
-        ...(owed.health.same !== null && { same: health.same }),
+function checkHealth(driver: LiveQueryDriver) {
+  return (
+    _plan: StatusPlan,
+    trace: ReadonlyArray<Observation>,
+    expected: StatusExpected,
+  ): Verdict => {
+    const law = `health`
+    return walk(law, trace, expected, driver.synchronousReads, {
+      report: (seen, owed) =>
+        differs(
+          owed.checkpoint,
+          law,
+          seen,
+          { threw: owed.throws },
+          owed.throws
+            ? `a report the sync contract forbids returned`
+            : `a report the sync contract allows threw`,
+        ),
+      read: (seen, owed) => {
+        if (owed.health === undefined) return undefined
+        if (owed.health === `undefined`)
+          return differs(
+            owed.checkpoint,
+            law,
+            seen.health,
+            `undefined`,
+            `a disabled binding has a health tree`,
+          )
+        const health = seen.health
+        if (health === undefined || health === `undefined`)
+          return violation(
+            owed.checkpoint,
+            `the binding has no health tree`,
+            law,
+          )
+        const node = owed.health.node
+        return differs(
+          owed.checkpoint,
+          law,
+          {
+            ...(owed.health.rootError === `null` && {
+              rootError: health.rootError,
+            }),
+            hasErrors: health.hasErrors,
+            node: health.node,
+            ...(owed.health.same !== null && { same: health.same }),
+          },
+          {
+            ...(owed.health.rootError === `null` && { rootError: null }),
+            hasErrors: owed.health.hasErrors,
+            node: {
+              kind: `source`,
+              status: node.status,
+              failureReason: problemSeenOf(node.failureReason),
+              error: problemSeenOf(node.error),
+            },
+            ...(owed.health.same !== null && { same: owed.health.same }),
+          },
+          owed.health.same === null
+            ? `the source's node does not show the reported problem`
+            : `the health tree differs from the reported problem, or its identity does not follow its content`,
+        )
       },
-      {
-        ...(owed.health.rootError === `null` && { rootError: null }),
-        hasErrors: owed.health.hasErrors,
-        node: {
-          kind: `source`,
-          status: node.status,
-          failureReason: problemSeenOf(node.failureReason),
-          error: problemSeenOf(node.error),
-        },
-        ...(owed.health.same !== null && { same: owed.health.same }),
-      },
-      owed.health.same === null
-        ? `the source's node does not show the reported problem`
-        : `the health tree differs from the reported problem, or its identity does not follow its content`,
-    )
-  })
+    })
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1356,17 +1753,37 @@ function checkHealth(
 //
 // Each constructed history enters its states with a fixed source, input and
 // first steps, then keeps the generated steps after them, so the campaign
-// still varies what follows.
+// still varies what follows. A history that ends in a cleanup keeps it last,
+// after the generated steps, because nothing follows a cleanup.
 
-const splice = (
-  generated: StatusHistory,
-  head: StatusHistory,
-): StatusHistory => ({
-  source: head.source,
-  input: head.input,
-  steps: [...head.steps, ...generated.steps].slice(0, MAX_STEPS),
+type Head = Omit<StatusHistory, `beforeFlush`> & {
+  beforeFlush?: number
+  /** A step that stays last, after the generated steps. */
+  last?: Step
+}
+const splice = (generated: StatusHistory, head: Head): StatusHistory => {
+  const room = MAX_STEPS - (head.last ? 1 : 0)
+  const steps = [...head.steps, ...generated.steps].slice(0, room)
+  return {
+    source: head.source,
+    input: head.input,
+    beforeFlush: head.beforeFlush ?? 0,
+    steps: head.last ? [...steps, head.last] : steps,
+  }
+}
+const query: Input = { form: `callback`, findOne: false, pooled: false }
+const configInput: Input = { form: `config`, findOne: false, pooled: false }
+const reactive = (
+  enabled: boolean,
+  options: Partial<Extract<Input, { form: `reactive` }>> = {},
+): Input => ({
+  form: `reactive`,
+  enabled,
+  findOne: false,
+  pooled: false,
+  disabledAs: `null`,
+  ...options,
 })
-const query: Input = { form: `callback`, findOne: false }
 const ROWS_BEFORE_READINESS = `rows arrive before readiness`
 const READY_EMPTY = `ready with no selected rows`
 const ON_DEMAND = `an on-demand query settles before its source`
@@ -1378,10 +1795,16 @@ const REPORT_BEFORE_READY = `a report before readiness, then a crash after it`
 const STARTUP_FAILS = `a supplied source fails at startup`
 const STARTUP_CRASHES = `a query's source crashes at startup`
 const TOGGLES = `a reactive input enabled and disabled`
+const REACTIVE_FIND_ONE = `a reactive findOne input disabled as undefined`
 const EXPLICIT_DISABLED = `an explicitly disabled input`
 const LATE_AFTER_CRASH = `a reactive input enabled again after its source crashed`
 const LATE_AFTER_FAILURE = `a reactive input enabled again after a failed first load`
-const builtHistory = (built: Built, startSync: boolean): StatusHistory => ({
+const POOLED_AFTER_CRASH = `a pooled reactive input enabled again after its source crashed`
+const POOLED_AFTER_FAILURE = `a pooled reactive input enabled again after a failed first load`
+const SUPPLIED_BEFORE_FLUSH = `a supplied source changes before the mount flush`
+const QUERY_BEFORE_FLUSH = `a query's source changes before the mount flush`
+const STARTED_BUILT = `a live query built with startSync, marked ready again`
+const builtHistory = (built: Built, startSync: boolean): Head => ({
   source: { syncMode: `eager`, start: `ready`, rows: [`a`, `b`] },
   input: { form: `supplied live query`, built, startSync },
   steps: [
@@ -1389,8 +1812,8 @@ const builtHistory = (built: Built, startSync: boolean): StatusHistory => ({
     { kind: `reportHealthy`, error: null },
     { kind: `fail` },
     { kind: `insert`, team: `a` },
-    { kind: `cleanup` },
   ],
+  last: { kind: `cleanup` },
 })
 const BUILT = {
   createLiveQueryCollection: `a live query created without starting, then cleaned up`,
@@ -1416,7 +1839,7 @@ const constructed = [
     build: (generated: StatusHistory): StatusHistory =>
       splice(generated, {
         source: { syncMode: `eager`, start: `loading`, rows: [`b`] },
-        input: { form: `config`, findOne: false },
+        input: configInput,
         steps: [{ kind: `markReady` }],
       }),
   },
@@ -1430,11 +1853,12 @@ const constructed = [
     build: (generated: StatusHistory): StatusHistory =>
       splice(generated, {
         source: { syncMode: `on-demand`, start: `loading`, rows: [] },
-        input: { form: `callback`, findOne: true },
+        input: { form: `callback`, findOne: true, pooled: false },
         steps: [
           { kind: `insert`, team: `a` },
           { kind: `settle` },
-          { kind: `update`, at: 0, team: `a` },
+          // The row leaves the selection, so the findOne result changes.
+          { kind: `update`, at: 0, team: `b` },
           { kind: `fail` },
         ],
       }),
@@ -1446,14 +1870,16 @@ const constructed = [
       `rows held at a failure`,
       `crash before readiness`,
       `report before readiness throws`,
+      `markReady that does nothing`,
     ],
     build: (generated: StatusHistory): StatusHistory =>
       splice(generated, {
         source: { syncMode: `eager`, start: `loading`, rows: [`a`, `b`] },
-        input: { form: `config`, findOne: false },
+        input: configInput,
         steps: [
           { kind: `fail` },
           { kind: `reportError`, error: 0 },
+          { kind: `markReady` },
           { kind: `crash` },
         ],
       }),
@@ -1469,11 +1895,8 @@ const constructed = [
       splice(generated, {
         source: { syncMode: `eager`, start: `loading`, rows: [`a`] },
         input: { form: `supplied source` },
-        steps: [
-          { kind: `insert`, team: `b` },
-          { kind: `fail` },
-          { kind: `cleanup` },
-        ],
+        steps: [{ kind: `insert`, team: `b` }, { kind: `fail` }],
+        last: { kind: `cleanup` },
       }),
   },
   {
@@ -1567,11 +1990,25 @@ const constructed = [
     build: (generated: StatusHistory): StatusHistory =>
       splice(generated, {
         source: { syncMode: `eager`, start: `ready`, rows: [`a`, `b`] },
-        input: { form: `reactive`, enabled: false },
+        input: reactive(false),
         steps: [
           { kind: `toggle` },
           { kind: `insert`, team: `a` },
           { kind: `toggle` },
+          { kind: `toggle` },
+        ],
+      }),
+  },
+  {
+    name: REACTIVE_FIND_ONE,
+    enters: [`reactive findOne`, `disabled input returns undefined`],
+    build: (generated: StatusHistory): StatusHistory =>
+      splice(generated, {
+        source: { syncMode: `eager`, start: `ready`, rows: [`b`, `a`] },
+        input: reactive(true, { findOne: true, disabledAs: `undefined` }),
+        steps: [
+          { kind: `toggle` },
+          { kind: `insert`, team: `a` },
           { kind: `toggle` },
         ],
       }),
@@ -1585,7 +2022,7 @@ const constructed = [
     build: (generated: StatusHistory): StatusHistory =>
       splice(generated, {
         source: { syncMode: `eager`, start: `ready`, rows: [`a`, `b`] },
-        input: { form: `reactive`, enabled: true },
+        input: reactive(true),
         steps: [{ kind: `toggle` }, { kind: `crash` }, { kind: `toggle` }],
       }),
   },
@@ -1595,8 +2032,61 @@ const constructed = [
     build: (generated: StatusHistory): StatusHistory =>
       splice(generated, {
         source: { syncMode: `eager`, start: `loading`, rows: [`a`] },
-        input: { form: `reactive`, enabled: true },
+        input: reactive(true),
         steps: [{ kind: `toggle` }, { kind: `fail` }, { kind: `toggle` }],
+      }),
+  },
+  {
+    name: POOLED_AFTER_CRASH,
+    enters: [
+      `pooled query`,
+      `pooled live query created after its source failed`,
+    ],
+    build: (generated: StatusHistory): StatusHistory =>
+      splice(generated, {
+        source: { syncMode: `eager`, start: `ready`, rows: [`a`, `b`] },
+        input: reactive(true, { pooled: true }),
+        steps: [{ kind: `toggle` }, { kind: `crash` }, { kind: `toggle` }],
+      }),
+  },
+  {
+    name: POOLED_AFTER_FAILURE,
+    enters: [
+      `pooled query`,
+      `pooled live query created after its source failed`,
+      `disabled input returns undefined`,
+    ],
+    build: (generated: StatusHistory): StatusHistory =>
+      splice(generated, {
+        source: { syncMode: `eager`, start: `loading`, rows: [`a`] },
+        input: reactive(true, { pooled: true, disabledAs: `undefined` }),
+        steps: [{ kind: `toggle` }, { kind: `fail` }, { kind: `toggle` }],
+      }),
+  },
+  {
+    name: SUPPLIED_BEFORE_FLUSH,
+    enters: [`reads before the first flush after a source change`],
+    build: (generated: StatusHistory): StatusHistory =>
+      splice(generated, {
+        source: { syncMode: `eager`, start: `loading`, rows: [`a`] },
+        input: { form: `supplied source` },
+        beforeFlush: 2,
+        steps: [{ kind: `markReady` }, { kind: `insert`, team: `a` }],
+      }),
+  },
+  {
+    name: QUERY_BEFORE_FLUSH,
+    enters: [`reads before the first flush after a source change`],
+    build: (generated: StatusHistory): StatusHistory =>
+      splice(generated, {
+        source: { syncMode: `eager`, start: `loading`, rows: [`a`] },
+        input: query,
+        beforeFlush: 3,
+        steps: [
+          { kind: `insert`, team: `a` },
+          { kind: `markReady` },
+          { kind: `update`, at: 0, team: `b` },
+        ],
       }),
   },
   {
@@ -1607,6 +2097,31 @@ const constructed = [
         source: { syncMode: `eager`, start: `ready`, rows: [`a`] },
         input: { form: `disabled` },
         steps: [],
+      }),
+  },
+  {
+    name: STARTED_BUILT,
+    enters: [
+      `live query built with startSync`,
+      `live query built by liveQueryCollectionOptions`,
+      `markReady that does nothing`,
+      `rows after a failure`,
+    ],
+    build: (generated: StatusHistory): StatusHistory =>
+      splice(generated, {
+        source: { syncMode: `eager`, start: `ready`, rows: [`a`, `b`] },
+        input: {
+          form: `supplied live query`,
+          built: `liveQueryCollectionOptions`,
+          startSync: true,
+        },
+        steps: [
+          { kind: `markReady` },
+          { kind: `fail` },
+          { kind: `markReady` },
+          { kind: `insert`, team: `a` },
+        ],
+        last: { kind: `cleanup` },
       }),
   },
   {
@@ -1675,6 +2190,17 @@ const firstWhere =
     )
     return target ? atRead(target.checkpoint, edit)(trace) : undefined
   }
+const isCleanedUpRead = (seen: Read) => seen.status === `cleaned-up`
+const withRows = (rows: RowsSeen) => (seen: Read) => ({ ...seen, rows })
+const ROW_A = `{"id":"r00","team":"a"}`
+const healthNodeOf = (seen: Read) => {
+  const health = seen.health as Exclude<HealthSeen, `undefined`>
+  const node = health.node as Exclude<
+    Exclude<HealthSeen, `undefined`>[`node`],
+    `missing`
+  >
+  return { health, node }
+}
 
 const calibrationsFor: Record<
   StatusLaw,
@@ -1718,7 +2244,10 @@ const calibrationsFor: Record<
       name: `a cleaned-up Collection keeps its last status`,
       law: `lifecycle`,
       history: { constructed: SUPPLIED_FAILS },
-      corrupt: atRead(`step 2`, (seen) => ({ ...seen, status: `error` })),
+      corrupt: firstWhere(isCleanedUpRead, (seen) => ({
+        ...seen,
+        status: `error`,
+      })),
     },
   ],
   flags: [
@@ -1744,7 +2273,7 @@ const calibrationsFor: Record<
       name: `a cleaned-up Collection is not isCleanedUp`,
       law: `flags`,
       history: { constructed: SUPPLIED_FAILS },
-      corrupt: atRead(`step 2`, (seen) => ({
+      corrupt: firstWhere(isCleanedUpRead, (seen) => ({
         ...seen,
         flags: { ...seen.flags, isCleanedUp: false },
       })),
@@ -1764,10 +2293,10 @@ const calibrationsFor: Record<
       name: `rows are hidden until ready`,
       law: `rows`,
       history: { constructed: ROWS_BEFORE_READINESS },
-      corrupt: atRead(`step 0`, (seen) => ({
-        ...seen,
-        rows: { data: [], state: [], collection: `a Collection` },
-      })),
+      corrupt: atRead(
+        `step 0`,
+        withRows({ data: [], state: [], collection: `a Collection` }),
+      ),
     },
     {
       name: `a failed first load drops its rows`,
@@ -1775,26 +2304,54 @@ const calibrationsFor: Record<
       history: { constructed: FAILED_HOLDING_ROWS },
       corrupt: atRead(`step 0`, (seen) => ({
         ...seen,
-        rows: { data: [], state: [], collection: `a Collection` },
+        rows: {
+          data: threwData((seen.rows as { data: DataSeen }).data)
+            ? { threw: `failed` }
+            : [],
+          state: [],
+          collection: `a Collection`,
+        },
       })),
     },
     {
       name: `a disabled query shows empty rows`,
       law: `rows`,
       history: { constructed: EXPLICIT_DISABLED },
-      corrupt: atRead(`mount`, (seen) => ({
-        ...seen,
-        rows: { data: [], state: [], collection: `undefined` },
-      })),
+      corrupt: atRead(
+        `mount`,
+        withRows({ data: [], state: [], collection: `undefined` }),
+      ),
     },
     {
       name: `a disabled query exposes a null collection`,
       law: `rows`,
       history: { constructed: EXPLICIT_DISABLED },
+      corrupt: atRead(
+        `mount`,
+        withRows({ data: `undefined`, state: `undefined`, collection: `null` }),
+      ),
+    },
+    {
+      name: `a supplied binding shows another Collection`,
+      law: `rows`,
+      history: { constructed: SUPPLIED_FAILS },
       corrupt: atRead(`mount`, (seen) => ({
         ...seen,
-        rows: { data: `undefined`, state: `undefined`, collection: `null` },
+        rows: { ...seen.rows, collection: `a Collection` },
       })),
+    },
+    {
+      name: `a cleaned-up supplied Collection keeps its rows`,
+      law: `rows`,
+      history: { constructed: SUPPLIED_FAILS },
+      corrupt: firstWhere(
+        isCleanedUpRead,
+        withRows({
+          data: [ROW_A],
+          state: [`r00=${ROW_A}`],
+          collection: `the supplied Collection`,
+        }),
+      ),
     },
     {
       name: `state keeps a row data dropped`,
@@ -1819,26 +2376,38 @@ const calibrationsFor: Record<
       name: `findOne shows a row its query does not select`,
       law: `rows`,
       history: { constructed: ON_DEMAND },
-      corrupt: atRead(`step 1`, (seen) => ({
-        ...seen,
-        rows: {
+      corrupt: atRead(
+        `step 1`,
+        withRows({
           data: { one: `{"id":"r99","team":"b"}` },
           state: [],
           collection: `a Collection`,
-        },
-      })),
+        }),
+      ),
     },
     {
       name: `an enabled read shows the disabled query's rows`,
       law: `rows`,
       history: { constructed: TOGGLES },
-      corrupt: atRead(`step 0 read`, (seen) => ({
-        ...seen,
-        rows: {
+      corrupt: atRead(
+        `step 0 read`,
+        withRows({
           data: `undefined`,
           state: `undefined`,
           collection: `undefined`,
-        },
+        }),
+      ),
+    },
+    {
+      name: `a published turn shows ready with no rows`,
+      law: `rows`,
+      history: { constructed: TOGGLES },
+      corrupt: atRead(`step 0`, (seen) => ({
+        ...seen,
+        turns: [
+          ...(seen.turns ?? []),
+          { status: `ready`, data: [], state: [] },
+        ],
       })),
     },
     {
@@ -1848,9 +2417,11 @@ const calibrationsFor: Record<
       corrupt: atRead(`step 2`, (seen) => ({
         ...seen,
         rows: {
-          data: [`{"id":"r00","team":"a"}`],
-          state: [`r00={"id":"r00","team":"a"}`],
-          collection: `a Collection`,
+          ...seen.rows,
+          data: threwData((seen.rows as { data: DataSeen }).data)
+            ? (seen.rows as { data: DataSeen }).data
+            : [ROW_A],
+          state: [`r00=${ROW_A}`],
         },
       })),
     },
@@ -1861,11 +2432,7 @@ const calibrationsFor: Record<
       law: `health`,
       history: { constructed: REPORTS },
       corrupt: atRead(`step 0`, (seen) => {
-        const health = seen.health as Exclude<HealthSeen, `undefined`>
-        const node = health.node as Exclude<
-          Exclude<HealthSeen, `undefined`>[`node`],
-          `missing`
-        >
+        const { health, node } = healthNodeOf(seen)
         return {
           ...seen,
           health: {
@@ -1883,11 +2450,7 @@ const calibrationsFor: Record<
       law: `health`,
       history: { constructed: REPORTS },
       corrupt: atRead(`step 1`, (seen) => {
-        const health = seen.health as Exclude<HealthSeen, `undefined`>
-        const node = health.node as Exclude<
-          Exclude<HealthSeen, `undefined`>[`node`],
-          `missing`
-        >
+        const { health, node } = healthNodeOf(seen)
         const reason = node.failureReason!
         return {
           ...seen,
@@ -1923,13 +2486,25 @@ const calibrationsFor: Record<
       })),
     },
     {
+      name: `the root shows its source's error once the query is ready`,
+      law: `health`,
+      history: { constructed: REPORTS },
+      corrupt: atRead(`step 7`, (seen) => ({
+        ...seen,
+        health: { ...(seen.health as object), rootError: MESSAGES.fail },
+      })),
+    },
+    {
       name: `a report after fail returns`,
       law: `health`,
       history: { constructed: REPORTS },
-      corrupt: atRead(`step 9`, (seen) => ({
-        ...seen,
-        report: { threw: false },
-      })),
+      corrupt: corruptAt(`step 9 report`, () => ({ threw: false })),
+    },
+    {
+      name: `a report before readiness returns`,
+      law: `health`,
+      history: { constructed: REPORT_BEFORE_READY },
+      corrupt: corruptAt(`step 0 report`, () => ({ threw: false })),
     },
     {
       name: `a disabled query has a health tree`,
@@ -1951,34 +2526,69 @@ const calibrationsFor: Record<
   ],
 }
 
-// The error surface's calibration depends on the driver: a throw-surface
-// read that returns rows at a failure, or a flag-surface read that throws.
-function surfaceCalibration(
+// A read before a flush exists only for a driver whose fields read
+// synchronously: a hook that shows a status or rows its Collection does not
+// hold, as a cached snapshot does.
+const mirrorCalibrations: Partial<
+  Record<StatusLaw, Array<Calibration<StatusHistory, StatusPlan>>>
+> = {
+  lifecycle: [
+    {
+      name: `a read before the flush shows a status its Collection does not`,
+      law: `lifecycle`,
+      history: { constructed: ROWS_BEFORE_READINESS },
+      corrupt: atRead(`step 0 now`, (seen) => ({
+        ...seen,
+        status: seen.status === `ready` ? `loading` : `ready`,
+      })),
+    },
+  ],
+  rows: [
+    {
+      name: `a read before the flush misses its Collection's rows`,
+      law: `rows`,
+      history: { constructed: ROWS_BEFORE_READINESS },
+      corrupt: atRead(`step 0 now`, (seen) => ({
+        ...seen,
+        rows: { ...seen.rows, data: [], state: [] },
+      })),
+    },
+  ],
+}
+
+// The error surface's calibrations depend on the driver: a throw-surface read
+// that returns rows at a failure before readiness, or throws after it; a
+// flag-surface read that throws.
+function surfaceCalibrations(
   errorSurface: LiveQueryDriver[`errorSurface`],
-): Calibration<StatusHistory, StatusPlan> {
+): Array<Calibration<StatusHistory, StatusPlan>> {
+  const withData = (data: DataSeen) => (seen: Read) => ({
+    ...seen,
+    rows: { ...seen.rows, data },
+  })
   return errorSurface === `throw`
-    ? {
-        name: `a failed result returns its rows to the error boundary`,
-        law: `rows`,
-        history: { constructed: FAILED_HOLDING_ROWS },
-        corrupt: atRead(`step 0`, (seen) => ({
-          ...seen,
-          rows: {
-            data: [`{"id":"r00","team":"a"}`],
-            state: [`r00={"id":"r00","team":"a"}`],
-            collection: `a Collection`,
-          },
-        })),
-      }
-    : {
-        name: `reading a failed result throws`,
-        law: `rows`,
-        history: { constructed: FAILED_HOLDING_ROWS },
-        corrupt: atRead(`step 0`, (seen) => ({
-          ...seen,
-          rows: { threw: `failed` },
-        })),
-      }
+    ? [
+        {
+          name: `a failed result that was never ready returns its rows`,
+          law: `rows`,
+          history: { constructed: FAILED_HOLDING_ROWS },
+          corrupt: atRead(`step 0`, withData([ROW_A])),
+        },
+        {
+          name: `a crash after readiness throws from data`,
+          law: `rows`,
+          history: { constructed: REPORT_BEFORE_READY },
+          corrupt: atRead(`step 2`, withData({ threw: `crashed` })),
+        },
+      ]
+    : [
+        {
+          name: `reading a failed result throws`,
+          law: `rows`,
+          history: { constructed: FAILED_HOLDING_ROWS },
+          corrupt: atRead(`step 0`, withData({ threw: `failed` })),
+        },
+      ]
 }
 
 // ---------------------------------------------------------------------------
@@ -1986,13 +2596,13 @@ function surfaceCalibration(
 // ---------------------------------------------------------------------------
 
 type StatusLaw = `lifecycle` | `flags` | `rows` | `health`
-const AUTHORITY = `docs/guides/error-handling.md (Status table; "Two rules make status predictable"; the health tree; the sync adapter calls); packages/db/src/query/live/ARCHITECTURE.md laws 10, 16 and 17; error-surface RULES R6; docs/guides/live-queries.md (disabled list, startSync); decisions by Kyle Mathews (GitHub KyleAMathews): isEnabled is a field of every adapter (2026-12-10); every read shows the true status; a disabled query's data, state and collection are undefined in every adapter; a source's delivered rows stay at error and crashed for the bindings that held them; and a live query created after its source failed shows its status with no rows, since nothing reloads the source (2026-12-14).`
+const AUTHORITY = `docs/guides/error-handling.md (Status table; "Two rules make status predictable"; the health tree; the sync adapter calls, including "markReady after the run is ready, or after its fail, does nothing"); packages/db/src/query/live/ARCHITECTURE.md laws 10, 16 and 17; error-surface RULES R6; docs/guides/live-queries.md (disabled list, startSync, pooling: "Results are the same with or without pooling."); the removed sync-errors-after-readiness scenario of packages/db/tests/conformance/suite.ts. Decisions by Kyle Mathews (GitHub KyleAMathews): isEnabled is a field of every adapter (2026-12-10); every read shows the true status, not only the settled read; a disabled query's data, state and collection are undefined in every adapter; a source's delivered rows stay at error and crashed for the bindings that held them; a live query created after its source failed, pooled or not, shows its status with no rows, since nothing reloads the source (2026-12-14); a driver whose errorSurface is throw throws from data for its error boundary only while the binding was never ready, that is at error or crashed before its live query or supplied Collection was ever ready, and after it was ready a failure keeps the rows readable (decision 11, 2026-12-15); rows a sync adapter writes after its own fail() after readiness still apply (decision 12, 2026-12-15).`
 const laws: Record<
   StatusLaw,
   {
     statement: string
     check: (
-      errorSurface: LiveQueryDriver[`errorSurface`],
+      driver: LiveQueryDriver,
     ) => (
       plan: StatusPlan,
       trace: ReadonlyArray<Observation>,
@@ -2001,23 +2611,23 @@ const laws: Record<
   }
 > = {
   lifecycle: {
-    statement: `At every read of a binding, status is disabled for a disabled input; for a supplied source Collection, that Collection's status; and for a live query, crashed once its source crashed, else ready once its eager source was ready or its on-demand request settled, else error when its source failed its first load, else loading; a cleaned-up supplied Collection reads cleaned-up, and a supplied live query that was not started may read idle before the binding settles. A source that crashes at startup throws from startup.`,
-    check: () => checkLifecycle,
+    statement: `At every read of a binding, status is disabled for a disabled input; for a supplied source Collection, that Collection's status; and for a live query, pooled or not, crashed once its source crashed, else ready once its eager source was ready or its on-demand request settled, else error when its source failed its first load, else loading; a cleaned-up supplied Collection reads cleaned-up, and a supplied live query not started at creation may read idle before the binding settles. At a read right after a synchronous step, before any flush, a binding whose fields read synchronously shows its Collection's status then, or disabled when it has no Collection. A source that crashes at startup throws from startup.`,
+    check: checkLifecycle,
   },
   flags: {
     statement: `At every read of a binding, isLoading, isReady, isIdle, isLoadingError, isCrashed and isCleanedUp are each true exactly when status is their row of the Status table, isReady is also true while disabled, isSyncError is true exactly when status is ready and the health tree has errors, and isEnabled is true for every status but disabled.`,
-    check: () => checkFlags,
+    check: checkFlags,
   },
   rows: {
-    statement: `At every read of a binding, data and state hold the rows its source delivered that its query selects, keyed by row, while loading, once ready, and after a failure or a crash; a findOne binding holds one of them; a live query created after its source failed and a cleaned-up supplied Collection hold none; and a disabled binding's data, state and collection are undefined.`,
-    check: (errorSurface) => checkRows(errorSurface),
+    statement: `At every read of a binding, data and state hold the rows its source delivered that its query selects, keyed by row, while loading, once ready, and after a failure or a crash, including a write the sync adapter makes after its fail(); a findOne binding holds one of them; a live query created after its source failed, pooled or not, and a cleaned-up supplied Collection hold none; a disabled binding's data, state and collection are undefined; collection is the supplied Collection for a supplied input and a Collection otherwise. At a read right after a synchronous step, before any flush, a binding whose fields read synchronously holds its Collection's rows then. Every value a reactive binding publishes during an input change is its state before the change, its state after it, or a load with no rows. A driver whose errorSurface is throw throws from data exactly at error or crashed while the binding's live query or supplied Collection was never ready; every other data read returns.`,
+    check: checkRows,
   },
   health: {
-    statement: `At every settled read of an enabled binding, the source's node shows the problem its sync adapter reported, with each reported value: reportError adds its failure unless listed, oldest first; reportHealthy() clears them and reportHealthy(error) removes that failure; fail() and a crash are the node's error; once the query is ready its root error stays null; a disabled binding has no health tree; the tree is the same object until its content changes; and a report before the first ready or after fail() throws.`,
-    check: () => checkHealth,
+    statement: `At every settled read of an enabled binding, the source's node shows the problem its sync adapter reported, with each reported value: reportError adds its failure unless listed, oldest first; reportHealthy() clears them and reportHealthy(error) removes that failure; fail() and a crash are the node's error; once the query is ready its root error stays null; a disabled binding has no health tree; the tree is the same object until its content changes; and a report before the first ready or after fail() throws, and one after a crash returns.`,
+    check: checkHealth,
   },
 }
-const LIMITS = `One source of up to four rows on two teams and one binding that selects team a; an on-demand source starts loading, is marked ready only after its request settles, and binds a non-reactive live query. Health is judged at settled reads, not after a cleanup, and the root error only once the query is ready. A driver whose errorSurface is throw throws when data is read at error or crashed, and only then. Suspense, pooling and DbClient preloads stay with their owners; when a replaced Collection retires belongs to the binding retention oracle.`
+const LIMITS = `One source of up to four rows on two teams and one binding that selects team a. An on-demand source starts loading and binds a non-reactive unpooled live query, and markReady is not generated while its request is pending, because law 10 does not say whether a source's readiness covers pending demand. A pool serves only an eager list query; a pooled binding's public Collection is judged only as an object, and it has no read before a flush, because reading any field of it materializes a live-query Collection. Reads before a flush are judged only for drivers whose fields read synchronously, and against the binding's Collection, not the model; a published turn is judged only for a reactive input's toggle. The value a throw-surface read throws is not judged, only that it throws. Health is judged at settled reads, not after a cleanup, and the root error only once the query is ready. Nothing follows a cleanup; no reload() recovery is generated, and the crash step is a reload into a run that throws; a write after fail() before readiness is not generated. Suspense and DbClient preloads stay with their owners; when a replaced Collection retires belongs to the binding retention oracle.`
 
 export function registerStatusOracle(
   driver: LiveQueryDriver,
@@ -2038,10 +2648,11 @@ export function registerStatusOracle(
       model: statusModel,
       reached: (_plan, _trace, expected) => [...expected.reached],
       driver: statusDriver(driver),
-      check: laws[law].check(driver.errorSurface),
+      check: laws[law].check(driver),
       calibrations: [
         ...calibrationsFor[law],
-        ...(law === `rows` ? [surfaceCalibration(driver.errorSurface)] : []),
+        ...(driver.synchronousReads ? (mirrorCalibrations[law] ?? []) : []),
+        ...(law === `rows` ? surfaceCalibrations(driver.errorSurface) : []),
       ],
       timeout: oracleRuns(120_000),
     })
