@@ -12864,3 +12864,16 @@ This component witness does not judge compiled/Effect forwarding, failed or
 asynchronous acquisitions, replay, source startup cost, or provider delivery.
 The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
 records the targeted result and the remaining open anchors.
+
+
+The temporal owner's `includes-temporal.static-initial-demand` receives the
+architecture's static-filter child-demand rule through Collection preload and
+Effect startup. It holds an empty parent source's initial acquisition while
+comparing all child requests with a pure projection of the literal equality
+key and outer extent. Ordered zero-limit controls seed no child demand.
+Four constructions force both receivers and both extents, with five bases
+per campaign. Missing/extra acquisition calibrations share the comparison.
+The component witness covers numeric keys 1–4 and one inline relation, not
+findOne, nonzero windows, replay, asynchronous child replies or provider
+delivery. The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
+records the two initial-dispatch mutant rejections and remaining open anchors.

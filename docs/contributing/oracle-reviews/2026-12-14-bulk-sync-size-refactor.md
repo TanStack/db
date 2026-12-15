@@ -307,3 +307,41 @@ asynchronous or replayed demand, source startup cost, or real-provider behavior.
 Those paths retain their existing owners and limits. The targeted result
 closes five reported anchors only; it is not a full-function mutation result.
 Seven refactor anchors and fourteen `ascComparator` anchors remain open.
+
+
+## Static child demand through Collection and Effect startup
+
+The temporal owner's `includes-temporal.static-initial-demand` now receives
+the architecture's static-filter demand rule through both public consumers.
+An unwindowed literal parent filter seeds the named child's acquisition
+before that parent arrives. An ordered zero limit seeds none. The pure model
+derives the requested child-key set from the authored equality key and outer
+extent; it does not call the compiler's static-key extractor.
+
+The driver holds the parent's initial load without delivering rows. It records
+every child adapter request, the empty parent Collection, the held-load
+premise and startup errors before releasing anything. Two Promise turns allow
+startup to run without delivering a parent. Cleanup retains the copied cut
+and separate diagnostics. The grammar varies numeric keys 1–4, both consumers
+and the zero-limit control. Four constructions guarantee each receiving cell,
+with five bases per fixed/random campaign and 100 additional generated histories.
+Missing and extra child acquisitions calibrate the same comparison.
+
+The complete temporal owner passes **1,002/1,002**, and core TypeScript checking
+passes. Targeted Linux run `a03a7fb377ba`, seed `20261215`, passes both
+19-check baselines with zero nondeterminism. It rejects both selected
+`lazyCallbacks.setDemand(plan, plan.initialKeys)` deletion mutants under
+`static child demand`, through Collection and Effect startup respectively.
+An earlier command selected only the Effect source because the CLI takes one
+comma-separated source list; that one-mutant result is separate evidence.
+No production behavior changes, and no product-defect RED is claimed for
+this oracle extension. The two mutants supply sensitivity RED.
+
+Four missing-state controls each suppress only one receiving cell's reach
+observation. Every control rejects that cell's constructed history at count
+zero. Bound calibrations also refuse a selected history missing its required
+state. The native coverage comparisons remain unchanged. The witness covers
+one equality key and one inline child relation over controlled core adapters. It does not establish child row values, findOne's static-demand
+exception, nonzero windows, replay, asynchronous child fulfillment or actual
+provider delivery. Five refactor anchors and fourteen `ascComparator`
+anchors remain open. No full-function or readiness claim follows.

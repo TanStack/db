@@ -72,6 +72,8 @@ import type {
  *    a later demand or keep unrelated graph work private.
  * 6. Growth loads only uncovered keys. Churn replaces fragmented coverage only
  *    after the complete current union applies; failure preserves prior coverage.
+ *    A static parent filter seeds child demand before parent delivery when
+ *    no enclosing window suppresses that demand.
  * 7. Source Collection readiness gates initial-query readiness only for an
  *    eager source. An on-demand source, including one
  *    whose Collection readiness lags its settled subsets, gates it through
@@ -1463,6 +1465,241 @@ const readinessFixedHistories = [
 ]
 
 describe(`includes temporal oracle`, () => {
+  // A literal parent filter names the child's demand even before the parent
+  // arrives. The architecture's static-demand rule starts that acquisition
+  // for an unwindowed query. An ordered zero limit shows no parent and seeds
+  // no child demand. Both Collection preload and Effect startup receive this
+  // rule; neither fixture delivers a parent row before the comparison.
+  oracleProperty({
+    id: `includes-temporal.static-initial-demand`,
+    law: {
+      statement: `A statically filtered unwindowed parent starts its child demand before parent delivery, while an ordered zero limit starts no child demand, through Collection and Effect consumers.`,
+      authority: `ARCHITECTURE.md External boundaries / Physical planning and work, static-filter child demand, and normative initial-demand law 10.`,
+      limits: `One numeric equality key, one inline child relation, an empty parent source with a held initial acquisition, and a literal-true child acquisition. No findOne, nonzero window, asynchronous child fulfillment, replay, or real-provider delivery.`,
+    },
+    owns: [
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.subscribeToAllCollections`,
+      `src/query/effect.ts#EffectPipelineRunner.start`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        consumer: fc.constantFrom(`collection` as const, `effect` as const),
+        key: fc.integer({ min: 1, max: 4 }),
+        zero: fc.boolean(),
+      }),
+      runs: 100,
+      fixedSeeds: [20261215],
+      states: [
+        `collection static demand before parent delivery`,
+        `collection zero limit before parent delivery`,
+        `effect static demand before parent delivery`,
+        `effect zero limit before parent delivery`,
+      ],
+      constructed: [
+        {
+          name: `Collection static demand`,
+          enters: [`collection static demand before parent delivery`],
+          build: (base) => ({
+            ...base,
+            consumer: `collection` as const,
+            zero: false,
+          }),
+        },
+        {
+          name: `Collection zero limit`,
+          enters: [`collection zero limit before parent delivery`],
+          build: (base) => ({
+            ...base,
+            consumer: `collection` as const,
+            zero: true,
+          }),
+        },
+        {
+          name: `Effect static demand`,
+          enters: [`effect static demand before parent delivery`],
+          build: (base) => ({
+            ...base,
+            consumer: `effect` as const,
+            zero: false,
+          }),
+        },
+        {
+          name: `Effect zero limit`,
+          enters: [`effect zero limit before parent delivery`],
+          build: (base) => ({
+            ...base,
+            consumer: `effect` as const,
+            zero: true,
+          }),
+        },
+      ],
+    },
+    // The expected acquisition follows the literal key and outer extent,
+    // independently of static-key extraction or the compiler's demand plan.
+    model: ({ key, zero }) => ({
+      requests: zero ? [] : [[key]],
+      parentSize: 0,
+      heldParentPremise: true,
+      error: null,
+    }),
+    driver: async ({ consumer, key, zero }, observe) => {
+      const held = createDeferred<void>()
+      let parentRequests = 0
+      const requests: Array<Array<number>> = []
+      const parents = createCollection<{ id: number }>({
+        id: nextCollectionId(`static-parent`),
+        getKey: (row) => row.id,
+        gcTime: 0,
+        syncMode: `on-demand`,
+        autoIndex: `eager`,
+        defaultIndexType: BasicIndex,
+        sync: {
+          sync: ({ markReady }) => {
+            markReady()
+            return {
+              loadSubset: () => {
+                parentRequests++
+                return held.promise
+              },
+            }
+          },
+        },
+      })
+      const children = createCollection<{ id: number; parentId: number }>({
+        id: nextCollectionId(`static-child`),
+        getKey: (row) => row.id,
+        gcTime: 0,
+        syncMode: `on-demand`,
+        autoIndex: `eager`,
+        defaultIndexType: BasicIndex,
+        sync: {
+          sync: ({ markReady }) => {
+            markReady()
+            return {
+              loadSubset: (options) => {
+                requests.push(correlationKeys([options], `parentId`))
+                return true
+              },
+            }
+          },
+        },
+      })
+      const query = (q: InitialQueryBuilder) => {
+        const selected = q
+          .from({ parent: parents })
+          .where(({ parent }) => eq(parent.id, key))
+          .select(({ parent }) => ({
+            id: parent.id,
+            children: toArray(
+              q
+                .from({ child: children })
+                .where(({ child }) => eq(child.parentId, parent.id)),
+            ),
+          }))
+        return zero
+          ? selected.orderBy(({ parent }) => parent.id).limit(0)
+          : selected
+      }
+      const startLive = () => createLiveQueryCollection(query)
+      let live: ReturnType<typeof startLive> | undefined
+      let effect: Effect | undefined
+      let preload: Promise<unknown> | undefined
+      const result = await retainOracleCleanupObservation<{
+        requests: Array<Array<number>>
+        parentSize: number
+        heldParentPremise: boolean
+        error: string | null
+        cleanupErrors?: ReadonlyArray<string>
+      }>(async () => {
+        let error: string | null = null
+        try {
+          if (consumer === `collection`) {
+            live = startLive()
+            preload = live.preload().catch((failure: unknown) => {
+              error =
+                failure instanceof Error ? failure.message : String(failure)
+            })
+          } else effect = createEffect({ query, onBatch: () => {} })
+          await Promise.resolve()
+          await Promise.resolve()
+        } catch (failure) {
+          error = failure instanceof Error ? failure.message : String(failure)
+        }
+        const parentSize = parents.size
+        const heldParentPremise = zero || parentRequests > 0
+        if (error === null && parentSize === 0 && heldParentPremise)
+          observe(
+            `reach`,
+            `${consumer} ${zero ? `zero limit` : `static demand`} before parent delivery`,
+          )
+        return {
+          requests: requests.map((request) => [...request]),
+          parentSize,
+          heldParentPremise,
+          error,
+        }
+      }, [
+        () => live?.cleanup(),
+        () => effect?.dispose(),
+        () => {
+          held.resolve()
+          return preload
+        },
+        () => parents.cleanup(),
+        () => children.cleanup(),
+      ])
+      observe(`before parent delivery`, result)
+    },
+    check: (_plan, trace, expected) =>
+      differs(
+        `before parent delivery`,
+        `static child demand`,
+        trace.find(({ checkpoint }) => checkpoint === `before parent delivery`)
+          ?.value,
+        expected,
+      ) ?? pass,
+    calibrations: [
+      {
+        name: `a static child acquisition is omitted`,
+        history: { constructed: `Collection static demand` },
+        law: `static child demand`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `before parent delivery`
+              ? {
+                  ...entry,
+                  value: {
+                    requests: [],
+                    parentSize: 0,
+                    heldParentPremise: true,
+                    error: null,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `a zero limit starts child demand`,
+        history: { constructed: `Effect zero limit` },
+        law: `static child demand`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `before parent delivery`
+              ? {
+                  ...entry,
+                  value: {
+                    requests: [[1]],
+                    parentSize: 0,
+                    heldParentPremise: true,
+                    error: null,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
   describe(`unchanged covered demand`, () => {
     let comments: Collection<Comment>
     let requests: Array<Array<number>> = []
