@@ -13039,3 +13039,38 @@ keeps the original RED, subsequent candidates and final validation separate.
 The final changed-line check rejects all nine selected mutations, including
 the restored cache-retention defect and four native cache-work cases. It does
 not establish full source mutation closure.
+
+## Lazy parent updates and failed coverage (2026-12-15)
+
+The existing `source-health.lazy-demand` grammar generates non-join-key parent
+updates alongside its earlier actions, prefixes, complete ten-step tails and
+driver options. It retains 100 generated histories and adds a fixed campaign
+beside the random campaign. Its focused sibling,
+`source-health.same-reference-failed-retry`, now preserves the generated base
+instead of replacing it with four fixed steps.
+
+Architecture laws 9, 10 and 16 distinguish failed coverage, a newer pending
+retry, and a failed authoritative replay. Updating any held parent retries all
+held failed coverage. An already-pending retry supplies that coverage without
+another request. A failed replay keeps its authoritative publication gate.
+Request errors alone cannot decide which acquisition needs another attempt.
+
+Eight retry schedules run through ordinary, windowed and deferred-child-start
+Collection queries. Twenty-five base-preserving constructions enforce ten
+states, including multi-key and synchronous retries, a thrown acquisition,
+another parent's update, repeated updates and demand parked behind held source
+readiness. Each preparation uses the shared model, real compiled join driver
+and every existing per-step comparison, then the complete original base runs.
+All prior preparations remain. The maximal construction exercises all 24.
+
+The full source-health owner passes 647 checks; the selected mutation report
+rejects three authored mutations under the registered retry law. Two bound
+wrong-request calibrations reject omitted coverage and duplicate pending work.
+All 25 missing-preparation controls reject their required states. The
+[versioned record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#lazy-parent-update-grammar-and-retry-observations-2026-12-15)
+separates these results from the original instrument failures.
+
+This is controlled core evidence. The neighboring Effect's requests succeed;
+the witness does not give Effects a request-error retry contract. It supplies
+no provider or framework timing claim, whole-source mutation closure,
+comparative-array law, or resolution of the recorded framework anchors.

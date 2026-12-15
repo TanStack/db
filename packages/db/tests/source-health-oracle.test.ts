@@ -4398,6 +4398,10 @@ type Demand = {
   replayFailedLoads: Map<number, Set<number>>
   // Every load the query requested and did not abort, by serial.
   requested: Map<number, Set<number>>
+  // Replay-owned requests settle the authoritative replacement, not the
+  // original lazy acquisition. Keep that input fact after they settle so a
+  // later parent update cannot mistake a replay verdict for a failed lazy load.
+  replayLoads: Set<number>
   // Loads that succeeded, by serial.
   succeeded: Set<number>
   // A replay started since the last report: the requests now reported are
@@ -4453,6 +4457,7 @@ function freshOnDemandModel(held: Iterable<number>): OnDemandModel {
       pending: [],
       replayFailedLoads: new Map(),
       requested: new Map(),
+      replayLoads: new Set(),
       succeeded: new Set(),
       replayIssued: false,
       failedLoads: new Set(),
@@ -4690,7 +4695,7 @@ function changeDemand(
 // every held key.
 function parkDemandChange(
   model: OnDemandModel,
-  kind: `parent` | `unparent`,
+  kind: `parent` | `unparent` | `parent-update`,
 ): void {
   const { demand } = model
   if (model.source.gate !== `error` || demand.held.size === 0) return
@@ -4701,9 +4706,15 @@ function parkDemandChange(
   )
   const covered = new Set(live.flatMap(([, keys]) => [...keys]))
   // A key whose own load failed is retried, also while a replay loads it.
-  const uncovered = [...demand.held].filter(
-    (key) => !covered.has(key) || demand.failed.has(key),
-  )
+  const uncovered = [...demand.held].filter((key) => {
+    const latest = latestLoadFor(demand, key)
+    return (
+      !covered.has(key) ||
+      (demand.failed.has(key) &&
+        latest !== undefined &&
+        demand.replayLoads.has(latest))
+    )
+  })
   const churn = kind === `unparent` && (uncovered.length > 0 || live.length > 1)
   const keys = new Set(churn ? demand.held : uncovered)
   if (keys.size === 0) return
@@ -4763,6 +4774,7 @@ function reportRequests(
       fromReplay,
     }
     demand.requested.set(load.serial, load.keys)
+    if (fromReplay) demand.replayLoads.add(load.serial)
     demand.pending.push(load)
     if (load.replay) demand.replayActive = true
     return { load, thrown: request.thrown, sync: request.sync ?? false }
@@ -5953,7 +5965,8 @@ describe(`on-demand demand grammar`, () => {
   let fixed = new Set<(typeof demandReachStates)[number]>()
   let campaign = false
   beforeEach(async ({ task }) => {
-    campaign = task.name === `random seed: generated`
+    campaign =
+      isGeneratedOracleCampaign(task.name) && task.name.endsWith(`: generated`)
     counts = new Map(demandReachStates.map((state) => [state, 0]))
     fixed = new Set()
     if (!campaign || oracleReplayRequested()) return
@@ -6127,9 +6140,10 @@ function applyLazyStep(
       return
     }
     case `parent-update`:
-      // A non-join-key update leaves logical demand unchanged. Production
-      // still presents the same active-demand Set to the demand controller,
-      // which must retry any failed coverage for a held key.
+      // A non-join-key update presents the unchanged set again. The same
+      // failed-coverage acquisition can park behind a source's failed first
+      // load; a newer parked acquisition already supplies that coverage.
+      if (model.demand.held.has(step.key)) parkDemandChange(model, step.kind)
       return
     // Settle steps reach the model one load at a time, from the driver.
     case `settle-ok`:
@@ -6210,13 +6224,25 @@ const lazyReachStates = [
   `replay verdict lists an open failure again`,
   `synchronous retry clears request error`,
 ] as const
-type LazyReachState =
-  | (typeof lazyReachStates)[number]
-  | `same-reference demand retries failed coverage`
+const lazyRetryReachStates = [
+  `same-reference demand retries failed coverage`,
+  `parent update retries several failed held keys`,
+  `parent update retries another held key`,
+  `parent update retries a thrown load`,
+  `parent update retries a failed multi-key load`,
+  `parent update keeps an already pending retry`,
+  `parent update retries synchronously`,
+  `windowed parent update retries failed coverage`,
+  `deferred-start parent update retries failed coverage`,
+  `parent update keeps coverage behind held source readiness`,
+] as const
+type LazyRetryReachState = (typeof lazyRetryReachStates)[number]
+type LazyReachState = (typeof lazyReachStates)[number] | LazyRetryReachState
 type LazyReach = { reach: (state: LazyReachState) => void }
-type GeneratedLazyReach = {
-  reach: (state: (typeof lazyReachStates)[number]) => void
-}
+const isLazyRetryReach = (
+  state: LazyReachState,
+): state is LazyRetryReachState =>
+  lazyRetryReachStates.includes(state as LazyRetryReachState)
 
 // `asyncChildReady`: the child Collection's reload calls markReady() after
 // sync() returns, so its loads in flight settle before the replay exists.
@@ -6251,7 +6277,12 @@ async function runLazyHistory(
     requests: expectedRequests,
     deferredStart,
     ending,
+    recordRetryRequests,
   }: {
+    recordRetryRequests?: (
+      requests: ReadonlyArray<ReadonlySet<number>>,
+      phase: `failed` | `pending`,
+    ) => ReadonlyArray<ReadonlySet<number>>
     ending?: LazyEnding
     deferredStart?: `plain` | `reload-in-first-load`
     // The query orders parents by id and shows the first `window`.
@@ -6295,8 +6326,7 @@ async function runLazyHistory(
   let serials = 0
   let throwNext = false
   let syncNext = false
-  let captureSynchronousRestartRows = false
-  let synchronousRestartRows: Array<number> = []
+  const suppliedRowsByRun = new Map<number, Set<number>>()
   // The next load the query requests calls children.reload() from inside
   // the adapter's loadSubset, and the driver keeps what it returned.
   let reloadInLoad = false
@@ -6321,6 +6351,7 @@ async function runLazyHistory(
   // Each failed or thrown load's cause, by serial: every failure has its
   // own message, so the node's message names the failure it shows.
   const causes = new Map<number, Error>()
+  const thrownLoads = new Set<number>()
   const parents = createCollection<Row, number>({
     id: `health-lazy-parents-${Math.random().toString(36).slice(2)}`,
     getKey: (row) => row.id,
@@ -6393,6 +6424,7 @@ async function runLazyHistory(
             // the query releases a failed load's demand by aborting it.
             options.signal?.addEventListener(`abort`, () => aborted.add(serial))
             if (thrown) {
+              thrownLoads.add(serial)
               const cause = new Error(`child load ${++failures} threw`)
               causes.set(serial, cause)
               throw cause
@@ -6419,12 +6451,14 @@ async function runLazyHistory(
                 writtenRows.push(key * 10)
               }
               params.commit()
+              const supplied =
+                suppliedRowsByRun.get(thisRun) ?? new Set<number>()
+              for (const key of writtenRows) supplied.add(key)
+              suppliedRowsByRun.set(thisRun, supplied)
               return writtenRows
             }
             if (sync) {
-              const writtenRows = writeServedRows()
-              if (captureSynchronousRestartRows)
-                synchronousRestartRows = writtenRows
+              writeServedRows()
               return true
             }
             const deferred = createDeferred<void>()
@@ -6523,12 +6557,9 @@ async function runLazyHistory(
   let effect: ReturnType<typeof createEffect> | undefined
   const endWithCleanupDuringReload = async ({ at, dependents }: LazyEnding) => {
     const label = `ending ${JSON.stringify({ at, dependents })}`
-    // A query subscription survives cleanup and reacquires its held demand.
-    // When the next adapter request is synchronous and cleanup begins from
-    // that subscription's status notification, the reacquired rows belong to
-    // the fresh run before the explicit row below is committed.
-    synchronousRestartRows = []
-    captureSynchronousRestartRows = at === `subscription-status` && !dependents
+    // A surviving subscription can reacquire during fresh startup. Expected
+    // source rows come from this run's controlled provider writes, not from
+    // one notification shape or from the Collection being checked.
     // The direct subscriber's view across cleanup belongs to the
     // subscription lifecycle oracle.
     watcher?.stop()
@@ -6600,17 +6631,18 @@ async function runLazyHistory(
     childParams.write({ type: `insert`, value: { id: 99, parentId: 99 } })
     childParams.commit()
     await flushPromises()
+    const expectedFreshRows = [...(suppliedRowsByRun.get(run) ?? []), 99]
     oracleAssertion(`runLazyHistory:5881`, () =>
       expect(
         children.toArray.map((row) => row.id),
         `${label}: fresh run rows`,
-      ).toEqual([...synchronousRestartRows, 99]),
+      ).toEqual(expectedFreshRows),
     )
     oracleAssertion(`runLazyHistory:5885`, () =>
       expect(
         [...children._state.acceptedSyncedEntries()].map(([key]) => key),
         `${label}: fresh run baseline`,
-      ).toEqual([...synchronousRestartRows, 99]),
+      ).toEqual(expectedFreshRows),
     )
   }
   try {
@@ -6699,18 +6731,67 @@ async function runLazyHistory(
         step.kind === `truncate` &&
         model.gate !== `crashed` &&
         !adapterStopped(model.source)
-      const retryFailedKey =
+      // Request errors describe earlier failures until coverage settles. A
+      // newer pending load already supplies coverage and must not be requested
+      // again. Conversely, updating any held parent presents the complete
+      // unchanged demand set, so every currently failed held key needs retry.
+      // A replay-owned failure instead belongs to its authoritative replacement
+      // (law 9). Ordinary parent changes cannot reopen that publication gate.
+      const retryFailedKeys =
         step.kind === `parent-update` &&
         model.demand.held.has(step.key) &&
-        model.demand.failed.has(step.key)
+        model.gate === `ready` &&
+        model.source.gate !== `error` &&
+        !adapterStopped(model.source)
+          ? [...model.demand.held].filter((key) => {
+              const latest = latestLoadFor(model.demand, key)
+              return (
+                latest !== undefined &&
+                model.demand.failedLoads.has(latest) &&
+                !model.demand.replayLoads.has(latest)
+              )
+            })
+          : []
+      const pendingRetryKeys =
+        step.kind === `parent-update` &&
+        model.demand.held.has(step.key) &&
+        model.gate === `ready` &&
+        !model.demand.replayActive &&
+        !model.demand.replayFailed &&
+        !adapterStopped(model.source)
+          ? [...model.demand.failed.keys()].filter((key) => {
+              const latest = latestLoadFor(model.demand, key)
+              return (
+                model.demand.held.has(key) &&
+                model.demand.pending.some(
+                  (load) => load.serial === latest && !load.parked,
+                )
+              )
+            })
+          : []
+      const retryWasThrown = retryFailedKeys.some((key) =>
+        thrownLoads.has(latestLoadFor(model.demand, key)!),
+      )
+      const retryWasMultiKey = retryFailedKeys.some(
+        (key) =>
+          (model.demand.requested.get(latestLoadFor(model.demand, key)!)
+            ?.size ?? 0) > 1,
+      )
+      const parentMembershipChanges =
+        (step.kind === `parent` || step.kind === `unparent`) &&
+        model.demand.held.has(step.key) !== (step.kind === `parent`)
       applyLazyStep(model, step, holdChildReady)
       if (step.kind === `parent` || step.kind === `unparent`) {
-        parentParams.begin()
-        parentParams.write({
-          type: step.kind === `parent` ? `insert` : `delete`,
-          value: { id: step.key, parentId: step.key },
-        })
-        parentParams.commit()
+        // The grammar's parent/unparent steps are idempotent. Repeating a
+        // parent after its non-join update must not issue a conflicting insert.
+        if (parentMembershipChanges) {
+          parentParams.begin()
+          parentParams.write({
+            type: step.kind === `parent` ? `insert` : `delete`,
+            value: { id: step.key, parentId: step.key },
+          })
+          parentParams.commit()
+        }
       } else if (step.kind === `parent-update`) {
         if (model.demand.held.has(step.key)) {
           parentParams.begin()
@@ -6774,15 +6855,52 @@ async function runLazyHistory(
       }
       await flushPromises()
       const stepRequests = [...requests]
-      if (retryFailedKey) {
+      if (retryFailedKeys.length > 0) {
+        const requested = stepRequests.map((request) => request.keys)
+        const covers = retryFailedKeys.every((key) =>
+          requested.some((keys) => keys.has(key)),
+        )
+        if (covers) {
+          reach?.reach(`same-reference demand retries failed coverage`)
+          if (retryFailedKeys.length > 1)
+            reach?.reach(`parent update retries several failed held keys`)
+          if (
+            step.kind === `parent-update` &&
+            !retryFailedKeys.includes(step.key)
+          )
+            reach?.reach(`parent update retries another held key`)
+          if (retryWasThrown)
+            reach?.reach(`parent update retries a thrown load`)
+          if (retryWasMultiKey)
+            reach?.reach(`parent update retries a failed multi-key load`)
+          if (window !== undefined)
+            reach?.reach(`windowed parent update retries failed coverage`)
+          if (deferredStart)
+            reach?.reach(`deferred-start parent update retries failed coverage`)
+          if (stepRequests.some((request) => request.sync))
+            reach?.reach(`parent update retries synchronously`)
+        }
+        const recorded = recordRetryRequests?.(requested, `failed`) ?? requested
         oracleAssertion(`failed demand retries after parent update`, () =>
           expect(
-            stepRequests.some((request) => request.keys.has(step.key)),
-            `${label}: retry request for failed held key`,
+            retryFailedKeys.every((key) =>
+              recorded.some((keys) => keys.has(key)),
+            ),
+            `${label}: retry requests for all failed held keys`,
           ).toBe(true),
         )
-        if (stepRequests.some((request) => request.keys.has(step.key)))
-          reach?.reach(`same-reference demand retries failed coverage`)
+      } else if (pendingRetryKeys.length > 0) {
+        if (stepRequests.length === 0)
+          reach?.reach(`parent update keeps an already pending retry`)
+        const requested = stepRequests.map((request) => request.keys)
+        const recorded =
+          recordRetryRequests?.(requested, `pending`) ?? requested
+        oracleAssertion(`pending retry covers the unchanged demand`, () =>
+          expect(
+            recorded.length,
+            `${label}: pending retry is not duplicated`,
+          ).toBe(0),
+        )
       }
       if (expectedRequests?.[index])
         oracleAssertion(`runLazyHistory:6026`, () =>
@@ -6896,6 +7014,16 @@ async function runLazyHistory(
         query.health.error !== null,
         label,
       )
+      if (
+        step.kind === `parent-update` &&
+        children.status === `error` &&
+        model.source.reloading &&
+        stepRequests.length === 0 &&
+        model.demand.pending.some((load) => load.parked)
+      )
+        reach?.reach(
+          `parent update keeps coverage behind held source readiness`,
+        )
       // Law 16: the query's node shows a request error exactly while the
       // model holds one, also while a replay is open or after one failed,
       // and it is the newest open failure (maintainer decision): its message
@@ -6971,13 +7099,19 @@ async function runLazyHistory(
 }
 
 describe(`lazy join demand grammar`, () => {
-  const key = fc.constantFrom<RowKey>(1, 2, 3)
+  const lazyKey = fc.constantFrom<RowKey>(1, 2, 3)
   const step: fc.Arbitrary<LazyStep> = fc.oneof(
-    key.map((k): LazyStep => ({ kind: `parent`, key: k })),
-    key.map((k): LazyStep => ({ kind: `unparent`, key: k })),
-    key.map((k): LazyStep => ({ kind: `remote-delete`, key: k })),
-    fc
-      .constantFrom(
+    fc.record({
+      kind: fc.constantFrom(
+        `parent` as const,
+        `unparent` as const,
+        `parent-update` as const,
+        `remote-delete` as const,
+      ),
+      key: lazyKey,
+    }),
+    fc.record({
+      kind: fc.constantFrom(
         `settle-ok` as const,
         `settle-fail` as const,
         `settle-first-ok` as const,
@@ -6993,10 +7127,37 @@ describe(`lazy join demand grammar`, () => {
         `report` as const,
         `fail` as const,
         `crash` as const,
-      )
-      .map((kind): LazyStep => ({ kind })),
+      ),
+    }),
   )
   const named: Record<string, ReadonlyArray<LazyStep>> = {
+    'an existing parent remains present after its non-join update': [
+      { kind: `settle-ok` },
+      { kind: `parent`, key: 2 },
+      { kind: `settle-fail` },
+      { kind: `parent-update`, key: 2 },
+      { kind: `parent`, key: 2 },
+      { kind: `settle-ok` },
+    ],
+    'a second parent update keeps its already pending retry': [
+      { kind: `settle-ok` },
+      { kind: `parent`, key: 2 },
+      { kind: `settle-fail` },
+      { kind: `parent-update`, key: 2 },
+      { kind: `parent-update`, key: 2 },
+      { kind: `settle-ok` },
+    ],
+    'a parent update preserves a failed replay for authoritative recovery': [
+      { kind: `settle-ok` },
+      { kind: `parent`, key: 2 },
+      { kind: `settle-fail` },
+      { kind: `unparent`, key: 1 },
+      { kind: `reload` },
+      { kind: `settle-last-fail` },
+      { kind: `parent-update`, key: 2 },
+      { kind: `truncate` },
+      { kind: `settle-ok` },
+    ],
     'a failed first load fails the query': [{ kind: `settle-fail` }],
     // The child marks ready inside sync(), so the reload completes before
     // its replayed loads settle; the replayed load then updates the kept
@@ -7106,6 +7267,38 @@ describe(`lazy join demand grammar`, () => {
     options?: Omit<NonNullable<Parameters<typeof runLazyHistory>[1]>, `reach`>
   }
   const lazyFixedHistories: Array<LazyFixedHistory> = [
+    ...([2, 3] as const).map((key): LazyFixedHistory => ({
+      name: `an unchanged parent update retries failed key ${key}`,
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `parent`, key },
+        { kind: `settle-fail` },
+        { kind: `parent-update`, key },
+      ],
+    })),
+
+    {
+      name: `fresh startup includes every provider-authored row`,
+      steps: [{ kind: `crash` }, { kind: `sync-next` }],
+      options: { ending: { at: `source-health`, dependents: false } },
+    },
+    {
+      name: `a parent update retains parked demand across held restart readiness`,
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `parent`, key: 2 },
+        { kind: `settle-fail` },
+        { kind: `fail` },
+        { kind: `sync-next` },
+        { kind: `reload` },
+        { kind: `parent-update`, key: 1 },
+        { kind: `parent-update`, key: 1 },
+        { kind: `child-ready` },
+        { kind: `settle-ok` },
+      ],
+      options: { holdChildReady: true },
+    },
+
     ...Object.entries(named).map(([name, steps]) => ({ name, steps })),
     // A churn replay request fails, then a demand change releases it while it
     // still shares a key with a replay load that later fails too.
@@ -8177,19 +8370,17 @@ describe(`lazy join demand grammar`, () => {
     ),
   ]
   const lazyArbitrary = fc.tuple(
-    fc
-      .tuple(
-        fc.option(fc.constantFrom(...lazyReachPrefixes), { freq: 4 }),
-        fc.array(step, { maxLength: 10 }),
-      )
-      .map(([prefix, rest]): LazySteps => ({ prefix, rest })),
+    fc.record({
+      prefix: fc.option(fc.constantFrom(...lazyReachPrefixes), { freq: 4 }),
+      rest: fc.array(step, { maxLength: 10 }),
+    }),
     lazyOptions,
   )
   type LazyHistory = [LazySteps, LazyOptions]
   let counts = new Map(lazyReachStates.map((state) => [state, 0]))
   let fixed = new Set<(typeof lazyReachStates)[number]>()
   let campaign = false
-  const run = (history: LazyHistory, reach: GeneratedLazyReach) => {
+  const run = (history: LazyHistory, reach: LazyReach) => {
     const [
       { prefix, rest },
       {
@@ -8211,8 +8402,6 @@ describe(`lazy join demand grammar`, () => {
         window: windowed ? 2 : undefined,
         reach: {
           reach(state) {
-            if (state === `same-reference demand retries failed coverage`)
-              throw new Error(`focused retry reach entered the broad grammar`)
             reach.reach(state)
           },
         },
@@ -8226,11 +8415,14 @@ describe(`lazy join demand grammar`, () => {
     counts = new Map(lazyReachStates.map((state) => [state, 0]))
     fixed = new Set()
     if (!campaign || oracleReplayRequested()) return
-    for (const example of lazyExamples)
-      await run(
-        example,
-        healthHistoryReach(counts, () => {}, fixed),
-      )
+    for (const example of lazyExamples) {
+      const legacyReach = healthHistoryReach(counts, () => {}, fixed)
+      await run(example, {
+        reach(state) {
+          if (!isLazyRetryReach(state)) legacyReach.reach(state)
+        },
+      })
+    }
   })
   afterEach(({ task }) => {
     if (!campaign || task.result?.state === `fail`) return
@@ -8256,8 +8448,8 @@ describe(`lazy join demand grammar`, () => {
     histories: {
       arbitrary: lazyArbitrary,
       runs: 100,
-      fixedSeeds: [],
-      measured: lazyReachStates,
+      fixedSeeds: [20261214],
+      measured: [...lazyReachStates, ...lazyRetryReachStates],
     },
     model: recordedAssertionJudgment,
     driver: (history, observe) =>
@@ -8265,34 +8457,256 @@ describe(`lazy join demand grammar`, () => {
         `source-health.lazy-demand`,
         history,
         observe,
-        () => run(history, healthHistoryReach(counts, observe)),
+        () => {
+          const legacyReach = healthHistoryReach(counts, observe)
+          return run(history, {
+            reach(state) {
+              if (isLazyRetryReach(state)) observe(`reach`, state)
+              else legacyReach.reach(state)
+            },
+          })
+        },
       ),
     check: forwardAssertionJudgment,
     timeout: 120_000,
   })
 
-  type FailedRetryHistory = { key: 2 | 3 }
+  const retryScenarios = [
+    `single`,
+    `several`,
+    `other-parent`,
+    `thrown`,
+    `multi-key`,
+    `pending`,
+    `sync`,
+    `parked`,
+  ] as const
+  type RetryScenario = (typeof retryScenarios)[number]
+  const retryReceivers = [`ordinary`, `windowed`, `deferred`] as const
+  type RetryReceiver = (typeof retryReceivers)[number]
+  type RetryPreparation = `${RetryScenario}:${RetryReceiver}`
+  const retryPreparations: Array<RetryPreparation> = retryScenarios.flatMap(
+    (scenario) =>
+      retryReceivers.map(
+        (receiver): RetryPreparation => `${scenario}:${receiver}`,
+      ),
+  )
+  type FailedRetryHistory = {
+    key: 2 | 3
+    base: LazyHistory
+    preparations: Array<RetryPreparation>
+  }
+  const retryHistoryArbitrary: fc.Arbitrary<FailedRetryHistory> = fc.record({
+    key: fc.constantFrom<2 | 3>(2, 3),
+    base: lazyArbitrary,
+    preparations: fc.oneof(
+      {
+        weight: 20,
+        arbitrary: fc.subarray(retryPreparations, { maxLength: 1 }),
+      },
+      { weight: 1, arbitrary: fc.subarray(retryPreparations) },
+    ),
+  })
+  // Each preparation is an independent run through the same model and real
+  // lazy driver. The original prefix, complete ten-step tail, options and
+  // existing preparations all remain in the base. Construction only adds.
+  const retrySteps = (scenario: RetryScenario, key: 2 | 3): Array<LazyStep> => {
+    if (scenario === `parked`)
+      return [
+        { kind: `settle-ok` },
+        { kind: `parent`, key },
+        { kind: `settle-fail` },
+        { kind: `fail` },
+        { kind: `sync-next` },
+        { kind: `reload` },
+        { kind: `parent-update`, key: 1 },
+        { kind: `parent-update`, key: 1 },
+        { kind: `child-ready` },
+        { kind: `settle-ok` },
+      ]
+    const peer = key === 2 ? 3 : 2
+    const start: Array<LazyStep> = [
+      { kind: `child-ready` },
+      { kind: `settle-ok` },
+    ]
+    const failed: Array<LazyStep> = [
+      ...start,
+      { kind: `parent`, key },
+      { kind: `settle-fail` },
+    ]
+    if (scenario === `several`)
+      return [
+        ...start,
+        { kind: `parent`, key },
+        { kind: `throw-next` },
+        { kind: `parent`, key: peer },
+        { kind: `settle-fail` },
+        { kind: `parent-update`, key: 1 },
+        { kind: `settle-ok` },
+      ]
+    if (scenario === `thrown`)
+      return [
+        ...start,
+        { kind: `throw-next` },
+        { kind: `parent`, key },
+        { kind: `parent-update`, key },
+        { kind: `settle-ok` },
+      ]
+    if (scenario === `multi-key`)
+      return [
+        ...start,
+        { kind: `parent`, key },
+        { kind: `settle-ok` },
+        { kind: `parent`, key: peer },
+        { kind: `settle-ok` },
+        { kind: `unparent`, key: 1 },
+        { kind: `settle-fail` },
+        { kind: `parent-update`, key },
+        { kind: `settle-ok` },
+      ]
+    return [
+      ...failed,
+      ...(scenario === `sync` ? [{ kind: `sync-next` } as const] : []),
+      { kind: `parent-update`, key: scenario === `other-parent` ? 1 : key },
+      ...(scenario === `pending`
+        ? [{ kind: `parent-update`, key } as const]
+        : []),
+      { kind: `settle-ok` },
+    ]
+  }
+  const retryConstructionStates = (
+    preparation: RetryPreparation,
+  ): Array<LazyRetryReachState> => {
+    const [scenario, receiver] = preparation.split(`:`) as [
+      RetryScenario,
+      RetryReceiver,
+    ]
+    if (scenario === `parked`)
+      return [`parent update keeps coverage behind held source readiness`]
+    const states: Array<LazyRetryReachState> = [
+      `same-reference demand retries failed coverage`,
+    ]
+    if (scenario === `several`)
+      states.push(`parent update retries several failed held keys`)
+    if (scenario === `other-parent`)
+      states.push(`parent update retries another held key`)
+    if (scenario === `thrown`)
+      states.push(`parent update retries a thrown load`)
+    if (scenario === `multi-key`)
+      states.push(`parent update retries a failed multi-key load`)
+    if (scenario === `pending`)
+      states.push(`parent update keeps an already pending retry`)
+    if (scenario === `sync`) states.push(`parent update retries synchronously`)
+    if (receiver === `windowed`)
+      states.push(`windowed parent update retries failed coverage`)
+    if (receiver === `deferred`)
+      states.push(`deferred-start parent update retries failed coverage`)
+    return states
+  }
+  const receiveRetryHistory = async (
+    history: FailedRetryHistory,
+    observe: (checkpoint: string, value: unknown) => void,
+    recordRetryRequests?: NonNullable<
+      Parameters<typeof runLazyHistory>[1]
+    >[`recordRetryRequests`],
+  ) => {
+    const [, options] = history.base
+    const entered = new Set<LazyReachState>()
+    const reach: LazyReach = {
+      reach(state) {
+        if (!entered.has(state)) {
+          entered.add(state)
+          observe(`reach`, state)
+        }
+      },
+    }
+    for (const preparation of history.preparations) {
+      const [scenario, receiver] = preparation.split(`:`) as [
+        RetryScenario,
+        RetryReceiver,
+      ]
+      await withDeadline(
+        runLazyHistory(retrySteps(scenario, history.key), {
+          asyncChildReady: options.asyncChildReady,
+          holdChildReady:
+            scenario === `parked` || options.generatedHoldChildReady,
+          directSubscriber: options.directSubscriber,
+          withEffect: options.withEffect,
+          ending: options.ending,
+          window: receiver === `windowed` ? 2 : undefined,
+          deferredStart:
+            receiver === `deferred`
+              ? (options.deferredStart ?? `plain`)
+              : undefined,
+          reach,
+          recordRetryRequests,
+        }),
+      )
+    }
+    await run(history.base, {
+      reach(state) {
+        observe(`reach`, `base:${state}`)
+      },
+    })
+  }
   oracleProperty<FailedRetryHistory, Verdict>({
     id: `source-health.same-reference-failed-retry`,
     law: {
       statement: `A non-join-key update that keeps the active join-key set unchanged retries failed lazy-demand coverage for every still-held key.`,
       authority: `ARCHITECTURE.md lazy-demand adapter boundary and the source-health request-error law stated above.`,
-      limits: `One held numeric join key after initial readiness, a failed subset request, and a non-join-key parent update through the compiled left-join path.`,
+      limits: `Numeric keys 1/2/3, ordinary/windowed/deferred child-start query receivers, generated source and demand histories. Effect is a neighboring row observer whose own requests succeed; its failed loads obey its separate fail-closed law. Authoritative replay recovery remains governed by law 9.`,
     },
     owns: [
       `src/query/compiler/joins.ts`,
       `src/query/live/subset-demand-controller.ts`,
     ],
     histories: {
-      arbitrary: fc.record({ key: fc.constantFrom<2 | 3>(2, 3) }),
+      arbitrary: retryHistoryArbitrary,
       runs: 20,
       fixedSeeds: [20261214],
-      states: [`same-reference demand retries failed coverage`],
+      states: lazyRetryReachStates,
+      measured: [
+        ...lazyReachStates,
+        ...[...lazyReachStates, ...lazyRetryReachStates].map(
+          (state) => `base:${state}`,
+        ),
+      ],
       constructed: [
+        ...retryPreparations.map((preparation) => ({
+          name: preparation,
+          enters: retryConstructionStates(preparation),
+          build: (base: FailedRetryHistory): FailedRetryHistory => ({
+            ...base,
+            preparations: retryPreparations.filter(
+              (candidate) =>
+                candidate === preparation ||
+                base.preparations.includes(candidate),
+            ),
+          }),
+        })),
         {
-          name: `retry failed coverage after a non-join-key parent update`,
-          enters: [`same-reference demand retries failed coverage`],
-          build: (): FailedRetryHistory => ({ key: 2 }),
+          name: `all retry schedules`,
+          enters: lazyRetryReachStates,
+          build: (base: FailedRetryHistory): FailedRetryHistory => ({
+            ...base,
+            preparations: [...retryPreparations],
+          }),
+        },
+      ],
+      fixed: [
+        {
+          name: `maximum preparations preserve the complete ten-step tail`,
+          history: {
+            key: 3,
+            base: lazyExample(
+              lazyReachPrefixes[7]!,
+              Array.from({ length: 10 }, () => ({
+                kind: `parent-update` as const,
+                key: 1 as const,
+              })),
+            ),
+            preparations: [...retryPreparations],
+          } satisfies FailedRetryHistory,
         },
       ],
     },
@@ -8302,28 +8716,44 @@ describe(`lazy join demand grammar`, () => {
         `source-health.same-reference-failed-retry`,
         history,
         observe,
-        async () => {
-          const { key } = history
-          await runLazyHistory(
-            [
-              { kind: `settle-ok` },
-              { kind: `parent`, key },
-              { kind: `settle-fail` },
-              { kind: `parent-update`, key },
-            ],
-            {
-              reach: {
-                reach(state) {
-                  if (state === `same-reference demand retries failed coverage`)
-                    observe(`reach`, state)
-                },
-              },
-            },
-          )
-        },
+        () => receiveRetryHistory(history, observe),
       ),
     check: forwardAssertionJudgment,
-    timeout: 30_000,
+    calibrations: [
+      {
+        name: `a retry omits required held keys`,
+        history: { constructed: `several:ordinary` },
+        law: `source-health.same-reference-failed-retry`,
+        driver: (history, observe) =>
+          recordAssertionJudgment(
+            `source-health.same-reference-failed-retry`,
+            history,
+            observe,
+            () =>
+              receiveRetryHistory(history, observe, (requests, phase) =>
+                phase === `failed` ? [] : requests,
+              ),
+          ),
+      },
+      {
+        name: `an already pending retry is duplicated`,
+        history: { constructed: `pending:ordinary` },
+        law: `source-health.same-reference-failed-retry`,
+        driver: (history, observe) =>
+          recordAssertionJudgment(
+            `source-health.same-reference-failed-retry`,
+            history,
+            observe,
+            () =>
+              receiveRetryHistory(history, observe, (requests, phase) =>
+                phase === `pending`
+                  ? [...requests, new Set([history.key])]
+                  : requests,
+              ),
+          ),
+      },
+    ],
+    timeout: 120_000,
   })
 })
 

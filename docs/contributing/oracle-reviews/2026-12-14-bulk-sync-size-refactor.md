@@ -1388,3 +1388,129 @@ Constructed-history counts exclude incidental base-run reach:
 | automatic-cleanup-held | 11 | 11 | 13 |
 | automatic-cleanup-pending-rollback | 11 | 11 | 13 |
 | automatic-cleanup-rejected | 11 | 11 | 13 |
+
+## Lazy parent-update grammar and retry observations (2026-12-15)
+
+This tests-only follow-up starts from `66d59539fe35512bed4ab2e5e4a7a2bd9119cc1a`.
+Tested oracle SHA256:
+`443b8c0ebb4ffd7c6ce6c1b756f57e1231b644e21f3f108a82bb61a467f3de0c`.
+The local, remote before/after and control-restored hashes match. Production
+and the minifier cache are unchanged.
+
+- **Law:** architecture laws 9, 10 and 16 already distinguish acquisition
+  coverage, pending work, authoritative replay and displayed request errors.
+  Presenting unchanged demand again retries every held key whose latest lazy
+  acquisition failed. A newer pending acquisition already supplies coverage.
+  An authoritative replay's failed publication gate still needs authoritative
+  recovery. No new product law or checkpoint is adopted.
+- **Instrument RED:** repeating a non-join-key update while its retry remained
+  pending failed the original recorder at step 4, `failed demand retries after
+  parent update`. The old assertion inferred retry need from the displayed
+  error alone. It falsely demanded duplicate work. The exact original owner,
+  command, failure and restored hash are in `/tmp/pr2582-parent-update-red2`.
+  This is not a production defect RED.
+- **Grammar:** `parent-update` joins the real lazy step arbitrary, with keys
+  1/2/3. Every previous step, prefix, option and complete ten-step generated
+  tail remains representable. Primitive records replace uninvertible mapped
+  records without truncating actions. The broad property's 100-history budget
+  remains; seed 20261214 now runs beside its random campaign. The focused
+  property's budget stays 20, with its same fixed and random campaigns.
+- **Constructions:** eight schedules cross ordinary, windowed and deferred
+  child-start query receivers. Twenty-four additive preparations and one
+  maximal construction retain the key, base and every prior preparation.
+  Each preparation runs on fresh Collections through the same model, driver
+  and per-step comparisons, followed by the complete base. The arbitrary admits
+  every preparation subset. All 1,300 builder-preservation checks pass over
+  both keys and empty, singleton and maximal subsets. A fixed history exercises
+  all 24 preparations and a complete ten-step tail. Invalid keys, unknown or
+  repeated preparations and tails longer than ten are outside that grammar.
+- **Reach:** all ten states below have enforced constructed minima. Counts
+  exclude the separately measured `base:` observations. Removing preparations
+  from all 25 selected builders rejects every intended required state through
+  the same driver; restored source matches. These are framework reach failures,
+  not production crashes or law kills.
+- **GREEN:** the full source-health owner passes **647/647 checks**, including
+  both bound calibrations. Core types and focused ESLint pass without warnings.
+  The model keeps the existing replay-origin input fact after settlement.
+  It derives retry need from requested, failed and pending acquisitions rather
+  than the coarser displayed error.
+- **Mutants:** partial report `063282a055d8` rejects **3/3** authored mutations
+  under `source-health.same-reference-failed-retry`: ignoring failed unchanged
+  demand, omitting a held key and retaining the error after synchronous success.
+  Both selected 84-check baselines pass, with zero nondeterminism, production
+  crashes, exclusions or gaps. This is selected sensitivity, not full mutation
+  closure. Bound calibrations additionally remove the observed retry requests
+  or add a duplicate while a retry remains pending; the shared check rejects
+  each under the named law without changing model inputs or production.
+- **Limits:** numeric parent keys and the existing bounded source/demand
+  grammar. The Effect is a neighboring row observer whose independent requests
+  succeed. Its own failed loads obey the separate fail-closed law. This witness
+  makes no Effect request-error, provider, framework or intermediate-publication
+  claim. Seven old anchors, full-scope instrumentation, historical original
+  RED logs, projection histories and final independent review remain separate.
+
+Three neighboring instrument defects were exposed and retained as shared-model
+fixed histories. An idempotent `parent(key)` after a non-join-key update formerly
+issued a conflicting insert; the driver now writes only when membership changes
+(NF39). A fresh restart could synchronously receive row 10 before the explicit
+row 99, even outside a subscription-status callback. Expected fresh rows now
+come from this run's controlled provider writes, never the Collection's result
+(NF40). A parent update behind failed source readiness can start a parked logical
+acquisition without an adapter request; subsequent updates preserve that parked
+coverage (NF41). The model applies its existing parked-demand rule there.
+
+The positive input-delivery probe in
+`/tmp/pr2582-parent-neighbor-input-probes/events.log` records the actual snapshot
+request for key 2 with no provider request while readiness is held. It also
+records provider-authored row 10 in fresh sync run 2. The probe still fails the
+old assertions, preserving the accusation rather than supplying a green result.
+The older 629-check neighbor run has two instrument failures; the final
+647-check run includes their repairs and regressions. Earlier failed expansion
+and typecheck attempts remain preserved and receive no production RED credit.
+
+| Required state | Guaranteed per campaign | Fixed seed | Random |
+| --- | ---: | ---: | ---: |
+| Same-reference demand retries failed coverage | 110 | 113 | 114 |
+| Parent update retries several failed held keys | 20 | 45 | 44 |
+| Parent update retries another held key | 20 | 41 | 40 |
+| Parent update retries a thrown load | 20 | 44 | 41 |
+| Parent update retries a failed multi-key load | 20 | 27 | 27 |
+| Parent update keeps an already pending retry | 20 | 24 | 28 |
+| Parent update retries synchronously | 20 | 28 | 25 |
+| Windowed parent update retries failed coverage | 40 | 49 | 48 |
+| Deferred-start parent update retries failed coverage | 40 | 47 | 47 |
+| Parent update keeps coverage behind held source readiness | 20 | 27 | 25 |
+
+Evidence: `/tmp/pr2582-parent-final-evidence/pr2582-parent-final` contains the
+full native report, before/after hashes, types, lint, both baseline results,
+mutation replay coordinates and `reach-summary.json`.
+`/tmp/pr2582-parent-builder-controls` records the 1,300 preservation checks;
+`/tmp/pr2582-parent-omission-controls` records all 25 missing-state failures.
+The executed job is `/tmp/pr2582-parent-final.sh`.
+
+```sh
+export pnpm_config_verify_deps_before_run=false npm_config_verify_deps_before_run=false
+pnpm --filter @tanstack/db exec vitest run --coverage.enabled=false --maxWorkers=1 tests/source-health-oracle.test.ts
+pnpm exec tsc --project packages/db/tsconfig.json --noEmit --rootDir .
+pnpm exec eslint packages/db/tests/source-health-oracle.test.ts --max-warnings=0
+```
+
+ORC-001/002 keep architecture authority and the independent source/demand
+account. ORC-003/009 distinguish request error, acquisition outcome and replay
+origin beside the code. The design-grammar trigger is the changed model:
+replay origin distinguishes a failed authoritative replacement from failed
+lazy coverage; a newer pending acquisition distinguishes the repeated-update
+neighbor. Keeping origin in a separate Set reuses the existing serial-keyed
+model instead of copying production segments. Deriving it only from pending
+loads loses that fact after settlement. ORC-004 preserves the full base and
+tests marginal subsets and maximum tails. ORC-005 retains real compiled joins,
+actual adapter requests and every old comparison cut. ORC-006 has both bound
+wrong-observation controls and three reproducible selected mutation rejections.
+ORC-007 retains direct unit replay and adds a fixed broad campaign. ORC-008
+records the distinguishing continuation for replay-origin state. ORC-010 keeps
+the existing cleanup path; it adds no new failure-fidelity claim. ORC-011 has no
+new shared semantic-fault hypothesis. ORC-012 ties this bounded evidence to the
+exact tested hash. ORC-013 distinguishes retry from pending and authoritative
+replay. ORC-014 is limited to the controlled core boundary. ORC-015 enforces all
+ten states and rejects each construction's omission. ORC-016 adds only shared
+histories and calibrations, without unit tests or concrete expected answers.
