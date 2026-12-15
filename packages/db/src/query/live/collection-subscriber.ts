@@ -527,7 +527,7 @@ export class CollectionSubscriber<
         this.collectionConfigBuilder.failReplay(this.sourceId, errors)
       else this.collectionConfigBuilder.settleReplayedRequests(this.sourceId)
       this.collectionConfigBuilder.settleRootLoad(this.sourceId)
-      this.demand?.clearRequestErrors()
+      this.demand?.settleReplay(errors.length === 0)
     }
     return {
       start: (retired) => onStart?.(retired),

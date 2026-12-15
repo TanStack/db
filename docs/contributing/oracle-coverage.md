@@ -13108,6 +13108,42 @@ no provider or framework timing claim, whole-source mutation closure,
 comparative-array law, or resolution of the recorded framework anchors.
 
 
+## Replay-covered lazy demand after parent updates (2026-12-15)
+
+Architecture law 10 loads only uncovered lazy-demand keys. The primary
+`source-health-oracle.test.ts` owner now compares the no-acquisition case when
+a non-join-key parent update retains an already-covered key set. Its demand
+model derives that premise from successful current loads, with no pending
+acquisition or open/failed replay. It reads no controller segment state.
+
+The original defect is reachable: settle the first load; add parent 2; reject
+its child load; successfully truncate/reload and settle the replay; update
+parent 1 without changing its join key. The failed controller segment caused
+a second acquisition for covered key 2. Successful replay now settles the
+retained segments as it clears their request errors. Failed replay establishes
+no coverage. The additive grammar
+also varies synchronous throws, repeated replay, repeated updates, deferred
+child startup and four public Collection construction paths. It preserves the
+complete existing generated base and every earlier comparison and run budget.
+
+The property declares 24 replay/receiver/construction states and requires five
+constructed histories per state in each normal campaign. The bounded receiving
+projection in `source-health-covered-demand-oracle.ts` shares its zero-request
+judgment with the primary owner. Native, minified Node and real Chromium use
+the same receiving model, histories and comparison. Receiving constructions
+add a separate fixture before the complete sampled base. The browser records
+the input, artifact, served bytes and executed script for each receiving call.
+Pre-edit native and Chromium RED results, repaired runs, actual-builder and
+missing-state controls are in the linked bulk-sync evidence record.
+
+The existing retry owner also requires synchronous request-error clearance
+and synchronous retries during truncate/reload replay. Selected mutations
+challenge these cuts and both replay verdicts. Removing the synchronous abort
+guard still survives the selected campaign. Its independently distinguishing
+history remains open under this owner. The seven earlier anchors and blocked
+broad audit remain separate. No Effect retry after disposal, provider timing
+promise or framework scheduling rule follows from this controlled core boundary.
+
 ## Ordered release-pass participant classification (2026-12-15)
 
 The existing ordered-source request-authority owner also declares

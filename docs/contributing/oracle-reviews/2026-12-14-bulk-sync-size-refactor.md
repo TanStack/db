@@ -1799,3 +1799,164 @@ ORC-013 distinguishes blocked reentry from an initiating call and the stale
 self-release. ORC-014 makes no external-host transfer claim. ORC-015 declares
 the actual boundary and controls each builder. ORC-016 adds only shared-model
 histories, with no ordinary unit test or separate expected product answer.
+
+## Successful replay retains lazy-demand coverage (2026-12-15)
+
+A failed child acquisition followed by a successful source replay recovered
+rows and health, but left the controller's retained segment marked failed.
+Updating a parent's non-join field then started the same child acquisition
+again. Architecture laws 9, 10 and 16 already require successful replay to
+cover the retained demand. The primary oracle missed the defect because it
+checked requests for failed and pending keys, without checking zero requests
+for unchanged covered keys.
+
+The pre-edit receiving inventory was written before production changed.
+Native generated histories and all 24 explicit receiving paths rejected the
+old implementation at `covered demand is not requested again`. Real Chromium
+then rejected all 24 paths at that same registered comparison. Its 24
+fixed-history determinism checks passed. The browser recorded 72 deliveries
+whose built, served and executed bytes matched exactly, with no native runtime
+or cleanup errors. The pre-edit gate records an empty production diff and
+matching local and tested source hashes at 11:33:57 UTC.
+
+The repair updates the existing segment state when the existing replay
+verdict succeeds. `CollectionSubscriber` supplies that verdict to
+`SubsetDemandController.settleReplay`. Failed replay changes no segment to
+settled. This combines coverage settlement with the existing request-error
+settlement, without another generation, retained structure or recovery path.
+The old `clearRequestErrors` mangled slot is reused for `settleReplay`.
+
+- **Law:** unchanged covered keys start no acquisition, including after an
+  authoritative replay. The independent demand model establishes coverage
+  from reported current load outcomes, without reading controller segments.
+  Failed replay and pending work retain their existing distinct obligations.
+- **Histories and reach:** truncate/reload, ordinary/windowed/deferred child
+  start and four public construction APIs give 24 required cells. Each normal
+  primary campaign constructs five histories for every cell. The grammar also
+  varies rejection/throw, keys 2/3, one/two replay attempts, one/three parent
+  updates and which parent's non-join field changes. Each preparation retains
+  the complete old generated history and its existing comparisons and budgets.
+- **Real receivers:** the browser-safe projection computes expected joined
+  rows from its input keys and shares the primary owner's zero-request check.
+  Native Node, the minified public API and Chromium execute the same grammar,
+  recorder and comparison. Every receiving construction adds a fixture before
+  its complete sampled base, preserving earlier preparations as well.
+- **Calibration and failure fidelity:** the bound duplicate-request control
+  rejects an extra acquisition. Eight actual-recorder controls separately
+  check clean success, duplicate request, lost cause, pending load, missing
+  rows, cleanup-only failure, runtime-only failure, and a product failure with
+  two cleanup failures plus a runtime failure. The paired report retains the
+  original law and checkpoint and all three secondary diagnostics. Cleanup or
+  runtime failure alone remains a driver error.
+- **Grammar controls:** 2,304 covered-demand and 2,976 retry builder checks
+  preserve their bases and earlier preparations. Nine nearby invalid inputs
+  reject. All 24 covered-demand and 31 retry omission controls reject every
+  required state their actual builders promise. The shared receiving builders
+  pass 576 preservation checks and five exclusions, including data round
+  trips. All 24 receiving omissions fail their required state. Every temporary
+  source or recorder change restores its exact tested hash.
+- **Adjacent enforcement:** synchronous error clearance is now required in the
+  existing synchronous retry constructions. Separate truncate/reload replay
+  constructions keep a replay pending while a synchronous load returns.
+  These additions preserve the broad owner's earlier laws and minima.
+- **Limits:** the selected synchronous-abort guard mutation survives. No
+  independently distinguishing history or guard removal is claimed. The seven
+  earlier mutation anchors, optional-chain instrumentation blocker and missing
+  original historical RED logs remain open. This core law adds no failed
+  Effect retry, provider transport or framework hook scheduling promise.
+
+The final rerun after the receiving-grammar preservation repair passes
+**1,115 native**, **3,697 minified** and **126 Chromium** checks, core types
+and focused lint. The primary, native receiving, minified receiving and
+Chromium campaigns each enforce five constructions for every one of their
+24 path states in both fixed and random campaigns. All 2,111 Chromium
+deliveries have identical artifact, served and executed bytes. All 124 build
+inputs remain unchanged. Before/after and local hashes match exactly.
+
+Automatically generated changed-line run `25ebe9b3eaf4` passes both complete
+owner baselines (791 primary plus 126 native receiving checks), and rejects
+all five mutations on lines changed since e0f. These change successful replay
+to unconditional coverage, omit successful coverage, omit the subscriber's
+settlement call, remove its optional receiver, or reverse the success verdict.
+All reject through registered comparisons, with zero nondeterminism,
+exclusions or production crashes. Before/after hashes match. The run selects
+five of 573 generated mutations by changed line. The other 568 remain
+unjudged by this run. This is not a full changed-function audit.
+
+Selected run `1a9f1ef4f417` has a passing 228-check baseline and four registered
+law rejections from five authored mutations. Restoring the original failed
+coverage rejects at the covered-demand comparison. Treating failed replay as
+coverage also rejects. Removing the pending-replay outcome guard or omitting
+synchronous success reporting rejects. Removing only the synchronous abort
+guard survives as `not-observed`. This is bounded sensitivity, not a passing
+whole-function or whole-PR mutation audit.
+
+Shipped size on Linux against merge base `e0825097f` is **DB -87 B gzip /
++25 B Brotli**, **eager app -25 B gzip / +7 B Brotli**, and **eager includes
++17 B gzip / +42 B Brotli**. The successful measurement preinstalled the
+baseline through the staged release installer. Its earlier implicit proxy
+installation failure remains preserved separately.
+
+A quiet e0f/candidate/e0f bracket ran 64 benchmark cases and all three 40-run
+scaling campaigns. Both existing gates pass. Write geometric means are
+0.97x/0.97x and cold-hydration means are 1.00x/1.01x. The unindexed synced
+10,000-row `list: newest 50 open` cold case is flagged against both controls:
+13.641/14.438 ms versus 23.313 ms. This result does not establish universal
+absence of slowdown. The earlier scaling cliff and all prior benchmark
+attempts remain separate evidence.
+
+Artifacts are local at `/tmp/pr2582-f13-pre-production-gate.json`,
+`/tmp/pr2582-covered-browser-red3-evidence`,
+`/tmp/pr2582-replay-coverage-red24-final`,
+`/tmp/pr2582-f13-final-evidence`, `/tmp/pr2582-f13-builder-controls`,
+`/tmp/pr2582-f13-omission-controls`,
+`/tmp/pr2582-f13-receiving-builder-controls`,
+`/tmp/pr2582-f13-receiving-omission-controls`,
+`/tmp/pr2582-f13-check-fidelity`, `/tmp/pr2582-f13-size2-evidence`, and
+`/tmp/pr2582-f13-speed-evidence`. Their adjacent scripts preserve exact
+commands. The first browser loader/byte-correspondence failures, first held
+readiness construction failure, first receiving construction range failure,
+and scratch parser/cross-realm control failures supply no product RED credit.
+
+The final rerun is collected at `/tmp/pr2582-f13-final2-evidence` and the
+changed-line report at `/tmp/pr2582-f13-functions-evidence`. The consolidated
+hash, campaign and delivery check is `/tmp/pr2582-f13-final-proof.json`.
+No owned Arca job remains running. The tested source hashes are:
+
+| File | SHA256 |
+| --- | --- |
+| `subset-demand-controller.ts` | `03006bcabe1ebc7e3da819265191c1fd2f132e9e0cb2f84d13d8303da2e9a586` |
+| `collection-subscriber.ts` | `c8fe318bff1ff3fbc0373354b79cb16a91491e97592fd81abdb75689ebcf0bbc` |
+| `mangle-cache.json` | `2f14c891fd2603494ab451657592e668b3705085a888ed5b9cc4ca9a4e540419` |
+| Primary `source-health-oracle.test.ts` | `5727b0dc34fba7c107eb803990c14f4943e27396e9ff7f749e4a1bdefe5b7796` |
+| Shared `source-health-covered-demand-oracle.ts` | `b866e74522d0677302974550094648255ff0427b8fdb9ca129e73c65de49ee4d` |
+| Receiving driver | `c39f077475c0e0abbdafbcd89b4a999c39d2efd89659dc32697d3ff85567ec2a` |
+| Native registrar | `45cc71fb90aa9dc697e7f078b2eb77e76eacf9c3ef1f5efeeb3ddb02df8a9b51` |
+| Chromium registrar | `9e4391a98703ec66a37aff298af5bd3d0b2d7cf24cd509d7853430db8460a478` |
+| Browser entry point | `7f804c7f7d02af9716c0da9a9d029b2b4fc9502ab826abbecd1a30566e127728` |
+
+```sh
+export pnpm_config_verify_deps_before_run=false npm_config_verify_deps_before_run=false
+pnpm --filter @tanstack/db exec vitest run --coverage.enabled=false --maxWorkers=1 tests/source-health-oracle.test.ts tests/source-health-covered-demand-oracle.test.ts tests/collection-subscription-lifecycle-oracle.test.ts tests/collection-subscription-replay-oracle.property.test.ts tests/effect-disposal-oracle.test.ts tests/effect-crash-oracle.test.ts
+pnpm --filter @tanstack/db exec vitest run --config vitest.dist.config.ts --coverage.enabled=false --maxWorkers=1
+pnpm --filter @tanstack/db exec vitest run --config vitest.source-health-browser.config.ts tests/source-health-covered-demand-oracle.browser.test.ts
+pnpm exec tsc --project packages/db/tsconfig.json --noEmit --rootDir .
+pnpm size:compare --packages db --files
+```
+
+ORC-001/002 reuse the adopted coverage law and independent load ledger.
+ORC-003/009 explain the covered-demand premise and receiving projection beside
+their code. ORC-004 has reconstruction, replay/failure/receiver/construction
+axes, preserved maximum bases and invalid-input controls. ORC-005 records
+actual adapter calls before any unexpected acquisition is answered, with no
+missing-input hypothesis. ORC-006/010 have bound calibration, production
+mutations and actual-recorder failure controls. ORC-007 preserves fixed/random
+campaigns and direct seed/path replay. ORC-008 changes no demand-model state.
+ORC-011 adds no second semantic model or shared-fault hypothesis. ORC-012 ties
+the results to source hashes below. ORC-013 distinguishes covered, failed and
+pending demand. ORC-014 uses a real Chromium host with sealed-byte evidence.
+ORC-015 declares each receiving path and tests actual construction omissions.
+ORC-016 retains only shared-law histories and calibrations. The existing
+lifecycle's interacting laws trigger design grammar. Its parts remain held
+keys, current load outcomes, replay verdicts and public adapter calls, as
+recorded in the pre-edit inventory. No new law or model state is adopted.

@@ -8,4 +8,5 @@ export const distTestFiles = [
   `query/includes-publication-oracle.test.ts`,
   `query/bucket-facade-adapter.test.ts`,
   `collection-subscription.test.ts`,
+  `source-health-covered-demand-oracle.test.ts`,
 ]

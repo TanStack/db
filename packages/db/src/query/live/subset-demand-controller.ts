@@ -60,11 +60,15 @@ export class SubsetDemandController {
    * A truncate's or a reload's replay was judged: its verdict decides every
    * request error of the demand it replayed. Its success clears them, and
    * its failure replaces them with the replay's own failures, which the
-   * query reports for the replay.
+   * query reports for the replay. Success also establishes coverage for every
+   * retained segment, including an acquisition whose earlier load failed.
    */
-  clearRequestErrors(): void {
-    for (const [planId, state] of this.states)
+  settleReplay(succeeded: boolean): void {
+    for (const [planId, state] of this.states) {
+      if (succeeded)
+        for (const segment of state.segments) segment.state = `settled`
       for (const key of state.keys.keys()) this.onKeyOutcome?.(planId, key)
+    }
   }
 
   /**
