@@ -32,8 +32,10 @@ interface SchedulerContextState {
   dependencies: Map<unknown, Set<unknown>>
   dependents: Map<unknown, Set<unknown>>
   unmetCounts: Map<unknown, number>
-  completed: Set<unknown>
-  runningJob: { id: unknown } | undefined
+  // Tracks the exact dependency snapshot each queued or completed job already
+  // traversed in this context, keeping static DAG/chain pulls O(V + E) while
+  // still recursing whenever a job gains a newly added ancestor.
+  traversedDeps: Map<unknown, ReadonlyArray<unknown>>
 }
 
 /**
@@ -63,8 +65,7 @@ export class Scheduler {
         dependencies: new Map(),
         dependents: new Map(),
         unmetCounts: new Map(),
-        completed: new Set(),
-        runningJob: undefined,
+        traversedDeps: new Map(),
       }
       this.contexts.set(contextId, context)
     }
@@ -72,18 +73,26 @@ export class Scheduler {
   }
 
   /**
-   * Whether `jobId` is already queued or has already completed in `contextId`.
-   * Transitive dependency pulls use this to keep DAG scheduling O(V + E).
+   * Returns true when `jobId` was already traversed in `contextId` with the
+   * exact same dependency list `deps`. Static DAG/chain pulls return in O(deg)
+   * without re-walking ancestors, while newly added ancestors trigger a walk.
    */
-  hasScheduledOrCompleted(
+  markTraversedDeps(
     contextId: SchedulerContextId,
     jobId: unknown,
+    deps: ReadonlyArray<unknown>,
   ): boolean {
-    const context = this.contexts.get(contextId)
-    return (
-      context !== undefined &&
-      (context.jobs.has(jobId) || context.completed.has(jobId))
-    )
+    const context = this.getOrCreateContext(contextId)
+    const prev = context.traversedDeps.get(jobId)
+    if (
+      prev !== undefined &&
+      prev.length === deps.length &&
+      prev.every((d, i) => d === deps[i])
+    ) {
+      return true
+    }
+    context.traversedDeps.set(jobId, deps)
+    return false
   }
 
   /**
@@ -99,7 +108,6 @@ export class Scheduler {
 
     const context = this.getOrCreateContext(contextId)
     const wasQueued = context.jobs.has(jobId)
-    context.completed.delete(jobId)
     context.jobs.set(jobId, run)
 
     // Maintain the exact invariant for every queued job `W`:
@@ -177,10 +185,11 @@ export class Scheduler {
       dependencies,
       dependents,
       unmetCounts,
-      completed,
     } = context
 
     while (context.readyHead < readyQueue.length) {
+      if (this.contexts.get(contextId) !== context) return
+
       const jobId = readyQueue[context.readyHead++]!
       queuedReady.delete(jobId)
 
@@ -203,47 +212,26 @@ export class Scheduler {
       }
 
       // Preserve the exact `unmetCounts` invariant immediately when `jobId`
-      // leaves `jobs`: decrement every currently queued waiter now, keep their
-      // reverse edges in `dependents` (so a cross-job or mid-run re-queue of
-      // `jobId` still blocks them), and enqueue any ready waiters in `finally`
-      // once `run()` settles (even if `run()` throws).
+      // leaves `jobs`, admitting newly ready waiters now so nested flushes see
+      // them while keeping reverse edges in `dependents` so a reentrant
+      // re-queue of `jobId` increments `unmetCounts` and re-blocks them.
       const preRunWaiters = dependents.get(jobId)
       if (preRunWaiters) {
         for (const waiter of preRunWaiters) {
           if (!jobs.has(waiter)) continue
-          unmetCounts.set(
-            waiter,
-            Math.max(0, (unmetCounts.get(waiter) ?? 1) - 1),
-          )
-        }
-      }
-
-      // A reentrant schedule now owns a fresh pending job; finishing this
-      // callback must not mark that replacement as complete.
-      const prevRunning = context.runningJob
-      context.runningJob = { id: jobId }
-      try {
-        run()
-      } finally {
-        context.runningJob = prevRunning
-        if (!jobs.has(jobId)) {
-          completed.add(jobId)
-          const waiters = dependents.get(jobId)
-          if (waiters) {
-            for (const waiter of waiters) {
-              if (!jobs.has(waiter)) continue
-              if (
-                (unmetCounts.get(waiter) ?? 0) === 0 &&
-                !queuedReady.has(waiter)
-              ) {
-                queuedReady.add(waiter)
-                readyQueue.push(waiter)
-              }
-            }
+          const nextUnmet = Math.max(0, (unmetCounts.get(waiter) ?? 1) - 1)
+          unmetCounts.set(waiter, nextUnmet)
+          if (nextUnmet === 0 && !queuedReady.has(waiter)) {
+            queuedReady.add(waiter)
+            readyQueue.push(waiter)
           }
         }
       }
+
+      run()
     }
+
+    if (this.contexts.get(contextId) !== context) return
 
     if (jobs.size > 0) {
       throw new Error(

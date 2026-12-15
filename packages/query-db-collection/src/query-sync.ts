@@ -1010,7 +1010,12 @@ export function startQuerySync(
     // its result cannot establish the replacement generation.
     if (advancedRuntime && requiredCacheGenerationFetchStart[0] !== undefined) {
       if (syncStarted || collection.subscriberCount > 0) {
-        subscribeToQuery(localObserver, hashedQueryKey)
+        try {
+          subscribeToQuery(localObserver, hashedQueryKey)
+        } catch (error) {
+          cleanupQueryInternal(hashedQueryKey)
+          throw error
+        }
       }
       return refetchOrWaitForEnabledQuery(localObserver, hashedQueryKey)
     }
@@ -1018,7 +1023,12 @@ export function startQuerySync(
     // If sync has started or there are subscribers to the collection, subscribe to the query straight away
     // This creates the main subscription that handles data updates
     if (syncStarted || collection.subscriberCount > 0) {
-      subscribeToQuery(localObserver, hashedQueryKey)
+      try {
+        subscribeToQuery(localObserver, hashedQueryKey)
+      } catch (error) {
+        cleanupQueryInternal(hashedQueryKey)
+        throw error
+      }
     }
 
     // Admit the main subscription before creating a waiting caller. If
@@ -1961,7 +1971,13 @@ export function startQuerySync(
         }
         handleQueryResult(result)
       }
-      const unsubscribeFn = observer.subscribe(applyResult)
+      let unsubscribeFn: () => void
+      try {
+        unsubscribeFn = observer.subscribe(applyResult)
+      } catch (error) {
+        observer.destroy()
+        throw error
+      }
       unsubscribes.set(hashedQueryKey, unsubscribeFn)
 
       // Process the current result immediately if available

@@ -24,7 +24,8 @@ type DemandSegment = {
 
 type DemandState = {
   keys: Map<string, unknown>
-  rawKeys: ReadonlySet<unknown>
+  immutableKeys?: ReadonlySet<unknown>
+  mutableKeys?: ReadonlySet<unknown>
   segments: Array<DemandSegment>
 }
 
@@ -84,8 +85,10 @@ export class SubsetDemandController {
     const previous = this.states.get(plan.id)
     const unchangedByRef =
       delta !== undefined
-        ? delta.added.length === 0 && delta.removed.length === 0
-        : previous?.rawKeys === keys
+        ? previous?.mutableKeys === keys &&
+          delta.added.length === 0 &&
+          delta.removed.length === 0
+        : previous?.immutableKeys === keys
     if (
       previous &&
       unchangedByRef &&
@@ -110,24 +113,29 @@ export class SubsetDemandController {
       })
       subscription.releaseSnapshot(where)
     }
-    if (isEager && delta) {
+    if (isEager && delta && (!previous || previous.mutableKeys === keys)) {
       if (keys.size === 0) {
         this.states.delete(plan.id)
         return { changed: previous !== undefined, empty: true, ready: true }
       }
-      if (previous) previous.rawKeys = keys
-      else
+      const toRequest =
+        !previous && delta.added.length !== keys.size ? [...keys] : delta.added
+      if (previous) {
+        previous.mutableKeys = keys
+        previous.immutableKeys = undefined
+      } else {
         this.states.set(plan.id, {
           keys: new Map(),
-          rawKeys: keys,
+          mutableKeys: keys,
           segments: [],
         })
-      requestEager(delta.added)
+      }
+      requestEager(toRequest)
       return { changed: true, empty: false, ready: true }
     }
 
     const nextKeys =
-      previous?.rawKeys === keys
+      delta === undefined && previous?.immutableKeys === keys
         ? previous.keys
         : canonicalizeKeys(keys, this.valueIdentity)
     if (
@@ -138,7 +146,13 @@ export class SubsetDemandController {
           segment.state === `failed` && intersects(segment.keys, nextKeys),
       )
     ) {
-      previous.rawKeys = keys
+      if (delta === undefined) {
+        previous.immutableKeys = keys
+        previous.mutableKeys = undefined
+      } else {
+        previous.mutableKeys = keys
+        previous.immutableKeys = undefined
+      }
       return { changed: false, empty: nextKeys.size === 0, ready: true }
     }
 
@@ -157,7 +171,12 @@ export class SubsetDemandController {
         segment.state === `failed` &&
         equalKeySets(segment.keys, nextKeys),
     )
-    const state: DemandState = { keys: nextKeys, rawKeys: keys, segments }
+    const state: DemandState = {
+      keys: nextKeys,
+      immutableKeys: delta === undefined ? keys : undefined,
+      mutableKeys: delta !== undefined ? keys : undefined,
+      segments,
+    }
     this.states.set(plan.id, state)
     // A key the plan no longer needs shows no request error.
     for (const key of previous?.keys.keys() ?? [])

@@ -393,10 +393,6 @@ export function processJoins(
         const demandPlans = lazyTargets.map((target) =>
           registerLazyDemandPlan(callbacks, target),
         )
-        const demandWeights = new Map<
-          string,
-          { key: unknown; weight: number }
-        >()
         const activeDemandKeys = new Set<unknown>()
 
         const activePipeline =
@@ -413,92 +409,66 @@ export function processJoins(
           }
         }
 
-        // Track active demand keys incrementally by canonical equality identity
-        // Maintain canonical equality ref-counts for O(|delta|) eager demand
-        // netting alongside exact live key instance counts so public setDemand
-        // callbacks always observe live key instances (never a retired Date).
-        const activeKeyRefCounts = new Map<
+        // Maintain exact live raw-instance weights for public setDemand sets
+        // alongside canonical equality weights for O(|delta|) internal deltas.
+        const liveKeyInstanceWeights = new Map<unknown, number>()
+        const canonicalKeyWeights = new Map<
           string,
-          { key: unknown; count: number }
+          { key: unknown; weight: number }
         >()
-        const liveKeyInstanceCounts = new Map<unknown, number>()
         const activePipelineWithLoading: IStreamBuilder<
           [key: string, value: JoinInputValue]
         > = activePipeline.pipe(
           tap((data) => {
-            const touchedBefore = new Map<
+            const touchedCanonical = new Map<
               string,
               { wasPositive: boolean; key: unknown }
             >()
-            for (const [
-              [joinKey, [, , joinValue]],
-              weight,
-            ] of data.getInner()) {
+            for (const [[, [, , joinValue]], weight] of data.getInner()) {
               if (joinValue == null) continue
-              const previous = demandWeights.get(joinKey)
-              if (!touchedBefore.has(joinKey)) {
-                touchedBefore.set(joinKey, {
+              const nextInstanceWeight =
+                (liveKeyInstanceWeights.get(joinValue) ?? 0) + weight
+              if (nextInstanceWeight === 0) {
+                liveKeyInstanceWeights.delete(joinValue)
+                activeDemandKeys.delete(joinValue)
+              } else {
+                liveKeyInstanceWeights.set(joinValue, nextInstanceWeight)
+                if (nextInstanceWeight > 0) activeDemandKeys.add(joinValue)
+                else activeDemandKeys.delete(joinValue)
+              }
+
+              const canonical = valueIdentity.serializeEquality(joinValue)
+              const previous = canonicalKeyWeights.get(canonical)
+              if (!touchedCanonical.has(canonical)) {
+                touchedCanonical.set(canonical, {
                   wasPositive: previous !== undefined && previous.weight > 0,
                   key: previous?.key ?? joinValue,
                 })
               }
-              const nextWeight = (previous?.weight ?? 0) + weight
-              if (nextWeight === 0) {
-                demandWeights.delete(joinKey)
+              const nextCanonicalWeight = (previous?.weight ?? 0) + weight
+              if (nextCanonicalWeight === 0) {
+                canonicalKeyWeights.delete(canonical)
               } else {
-                demandWeights.set(joinKey, {
-                  key: previous?.key ?? joinValue,
-                  weight: nextWeight,
+                canonicalKeyWeights.set(canonical, {
+                  key:
+                    nextCanonicalWeight > 0 && weight > 0
+                      ? joinValue
+                      : (previous?.key ?? joinValue),
+                  weight: nextCanonicalWeight,
                 })
               }
             }
 
-            // Net ref-count transitions per canonical demand key before emitting
-            // the batch delta so updating a compound join's secondary key with
-            // an unchanged canonical first key emits no spurious remove+add.
-            const canonicalDeltas = new Map<
-              string,
-              { key: unknown; delta: number }
-            >()
-            for (const [joinKey, info] of touchedBefore) {
-              const current = demandWeights.get(joinKey)
-              const isPositive = current !== undefined && current.weight > 0
-              if (info.wasPositive === isPositive) continue
-              const key = isPositive ? current.key : info.key
-              const step = isPositive ? 1 : -1
-              const nextInstanceCount =
-                (liveKeyInstanceCounts.get(key) ?? 0) + step
-              if (nextInstanceCount > 0) {
-                liveKeyInstanceCounts.set(key, nextInstanceCount)
-                activeDemandKeys.add(key)
-              } else {
-                liveKeyInstanceCounts.delete(key)
-                activeDemandKeys.delete(key)
-              }
-              const canonical = valueIdentity.serializeEquality(key)
-              const pending = canonicalDeltas.get(canonical)
-              if (pending) pending.delta += step
-              else canonicalDeltas.set(canonical, { key, delta: step })
-            }
-
             let added: Array<unknown> | undefined
             let removed: Array<unknown> | undefined
-            for (const [canonical, { key, delta: step }] of canonicalDeltas) {
-              if (step === 0) continue
-              const entry = activeKeyRefCounts.get(canonical)
-              if (step > 0) {
-                if (entry) {
-                  entry.count += step
-                } else {
-                  activeKeyRefCounts.set(canonical, { key, count: step })
-                  ;(added ??= []).push(key)
-                }
-              } else if (entry) {
-                entry.count += step
-                if (entry.count <= 0) {
-                  activeKeyRefCounts.delete(canonical)
-                  ;(removed ??= []).push(entry.key)
-                }
+            for (const [canonical, info] of touchedCanonical) {
+              const current = canonicalKeyWeights.get(canonical)
+              const isPositive = current !== undefined && current.weight > 0
+              if (info.wasPositive === isPositive) continue
+              if (isPositive) {
+                ;(added ??= []).push(current.key)
+              } else {
+                ;(removed ??= []).push(info.key)
               }
             }
 

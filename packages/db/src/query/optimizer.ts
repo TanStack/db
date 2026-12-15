@@ -414,8 +414,15 @@ function applySingleLevelOptimization(query: QueryIR): QueryIR {
   if (!query.join || query.join.length === 0) {
     // Only optimize if there are multiple WHERE clauses to combine
     if (query.where.length > 1) {
-      // Combine multiple WHERE clauses into a single AND expression
+      // Combine multiple WHERE clauses into a single AND expression.
+      // Empty conjunctions (`and()`) are the identity `true`.
       const splitWhereClauses = splitAndClauses(query.where)
+      if (splitWhereClauses.length === 0) {
+        return {
+          ...query,
+          where: [],
+        }
+      }
       const combinedWhere = combineWithAnd(splitWhereClauses)
 
       return {
@@ -936,14 +943,22 @@ function remapWhereForSubquery(
   const firstFromAlias = getFirstFromAlias(subquery)
   if (firstFromAlias === undefined) return undefined
 
-  const remapExpression = (expression: BasicExpression): BasicExpression => {
+  const hasNamespacedResult =
+    subquery.join !== undefined || subquery.from.type === `unionFrom`
+
+  // Iterative post-order rewrite so deep pushed-down AND/OR trees do not
+  // overflow the JavaScript call stack.
+  type Frame = {
+    expr: Func
+    nextArgIndex: number
+    remappedArgs: Array<BasicExpression>
+  }
+  const remapLeaf = (expression: BasicExpression): BasicExpression => {
     if (expression instanceof PropRef) {
       if (expression.path[0] !== outerAlias) return expression
 
       const field = expression.path[1]
       const projected = field ? subquery.select?.[field] : undefined
-      const hasNamespacedResult =
-        subquery.join !== undefined || subquery.from.type === `unionFrom`
       const innerPath =
         projected instanceof PropRef
           ? [...projected.path, ...expression.path.slice(2)]
@@ -953,15 +968,48 @@ function remapWhereForSubquery(
 
       return new PropRef(innerPath)
     }
-
-    if (expression instanceof Func) {
-      return new Func(expression.name, expression.args.map(remapExpression))
-    }
-
     return expression
   }
 
-  return remapExpression(whereClause) as BasicExpression<boolean>
+  if (!(whereClause instanceof Func)) {
+    return remapLeaf(whereClause) as BasicExpression<boolean>
+  }
+
+  const stack: Array<Frame> = [
+    {
+      expr: whereClause,
+      nextArgIndex: 0,
+      remappedArgs: new Array<BasicExpression>(whereClause.args.length),
+    },
+  ]
+  let completed: BasicExpression = whereClause
+
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1]!
+    if (top.nextArgIndex < top.expr.args.length) {
+      const arg = top.expr.args[top.nextArgIndex]!
+      if (arg instanceof Func) {
+        stack.push({
+          expr: arg,
+          nextArgIndex: 0,
+          remappedArgs: new Array<BasicExpression>(arg.args.length),
+        })
+      } else {
+        top.remappedArgs[top.nextArgIndex] = remapLeaf(arg)
+        top.nextArgIndex++
+      }
+    } else {
+      stack.pop()
+      completed = new Func(top.expr.name, top.remappedArgs)
+      if (stack.length > 0) {
+        const parent = stack[stack.length - 1]!
+        parent.remappedArgs[parent.nextArgIndex] = completed
+        parent.nextArgIndex++
+      }
+    }
+  }
+
+  return completed as BasicExpression<boolean>
 }
 
 function isSafeToPushIntoExistingSubquery(

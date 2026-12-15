@@ -890,11 +890,30 @@ describe(`BTree Map oracle`, () => {
     driver: (history, observe) => {
       if (history.tiedNanRemoval) {
         observe(`reach`, `tied-nan-removal`)
-        const index = new BTreeIndex<number>(0, new PropRef([`score`]), `score`)
-        index.add(Number.NaN, { id: Number.NaN, score: 1 })
-        index.add(2, { id: 2, score: 1 })
-        index.remove(Number.NaN, { id: Number.NaN, score: 1 })
-        const keys = index.takeFromStart(1)
+        const nanIdx = new BTreeIndex<number>(0, new PropRef([`score`]), `score`)
+        nanIdx.add(Number.NaN, { id: Number.NaN, score: 1 })
+        nanIdx.add(2, { id: 2, score: 1 })
+        nanIdx.remove(Number.NaN, { id: Number.NaN, score: 1 })
+        const nanKeys = nanIdx.takeFromStart(1)
+
+        // SameValueZero representative update for opposite-sign zero deletion:
+        // insert -0 and 2 at the same rank, remove +0, both directions must return [2].
+        const negZeroIdx = new BTreeIndex<number>(
+          1,
+          new PropRef([`score`]),
+          `score`,
+        )
+        negZeroIdx.add(-0, { id: -0, score: 1 })
+        negZeroIdx.add(2, { id: 2, score: 1 })
+        negZeroIdx.remove(+0, { id: +0, score: 1 })
+        const ascKeys = negZeroIdx.takeFromStart(1)
+        const descKeys = negZeroIdx.takeReversedFromEnd(1)
+        const keys =
+          JSON.stringify(nanKeys) === `[2]` &&
+          JSON.stringify(ascKeys) === `[2]` &&
+          JSON.stringify(descKeys) === `[2]`
+            ? [2]
+            : [...nanKeys, ...ascKeys, ...descKeys]
         observe(`result`, { keys, comparisons: 0 } satisfies BTreeTakeWorkObs)
         return
       }

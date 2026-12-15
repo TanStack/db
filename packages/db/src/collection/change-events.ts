@@ -319,16 +319,17 @@ function lookupSelectiveNonOrderByKeys<
         : undefined
   const valArg = refArg === a ? b : a
   if (!refArg || valArg?.type !== `val`) return undefined
+  const propPath = getPropRefPropertyPath(refArg)
   if (
     orderByPath &&
-    refArg.path.length === orderByPath.length &&
-    refArg.path.every((seg, i) => seg === orderByPath[i])
+    propPath.length === orderByPath.length &&
+    propPath.every((seg, i) => seg === orderByPath[i])
   ) {
     return undefined
   }
   const index = findCollectionIndex(
     collection,
-    refArg.path,
+    propPath,
     undefined,
     (candidate) => candidate.supports(`eq`),
   )
@@ -343,7 +344,12 @@ function lookupSelectiveNonOrderByKeys<
   let total = 0
   const buckets: Array<KeyBucket<TKey>> = []
   for (const val of values) {
-    const bucket = index[readExactBucket]?.(val) ?? index.lookup(`eq`, val)
+    let bucket: KeyBucket<TKey>
+    try {
+      bucket = index[readExactBucket]?.(val) ?? index.lookup(`eq`, val)
+    } catch {
+      return undefined
+    }
     if (bucket.size === 0) continue
     total += bucket.size
     if (total > maxKeys) return undefined
@@ -405,12 +411,12 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
             usesBuiltInOrder
           ] === true
         if (whereExpression && collectionSize && isBuiltInOrderIndex) {
-          if (limit === 0) return []
+          if (limit !== undefined && limit <= 0) return []
           const maxKeys =
             limit !== undefined
               ? Math.min(
                   Math.floor(collectionSize / 8),
-                  Math.max(limit * 2, 16),
+                  Math.max(Math.ceil(limit) * 2, 16),
                 )
               : Math.floor(collectionSize / 8)
           const selectiveKeys = lookupSelectiveNonOrderByKeys(
@@ -443,7 +449,9 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
                   ? compareKeysReversed(a.key, b.key)
                   : compareKeys(a.key, b.key)),
             )
-            return matched.slice(0, limit).map(({ key }) => key)
+            return matched
+              .slice(0, limit === undefined ? undefined : Math.ceil(limit))
+              .map(({ key }) => key)
           }
         }
 

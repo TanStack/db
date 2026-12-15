@@ -18,13 +18,15 @@
 import { expect } from 'vitest'
 import fc from 'fast-check'
 import { IR, createCollection, createLiveQueryCollection, eq } from '../src'
+import { Func, PropRef, Value } from '../src/query/ir'
 import { CollectionSubscription } from '../src/collection/subscription'
 import {
   expectNotificationHistory,
   expectNotificationsStopped,
 } from '../../db-collection-e2e/src/utils/notification-laws-oracle'
 import { ScenarioLifetime } from './conformance/scenario-lifetime'
-import { oracleProperty, pass, violation } from './oracle-config'
+import { differs, oracleProperty, pass, violation } from './oracle-config'
+import type { ChangeMessage } from '../src/types'
 import type { Notification } from '../../db-collection-e2e/src/utils/notification-laws-oracle'
 import type { Verdict } from './oracle-config'
 
@@ -371,8 +373,8 @@ oracleProperty<
 >({
   id: `notification-laws.equality-subscription-routing`,
   law: {
-    statement: `For every collection with M disjoint equality-scoped subscriptions (including explicitly alias-qualified PropRefs and rows with throwing value conversions), publishing B changes never throws and delivers exact enter/update/exit notifications in registration order while calling emitEvents O(B) times with O(B) total change messages rather than O(B * M).`,
-    authority: `AGENTS.md Algorithm Efficiency rule and CollectionChangesManager subscription publication contract.`,
+    statement: `For every collection with M disjoint equality-scoped subscriptions (including explicitly alias-qualified PropRefs and rows with throwing value conversions), publishing B changes never throws and delivers exact enter/update/exit notifications to the matching subscriber set while calling emitEvents O(B) times with O(B) total change messages rather than O(B * M).`,
+    authority: `AGENTS.md Algorithm Efficiency rule and CollectionChangesManager subscription publication contract (cross-subscriber delivery order unspecified per maintainer decision 2026-12-15).`,
     limits: `Disjoint primitive equality predicates across M=30..80 subscriptions on an eager collection, plus qualified PropRef and throwing Date.getTime() edge cases.`,
   },
   owns: [`src/collection/changes.ts`],
@@ -710,9 +712,12 @@ oracleProperty<
         `equality routing delivery`,
       )
     }
+    const actualNotified = [...actual.notifiedSubscribers].sort((a, b) => a - b)
+    const expectedNotified = [...expected.notifiedSubscribers].sort(
+      (a, b) => a - b,
+    )
     if (
-      JSON.stringify(actual.notifiedSubscribers) !==
-        JSON.stringify(expected.notifiedSubscribers) ||
+      JSON.stringify(actualNotified) !== JSON.stringify(expectedNotified) ||
       JSON.stringify(actual.targetValues) !==
         JSON.stringify(expected.targetValues)
     ) {
@@ -791,6 +796,330 @@ oracleProperty<
                 value: {
                   ...(entry.value as EqualityRoutingObservation),
                   deliveredChangeCount: 2500,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+type RoutingEdgeHistory = {
+  scenario:
+    | `deferred-same-key-reinsert`
+    | `stateful-getter-single-eval`
+    | `getter-subscribes-peer`
+    | `throwing-date-literal`
+  seed: number
+}
+
+type RoutingEdgeObs = {
+  routed: Array<string>
+  broadcast: Array<string>
+  routedThrew: boolean
+  broadcastThrew: boolean
+  peerEvents: number
+}
+
+oracleProperty<RoutingEdgeHistory, { parity: true; noThrow: true; peerEvents: number }>({
+  id: `notification-laws.equality-routing-edge-parity`,
+  law: {
+    statement: `For every primitive equality subscription, deferred same-key reinsertions, stateful nested getters, accessor-triggered peer subscriptions, and throwing equality literals behave identically to an equivalent broadcast predicate without throwing at registration.`,
+    authority: `Collection causal change-message contract and single-row predicate error isolation in packages/db/src/collection/change-events.ts.`,
+    limits: `Single-collection histories comparing eq(ref, literal) against equivalent or(eq(ref, literal), false) broadcast control.`,
+  },
+  owns: [`src/collection/changes.ts`, `src/collection/subscription.ts`],
+  histories: {
+    arbitrary: fc.record({
+      scenario: fc.constantFrom<RoutingEdgeHistory[`scenario`]>(
+        `deferred-same-key-reinsert`,
+        `stateful-getter-single-eval`,
+        `getter-subscribes-peer`,
+        `throwing-date-literal`,
+      ),
+      seed: fc.integer({ min: 1, max: 20 }),
+    }),
+    runs: 25,
+    fixedSeeds: [20261215],
+    states: [
+      `deferred-same-key-reinsert`,
+      `stateful-getter-single-eval`,
+      `getter-subscribes-peer`,
+      `throwing-date-literal`,
+    ],
+    constructed: [
+      {
+        name: `deferred same-key reinsertion delivers delete then insert on routed path`,
+        enters: [`deferred-same-key-reinsert`],
+        build: (base): RoutingEdgeHistory => ({
+          ...base,
+          scenario: `deferred-same-key-reinsert`,
+        }),
+      },
+      {
+        name: `stateful nested getter evaluates once on routed path matching broadcast`,
+        enters: [`stateful-getter-single-eval`],
+        build: (base): RoutingEdgeHistory => ({
+          ...base,
+          scenario: `stateful-getter-single-eval`,
+        }),
+      },
+      {
+        name: `getter subscribing a peer during insert does not leak in-progress batch`,
+        enters: [`getter-subscribes-peer`],
+        build: (base): RoutingEdgeHistory => ({
+          ...base,
+          scenario: `getter-subscribes-peer`,
+        }),
+      },
+      {
+        name: `throwing Date literal in eq predicate does not throw on subscribeChanges`,
+        enters: [`throwing-date-literal`],
+        build: (base): RoutingEdgeHistory => ({
+          ...base,
+          scenario: `throwing-date-literal`,
+        }),
+      },
+    ],
+  },
+  model: () => ({ parity: true, noThrow: true, peerEvents: 0 }),
+  driver: async (history, observe) => {
+    type EdgeRow = {
+      id: number
+      group?: string
+      nested?: Record<string, unknown>
+    }
+    const runSide = async (
+      wrapBroadcast: boolean,
+    ): Promise<{ events: Array<string>; threw: boolean; peerEvents: number }> => {
+      let begin!: () => void
+      let write!: (msg: Omit<ChangeMessage<EdgeRow, number>, `key`>) => void
+      let commit!: () => void
+      let markReady!: () => void
+      const col = createCollection<EdgeRow, number>({
+        id: `route-edge-${history.scenario}-${wrapBroadcast ? `b` : `r`}-${history.seed}`,
+        getKey: (r) => r.id,
+        startSync: true,
+        autoIndex: `off`,
+        sync: {
+          sync: (ops) => {
+            begin = ops.begin
+            write = ops.write
+            commit = ops.commit
+            markReady = ops.markReady
+            return () => {}
+          },
+        },
+      })
+      const events: Array<string> = []
+      let peerEvents = 0
+      const subs: Array<{ unsubscribe: () => void }> = []
+      try {
+        markReady()
+        if (history.scenario === `deferred-same-key-reinsert`) {
+          const baseExpr = new Func(`eq`, [
+            new PropRef([`group`]),
+            new Value(`a`),
+          ])
+          const whereExpression = wrapBroadcast
+            ? new Func(`or`, [baseExpr, new Value(false)])
+            : baseExpr
+          subs.push(
+            col.subscribeChanges(
+              (batch) => {
+                for (const c of batch) events.push(`${c.type}:${c.key}`)
+              },
+              { whereExpression },
+            ),
+          )
+          begin()
+          write({ type: `insert`, value: { id: 1, group: `a` } })
+          commit()
+          events.length = 0
+
+          const deferral = (
+            col as unknown as {
+              _changes: {
+                deferPublication: () => {
+                  publish: () => void
+                  discard: () => void
+                }
+              }
+            }
+          )._changes.deferPublication()
+          try {
+            begin()
+            write({ type: `update`, value: { id: 1, group: `b` } })
+            commit()
+            begin()
+            write({ type: `delete`, value: { id: 1, group: `b` } })
+            commit()
+            begin()
+            write({ type: `insert`, value: { id: 1, group: `a` } })
+            commit()
+          } finally {
+            deferral.publish()
+          }
+          return { events, threw: false, peerEvents }
+        }
+
+        if (history.scenario === `stateful-getter-single-eval`) {
+          const baseExpr = new Func(`eq`, [
+            new PropRef([`nested`, `tag`]),
+            new Value(`match`),
+          ])
+          const whereExpression = wrapBroadcast
+            ? new Func(`or`, [baseExpr, new Value(false)])
+            : baseExpr
+          subs.push(
+            col.subscribeChanges(
+              (batch) => {
+                for (const c of batch) events.push(`${c.type}:${c.key}`)
+              },
+              { includeInitialState: false, whereExpression },
+            ),
+          )
+          let reads = 0
+          const nested = {}
+          Object.defineProperty(nested, `tag`, {
+            enumerable: true,
+            get() {
+              reads++
+              return reads === 1 ? `match` : `other`
+            },
+          })
+          begin()
+          write({ type: `insert`, value: { id: 1, nested } })
+          commit()
+          return { events, threw: false, peerEvents }
+        }
+
+        if (history.scenario === `getter-subscribes-peer`) {
+          const baseExpr = new Func(`eq`, [
+            new PropRef([`nested`, `tag`]),
+            new Value(`match`),
+          ])
+          const whereExpression = wrapBroadcast
+            ? new Func(`or`, [baseExpr, new Value(false)])
+            : baseExpr
+          subs.push(
+            col.subscribeChanges(
+              (batch) => {
+                for (const c of batch) events.push(`${c.type}:${c.key}`)
+              },
+              { includeInitialState: false, whereExpression },
+            ),
+          )
+          let subscribedPeer = false
+          const nested = {}
+          Object.defineProperty(nested, `tag`, {
+            enumerable: true,
+            get() {
+              if (!subscribedPeer) {
+                subscribedPeer = true
+                subs.push(
+                  col.subscribeChanges(
+                    (batch) => {
+                      peerEvents += batch.length
+                    },
+                    { includeInitialState: false, whereExpression },
+                  ),
+                )
+              }
+              return `match`
+            },
+          })
+          begin()
+          write({ type: `insert`, value: { id: 1, nested } })
+          commit()
+          return { events, threw: false, peerEvents }
+        }
+
+        const badDate = new Date(0)
+        badDate.getTime = () => {
+          throw new Error(`bad date literal`)
+        }
+        const baseExpr = new Func(`eq`, [
+          new PropRef([`group`]),
+          new Value(badDate),
+        ])
+        const whereExpression = wrapBroadcast
+          ? new Func(`or`, [baseExpr, new Value(false)])
+          : baseExpr
+        let threw = false
+        try {
+          subs.push(
+            col.subscribeChanges(
+              (batch) => {
+                for (const c of batch) events.push(`${c.type}:${c.key}`)
+              },
+              { includeInitialState: false, whereExpression },
+            ),
+          )
+          begin()
+          write({ type: `insert`, value: { id: 1, group: `a` } })
+          commit()
+        } catch {
+          threw = true
+        }
+        return { events, threw, peerEvents }
+      } finally {
+        for (const s of subs) s.unsubscribe()
+        await col.cleanup()
+      }
+    }
+
+    const routed = await runSide(false)
+    const broadcast = await runSide(true)
+    observe(`reach`, history.scenario)
+    observe(`result`, {
+      routed: routed.events,
+      broadcast: broadcast.events,
+      routedThrew: routed.threw,
+      broadcastThrew: broadcast.threw,
+      peerEvents: routed.peerEvents,
+    } satisfies RoutingEdgeObs)
+  },
+  check: (_history, trace, expected) => {
+    const entry = trace.find((e) => e.checkpoint === `result`)
+    if (!entry) {
+      return violation(`result`, `missing observation`, `routing edge parity`)
+    }
+    const actual = entry.value as RoutingEdgeObs
+    if (actual.routedThrew || actual.broadcastThrew) {
+      return violation(
+        `result.threw`,
+        `unexpected throw: routed=${actual.routedThrew} broadcast=${actual.broadcastThrew}`,
+        `routing edge parity`,
+      )
+    }
+    if (actual.peerEvents !== expected.peerEvents) {
+      return violation(
+        `result.peerEvents`,
+        `expected ${expected.peerEvents} peer events, observed ${actual.peerEvents}`,
+        `routing edge parity`,
+      )
+    }
+    return (
+      differs(`result.events`, `routing edge parity`, actual.routed, actual.broadcast) ??
+      pass
+    )
+  },
+  calibrations: [
+    {
+      name: `rejects dropped same-key reinsertion on routed path`,
+      history: {
+        constructed: `deferred same-key reinsertion delivers delete then insert on routed path`,
+      },
+      law: `routing edge parity`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as RoutingEdgeObs),
+                  routed: [`delete:1`],
                 },
               }
             : entry,

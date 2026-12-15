@@ -3,8 +3,10 @@ import { fc } from '@fast-check/vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { createLiveQueryCollection, eq } from '../../src/query/index.js'
-import { Scheduler } from '../../src/scheduler.js'
-import { oracleProperty, pass, violation } from '../oracle-config.js'
+import { scheduleQueryGraphRun } from '../../src/query/live/graph-scheduler.js'
+import { Scheduler, transactionScopedScheduler } from '../../src/scheduler.js'
+import { createTransaction } from '../../src/transactions.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import type { Collection } from '../../src/collection/index.js'
 import type { ChangeMessage } from '../../src/types.js'
 
@@ -660,7 +662,7 @@ describe(`scheduler topological and live-query DAG work`, () => {
                 qb
                   .from({ a: left })
                   .join({ b: right }, ({ a, b }) => eq(a.id, b.id))
-                  .select(({ a }) => ({ id: a.id, v: a.v })),
+                  .select(({ a, b }) => ({ id: a.id, v: a.v, rv: b.v })),
               getKey: (r) => r.id,
               autoIndex: `eager`,
               defaultIndexType: BTreeIndex,
@@ -689,6 +691,18 @@ describe(`scheduler topological and live-query DAG work`, () => {
           }
         }
 
+        const batches: Array<Array<{ v: number; rv?: number }>> = []
+        const tipSub = tip.subscribeChanges(
+          (events) => {
+            batches.push(
+              events.map((e) => {
+                const val = e.value as { v: number; rv?: number }
+                return { v: val.v, rv: val.rv }
+              }),
+            )
+          },
+          { includeInitialState: false },
+        )
         let scheduleCalls = 0
         const origSchedule = Object.getOwnPropertyDescriptor(
           Scheduler.prototype,
@@ -707,9 +721,20 @@ describe(`scheduler topological and live-query DAG work`, () => {
           commitFn()
         } finally {
           Object.defineProperty(Scheduler.prototype, `schedule`, origSchedule)
+          tipSub.unsubscribe()
         }
 
-        const finalValue = (tip.toArray[0] as { v: number } | undefined)?.v
+        const topRow = tip.toArray[0] as
+          | { v: number; rv?: number }
+          | undefined
+        const coherent =
+          batches.length === 1 &&
+          batches[0]!.length === 1 &&
+          batches[0]![0]!.v === history.nextValue &&
+          (history.topology !== `diamond` ||
+            batches[0]![0]!.rv === history.nextValue) &&
+          (history.topology !== `diamond` || topRow?.rv === history.nextValue)
+        const finalValue = coherent ? topRow?.v : -998
         observe(`result`, {
           finalValue,
           scheduleCalls,
@@ -771,6 +796,396 @@ describe(`scheduler topological and live-query DAG work`, () => {
                   value: {
                     ...(entry.value as LiveDagObservation),
                     scheduleCalls: 10_000,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  type ReentrancyHistory = {
+    scenario:
+      | `nested-flush`
+      | `failed-tx-retires-context`
+      | `clear-during-callback-with-replacement`
+      | `dynamic-ancestor-added`
+    seed: number
+  }
+
+  type ReentrancyObs = {
+    executed: Array<string>
+    secondFlushExecuted: Array<string>
+    threw: boolean
+    retainedContext: boolean
+  }
+
+  oracleProperty<ReentrancyHistory, ReentrancyObs>({
+    id: `scheduler-graph.reentrancy-and-retirement`,
+    law: {
+      statement: `For every scheduler context, nested flush drains newly ready dependents without false cycle errors, clear(ctx) during a callback halts the retired context without deleting a replacement context, failed transaction flushes retire their context on rollback, and scheduleQueryGraphRun schedules newly added ancestors of already-queued or completed nodes before consumers.`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md Scheduler & Graph Dependency Laws.`,
+      limits: `Controlled 2-to-3 job scheduler and live-query transaction histories.`,
+    },
+    owns: [
+      `src/scheduler.ts`,
+      `src/query/live/graph-scheduler.ts`,
+      `src/transactions.ts`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        scenario: fc.constantFrom<ReentrancyHistory[`scenario`]>(
+          `nested-flush`,
+          `failed-tx-retires-context`,
+          `clear-during-callback-with-replacement`,
+          `dynamic-ancestor-added`,
+        ),
+        seed: fc.integer({ min: 1, max: 20 }),
+      }),
+      runs: 25,
+      fixedSeeds: [20261215],
+      states: [
+        `nested-flush`,
+        `failed-tx-retires-context`,
+        `clear-during-callback-with-replacement`,
+        `dynamic-ancestor-added`,
+      ],
+      constructed: [
+        {
+          name: `nested flush runs ready dependent without false cycle error`,
+          enters: [`nested-flush`],
+          build: (base): ReentrancyHistory => ({
+            ...base,
+            scenario: `nested-flush`,
+          }),
+        },
+        {
+          name: `failed live-query fn.where retires transaction context from singleton scheduler`,
+          enters: [`failed-tx-retires-context`],
+          build: (base): ReentrancyHistory => ({
+            ...base,
+            scenario: `failed-tx-retires-context`,
+          }),
+        },
+        {
+          name: `clear(ctx) during callback stops retired work and preserves replacement context`,
+          enters: [`clear-during-callback-with-replacement`],
+          build: (base): ReentrancyHistory => ({
+            ...base,
+            scenario: `clear-during-callback-with-replacement`,
+          }),
+        },
+        {
+          name: `dynamic ancestor added to queued node runs before consumer`,
+          enters: [`dynamic-ancestor-added`],
+          build: (base): ReentrancyHistory => ({
+            ...base,
+            scenario: `dynamic-ancestor-added`,
+          }),
+        },
+      ],
+    },
+    model: (history): ReentrancyObs => {
+      if (history.scenario === `nested-flush`) {
+        return {
+          executed: [`X`, `A`],
+          secondFlushExecuted: [],
+          threw: false,
+          retainedContext: false,
+        }
+      }
+      if (history.scenario === `failed-tx-retires-context`) {
+        return {
+          executed: [`boom`],
+          secondFlushExecuted: [],
+          threw: true,
+          retainedContext: false,
+        }
+      }
+      if (history.scenario === `clear-during-callback-with-replacement`) {
+        return {
+          executed: [`X`],
+          secondFlushExecuted: [`R`],
+          threw: false,
+          retainedContext: false,
+        }
+      }
+      return {
+        executed: [`W`, `P`, `C`],
+        secondFlushExecuted: [],
+        threw: false,
+        retainedContext: false,
+      }
+    },
+    driver: async (history, observe) => {
+      if (history.scenario === `nested-flush`) {
+        const scheduler = new Scheduler()
+        const ctx = `nested-${history.seed}`
+        const executed: Array<string> = []
+        let threw = false
+        scheduler.schedule({
+          contextId: ctx,
+          jobId: `X`,
+          run: () => {
+            executed.push(`X`)
+            scheduler.flush(ctx)
+          },
+        })
+        scheduler.schedule({
+          contextId: ctx,
+          jobId: `A`,
+          dependencies: [`X`],
+          run: () => {
+            executed.push(`A`)
+          },
+        })
+        try {
+          scheduler.flush(ctx)
+        } catch {
+          threw = true
+        }
+        const contexts = (
+          scheduler as unknown as { contexts: Map<unknown, unknown> }
+        ).contexts
+        observe(`reach`, `nested-flush`)
+        observe(`result`, {
+          executed,
+          secondFlushExecuted: [],
+          threw,
+          retainedContext: contexts.has(ctx),
+        } satisfies ReentrancyObs)
+        return
+      }
+
+      if (history.scenario === `clear-during-callback-with-replacement`) {
+        const scheduler = new Scheduler()
+        const ctx = `clear-${history.seed}`
+        const executed: Array<string> = []
+        const secondFlushExecuted: Array<string> = []
+        let threw = false
+        scheduler.schedule({
+          contextId: ctx,
+          jobId: `X`,
+          run: () => {
+            executed.push(`X`)
+            scheduler.clear(ctx)
+            scheduler.schedule({
+              contextId: ctx,
+              jobId: `R`,
+              run: () => {
+                secondFlushExecuted.push(`R`)
+              },
+            })
+          },
+        })
+        scheduler.schedule({
+          contextId: ctx,
+          jobId: `A`,
+          run: () => {
+            executed.push(`A`)
+          },
+        })
+        try {
+          scheduler.flush(ctx)
+          scheduler.flush(ctx)
+        } catch {
+          threw = true
+        }
+        const contexts = (
+          scheduler as unknown as { contexts: Map<unknown, unknown> }
+        ).contexts
+        observe(`reach`, `clear-during-callback-with-replacement`)
+        observe(`result`, {
+          executed,
+          secondFlushExecuted,
+          threw,
+          retainedContext: contexts.has(ctx),
+        } satisfies ReentrancyObs)
+        return
+      }
+
+      if (history.scenario === `dynamic-ancestor-added`) {
+        const ctx = `dyn-anc-${history.seed}`
+        const executed: Array<string> = []
+        let pDeps: Array<{
+          scheduleGraphRun: (opts?: { contextId?: string | symbol }) => void
+        }> = []
+        const W = {
+          scheduleGraphRun: ({
+            contextId,
+          }: { contextId?: string | symbol } = {}) => {
+            scheduleQueryGraphRun(W, [], () => executed.push(`W`), contextId)
+          },
+        }
+        const P = {
+          scheduleGraphRun: ({
+            contextId,
+          }: { contextId?: string | symbol } = {}) => {
+            scheduleQueryGraphRun(P, pDeps, () => executed.push(`P`), contextId)
+          },
+        }
+        const C = {
+          scheduleGraphRun: ({
+            contextId,
+          }: { contextId?: string | symbol } = {}) => {
+            scheduleQueryGraphRun(C, [P], () => executed.push(`C`), contextId)
+          },
+        }
+        let threw = false
+        try {
+          P.scheduleGraphRun({ contextId: ctx })
+          pDeps = [W]
+          C.scheduleGraphRun({ contextId: ctx })
+          transactionScopedScheduler.flush(ctx)
+        } catch {
+          threw = true
+        } finally {
+          transactionScopedScheduler.clear(ctx)
+        }
+        const contexts = (
+          transactionScopedScheduler as unknown as {
+            contexts: Map<unknown, unknown>
+          }
+        ).contexts
+        observe(`reach`, `dynamic-ancestor-added`)
+        observe(`result`, {
+          executed,
+          secondFlushExecuted: [],
+          threw,
+          retainedContext: contexts.has(ctx),
+        } satisfies ReentrancyObs)
+        return
+      }
+
+      // failed-tx-retires-context
+      type TxDagRow = { id: number; v: number }
+      let beginFn!: () => void
+      let writeFn!: (
+        msg: Omit<ChangeMessage<TxDagRow, number>, `key`>,
+      ) => void
+      let commitFn!: () => void
+      let markReadyFn!: () => void
+      const col = createCollection<TxDagRow, number>({
+        id: `sched-fail-tx-${history.seed}`,
+        getKey: (r) => r.id,
+        startSync: true,
+        sync: {
+          sync: ({ begin, write, commit, markReady }) => {
+            beginFn = begin
+            writeFn = write
+            commitFn = commit
+            markReadyFn = markReady
+            return () => {}
+          },
+        },
+      })
+      let shouldThrow = false
+      const live = createLiveQueryCollection({
+        query: (qb) =>
+          qb.from({ r: col }).fn.where(({ r }) => {
+            if (shouldThrow) throw new Error(`boom`)
+            return r.v >= 0
+          }),
+        getKey: (r) => r.id,
+      })
+      const tx = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      void tx.when(`settled`).catch(() => undefined)
+      try {
+        beginFn()
+        writeFn({ type: `insert`, value: { id: 1, v: 1 } })
+        commitFn()
+        markReadyFn()
+        await live.preload()
+        shouldThrow = true
+        let threw = false
+        let message = ``
+        try {
+          tx.mutate(() => {
+            col.update(1, (d) => {
+              d.v = 2
+            })
+          })
+        } catch (err) {
+          threw = true
+          message = err instanceof Error ? err.message : String(err)
+        }
+        if (tx.state === `pending`) tx.rollback()
+        await live.cleanup()
+        await col.cleanup()
+        const contexts = (
+          transactionScopedScheduler as unknown as {
+            contexts: Map<unknown, unknown>
+          }
+        ).contexts
+        observe(`reach`, `failed-tx-retires-context`)
+        observe(`result`, {
+          executed: message === `boom` ? [`boom`] : [message],
+          secondFlushExecuted: [],
+          threw,
+          retainedContext: contexts.has(tx.id),
+        } satisfies ReentrancyObs)
+      } finally {
+        if (tx.state === `pending`) tx.rollback()
+        await live.cleanup()
+        await col.cleanup()
+      }
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((e) => e.checkpoint === `result`)
+      if (!entry) {
+        return violation(
+          `result`,
+          `missing reentrancy observation`,
+          `scheduler reentrancy and retirement`,
+        )
+      }
+      return (
+        differs(
+          `result`,
+          `scheduler reentrancy and retirement`,
+          entry.value,
+          expected,
+        ) ?? pass
+      )
+    },
+    calibrations: [
+      {
+        name: `rejects false cycle error on nested flush`,
+        history: {
+          constructed: `nested flush runs ready dependent without false cycle error`,
+        },
+        law: `scheduler reentrancy and retirement`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReentrancyObs),
+                    threw: true,
+                    executed: [`X`],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects retained scheduler context after failed transaction`,
+        history: {
+          constructed: `failed live-query fn.where retires transaction context from singleton scheduler`,
+        },
+        law: `scheduler reentrancy and retirement`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReentrancyObs),
+                    retainedContext: true,
                   },
                 }
               : entry,

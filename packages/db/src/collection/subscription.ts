@@ -415,6 +415,7 @@ export class CollectionSubscription
     }
     this.pendingLoadSubsetParticipants.clear()
 
+    let removedStarting: Set<SubsetDemand> | undefined
     for (const demand of [...this.subsetDemands]) {
       if (!reload || demand.acquisitionState === `starting`) {
         demand.initialResult?.reject(new LoadSubsetOperationAbortedError())
@@ -423,11 +424,23 @@ export class CollectionSubscription
       if (demand.acquisitionState === `starting`) {
         const index = this.subsetDemands.indexOf(demand)
         if (index !== -1) this.subsetDemands.splice(index, 1)
+        demand.replaces = undefined
+        ;(removedStarting ??= new Set()).add(demand)
       } else {
         demand.acquisitionState = `detached`
         demand.acquisition = {
           options: demand.requestOptions,
           syncRunGeneration: demand.acquisition.syncRunGeneration,
+        }
+      }
+    }
+    if (removedStarting) {
+      for (const active of this.subsetDemands) {
+        if (active.replaces) {
+          const remaining = active.replaces.filter(
+            (dep) => !removedStarting.has(dep),
+          )
+          active.replaces = remaining.length > 0 ? remaining : undefined
         }
       }
     }
@@ -700,7 +713,11 @@ export class CollectionSubscription
     const settle = () => this.settleTruncateReplay(replayState, pending)
     // After the step that aborted it, as a settlement would be.
     onAbortBeforeSettled(signal, result, () => {
-      if (replayState.currentAttempt === attempt)
+      if (
+        this.truncateReplayState === replayState &&
+        replayState.currentAttempt === attempt &&
+        this.subsetDemands.includes(demand)
+      )
         replayState.unloaded.add(demand)
       queueMicrotask(settle)
     })
@@ -726,6 +743,7 @@ export class CollectionSubscription
     const replayState = this.truncateReplayState
     if (!replayState) return
     replayState.failures.delete(demand)
+    replayState.unloaded.delete(demand)
     for (const pending of replayState.pending) {
       if (pending.demand === demand) {
         replayState.pending.delete(pending)

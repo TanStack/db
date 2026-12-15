@@ -2476,8 +2476,9 @@ describe(`SubsetDemand.replaces retention space law`, () => {
             `replaced demand released while replacement active`,
             `replacing demand released`,
           ],
-          build: (): ReplacesPlan => ({
-            chainLength: 4,
+          build: (base): ReplacesPlan => ({
+            ...base,
+            chainLength: Math.max(4, base.chainLength),
             releaseOrder: [0, 2],
           }),
         },
@@ -2523,6 +2524,213 @@ describe(`SubsetDemand.replaces retention space law`, () => {
                     releasedWithOwnReplaces: 1,
                   },
                 }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  type RetiredDemandPruningHistory = {
+    scenario: `replay-release-unloaded` | `cleanup-starting-replaces`
+    churnCount: number
+  }
+
+  type RetiredDemandPruningObs = {
+    retainedRetiredCount: number
+  }
+
+  oracleProperty<RetiredDemandPruningHistory, { retainedRetiredCount: number }>({
+    id: `subscription-lifecycle.retired-demand-pruning`,
+    law: {
+      statement: `For every on-demand subscription, retiring demands during an open truncate replay does not retain retired demands in replayState.unloaded, and cleanup of a starting demand prunes it from every surviving demand's replaces array.`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md Law 13 (Space).`,
+      limits: `Controlled on-demand subscription inspecting replayState.unloaded and subsetDemands[].replaces after release churn and acquisition-time cleanup.`,
+    },
+    owns: [`src/collection/subscription.ts`],
+    histories: {
+      arbitrary: fc.record({
+        scenario: fc.constantFrom<RetiredDemandPruningHistory[`scenario`]>(
+          `replay-release-unloaded`,
+          `cleanup-starting-replaces`,
+        ),
+        churnCount: fc.integer({ min: 3, max: 6 }),
+      }),
+      runs: 20,
+      fixedSeeds: [20261215],
+      states: [`replay-release-unloaded`, `cleanup-starting-replaces`],
+      constructed: [
+        {
+          name: `request and release churn under open truncate replay leaves zero retired unloaded entries`,
+          enters: [`replay-release-unloaded`],
+          build: (base): RetiredDemandPruningHistory => ({
+            ...base,
+            scenario: `replay-release-unloaded`,
+            churnCount: 5,
+          }),
+        },
+        {
+          name: `cleanup during starting acquisition prunes starting demand from surviving replaces edges`,
+          enters: [`cleanup-starting-replaces`],
+          build: (base): RetiredDemandPruningHistory => ({
+            ...base,
+            scenario: `cleanup-starting-replaces`,
+          }),
+        },
+      ],
+    },
+    model: () => ({ retainedRetiredCount: 0 }),
+    driver: async (history, observe) => {
+      type Row = { id: number }
+      if (history.scenario === `replay-release-unloaded`) {
+        let syncOps!: {
+          begin: () => void
+          truncate: () => void
+          commit: () => void
+          markReady: () => void
+        }
+        const pendingResolvers: Array<() => void> = []
+        const col = createCollection<Row, number>({
+          id: `replay-unloaded-${history.churnCount}`,
+          getKey: (r) => r.id,
+          syncMode: `on-demand`,
+          sync: {
+            sync: (ops) => {
+              syncOps = ops
+              ops.markReady()
+              return {
+                loadSubset: () =>
+                  new Promise<void>((resolve) => {
+                    pendingResolvers.push(resolve)
+                  }),
+                unloadSubset: () => {},
+              }
+            },
+          },
+        })
+        const sub = col.subscribeChanges(() => {}, {
+          includeInitialState: false,
+        })
+        try {
+          const baseWhere = new Func(`eq`, [new PropRef([`id`]), new Value(0)])
+          sub.requestSnapshot({ where: baseWhere })
+          // Resolve initial base load so truncate starts an open replay held by baseWhere.
+          pendingResolvers.shift()?.()
+          await Promise.resolve()
+          syncOps.begin()
+          syncOps.truncate()
+          syncOps.commit()
+          await Promise.resolve()
+
+          for (let i = 1; i <= history.churnCount; i++) {
+            const w = new Func(`eq`, [new PropRef([`id`]), new Value(i)])
+            sub.requestSnapshot({ where: w })
+            sub.releaseSnapshot(w)
+          }
+          await Promise.resolve()
+          const replayState = (
+            sub as unknown as {
+              truncateReplayState?: { unloaded: Set<unknown> }
+              subsetDemands: Array<unknown>
+            }
+          ).truncateReplayState
+          const live = new Set(
+            (sub as unknown as { subsetDemands: Array<unknown> }).subsetDemands,
+          )
+          let retiredInUnloaded = 0
+          for (const d of replayState?.unloaded ?? []) {
+            if (!live.has(d)) retiredInUnloaded++
+          }
+          observe(`reach`, `replay-release-unloaded`)
+          observe(`result`, {
+            retainedRetiredCount: retiredInUnloaded,
+          } satisfies RetiredDemandPruningObs)
+        } finally {
+          for (const r of pendingResolvers) r()
+          sub.unsubscribe()
+          await col.cleanup()
+        }
+        return
+      }
+
+      const col = createCollection<Row, number>({
+        id: `cleanup-starting-${history.churnCount}`,
+        getKey: (r) => r.id,
+        syncMode: `on-demand`,
+        sync: {
+          sync: (ops) => {
+            ops.markReady()
+            let call = 0
+            return {
+              loadSubset: () => {
+                call++
+                if (call === 2) {
+                  sub.replaceSnapshots(w1, [w2])
+                  void col.cleanup()
+                }
+                return true
+              },
+              unloadSubset: () => {},
+            }
+          },
+        },
+      })
+      const w1 = new Func(`eq`, [new PropRef([`id`]), new Value(1)])
+      const w2 = new Func(`eq`, [new PropRef([`id`]), new Value(2)])
+      const sub = col.subscribeChanges(() => {}, {
+        includeInitialState: false,
+      })
+      try {
+        sub.requestSnapshot({ where: w1 })
+        sub.requestSnapshot({ where: w2 })
+        await Promise.resolve()
+        const demands = (
+          sub as unknown as {
+            subsetDemands: Array<{ replaces?: Array<unknown> }>
+          }
+        ).subsetDemands
+        const live = new Set(demands)
+        let danglingReplaces = 0
+        for (const d of demands) {
+          for (const dep of d.replaces ?? []) {
+            if (!live.has(dep as { replaces?: Array<unknown> })) {
+              danglingReplaces++
+            }
+          }
+        }
+        observe(`reach`, `cleanup-starting-replaces`)
+        observe(`result`, {
+          retainedRetiredCount: danglingReplaces,
+        } satisfies RetiredDemandPruningObs)
+      } finally {
+        sub.unsubscribe()
+        await col.cleanup()
+      }
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((e) => e.checkpoint === `result`)
+      if (!entry) {
+        return violation(`result`, `missing observation`, `retired demand pruning`)
+      }
+      return (
+        differs(
+          `result`,
+          `retired demand pruning`,
+          entry.value,
+          expected,
+        ) ?? pass
+      )
+    },
+    calibrations: [
+      {
+        name: `rejects retired demands retained in replayState.unloaded`,
+        history: {
+          constructed: `request and release churn under open truncate replay leaves zero retired unloaded entries`,
+        },
+        law: `retired demand pruning`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? { ...entry, value: { retainedRetiredCount: 5 } }
               : entry,
           ),
       },

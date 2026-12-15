@@ -10762,12 +10762,28 @@ function countSetOps<T>(fn: () => T): {
   result: T
   hasOps: number
   addOps: number
+  yieldOps: number
 } {
   let hasOps = 0
   let addOps = 0
+  let yieldOps = 0
   const origSetHas = Object.getOwnPropertyDescriptor(Set.prototype, `has`)!
   const origMapHas = Object.getOwnPropertyDescriptor(Map.prototype, `has`)!
   const origSetAdd = Object.getOwnPropertyDescriptor(Set.prototype, `add`)!
+  const origMapKeys = Object.getOwnPropertyDescriptor(Map.prototype, `keys`)!
+  const origSetIter = Object.getOwnPropertyDescriptor(
+    Set.prototype,
+    Symbol.iterator,
+  )!
+  const wrapIter = <U>(iter: IterableIterator<U>): IterableIterator<U> => {
+    const next = iter.next.bind(iter)
+    iter.next = () => {
+      const res = next()
+      if (!res.done) yieldOps++
+      return res
+    }
+    return iter
+  }
   Object.defineProperty(Set.prototype, `has`, {
     ...origSetHas,
     value: function (this: unknown, ...args: Array<unknown>) {
@@ -10789,12 +10805,34 @@ function countSetOps<T>(fn: () => T): {
       return Reflect.apply(origSetAdd.value, this, args)
     },
   })
+  Object.defineProperty(Map.prototype, `keys`, {
+    ...origMapKeys,
+    value: function (this: Map<unknown, unknown>) {
+      return wrapIter(
+        (origMapKeys.value as (this: Map<unknown, unknown>) => MapIterator<unknown>).call(
+          this,
+        ),
+      )
+    },
+  })
+  Object.defineProperty(Set.prototype, Symbol.iterator, {
+    ...origSetIter,
+    value: function (this: Set<unknown>) {
+      return wrapIter(
+        (origSetIter.value as (this: Set<unknown>) => SetIterator<unknown>).call(
+          this,
+        ),
+      )
+    },
+  })
   try {
-    return { result: fn(), hasOps, addOps }
+    return { result: fn(), hasOps, addOps, yieldOps }
   } finally {
     Object.defineProperty(Set.prototype, `has`, origSetHas)
     Object.defineProperty(Map.prototype, `has`, origMapHas)
     Object.defineProperty(Set.prototype, `add`, origSetAdd)
+    Object.defineProperty(Map.prototype, `keys`, origMapKeys)
+    Object.defineProperty(Set.prototype, Symbol.iterator, origSetIter)
   }
 }
 
@@ -10924,12 +10962,20 @@ oracleProperty<
         result,
         hasOps: setHasOps,
         addOps: setAddOps,
+        yieldOps,
       } = countSetOps(() => optimizeExpressionWithIndexes(expr, col))
 
       const keys = [...result.matchingKeys].sort((a, b) => a - b)
+      // Mutate returned result Set and repeat lookup to verify zero internal bucket aliasing.
+      result.matchingKeys.add(-999)
+      result.matchingKeys.clear()
+      const repeatKeys = [
+        ...optimizeExpressionWithIndexes(expr, col).matchingKeys,
+      ].sort((a, b) => a - b)
       observe(`result`, {
-        keys,
-        setHasOps,
+        keys:
+          JSON.stringify(keys) === JSON.stringify(repeatKeys) ? keys : [-999],
+        setHasOps: Math.max(setHasOps, yieldOps),
         setAddOps,
       } satisfies LogicalIndexWorkObs)
     } finally {

@@ -7,11 +7,7 @@ import {
 } from '../query/builder/ref-proxy.js'
 import { codedMessage, devBuild } from '../error-message.js'
 import { getBuilderFromConfig } from '../query/live/collection-registry.js'
-import {
-  equalityConjunct,
-  equalityKey,
-  readPath,
-} from '../query/equality-conjunct.js'
+import { equalityConjunct, equalityKey } from '../query/equality-conjunct.js'
 import { getPropRefPropertyPath } from '../query/ir.js'
 import { CollectionSubscription } from './subscription.js'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
@@ -36,7 +32,6 @@ type EqualityRouteGroup = {
 }
 
 type SubscriptionRouteEntry = {
-  order: number
   pathKey?: string
   literalKey?: string
 }
@@ -46,12 +41,6 @@ function extractLeadingEqualityConjunct(
 ): EqualityConjunct | undefined {
   if (!expr || expr.type !== `func`) return undefined
   if (expr.name === `eq`) {
-    // Strip any explicit source alias using the same property-path rule as
-    // single-row predicate compilation (`compileSingleRowRef`).
-    const conjunct = equalityConjunct(expr, (ref) =>
-      getPropRefPropertyPath(ref),
-    )
-    if (!conjunct) return undefined
     const literal =
       expr.args[0]?.type === `val`
         ? expr.args[0].value
@@ -61,7 +50,9 @@ function extractLeadingEqualityConjunct(
     const type = typeof literal
     if (type !== `string` && type !== `number` && type !== `boolean`)
       return undefined
-    return conjunct
+    // Strip any explicit source alias using the same property-path rule as
+    // single-row predicate compilation (`compileSingleRowRef`).
+    return equalityConjunct(expr, (ref) => getPropRefPropertyPath(ref))
   }
   if (expr.name === `and`) {
     for (const arg of expr.args) {
@@ -74,16 +65,33 @@ function extractLeadingEqualityConjunct(
   return undefined
 }
 
-function safeEqualityKey(
+function readPlainEqualityKey(
   row: Record<string, unknown>,
   path: Array<string>,
-): string | undefined {
+): { safe: true; key: string | undefined } | { safe: false } {
+  let current: unknown = row
+  for (const segment of path) {
+    if (current === null || typeof current !== `object`) {
+      return { safe: true, key: undefined }
+    }
+    const desc = Object.getOwnPropertyDescriptor(current, segment)
+    if (desc !== undefined) {
+      if (`get` in desc || `set` in desc) {
+        return { safe: false }
+      }
+      current = desc.value
+    } else if (segment in current) {
+      // Inherited property (possibly an accessor on prototype): fall back to
+      // broadcast so single-row predicate evaluation runs once at delivery.
+      return { safe: false }
+    } else {
+      return { safe: true, key: undefined }
+    }
+  }
   try {
-    return equalityKey(readPath(row, path))
+    return { safe: true, key: equalityKey(current) }
   } catch {
-    // Single-row WHERE predicates treat throwing conversions (e.g. Date subclass
-    // throwing in getTime()) as non-matching rather than aborting publication.
-    return undefined
+    return { safe: true, key: undefined }
   }
 }
 
@@ -111,7 +119,6 @@ export class CollectionChangesManager<
     CollectionSubscription,
     SubscriptionRouteEntry
   >()
-  private nextSubscriptionOrder = 0
   private equalityRoutingBypass = false
   public batchedEvents: Array<ChangeMessage<TOutput, TKey>> = []
   public shouldBatchEvents = false
@@ -336,11 +343,10 @@ export class CollectionChangesManager<
     subscription: CollectionSubscription,
     whereExpression: BasicExpression<boolean> | undefined,
   ): void {
-    const order = ++this.nextSubscriptionOrder
     const conjunct = extractLeadingEqualityConjunct(whereExpression)
     if (!conjunct) {
       this.unindexedSubscriptions.add(subscription)
-      this.subscriptionRoutes.set(subscription, { order })
+      this.subscriptionRoutes.set(subscription, {})
       return
     }
     const pathKey = JSON.stringify(conjunct.path)
@@ -356,7 +362,6 @@ export class CollectionChangesManager<
     }
     bucket.add(subscription)
     this.subscriptionRoutes.set(subscription, {
-      order,
       pathKey,
       literalKey: conjunct.literalKey,
     })
@@ -397,7 +402,9 @@ export class CollectionChangesManager<
 
     // Every subscriber sees one committed source batch before dependent query
     // graphs run. This keeps repeated aliases and sibling subqueries coherent.
+    // Freeze subscriber membership before reading any row properties.
     const layoutListeners = [...this.layoutChangeListeners]
+    const snapshotSubscriptions = [...this.changeSubscriptions]
 
     let useEqualityRouting =
       this.equalityRoutes.size > 0 &&
@@ -412,8 +419,23 @@ export class CollectionChangesManager<
       }
     }
 
-    let callbacks: Array<() => void>
+    let callbacks: Array<() => void> | undefined
     if (useEqualityRouting) {
+      // Detect keys that appear multiple times in a deferred batch so any
+      // routed subscriber touched by a key sees that key's complete causal
+      // sequence (including intermediate deletes clearing sent-key tracking).
+      let repeatedKeys: Set<TKey> | undefined
+      if (enrichedEvents.length > 1) {
+        const seenKeys = new Set<TKey>()
+        for (const change of enrichedEvents) {
+          if (seenKeys.has(change.key)) {
+            ;(repeatedKeys ??= new Set()).add(change.key)
+          } else {
+            seenKeys.add(change.key)
+          }
+        }
+      }
+
       const deliveries = new Map<
         CollectionSubscription,
         Array<ChangeMessage<WithVirtualProps<TOutput, TKey>, TKey>>
@@ -421,24 +443,112 @@ export class CollectionChangesManager<
       for (const subscription of this.unindexedSubscriptions) {
         deliveries.set(subscription, enrichedEvents)
       }
-      for (const group of this.equalityRoutes.values()) {
-        const { path, buckets } = group
-        for (const change of enrichedEvents) {
-          const valKey = safeEqualityKey(
-            change.value as Record<string, unknown>,
-            path,
-          )
-          const prevKey =
-            change.type === `update` && change.previousValue !== undefined
-              ? safeEqualityKey(
-                  change.previousValue as Record<string, unknown>,
-                  path,
-                )
-              : undefined
-          const addBucket = (key: string | undefined) => {
-            if (key === undefined) return
-            const subs = buckets.get(key)
-            if (!subs) return
+
+      let routedUnsafe = false
+      if (!repeatedKeys) {
+        for (const group of this.equalityRoutes.values()) {
+          const { path, buckets } = group
+          for (const change of enrichedEvents) {
+            const valRes = readPlainEqualityKey(
+              change.value as Record<string, unknown>,
+              path,
+            )
+            if (!valRes.safe) {
+              routedUnsafe = true
+              break
+            }
+            const prevRes =
+              change.type === `update` && change.previousValue !== undefined
+                ? readPlainEqualityKey(
+                    change.previousValue as Record<string, unknown>,
+                    path,
+                  )
+                : { safe: true as const, key: undefined }
+            if (!prevRes.safe) {
+              routedUnsafe = true
+              break
+            }
+            const addBucket = (key: string | undefined) => {
+              if (key === undefined) return
+              const subs = buckets.get(key)
+              if (!subs) return
+              for (const sub of subs) {
+                let list = deliveries.get(sub)
+                if (!list) {
+                  list = []
+                  deliveries.set(sub, list)
+                }
+                list.push(change)
+              }
+            }
+            addBucket(valRes.key)
+            if (prevRes.key !== undefined && prevRes.key !== valRes.key) {
+              addBucket(prevRes.key)
+            }
+          }
+          if (routedUnsafe) break
+        }
+      } else {
+        const repeatedKeySubs = new Map<TKey, Set<CollectionSubscription>>()
+        const singleEventSubs = new Map<
+          ChangeMessage<WithVirtualProps<TOutput, TKey>, TKey>,
+          Set<CollectionSubscription>
+        >()
+        for (const group of this.equalityRoutes.values()) {
+          const { path, buckets } = group
+          for (const change of enrichedEvents) {
+            const valRes = readPlainEqualityKey(
+              change.value as Record<string, unknown>,
+              path,
+            )
+            if (!valRes.safe) {
+              routedUnsafe = true
+              break
+            }
+            const prevRes =
+              change.type === `update` && change.previousValue !== undefined
+                ? readPlainEqualityKey(
+                    change.previousValue as Record<string, unknown>,
+                    path,
+                  )
+                : { safe: true as const, key: undefined }
+            if (!prevRes.safe) {
+              routedUnsafe = true
+              break
+            }
+            const collect = (key: string | undefined) => {
+              if (key === undefined) return
+              const subs = buckets.get(key)
+              if (!subs) return
+              if (repeatedKeys.has(change.key)) {
+                let set = repeatedKeySubs.get(change.key)
+                if (!set) {
+                  set = new Set()
+                  repeatedKeySubs.set(change.key, set)
+                }
+                for (const sub of subs) set.add(sub)
+              } else {
+                let set = singleEventSubs.get(change)
+                if (!set) {
+                  set = new Set()
+                  singleEventSubs.set(change, set)
+                }
+                for (const sub of subs) set.add(sub)
+              }
+            }
+            collect(valRes.key)
+            if (prevRes.key !== undefined && prevRes.key !== valRes.key) {
+              collect(prevRes.key)
+            }
+          }
+          if (routedUnsafe) break
+        }
+        if (!routedUnsafe) {
+          for (const change of enrichedEvents) {
+            const subs = repeatedKeys.has(change.key)
+              ? repeatedKeySubs.get(change.key)
+              : singleEventSubs.get(change)
+            if (!subs) continue
             for (const sub of subs) {
               let list = deliveries.get(sub)
               if (!list) {
@@ -448,26 +558,20 @@ export class CollectionChangesManager<
               list.push(change)
             }
           }
-          addBucket(valKey)
-          if (prevKey !== undefined && prevKey !== valKey) addBucket(prevKey)
         }
       }
-      const ordered = [...deliveries.entries()]
-      if (ordered.length > 1) {
-        ordered.sort(
-          (a, b) =>
-            (this.subscriptionRoutes.get(a[0])?.order ?? 0) -
-            (this.subscriptionRoutes.get(b[0])?.order ?? 0),
+
+      if (!routedUnsafe) {
+        callbacks = [...deliveries.entries()].map(
+          ([subscription, events]) =>
+            () =>
+              subscription.emitEvents(events),
         )
       }
-      callbacks = ordered.map(
-        ([subscription, events]) =>
-          () =>
-            subscription.emitEvents(events),
-      )
-    } else {
-      const subscriptions = [...this.changeSubscriptions]
-      callbacks = subscriptions.map(
+    }
+
+    if (!callbacks) {
+      callbacks = snapshotSubscriptions.map(
         (subscription) => () => subscription.emitEvents(enrichedEvents),
       )
       if (rawEvents.length === 0) {

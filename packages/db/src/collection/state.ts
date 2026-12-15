@@ -190,6 +190,14 @@ export class CollectionStateManager<
   // apply new mutations incrementally in O(|delta|) instead of replaying all
   // active transactions and cloning the optimistic layers on every write.
   private newestActiveTransaction?: Transaction<any>
+  // True only when optimisticUpserts/optimisticDeletes/size reflect all active
+  // transactions and no sync commit or cross-collection settlement is in flight.
+  private overlayCurrent = false
+
+  /** Marks the incremental optimistic overlay stale so the next write recomputes. */
+  public invalidateOptimisticOverlay(): void {
+    this.overlayCurrent = false
+  }
 
   // A completed transaction's optimistic row is held only while a queued sync
   // transaction touches its key, so the drop and that sync transaction
@@ -587,6 +595,7 @@ export class CollectionStateManager<
     // internal sync-driven redraws; user-triggered work (triggeredByUserAction)
     // must run so live queries stay responsive during long commits.
     if (this.isCommittingSyncTransactions && !triggeredByUserAction) {
+      this.overlayCurrent = false
       return
     }
 
@@ -637,6 +646,7 @@ export class CollectionStateManager<
 
     // Update cached size
     this.size = this.calculateSize()
+    this.overlayCurrent = !this.isCommittingSyncTransactions
 
     // Collect events for changes
     const events: Array<InternalChangeMessage<TOutput, TKey>> = []
@@ -646,7 +656,13 @@ export class CollectionStateManager<
       previousRowOrigins,
       events,
     )
+    this.publishOptimisticEvents(events, triggeredByUserAction)
+  }
 
+  private publishOptimisticEvents(
+    events: Array<InternalChangeMessage<TOutput, TKey>>,
+    triggeredByUserAction: boolean,
+  ): void {
     // A user action publishes all its events. Otherwise the sync drain
     // already published the recently synced keys.
     const filteredEvents = triggeredByUserAction
@@ -668,9 +684,12 @@ export class CollectionStateManager<
     triggeredByUserAction: boolean = false,
   ): void {
     if (this.isCommittingSyncTransactions && !triggeredByUserAction) {
+      this.overlayCurrent = false
       return
     }
     if (
+      !this.overlayCurrent ||
+      this.isCommittingSyncTransactions ||
       this.lifecycle.isCleaningUp() ||
       this.discardedTransactions.has(transaction) ||
       transaction !== this.newestActiveTransaction ||
@@ -727,11 +746,7 @@ export class CollectionStateManager<
       )
     }
 
-    const filteredEvents = triggeredByUserAction
-      ? events
-      : events.filter((event) => !this.recentlySyncedKeys.has(event.key))
-    if (filteredEvents.length > 0) this.indexes.updateIndexes(filteredEvents)
-    this.changes.emitEvents(filteredEvents, triggeredByUserAction)
+    this.publishOptimisticEvents(events, triggeredByUserAction)
   }
 
   /**
@@ -1279,6 +1294,7 @@ export class CollectionStateManager<
       }
 
       // Set flag to prevent redundant optimistic state recalculations
+      this.overlayCurrent = false
       this.isCommittingSyncTransactions = true
 
       // First collect all keys that will be affected by sync operations
@@ -1573,6 +1589,7 @@ export class CollectionStateManager<
 
       // Update cached size after synced data changes
       this.size = this.calculateSize()
+      this.overlayCurrent = true
 
       // Update indexes for all events before emitting
       if (events.length > 0) {

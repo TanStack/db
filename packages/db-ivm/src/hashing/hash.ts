@@ -147,7 +147,7 @@ function objectParts(input: object): ObjectParts {
     if (input instanceof Map) return [MAP_MARKER, [], [...input.entries()]]
     if (input instanceof Set) return [SET_MARKER, [], [...input.values()]]
   }
-  return input instanceof Array
+  return Array.isArray(input)
     ? [ARRAY_MARKER, [input.length], input]
     : [OBJECT_MARKER, [], input]
 }

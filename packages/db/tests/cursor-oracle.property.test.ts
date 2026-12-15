@@ -16,6 +16,7 @@ import {
 import { withHistoryCleanup } from './optimistic-history-oracle.js'
 import { orderBy } from './cursor-order-terms.js'
 import { evaluateReferenceExpression } from './reference-expression-oracle.js'
+import type { BasicExpression } from '../src/query/ir.js'
 import type { Term } from './cursor-order-terms.js'
 import type { Observation, Verdict } from './oracle-config.js'
 
@@ -1372,7 +1373,7 @@ describe(`buildCursor properties`, () => {
     law: {
       statement: `For every ordered currentStateAsChanges read, adding a non-orderBy equality/inArray index preserves SQL-3VL results and exact tie-breaking parity (ReverseIndex desc / BTree asc when indexed; public iteration order when unindexed), keeps autoIndex:'eager' orderBy index creation, bounds reads for both selective filters and small-LIMIT high-match predicates, and rejects non-selective BTreeIndex/ReverseIndex buckets in O(1) without copying keys.`,
       authority: `packages/db/src/query/live/ARCHITECTURE.md Law 12 (Work), cursor.local-order iteration-order tie contract, and SQL 3VL semantics in index-optimization.ts; approved by maintainer (2026-12-14).`,
-      limits: `Single-column numeric orderBy with nulls:'last', numeric/string equality/inArray predicates, collections of 80..400 rows.`,
+      limits: `Single-column numeric orderBy with nulls:'first', numeric/string equality/inArray predicates, collections of 80..400 rows.`,
     },
     owns: [
       `src/collection/change-events.ts`,
@@ -1696,6 +1697,279 @@ describe(`buildCursor properties`, () => {
                   value: {
                     ...(entry.value as { baseKey: unknown; idxKey: unknown }),
                     idxKey: 1,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  type SelectiveEdgeHistory = {
+    scenario:
+      | `qualified-shadow-index`
+      | `throwing-date-literal`
+      | `nullish-tie-nulls-first`
+      | `nullish-tie-nulls-last`
+    rowCount: number
+  }
+
+  type SelectiveEdgeObs = {
+    baseKeys: Array<number>
+    indexedKeys: Array<number>
+    baseThrew: boolean
+    indexedThrew: boolean
+  }
+
+  oracleProperty<SelectiveEdgeHistory, { expectedKeys: Array<number> }>({
+    id: `cursor.selective-edge-parity`,
+    law: {
+      statement: `For every ordered snapshot with a non-orderBy filter index, explicitly qualified PropRefs strip their source alias consistently with single-row evaluation, throwing equality literals return empty without throwing, and nullish desc ties preserve ascending key tie order under both nulls:'first' and nulls:'last'.`,
+      authority: `Single-row evaluator PropRef path rule (evaluators.ts), predicate error isolation (change-events.ts), and ReverseIndex nullish tie contract.`,
+      limits: `8..32 row collections comparing orderBy-index-only baseline against orderBy + filter-index snapshots.`,
+    },
+    owns: [`src/collection/change-events.ts`],
+    histories: {
+      arbitrary: fc.record({
+        scenario: fc.constantFrom<SelectiveEdgeHistory[`scenario`]>(
+          `qualified-shadow-index`,
+          `throwing-date-literal`,
+          `nullish-tie-nulls-first`,
+          `nullish-tie-nulls-last`,
+        ),
+        rowCount: fc.integer({ min: 8, max: 32 }),
+      }),
+      runs: 25,
+      fixedSeeds: [20261215],
+      states: [
+        `qualified-shadow-index`,
+        `throwing-date-literal`,
+        `nullish-tie-nulls-first`,
+        `nullish-tie-nulls-last`,
+      ],
+      constructed: [
+        {
+          name: `qualified PropRef with shadowing nested index matches unindexed baseline`,
+          enters: [`qualified-shadow-index`],
+          build: (base): SelectiveEdgeHistory => ({
+            ...base,
+            scenario: `qualified-shadow-index`,
+            rowCount: 8,
+          }),
+        },
+        {
+          name: `throwing Date literal in indexed ordered snapshot isolates error`,
+          enters: [`throwing-date-literal`],
+          build: (base): SelectiveEdgeHistory => ({
+            ...base,
+            scenario: `throwing-date-literal`,
+            rowCount: 16,
+          }),
+        },
+        {
+          name: `desc nullish tie with nulls:first preserves ascending key order`,
+          enters: [`nullish-tie-nulls-first`],
+          build: (base): SelectiveEdgeHistory => ({
+            ...base,
+            scenario: `nullish-tie-nulls-first`,
+            rowCount: 16,
+          }),
+        },
+        {
+          name: `desc nullish tie with nulls:last preserves ascending key order`,
+          enters: [`nullish-tie-nulls-last`],
+          build: (base): SelectiveEdgeHistory => ({
+            ...base,
+            scenario: `nullish-tie-nulls-last`,
+            rowCount: 16,
+          }),
+        },
+      ],
+    },
+    model: (history) => ({
+      expectedKeys: history.scenario === `throwing-date-literal` ? [] : [1],
+    }),
+    driver: async (history, observe) => {
+      type EdgeRow = {
+        id: number
+        score: number | null | undefined
+        tag: string
+        source?: { tag: string }
+      }
+      const makeCol = (withFilterIndex: boolean, suffix: string) => {
+        let b!: () => void
+        let w!: (m: { type: `insert`; value: EdgeRow }) => void
+        let c!: () => void
+        let m!: () => void
+        const col = createCollection<EdgeRow, number>({
+          id: `sel-edge-${history.scenario}-${suffix}-${history.rowCount}`,
+          getKey: (r) => r.id,
+          startSync: true,
+          autoIndex: `off`,
+          defaultIndexType: BTreeIndex,
+          sync: {
+            sync: ({ begin, write, commit, markReady }) => {
+              b = begin
+              w = write
+              c = commit
+              m = markReady
+              return () => {}
+            },
+          },
+        })
+        const isNullish =
+          history.scenario === `nullish-tie-nulls-first` ||
+          history.scenario === `nullish-tie-nulls-last`
+        const nullsOpt =
+          history.scenario === `nullish-tie-nulls-last` ? `last` : `first`
+        col.createIndex((r) => r.score, {
+          options: isNullish
+            ? { compareOptions: { direction: `desc`, nulls: nullsOpt } }
+            : undefined,
+        })
+        if (withFilterIndex) {
+          if (history.scenario === `qualified-shadow-index`) {
+            col.createIndex((r) => r.source!.tag)
+          } else {
+            col.createIndex((r) => r.tag)
+          }
+        }
+        b()
+        for (let i = 1; i <= history.rowCount; i++) {
+          if (isNullish) {
+            w({
+              type: `insert`,
+              value: {
+                id: i,
+                score: i === 1 ? null : i === 2 ? undefined : i,
+                tag: i <= 2 ? `pick` : `other`,
+              },
+            })
+          } else {
+            w({
+              type: `insert`,
+              value: {
+                id: i,
+                score: i,
+                tag: i === 1 ? `pick` : `other`,
+                source: { tag: `other` },
+              },
+            })
+          }
+        }
+        c()
+        m()
+        return col
+      }
+
+      const baseline = makeCol(false, `base`)
+      const indexed = makeCol(true, `idx`)
+      try {
+        let where: BasicExpression<boolean>
+        let direction: `asc` | `desc` = `asc`
+        let nulls: `first` | `last` = `first`
+        if (history.scenario === `qualified-shadow-index`) {
+          where = new Func(`eq`, [
+            new PropRef([`source`, `tag`], `source`),
+            new Value(`pick`),
+          ])
+        } else if (history.scenario === `throwing-date-literal`) {
+          const badDate = new Date(0)
+          badDate.getTime = () => {
+            throw new Error(`bad date literal`)
+          }
+          where = new Func(`eq`, [new PropRef([`tag`]), new Value(badDate)])
+        } else {
+          where = new Func(`eq`, [new PropRef([`tag`]), new Value(`pick`)])
+          direction = `desc`
+          nulls =
+            history.scenario === `nullish-tie-nulls-last` ? `last` : `first`
+        }
+        const readOpts = {
+          where,
+          orderBy: [
+            {
+              expression: new PropRef([`score`]),
+              compareOptions: {
+                direction,
+                nulls,
+                stringSort: `locale` as const,
+              },
+            },
+          ],
+          limit: 1,
+        }
+        const runRead = (col: typeof baseline) => {
+          try {
+            const changes = col.currentStateAsChanges(readOpts)
+            return {
+              keys: Array.isArray(changes)
+                ? changes.map((change) => change.key)
+                : [],
+              threw: false,
+            }
+          } catch {
+            return { keys: [] as Array<number>, threw: true }
+          }
+        }
+        const baseRes = runRead(baseline)
+        const idxRes = runRead(indexed)
+        observe(`reach`, history.scenario)
+        observe(`result`, {
+          baseKeys: baseRes.keys,
+          indexedKeys: idxRes.keys,
+          baseThrew: baseRes.threw,
+          indexedThrew: idxRes.threw,
+        } satisfies SelectiveEdgeObs)
+      } finally {
+        await baseline.cleanup()
+        await indexed.cleanup()
+      }
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((e) => e.checkpoint === `result`)
+      if (!entry) {
+        return violation(`result`, `missing result`, `selective edge parity`)
+      }
+      const actual = entry.value as SelectiveEdgeObs
+      if (actual.baseThrew || actual.indexedThrew) {
+        return violation(
+          `result.threw`,
+          `unexpected throw: base=${actual.baseThrew} indexed=${actual.indexedThrew}`,
+          `selective edge parity`,
+        )
+      }
+      return (
+        differs(
+          `result.baseKeys`,
+          `selective edge parity`,
+          actual.baseKeys,
+          expected.expectedKeys,
+        ) ??
+        differs(
+          `result.indexedKeys`,
+          `selective edge parity`,
+          actual.indexedKeys,
+          expected.expectedKeys,
+        ) ??
+        pass
+      )
+    },
+    calibrations: [
+      {
+        name: `rejects shadowing nested index hiding root qualified PropRef match`,
+        history: {
+          constructed: `qualified PropRef with shadowing nested index matches unindexed baseline`,
+        },
+        law: `selective edge parity`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveEdgeObs),
+                    indexedKeys: [],
                   },
                 }
               : entry,

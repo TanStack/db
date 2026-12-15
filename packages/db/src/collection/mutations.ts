@@ -8,6 +8,7 @@ import { normalizeError } from '../utils/error.js'
 import { safeRandomUUID } from '../utils/uuid'
 import {
   applyTransactionMutationsAndCollect,
+  consumeExternalTransactionEdits,
   createTransaction,
   getActiveTransaction,
 } from '../transactions'
@@ -234,8 +235,9 @@ export class CollectionMutationsManager<
     // The Collection owns the request before its handler can write through
     // sync, so a confirmation written by the handler waits for settlement.
     this.state.trackTransaction(transaction)
+    const hadExternalEdits = consumeExternalTransactionEdits(transaction)
     const merged = applyTransactionMutationsAndCollect(transaction, mutations)
-    if (merged !== null) {
+    if (merged !== null && !hadExternalEdits) {
       this.state.applyOptimisticMutationsDelta(transaction, merged, true)
     } else {
       this.state.recomputeOptimisticState(true)

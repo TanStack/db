@@ -864,8 +864,14 @@ function createQueryRuntime(
   const observers = new IndexedObserverMap()
   const state: QueryCollectionState = { observers }
   const getQueryCache = (): QueryCache => queryClient.getQueryCache()
-  const findCachedQuery = (queryKey: QueryKey): AnyQuery | undefined =>
-    getQueryCache().find({ queryKey, exact: true })
+  const findCachedQuery = (targetKey: QueryKey): AnyQuery | undefined => {
+    const queryHash = queryClient.defaultQueryOptions({
+      queryKey: targetKey,
+    }).queryHash
+    return queryHash
+      ? getQueryCache().get(queryHash)
+      : getQueryCache().find({ queryKey: targetKey, exact: true })
+  }
   const getQuery = (
     observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
   ): AnyQuery => observer.getCurrentQuery()
@@ -960,7 +966,9 @@ function createQueryRuntime(
   }
 
   const captureFetchResult = (query: AnyQuery, fetchStart: number): void => {
-    for (const hashedQueryKey of getLogicalHashes(query)) {
+    const logicals = physicalToLogicalHashes.get(query.queryHash)
+    if (!logicals) return
+    for (const hashedQueryKey of logicals) {
       const observer = observers.get(hashedQueryKey)
       if (!observer || getQuery(observer) !== query) continue
       const result = getResult(observer)
@@ -1991,7 +1999,6 @@ function createQueryRuntime(
       const hashes = new Set(hashToQueryKey.keys())
       unsubscribes.clear()
       observers.clear()
-      physicalToLogicalHashes.clear()
       hashToQueryKey.clear()
       queryRefCounts.clear()
       for (const query of existingQueries) ownedCacheQueries.delete(query)

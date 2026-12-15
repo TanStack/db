@@ -102,7 +102,11 @@ export class BTreeIndex<
       this.valueMap.delete(exact)
       group.buckets?.delete(exact)
     }
-    if (group.keys.size && Object.is(group.representativeKey, key)) {
+    if (
+      group.keys.size &&
+      (group.representativeKey === key ||
+        (Number.isNaN(group.representativeKey) && Number.isNaN(key)))
+    ) {
       // Advancing one iterator skips each removed Map slot at most once.
       const [nextKey, nextValue] = (group.nextRepresentative ??=
         group.keys.entries()).next().value as [TKey, any]

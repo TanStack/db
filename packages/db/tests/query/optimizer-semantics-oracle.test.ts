@@ -41,7 +41,7 @@ import {
 } from '../../src/query/builder/functions.js'
 import { CollectionRef, Func, PropRef } from '../../src/query/ir.js'
 import { mockSyncCollectionOptions, stripVirtualProps } from '../utils.js'
-import { oracleProperty } from '../oracle-config.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -612,12 +612,22 @@ describe(`optimizer residual convergence`, () => {
     check: forwardAssertionJudgment,
   })
 
-  oracleProperty({
+  type DeepStackSpec =
+    | { kind: `direct`; op: `and` | `or`; depth: number }
+    | { kind: `queryref-join-or`; depth: number }
+    | { kind: `empty-and-pair` }
+
+  type DeepStackObs = {
+    threw: boolean
+    ids: Array<number>
+  }
+
+  oracleProperty<DeepStackSpec, DeepStackObs>({
     id: `optimizer-semantics.deep-and-stack-safety`,
     law: {
-      statement: `Deep left-nested AND and OR chains (up to 4,000 terms with decisive true, false, and null/UNKNOWN operands) optimize and compile without overflowing the JavaScript call stack and publish the exact rows matching the independent 3VL model.`,
+      statement: `Deep left-nested AND and OR chains (up to 4,000 terms with decisive true, false, and null/UNKNOWN operands, including pushdown through a joined QueryRef) and empty AND pairs optimize and compile without overflowing the JavaScript call stack or throwing optimizer errors and publish the exact rows matching the independent 3VL model.`,
       authority: `AGENTS.md Algorithm Efficiency rule and src/query/optimizer.ts / evaluators.ts SQL 3VL logical contract.`,
-      limits: `Enumerated operators AND/OR at depths 50 and 4,000 with decisive matching, rejecting, and nullish rows.`,
+      limits: `Enumerated direct AND/OR chains at depths 50 and 4,000, joined QueryRef 4,000-deep OR pushdown, and direct IR empty AND pair.`,
     },
     owns: [
       `src/query/optimizer.ts#optimizeQuery`,
@@ -625,84 +635,184 @@ describe(`optimizer residual convergence`, () => {
       `src/query/compiler/evaluators.ts`,
     ],
     histories: [
-      { op: `and` as const, depth: 50 },
-      { op: `and` as const, depth: 4000 },
-      { op: `or` as const, depth: 50 },
-      { op: `or` as const, depth: 4000 },
+      { kind: `direct` as const, op: `and` as const, depth: 50 },
+      { kind: `direct` as const, op: `and` as const, depth: 4000 },
+      { kind: `direct` as const, op: `or` as const, depth: 50 },
+      { kind: `direct` as const, op: `or` as const, depth: 4000 },
+      { kind: `queryref-join-or` as const, depth: 4000 },
+      { kind: `empty-and-pair` as const },
     ],
-    label: ({ op, depth }) =>
-      `optimizes ${depth} nested ${op.toUpperCase()} terms without stack overflow`,
+    label: (spec) =>
+      spec.kind === `direct`
+        ? `optimizes ${spec.depth} nested ${spec.op.toUpperCase()} terms without stack overflow`
+        : spec.kind === `queryref-join-or`
+          ? `pushes ${spec.depth} nested OR terms through joined QueryRef without stack overflow`
+          : `optimizes two empty AND clauses as identity true without throwing`,
     resolve: (spec) => spec,
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) =>
-      recordAssertionJudgment(
-        `optimizer semantics`,
-        plan,
-        observe,
-        async () => {
-          type DeepRow = { id: number; v: number | null; keep: boolean }
-          const sourceRows: Array<DeepRow> = [
-            { id: 1, v: 1, keep: true },
-            { id: 2, v: 0, keep: true },
-            { id: 3, v: null, keep: true },
-            { id: 4, v: 1, keep: false },
-          ]
-          // Independent 3VL model:
-          // - AND: eq(v, 1) AND (depth copies of gte(id, 0)) AND eq(keep, true)
-          //   => only rows with v === 1 && id >= 0 && keep === true
-          // - OR: eq(v, 999) OR (depth copies of eq(v, -1)) OR eq(v, 1)
-          //   => only rows with v === 1 (null yields UNKNOWN, not true)
-          const expectedIds = sourceRows
-            .filter((row) =>
-              plan.op === `and`
-                ? row.v === 1 && row.id >= 0 && row.keep === true
-                : row.v === 1,
-            )
-            .map((row) => row.id)
-          const col = createCollection<DeepRow, number>({
-            id: `deep-${plan.op}-stack-${plan.depth}`,
-            getKey: (row) => row.id,
-            startSync: true,
-            sync: {
-              sync: ({ begin, write, commit, markReady }) => {
-                begin()
-                for (const row of sourceRows) {
-                  write({ type: `insert`, value: row })
-                }
-                commit()
-                markReady()
-                return () => {}
-              },
-            },
-          })
-          const q = createLiveQueryCollection((qb) =>
-            qb.from({ r: col }).where(({ r }) => {
-              if (plan.op === `and`) {
-                let expr = eq(r.v, 1)
-                for (let i = 0; i < plan.depth; i++) {
-                  expr = and(expr, gte(r.id, 0))
-                }
-                return and(expr, eq(r.keep, true))
-              }
-              let expr = eq(r.v, 999)
-              for (let i = 0; i < plan.depth; i++) {
-                expr = or(expr, eq(r.v, -1))
-              }
-              return or(expr, eq(r.v, 1))
-            }),
-          )
-          try {
-            await q.preload()
-            expect(q.toArray.map((r) => r.id).sort((a, b) => a - b)).toEqual(
-              expectedIds,
-            )
-          } finally {
-            await q.cleanup()
-            await col.cleanup()
-          }
+    model: (spec): DeepStackObs => {
+      if (spec.kind === `empty-and-pair`) {
+        return { threw: false, ids: [1, 2, 3, 4] }
+      }
+      if (spec.kind === `queryref-join-or`) {
+        return { threw: false, ids: [1, 4] }
+      }
+      return {
+        threw: false,
+        ids: spec.op === `and` ? [1] : [1, 4],
+      }
+    },
+    driver: async (plan, observe) => {
+      type DeepRow = { id: number; v: number | null; keep: boolean }
+      const sourceRows: Array<DeepRow> = [
+        { id: 1, v: 1, keep: true },
+        { id: 2, v: 0, keep: true },
+        { id: 3, v: null, keep: true },
+        { id: 4, v: 1, keep: false },
+      ]
+      const col = createCollection<DeepRow, number>({
+        id: `deep-stack-${plan.kind}-${`depth` in plan ? plan.depth : 0}`,
+        getKey: (row) => row.id,
+        startSync: true,
+        sync: {
+          sync: ({ begin, write, commit, markReady }) => {
+            begin()
+            for (const row of sourceRows) {
+              write({ type: `insert`, value: row })
+            }
+            commit()
+            markReady()
+            return () => {}
+          },
         },
-      ),
-    check: forwardAssertionJudgment,
+      })
+      if (plan.kind === `empty-and-pair`) {
+        let threw = false
+        let ids: Array<number> = []
+        try {
+          const { optimizedQuery } = optimizeQuery({
+            from: new CollectionRef(col as never, `r`),
+            where: [new Func(`and`, []), new Func(`and`, [])],
+          })
+          // If optimizer preserves identity true without throwing, every row matches.
+          if ((optimizedQuery.where?.length ?? 0) === 0) {
+            ids = sourceRows.map((r) => r.id)
+          }
+        } catch {
+          threw = true
+        } finally {
+          await col.cleanup()
+        }
+        observe(`result`, { threw, ids } satisfies DeepStackObs)
+        return
+      }
+
+      if (plan.kind === `queryref-join-or`) {
+        const right = createCollection<{ id: number }, number>({
+          id: `deep-stack-right-${plan.depth}`,
+          getKey: (row) => row.id,
+          startSync: true,
+          sync: {
+            sync: ({ begin, write, commit, markReady }) => {
+              begin()
+              for (const row of sourceRows) {
+                write({ type: `insert`, value: { id: row.id } })
+              }
+              commit()
+              markReady()
+              return () => {}
+            },
+          },
+        })
+        let threw = false
+        let ids: Array<number> = []
+        let q: ReturnType<typeof createLiveQueryCollection> | undefined
+        try {
+          q = createLiveQueryCollection((qb) => {
+            const sub = qb
+              .from({ r: col })
+              .select(({ r }) => ({ id: r.id, v: r.v }))
+            return qb
+              .from({ s: sub })
+              .join({ j: right }, ({ s, j }) => eq(s.id, j.id))
+              .where(({ s }) => {
+                let expr = eq(s.v, 999)
+                for (let i = 0; i < plan.depth; i++) {
+                  expr = or(expr, eq(s.v, -1))
+                }
+                return or(expr, eq(s.v, 1))
+              })
+              .select(({ s }) => ({ id: s.id }))
+          })
+          await q.preload()
+          ids = q.toArray
+            .map((r) => (r as { id: number }).id)
+            .sort((a, b) => a - b)
+        } catch {
+          threw = true
+        } finally {
+          await q?.cleanup()
+          await right.cleanup()
+          await col.cleanup()
+        }
+        observe(`result`, { threw, ids } satisfies DeepStackObs)
+        return
+      }
+
+      let threw = false
+      let ids: Array<number> = []
+      let q: ReturnType<typeof createLiveQueryCollection> | undefined
+      try {
+        q = createLiveQueryCollection((qb) =>
+          qb.from({ r: col }).where(({ r }) => {
+            if (plan.op === `and`) {
+              let expr = eq(r.v, 1)
+              for (let i = 0; i < plan.depth; i++) {
+                expr = and(expr, gte(r.id, 0))
+              }
+              return and(expr, eq(r.keep, true))
+            }
+            let expr = eq(r.v, 999)
+            for (let i = 0; i < plan.depth; i++) {
+              expr = or(expr, eq(r.v, -1))
+            }
+            return or(expr, eq(r.v, 1))
+          }),
+        )
+        await q.preload()
+        ids = q.toArray
+          .map((r) => (r as { id: number }).id)
+          .sort((a, b) => a - b)
+      } catch {
+        threw = true
+      } finally {
+        await q?.cleanup()
+        await col.cleanup()
+      }
+      observe(`result`, { threw, ids } satisfies DeepStackObs)
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((e) => e.checkpoint === `result`)
+      if (!entry) {
+        return violation(`result`, `missing result`, `deep predicate stack safety`)
+      }
+      return (
+        differs(`result`, `deep predicate stack safety`, entry.value, expected) ??
+        pass
+      )
+    },
+    calibrations: [
+      {
+        name: `rejects stack overflow on joined QueryRef 4000-deep OR pushdown`,
+        history: { enumerated: 4 },
+        law: `deep predicate stack safety`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? { ...entry, value: { threw: true, ids: [] } }
+              : entry,
+          ),
+      },
+    ],
   })
 })
 

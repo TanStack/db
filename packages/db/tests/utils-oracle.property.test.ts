@@ -1468,6 +1468,7 @@ describe(`shared-reference DAG comparison work`, () => {
   type MemoSoundnessHistory = {
     caseKind:
       | `shared-cycle-conflict`
+      | `inactive-shortcut-then-rebound-cycle`
       | `weakset-no-mutation`
       | `weakset-preloaded-unequal`
     leaf: number
@@ -1480,6 +1481,7 @@ describe(`shared-reference DAG comparison work`, () => {
 
   const memoSoundnessStates = [
     `shared-cycle-conflict`,
+    `inactive-shortcut-then-rebound-cycle`,
     `weakset-no-mutation`,
     `weakset-preloaded-unequal`,
   ] as const
@@ -1490,7 +1492,7 @@ describe(`shared-reference DAG comparison work`, () => {
   >({
     id: `utils.memo-soundness`,
     law: {
-      statement: `For every cyclic graph sharing references across operands and every WeakSet operand with enumerable properties, deepEquals and sameRowValue preserve exact unmemoized cycle semantics and never mutate caller WeakSet contents.`,
+      statement: `For every cyclic graph sharing references across operands (including pairs first proven via an inactive identical-reference shortcut and later revisited under an active conflicting ancestor binding) and every WeakSet operand with enumerable properties, deepEquals and sameRowValue preserve exact unmemoized cycle semantics and never mutate caller WeakSet contents.`,
       authority: `src/utils.ts deepEquals / sameRowValue cycle and immutability contract.`,
       limits: `Covers cross-operand shared cycles revisiting a pair under conflicting ancestor bindings, plus WeakSet instances carrying enumerable fields.`,
     },
@@ -1499,6 +1501,7 @@ describe(`shared-reference DAG comparison work`, () => {
       arbitrary: fc.record({
         caseKind: fc.constantFrom(
           `shared-cycle-conflict`,
+          `inactive-shortcut-then-rebound-cycle`,
           `weakset-no-mutation`,
           `weakset-preloaded-unequal`,
         ),
@@ -1511,17 +1514,31 @@ describe(`shared-reference DAG comparison work`, () => {
         {
           name: `cross-operand cycle revisits pair under conflicting ancestor binding`,
           enters: [`shared-cycle-conflict`],
-          build: (base) => ({ ...base, caseKind: `shared-cycle-conflict` }),
+          build: (base): MemoSoundnessHistory => ({
+            ...base,
+            caseKind: `shared-cycle-conflict`,
+          }),
+        },
+        {
+          name: `pair proven via inactive identical-reference shortcut rejects conflicting rebound cycle`,
+          enters: [`inactive-shortcut-then-rebound-cycle`],
+          build: (base): MemoSoundnessHistory => ({
+            ...base,
+            caseKind: `inactive-shortcut-then-rebound-cycle`,
+          }),
         },
         {
           name: `WeakSet operands are never mutated by memo storage`,
           enters: [`weakset-no-mutation`],
-          build: (base) => ({ ...base, caseKind: `weakset-no-mutation` }),
+          build: (base): MemoSoundnessHistory => ({
+            ...base,
+            caseKind: `weakset-no-mutation`,
+          }),
         },
         {
           name: `preloaded WeakSet operand cannot trigger false equality`,
           enters: [`weakset-preloaded-unequal`],
-          build: (base) => ({
+          build: (base): MemoSoundnessHistory => ({
             ...base,
             caseKind: `weakset-preloaded-unequal`,
           }),
@@ -1534,6 +1551,26 @@ describe(`shared-reference DAG comparison work`, () => {
     }),
     driver: (history, observe) => {
       observe(`reach`, history.caseKind)
+      if (history.caseKind === `inactive-shortcut-then-rebound-cycle`) {
+        // 7-record witness: x -> a -> z -> x, y -> c -> z, b -> w -> y.
+        // Comparing [x, a] with [y, b]: (x, y) first hits z === z while z is
+        // inactive; later (a, b) reaches (x, y) with a bound to b, which must
+        // reject (a, c) rather than reusing a cached (x, y) proof.
+        const z: Record<string, unknown> = { tag: history.leaf, next: null }
+        const a: Record<string, unknown> = { tag: history.leaf, next: z }
+        const x: Record<string, unknown> = { tag: history.leaf, next: a }
+        z.next = x
+        const c: Record<string, unknown> = { tag: history.leaf, next: z }
+        const y: Record<string, unknown> = { tag: history.leaf, next: c }
+        const w: Record<string, unknown> = { tag: history.leaf, next: y }
+        const b: Record<string, unknown> = { tag: history.leaf, next: w }
+        const equal = deepEquals([x, a], [y, b]) || sameRowValue([x, a], [y, b])
+        observe(`result`, {
+          equal,
+          weakSetMutated: false,
+        } satisfies MemoSoundnessObs)
+        return
+      }
       if (history.caseKind === `shared-cycle-conflict`) {
         const a: Record<string, unknown> = { tag: history.leaf }
         const c: Record<string, unknown> = { a }

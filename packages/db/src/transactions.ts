@@ -93,6 +93,7 @@ export class TransactionScope {
     try {
       transactionScopedScheduler.flush(transaction.id)
     } finally {
+      transactionScopedScheduler.clear(transaction.id)
       if (!contextAlreadyCleared) this.clearTransactionContext(transaction)
     }
   }
@@ -343,6 +344,17 @@ export function getActiveTransaction(): Transaction | undefined {
 const transactionSettlements = new WeakMap<object, unknown>()
 const transactionMutationIndices = new WeakMap<object, Map<string, number>>()
 const transactionCaptureCallbacks = new WeakMap<object, () => void>()
+const transactionExternalEdits = new WeakSet<object>()
+
+/**
+ * @internal Consumes whether `transaction.applyMutations()` mutated
+ * `transaction.mutations` directly outside `CollectionMutationsManager`.
+ */
+export function consumeExternalTransactionEdits(transaction: object): boolean {
+  if (!transactionExternalEdits.has(transaction)) return false
+  transactionExternalEdits.delete(transaction)
+  return true
+}
 
 function getMutationIndices(transaction: object): Map<string, number> {
   let indices = transactionMutationIndices.get(transaction)
@@ -373,25 +385,32 @@ function rebuildMutationIndicesFor(
 export function applyTransactionMutationsAndCollect<T extends object>(
   transaction: Transaction<T>,
   mutations: Array<PendingMutation<any>>,
+  rebuildIndices: boolean = false,
 ): Array<PendingMutation<T>> | null {
   transactionCaptureCallbacks.get(transaction)?.()
   let indices = getMutationIndices(transaction)
-  if (indices.size !== transaction.mutations.length) {
+  if (rebuildIndices || indices.size !== transaction.mutations.length) {
     indices = rebuildMutationIndicesFor(transaction)
   }
 
   // Stage every merge before mutating `transaction.mutations` or `indices` so
   // a thrown invalid combination (e.g. delete + update) leaves state atomic,
-  // and bulk cancellations compact once in O(N) instead of splicing per key.
-  const stagedByKey = new Map<string, PendingMutation<T> | null>()
-  const stagedOrder: Array<string> = []
+  // cancel+revive appends in sequential handler order, and bulk cancellations
+  // compact once in O(N) instead of splicing per key.
+  const stagedByKey = new Map<
+    string,
+    { mutation: PendingMutation<T> | null; replaceExisting: boolean }
+  >()
   let requiresFullRecompute = false
 
   for (const newMutation of mutations) {
     const globalKey = newMutation.globalKey
+    const staged = stagedByKey.get(globalKey)
     let existingMutation: PendingMutation<T> | undefined
-    if (stagedByKey.has(globalKey)) {
-      existingMutation = stagedByKey.get(globalKey) ?? undefined
+    let replaceExisting: boolean
+    if (staged !== undefined) {
+      existingMutation = staged.mutation ?? undefined
+      replaceExisting = staged.replaceExisting
     } else {
       let existingIndex = indices.get(globalKey)
       if (
@@ -406,6 +425,7 @@ export function applyTransactionMutationsAndCollect<T extends object>(
         existingIndex !== undefined
           ? transaction.mutations[existingIndex]
           : undefined
+      replaceExisting = existingIndex !== undefined
     }
 
     const mergeResult = existingMutation
@@ -414,32 +434,49 @@ export function applyTransactionMutationsAndCollect<T extends object>(
 
     if (mergeResult === null) {
       requiresFullRecompute = true
-    } else if (existingMutation?.optimistic && !mergeResult.optimistic) {
-      requiresFullRecompute = true
+      stagedByKey.delete(globalKey)
+      stagedByKey.set(globalKey, { mutation: null, replaceExisting: false })
+    } else {
+      if (existingMutation?.optimistic && !mergeResult.optimistic) {
+        requiresFullRecompute = true
+      }
+      if (staged !== undefined && staged.mutation === null) {
+        // Key was canceled earlier in this batch and is now revived: append
+        // after intermediate keys to preserve sequential handler order.
+        stagedByKey.delete(globalKey)
+        stagedByKey.set(globalKey, {
+          mutation: mergeResult,
+          replaceExisting: false,
+        })
+      } else {
+        stagedByKey.set(globalKey, {
+          mutation: mergeResult,
+          replaceExisting,
+        })
+      }
     }
-
-    if (!stagedByKey.has(globalKey)) stagedOrder.push(globalKey)
-    stagedByKey.set(globalKey, mergeResult)
   }
 
   const mergedResults: Array<PendingMutation<T>> = []
   let canceledIndices: Set<number> | undefined
 
-  for (const globalKey of stagedOrder) {
-    const mergeResult = stagedByKey.get(globalKey)
+  for (const [globalKey, entry] of stagedByKey) {
     const existingIndex = indices.get(globalKey)
-    if (mergeResult === null || mergeResult === undefined) {
+    if (entry.mutation === null) {
       if (existingIndex !== undefined) {
         ;(canceledIndices ??= new Set()).add(existingIndex)
         indices.delete(globalKey)
       }
-    } else if (existingIndex === undefined) {
-      indices.set(globalKey, transaction.mutations.length)
-      transaction.mutations.push(mergeResult)
-      mergedResults.push(mergeResult)
+    } else if (entry.replaceExisting && existingIndex !== undefined) {
+      transaction.mutations[existingIndex] = entry.mutation
+      mergedResults.push(entry.mutation)
     } else {
-      transaction.mutations[existingIndex] = mergeResult
-      mergedResults.push(mergeResult)
+      if (existingIndex !== undefined) {
+        ;(canceledIndices ??= new Set()).add(existingIndex)
+      }
+      indices.set(globalKey, transaction.mutations.length)
+      transaction.mutations.push(entry.mutation)
+      mergedResults.push(entry.mutation)
     }
   }
 
@@ -687,7 +724,14 @@ class Transaction<T extends object = Record<string, unknown>> {
    * @param mutations - Array of new mutations to apply
    */
   applyMutations(mutations: Array<PendingMutation<any>>): void {
-    applyTransactionMutationsAndCollect(this, mutations)
+    applyTransactionMutationsAndCollect(this, mutations, true)
+    transactionExternalEdits.add(this)
+    for (const collection of this.collections) {
+      collection._state.invalidateOptimisticOverlay()
+    }
+    for (const mutation of mutations) {
+      mutation.collection._state.invalidateOptimisticOverlay()
+    }
   }
 
   /**
@@ -779,6 +823,9 @@ class Transaction<T extends object = Record<string, unknown>> {
     for (const mutation of this.mutations) collections.add(mutation.collection)
     const settled = this.state === `completed` || this.state === `failed`
     if (settled) this.collections.clear()
+    for (const collection of collections) {
+      collection._state.invalidateOptimisticOverlay()
+    }
     const errors: Array<unknown> = []
     for (const collection of collections) {
       try {

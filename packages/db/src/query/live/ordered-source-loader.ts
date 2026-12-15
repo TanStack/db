@@ -906,8 +906,7 @@ export class OrderedSourceLoader {
         : [this.info.valueExtractorForRawRow(biggest)]
     const boundary = minValues?.[0]
     if (
-      this.lastPage !== undefined &&
-      this.lastPage.count >= count &&
+      this.lastPage?.count === count &&
       sameBoundaryValue(this.lastPage.boundary, boundary)
     ) {
       // A non-repair page runs only with idle work, where finishing is a no-op.
