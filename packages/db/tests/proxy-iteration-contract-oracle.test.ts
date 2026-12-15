@@ -5,12 +5,7 @@ import { createChangeProxy, withChangeTracking } from '../src/proxy.js'
 import { asProductionError } from './oracle-error-observation'
 import { registerReplacement } from './proxy-replacement-oracle'
 import { expectMembers, protocols, visit } from './proxy-iteration-fixture.js'
-import {
-  differs,
-  oracleCellId,
-  oracleProperty,
-  pass,
-} from './oracle-config.js'
+import { differs, oracleCellId, oracleProperty, pass } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
