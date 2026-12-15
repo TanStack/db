@@ -13,6 +13,7 @@
  * loadSubset(target, { orderBy, cursor, limit: 1 }) // → every whereCurrent row and the first whereFrom row, in that order
  * loadSubset(target, { orderBy: [v, w] })  // → rows that v ties (2 and 2n, { a: 1 } and { a: 2 }) in the order of w
  * loadSubset(target, { orderBy: v, offset: 1 }) // → rows tied on every clause by storage key: 10 before 2 before 'a'
+ * subscription.requestLimitedSnapshot({ orderBy, limit: 1, minValues: [2] }) // → loadSubset: the rows tied with 2 (2n among them), then '1'
  * ```
  *
  * Why is `new Date(5)` after `2` and before `10n`? SQLite persistence stores a
@@ -35,7 +36,10 @@
  * as `-0`), and text by UTF-16 code units, as JavaScript compares strings.
  * The window is the offset and limit of the request; a cursor request returns
  * its complete whereCurrent tie and the first `limit` rows of whereFrom, as
- * `CursorExpressions` describes.
+ * `CursorExpressions` describes. A live query's next page continues from a
+ * boundary, the value of the last row it holds, and owes the boundary's tie
+ * and the rows after it in the core order, whatever the predicates select:
+ * the continuation law at the end of the file owns that page.
  *
  * The law: for every set of persisted rows of these kinds and keys,
  * `loadSubset` returns the rows of its window or cursor page in the core
@@ -70,15 +74,19 @@
  * strings of at most two characters from a, B, 0, -, é, U+FFFD and an emoji;
  * lone surrogates are not generated. The WHERE prefilter and the cursor
  * predicates are judged by the boolean-arity and cursor owners; here the
- * cursor predicates select rows by a boolean field. One in-memory
- * `node:sqlite` database, no reopen, no host.
+ * cursor predicates of the order law select rows by a boolean field, in a
+ * cursor without a boundary. One in-memory `node:sqlite` database, no
+ * reopen, no host.
  */
 import { fc } from '@fast-check/vitest'
 import { Temporal } from 'temporal-polyfill'
 import { afterEach, beforeEach, vi } from 'vitest'
-import { IR } from '@tanstack/db'
+import { BTreeIndex, IR, createCollection } from '@tanstack/db'
 import { differs, oracleProperty, pass } from '../../db/tests/oracle-config'
-import { SQLiteCorePersistenceAdapter } from '../src'
+import {
+  SQLiteCorePersistenceAdapter,
+  toTransportedLoadSubsetOptions,
+} from '../src'
 import { createSerializedNodeSqliteDriver } from './helpers/node-sqlite-driver'
 import type { LoadSubsetOptions } from '@tanstack/db'
 
@@ -119,9 +127,16 @@ type History = {
   rows: Array<Row>
   // Whether `orderBy` has a second clause, `w` ascending.
   second: boolean
-  route: `window` | `cursor`
+  route: `window` | `cursor` | `continuation`
   // A missing limit reads every row of the window.
   limit: number | undefined
+  // The size of a continuation's first page; the other routes ignore it. A
+  // continuation's limit is its next page's, at least 1, as
+  // `requestLimitedSnapshot` requires.
+  first: number
+  // Whether a continuation's request first crosses the coordinator wire, as
+  // `toTransportedLoadSubsetOptions` projects it for another tab.
+  transport: `direct` | `wire`
   // Only a window request carries an offset; a cursor request uses its
   // cursor instead ("The sync layer can use this instead of `cursor`").
   offset: number
@@ -161,18 +176,21 @@ function sortKey({ kind, at }: Row): [number, number] {
 // How two rows compare on every clause, without their keys: the first clause
 // by class, value and null place, then `w` when the history has a second
 // clause.
-function compareClauses(history: History, left: Row, right: Row): number {
-  const sign = history.direction === `asc` ? 1 : -1
-  const first = (): number => {
-    if (isNull(left.kind) || isNull(right.kind)) {
-      if (isNull(left.kind) && isNull(right.kind)) return 0
-      return isNull(left.kind) === (history.nulls === `first`) ? -1 : 1
-    }
-    const [leftClass, leftValue] = sortKey(left)
-    const [rightClass, rightValue] = sortKey(right)
-    return sign * (leftClass - rightClass || leftValue - rightValue)
+function compareFirstClause(history: History, left: Row, right: Row): number {
+  if (isNull(left.kind) || isNull(right.kind)) {
+    if (isNull(left.kind) && isNull(right.kind)) return 0
+    return isNull(left.kind) === (history.nulls === `first`) ? -1 : 1
   }
-  return first() || (history.second ? left.w - right.w : 0)
+  const sign = history.direction === `asc` ? 1 : -1
+  const [leftClass, leftValue] = sortKey(left)
+  const [rightClass, rightValue] = sortKey(right)
+  return sign * (leftClass - rightClass || leftValue - rightValue)
+}
+function compareClauses(history: History, left: Row, right: Row): number {
+  return (
+    compareFirstClause(history, left, right) ||
+    (history.second ? left.w - right.w : 0)
+  )
 }
 
 // The storage-key order (maintainer decision, 2026-12-10): every number key
@@ -235,10 +253,47 @@ const owedKeys = (history: History, tie: TieRule) =>
     keyLabel(history.rows[position]!.key),
   )
 
-type Owed = { keys: Array<string> }
+// `keys` is the page a request returns; a continuation also owes `next`, the
+// page after its first page.
+type Owed = { keys: Array<string>; next?: Array<string> }
+
+// Core builds a cursor for a nullish, numeric or string boundary. For an
+// array, a plain object or a Temporal value it builds no `whereCurrent`, so
+// the request pages by offset alone.
+const cursorless = (kind: Kind) =>
+  kind === `Array` || kind === `Object` || kind === `Temporal`
+
+// The rows a continuation owes, as positions in the owed order: the first
+// page, then the next page. With a cursor the next page is the boundary's tie
+// on the first clause (rows of the first page among them, which core skips as
+// sent) and the first `limit` rows after it, as `CursorExpressions`
+// describes; without one it is the offset window after the first page.
+function continuationPages(
+  history: History,
+): [first: Array<number>, next: Array<number>] {
+  const positions = ordered(history, byStorageKey)
+  const first = Math.min(history.first, positions.length)
+  const limit = history.limit!
+  const boundary = history.rows[positions[first - 1]!]!
+  const sign = (position: number) =>
+    compareFirstClause(history, history.rows[position]!, boundary)
+  return [
+    positions.slice(0, first),
+    cursorless(boundary.kind)
+      ? positions.slice(first, first + limit)
+      : [
+          ...positions.filter((position) => sign(position) === 0),
+          ...positions.filter((position) => sign(position) > 0).slice(0, limit),
+        ],
+  ]
+}
 
 function model(history: History): Owed {
-  return { keys: owedKeys(history, byStorageKey) }
+  if (history.route !== `continuation`)
+    return { keys: owedKeys(history, byStorageKey) }
+  const label = (position: number) => keyLabel(history.rows[position]!.key)
+  const [first, next] = continuationPages(history)
+  return { keys: first.map(label), next: next.map(label) }
 }
 
 // A string's value. Lexical strings are digits, whose code-unit order is the
@@ -295,8 +350,8 @@ const secondClause: IR.OrderByClause = {
 
 // `mode` is the string sort that the request names: the history's own, or
 // another one for a calibration.
-function request(history: History, mode = history.mode): LoadSubsetOptions {
-  const orderBy: IR.OrderBy = [
+function orderByOf(history: History, mode = history.mode): IR.OrderBy {
+  return [
     {
       expression: orderedValue,
       compareOptions: {
@@ -309,6 +364,10 @@ function request(history: History, mode = history.mode): LoadSubsetOptions {
     },
     ...(history.second ? [secondClause] : []),
   ]
+}
+
+function request(history: History, mode = history.mode): LoadSubsetOptions {
+  const orderBy = orderByOf(history, mode)
   return history.route === `window`
     ? { orderBy, limit: history.limit, offset: history.offset }
     : {
@@ -326,6 +385,7 @@ async function driver(
   history: History,
   observe: (checkpoint: string, value: unknown) => void,
   mode = history.mode,
+  strip?: (sent: LoadSubsetOptions) => LoadSubsetOptions,
 ): Promise<void> {
   const database = new DatabaseSync(`:memory:`)
   try {
@@ -350,6 +410,10 @@ async function driver(
       }),
     })
     try {
+      if (history.route === `continuation`) {
+        await continueFirstPage(adapter, history, observe, strip)
+        return
+      }
       const rows = await adapter.loadSubset(target, request(history, mode))
       observe(`loaded`, { keys: rows.map(({ key }) => keyLabel(key)) })
     } catch (error) {
@@ -362,7 +426,82 @@ async function driver(
   }
 }
 
+/**
+ * A continuation pages as a live query does. It reads a first page of
+ * `first` rows and takes the ordered value of the page's last row, as the
+ * adapter returned it, as the boundary. Then core's own
+ * `CollectionSubscription.requestLimitedSnapshot` asks for the next page
+ * from that boundary (`minValues`), with the limit and an offset of the rows
+ * already acquired, as the ordered loader asks. The subscription's
+ * Collection is on demand and holds no row, so the request is the whole
+ * page; its `loadSubset` hands the request to the adapter unchanged, or as
+ * the coordinator wire projects it: the wire promises that the request's
+ * whole meaning survives the transport, so the projected request owes the
+ * same page. `strip` is a calibration's change to that request.
+ */
+async function continueFirstPage(
+  adapter: SQLiteCorePersistenceAdapter,
+  history: History,
+  observe: (checkpoint: string, value: unknown) => void,
+  strip: (sent: LoadSubsetOptions) => LoadSubsetOptions = (sent) => sent,
+): Promise<void> {
+  const orderBy = orderByOf(history)
+  const firstPage = await adapter.loadSubset(target, {
+    orderBy,
+    limit: history.first,
+  })
+  observe(`loaded`, { keys: firstPage.map(({ key }) => keyLabel(key)) })
+  const requests: Array<LoadSubsetOptions> = []
+  const source = createCollection<Record<string, unknown>, Key>({
+    id: `mixed-kind-continuation`,
+    getKey: (row) => row.key as Key,
+    syncMode: `on-demand`,
+    sync: {
+      sync: ({ markReady }) => {
+        markReady()
+        return {
+          loadSubset: (sent) => {
+            requests.push(sent)
+            return true
+          },
+        }
+      },
+    },
+  })
+  const subscription = source.subscribeChanges(() => {}, {
+    includeInitialState: false,
+  })
+  try {
+    await source.preload()
+    subscription.setOrderByIndex(
+      source.createIndex((row) => row.v, { indexType: BTreeIndex }),
+    )
+    subscription.requestLimitedSnapshot({
+      orderBy,
+      limit: history.limit!,
+      minValues: [(firstPage.at(-1)!.value as { v?: unknown }).v],
+      offset: firstPage.length,
+    })
+    const sent = strip(requests[0]!)
+    const next = await adapter.loadSubset(
+      target,
+      history.transport === `wire`
+        ? (toTransportedLoadSubsetOptions(sent) as LoadSubsetOptions)
+        : sent,
+    )
+    observe(`continued`, { keys: next.map(({ key }) => keyLabel(key)) })
+  } catch (error) {
+    observe(`continued`, {
+      rejected: error instanceof Error ? error.name : typeof error,
+    })
+  } finally {
+    subscription.unsubscribe()
+    await source.cleanup()
+  }
+}
+
 const law = `mixed-kind order`
+const continuationLaw = `cursor continuation`
 
 // The returned keys must be the owed keys in the owed order. A key twice, a
 // key left out, or two tied rows swapped each break the law.
@@ -373,6 +512,25 @@ function check(
 ) {
   const seen = trace.find(({ checkpoint }) => checkpoint === `loaded`)?.value
   return differs(`loaded`, law, seen, { keys: owed.keys }) ?? pass
+}
+
+// Both pages must be the owed pages, key for key in the owed order: a skipped
+// row, a row out of order, a row twice, a page that stops early or runs past
+// its limit, or a rejection breaks the law.
+function checkContinuation(
+  _history: History,
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  owed: Owed,
+) {
+  const seen = (checkpoint: string) =>
+    trace.find((entry) => entry.checkpoint === checkpoint)?.value
+  return (
+    differs(`loaded`, continuationLaw, seen(`loaded`), { keys: owed.keys }) ??
+    differs(`continued`, continuationLaw, seen(`continued`), {
+      keys: owed.next,
+    }) ??
+    pass
+  )
 }
 
 const states = {
@@ -585,6 +743,30 @@ const arbitraryHistory: fc.Arbitrary<History> = fc.record({
   route: fc.constantFrom(`window` as const, `cursor` as const),
   limit: fc.option(fc.integer({ min: 0, max: maxRows }), { nil: undefined }),
   offset: fc.integer({ min: 0, max: maxRows }),
+  first: fc.constant(1),
+  transport: fc.constant(`direct` as const),
+})
+// A continuation history: a first page of one row up to every row, and a
+// next page of any limit from 1.
+const arbitraryContinuation: fc.Arbitrary<History> = fc.record({
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  nulls: fc.constantFrom(`first` as const, `last` as const),
+  mode: fc.constantFrom(`lexical` as const, `locale` as const),
+  temporal: fc.constantFrom(
+    `Temporal.Instant` as const,
+    `Temporal.PlainDate` as const,
+  ),
+  rows: fc.uniqueArray(arbitraryRow, {
+    minLength: 1,
+    maxLength: maxRows,
+    selector: (row) => keyIdentity(row.key),
+  }),
+  second: fc.boolean(),
+  route: fc.constant(`continuation` as const),
+  limit: fc.integer({ min: 1, max: maxRows }),
+  offset: fc.constant(0),
+  first: fc.integer({ min: 1, max: maxRows }),
+  transport: fc.constantFrom(`direct` as const, `wire` as const),
 })
 
 type Added = Omit<Row, `held` | `w` | `key`> & Partial<Row>
@@ -959,6 +1141,377 @@ oracleProperty({
           ? left - right
           : byStorageKey(history, left, right),
       ),
+    },
+  ],
+})
+
+/**
+ * The continuation law. A live query pages a persisted column from the
+ * boundary of the last page it holds: `requestLimitedSnapshot` sends the
+ * cursor that core builds from that value, so the next page owes the rows
+ * that tie the boundary on the first clause and the first `limit` rows
+ * after them, in the core order. In a column that mixes kinds, the rows
+ * after a number can be strings or arrays, and a row of another numeric kind
+ * can tie it (`2n` beside `2`); a page that leaves one out loses it for every
+ * later page too, since each later boundary is past it. The `whereFrom` and
+ * `whereCurrent` predicates cannot say this: WHERE compares across kinds by
+ * JavaScript coercion (`'1' > 2` is false, `2n == 2` is not WHERE equality),
+ * and it throws for a Temporal value beside a number.
+ *
+ * The model and grammar are the ones above, with the continuation route and
+ * the exact pages of `continuationPages`. The driver runs core's own
+ * request, so the cursor is the one a live query sends, and hands it to the
+ * adapter as sent or across the coordinator wire's projection. The states say what
+ * the next page holds: a row of another class after the boundary, a row of
+ * another numeric kind that ties it, a row of its own kind (the nearby case
+ * that must keep passing), a row of the first page that ties it, a nullish
+ * boundary, a boundary that core sends no cursor for, and a limit that
+ * leaves rows after the boundary out.
+ */
+const continuationStates = {
+  crossClass: `an owed row of another class after the boundary`,
+  numericTie: `an owed row of another numeric kind that ties the boundary`,
+  sameKind: `an owed row of the boundary's kind after it`,
+  temporalBeside: `a Temporal value in a column whose boundary has a cursor`,
+  tieOnFirstPage: `a row of the first page other than the boundary that ties it`,
+  nullishBoundary: `a nullish boundary with rows after it`,
+  noCursor: `a boundary that core sends no cursor for, with rows after it`,
+  cutAfter: `a limit that leaves out rows after the boundary`,
+  wireTie: `a request across the wire whose next page holds a row of another numeric kind that ties the boundary`,
+} as const
+
+const kindClass = (kind: Kind) =>
+  classes.findIndex((members) => members.includes(kind))
+
+function reachedContinuation(history: History): Array<string> {
+  const [first, next] = continuationPages(history)
+  const boundary = history.rows[first.at(-1)!]!
+  const sign = (row: Row) => compareFirstClause(history, row, boundary)
+  const rowsOf = (positions: Array<number>) =>
+    positions.map((position) => history.rows[position]!)
+  const after = rowsOf(next).filter((row) => sign(row) > 0)
+  const reachedStates: Array<string> = []
+  const add = (condition: boolean, state: string) => {
+    if (condition) reachedStates.push(state)
+  }
+  if (cursorless(boundary.kind)) {
+    add(next.length > 0, continuationStates.noCursor)
+    return reachedStates
+  }
+  add(
+    isNull(boundary.kind) && after.length > 0,
+    continuationStates.nullishBoundary,
+  )
+  add(
+    history.rows.some(({ kind }) => kind === `Temporal`),
+    continuationStates.temporalBeside,
+  )
+  add(
+    after.some(
+      (row) =>
+        !isNull(row.kind) && kindClass(row.kind) !== kindClass(boundary.kind),
+    ),
+    continuationStates.crossClass,
+  )
+  add(
+    !isNull(boundary.kind) &&
+      rowsOf(next).some(
+        (row) =>
+          row.kind !== boundary.kind && !isNull(row.kind) && sign(row) === 0,
+      ),
+    continuationStates.numericTie,
+  )
+  add(
+    after.some((row) => row.kind === boundary.kind),
+    continuationStates.sameKind,
+  )
+  add(
+    rowsOf(first.slice(0, -1)).some((row) => sign(row) === 0),
+    continuationStates.tieOnFirstPage,
+  )
+  add(
+    history.rows.filter((row) => sign(row) > 0).length > after.length,
+    continuationStates.cutAfter,
+  )
+  add(
+    history.transport === `wire` &&
+      reachedStates.includes(continuationStates.numericTie),
+    continuationStates.wireTie,
+  )
+  return reachedStates
+}
+
+// The first page ends at the `at`-th of the `added` rows in the owed order;
+// the next page's limit reaches every later row unless the history sets it.
+function continueAtAdded(
+  history: History,
+  added: number,
+  at = 0,
+  limit = maxRows,
+): History {
+  const firstAdded = history.rows.length - added
+  const position = ordered(history, byStorageKey)
+    .map((index, place) => [index, place] as const)
+    .filter(([index]) => index >= firstAdded)[at]![1]
+  return {
+    ...history,
+    route: `continuation`,
+    offset: 0,
+    first: position + 1,
+    limit,
+  }
+}
+
+// A continuation calibration's wrong next page in place of the returned one.
+const nextPage =
+  (pages: (history: History) => Array<number>) =>
+  (
+    trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+    history: History,
+  ) =>
+    trace.map((entry) =>
+      entry.checkpoint === `continued`
+        ? {
+            ...entry,
+            value: {
+              keys: pages(history).map((position) =>
+                keyLabel(history.rows[position]!.key),
+              ),
+            },
+          }
+        : entry,
+    )
+
+oracleProperty({
+  id: `sqlite-persistence.cursor-continuation`,
+  law: {
+    statement: `For every set of rows stored through SQLite persistence as in sqlite-persistence.mixed-kind-order, every first page that loadSubset returns for an orderBy and a limit, and the next request that CollectionSubscription.requestLimitedSnapshot sends from the ordered value of that page's last row (the boundary), with a limit from 1 and the offset of the first page, handed to the adapter as sent or as toTransportedLoadSubsetOptions projects it for the coordinator wire, loadSubset returns, in the core mixed-kind order, every row that ties the boundary on the first clause and then the first limit rows that the order puts after it. When the boundary is an array, a plain object or a Temporal value, for which core sends no cursor, it returns the limit rows after the first page.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a SQLite cursor continuation returns the rows that follow the boundary in core's order ("we definitely should support that for true cursor pagination"). Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the order across kinds is the core mixed-kind order, as in sqlite-persistence.mixed-kind-order. CursorExpressions: whereCurrent holds the rows equal to the boundary and whereFrom the rows strictly after it; the cursor page of sqlite-persistence.mixed-kind-order is every whereCurrent row and the first limit whereFrom rows. LoadSubsetOptions: a request without a cursor pages by offset. remote-subset-wire: the projection carries values "whose complete semantics survive a coordinator transport boundary", so the projected request owes the same page.`,
+    limits: `The value shapes, keys and database of sqlite-persistence.mixed-kind-order. One first page and one continuation, without a WHERE and without optimistic rows, and the stored rows do not change between the pages. The subscription's Collection holds no row, so core's local page and the rows it has sent do not change the request. A cursor that carries no boundary, as a caller can build one by hand, is the cursor page of sqlite-persistence.mixed-kind-order.`,
+  },
+  owns: [
+    `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`,
+    `src/remote-subset-wire.ts#projectCursor`,
+  ],
+  histories: {
+    arbitrary: arbitraryContinuation,
+    runs: 50,
+    fixedSeeds: [25500001],
+    states: Object.values(continuationStates),
+    fixed: [
+      {
+        // The reported page: 2 sorts before '1', and the continuation from 2
+        // must return '1'.
+        name: `a continuation from 2 to the string 1`,
+        history: {
+          direction: `asc`,
+          nulls: `first`,
+          mode: `lexical`,
+          temporal: `Temporal.Instant`,
+          rows: [
+            { kind: `number`, at: 2, w: 0, held: false, key: 1 },
+            { kind: `string`, at: -2, w: 0, held: false, key: 2 },
+          ],
+          second: false,
+          route: `continuation`,
+          limit: 1,
+          offset: 0,
+          first: 1,
+          transport: `direct`,
+        },
+      },
+    ],
+    constructed: [
+      {
+        // '1' coerces below 2, so a `gt` predicate leaves it out in either
+        // direction.
+        name: `a continuation from a number to a string`,
+        enters: [continuationStates.crossClass],
+        build: (base): History =>
+          continueAtAdded(
+            withRows(base, [
+              { kind: `number`, at: 2 },
+              { kind: `string`, at: -2 },
+            ]),
+            2,
+          ),
+      },
+      {
+        name: `a continuation from a number to an array`,
+        enters: [continuationStates.crossClass],
+        build: (base): History =>
+          continueAtAdded(
+            withRows(base, [
+              { kind: `number`, at: 2 },
+              { kind: `Array`, at: -2 },
+            ]),
+            2,
+          ),
+      },
+      {
+        name: `a continuation from a number to a bigint that ties it`,
+        enters: [continuationStates.numericTie],
+        build: (base): History =>
+          continueAtAdded(
+            withRows(base, [
+              { kind: `number`, at: base.rows[0]!.at },
+              { kind: `bigint`, at: base.rows[0]!.at },
+            ]),
+            2,
+          ),
+      },
+      {
+        // Ascending, so the number is the boundary and the Temporal value
+        // follows it.
+        name: `a continuation from a number beside a Temporal value`,
+        enters: [continuationStates.temporalBeside],
+        build: (base): History =>
+          continueAtAdded(
+            withRows({ ...base, direction: `asc` }, [
+              { kind: `number`, at: low(base) },
+              { kind: `Temporal`, at: low(base) },
+            ]),
+            2,
+          ),
+      },
+      {
+        // Only these three rows, so no row of another kind follows.
+        name: `a continuation through three numbers`,
+        enters: [continuationStates.sameKind],
+        build: (base): History =>
+          continueAtAdded(
+            withRows({ ...base, rows: [] }, [
+              { kind: `number`, at: -1 },
+              { kind: `number`, at: 0 },
+              { kind: `number`, at: 1 },
+            ]),
+            3,
+          ),
+      },
+      {
+        name: `a continuation of one row through three numbers`,
+        enters: [continuationStates.cutAfter, continuationStates.sameKind],
+        build: (base): History =>
+          continueAtAdded(
+            withRows({ ...base, rows: [] }, [
+              { kind: `number`, at: -1 },
+              { kind: `number`, at: 0 },
+              { kind: `number`, at: 1 },
+            ]),
+            3,
+            0,
+            1,
+          ),
+      },
+      {
+        name: `a continuation across the wire from a number to a bigint that ties it`,
+        enters: [continuationStates.wireTie, continuationStates.numericTie],
+        build: (base): History => ({
+          ...continueAtAdded(
+            withRows(base, [
+              { kind: `number`, at: base.rows[0]!.at },
+              { kind: `bigint`, at: base.rows[0]!.at },
+            ]),
+            2,
+          ),
+          transport: `wire`,
+        }),
+      },
+      {
+        // The second clause orders the tied pair, and the first page ends at
+        // the second of them, so the first comes again.
+        name: `a continuation from the second of two tied rows`,
+        enters: [continuationStates.tieOnFirstPage],
+        build: (base): History =>
+          continueAtAdded(
+            withRows({ ...base, second: true }, [
+              { kind: `number`, at: base.rows[0]!.at, w: 0 },
+              { kind: `bigint`, at: base.rows[0]!.at, w: 1 },
+            ]),
+            2,
+            1,
+          ),
+      },
+      {
+        name: `a continuation from a null`,
+        enters: [continuationStates.nullishBoundary],
+        build: (base): History =>
+          continueAtAdded(
+            withRows({ ...base, nulls: `first` }, [
+              { kind: `null`, at: 0 },
+              { kind: `number`, at: base.rows[0]!.at },
+            ]),
+            2,
+          ),
+      },
+      {
+        name: `a continuation from an array`,
+        enters: [continuationStates.noCursor],
+        build: (base): History =>
+          continueAtAdded(
+            withRows({ ...base, direction: `asc` }, [
+              { kind: `Array`, at: base.rows[0]!.at },
+              { kind: `string`, at: base.rows[0]!.at },
+            ]),
+            2,
+          ),
+      },
+    ],
+  },
+  model,
+  reached: reachedContinuation,
+  driver: (history, observe) => driver(history, observe),
+  check: checkContinuation,
+  calibrations: [
+    {
+      name: `stops after the first page`,
+      law: continuationLaw,
+      history: { constructed: `a continuation through three numbers` },
+      corrupt: nextPage(() => []),
+    },
+    {
+      name: `returns the next rows out of order`,
+      law: continuationLaw,
+      history: { constructed: `a continuation through three numbers` },
+      corrupt: nextPage((history) => continuationPages(history)[1].reverse()),
+    },
+    {
+      name: `returns every row after the boundary`,
+      law: continuationLaw,
+      history: {
+        constructed: `a continuation of one row through three numbers`,
+      },
+      corrupt: nextPage(
+        (history) => continuationPages({ ...history, limit: maxRows })[1],
+      ),
+    },
+    {
+      name: `leaves out the rows of the first page that tie the boundary`,
+      law: continuationLaw,
+      history: {
+        constructed: `a continuation from the second of two tied rows`,
+      },
+      corrupt: nextPage((history) => {
+        const [first, next] = continuationPages(history)
+        return next.filter((position) => !first.includes(position))
+      }),
+    },
+    {
+      // The cursor without its boundary: the adapter evaluates whereFrom and
+      // whereCurrent as WHERE predicates, and `eq` leaves `2n` behind 2.
+      name: `pages with the cursor predicates`,
+      law: continuationLaw,
+      history: {
+        constructed: `a continuation from a number to a bigint that ties it`,
+      },
+      driver: (history, observe) =>
+        driver(history, observe, history.mode, (sent) => ({
+          ...sent,
+          cursor: sent.cursor && {
+            whereFrom: sent.cursor.whereFrom,
+            whereCurrent: sent.cursor.whereCurrent,
+          },
+        })),
     },
   ],
 })
