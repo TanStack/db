@@ -12950,9 +12950,15 @@ interior router maximum later becomes the public maximum. Exact key identity,
 payload, scans, lookups and endpoints still refine the independent Map.
 The constructor's documented maximum entries or children per node supplies an
 additional input-derived occupancy bound. It constrains no particular packing,
-split or merge arrangement. A bound wrong-key-copy calibration and all three
-missing-state controls exercise this comparison. Four selected BTree mutation
-anchors remain open; the evidence record distinguishes these from law kills.
+split or merge arrangement. Numeric object-key labels extend through 63, and
+bounded growth reaches an internal child while preserving the earlier endpoint
+cuts and generated tail. The existing speed-shortcut cost authority also
+checks temporary native splice-result arrays on an empty-leaf append. Bound
+wrong-key-copy and wrong-cost calibrations share the same driver and judgment.
+All five states have missing-state controls. Full BTree source mutation run
+`d4b1b42469c8` rejects 243 of 245 mutants, including an authored stale-key
+mutation; only the two recorded typed-direction anchors remain open. This
+single-owner report does not establish whole-PR mutation closure.
 
 The compiler lazy-demand owner also binds a lost-callback-key calibration to
 its existing construction. Its multi-delta same-key reach now requires a

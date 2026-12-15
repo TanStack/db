@@ -944,3 +944,51 @@ pnpm --filter @tanstack/powersync-db-collection exec vitest run --maxWorkers=1 -
 pnpm --filter @tanstack/powersync-db-collection exec tsc --noEmit
 pnpm --filter @tanstack/browser-db-sqlite-persistence exec vitest run --config vitest.adapter-oracles.config.ts --maxWorkers=1 e2e/native-powersync-batch-decode-oracle.browser.test.ts
 ```
+
+## Full BTree source enforcement (2026-12-15)
+
+The object-key grammar extends numeric labels from 0–15 to 0–63. Its optional
+preparation first preserves every earlier endpoint/interior cut, then inserts
+through `nodeSize² + nodeSize + 1` labels. The generated tail is unchanged.
+Actual internal-child reach distinguishes this growth from the smaller setup.
+The independent Map still supplies every expected key, payload and endpoint;
+the constructor's documented capacity remains the only structural constraint.
+
+The empty-leaf append records temporary native splice-result arrays under the
+existing speed-shortcut cost authority (maintainer decision 2026-11-12). The
+recorder observes only the two preexisting empty-leaf arrays during the real
+`set` call and restores the exact native descriptor in `finally`. It excludes
+other arrays and retained split arrays. A bound wrong-cost calibration checks
+the same judgment. This supplies no total-heap or elapsed-time claim.
+
+- **GREEN:** full owner **120/120**, core TypeScript and lint pass. The final
+  owner SHA256 is
+  `bbf85a5155738f52eb8c0afbf0f9940e4c32e79e6c44e44f10ba66d5ba07036e`.
+- **Reach:** endpoint overwrite, blocked overwrite, interior overwrite becoming
+  public maximum, internal child after bounded growth, and empty-leaf append
+  each require five constructed histories per normal campaign. All five
+  missing-state controls reject their intended omissions on this snapshot.
+- **Mutation evidence:** full source run `d4b1b42469c8`, seed 20261215, uses the
+  BTree/Map owner without mutant selection and includes the authored stale-key
+  mutant. Both 120-check baselines pass. It rejects **243/245** mutants on
+  reproducible registered routes, with zero production crashes, excluded tests
+  or nondeterminism. M89 rejects at empty-append work and M174 at the configured
+  node capacity in the fixed construction. These replace their prior open
+  classifications; neither relies on a random-only rejection.
+- **Open anchors:** M72 and M148 change `direction < 0` to `direction <= 0`
+  in leaf/internal neighbor traversal. The typed direction domain and previous
+  operand probes remain recorded. These two framework questions stay open;
+  guards were not removed or weakened.
+- **Limits:** one owner judges the complete BTree source. This is not the
+  whole-PR report, and it does not resolve comparative-array authority, optional
+  callback records, or other source files' anchors. Production and measured
+  shipped bytes are unchanged.
+
+Exact commands, compact reports, hashes and controls are retained in
+`/tmp/pr2582-btree-complete-evidence`,
+`/tmp/pr2582-btree-native-reach-controls.log` and
+`/tmp/pr2582-btree-native-reach-controls.py`. The full command is:
+
+```sh
+pnpm exec oracle-gaps --package packages/db --source src/utils/btree.ts --config .tmp/pr2582-btree-complete.config.ts --seed 20261215 --contexts 2 --mutants .tmp/pr2582-btree-complete/mutants --out .tmp/pr2582-btree-complete/gaps --daemon
+```

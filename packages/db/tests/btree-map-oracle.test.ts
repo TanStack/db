@@ -557,7 +557,7 @@ describe(`BTree Map oracle`, () => {
     | { type: `put`; key: number; overwrite: boolean }
     | { type: `delete`; key: number }
 
-  const objectKey = fc.integer({ min: 0, max: 15 })
+  const objectKey = fc.integer({ min: 0, max: 63 })
   const arbitraryObjectKeyAction: fc.Arbitrary<ObjectKeyAction> = fc.oneof(
     {
       weight: 5,
@@ -589,6 +589,43 @@ describe(`BTree Map oracle`, () => {
   // is the constructor's documented input maximum, not a copied tree layout.
   const greatestOccupancy = (node: ObjectKeyNode): number =>
     Math.max(node.keys.length, ...(node.children?.map(greatestOccupancy) ?? []))
+  // Count native insert-result allocations on the empty-leaf shortcut. Site
+  // work cannot see them. Other arrays and retained split arrays are excluded.
+  const emptyLeafInsert = (
+    tree: BTree<KeyedObject, Payload>,
+    key: KeyedObject,
+    value: Payload,
+    overwrite: boolean,
+  ) => {
+    const root = Reflect.get(tree, `_root`) as {
+      keys: Array<KeyedObject>
+      values: Array<Payload>
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(
+      Array.prototype,
+      `splice`,
+    )!
+    const splice = Array.prototype.splice
+    let temporaryArrays = 0
+    try {
+      Object.defineProperty(Array.prototype, `splice`, {
+        ...descriptor,
+        value: function (this: Array<unknown>, ...args: Array<unknown>) {
+          const result: Array<unknown> = Reflect.apply(splice, this, args)
+          if (
+            (this === root.keys || this === root.values) &&
+            args.length > 2 &&
+            args[1] === 0
+          )
+            temporaryArrays++
+          return result
+        },
+      })
+      return { inserted: tree.set(key, value, overwrite), temporaryArrays }
+    } finally {
+      Object.defineProperty(Array.prototype, `splice`, descriptor)
+    }
+  }
   // Preparation is an optional history prelude, not part of the Map model.
   // Unprepared histories can stay empty or in one leaf and shrink that far.
   const overwriteReachPrelude = (nodeSize: number): Array<ObjectKeyAction> => {
@@ -606,6 +643,10 @@ describe(`BTree Map oracle`, () => {
     prefix.push({ type: `put`, key: interior, overwrite: true })
     for (let key = count - 1; key > interior; key--)
       prefix.push({ type: `delete`, key })
+    // Preserve the preceding endpoint cuts, then fill an internal node even
+    // at the largest selected capacity. The generated tail remains intact.
+    for (let key = 0; key < nodeSize * nodeSize + nodeSize + 1; key++)
+      prefix.push({ type: `put`, key, overwrite: true })
     return prefix
   }
 
@@ -613,6 +654,7 @@ describe(`BTree Map oracle`, () => {
     plan: { nodeSize: number; actions: Array<ObjectKeyAction> },
     observe: (checkpoint: string, value: unknown) => void,
     recordKey: (key: KeyedObject) => KeyedObject = (key) => key,
+    recordTemporaryArrays: (count: number) => number = (count) => count,
   ) =>
     recordAssertionJudgment(
       `BTree comparator-equal overwrite`,
@@ -658,10 +700,24 @@ describe(`BTree Map oracle`, () => {
             if (inserted || action.overwrite) {
               model.set(action.key, { key: nextKey, value: nextVal })
             }
-            const actualInserted = tree.set(nextKey, nextVal, action.overwrite)
+            const allocation =
+              tree.size === 0
+                ? emptyLeafInsert(tree, nextKey, nextVal, action.overwrite)
+                : undefined
+            const actualInserted = allocation
+              ? allocation.inserted
+              : tree.set(nextKey, nextVal, action.overwrite)
             oracleAssertion(`comparator-equal.set`, () =>
               expect(actualInserted).toBe(inserted),
             )
+            if (allocation) {
+              oracleAssertion(`comparator-equal.empty-append-work`, () =>
+                expect(recordTemporaryArrays(allocation.temporaryArrays)).toBe(
+                  0,
+                ),
+              )
+              if (tree.size === 1) observe(`reach`, `empty leaf append`)
+            }
           } else {
             const expectedDeleted = model.delete(action.key)
             const actualDeleted = tree.delete({ key: action.key, rev: 0 })
@@ -674,6 +730,9 @@ describe(`BTree Map oracle`, () => {
               greatestOccupancy(Reflect.get(tree, `_root`) as ObjectKeyNode),
             ).toBeLessThanOrEqual(plan.nodeSize),
           )
+          const root = Reflect.get(tree, `_root`) as ObjectKeyNode
+          if (root.children?.some((child) => !child.isLeaf))
+            observe(`reach`, `internal child after bounded growth`)
           const sortedKeys = [...model.keys()].sort((a, b) => a - b)
           const minEntry =
             sortedKeys.length > 0 ? model.get(sortedKeys[0]!) : undefined
@@ -727,9 +786,9 @@ describe(`BTree Map oracle`, () => {
   >({
     id: `btree-map.comparator-equal-overwrite`,
     law: {
-      statement: `When a comparator treats two distinct key objects as equal, set(..., overwrite = true) replaces both the stored key object and payload across leaf and internal router observations (including maxKey() and nextLowerPair(undefined)), whereas overwrite = false preserves both. Each node also respects the constructor's configured maximum entries or children.`,
-      authority: `${btreeAuthority}; BTree constructor JSDoc: maxNodeSize is the maximum items or children per node.`,
-      limits: `Object keys { key: 0..15, rev } ordered by key with node sizes 4 through 6.`,
+      statement: `When a comparator treats two distinct key objects as equal, set(..., overwrite = true) replaces both the stored key object and payload across leaf and internal router observations (including maxKey() and nextLowerPair(undefined)), whereas overwrite = false preserves both. Each node respects the constructor's maximum entries or children, and an empty-leaf append creates no temporary native insert-result arrays.`,
+      authority: `${btreeAuthority}; BTree constructor JSDoc: maxNodeSize is the maximum items or children per node; speed-shortcut cost law, maintainer decision 2026-11-12.`,
+      limits: `Object keys { key: 0..63, rev } ordered by key with node sizes 4 through 6. Native allocation count covers only splice insert-result arrays from the two preexisting empty-leaf arrays during set; no total heap, retained split-array, elapsed-time or exact packing claim.`,
     },
     owns: [`src/utils/btree.ts`],
     histories: {
@@ -747,6 +806,8 @@ describe(`BTree Map oracle`, () => {
         `overwrite max key in multi-level tree`,
         `overwrite false on existing key`,
         `interior child overwrite becomes maximum`,
+        `internal child after bounded growth`,
+        `empty leaf append`,
       ],
       constructed: [
         {
@@ -755,6 +816,8 @@ describe(`BTree Map oracle`, () => {
             `overwrite max key in multi-level tree`,
             `overwrite false on existing key`,
             `interior child overwrite becomes maximum`,
+            `internal child after bounded growth`,
+            `empty leaf append`,
           ],
           build: (base) => ({ ...base, prepared: true }),
         },
@@ -792,6 +855,20 @@ describe(`BTree Map oracle`, () => {
     driver: (plan, observe) => recordObjectKeyHistory(plan, observe),
     check: forwardAssertionJudgment,
     calibrations: [
+      {
+        name: `an empty append creates discarded splice-result arrays`,
+        history: {
+          constructed: `overwrite endpoint and interior child maxima in a multi-level tree`,
+        },
+        law: `BTree comparator-equal overwrite`,
+        driver: (plan, observe) =>
+          recordObjectKeyHistory(
+            plan,
+            observe,
+            undefined,
+            (count) => count + 1,
+          ),
+      },
       {
         name: `a scan keeps an equal key copy instead of its exact object`,
         history: {
