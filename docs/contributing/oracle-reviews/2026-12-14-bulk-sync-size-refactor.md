@@ -1258,3 +1258,133 @@ Evidence: `/tmp/pr2582-optional-handler-final-evidence`,
 `/tmp/pr2582-optional-handler-controls`, and local baseline/type/lint logs with
 that prefix. Before/after source and owner hashes match the tested snapshot.
 The full-source audit's optional-chain instrumentation problem remains open.
+
+
+## GC campaign reach (2026-12-15)
+
+This tests-only repair uses production parent
+`38b858bb29d64158c2bff67a5be7e60f6cfa1856`. The tested boundary-owner SHA256 is
+`92f53ec4e7c1daba12c569f824360a9eccd3631a1452eb464fd9994592f69f78`.
+Production, the companion model/checker and all observation checkpoints stay
+unchanged.
+
+- **Law:** reuse the GC retention companion's `BaseCollectionConfig.gcTime`
+  law and its stated timing assumptions. Subscribers, preloads and persisting
+  transactions hold the Collection. The startup/preload handoff, last release,
+  controlled idle opportunity and cleanup settlement remain distinct.
+- **RED:** CI campaign seed `521463869` missed `write-started-sync` among 250
+  histories. Its legacy afterEach minimum failed with zero instead of one.
+  A temporary additional fixed campaign reproduced that exact failure before
+  edits. Product comparisons passed. This is a sampling failure in the
+  instrument, not evidence of a production retention defect.
+- **Grammar:** the original 15 focused grammars, constructive interaction
+  grammar and automatic-cleanup grammar now expose their parameter records.
+  Their resolver bodies are token-identical to the previous mapped bodies.
+  The complete production driver and seven fixed review histories are also
+  token-identical. Every old base history remains representable, including
+  its entire 6–14-command interaction tail and all existing timing bounds.
+  The three base families retain their 5:1:1 weights.
+- **Reach:** twenty constructions require all 33 states over five bases
+  each. A maximal-subset construction supplies another five histories for all
+  states. Every state reaches at least ten constructed histories in each of the original
+  fixed campaign, retained CI-seed campaign and random campaign. Each history
+  runs optional preparations on fresh Collections, then its complete base.
+  Construction adds its required preparation without removing any existing
+  base preparation. The subset grammar admits zero through nineteen
+  preparations. Twenty-one marginal subset shapes across twenty actual
+  builders preserve their base and prior preparations in **420/420 checks**.
+  Each preparation is an independent lifecycle run, not a restart. The same
+  model, driver and comparison judge every run. Separately measured `base:`
+  labels preserve incidental counts without satisfying a missing preparation.
+  The framework enforces constructed minima instead of requiring a lucky
+  sample. The generated budget remains 250 per campaign.
+- **GREEN:** the complete owner passes **94/94 checks**. The unchanged shared
+  checker calibration file passes **7/7**, for **101/101 total**. Core types and
+  focused ESLint pass without errors or warnings.
+- **Controls:** omitting preparation from each construction rejects all
+  twenty selected units at the intended missing-state gate. Their failures
+  name every one of the 33 required states. The base still executes its full
+  production history. Restored source hashes match the tested owner. These
+  are reach controls, not registered production-mutant kills. Existing checker
+  controls reject missing, duplicate, extra and obsolete optimistic keys.
+- **Limits:** this repairs deterministic campaign reach. It does not prove
+  complete lifecycle mutation coverage or add a native-host receiving claim.
+  The existing controlled idle law, public liveness freedom, cleanup-restart
+  exclusion and pending-draft restoration limit stay unchanged. Historical
+  seed/path coordinates refer to the old mapped representation. The original
+  source and command preserve the failing campaign. The new representation
+  retains direct unit replay and the reported CI seed.
+
+The original reproduction is `/tmp/pr2582-gc-reach-red/result.log`, with its
+exact command and restored source. Final checks use:
+
+```sh
+export pnpm_config_verify_deps_before_run=false npm_config_verify_deps_before_run=false
+pnpm --filter @tanstack/db exec vitest run --coverage.enabled=false --maxWorkers=1 tests/collection-gc-retention-oracle.property.test.ts tests/collection-gc-retention-calibration.test.ts
+pnpm exec tsc --project packages/db/tsconfig.json --noEmit --rootDir .
+pnpm exec eslint packages/db/tests/collection-gc-retention-oracle.property.test.ts --max-warnings=0
+```
+
+Reach counts and tested hash: `/tmp/pr2582-gc-constructed-final2`.
+Omission controls: `/tmp/pr2582-gc-omission-controls5`.
+Token comparisons: `/tmp/pr2582-gc-builder-fidelity/summary.json`.
+The first control selector selected zero tests and earns no evidence credit.
+A second reporter omitted nested causes from its JSON; final controls inspect
+both selected test outcomes and the original missing-state cause text.
+The initial preparation selector replaced an incidental preparation. The final
+subset builder preserves every previous preparation and adds the requested one.
+The initial mapped-base reconstruction and type failures were instrument
+failures, preserved separately from the original campaign RED.
+
+ORC-001/002 reuse the unchanged law and independent model. ORC-003/009 explain
+the independent runs and their separate reach labels. ORC-004 preserves
+all original builder bodies, domains, legal-action checks and fixed witnesses.
+Removing any preparation loses its required state, as the omission controls
+show. ORC-005 keeps the real Collection path and every comparison cut.
+ORC-006 retains the seven wrong-observation checker controls. ORC-007 preserves
+250 runs and the original fixed seed, adds the CI seed, and retains direct
+replay. ORC-008 introduces no model state. ORC-010 retains the identical
+failure-preserving cleanup. ORC-011 has no new shared semantic-fault hypothesis.
+ORC-012 ties the evidence to the parent and tested owner hash. ORC-013 retains
+every old below/at-deadline comparison. ORC-014 makes no new native-host claim.
+ORC-015 requires all 33 states and checks every construction's omission.
+ORC-016 adds no expected answer or unit test. This evidence does not close the
+separate whole-PR mutation or final-review gaps.
+
+Constructed-history counts exclude incidental base-run reach:
+
+| Required state | Seed 20261026 | Seed 521463869 | Random |
+| --- | ---: | ---: | ---: |
+| queued-idle-renewal | 13 | 13 | 14 |
+| startup-release-before-floor | 32 | 30 | 39 |
+| last-unsubscribe-short | 18 | 17 | 21 |
+| pending-rollback | 27 | 25 | 29 |
+| pending-does-not-hold | 26 | 25 | 29 |
+| sibling-persisting | 51 | 60 | 65 |
+| preload-last-release | 13 | 12 | 11 |
+| disabled-gc | 12 | 11 | 12 |
+| delayed-commit | 18 | 17 | 19 |
+| write-started-sync | 29 | 23 | 25 |
+| late-release-short | 37 | 35 | 42 |
+| warm-preload-persisting | 17 | 17 | 20 |
+| warm-preload-queued-idle | 11 | 10 | 14 |
+| warm-preload-repeated | 15 | 15 | 16 |
+| preload-failure-held | 12 | 12 | 14 |
+| preload-failure-last | 14 | 12 | 11 |
+| sibling-oldest-first | 31 | 40 | 34 |
+| sibling-newest-first | 32 | 34 | 41 |
+| async-cleanup-settlement | 11 | 12 | 12 |
+| async-cleanup-pending-idle | 17 | 18 | 20 |
+| retired-settlement | 11 | 13 | 15 |
+| retired-sibling-held | 11 | 13 | 15 |
+| pending-subscription-held | 13 | 12 | 12 |
+| pending-last-unsubscribe | 17 | 17 | 17 |
+| concurrent-preload | 23 | 18 | 21 |
+| interaction-subscriber-multiplicity | 13 | 12 | 11 |
+| interaction-delayed-commit | 13 | 12 | 11 |
+| interaction-three-persisting | 13 | 12 | 11 |
+| interaction-preload-between-settlements | 13 | 12 | 11 |
+| interaction-nonfifo-settlement | 13 | 12 | 11 |
+| automatic-cleanup-held | 11 | 11 | 13 |
+| automatic-cleanup-pending-rollback | 11 | 11 | 13 |
+| automatic-cleanup-rejected | 11 | 11 | 13 |
