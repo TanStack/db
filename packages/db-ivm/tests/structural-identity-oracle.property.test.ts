@@ -1595,12 +1595,31 @@ describe(`structuralIdentity`, () => {
       })
       const idA = structuralIdentity(dagA)
       const idB = structuralIdentity(dagB)
+      // Also exercise multi-depth slot preservation: memoizing `shared` at
+      // depth 2 must not overwrite its cached depth-1 slot for later depth-1 hits.
+      const multiShared = new Proxy(
+        { v: history.leafA },
+        {
+          get(target, prop, receiver) {
+            if (prop === `v`) nodeReads++
+            return Reflect.get(target, prop, receiver)
+          },
+        },
+      )
+      const multiHolder: Record<string, unknown> = {}
+      for (let i = 0; i < history.fanout; i++) {
+        const prefix = `k${String(i).padStart(2, `0`)}`
+        multiHolder[`${prefix}_a`] = multiShared
+        multiHolder[`${prefix}_b`] = { c: multiShared }
+      }
+      const multiId = structuralIdentity(multiHolder)
       observe(
         `reach`,
         history.leafA === history.leafB ? `equal-dag` : `unequal-dag`,
       )
       observe(`result`, {
-        bothDefined: idA !== undefined && idB !== undefined,
+        bothDefined:
+          idA !== undefined && idB !== undefined && multiId !== undefined,
         identitiesEqual: idA === idB,
         leafReads: nodeReads,
       } satisfies SharedIdentityDagObs)

@@ -1013,7 +1013,7 @@ export function startQuerySync(
         try {
           subscribeToQuery(localObserver, hashedQueryKey)
         } catch (error) {
-          cleanupQueryInternal(hashedQueryKey)
+          if (isOnDemand) cleanupQueryInternal(hashedQueryKey)
           throw error
         }
       }
@@ -1026,7 +1026,7 @@ export function startQuerySync(
       try {
         subscribeToQuery(localObserver, hashedQueryKey)
       } catch (error) {
-        cleanupQueryInternal(hashedQueryKey)
+        if (isOnDemand) cleanupQueryInternal(hashedQueryKey)
         throw error
       }
     }
