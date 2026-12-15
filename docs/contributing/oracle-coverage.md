@@ -8791,10 +8791,20 @@ live-query Collection built by `createLiveQueryCollection`,
 `liveQueryCollectionOptions`, replaced utils or `DbClient`) and up to twelve
 steps: writes, `markReady`, a settled on-demand request, `fail`, a crash
 (`reload()` into a sync function that throws), the sync reports, a toggle,
-and a cleanup. Eighteen constructed histories, each built in front of the
-generated steps, enter its thirty-four declared states. The driver records
-`statusSurface()` and `rows()` raw, the tree's identity against the previous
-settled read, and each cause by which value it is.
+and a cleanup, with up to three steps before the mount flush. Inputs can be
+pooled, a reactive input can be a `findOne` and can disable by returning
+`undefined` or `null`. Twenty-four constructed histories, each built in
+front of the generated steps, enter its forty-one declared states. The
+driver records `statusSurface()` and `rows()` raw (Solid's `data` read
+apart from its `state` and `collection`), the tree's identity against the
+previous settled read, and each cause by which value it is. It reads at
+mount, right after an input change (`observeNow`), right after each
+synchronous source step for drivers that declare `synchronousReads` (judged
+against the binding's own Collection), at every settled checkpoint, and at
+each published turn of a reactive input after a toggle. Decisions by Kyle
+Mathews (GitHub KyleAMathews), 2026-12-15: Solid's `data` throws to its
+boundary only while its live query was never ready, and a sync adapter's
+writes after its own `fail()` still apply.
 
 Evidence (2026-12-14, local runs on `@tanstack/oracles` 0.0.6): React and
 Preact pass on unchanged production; Vue, Solid, Svelte and Angular fail it
@@ -8802,23 +8812,33 @@ Preact pass on unchanged production; Vue, Solid, Svelte and Angular fail it
 rows before its first effect; Solid reads `error` and throws when a supplied
 Collection is cleaned up while it loads; disabled `collection` is `null`).
 Vue, Solid, Svelte and Angular now project core's observer snapshot, and all
-six pass (261 status tests each). Mutants and the gap reports are in the
+six pass (261 status tests each). A three-family review of that state then
+found Angular's cached read before its first effect, Vue's and Svelte's torn
+reads after an input change, Solid's throw after readiness and its unread
+rows at a failure, and a pooled live query created after its source failed
+that showed held rows; the extended oracle failed on each (RED), and after
+the fixes every adapter passes its status and pooling laws on
+`@tanstack/oracles` 0.0.7. Mutants and the gap reports are in the
 [review record](oracle-reviews/2026-12-14-status-oracle.md).
 
 Limits: one source and one binding that selects team `a`; an on-demand source
 starts loading, is marked ready only after its request settles, and binds a
-non-reactive live query; health is judged at settled reads, not after a
-cleanup, and the root `error` only once the query is ready; a driver whose
-`errorSurface` is `throw` (Solid) may throw when `data` is read at `error` or
-`crashed`. Suspense, pooling and DbClient preloads stay with their owners;
-when a replaced Collection retires belongs to the binding retention oracle.
+non-reactive unpooled live query; reads before a flush are judged only for
+drivers with `synchronousReads`; published turns only after a toggle; no
+source step runs between a parameter write and its flush; a pooled binding's
+public Collection is judged only as an object; health is judged at settled
+reads, not after a cleanup, and the root `error` only once the query is
+ready; the value a throw-surface read throws is not judged. Suspense and
+DbClient preloads stay with their owners; when a replaced Collection retires
+belongs to the binding retention oracle.
 The type tests that asserted the old disabled `[]` types were removed with
 the runtime tests they matched; no oracle judges the disabled result types.
 
 Open gaps in the rewritten hook functions (Vue 15, Solid 70, Svelte 55,
 Angular 72 setup errors from TanStack/oracles#430) are under an allowance
 (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-15) and tracked by
-owning law in #2590, with their stable keys in the review record.
+owning law in #2590, with their stable keys in that issue; the gap reports
+after the review rerun on 0.0.7 and update both.
 
 ### Angular input boundary
 

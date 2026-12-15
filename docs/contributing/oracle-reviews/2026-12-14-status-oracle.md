@@ -31,6 +31,13 @@ installed locally with a `file:` pin that is not committed.
 - The pooling oracle's sharing law counts the checkpoint after a parameter
   change once the replaced Collection has retired (see "Pooling sharing
   checkpoint").
+- After the review of `56ddfc5a0` (see "Review"), every read shows the
+  current state: Angular subscribes its observer when it builds it, Vue and
+  Svelte read the current observer until their effect attaches it, and Solid
+  throws to its boundary only before readiness. In core, a pooled view
+  created while its source is at `error` or `crashed` reads an empty group.
+  Vue's `useLiveInfiniteQuery` gains `isEnabled`, and Vue starts an idle
+  supplied Collection again.
 
 ## Laws and authority
 
@@ -96,12 +103,21 @@ function over a readiness latch.
 
 ## Reach
 
-Eighteen constructed histories, each built in front of the generated steps,
-enter all thirty-four declared states in every campaign, among them an
-on-demand query ready before its source, rows held at a failure, a failure
-after readiness, every report outcome, a live query created after its source
-failed, the four ways a supplied live-query Collection is built, and a
-cleaned-up supplied Collection.
+Twenty-four constructed histories, each built in front of the generated
+steps (a trailing cleanup stays last), enter all forty-one declared states in
+every campaign, among them an on-demand query ready before its source, rows
+held at a failure, a failure after readiness, every report outcome, a live
+query created after its source failed (pooled and unpooled), reads before the
+first flush after a source change, a reactive `findOne`, a disabled input
+that returns `undefined`, the four ways a supplied live-query Collection is
+built (with and without `startSync`), and a cleaned-up supplied Collection.
+
+After the review the grammar has `beforeFlush` steps, pooled inputs, a
+reactive `findOne`, and `disabledAs`; drivers declare `synchronousReads`. The
+oracle reads at mount, right after an input change (`observeNow`), right
+after each synchronous source step for drivers with `synchronousReads` (a
+mirror of the binding's Collection), at every settled checkpoint, and at
+each published turn of a reactive input after a toggle.
 
 ## RED, GREEN and mutants
 
@@ -115,6 +131,21 @@ cleaned-up supplied Collection.
   query). After decision 6, the rows law also judged `collection`: Vue,
   Solid, Svelte and Angular each failed 14 (`null`), React and Preact passed.
 - GREEN: all six pass 261 of 261 status tests.
+- RED after the review's oracle changes, on the production of `56ddfc5a0`
+  (status and pooling laws): React 4 and Preact 4 failures (a pooled live
+  query created after its source failed shows held rows); Vue 30 (a read
+  right after an input change shows `disabled` beside a new Collection);
+  Svelte 35 (the same, and reads before the first flush that keep `loading`
+  while the Collection is `ready`); Solid 15 (`data` throws after a crash
+  that follows readiness); Angular 12 (reads before the first effect keep
+  the first snapshot). GREEN after the fixes, on `@tanstack/oracles` 0.0.7:
+  React and Preact 494, Vue, Svelte and Angular 496, Solid 497.
+- Mutants after the review: core's empty group key removed (rows, 4 React
+  tests); Vue's snapshot from the attached observer (lifecycle, 30) and its
+  rows from the attached views (rows, 16); Svelte's published check
+  loosened (lifecycle and rows, 31); Solid's original throw after readiness
+  (rows, 13) and a shared ready flag instead of one per Collection (rows,
+  6); Angular's cached detached read (lifecycle and rows, 8).
 - Mutants, each killed by the law named:
   - Vue: disabled `data` returning the reactive array (rows, 8); `isEnabled`
     always `true` (flags, 7).
@@ -137,9 +168,16 @@ empty `describe` that the test removal left, now removed; core passes
 because Solid imported `isFailedStatus`, which it no longer does; React
 passes 8235 and reports eight typecheck errors from a host that had not
 built `react-db`; Preact fails one random-seed campaign of the pooling
-oracle (see "Open").
+oracle (see "Pooling sharing checkpoint"). That run used `56ddfc5a0`; the
+regression after the review fixes and the merge of main runs with the gap
+reports below.
 
 ## Gap reports
+
+The table below is from `56ddfc5a0` on `@tanstack/oracles` 0.0.6. The
+reports after the review fixes, on 0.0.7, rerun before (main at `c1458a133`)
+and after (`a770f29b4`) for the four hooks and core's
+`src/query/pooled-live-query.ts`.
 
 Seed 2541, `--contexts 2`, on pool Arclets, each hook's owned file before
 (main at `0b539501b`) and after this branch, compared by stable key. No
@@ -188,7 +226,32 @@ Collection still waited out its 1 ms `gcTime`. When that Collection retires
 belongs to the binding retention law. By decision 10 the driver now waits,
 within 500 ms, for the replaced Collection to reach `cleaned-up` before it
 records the checkpoint. The counterexample passes, and every adapter passes
-its 149 pooling tests.
+its 149 pooling tests. After the review, the driver waits only when the
+switched binding does not share, because reading `status` on a pooled public
+view builds a live-query Collection under it; the counterexample is a fixed
+history.
+
+## Review
+
+Three model families reviewed `56ddfc5a0`: Anthropic (Claude Fable 5.2),
+OpenAI (GPT-6.1-Sol) and Google (Gemini 4 Carbon), each with the
+oracle-review skill and the same brief. All three found that the commit
+hook's `eslint --fix` had changed six Angular test bodies (fixed by keeping
+`collection` nullable and restoring the file). The reviews then found the
+classes listed under RED after the review: Angular's cached read before its
+first effect (OpenAI), Vue's and Svelte's torn reads after an input change
+(all three), Solid's rows unread at a failure (all three), Solid's throw
+after readiness (Anthropic, decision 11), a pooled live query created after
+its source failed (Google), Vue's `useLiveInfiniteQuery` without
+`isEnabled` (Google and Anthropic), and Vue's explicit start of an idle
+supplied Collection being observable after all (Anthropic, which refuted
+this record's earlier claim that no history could observe it). Smaller
+findings changed the grammar (pooled inputs, a reactive `findOne`,
+`disabledAs`, a trailing cleanup that keeps the generated tail, `startSync`
+on every built path), the calibrations (the root error once ready, a
+cleaned-up Collection's rows, a report before readiness, the mirror and
+published turns, each error surface), the pooling driver's wait, and the
+limits.
 
 ## Open
 
@@ -200,7 +263,12 @@ its 149 pooling tests.
 
 One source and one binding that selects team `a`; an on-demand source starts
 loading, is marked ready only after its request settles, and binds a
-non-reactive live query; health is judged at settled reads, not after a
-cleanup, and the root `error` only once the query is ready; Solid may throw
-when `data` is read at `error` or `crashed`. Suspense, pooling and DbClient
-preloads stay with their owners.
+non-reactive unpooled live query; reads before a flush are judged only for
+drivers with `synchronousReads`, against the binding's Collection; published
+turns are judged only after a reactive input's toggle (a torn first render
+turn that the Google review reported for Solid did not reproduce there); no
+source step runs between a parameter write and its flush; a pooled binding's
+public Collection is judged only as an object; health is judged at settled
+reads, not after a cleanup, and the root `error` only once the query is
+ready; the value a throw-surface read throws is not judged. Suspense and
+DbClient preloads stay with their owners.
