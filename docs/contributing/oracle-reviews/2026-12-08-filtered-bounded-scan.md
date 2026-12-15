@@ -1581,3 +1581,43 @@ CR-30 "we definitely should support that for true cursor pagination", CR-27
 - **GREEN:** the cursor oracle passes `cursor.deleting-order-callback` with
   the throw.
 - **Limits:** inserts and updates by a collation are not detected.
+
+### CR-22: one sort in the SQLite adapter
+
+`applyInMemoryOrderBy` sorted the rows by storage key and then by the
+order clauses, two sorts. The key sort scrambled the rows for the clause
+sort: a counting collation over rows already in clause order, with keys
+unrelated to it, made 999 / 119,911 / 561,327 calls at 1k / 10k / 40k
+rows. One sort with the encoded storage key as the last term makes 999 /
+9,999 / 39,999. The maintainer's commit `46e73f0b7` made that change, and
+it also evaluates each row's clause values once before the sort. A
+prototype of the same single sort (gap run `6039512d616c`, changed lines,
+seed 25500001) passed in all 27 owner files, and
+`sqlite-persistence.mixed-kind-order` killed 11 of its 12 mutants. The
+survivor was the key tiebreak `<` made `<=`: every row that the adapter
+sorts has its own storage key, so no history reaches two equal keys. No
+gap run judged `46e73f0b7` itself. No oracle observes the number of
+comparisons; that is a limit, not a law.
+
+### Gap runs and code weight
+
+- Core, changed lines of `ordered-snapshots.ts`, `change-events.ts` and
+  `errors.ts` (`--diff-base`, seed 24910015): run `260e270cdbc8`, 5 of 5
+  mutants killed (the dropped `boundary` by `cursor.sent-boundary`, the
+  disabled throw by `cursor.deleting-order-callback`). In every db run of
+  this round, seven owner files fail outside their tests in the gap runner
+  with "Digest already called" and are left out.
+- SQLite, changed lines of `sqlite-core-adapter.ts` and
+  `remote-subset-wire.ts` (`--diff-base`, seed 25500001): the baseline
+  passed in all 27 owner files; 41 mutants were on changed lines. The run
+  did not finish: after its mutant runs the runner stayed in its
+  post-baseline classification for over 90 minutes, and was stopped.
+  Those 41 mutants are not judged yet.
+- Shipped bytes, esbuild-minified dist files, gzip / Brotli:
+  `ordered-snapshots.js` +11 / +14, `change-events.js` +34 / +30,
+  `errors.js` +23 / +31, `sqlite-core-adapter.js` +100 / +108 for CR-30, `remote-subset-wire.js` +35 / +36.
+  `pnpm size:compare` cannot build its baseline here. The adapter keeps
+  the two predicate reads for a cursor without a boundary, which
+  `sqlite-persistence.mixed-kind-order`, the boolean-arity owner and the
+  binding-capacity test (two SELECTs) require; the boundary path is one
+  extra branch.
