@@ -1514,3 +1514,140 @@ exact tested hash. ORC-013 distinguishes retry from pending and authoritative
 replay. ORC-014 is limited to the controlled core boundary. ORC-015 enforces all
 ten states and rejects each construction's omission. ORC-016 adds only shared
 histories and calibrations, without unit tests or concrete expected answers.
+
+
+## Open source projection and replacement coverage (2026-12-15)
+
+This tests-only follow-up starts from `d04280294956e5748f63a9311a84002bea03217c`.
+Its tested oracle SHA256 is
+`e69cef95452adf6c97105f674416c7c06050ef18672d0e8eca8fd14218ec650b`.
+Remote before/after, native, omission-control, cleanup-control and local hashes
+match. Production and the minifier cache are unchanged.
+
+- **Law:** the adapter reads its source writes inside an open sync transaction,
+  while public reads still show the applied source rows and optimistic intent.
+  Partial updates keep omitted fields. Full updates replace the source row.
+  An open snapshot or truncate replaces the adapter baseline, and abort restores
+  the preceding accepted baseline. An accepted replacement applies the queued
+  prefix beneath still-persisting optimistic intent. Authorities are
+  `SyncConfig.rowUpdateMode`, the sync/snapshot and accepted-transaction contracts,
+  and the existing optimistic and source-health executable models.
+- **Baseline:** unchanged production passes. The original accepted-source
+  property, its complete grammar and observations remain. Its comparison body
+  moves unchanged into a shared helper with the law name as a parameter.
+  The new `collection-state.open-source-projection` property supplies the missing
+  open-write, partial-merge, abort and replacement histories. No production
+  defect RED is claimed.
+- **Model:** three ordinary Maps distinguish the accepted source baseline,
+  current open writes and applied public source rows. A boolean adds only the
+  unrelated optimistic insertion. The model folds input operations without
+  importing production projection helpers, queues or cache machinery. Aborting
+  drops the current writing Map. Committing a replacement updates both source
+  and public baselines. Ordinary accepted diffs wait for the controlled mutation.
+- **Grammar:** four numeric source keys and flat optional numeric fields,
+  zero to twelve sequential source transactions, zero to six writes per
+  transaction, commit/abort, and diff/truncate/snapshot boundaries. Each history
+  runs through default-partial, explicit partial and full modes. Nine optional
+  preparations use fresh Collections, followed by the complete generated base.
+  Ten builders add their preparation without removing prior preparations,
+  parameter values or any tail. The maximal construction keeps all nine.
+- **Reach:** each preparation/mode state has a guaranteed minimum of ten
+  constructed histories per campaign. Actual constructed totals are below.
+  Input-delivery markers follow returned real sync calls. A semantic wrong
+  result does not lose reach merely because it is wrong. The original positive
+  probe independently records the held public/source split. Ten missing-
+  preparation controls reject all 27 required states and restore the exact
+  source hash. These are framework reach errors, not production law kills.
+- **GREEN:** the full retention owner passes **160/160** checks. The neighboring
+  optimistic owner and calibrations pass **293/293**, for **453/453** total.
+  Core types and focused ESLint pass without warnings. Both normal campaigns
+  use the same 25-history budget, model, driver and check, with fixed seed
+  20261215 and a random seed. All six new bound calibrations pass.
+- **Mutants:** partial run `ecd9c32fc23c` rejects **6/6** authored mutants on
+  reproducible fixed-seed routes. Both selected 53-check baselines pass, with
+  zero nondeterminism, exclusions, crashes or gaps. This is selected sensitivity,
+  not a full-source mutation audit. Three mutants first fail `source projection`:
+  replacing partial updates, reading through a truncated baseline, and retaining
+  an aborted projection. Three first fail the preserved `accepted source baseline`
+  law: reading through a deletion, omitting a staged write and yielding a null
+  deletion marker. The raw report retains each exact key and route.
+- **Fidelity:** one executed fault control corrupts an actual open-write
+  observation and makes both partial-mode cleanups throw. The original
+  `source projection` mismatch at `queued-update/default-partial/0:write 0`
+  remains primary, with both cleanup diagnostics. A cleanup-only control reports
+  `Oracle cleanup failed` with both causes. Both restore the tested source.
+- **Grammar controls:** 440 checks run the actual ten builders over all four
+  targets and eleven preparation-subset shapes. They retain base object identity,
+  every previous preparation, and a fresh preparation list. A fixed history
+  reconstructs all nine preparations plus twelve transactions of six writes.
+  Seven exclusion controls reject an invalid key, unknown/repeated preparations,
+  excessive transaction/write counts, a short initial array and an invalid field.
+- **Limits:** controlled core sync calls and flat numeric fields only. Metadata,
+  nested open transactions, provider delivery, callbacks and framework scheduling
+  remain with their existing owners. The seven old refactor/comparison anchors,
+  invalid broad-audit instrumentation, historical original RED logs and final
+  independent review remain open. This closes the bounded NF37 history gap,
+  without claiming full-function closure.
+
+Each row below has three distinct required states: default-partial, partial and
+full. The counts coincide across modes because the same history executes each.
+Totals include constructions only, not generated or fixed histories.
+
+| Required schedule in each update mode | Guaranteed per campaign | Fixed seed | Random |
+| --- | ---: | ---: | ---: |
+| a queued update omits a previously supplied field | 10 | 21 | 18 |
+| a source snapshot commits above queued writes | 10 | 23 | 18 |
+| a source snapshot opens and aborts above queued writes | 10 | 22 | 16 |
+| a source truncate commits above queued writes | 10 | 29 | 17 |
+| a source truncate opens and aborts above queued writes | 10 | 22 | 19 |
+| an empty source snapshot commits over existing rows | 10 | 22 | 19 |
+| an empty source truncate commits over existing rows | 10 | 23 | 20 |
+| an open update aborts above a queued source write | 10 | 22 | 24 |
+| an update follows deletion of a row with another field | 10 | 27 | 18 |
+
+Removing each grammar axis loses a distinct observation: omitted fields separate
+partial and full modes, abort separates writing from accepted state, an ordinary
+commit separates accepted from public rows, and replacement separates prior
+source fields from a new baseline. Empty replacements distinguish replacement
+from an ordinary empty transaction. The unrelated persisting insertion separates
+source projection from optimistic rows. No new contract or allowed-set policy
+is adopted.
+
+Evidence: `/tmp/pr2582-projection-final-evidence/pr2582-projection-final` contains
+full native/types/lint output, before/after hashes, `reach-summary.json`, both
+mutation baselines, the complete report and replay coordinates. The executed
+script is `/tmp/pr2582-projection-final.sh`. Builder, omission and paired-cleanup
+controls are in `/tmp/pr2582-projection-builder-controls`,
+`/tmp/pr2582-projection-omission-controls` and
+`/tmp/pr2582-projection-fidelity-controls`. The initial source/public probe is
+`/tmp/pr2582-projection-boundary-probe.log`. Earlier reach, type and control
+instrument attempts remain preserved and receive no production RED credit.
+
+```sh
+export pnpm_config_verify_deps_before_run=false npm_config_verify_deps_before_run=false
+pnpm --filter @tanstack/db exec vitest run --coverage.enabled=false --maxWorkers=1 tests/collection-state-retention-oracle.property.test.ts tests/optimistic-history-outcomes-oracle.test.ts tests/optimistic-history-outcomes-calibration.test.ts
+pnpm exec tsc --project packages/db/tsconfig.json --noEmit --rootDir .
+pnpm exec eslint packages/db/tests/collection-state-retention-oracle.property.test.ts --max-warnings=0
+```
+
+ORC-001/002 use existing transaction contracts and an independent Map fold.
+ORC-003/009 place prose beside the model and map accepted/writing/applied to
+observation cuts, not production caches. ORC-004 has reconstruction, ablation,
+marginal subsets, maximum tails and seven exclusions. ORC-005 observes the
+actual adapter-facing projection and public rows after every open/write/close
+cut, before release and after settlement. No missing-input hypothesis survives
+the direct sync delivery and positive boundary probe. ORC-006 has six bound
+calibrations and six reproducible selected mutant rejections. ORC-007 retains
+the shared unit/seed/path replay interface and fixed/random campaign parity.
+ORC-008 distinguishes accepted from writing by abort, applied from accepted by
+release, and partial from full by the next omitted-field write. The design-
+grammar trigger is the new stateful model: a single source Map loses the
+open/abort/public distinction, while a copied queue is unnecessary. Those three
+cuts plus optimistic presence suffice for this bounded sequential grammar.
+ORC-010 has executed primary-plus-two-cleanup and cleanup-only controls.
+ORC-011 has no named new shared-fault hypothesis requiring another formulation.
+ORC-012 ties evidence to the exact tested hash. ORC-013 distinguishes ordinary,
+replacement and aborted boundaries with empty and nonempty neighbors.
+ORC-014 makes no external-provider or real-host transfer claim. ORC-015 enforces
+all 27 states and each construction's omission. ORC-016 uses only shared-model
+histories and bound calibrations, without new unit tests or fixed answers.

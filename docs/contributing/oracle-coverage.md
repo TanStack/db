@@ -12859,6 +12859,31 @@ secondary cleanup diagnostics preserve the first mismatching source cut.
 Open transactions, truncate, metadata and external provider delivery remain
 outside this component witness.
 
+The same primary owner now adds `collection-state.open-source-projection`.
+It keeps the preceding property and extends the independent source-Map account
+through open writes, configured partial/full updates, commit/abort and
+truncate/snapshot replacement. Default partial, explicit partial and full
+receivers compare the actual adapter projection and public rows after every
+open, write and close, then again after the unrelated optimistic hold releases.
+An open write stays private to public reads, an abort restores the accepted
+baseline, and an accepted replacement applies the queued prefix beneath the
+still-persisting intent. Receipts must fulfill after release.
+
+Nine additive preparations and one maximal constructor retain every base,
+prior preparation and complete twelve-transaction/six-write tail. Each of the
+27 mode/schedule states has an enforced minimum of ten constructed histories
+per fixed/random campaign. All ten omission controls reject their named states,
+and 440 actual-builder checks preserve the grammar. Six bound calibrations
+reject wrong merge, deletion, replacement, rollback and early-publication
+observations. Partial mutation run `ecd9c32fc23c` rejects all six selected
+mutants under this law or the preserved accepted-source law. Full retention
+and neighboring optimistic checks pass 453/453. Executed paired-cleanup controls
+retain the first mismatch and both secondary causes. Exact hashes and per-state
+counts are in the [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md).
+This controlled core witness does not establish metadata, nested open
+transactions, provider delivery, callback timing or framework scheduling.
+
+
 `lazy-demand.compiled-presence` retains its independent membership model,
 all prior batch histories and public caller-isolation comparison, and adds a deterministic
 site-work bound for unchanged key membership. It imposes no Set identity or
