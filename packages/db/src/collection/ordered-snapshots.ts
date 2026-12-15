@@ -185,8 +185,9 @@ export function requestLimitedSnapshot(
         .map((change) => change.key)
         .filter(filterFn)
 
-      // Add items with the minValue first
-      keys.push(...keysWithMinValue)
+      // Add items with the minValue first without spreading large arrays onto
+      // the JS call stack.
+      for (const key of keysWithMinValue) keys.push(key)
 
       // Then get items greater than minValue
       const keysGreaterThanMin = index.take(
@@ -194,7 +195,7 @@ export function requestLimitedSnapshot(
         minValueForIndex!,
         filterFn,
       )
-      keys.push(...keysGreaterThanMin)
+      for (const key of keysGreaterThanMin) keys.push(key)
     } else {
       keys = index.take(limit, minValueForIndex!, filterFn)
     }

@@ -15,6 +15,7 @@ import {
   oracleProperty,
   oracleReplayRequested,
 } from './oracle-config.js'
+import { pass, violation } from './oracle-property.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -1418,4 +1419,1295 @@ oracleProperty({
       runTypedKeys(plan.history),
     ),
   check: forwardAssertionJudgment,
+})
+
+/**
+ * Per-call optimistic mutations inside `tx.mutate()` and across pending
+ * transactions must scale linearly with the number of authored mutations `B`,
+ * independent of both `B^2` and the number of older unsettled transactions `P`
+ * (AGENTS.md Algorithm Efficiency rule). Rebuilding `tx.mutations` via a fresh
+ * Map per call or replaying all optimistic layers on every write inflates
+ * `B` sequential writes under `P` pending transactions to O(B^2 + B*P).
+ *
+ * The independent model computes exact final row values, size, mutation key
+ * order, and post-rollback restoration directly from the authored sequence,
+ * and bounds total Map/Set operations linearly in `B` (independent of `P`).
+ */
+type BatchDeltaWorkHistory = {
+  operation: `insert` | `update` | `delete`
+  batchSize: number
+  priorPending: number
+  seedOffset: number
+}
+
+type BatchDeltaWorkObservation = {
+  sizeAfterMutate: number
+  sampleValues: Array<number | undefined>
+  mutationKeys: Array<number>
+  sizeAfterRollback: number
+  collectionOps: number
+}
+
+const batchDeltaWorkStates = [
+  `insert-loop`,
+  `update-loop`,
+  `delete-loop`,
+  `with-prior-pending`,
+  `no-prior-pending`,
+] as const
+
+const batchDeltaWorkArbitrary: fc.Arbitrary<BatchDeltaWorkHistory> = fc.record({
+  operation: fc.constantFrom(`insert`, `update`, `delete`),
+  batchSize: fc.integer({ min: 30, max: 70 }),
+  priorPending: fc.oneof(fc.constant(0), fc.integer({ min: 1, max: 40 })),
+  seedOffset: fc.integer({ min: 1, max: 10 }),
+})
+
+function countMapSetOperations<T>(fn: () => T): {
+  result: T
+  operations: number
+} {
+  let operations = 0
+  const restore: Array<() => void> = []
+  const wrap = (prototype: object, method: string) => {
+    const original = Object.getOwnPropertyDescriptor(prototype, method)
+    if (!original || typeof original.value !== `function`) return
+    Object.defineProperty(prototype, method, {
+      ...original,
+      value: function (this: unknown, ...args: Array<unknown>): unknown {
+        operations++
+        return Reflect.apply(original.value, this, args)
+      },
+    })
+    restore.push(() => Object.defineProperty(prototype, method, original))
+  }
+  try {
+    for (const method of [`has`, `get`, `set`, `delete`]) {
+      wrap(Map.prototype, method)
+    }
+    for (const method of [`has`, `add`, `delete`]) {
+      wrap(Set.prototype, method)
+    }
+    return { result: fn(), operations }
+  } finally {
+    for (const undo of restore) undo()
+  }
+}
+
+oracleProperty<
+  BatchDeltaWorkHistory,
+  {
+    sizeAfterMutate: number
+    sampleValues: Array<number | undefined>
+    mutationKeys: Array<number>
+    sizeAfterRollback: number
+    maxCollectionOps: number
+  }
+>({
+  id: `optimistic-transaction.batch-delta-work`,
+  law: {
+    statement: `For every sequence of B per-call insert, update, or delete mutations inside tx.mutate() under P older pending transactions on disjoint keys, the collection reflects exact authored state and rollback while performing O(B) Map/Set operations independent of B^2 and P.`,
+    authority: `AGENTS.md Algorithm Efficiency rule and public Transaction.mutate / Collection optimistic mutation contracts.`,
+    limits: `Covers disjoint-key per-call insert/update/delete loops of B=30..70 with P=0..40 older pending transactions on a single in-memory collection.`,
+  },
+  owns: [
+    `src/transactions.ts#Transaction.applyMutations`,
+    `src/collection/mutations.ts`,
+    `src/collection/state.ts`,
+  ],
+  histories: {
+    arbitrary: batchDeltaWorkArbitrary,
+    runs: 30,
+    fixedSeeds: [20261214],
+    states: batchDeltaWorkStates,
+    constructed: [
+      {
+        name: `update loop under prior pending transactions`,
+        enters: [`update-loop`, `with-prior-pending`],
+        build: (base) => ({
+          ...base,
+          operation: `update`,
+          batchSize: 50,
+          priorPending: 30,
+        }),
+      },
+      {
+        name: `delete loop under prior pending transactions`,
+        enters: [`delete-loop`, `with-prior-pending`],
+        build: (base) => ({
+          ...base,
+          operation: `delete`,
+          batchSize: 50,
+          priorPending: 30,
+        }),
+      },
+      {
+        name: `insert loop without prior pending transactions`,
+        enters: [`insert-loop`, `no-prior-pending`],
+        build: (base) => ({
+          ...base,
+          operation: `insert`,
+          batchSize: 50,
+          priorPending: 0,
+        }),
+      },
+    ],
+  },
+  model: (history) => {
+    const initialSynced = history.batchSize + history.priorPending
+    const sizeAfterMutate =
+      history.operation === `insert`
+        ? initialSynced + history.batchSize
+        : history.operation === `delete`
+          ? initialSynced - history.batchSize
+          : initialSynced
+    const baseKey =
+      history.operation === `insert`
+        ? initialSynced + 1
+        : history.priorPending + 1
+    const sampleKeys = [
+      baseKey,
+      baseKey + Math.floor(history.batchSize / 2),
+      baseKey + history.batchSize - 1,
+    ]
+    const sampleValues = sampleKeys.map((key) =>
+      history.operation === `delete`
+        ? undefined
+        : history.operation === `insert`
+          ? key + history.seedOffset
+          : key + 1000 + history.seedOffset,
+    )
+    const mutationKeys = Array.from(
+      { length: history.batchSize },
+      (_, index) => baseKey + index,
+    )
+    return {
+      sizeAfterMutate,
+      sampleValues,
+      mutationKeys,
+      sizeAfterRollback: initialSynced,
+      // Scale-invariant O(B) ratio bound (normalized against a single-item
+      // probe in the same run so coverage/site instrumentation cancels out).
+      maxCollectionOps: Math.ceil(history.batchSize * 2.2) + 20,
+    }
+  },
+  driver: async (history, observe) => {
+    const initialSynced = history.batchSize + history.priorPending
+    let beginFn!: () => void
+    let writeFn!: (
+      message: Omit<ChangeMessage<{ id: number; v: number }, number>, `key`>,
+    ) => void
+    let commitFn!: () => void
+    let markReadyFn!: () => void
+    const col = createCollection<{ id: number; v: number }, number>({
+      id: `batch-delta-work-${history.operation}-${history.batchSize}-${history.priorPending}`,
+      getKey: (row) => row.id,
+      startSync: true,
+      autoIndex: `off`,
+      sync: {
+        sync: ({ begin, write, commit, markReady }) => {
+          beginFn = begin
+          writeFn = write
+          commitFn = commit
+          markReadyFn = markReady
+          return () => {}
+        },
+      },
+    })
+    const openTxs: Array<
+      ReturnType<typeof createTransaction<Record<string, unknown>>>
+    > = []
+    let subEvents = 0
+    const sub = col.subscribeChanges((changes) => {
+      subEvents += changes.length
+    })
+    try {
+      beginFn()
+      for (let i = 1; i <= initialSynced; i++) {
+        writeFn({ type: `insert`, value: { id: i, v: i } })
+      }
+      commitFn()
+      markReadyFn()
+
+      for (let p = 1; p <= history.priorPending; p++) {
+        const pendingTx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void pendingTx.when(`settled`).catch(() => undefined)
+        openTxs.push(pendingTx)
+        pendingTx.mutate(() => {
+          col.update(p, (draft) => {
+            draft.v = p + 500
+          })
+        })
+      }
+
+      const baseKey =
+        history.operation === `insert`
+          ? initialSynced + 1
+          : history.priorPending + 1
+      const probeTx = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      void probeTx.when(`settled`).catch(() => undefined)
+      openTxs.push(probeTx)
+      const probeKey = initialSynced + history.batchSize + 100
+      const { operations: oneItemOps } = countMapSetOperations(() => {
+        probeTx.mutate(() => {
+          col.insert({ id: probeKey, v: probeKey })
+        })
+      })
+      probeTx.rollback()
+
+      const tx = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      void tx.when(`settled`).catch(() => undefined)
+      openTxs.push(tx)
+      subEvents = 0
+
+      const { operations: rawOps } = countMapSetOperations(() => {
+        tx.mutate(() => {
+          for (let i = 0; i < history.batchSize; i++) {
+            const key = baseKey + i
+            if (history.operation === `insert`) {
+              col.insert({ id: key, v: key + history.seedOffset })
+            } else if (history.operation === `update`) {
+              col.update(key, (draft) => {
+                draft.v = key + 1000 + history.seedOffset
+              })
+            } else {
+              col.delete(key)
+            }
+          }
+        })
+      })
+      const collectionOps = Math.ceil(rawOps / Math.max(1, oneItemOps))
+
+      const sizeAfterMutate = col.size
+      const sampleKeys = [
+        baseKey,
+        baseKey + Math.floor(history.batchSize / 2),
+        baseKey + history.batchSize - 1,
+      ]
+      const sampleValues = sampleKeys.map((key) => col.get(key)?.v)
+      const mutationKeys = tx.mutations.map((m) => m.key as number)
+      const publishedMatchesBatch = subEvents === history.batchSize
+      tx.rollback()
+      const sizeAfterRollback = col.size
+
+      observe(`reach`, `${history.operation}-loop`)
+      observe(
+        `reach`,
+        history.priorPending > 0 ? `with-prior-pending` : `no-prior-pending`,
+      )
+      observe(`result`, {
+        sizeAfterMutate: publishedMatchesBatch ? sizeAfterMutate : -1,
+        sampleValues,
+        mutationKeys,
+        sizeAfterRollback,
+        collectionOps,
+      } satisfies BatchDeltaWorkObservation)
+    } finally {
+      sub.unsubscribe()
+      for (const pendingTx of openTxs) {
+        if (pendingTx.state === `pending`) {
+          try {
+            pendingTx.rollback()
+          } catch {
+            // Preserve primary failure while releasing remaining transactions.
+          }
+        }
+      }
+      await col.cleanup()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const entry = trace.find((item) => item.checkpoint === `result`)
+    if (!entry) {
+      return violation(
+        `result`,
+        `missing result observation`,
+        `optimistic batch semantics`,
+      )
+    }
+    const actual = entry.value as BatchDeltaWorkObservation
+    if (
+      actual.sizeAfterMutate !== expected.sizeAfterMutate ||
+      actual.sizeAfterRollback !== expected.sizeAfterRollback ||
+      JSON.stringify(actual.sampleValues) !==
+        JSON.stringify(expected.sampleValues) ||
+      JSON.stringify(actual.mutationKeys) !==
+        JSON.stringify(expected.mutationKeys)
+    ) {
+      return violation(
+        `result.state`,
+        `optimistic state mismatch after mutate/rollback`,
+        `optimistic batch semantics`,
+      )
+    }
+    if (actual.collectionOps > expected.maxCollectionOps) {
+      return violation(
+        `result.collectionOps`,
+        `expected at most ${expected.maxCollectionOps} Map/Set ops, observed ${actual.collectionOps}`,
+        `optimistic batch linear work`,
+      )
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: `rejects wrong optimistic state`,
+      history: { constructed: `update loop under prior pending transactions` },
+      law: `optimistic batch semantics`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as BatchDeltaWorkObservation),
+                  sizeAfterMutate: -1,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects quadratic optimistic recompute`,
+      history: { constructed: `update loop under prior pending transactions` },
+      law: `optimistic batch linear work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as BatchDeltaWorkObservation),
+                  collectionOps: 500_000,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+/**
+ * Transaction mutation merging (`Transaction.applyMutations`) and incremental
+ * optimistic deltas must preserve:
+ * 1. Linear O(N) work for bulk forward insert-then-delete cancellation.
+ * 2. Exact key alignment after public `tx.mutations.reverse()` reordering.
+ * 3. Atomic rejection when a batch contains an invalid merge (`delete-update`).
+ * 4. Exact overlay precedence across overlapping same-key pending transactions.
+ */
+type MergeInvariantsHistory = {
+  kind:
+    | `forward-bulk-cancel`
+    | `reordered-mutations`
+    | `same-length-splice`
+    | `cancel-revive-order`
+    | `apply-mutations-interleave`
+    | `reentrant-truncate-rollback`
+    | `reentrant-cross-collection-rollback`
+    | `rejected-merge-atomic`
+    | `overlapping-same-key`
+  batchSize: number
+  seedVal: number
+}
+
+type MergeInvariantsObs = {
+  payload: Array<[number, number | string]>
+  threw: boolean
+  finalValue: number | undefined
+  mapSetOps: number
+  spliceMoves: number
+}
+
+const mergeInvariantsStates = [
+  `forward-bulk-cancel`,
+  `reordered-mutations`,
+  `same-length-splice`,
+  `cancel-revive-order`,
+  `apply-mutations-interleave`,
+  `reentrant-truncate-rollback`,
+  `reentrant-cross-collection-rollback`,
+  `rejected-merge-atomic`,
+  `overlapping-same-key`,
+] as const
+
+oracleProperty<
+  MergeInvariantsHistory,
+  {
+    payload: Array<[number, number | string]>
+    threw: boolean
+    finalValue: number | undefined
+    maxMapSetOps: number
+    maxSpliceMoves: number
+  }
+>({
+  id: `optimistic-transaction.merge-invariants`,
+  law: {
+    statement: `For every transaction merge batch, forward bulk insert-then-delete stays O(N) in Map/Set ops and array moves, external reorder and same-length splice edits on tx.mutations still merge by key, cancel-then-revive preserves sequential handler order, applyMutations interleaving stays visible through the next write, reentrant rollback+write sees a current overlay, rejected merges leave tx.mutations unchanged and allow valid continuations, and overlapping same-key pending transactions preserve transaction precedence.`,
+    authority: `AGENTS.md Algorithm Efficiency rule and public Transaction.applyMutations / optimistic overlay contracts.`,
+    limits: `Single and two-collection histories with N=120..240 for forward bulk cancel, 2-to-3 key reorder/splice/cancel-revive/interleave/reentrant-rollback scenarios, delete-update atomic throw, and 2 overlapping same-key transactions.`,
+  },
+  owns: [
+    `src/transactions.ts#Transaction.applyMutations`,
+    `src/collection/state.ts`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      kind: fc.constantFrom(
+        `forward-bulk-cancel`,
+        `reordered-mutations`,
+        `same-length-splice`,
+        `cancel-revive-order`,
+        `apply-mutations-interleave`,
+        `reentrant-truncate-rollback`,
+        `reentrant-cross-collection-rollback`,
+        `rejected-merge-atomic`,
+        `overlapping-same-key`,
+      ),
+      batchSize: fc.integer({ min: 120, max: 240 }),
+      seedVal: fc.integer({ min: 1, max: 20 }),
+    }),
+    runs: 35,
+    fixedSeeds: [20261214],
+    states: mergeInvariantsStates,
+    constructed: [
+      {
+        name: `forward bulk insert then delete cancels in O(N)`,
+        enters: [`forward-bulk-cancel`],
+        build: (base): MergeInvariantsHistory => ({
+          ...base,
+          kind: `forward-bulk-cancel`,
+          batchSize: 200,
+        }),
+      },
+      {
+        name: `public tx.mutations.reverse() still updates matching key`,
+        enters: [`reordered-mutations`],
+        build: (base): MergeInvariantsHistory => ({
+          ...base,
+          kind: `reordered-mutations`,
+          seedVal: 5,
+        }),
+      },
+      {
+        name: `same-length tx.mutations.splice replacement merges subsequent update`,
+        enters: [`same-length-splice`],
+        build: (base): MergeInvariantsHistory => ({
+          ...base,
+          kind: `same-length-splice`,
+          seedVal: 6,
+        }),
+      },
+      {
+        name: `cancel and revive in one batch appends revived key at end`,
+        enters: [`cancel-revive-order`],
+        build: (base): MergeInvariantsHistory => ({
+          ...base,
+          kind: `cancel-revive-order`,
+          seedVal: 8,
+        }),
+      },
+      {
+        name: `applyMutations interleave remains visible through next mutate`,
+        enters: [`apply-mutations-interleave`],
+        build: (base): MergeInvariantsHistory => ({
+          ...base,
+          kind: `apply-mutations-interleave`,
+          seedVal: 9,
+        }),
+      },
+      {
+        name: `reentrant rollback and insert inside truncate listener publishes current overlay`,
+        enters: [`reentrant-truncate-rollback`],
+        build: (base): MergeInvariantsHistory => ({
+          ...base,
+          kind: `reentrant-truncate-rollback`,
+          seedVal: 4,
+        }),
+      },
+      {
+        name: `cross-collection rollback reentrant insert into peer collection sees current overlay`,
+        enters: [`reentrant-cross-collection-rollback`],
+        build: (base): MergeInvariantsHistory => ({
+          ...base,
+          kind: `reentrant-cross-collection-rollback`,
+          seedVal: 4,
+        }),
+      },
+      {
+        name: `rejected delete-update batch leaves prior tx.mutations untouched`,
+        enters: [`rejected-merge-atomic`],
+        build: (base): MergeInvariantsHistory => ({
+          ...base,
+          kind: `rejected-merge-atomic`,
+        }),
+      },
+      {
+        name: `overlapping same-key pending transactions preserve precedence`,
+        enters: [`overlapping-same-key`],
+        build: (base): MergeInvariantsHistory => ({
+          ...base,
+          kind: `overlapping-same-key`,
+          seedVal: 7,
+        }),
+      },
+    ],
+  },
+  model: (history) => {
+    if (history.kind === `forward-bulk-cancel`) {
+      return {
+        payload: [],
+        threw: false,
+        finalValue: undefined,
+        // Scale-invariant O(N) ratio vs a 10-row cancel probe in the same run
+        // (~N/10 for linear vs ~(N/10)^2 = 400x for quadratic suffix reindex).
+        maxMapSetOps: Math.ceil((history.batchSize / 10) * 2.2) + 8,
+        maxSpliceMoves: 0,
+      }
+    }
+    if (history.kind === `reordered-mutations`) {
+      return {
+        payload: [
+          [2, history.seedVal],
+          [1, history.seedVal + 1],
+        ],
+        threw: false,
+        finalValue: history.seedVal + 1,
+        maxMapSetOps: 200,
+        maxSpliceMoves: 0,
+      }
+    }
+    if (history.kind === `same-length-splice`) {
+      return {
+        payload: [
+          [3, history.seedVal + 10],
+          [2, history.seedVal],
+        ],
+        threw: false,
+        finalValue: history.seedVal + 10,
+        maxMapSetOps: 200,
+        maxSpliceMoves: 0,
+      }
+    }
+    if (history.kind === `cancel-revive-order`) {
+      return {
+        payload: [
+          [2, history.seedVal],
+          [3, history.seedVal + 3],
+          [1, history.seedVal + 5],
+        ],
+        threw: false,
+        finalValue: history.seedVal + 5,
+        maxMapSetOps: 200,
+        maxSpliceMoves: 0,
+      }
+    }
+    if (history.kind === `apply-mutations-interleave`) {
+      return {
+        payload: [
+          [101, history.seedVal],
+          [103, history.seedVal + 3],
+          [102, history.seedVal + 2],
+        ],
+        threw: false,
+        finalValue: 3,
+        maxMapSetOps: 200,
+        maxSpliceMoves: 0,
+      }
+    }
+    if (
+      history.kind === `reentrant-truncate-rollback` ||
+      history.kind === `reentrant-cross-collection-rollback`
+    ) {
+      return {
+        payload: [[202, history.seedVal + 2]],
+        threw: false,
+        finalValue: 1,
+        maxMapSetOps: 200,
+        maxSpliceMoves: 0,
+      }
+    }
+    if (history.kind === `rejected-merge-atomic`) {
+      return {
+        payload: [
+          [1, `delete`],
+          [3, `insert`],
+        ],
+        threw: true,
+        finalValue: undefined,
+        maxMapSetOps: 200,
+        maxSpliceMoves: 0,
+      }
+    }
+    return {
+      payload: [
+        [1, history.seedVal + 11],
+        [1, history.seedVal + 20],
+      ],
+      threw: false,
+      finalValue: history.seedVal + 20,
+      maxMapSetOps: 400,
+      maxSpliceMoves: 0,
+    }
+  },
+  driver: async (history, observe) => {
+    let beginFn!: () => void
+    let writeFn!: (
+      msg: Omit<ChangeMessage<{ id: number; v: number }, number>, `key`>,
+    ) => void
+    let truncateFn!: () => void
+    let commitFn!: () => void
+    let markReadyFn!: () => void
+    const col = createCollection<{ id: number; v: number }, number>({
+      id: `merge-inv-${history.kind}-${history.batchSize}-${history.seedVal}`,
+      getKey: (row) => row.id,
+      startSync: true,
+      autoIndex: `off`,
+      sync: {
+        sync: ({ begin, write, truncate, commit, markReady }) => {
+          beginFn = begin
+          writeFn = write
+          truncateFn = truncate
+          commitFn = commit
+          markReadyFn = markReady
+          return () => {}
+        },
+      },
+    })
+    const openTxs: Array<
+      ReturnType<typeof createTransaction<Record<string, unknown>>>
+    > = []
+    let peerCol:
+      | {
+          cleanup: () => Promise<void>
+        }
+      | undefined
+    try {
+      beginFn()
+      writeFn({ type: `insert`, value: { id: 1, v: history.seedVal } })
+      commitFn()
+      markReadyFn()
+
+      if (history.kind === `forward-bulk-cancel`) {
+        const probeTx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void probeTx.when(`settled`).catch(() => undefined)
+        openTxs.push(probeTx)
+        const probeRows = Array.from({ length: 10 }, (_, i) => ({
+          id: i + 10_000,
+          v: i,
+        }))
+        probeTx.mutate(() => {
+          col.insert(probeRows)
+        })
+        const { operations: baseCancelOps } = countMapSetOperations(() => {
+          probeTx.mutate(() => {
+            col.delete(probeRows.map((r) => r.id))
+          })
+        })
+        probeTx.rollback()
+
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        openTxs.push(tx)
+        const rows = Array.from({ length: history.batchSize }, (_, i) => ({
+          id: i + 10,
+          v: i,
+        }))
+        const keys = rows.map((r) => r.id)
+        tx.mutate(() => {
+          col.insert(rows)
+        })
+        let spliceMoves = 0
+        const origSplice = Array.prototype.splice
+        Array.prototype.splice = function countedSplice(
+          this: Array<unknown>,
+          start: number,
+          deleteCount?: number,
+          ...items: Array<unknown>
+        ) {
+          if (this === tx.mutations) {
+            spliceMoves += Math.max(0, this.length - Math.max(0, start))
+          }
+          return origSplice.apply(
+            this,
+            deleteCount === undefined
+              ? ([start, this.length - start] as [number, number])
+              : [start, deleteCount, ...items],
+          )
+        }
+        let mapSetOps = 0
+        try {
+          const counted = countMapSetOperations(() => {
+            tx.mutate(() => {
+              col.delete(keys)
+            })
+          })
+          mapSetOps = Math.ceil(counted.operations / Math.max(1, baseCancelOps))
+        } finally {
+          Array.prototype.splice = origSplice
+        }
+        observe(`reach`, `forward-bulk-cancel`)
+        observe(`result`, {
+          payload: tx.mutations.map((m) => [m.key as number, m.type]),
+          threw: false,
+          finalValue: col.get(10)?.v,
+          mapSetOps,
+          spliceMoves,
+        } satisfies MergeInvariantsObs)
+        return
+      }
+
+      if (history.kind === `reordered-mutations`) {
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        openTxs.push(tx)
+        tx.mutate(() => {
+          col.insert([
+            { id: 101, v: history.seedVal },
+            { id: 102, v: history.seedVal },
+          ])
+        })
+        tx.mutations.reverse()
+        tx.mutate(() => {
+          col.update(101, (d) => {
+            d.v = history.seedVal + 1
+          })
+        })
+        observe(`reach`, `reordered-mutations`)
+        observe(`result`, {
+          payload: tx.mutations.map((m) => [
+            (m.key as number) - 100,
+            (m.modified as { v: number }).v,
+          ]),
+          threw: false,
+          finalValue: col.get(101)?.v,
+          mapSetOps: 0,
+          spliceMoves: 0,
+        } satisfies MergeInvariantsObs)
+        return
+      }
+
+      if (history.kind === `same-length-splice`) {
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        openTxs.push(tx)
+        tx.mutate(() => {
+          col.insert([
+            { id: 101, v: history.seedVal },
+            { id: 102, v: history.seedVal },
+          ])
+        })
+        const template = tx.mutations[0]!
+        const prefix = template.globalKey.slice(
+          0,
+          template.globalKey.lastIndexOf(`/`) + 1,
+        )
+        tx.mutations.splice(0, 1, {
+          ...template,
+          mutationId: `m-splice-c`,
+          key: 103,
+          globalKey: `${prefix}103`,
+          modified: { id: 103, v: history.seedVal },
+          changes: { id: 103, v: history.seedVal },
+        })
+        tx.applyMutations([
+          {
+            ...template,
+            mutationId: `m-upd-c`,
+            type: `update`,
+            key: 103,
+            globalKey: `${prefix}103`,
+            original: { id: 103, v: history.seedVal },
+            modified: { id: 103, v: history.seedVal + 10 },
+            changes: { v: history.seedVal + 10 },
+          },
+        ])
+        observe(`reach`, `same-length-splice`)
+        observe(`result`, {
+          payload: tx.mutations.map((m) => [
+            (m.key as number) - 100,
+            (m.modified as { v: number }).v,
+          ]),
+          threw: false,
+          finalValue: (tx.mutations[0]?.modified as { v: number } | undefined)
+            ?.v,
+          mapSetOps: 0,
+          spliceMoves: 0,
+        } satisfies MergeInvariantsObs)
+        return
+      }
+
+      if (history.kind === `cancel-revive-order`) {
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        openTxs.push(tx)
+        tx.mutate(() => {
+          col.insert([
+            { id: 101, v: history.seedVal },
+            { id: 102, v: history.seedVal },
+          ])
+        })
+        const template = tx.mutations[0]!
+        const prefix = template.globalKey.slice(
+          0,
+          template.globalKey.lastIndexOf(`/`) + 1,
+        )
+        tx.applyMutations([
+          {
+            ...template,
+            mutationId: `m-del-a`,
+            type: `delete`,
+            key: 101,
+            globalKey: template.globalKey,
+            original: { id: 101, v: history.seedVal },
+            modified: { id: 101, v: history.seedVal },
+            changes: {},
+          },
+          {
+            ...template,
+            mutationId: `m-ins-c`,
+            type: `insert`,
+            key: 103,
+            globalKey: `${prefix}103`,
+            original: {},
+            modified: { id: 103, v: history.seedVal + 3 },
+            changes: { id: 103, v: history.seedVal + 3 },
+          },
+          {
+            ...template,
+            mutationId: `m-ins-a2`,
+            type: `insert`,
+            key: 101,
+            globalKey: template.globalKey,
+            original: {},
+            modified: { id: 101, v: history.seedVal + 5 },
+            changes: { id: 101, v: history.seedVal + 5 },
+          },
+        ])
+        observe(`reach`, `cancel-revive-order`)
+        observe(`result`, {
+          payload: tx.mutations.map((m) => [
+            (m.key as number) - 100,
+            (m.modified as { v: number }).v,
+          ]),
+          threw: false,
+          finalValue: (tx.mutations[2]?.modified as { v: number } | undefined)
+            ?.v,
+          mapSetOps: 0,
+          spliceMoves: 0,
+        } satisfies MergeInvariantsObs)
+        return
+      }
+
+      if (history.kind === `apply-mutations-interleave`) {
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        openTxs.push(tx)
+        tx.mutate(() => {
+          col.insert({ id: 101, v: history.seedVal })
+        })
+        const template = tx.mutations[0]!
+        const prefix = template.globalKey.slice(
+          0,
+          template.globalKey.lastIndexOf(`:`) + 1,
+        )
+        tx.applyMutations([
+          {
+            ...template,
+            mutationId: `m-apply-c`,
+            type: `insert`,
+            key: 103,
+            globalKey: `${prefix}103`,
+            original: {},
+            modified: { id: 103, v: history.seedVal + 3 },
+            changes: { id: 103, v: history.seedVal + 3 },
+          },
+        ])
+        tx.mutate(() => {
+          col.insert({ id: 102, v: history.seedVal + 2 })
+        })
+        const visibleCount = [101, 102, 103].filter(
+          (k) => col.get(k) !== undefined,
+        ).length
+        observe(`reach`, `apply-mutations-interleave`)
+        observe(`result`, {
+          payload: tx.mutations.map((m) => [
+            m.key as number,
+            (m.modified as { v: number }).v,
+          ]),
+          threw: false,
+          finalValue: visibleCount,
+          mapSetOps: 0,
+          spliceMoves: 0,
+        } satisfies MergeInvariantsObs)
+        return
+      }
+
+      if (history.kind === `reentrant-truncate-rollback`) {
+        const txOld = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void txOld.when(`settled`).catch(() => undefined)
+        openTxs.push(txOld)
+        txOld.mutate(() => {
+          col.insert({ id: 201, v: history.seedVal + 1 })
+        })
+        let callbackRows: Array<[number, number]> = []
+        let callbackSize = -1
+        const sub = col.subscribeChanges(() => {
+          if (txOld.state === `failed`) {
+            callbackRows = [...col.values()].map((r) => [r.id, r.v])
+            callbackSize = col.size
+          }
+        })
+        let triggered = false
+        col.on(`truncate`, () => {
+          if (triggered) return
+          triggered = true
+          txOld.rollback()
+          const txFresh = createTransaction({
+            autoCommit: false,
+            mutationFn: async () => {},
+          })
+          void txFresh.when(`settled`).catch(() => undefined)
+          openTxs.push(txFresh)
+          txFresh.mutate(() => {
+            col.insert({ id: 202, v: history.seedVal + 2 })
+          })
+        })
+        try {
+          beginFn()
+          truncateFn()
+          commitFn()
+        } finally {
+          sub.unsubscribe()
+        }
+        observe(`reach`, `reentrant-truncate-rollback`)
+        observe(`result`, {
+          payload: callbackRows,
+          threw: false,
+          finalValue: callbackSize,
+          mapSetOps: 0,
+          spliceMoves: 0,
+        } satisfies MergeInvariantsObs)
+        return
+      }
+
+      if (history.kind === `reentrant-cross-collection-rollback`) {
+        const peer = createCollection<{ id: number; v: number }, number>({
+          id: `merge-inv-peer-${history.seedVal}`,
+          getKey: (row) => row.id,
+          startSync: true,
+          autoIndex: `off`,
+          sync: {
+            sync: ({ markReady }) => {
+              markReady()
+              return () => {}
+            },
+          },
+        })
+        peerCol = peer
+        const txOld = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void txOld.when(`settled`).catch(() => undefined)
+        openTxs.push(txOld)
+        txOld.mutate(() => {
+          col.insert({ id: 201, v: history.seedVal + 1 })
+          peer.insert({ id: 201, v: history.seedVal + 1 })
+        })
+        let peerCallbackRows: Array<[number, number]> = []
+        let peerCallbackSize = -1
+        let triggered = false
+        const peerSub = peer.subscribeChanges(
+          () => {
+            if (triggered) {
+              peerCallbackRows = [...peer.values()].map((r) => [r.id, r.v])
+              peerCallbackSize = peer.size
+            }
+          },
+          { includeInitialState: true },
+        )
+        const colSub = col.subscribeChanges(
+          () => {
+            if (triggered || txOld.state !== `failed`) return
+            triggered = true
+            const txFresh = createTransaction({
+              autoCommit: false,
+              mutationFn: async () => {},
+            })
+            void txFresh.when(`settled`).catch(() => undefined)
+            openTxs.push(txFresh)
+            txFresh.mutate(() => {
+              peer.insert({ id: 202, v: history.seedVal + 2 })
+            })
+          },
+          { includeInitialState: true },
+        )
+        try {
+          txOld.rollback()
+        } finally {
+          colSub.unsubscribe()
+          peerSub.unsubscribe()
+        }
+        observe(`reach`, `reentrant-cross-collection-rollback`)
+        observe(`result`, {
+          payload: peerCallbackRows,
+          threw: false,
+          finalValue: peerCallbackSize,
+          mapSetOps: 0,
+          spliceMoves: 0,
+        } satisfies MergeInvariantsObs)
+        return
+      }
+
+      if (history.kind === `rejected-merge-atomic`) {
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        openTxs.push(tx)
+        tx.mutate(() => {
+          col.delete(1)
+        })
+        const deleteGlobalKey = tx.mutations[0]!.globalKey
+        const prefix = deleteGlobalKey.slice(
+          0,
+          deleteGlobalKey.lastIndexOf(`:`) + 1,
+        )
+        let threwExpected = false
+        try {
+          tx.applyMutations([
+            {
+              mutationId: `m-ins`,
+              type: `insert`,
+              collection: col,
+              key: 2,
+              globalKey: `${prefix}2`,
+              original: {},
+              modified: { id: 2, v: 2 },
+              changes: { id: 2, v: 2 },
+              metadata: undefined,
+              syncMetadata: {},
+              optimistic: true,
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+            {
+              mutationId: `m-upd`,
+              type: `update`,
+              collection: col,
+              key: 1,
+              globalKey: deleteGlobalKey,
+              original: { id: 1, v: history.seedVal },
+              modified: { id: 1, v: history.seedVal + 1 },
+              changes: { v: history.seedVal + 1 },
+              metadata: undefined,
+              syncMetadata: {},
+              optimistic: true,
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+          ])
+        } catch (err) {
+          threwExpected =
+            err instanceof Error &&
+            err.message.includes(`Unhandled mutation combination`)
+        }
+        // Valid continuation after rejected merge must still succeed.
+        tx.mutate(() => {
+          col.insert({ id: 3, v: 3 })
+        })
+        observe(`reach`, `rejected-merge-atomic`)
+        observe(`result`, {
+          payload: tx.mutations.map((m) => [m.key as number, m.type]),
+          threw: threwExpected,
+          finalValue: col.get(1)?.v,
+          mapSetOps: 0,
+          spliceMoves: 0,
+        } satisfies MergeInvariantsObs)
+        return
+      }
+
+      // overlapping-same-key: tx1 updates key 1, tx2 updates key 1, then tx1
+      // updates key 1 again — newer tx2 must retain visible precedence.
+      const tx1 = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      const tx2 = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      void tx1.when(`settled`).catch(() => undefined)
+      void tx2.when(`settled`).catch(() => undefined)
+      openTxs.push(tx1, tx2)
+      tx1.mutate(() => {
+        col.update(1, (d) => {
+          d.v = history.seedVal + 10
+        })
+      })
+      tx2.mutate(() => {
+        col.update(1, (d) => {
+          d.v = history.seedVal + 20
+        })
+      })
+      tx1.mutate(() => {
+        col.update(1, (d) => {
+          d.v = history.seedVal + 11
+        })
+      })
+      observe(`reach`, `overlapping-same-key`)
+      observe(`result`, {
+        payload: [
+          [1, (tx1.mutations[0]?.modified as { v: number }).v],
+          [1, (tx2.mutations[0]?.modified as { v: number }).v],
+        ],
+        threw: false,
+        finalValue: col.get(1)?.v,
+        mapSetOps: 0,
+        spliceMoves: 0,
+      } satisfies MergeInvariantsObs)
+    } finally {
+      for (const t of openTxs) {
+        if (t.state === `pending`) {
+          try {
+            t.rollback()
+          } catch {
+            // Preserve primary failure while releasing remaining transactions.
+          }
+        }
+      }
+      await peerCol?.cleanup()
+      await col.cleanup()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const entry = trace.find((item) => item.checkpoint === `result`)
+    if (!entry) {
+      return violation(
+        `result`,
+        `missing result`,
+        `transaction merge invariants`,
+      )
+    }
+    const actual = entry.value as MergeInvariantsObs
+    if (
+      actual.threw !== expected.threw ||
+      actual.finalValue !== expected.finalValue ||
+      JSON.stringify(actual.payload) !== JSON.stringify(expected.payload)
+    ) {
+      return violation(
+        `result.payload`,
+        `mismatch: actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`,
+        `transaction merge semantics`,
+      )
+    }
+    if (actual.mapSetOps > expected.maxMapSetOps) {
+      return violation(
+        `result.mapSetOps`,
+        `expected at most ${expected.maxMapSetOps} Map/Set ops, observed ${actual.mapSetOps}`,
+        `transaction bulk cancel linear work`,
+      )
+    }
+    if (actual.spliceMoves > expected.maxSpliceMoves) {
+      return violation(
+        `result.spliceMoves`,
+        `expected at most ${expected.maxSpliceMoves} splice array moves, observed ${actual.spliceMoves}`,
+        `transaction bulk cancel linear work`,
+      )
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: `rejects quadratic forward bulk cancel`,
+      history: {
+        constructed: `forward bulk insert then delete cancels in O(N)`,
+      },
+      law: `transaction bulk cancel linear work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as MergeInvariantsObs),
+                  mapSetOps: 50_000,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects quadratic forward splice array shifts during bulk cancel`,
+      history: {
+        constructed: `forward bulk insert then delete cancels in O(N)`,
+      },
+      law: `transaction bulk cancel linear work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as MergeInvariantsObs),
+                  spliceMoves: 19_900,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects partial mutation retention after rejected merge`,
+      history: {
+        constructed: `rejected delete-update batch leaves prior tx.mutations untouched`,
+      },
+      law: `transaction merge semantics`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as MergeInvariantsObs),
+                  payload: [
+                    [1, `delete`],
+                    [2, `insert`],
+                  ],
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

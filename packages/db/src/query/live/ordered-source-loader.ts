@@ -273,15 +273,29 @@ export class OrderedSourceLoader {
         )
           continue
       }
-      // A sent row that leaves or moves. An optimistic overlay may still
-      // revert, so it only checks the local supply; a source move invalidates
-      // the order.
+      // A sent row that leaves or moves. On an eager source (all rows local),
+      // an update whose old and new leading sort values both stay strictly
+      // before the settled prefix boundary preserves prefix coverage without a
+      // local repair read. An optimistic overlay may still revert, so it only
+      // checks the local supply; any other source move invalidates the order.
       if (
         change.type !== `insert` &&
         previous !== undefined &&
         (change.type === `delete` ||
           this.info.comparator(previous, change.value) !== 0)
       ) {
+        if (
+          this.info.sourceHoldsAllRows &&
+          change.type === `update` &&
+          this.work.kind === `idle` &&
+          !this.needsOrderingRepair &&
+          !this.pending &&
+          this.settledSourceBoundary !== undefined &&
+          this.info.comparator(previous, this.settledSourceBoundary) < 0 &&
+          this.info.comparator(change.value, this.settledSourceBoundary) < 0
+        ) {
+          continue
+        }
         if (hasOptimisticOverlay(change.key)) hasOptimisticDeparture = true
         else {
           this.invalidateSourceOrdering()
@@ -909,8 +923,12 @@ export class OrderedSourceLoader {
           limit: count,
           minValues,
           // Local rows seen before the first provider request prove neither
-          // a cursor nor a remote offset. Start the first acquisition at zero.
-          offset: startsFromSourcePrefix ? 0 : this.countAcquiredRows(),
+          // a cursor nor a remote offset. Eager sources never issue a remote
+          // offset request, so skip the prefix count scan on eager sync.
+          offset:
+            startsFromSourcePrefix || this.subscription.isEagerSync
+              ? 0
+              : this.countAcquiredRows(),
         }),
       `ordered`,
       windowOperationGeneration,

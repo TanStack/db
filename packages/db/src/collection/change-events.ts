@@ -1,11 +1,16 @@
+import { compareKeys } from '@tanstack/db-ivm'
+import { compareKeysReversed } from '../utils/array-utils.js'
+import { ReverseIndex } from '../indexes/reverse-index.js'
 import { compileSingleRowExpression } from '../query/compiler/public-evaluators.js'
 import { toBooleanPredicate } from '../query/compiler/evaluators.js'
 import {
   ensureCollectionIndexForField,
   findCollectionIndex,
   optimizeCollectionExpression,
+  readExactBucket,
   supportsOrderedIndexStructure,
   supportsOrderedRange,
+  usesBuiltInOrder,
 } from '../indexes/index-runtime.js'
 import { getPropRefPropertyPath } from '../query/ir.js'
 import {
@@ -23,6 +28,7 @@ import type {
   SubscribeChangesOptions,
 } from '../types'
 import type { CollectionImpl } from './index.js'
+import type { KeyBucket } from '../indexes/base-index.js'
 import type { BasicExpression, OrderBy } from '../query/ir.js'
 import type { WithVirtualProps } from '../virtual-props.js'
 
@@ -160,6 +166,7 @@ export function currentStateAsChanges<
       options.limit,
       whereFilter,
       options.optimizedOnly,
+      options.where,
     )
 
     return orderedKeys && collectByKeys(orderedKeys)
@@ -279,12 +286,91 @@ export function createFilteredCallback<
  * @param whereFilter - Optional filter function to apply while traversing
  * @returns Array of keys in sorted order
  */
+function lookupSelectiveNonOrderByKeys<
+  T extends object,
+  TKey extends string | number,
+>(
+  expr: BasicExpression<boolean>,
+  collection: CollectionLike<T, TKey>,
+  orderByPath: ReadonlyArray<string> | undefined,
+  maxKeys: number,
+): Iterable<TKey> | undefined {
+  if (expr.type !== `func`) return undefined
+  if (expr.name === `and`) {
+    for (const arg of expr.args) {
+      const match = lookupSelectiveNonOrderByKeys(
+        arg as BasicExpression<boolean>,
+        collection,
+        orderByPath,
+        maxKeys,
+      )
+      if (match) return match
+    }
+    return undefined
+  }
+  if ((expr.name !== `eq` && expr.name !== `in`) || expr.args.length !== 2)
+    return undefined
+  const [a, b] = expr.args
+  const refArg =
+    a?.type === `ref`
+      ? a
+      : expr.name === `eq` && b?.type === `ref`
+        ? b
+        : undefined
+  const valArg = refArg === a ? b : a
+  if (!refArg || valArg?.type !== `val`) return undefined
+  const propPath = getPropRefPropertyPath(refArg)
+  if (
+    orderByPath &&
+    propPath.length === orderByPath.length &&
+    propPath.every((seg, i) => seg === orderByPath[i])
+  ) {
+    return undefined
+  }
+  const index = findCollectionIndex(
+    collection,
+    propPath,
+    undefined,
+    (candidate) => candidate.supports(`eq`),
+  )
+  if (!index) return undefined
+  const values =
+    expr.name === `eq`
+      ? [valArg.value]
+      : Array.isArray(valArg.value)
+        ? valArg.value
+        : undefined
+  if (!values) return undefined
+  let total = 0
+  const buckets: Array<KeyBucket<TKey>> = []
+  for (const val of values) {
+    let bucket: KeyBucket<TKey>
+    try {
+      bucket = index[readExactBucket]?.(val) ?? index.lookup(`eq`, val)
+    } catch {
+      return undefined
+    }
+    if (bucket.size === 0) continue
+    total += bucket.size
+    if (total > maxKeys) return undefined
+    buckets.push(bucket)
+  }
+  if (buckets.length === 0) return []
+  if (buckets.length === 1) return buckets[0]!.keys()
+  const combined = new Set<TKey>()
+  for (const bucket of buckets) {
+    for (const key of bucket.keys()) combined.add(key)
+  }
+  return combined
+}
+
 function getOrderedKeys<T extends object, TKey extends string | number>(
   collection: CollectionLike<T, TKey>,
   orderBy: OrderBy,
   limit?: number,
   whereFilter?: (item: T) => boolean,
   optimizedOnly?: boolean,
+  whereExpression?: BasicExpression<boolean>,
 ): Array<TKey> | undefined {
   // For single-column orderBy on a ref expression, try index optimization
   if (orderBy.length === 1) {
@@ -314,6 +400,61 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
       )
 
       if (index) {
+        // When `where` has a selective indexed eq/inArray filter on a different
+        // field than `orderBy`, sorting those few matching keys avoids walking
+        // the full orderBy index while matching BTreeIndex/ReverseIndex tie order.
+        const collectionSize = (collection as { size?: number }).size
+        // Only bypass the orderBy index when it uses built-in BTree/ReverseIndex
+        // tie ordering; custom ordered index subclasses own their own tie order.
+        const isBuiltInOrderIndex =
+          (index as { readonly [usesBuiltInOrder]?: boolean })[
+            usesBuiltInOrder
+          ] === true
+        if (whereExpression && collectionSize && isBuiltInOrderIndex) {
+          if (limit !== undefined && limit <= 0) return []
+          const maxKeys =
+            limit !== undefined
+              ? Math.min(
+                  Math.floor(collectionSize / 8),
+                  Math.max(Math.ceil(limit) * 2, 16),
+                )
+              : Math.floor(collectionSize / 8)
+          const selectiveKeys = lookupSelectiveNonOrderByKeys(
+            whereExpression,
+            collection,
+            fieldPath,
+            maxKeys,
+          )
+          if (selectiveKeys) {
+            const compareValues = makeComparator(compareOpts)
+            const reversed = index instanceof ReverseIndex
+            const matched: Array<{ key: TKey; term: unknown }> = []
+            for (const key of selectiveKeys) {
+              const value = collection.get(key)
+              if (value === undefined || whereFilter?.(value) === false)
+                continue
+              matched.push({
+                key,
+                term: readPath(
+                  value as Record<string, unknown>,
+                  fieldPath,
+                  true,
+                ),
+              })
+            }
+            matched.sort(
+              (a, b) =>
+                compareValues(a.term, b.term) ||
+                (reversed && a.term != null
+                  ? compareKeysReversed(a.key, b.key)
+                  : compareKeys(a.key, b.key)),
+            )
+            return matched
+              .slice(0, limit === undefined ? undefined : Math.ceil(limit))
+              .map(({ key }) => key)
+          }
+        }
+
         // Use index optimization
         const filterFn = (key: TKey): boolean => {
           const value = collection.get(key)

@@ -92,7 +92,7 @@ export interface IndexComparisonOptions {
   compareOptions?: CompareOptions
 }
 
-export type KeyBucket<TKey> = Pick<Set<TKey>, `keys` | `has`>
+export type KeyBucket<TKey> = Pick<Set<TKey>, `keys` | `has` | `size`>
 
 /** The read-side surface consumers use on a resolved (possibly reversed) index. */
 export type IndexReader<TKey extends string | number = string | number> = Pick<

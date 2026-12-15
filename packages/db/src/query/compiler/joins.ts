@@ -77,10 +77,28 @@ export type LazyDemandPlan = {
   SubsetDemandController: typeof SubsetDemandController
 }
 
+/**
+ * Incremental key membership delta for trusted internal demand receivers.
+ * @internal
+ */
+export type LazyDemandDelta = {
+  readonly added: ReadonlyArray<unknown>
+  readonly removed: ReadonlyArray<unknown>
+}
+
+const EMPTY_DEMAND_DELTA: LazyDemandDelta = Object.freeze({
+  added: Object.freeze([]),
+  removed: Object.freeze([]),
+})
+
 /** Callbacks for managing lazy-loaded collections in optimized joins */
 export type LazyCollectionCallbacks = {
   plans?: Array<LazyDemandPlan>
-  setDemand?: (plan: LazyDemandPlan, keys: Set<unknown>) => void
+  setDemand?: (
+    plan: LazyDemandPlan,
+    keys: Set<unknown>,
+    delta?: LazyDemandDelta,
+  ) => void
   /** @internal Trusted receivers promise not to mutate the demand Set. */
   readonlyKeys?: true
 }
@@ -375,11 +393,7 @@ export function processJoins(
         const demandPlans = lazyTargets.map((target) =>
           registerLazyDemandPlan(callbacks, target),
         )
-        const demandWeights = new Map<
-          string,
-          { key: unknown; weight: number }
-        >()
-        let activeDemandKeys = new Set<unknown>()
+        const activeDemandKeys = new Set<unknown>()
 
         const activePipeline =
           activeSource === `main` ? mainPipeline : joinedPipeline
@@ -395,25 +409,40 @@ export function processJoins(
           }
         }
 
-        // Set up lazy loading: intercept active side's stream and dynamically load
-        // matching rows from lazy side based on join keys.
+        // Track active demand per join tuple (`joinKey`) for stable public
+        // single-tuple representatives (lazy-demand.test.ts), alongside
+        // live raw-instance counts (so compound distinct-secondary tuples drop
+        // retired Date instances) and canonical ref-counts for O(|delta|) work.
+        const demandWeights = new Map<
+          string,
+          { key: unknown; weight: number }
+        >()
+        const activeKeyRefCounts = new Map<
+          string,
+          { key: unknown; count: number }
+        >()
+        const liveKeyInstanceCounts = new Map<unknown, number>()
         const activePipelineWithLoading: IStreamBuilder<
           [key: string, value: JoinInputValue]
         > = activePipeline.pipe(
           tap((data) => {
-            // Crossing zero twice restores the batch's original membership.
-            // Only keys with a net positivity change invalidate the cached Set.
-            const changedKeys = new Set<string>()
+            const touchedBefore = new Map<
+              string,
+              { wasPositive: boolean; key: unknown }
+            >()
             for (const [
               [joinKey, [, , joinValue]],
               weight,
             ] of data.getInner()) {
               if (joinValue == null) continue
               const previous = demandWeights.get(joinKey)
-              const nextWeight = (previous?.weight ?? 0) + weight
-              if ((previous?.weight ?? 0) > 0 !== nextWeight > 0) {
-                if (!changedKeys.delete(joinKey)) changedKeys.add(joinKey)
+              if (!touchedBefore.has(joinKey)) {
+                touchedBefore.set(joinKey, {
+                  wasPositive: previous !== undefined && previous.weight > 0,
+                  key: previous?.key ?? joinValue,
+                })
               }
+              const nextWeight = (previous?.weight ?? 0) + weight
               if (nextWeight === 0) {
                 demandWeights.delete(joinKey)
               } else {
@@ -424,22 +453,75 @@ export function processJoins(
               }
             }
 
-            if (changedKeys.size > 0) {
-              const nextKeys = new Set<unknown>()
-              for (const entry of demandWeights.values()) {
-                if (entry.weight > 0) nextKeys.add(entry.key)
+            // Net ref-count transitions per canonical demand key before emitting
+            // the batch delta so updating a compound join's secondary key with
+            // an unchanged canonical first key emits no spurious remove+add.
+            const canonicalDeltas = new Map<
+              string,
+              { key: unknown; delta: number }
+            >()
+            for (const [joinKey, info] of touchedBefore) {
+              const current = demandWeights.get(joinKey)
+              const isPositive = current !== undefined && current.weight > 0
+              if (info.wasPositive === isPositive) continue
+              const key = isPositive ? current.key : info.key
+              const step = isPositive ? 1 : -1
+              const nextInstanceCount =
+                (liveKeyInstanceCounts.get(key) ?? 0) + step
+              if (nextInstanceCount > 0) {
+                liveKeyInstanceCounts.set(key, nextInstanceCount)
+                activeDemandKeys.add(key)
+              } else {
+                liveKeyInstanceCounts.delete(key)
+                activeDemandKeys.delete(key)
               }
-              activeDemandKeys = nextKeys
+              const canonical = valueIdentity.serializeEquality(key)
+              const pending = canonicalDeltas.get(canonical)
+              if (pending) pending.delta += step
+              else canonicalDeltas.set(canonical, { key, delta: step })
             }
+
+            let added: Array<unknown> | undefined
+            let removed: Array<unknown> | undefined
+            for (const [canonical, { key, delta: step }] of canonicalDeltas) {
+              if (step === 0) continue
+              const entry = activeKeyRefCounts.get(canonical)
+              if (step > 0) {
+                if (entry) {
+                  entry.count += step
+                } else {
+                  activeKeyRefCounts.set(canonical, { key, count: step })
+                  ;(added ??= []).push(key)
+                }
+              } else if (entry) {
+                entry.count += step
+                if (entry.count <= 0) {
+                  activeKeyRefCounts.delete(canonical)
+                  ;(removed ??= []).push(entry.key)
+                }
+              }
+            }
+
+            const delta: LazyDemandDelta =
+              added || removed
+                ? { added: added ?? [], removed: removed ?? [] }
+                : EMPTY_DEMAND_DELTA
+
             for (let index = 0; index < lazyTargets.length; index++) {
               const target = lazyTargets[index]!
               const targetCallbacks = callbacks[target.sourceId]
-              targetCallbacks?.setDemand?.(
-                demandPlans[index]!,
-                targetCallbacks.readonlyKeys
-                  ? activeDemandKeys
-                  : new Set(activeDemandKeys),
-              )
+              if (targetCallbacks?.readonlyKeys) {
+                targetCallbacks.setDemand?.(
+                  demandPlans[index]!,
+                  activeDemandKeys,
+                  delta,
+                )
+              } else {
+                targetCallbacks?.setDemand?.(
+                  demandPlans[index]!,
+                  new Set(activeDemandKeys),
+                )
+              }
             }
           }),
         )

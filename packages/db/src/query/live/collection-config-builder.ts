@@ -1697,7 +1697,8 @@ export class CollectionConfigBuilder<
         lazyCallbacks.setDemand = (
           plan: Parameters<typeof collectionSubscriber.setDemand>[1],
           keys: ReadonlySet<unknown>,
-        ) => collectionSubscriber.setDemand(subscription, plan, keys)
+          delta?: Parameters<typeof collectionSubscriber.setDemand>[3],
+        ) => collectionSubscriber.setDemand(subscription, plan, keys, delta)
         lazyCallbacks.readonlyKeys = true
         for (const plan of lazyCallbacks.plans ?? []) {
           // A window requested before start with a nonzero offset can drop

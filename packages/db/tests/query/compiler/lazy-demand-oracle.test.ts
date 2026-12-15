@@ -27,13 +27,21 @@
  * compares them with the complete input Map after every batch. It freezes
  * expected values before graph execution and makes no output-order promise.
  */
-import { D2, output } from '@tanstack/db-ivm'
+import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { describe, expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { createCollection } from '../../../src/collection/index.js'
+import { BTreeIndex } from '../../../src/indexes/btree-index.js'
 import { compileQuery } from '../../../src/query/compiler/index.js'
+import { createEffect } from '../../../src/query/effect.js'
+import { and, createLiveQueryCollection, eq } from '../../../src/query/index.js'
 import { CollectionRef, Func, PropRef } from '../../../src/query/ir.js'
-import { oracleProperty } from '../../oracle-config.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../oracle-config.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -44,7 +52,7 @@ import {
 } from '../../oracle-assertion-adapter.js'
 import { withOracleCleanup } from '../../oracle-cleanup.js'
 import type { LazyCollectionCallbacks } from '../../../src/query/compiler/joins.js'
-import type { Verdict } from '../../oracle-config.js'
+import type { Observation, Verdict } from '../../oracle-config.js'
 
 type Row = { id: number; key: string | null; rev: number }
 type DemandStep =
@@ -417,6 +425,1519 @@ describe(`compiled lazy demand oracle`, () => {
                 handler: `absent`,
                 recordRows: () => [],
               }),
+          ),
+      },
+    ],
+  })
+
+  // --- Eager join delta proportionality & compound canonical key identity ---
+  // Pure independent Map-join reference model: predicts exact joined rows and
+  // deterministic snapshot-work bounds across preloaded-source vs post-subscribe
+  // schedules, live-query vs Effect receivers, k-row batches, removal-only
+  // deletes, reload cycles, and compound Date+tag joins.
+  type EagerIssue = {
+    id: number
+    authorId: number
+    createdAt: number
+    title: string
+  }
+  type EagerUser = { id: number; name: string }
+  type EagerStep =
+    | { kind: `keyUpdate`; indices: Array<number>; authorOffset: number }
+    | { kind: `nonKeyUpdate`; index: number }
+    | { kind: `delete`; index: number }
+    | { kind: `reload` }
+  type CompoundAction =
+    `none` | `shared-date-delete` | `sole-row-secondary-update`
+  type EagerPlan = {
+    rowCount: number
+    schedule: `preloaded-source` | `post-subscribe`
+    receiver: `live-query` | `effect`
+    steps: Array<EagerStep>
+    compoundAction: CompoundAction
+    dateOffset: number
+  }
+  type EagerStepObservation = {
+    stepIndex: number
+    kind: EagerStep[`kind`]
+    snapshotCalls: number
+    snapshotRows: number
+    setIterations: number
+    rows: Array<{ id: number; title: string; authorName: string | null }>
+  }
+  type CompoundObservation = {
+    action: CompoundAction
+    snapshotCalls: number
+    rows: Array<{ id: number; label: string | null }>
+  }
+  type EagerStepExpectation = {
+    kind: EagerStep[`kind`]
+    maxSnapshotCalls: number
+    maxSnapshotRows: number
+    maxSetIterations: number
+    rows: Array<{ id: number; title: string; authorName: string | null }>
+  }
+  type EagerModelResult = {
+    steps: Array<EagerStepExpectation>
+    compound: {
+      action: CompoundAction
+      maxSnapshotCalls: number
+      rows: Array<{ id: number; label: string | null }>
+    } | null
+  }
+
+  const eagerStepArb: fc.Arbitrary<EagerStep> = fc.oneof(
+    fc.record({
+      kind: fc.constant(`keyUpdate` as const),
+      indices: fc.uniqueArray(fc.integer({ min: 0, max: 39 }), {
+        minLength: 1,
+        maxLength: 3,
+      }),
+      authorOffset: fc.integer({ min: 1, max: 20 }),
+    }),
+    fc.record({
+      kind: fc.constant(`nonKeyUpdate` as const),
+      index: fc.integer({ min: 0, max: 39 }),
+    }),
+    fc.record({
+      kind: fc.constant(`delete` as const),
+      index: fc.integer({ min: 0, max: 39 }),
+    }),
+    fc.record({ kind: fc.constant(`reload` as const) }),
+  )
+
+  const eagerPlanArb: fc.Arbitrary<EagerPlan> = fc.record({
+    rowCount: fc.integer({ min: 30, max: 60 }),
+    schedule: fc.constantFrom<`preloaded-source` | `post-subscribe`>(
+      `preloaded-source`,
+      `post-subscribe`,
+    ),
+    receiver: fc.constantFrom<`live-query` | `effect`>(`live-query`, `effect`),
+    steps: fc.array(eagerStepArb, { minLength: 1, maxLength: 6 }),
+    compoundAction: fc.constantFrom<CompoundAction>(
+      `none`,
+      `shared-date-delete`,
+      `sole-row-secondary-update`,
+    ),
+    dateOffset: fc.integer({ min: 1, max: 50 }),
+  })
+
+  function modelEagerJoinDelta(plan: EagerPlan): EagerModelResult {
+    const userCount = plan.rowCount + 30
+    const users = new Map<number, EagerUser>()
+    for (let i = 1; i <= userCount; i++) users.set(i, { id: i, name: `U${i}` })
+    const issues = new Map<number, EagerIssue>()
+    for (let i = 1; i <= plan.rowCount; i++) {
+      issues.set(i, {
+        id: i,
+        authorId: i,
+        createdAt: i,
+        title: `I${i}`,
+      })
+    }
+
+    const projectAll = () =>
+      [...issues.values()]
+        .sort((a, b) => b.createdAt - a.createdAt || a.id - b.id)
+        .map((issue) => ({
+          id: issue.id,
+          title: issue.title,
+          authorName: users.get(issue.authorId)?.name ?? null,
+        }))
+
+    let tick = 0
+    const expectedSteps: Array<EagerStepExpectation> = []
+    for (const step of plan.steps) {
+      if (step.kind === `keyUpdate`) {
+        const beforeKeys = new Set<number>()
+        for (const issue of issues.values()) beforeKeys.add(issue.authorId)
+        for (const rawIdx of step.indices) {
+          const id = (rawIdx % plan.rowCount) + 1
+          const current = issues.get(id)
+          if (!current) continue
+          const nextAuthorId =
+            ((current.authorId + step.authorOffset - 1) % userCount) + 1
+          const next: EagerIssue = {
+            ...current,
+            authorId: nextAuthorId,
+            title: `I${id}-k${++tick}`,
+          }
+          issues.set(id, next)
+        }
+        const afterKeys = new Set<number>()
+        for (const issue of issues.values()) afterKeys.add(issue.authorId)
+        let addedCount = 0
+        for (const key of afterKeys) {
+          if (!beforeKeys.has(key)) addedCount++
+        }
+        expectedSteps.push({
+          kind: step.kind,
+          maxSnapshotCalls: addedCount > 0 ? 1 : 0,
+          maxSnapshotRows: addedCount,
+          maxSetIterations: Math.max(16, step.indices.length * 6),
+          rows: projectAll(),
+        })
+      } else if (step.kind === `nonKeyUpdate`) {
+        const id = (step.index % plan.rowCount) + 1
+        const current = issues.get(id)
+        if (current) {
+          issues.set(id, { ...current, title: `I${id}-n${++tick}` })
+        }
+        expectedSteps.push({
+          kind: step.kind,
+          maxSnapshotCalls: 0,
+          maxSnapshotRows: 0,
+          maxSetIterations: 16,
+          rows: projectAll(),
+        })
+      } else if (step.kind === `delete`) {
+        const id = (step.index % plan.rowCount) + 1
+        const current = issues.get(id)
+        if (current) {
+          issues.delete(id)
+        }
+        expectedSteps.push({
+          kind: step.kind,
+          maxSnapshotCalls: 0,
+          maxSnapshotRows: 0,
+          maxSetIterations: 16,
+          rows: projectAll(),
+        })
+      } else {
+        expectedSteps.push({
+          kind: step.kind,
+          maxSnapshotCalls: Number.POSITIVE_INFINITY,
+          maxSnapshotRows: Number.POSITIVE_INFINITY,
+          maxSetIterations: Number.POSITIVE_INFINITY,
+          rows: projectAll(),
+        })
+      }
+    }
+
+    if (plan.compoundAction === `none`) {
+      return { steps: expectedSteps, compound: null }
+    }
+
+    // Independent Map-join model for the compound Date+tag join scenario.
+    const ts = 1_700_000_000_000 + plan.dateOffset * 1000
+    const slotModel = new Map<string, string>([
+      [`${ts}:a`, `S1-${plan.dateOffset}`],
+      [`${ts}:b`, `S2-${plan.dateOffset}`],
+    ])
+    const eventModel = new Map<number, { ts: number; tag: string }>()
+    if (plan.compoundAction === `shared-date-delete`) {
+      eventModel.set(1, { ts, tag: `a` })
+      eventModel.set(2, { ts, tag: `b` })
+      eventModel.delete(1)
+      eventModel.set(3, { ts, tag: `a` })
+    } else {
+      // Sole active row updates its secondary join column from 'a' to 'b'
+      // while keeping an equal Date(ts) canonical first key.
+      eventModel.set(1, { ts, tag: `a` })
+      eventModel.set(1, { ts, tag: `b` })
+    }
+    const compoundRows = [...eventModel.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([id, ev]) => ({
+        id,
+        label: slotModel.get(`${ev.ts}:${ev.tag}`) ?? null,
+      }))
+    return {
+      steps: expectedSteps,
+      compound: {
+        action: plan.compoundAction,
+        maxSnapshotCalls: 0,
+        rows: compoundRows,
+      },
+    }
+  }
+
+  function makeEagerCollection<T extends object>(
+    id: string,
+    getKey: (row: T) => number,
+  ) {
+    let begin!: () => void
+    let write!: (msg: {
+      type: `insert` | `update` | `delete`
+      value: T
+    }) => void
+    let commit!: () => void
+    let markReady!: () => void
+    const utils = {
+      begin: () => begin(),
+      write: (msg: { type: `insert` | `update` | `delete`; value: T }) =>
+        write(msg),
+      commit: () => commit(),
+      markReady: () => markReady(),
+    }
+    return createCollection<T, number, typeof utils>({
+      id,
+      getKey,
+      utils,
+      startSync: true,
+      autoIndex: `off`,
+      defaultIndexType: BTreeIndex,
+      sync: {
+        rowUpdateMode: `full`,
+        sync: (methods) => {
+          begin = methods.begin
+          write = methods.write
+          commit = methods.commit
+          markReady = methods.markReady
+          return () => {}
+        },
+      },
+    })
+  }
+
+  async function flushMicrotasks(): Promise<void> {
+    await Promise.resolve()
+    await Promise.resolve()
+  }
+
+  async function driveEagerJoinDelta(
+    plan: EagerPlan,
+    observe: (checkpoint: string, value: unknown) => void,
+  ): Promise<void> {
+    const issues = makeEagerCollection<EagerIssue>(
+      `lazy-delta-issues-${plan.rowCount}`,
+      (r) => r.id,
+    )
+    const users = makeEagerCollection<EagerUser>(
+      `lazy-delta-users-${plan.rowCount}`,
+      (r) => r.id,
+    )
+    issues.createIndex((r) => r.createdAt)
+    users.createIndex((r) => r.id)
+
+    const userCount = plan.rowCount + 30
+    const initialUsers: Array<EagerUser> = Array.from(
+      { length: userCount },
+      (_, i) => ({ id: i + 1, name: `U${i + 1}` }),
+    )
+    const liveIssues = new Map<number, EagerIssue>()
+    for (let i = 1; i <= plan.rowCount; i++) {
+      liveIssues.set(i, {
+        id: i,
+        authorId: i,
+        createdAt: i,
+        title: `I${i}`,
+      })
+    }
+
+    const hydrateSources = () => {
+      users.utils.begin()
+      for (const row of initialUsers)
+        users.utils.write({ type: `insert`, value: row })
+      users.utils.commit()
+      users.utils.markReady()
+
+      issues.utils.begin()
+      for (const row of liveIssues.values())
+        issues.utils.write({ type: `insert`, value: row })
+      issues.utils.commit()
+      issues.utils.markReady()
+    }
+
+    if (plan.schedule === `preloaded-source`) hydrateSources()
+
+    const effectRows = new Map<
+      number,
+      { id: number; title: string; authorName: string | null }
+    >()
+    const liveQuery =
+      plan.receiver === `live-query`
+        ? createLiveQueryCollection((q) =>
+            q
+              .from({ issue: issues })
+              .leftJoin({ author: users }, ({ issue, author }) =>
+                eq(issue.authorId, author.id),
+              )
+              .orderBy(({ issue }) => issue.createdAt, `desc`)
+              .select(({ issue, author }) => ({
+                id: issue.id,
+                title: issue.title,
+                authorName: author.name,
+              })),
+          )
+        : undefined
+    const effect =
+      plan.receiver === `effect`
+        ? createEffect({
+            query: (q) =>
+              q
+                .from({ issue: issues })
+                .leftJoin({ author: users }, ({ issue, author }) =>
+                  eq(issue.authorId, author.id),
+                )
+                .orderBy(({ issue }) => issue.createdAt, `desc`)
+                .select(({ issue, author }) => ({
+                  id: issue.id,
+                  title: issue.title,
+                  authorName: author.name,
+                })),
+            onBatch: (events) => {
+              for (const event of events) {
+                const value = event.value as {
+                  id: number
+                  title: string
+                  authorName?: string
+                }
+                if (event.type === `exit`) {
+                  effectRows.delete(value.id)
+                } else {
+                  effectRows.set(value.id, {
+                    id: value.id,
+                    title: value.title,
+                    authorName: value.authorName ?? null,
+                  })
+                }
+              }
+            },
+          })
+        : undefined
+
+    const preloadPromise = liveQuery?.preload()
+    if (plan.schedule === `post-subscribe`) hydrateSources()
+    if (preloadPromise) await preloadPromise
+    await flushMicrotasks()
+
+    let snapshotCalls = 0
+    let snapshotRows = 0
+    const origSnapshot = users.currentStateAsChanges.bind(users)
+    users.currentStateAsChanges = (opts) => {
+      snapshotCalls++
+      const res = origSnapshot(opts)
+      snapshotRows += res?.length ?? 0
+      return res
+    }
+
+    const readReceiverRows = () =>
+      liveQuery
+        ? liveQuery.toArray.map((r) => ({
+            id: r.id,
+            title: r.title,
+            authorName: r.authorName ?? null,
+          }))
+        : [...effectRows.values()].sort((a, b) => {
+            const ca = liveIssues.get(a.id)?.createdAt ?? 0
+            const cb = liveIssues.get(b.id)?.createdAt ?? 0
+            return cb - ca || a.id - b.id
+          })
+
+    try {
+      if (plan.receiver === `effect`) observe(`reach`, `effect receiver`)
+      let tick = 0
+      for (let stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
+        const step = plan.steps[stepIndex]!
+        snapshotCalls = 0
+        snapshotRows = 0
+        let setIterations = 0
+        const largeSetThreshold = Math.floor(plan.rowCount / 2)
+        const origSetIter = Set.prototype[Symbol.iterator]
+        Set.prototype[Symbol.iterator] = function countSetIter(
+          this: Set<unknown>,
+        ) {
+          const inner = origSetIter.call(this)
+          if (this.size < largeSetThreshold) return inner
+          const next = inner.next.bind(inner)
+          inner.next = () => {
+            const res = next()
+            if (!res.done) setIterations++
+            return res
+          }
+          return inner
+        }
+        try {
+          if (step.kind === `keyUpdate`) {
+            const batch: Array<EagerIssue> = []
+            for (const rawIdx of step.indices) {
+              const id = (rawIdx % plan.rowCount) + 1
+              const current = liveIssues.get(id)
+              if (!current) continue
+              const nextAuthorId =
+                ((current.authorId + step.authorOffset - 1) % userCount) + 1
+              const next: EagerIssue = {
+                ...current,
+                authorId: nextAuthorId,
+                title: `I${id}-k${++tick}`,
+              }
+              liveIssues.set(id, next)
+              batch.push(next)
+            }
+            if (batch.length > 0) {
+              issues.utils.begin()
+              for (const row of batch)
+                issues.utils.write({ type: `update`, value: row })
+              issues.utils.commit()
+              await flushMicrotasks()
+            }
+            if (plan.schedule === `preloaded-source` && batch.length > 0) {
+              observe(`reach`, `preloaded-source keyUpdate`)
+            }
+            if (batch.length > 1) {
+              observe(`reach`, `batch keyUpdate k>1`)
+            }
+          } else if (step.kind === `nonKeyUpdate`) {
+            const id = (step.index % plan.rowCount) + 1
+            const current = liveIssues.get(id)
+            if (current) {
+              const next: EagerIssue = {
+                ...current,
+                title: `I${id}-n${++tick}`,
+              }
+              liveIssues.set(id, next)
+              issues.utils.begin()
+              issues.utils.write({ type: `update`, value: next })
+              issues.utils.commit()
+              await flushMicrotasks()
+              observe(`reach`, `nonKeyUpdate`)
+            }
+          } else if (step.kind === `delete`) {
+            const id = (step.index % plan.rowCount) + 1
+            const current = liveIssues.get(id)
+            if (current) {
+              liveIssues.delete(id)
+              issues.utils.begin()
+              issues.utils.write({ type: `delete`, value: current })
+              issues.utils.commit()
+              await flushMicrotasks()
+              observe(`reach`, `removal-only delete`)
+            }
+          } else {
+            if (liveQuery) {
+              await liveQuery.reload()
+              await flushMicrotasks()
+              observe(`reach`, `live-query reload`)
+            }
+          }
+        } finally {
+          Set.prototype[Symbol.iterator] = origSetIter
+        }
+
+        observe(`step`, {
+          stepIndex,
+          kind: step.kind,
+          snapshotCalls,
+          snapshotRows,
+          setIterations,
+          rows: readReceiverRows(),
+        } satisfies EagerStepObservation)
+      }
+
+      if (plan.compoundAction !== `none`) {
+        type CompoundEvent = { id: number; day: Date; tag: string }
+        type CompoundSlot = {
+          id: number
+          day: Date
+          tag: string
+          label: string
+        }
+        const events = makeEagerCollection<CompoundEvent>(
+          `lazy-delta-events-${plan.dateOffset}`,
+          (r) => r.id,
+        )
+        const slots = makeEagerCollection<CompoundSlot>(
+          `lazy-delta-slots-${plan.dateOffset}`,
+          (r) => r.id,
+        )
+        slots.createIndex((r) => r.day)
+
+        const ts = 1_700_000_000_000 + plan.dateOffset * 1000
+        slots.utils.begin()
+        slots.utils.write({
+          type: `insert`,
+          value: {
+            id: 10,
+            day: new Date(ts),
+            tag: `a`,
+            label: `S1-${plan.dateOffset}`,
+          },
+        })
+        slots.utils.write({
+          type: `insert`,
+          value: {
+            id: 20,
+            day: new Date(ts),
+            tag: `b`,
+            label: `S2-${plan.dateOffset}`,
+          },
+        })
+        slots.utils.commit()
+        slots.utils.markReady()
+
+        events.utils.begin()
+        events.utils.write({
+          type: `insert`,
+          value: { id: 1, day: new Date(ts), tag: `a` },
+        })
+        if (plan.compoundAction === `shared-date-delete`) {
+          events.utils.write({
+            type: `insert`,
+            value: { id: 2, day: new Date(ts), tag: `b` },
+          })
+        }
+        events.utils.commit()
+        events.utils.markReady()
+
+        const compoundQuery = createLiveQueryCollection((q) =>
+          q
+            .from({ ev: events })
+            .leftJoin({ sl: slots }, ({ ev, sl }) =>
+              and(eq(ev.day, sl.day), eq(ev.tag, sl.tag)),
+            )
+            .select(({ ev, sl }) => ({ id: ev.id, label: sl.label })),
+        )
+        try {
+          await compoundQuery.preload()
+          await flushMicrotasks()
+
+          let slotSnaps = 0
+          const origSlotSnap = slots.currentStateAsChanges.bind(slots)
+          slots.currentStateAsChanges = (opts) => {
+            slotSnaps++
+            return origSlotSnap(opts)
+          }
+
+          if (plan.compoundAction === `shared-date-delete`) {
+            events.utils.begin()
+            events.utils.write({
+              type: `delete`,
+              value: { id: 1, day: new Date(ts), tag: `a` },
+            })
+            events.utils.commit()
+            await flushMicrotasks()
+
+            events.utils.begin()
+            events.utils.write({
+              type: `insert`,
+              value: { id: 3, day: new Date(ts), tag: `a` },
+            })
+            events.utils.commit()
+            await flushMicrotasks()
+            observe(`reach`, `compound shared-date delete`)
+          } else {
+            events.utils.begin()
+            events.utils.write({
+              type: `update`,
+              value: { id: 1, day: new Date(ts), tag: `b` },
+            })
+            events.utils.commit()
+            await flushMicrotasks()
+            observe(`reach`, `compound sole-row secondary update`)
+          }
+
+          observe(`compound`, {
+            action: plan.compoundAction,
+            snapshotCalls: slotSnaps,
+            rows: [...compoundQuery.toArray]
+              .sort((a, b) => a.id - b.id)
+              .map((r) => ({ id: r.id, label: r.label ?? null })),
+          } satisfies CompoundObservation)
+        } finally {
+          await Promise.all([
+            compoundQuery.cleanup(),
+            events.cleanup(),
+            slots.cleanup(),
+          ])
+        }
+      }
+    } finally {
+      await Promise.all([
+        liveQuery?.cleanup(),
+        effect?.dispose(),
+        issues.cleanup(),
+        users.cleanup(),
+      ])
+    }
+  }
+
+  function checkEagerJoinDelta(
+    _plan: EagerPlan,
+    trace: ReadonlyArray<Observation>,
+    expected: EagerModelResult,
+  ): Verdict {
+    const stepObs = trace
+      .filter((entry) => entry.checkpoint === `step`)
+      .map((entry) => entry.value as EagerStepObservation)
+    const countMismatch = differs(
+      `steps`,
+      `eager join step count`,
+      stepObs.length,
+      expected.steps.length,
+    )
+    if (countMismatch) return countMismatch
+
+    for (let i = 0; i < expected.steps.length; i++) {
+      const actual = stepObs[i]!
+      const exp = expected.steps[i]!
+      const rowDiff = differs(
+        `step[${i}].rows`,
+        `eager join output`,
+        actual.rows,
+        exp.rows,
+      )
+      if (rowDiff) return rowDiff
+      if (actual.snapshotCalls > exp.maxSnapshotCalls) {
+        return violation(
+          `step[${i}].snapshotCalls`,
+          `expected at most ${exp.maxSnapshotCalls} joined snapshot call(s) on ${exp.kind}, observed ${actual.snapshotCalls}`,
+          `eager join delta work`,
+        )
+      }
+      if (actual.snapshotRows > exp.maxSnapshotRows) {
+        return violation(
+          `step[${i}].snapshotRows`,
+          `expected at most ${exp.maxSnapshotRows} joined snapshot row(s) on ${exp.kind}, observed ${actual.snapshotRows}`,
+          `eager join delta work`,
+        )
+      }
+      if (actual.setIterations > exp.maxSetIterations) {
+        return violation(
+          `step[${i}].setIterations`,
+          `expected at most ${exp.maxSetIterations} demand Set iteration(s) on ${exp.kind}, observed ${actual.setIterations}`,
+          `eager join delta work`,
+        )
+      }
+    }
+
+    if (expected.compound) {
+      const compoundEntry = trace.find(
+        (entry) => entry.checkpoint === `compound`,
+      )
+      if (!compoundEntry) {
+        return violation(
+          `compound`,
+          `missing compound join observation`,
+          `compound canonical demand`,
+        )
+      }
+      const actual = compoundEntry.value as CompoundObservation
+      const rowDiff = differs(
+        `compound.rows`,
+        `compound join output`,
+        actual.rows,
+        expected.compound.rows,
+      )
+      if (rowDiff) return rowDiff
+      if (actual.snapshotCalls > expected.compound.maxSnapshotCalls) {
+        return violation(
+          `compound.snapshotCalls`,
+          `expected at most ${expected.compound.maxSnapshotCalls} snapshot call(s) on ${expected.compound.action}, observed ${actual.snapshotCalls}`,
+          `compound canonical demand`,
+        )
+      }
+    }
+    return pass
+  }
+
+  oracleProperty<EagerPlan, EagerModelResult, EagerPlan>({
+    id: `lazy-demand.eager-delta-work`,
+    law: {
+      statement: `For every eager left join (live-query or Effect, preloaded or post-subscribe), mutating k rows' join keys requests only the newly demanded keys, non-key updates and removal-only deletes trigger zero joined snapshot reads, and compound joins with value-equal distinct Date keys coalesce same-batch secondary updates and retain demand while any equal key remains active.`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md Law 12 (Work) and Identity (equality tokens), approved by maintainer (2026-12-14).`,
+      limits: `Eager collections of 30..60 rows with BTreeIndex on the joined key, single-column 1:1 author join with limit(10), and a compound Date+tag left join; does not cover on-demand network scheduling.`,
+    },
+    owns: [
+      `src/query/compiler/joins.ts`,
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/effect.ts`,
+      `src/query/live/collection-config-builder.ts`,
+      `src/query/live/collection-subscriber.ts`,
+    ],
+    histories: {
+      arbitrary: eagerPlanArb,
+      runs: 30,
+      fixedSeeds: [20261214],
+      states: [
+        `preloaded-source keyUpdate`,
+        `batch keyUpdate k>1`,
+        `nonKeyUpdate`,
+        `removal-only delete`,
+        `live-query reload`,
+        `effect receiver`,
+        `compound shared-date delete`,
+        `compound sole-row secondary update`,
+      ],
+      constructed: [
+        {
+          name: `preloaded live-query batch keyUpdate, nonKeyUpdate, delete, reload, and shared-date delete`,
+          enters: [
+            `preloaded-source keyUpdate`,
+            `batch keyUpdate k>1`,
+            `nonKeyUpdate`,
+            `removal-only delete`,
+            `live-query reload`,
+            `compound shared-date delete`,
+          ],
+          build: (base): EagerPlan => ({
+            ...base,
+            schedule: `preloaded-source`,
+            receiver: `live-query`,
+            compoundAction: `shared-date-delete`,
+            steps: [
+              { kind: `keyUpdate`, indices: [0, 1], authorOffset: 15 },
+              { kind: `nonKeyUpdate`, index: 0 },
+              { kind: `delete`, index: 2 },
+              { kind: `reload` },
+              ...base.steps.slice(0, 2),
+            ],
+          }),
+        },
+        {
+          name: `effect receiver with sole-row compound secondary key update`,
+          enters: [`effect receiver`, `compound sole-row secondary update`],
+          build: (base): EagerPlan => ({
+            ...base,
+            schedule: `preloaded-source`,
+            receiver: `effect`,
+            compoundAction: `sole-row-secondary-update`,
+            steps: [
+              { kind: `keyUpdate`, indices: [0], authorOffset: 15 },
+              { kind: `nonKeyUpdate`, index: 0 },
+            ],
+          }),
+        },
+      ],
+    },
+    resolve: (plan) => plan,
+    model: modelEagerJoinDelta,
+    driver: driveEagerJoinDelta,
+    check: checkEagerJoinDelta,
+    calibrations: [
+      {
+        name: `rejects corrupted joined output row`,
+        history: {
+          constructed: `preloaded live-query batch keyUpdate, nonKeyUpdate, delete, reload, and shared-date delete`,
+        },
+        law: `eager join output`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `step` &&
+            (entry.value as EagerStepObservation).stepIndex === 0
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as EagerStepObservation),
+                    rows: (entry.value as EagerStepObservation).rows.slice(1),
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects full-table joined snapshot read on keyUpdate`,
+        history: {
+          constructed: `preloaded live-query batch keyUpdate, nonKeyUpdate, delete, reload, and shared-date delete`,
+        },
+        law: `eager join delta work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `step` &&
+            (entry.value as EagerStepObservation).stepIndex === 0
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as EagerStepObservation),
+                    snapshotRows: 30,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects full demand Set copy during single-row keyUpdate`,
+        history: {
+          constructed: `preloaded live-query batch keyUpdate, nonKeyUpdate, delete, reload, and shared-date delete`,
+        },
+        law: `eager join delta work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `step` &&
+            (entry.value as EagerStepObservation).stepIndex === 0
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as EagerStepObservation),
+                    setIterations: 80,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects redundant snapshot call on sole-row compound secondary update`,
+        history: {
+          constructed: `effect receiver with sole-row compound secondary key update`,
+        },
+        law: `compound canonical demand`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `compound`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CompoundObservation),
+                    snapshotCalls: 1,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  type LiveInstanceHistory = {
+    dateOffset: number
+    joinShape:
+      `single` | `compound-same-secondary` | `compound-distinct-secondary`
+    retireWhich: `first` | `second`
+  }
+
+  oracleProperty<
+    LiveInstanceHistory,
+    { initialContainsBoth: boolean; afterDeleteIsLiveInstance: boolean }
+  >({
+    id: `lazy-demand.compound-live-instance`,
+    law: {
+      statement: `Public compileQuery setDemand callbacks receive live Date key instances rather than a retired row's Date instance after one of two equal-timestamp rows is deleted across single-column and compound joins (whether secondary keys match or differ).`,
+      authority: `compileQuery public LazyCollectionCallbacks.setDemand contract in packages/db/src/query/compiler/joins.ts.`,
+      limits: `Single-column and two-column left joins with two distinct Date instances sharing the same timestamp.`,
+    },
+    owns: [`src/query/compiler/joins.ts`],
+    histories: {
+      arbitrary: fc.record({
+        dateOffset: fc.integer({ min: 1, max: 100 }),
+        joinShape: fc.constantFrom<LiveInstanceHistory[`joinShape`]>(
+          `single`,
+          `compound-same-secondary`,
+          `compound-distinct-secondary`,
+        ),
+        retireWhich: fc.constantFrom<`first` | `second`>(`first`, `second`),
+      }),
+      runs: 25,
+      fixedSeeds: [20261214],
+      states: [
+        `single-date-retire`,
+        `compound-same-secondary-retire`,
+        `compound-distinct-secondary-retire`,
+      ],
+      constructed: [
+        {
+          name: `single-column equal-timestamp join drops retired Date instance`,
+          enters: [`single-date-retire`],
+          build: (base): LiveInstanceHistory => ({
+            ...base,
+            joinShape: `single`,
+            retireWhich: `first`,
+          }),
+        },
+        {
+          name: `compound equal-secondary join drops retired Date instance`,
+          enters: [`compound-same-secondary-retire`],
+          build: (base): LiveInstanceHistory => ({
+            ...base,
+            joinShape: `compound-same-secondary`,
+            retireWhich: `first`,
+          }),
+        },
+        {
+          name: `deleting first equal-timestamp row keeps second live Date instance in setDemand`,
+          enters: [`compound-distinct-secondary-retire`],
+          build: (base): LiveInstanceHistory => ({
+            ...base,
+            joinShape: `compound-distinct-secondary`,
+            retireWhich: `first`,
+          }),
+        },
+      ],
+    },
+    model: () => ({
+      initialContainsBoth: true,
+      afterDeleteIsLiveInstance: true,
+    }),
+    driver: async (history, observe) => {
+      type Ev = { id: number; day: Date; tag: string }
+      type Sl = { id: number; day: Date; tag: string }
+      const left = createCollection<Ev>({
+        id: `live-inst-l-${history.joinShape}-${history.dateOffset}`,
+        getKey: (r) => r.id,
+        sync: { sync: () => {} },
+      })
+      const right = createCollection<Sl>({
+        id: `live-inst-r-${history.joinShape}-${history.dateOffset}`,
+        getKey: (r) => r.id,
+        sync: { sync: () => {} },
+      })
+      try {
+        const ts = 1_700_000_000_000 + history.dateOffset * 1000
+        const dateA = new Date(ts)
+        const dateB = new Date(ts)
+        const graph = new D2()
+        const leftInput = graph.newInput<[number, Ev]>()
+        const rightInput = graph.newInput<[number, Sl]>()
+        const observedSets: Array<Set<unknown>> = []
+        const callbacks: Record<string, LazyCollectionCallbacks> = {}
+        const lazySources = new Set<string>()
+        const onExpr =
+          history.joinShape === `single`
+            ? new Func(`eq`, [
+                new PropRef([`ev`, `day`]),
+                new PropRef([`sl`, `day`]),
+              ])
+            : new Func(`and`, [
+                new Func(`eq`, [
+                  new PropRef([`ev`, `day`]),
+                  new PropRef([`sl`, `day`]),
+                ]),
+                new Func(`eq`, [
+                  new PropRef([`ev`, `tag`]),
+                  new PropRef([`sl`, `tag`]),
+                ]),
+              ])
+        const { pipeline } = compileQuery(
+          {
+            from: new CollectionRef(left, `ev`),
+            join: [
+              {
+                type: `left`,
+                from: new CollectionRef(right, `sl`),
+                on: onExpr,
+              },
+            ],
+          },
+          { ev: leftInput, sl: rightInput },
+          { [left.id]: left, [right.id]: right },
+          {},
+          callbacks,
+          lazySources,
+          {},
+          () => {},
+        )
+        for (const state of Object.values(callbacks)) {
+          state.setDemand = (_plan, keys) => {
+            observedSets.push(new Set(keys))
+          }
+        }
+        pipeline.pipe(output(() => {}))
+        graph.finalize()
+
+        const tagB =
+          history.joinShape === `compound-distinct-secondary` ? `b` : `a`
+        const rowA: Ev = { id: 1, day: dateA, tag: `a` }
+        const rowB: Ev = { id: 2, day: dateB, tag: tagB }
+        leftInput.sendData(
+          new MultiSet([
+            [[1, rowA], 1],
+            [[2, rowB], 1],
+          ]),
+        )
+        graph.run()
+        const initialSet = observedSets[observedSets.length - 1]!
+
+        const retiredRow = history.retireWhich === `first` ? rowA : rowB
+        const retiredDate = history.retireWhich === `first` ? dateA : dateB
+        const survivingDate = history.retireWhich === `first` ? dateB : dateA
+        leftInput.sendData(new MultiSet([[[retiredRow.id, retiredRow], -1]]))
+        graph.run()
+        const afterSet = observedSets[observedSets.length - 1]!
+
+        if (observedSets.length >= 2) {
+          observe(
+            `reach`,
+            history.joinShape === `single`
+              ? `single-date-retire`
+              : history.joinShape === `compound-same-secondary`
+                ? `compound-same-secondary-retire`
+                : `compound-distinct-secondary-retire`,
+          )
+        }
+
+        observe(`result`, {
+          initialContainsBoth:
+            history.joinShape === `compound-distinct-secondary`
+              ? initialSet.has(dateA) && initialSet.has(dateB)
+              : initialSet.size === 1 && initialSet.has(dateA),
+          afterDeleteIsLiveInstance:
+            history.joinShape === `compound-distinct-secondary`
+              ? afterSet.size === 1 &&
+                afterSet.has(survivingDate) &&
+                !afterSet.has(retiredDate)
+              : // Single-tuple equal-value contributors retain their initial
+                // representative without emitting a transition until the last
+                // contributor leaves (tests/query/compiler/lazy-demand.test.ts).
+                afterSet.size === 1 && afterSet.has(dateA),
+        })
+      } finally {
+        await left.cleanup()
+        await right.cleanup()
+      }
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(
+          `result`,
+          `missing result`,
+          `live key instance identity`,
+        )
+      }
+      const actual = entry.value as {
+        initialContainsBoth: boolean
+        afterDeleteIsLiveInstance: boolean
+      }
+      if (
+        actual.initialContainsBoth !== expected.initialContainsBoth ||
+        actual.afterDeleteIsLiveInstance !== expected.afterDeleteIsLiveInstance
+      ) {
+        return violation(
+          `result.instances`,
+          `expected ${JSON.stringify(expected)}, observed ${JSON.stringify(actual)}`,
+          `live key instance identity`,
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects retaining retired Date instance after deletion`,
+        history: {
+          constructed: `deleting first equal-timestamp row keeps second live Date instance in setDemand`,
+        },
+        law: `live key instance identity`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    initialContainsBoth: true,
+                    afterDeleteIsLiveInstance: false,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  type OnDemandMutableHistory = {
+    scenario:
+      | `live-query-move-grow-empty`
+      | `effect-move-grow-empty`
+      | `failed-key-then-move`
+      | `deferred-eager-resume`
+    keyOffset: number
+  }
+
+  type OnDemandMutableObservation = {
+    rowsAfterMove: Array<{ id: number; childName: string | null }>
+    rowsAfterEmpty: Array<{ id: number; childName: string | null }>
+    activeLeasesAfterMove: Array<string>
+    activeLeasesAfterEmpty: Array<string>
+  }
+
+  oracleProperty<OnDemandMutableHistory, OnDemandMutableObservation>({
+    id: `lazy-demand.on-demand-mutable-delta-and-replay`,
+    law: {
+      statement: `For every compiled lazy join receiving an in-place mutated demand Set with delta (live-query, Effect, failed-key retry, or deferred-resume eager), membership changes acquire newly demanded keys and retire obsolete keys.`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md Law 10 (Demand).`,
+      limits: `Controlled on-demand and deferred-eager two-collection left joins with scalar string keys and synchronous or deferred loadSubset promises.`,
+    },
+    owns: [
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/compiler/joins.ts`,
+      `src/query/live/collection-config-builder.ts`,
+      `src/query/effect.ts`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        scenario: fc.constantFrom<OnDemandMutableHistory[`scenario`]>(
+          `live-query-move-grow-empty`,
+          `effect-move-grow-empty`,
+          `failed-key-then-move`,
+          `deferred-eager-resume`,
+        ),
+        keyOffset: fc.integer({ min: 1, max: 30 }),
+      }),
+      runs: 25,
+      fixedSeeds: [20261215],
+      states: [
+        `live-query-move-grow-empty`,
+        `effect-move-grow-empty`,
+        `failed-key-then-move`,
+        `deferred-eager-resume`,
+      ],
+      constructed: [
+        {
+          name: `live-query on-demand join moves keys and empties demand`,
+          enters: [`live-query-move-grow-empty`],
+          build: (base): OnDemandMutableHistory => ({
+            ...base,
+            scenario: `live-query-move-grow-empty`,
+          }),
+        },
+        {
+          name: `effect on-demand join moves keys and empties demand`,
+          enters: [`effect-move-grow-empty`],
+          build: (base): OnDemandMutableHistory => ({
+            ...base,
+            scenario: `effect-move-grow-empty`,
+          }),
+        },
+        {
+          name: `failed key acquisition moves cleanly to next key`,
+          enters: [`failed-key-then-move`],
+          build: (base): OnDemandMutableHistory => ({
+            ...base,
+            scenario: `failed-key-then-move`,
+          }),
+        },
+        {
+          name: `deferred eager join resumes and sees subsequent key move`,
+          enters: [`deferred-eager-resume`],
+          build: (base): OnDemandMutableHistory => ({
+            ...base,
+            scenario: `deferred-eager-resume`,
+          }),
+        },
+      ],
+    },
+    model: (history): OnDemandMutableObservation => {
+      const keyB = `b-${history.keyOffset}`
+      const keyC = `c-${history.keyOffset}`
+      if (history.scenario === `deferred-eager-resume`) {
+        return {
+          rowsAfterMove: [{ id: 1, childName: `child-${keyB}` }],
+          rowsAfterEmpty: [],
+          activeLeasesAfterMove: [],
+          activeLeasesAfterEmpty: [],
+        }
+      }
+      return {
+        rowsAfterMove: [
+          { id: 1, childName: `child-${keyB}` },
+          { id: 2, childName: `child-${keyC}` },
+        ],
+        rowsAfterEmpty: [],
+        activeLeasesAfterMove: [keyB, keyC],
+        activeLeasesAfterEmpty: [],
+      }
+    },
+    driver: async (history, observe) => {
+      const keyA = `a-${history.keyOffset}`
+      const keyB = `b-${history.keyOffset}`
+      const keyC = `c-${history.keyOffset}`
+      type ParentRow = { id: number; childKey: string }
+      type ChildRow = { id: string; name: string }
+
+      const extractKeys = (where: unknown): Array<string> => {
+        if (!where || typeof where !== `object`) return []
+        const fn = where as { name?: string; args?: Array<{ value?: unknown }> }
+        if (fn.name === `in` && Array.isArray(fn.args?.[1]?.value)) {
+          return (fn.args[1].value as Array<string>).slice().sort()
+        }
+        return []
+      }
+
+      if (history.scenario === `deferred-eager-resume`) {
+        const parents = makeEagerCollection<ParentRow>(
+          `def-eager-p-${history.keyOffset}`,
+          (r) => r.id,
+        )
+        let childSync!: {
+          begin: () => void
+          write: (msg: { type: `insert`; value: ChildRow }) => void
+          commit: () => void
+          markReady: () => void
+        }
+        const children = createCollection<ChildRow, string>({
+          id: `def-eager-c-${history.keyOffset}`,
+          getKey: (r) => r.id,
+          startSync: true,
+          autoIndex: `off`,
+          defaultIndexType: BTreeIndex,
+          sync: {
+            rowUpdateMode: `full`,
+            sync: (methods) => {
+              childSync = methods
+              return () => {}
+            },
+          },
+        })
+        children.createIndex((r) => r.id)
+        const live = createLiveQueryCollection((q) =>
+          q
+            .from({ p: parents })
+            .leftJoin({ c: children }, ({ p, c }) => eq(p.childKey, c.id))
+            .select(({ p, c }) => ({ id: p.id, childName: c.name })),
+        )
+        try {
+          const preload = live.preload()
+          parents.utils.begin()
+          parents.utils.write({
+            type: `insert`,
+            value: { id: 1, childKey: keyA },
+          })
+          parents.utils.commit()
+          parents.utils.markReady()
+
+          childSync.begin()
+          childSync.write({
+            type: `insert`,
+            value: { id: keyA, name: `child-${keyA}` },
+          })
+          childSync.write({
+            type: `insert`,
+            value: { id: keyB, name: `child-${keyB}` },
+          })
+          childSync.commit()
+          childSync.markReady()
+          await preload
+          await flushMicrotasks()
+
+          parents.utils.begin()
+          parents.utils.write({
+            type: `update`,
+            value: { id: 1, childKey: keyB },
+          })
+          parents.utils.commit()
+          await flushMicrotasks()
+          const rowsAfterMove = live.toArray
+            .map((r) => ({ id: r.id, childName: r.childName ?? null }))
+            .sort((a, b) => a.id - b.id)
+
+          parents.utils.begin()
+          parents.utils.write({
+            type: `delete`,
+            value: { id: 1, childKey: keyB },
+          })
+          parents.utils.commit()
+          await flushMicrotasks()
+          const rowsAfterEmpty = live.toArray.map((r) => ({
+            id: r.id,
+            childName: r.childName ?? null,
+          }))
+
+          observe(`reach`, `deferred-eager-resume`)
+          observe(`result`, {
+            rowsAfterMove,
+            rowsAfterEmpty,
+            activeLeasesAfterMove: [],
+            activeLeasesAfterEmpty: [],
+          } satisfies OnDemandMutableObservation)
+        } finally {
+          await live.cleanup()
+          await parents.cleanup()
+          await children.cleanup()
+        }
+        return
+      }
+
+      const activeLeases = new Set<string>()
+      const keyFail = `fail-${history.keyOffset}`
+      let failOnce = history.scenario === `failed-key-then-move`
+      const children = createCollection<ChildRow, string>({
+        id: `od-mut-c-${history.scenario}-${history.keyOffset}`,
+        getKey: (r) => r.id,
+        syncMode: `on-demand`,
+        autoIndex: `eager`,
+        defaultIndexType: BTreeIndex,
+        sync: {
+          sync: (ops) => {
+            ops.markReady()
+            return {
+              loadSubset: (opts) => {
+                const ks = extractKeys(opts.where)
+                if (failOnce && ks.includes(keyFail)) {
+                  failOnce = false
+                  return Promise.reject(new Error(`failed ${keyFail}`))
+                }
+                for (const k of ks) activeLeases.add(k)
+                ops.begin()
+                for (const k of ks) {
+                  ops.write({
+                    type: `insert`,
+                    value: { id: k, name: `child-${k}` },
+                  })
+                }
+                ops.commit()
+                return true
+              },
+              unloadSubset: (opts) => {
+                for (const k of extractKeys(opts.where)) {
+                  activeLeases.delete(k)
+                }
+              },
+            }
+          },
+        },
+      })
+      const parents = makeEagerCollection<ParentRow>(
+        `od-mut-p-${history.scenario}-${history.keyOffset}`,
+        (r) => r.id,
+      )
+      const effectRows = new Map<
+        number,
+        { id: number; childName: string | null }
+      >()
+      const live =
+        history.scenario === `effect-move-grow-empty`
+          ? undefined
+          : createLiveQueryCollection((q) =>
+              q
+                .from({ p: parents })
+                .leftJoin({ c: children }, ({ p, c }) => eq(p.childKey, c.id))
+                .select(({ p, c }) => ({
+                  id: p.id,
+                  childName: c.name,
+                })),
+            )
+      const eff =
+        history.scenario === `effect-move-grow-empty`
+          ? createEffect({
+              query: (q) =>
+                q
+                  .from({ p: parents })
+                  .leftJoin({ c: children }, ({ p, c }) => eq(p.childKey, c.id))
+                  .select(({ p, c }) => ({
+                    id: p.id,
+                    childName: c.name,
+                  })),
+              onBatch: (events) => {
+                for (const ev of events) {
+                  const v = ev.value as {
+                    id: number
+                    childName?: string | null
+                  }
+                  if (ev.type === `exit`) effectRows.delete(v.id)
+                  else
+                    effectRows.set(v.id, {
+                      id: v.id,
+                      childName: v.childName ?? null,
+                    })
+                }
+              },
+            })
+          : undefined
+
+      const readRows = () =>
+        (live
+          ? live.toArray.map((r) => ({
+              id: r.id,
+              childName: r.childName ?? null,
+            }))
+          : [...effectRows.values()]
+        ).sort((a, b) => a.id - b.id)
+
+      try {
+        parents.utils.begin()
+        parents.utils.write({
+          type: `insert`,
+          value: { id: 1, childKey: keyA },
+        })
+        parents.utils.commit()
+        parents.utils.markReady()
+
+        if (live) {
+          await live.preload()
+        }
+        await flushMicrotasks()
+
+        if (history.scenario === `failed-key-then-move`) {
+          // Move to a key whose loadSubset rejects after initial readiness,
+          // creating a failed segment before moving to {keyB, keyC}.
+          parents.utils.begin()
+          parents.utils.write({
+            type: `update`,
+            value: { id: 1, childKey: keyFail },
+          })
+          parents.utils.commit()
+          await flushMicrotasks()
+        }
+
+        // Move row 1 to keyB and grow with row 2 -> keyC.
+        parents.utils.begin()
+        parents.utils.write({
+          type: `update`,
+          value: { id: 1, childKey: keyB },
+        })
+        parents.utils.write({
+          type: `insert`,
+          value: { id: 2, childKey: keyC },
+        })
+        parents.utils.commit()
+        await flushMicrotasks()
+
+        const rowsAfterMove = readRows()
+        const activeLeasesAfterMove = [...activeLeases].sort()
+
+        // Empty demand completely.
+        parents.utils.begin()
+        parents.utils.write({
+          type: `delete`,
+          value: { id: 1, childKey: keyB },
+        })
+        parents.utils.write({
+          type: `delete`,
+          value: { id: 2, childKey: keyC },
+        })
+        parents.utils.commit()
+        await flushMicrotasks()
+
+        const rowsAfterEmpty = readRows()
+        const activeLeasesAfterEmpty = [...activeLeases].sort()
+
+        observe(`reach`, history.scenario)
+        observe(`result`, {
+          rowsAfterMove,
+          rowsAfterEmpty,
+          activeLeasesAfterMove,
+          activeLeasesAfterEmpty,
+        } satisfies OnDemandMutableObservation)
+      } finally {
+        await eff?.dispose()
+        await live?.cleanup()
+        await parents.cleanup()
+        await children.cleanup()
+      }
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(
+          `result`,
+          `missing on-demand mutable-delta observation`,
+          `on-demand demand alignment`,
+        )
+      }
+      return (
+        differs(
+          `result`,
+          `on-demand demand alignment`,
+          entry.value,
+          expected,
+        ) ?? pass
+      )
+    },
+    calibrations: [
+      {
+        name: `rejects stale demand leases after key move`,
+        history: {
+          constructed: `live-query on-demand join moves keys and empties demand`,
+        },
+        law: `on-demand demand alignment`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as OnDemandMutableObservation),
+                    activeLeasesAfterMove: [`stale`],
+                  },
+                }
+              : entry,
           ),
       },
     ],

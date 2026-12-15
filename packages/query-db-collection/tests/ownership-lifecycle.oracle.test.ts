@@ -23,6 +23,7 @@ import {
   IR,
   collectionOptions,
   createCollection,
+  createLiveQueryCollection,
   createTransaction,
   eq,
   getLoadSubsetDemandKey,
@@ -1636,4 +1637,355 @@ oracleProperty({
   },
   check: (_history, trace, expected) =>
     checkCuts(trace, expected, 'cold startup acquisition cancellation'),
+})
+
+/**
+ * Mounting K distinct on-demand subset live queries against one
+ * `queryCollectionOptions({ syncMode: 'on-demand' })` collection must perform
+ * O(K) observer-registration and fetch-start bookkeeping rather than O(K^2)
+ * full-`observers` scans on every `subscribers:change` or QueryCache fetch event.
+ */
+type OnDemandSubsetWorkHistory = {
+  subsetCount: number
+  valueOffset: number
+}
+
+type OnDemandSubsetWorkObs = {
+  loadedCount: number
+  sampleValue: number | undefined
+  mapForEachEntries: number
+}
+
+const onDemandSubsetWorkStates = [`distinct-on-demand-subsets`] as const
+
+oracleProperty<
+  OnDemandSubsetWorkHistory,
+  { loadedCount: number; sampleValue: number; maxMapForEachEntries: number }
+>({
+  id: `ownership-lifecycle.on-demand-subset-work`,
+  law: {
+    statement: `For every sequence of K distinct on-demand subset live queries mounted on one query-db-collection, each subset loads its exact row while Map.forEach observer-scan iterations stay O(K) rather than O(K^2).`,
+    authority: `AGENTS.md Algorithm Efficiency rule and query-db-collection on-demand subset ownership contract.`,
+    limits: `K=25..50 distinct single-row eq(id, k) live queries with synchronous-resolving queryFn.`,
+  },
+  owns: [`src/query.ts#queryCollectionOptions`, `src/query-sync.ts`],
+  histories: {
+    arbitrary: fc.record({
+      subsetCount: fc.integer({ min: 25, max: 50 }),
+      valueOffset: fc.integer({ min: 1, max: 20 }),
+    }),
+    runs: 12,
+    fixedSeeds: [20261214],
+    states: onDemandSubsetWorkStates,
+    constructed: [
+      {
+        name: `40 distinct on-demand subset live queries`,
+        enters: [`distinct-on-demand-subsets`],
+        build: (base) => ({ ...base, subsetCount: 40 }),
+      },
+    ],
+  },
+  model: (history) => ({
+    loadedCount: history.subsetCount,
+    sampleValue: history.subsetCount + history.valueOffset,
+    // O(K) linear bound across Map.forEach AND QueryCache.find scans.
+    maxMapForEachEntries: 8 * history.subsetCount + 40,
+  }),
+  driver: async (history, observe) => {
+    const queryClient = createQueryClient()
+    const col = createCollection(
+      queryCollectionOptions<{ id: number; v: number }, number>({
+        id: `od-work-${history.subsetCount}-${history.valueOffset}`,
+        queryKey: (opts) => [
+          `od-work-${history.subsetCount}`,
+          getLoadSubsetDemandKey(opts),
+        ],
+        queryClient,
+        syncMode: `on-demand`,
+        getKey: (row) => row.id,
+        queryFn: (ctx) => {
+          const where = ctx.meta?.loadSubsetOptions?.where
+          const id =
+            where &&
+            where.type === `func` &&
+            where.args[1]?.type === `val` &&
+            typeof where.args[1].value === `number`
+              ? where.args[1].value
+              : 1
+          return Promise.resolve([{ id, v: id + history.valueOffset }])
+        },
+      }),
+    )
+    const liveQueries: Array<ReturnType<typeof createLiveQueryCollection>> = []
+    let mapForEachEntries = 0
+    const origForEach = Object.getOwnPropertyDescriptor(
+      Map.prototype,
+      `forEach`,
+    )!
+    Object.defineProperty(Map.prototype, `forEach`, {
+      ...origForEach,
+      value: function (
+        this: Map<unknown, unknown>,
+        cb: (v: unknown, k: unknown, m: Map<unknown, unknown>) => void,
+        thisArg?: unknown,
+      ) {
+        mapForEachEntries += this.size
+        return Reflect.apply(origForEach.value, this, [cb, thisArg])
+      },
+    })
+    const queryCache = queryClient.getQueryCache()
+    const origCacheFind = queryCache.find.bind(queryCache)
+    queryCache.find = ((filters) => {
+      mapForEachEntries += queryCache.getAll().length
+      return origCacheFind(filters)
+    }) as typeof queryCache.find
+    try {
+      let allRowsMatch = true
+      for (let k = 1; k <= history.subsetCount; k++) {
+        const q = createLiveQueryCollection((qb) =>
+          qb.from({ r: col }).where(({ r }) => eq(r.id, k)),
+        )
+        liveQueries.push(q)
+        await q.preload()
+        const row = q.toArray[0] as { id: number; v: number } | undefined
+        if (!row || row.id !== k || row.v !== k + history.valueOffset) {
+          allRowsMatch = false
+        }
+      }
+      const loadedCount = allRowsMatch ? col.size : -1
+      const sampleValue = col.get(history.subsetCount)?.v
+      observe(`reach`, `distinct-on-demand-subsets`)
+      observe(`result`, {
+        loadedCount,
+        sampleValue,
+        mapForEachEntries,
+      } satisfies OnDemandSubsetWorkObs)
+    } finally {
+      queryCache.find = origCacheFind
+      Object.defineProperty(Map.prototype, `forEach`, origForEach)
+      for (const q of liveQueries) await q.cleanup()
+      await col.cleanup()
+      queryClient.clear()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const entry = trace.find((item) => item.checkpoint === `result`)
+    if (!entry) {
+      return violation(`result`, `missing result`, `on-demand subset rows`)
+    }
+    const actual = entry.value as OnDemandSubsetWorkObs
+    if (
+      actual.loadedCount !== expected.loadedCount ||
+      actual.sampleValue !== expected.sampleValue
+    ) {
+      return violation(
+        `result.rows`,
+        `expected loadedCount=${expected.loadedCount}, sampleValue=${expected.sampleValue}, got ${JSON.stringify(actual)}`,
+        `on-demand subset rows`,
+      )
+    }
+    if (actual.mapForEachEntries > expected.maxMapForEachEntries) {
+      return violation(
+        `result.mapForEachEntries`,
+        `expected at most ${expected.maxMapForEachEntries} Map.forEach entries, observed ${actual.mapForEachEntries}`,
+        `on-demand subset linear work`,
+      )
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: `rejects missing loaded subset rows`,
+      history: { constructed: `40 distinct on-demand subset live queries` },
+      law: `on-demand subset rows`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as OnDemandSubsetWorkObs),
+                  loadedCount: 0,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects quadratic observer scans`,
+      history: { constructed: `40 distinct on-demand subset live queries` },
+      law: `on-demand subset linear work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as OnDemandSubsetWorkObs),
+                  mapForEachEntries: 5000,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+oracleProperty<
+  { rowId: number },
+  {
+    firstRejectedOriginal: boolean
+    retryLoaded: boolean
+    observersAfterCleanup: number
+  }
+>({
+  id: `query-db.refused-subset-subscription-rollback`,
+  law: {
+    statement: `When a Query Cache listener throws synchronously during on-demand subset observer subscription, the acquisition rejects with the original error, rolls back the partial observer registration so same-key reacquisition succeeds, and cleanup leaves zero observers attached.`,
+    authority: `packages/query-db-collection sync-run ownership and refusal rollback rules.`,
+    limits: `Single on-demand Query Collection with one-shot throwing QueryCache observerAdded listener.`,
+  },
+  owns: [`src/query-sync.ts`, `src/query.ts`],
+  histories: {
+    arbitrary: fc.record({
+      rowId: fc.integer({ min: 1, max: 20 }),
+    }),
+    runs: 10,
+    fixedSeeds: [20261215],
+    states: [`observer-added-throws-once`],
+    constructed: [
+      {
+        name: `one-shot observerAdded throw rolls back partial subset observer`,
+        enters: [`observer-added-throws-once`],
+        build: (base) => ({ ...base, rowId: 1 }),
+      },
+    ],
+  },
+  model: () => ({
+    firstRejectedOriginal: true,
+    retryLoaded: true,
+    observersAfterCleanup: 0,
+  }),
+  driver: async (history, observe) => {
+    const queryClient = createQueryClient()
+    const col = createCollection(
+      queryCollectionOptions<{ id: number; v: number }, number>({
+        id: `refuse-sub-${history.rowId}`,
+        queryKey: (opts) => [
+          `refuse-sub-${history.rowId}`,
+          getLoadSubsetDemandKey(opts),
+        ],
+        queryClient,
+        syncMode: `on-demand`,
+        getKey: (row) => row.id,
+        queryFn: () => Promise.resolve([{ id: history.rowId, v: 42 }]),
+      }),
+    )
+    const injected = new Error(`refused observerAdded`)
+    let armed = true
+    const unsubCache = queryClient.getQueryCache().subscribe((event) => {
+      if (armed && event.type === `observerAdded`) {
+        armed = false
+        throw injected
+      }
+    })
+    const queries: Array<ReturnType<typeof createLiveQueryCollection>> = []
+    try {
+      const q1 = createLiveQueryCollection((qb) =>
+        qb.from({ r: col }).where(({ r }) => eq(r.id, history.rowId)),
+      )
+      queries.push(q1)
+      let firstRejectedOriginal = false
+      try {
+        await q1.preload()
+      } catch (err) {
+        firstRejectedOriginal = err === injected
+      }
+      await q1.cleanup()
+
+      const q2 = createLiveQueryCollection((qb) =>
+        qb.from({ r: col }).where(({ r }) => eq(r.id, history.rowId)),
+      )
+      queries.push(q2)
+      let retryLoaded = false
+      try {
+        await Promise.race([
+          q2.preload(),
+          new Promise<never>((_res, rej) =>
+            setTimeout(() => rej(new Error(`retry stalled`)), 250),
+          ),
+        ])
+        retryLoaded = q2.toArray.length === 1
+      } catch {
+        retryLoaded = false
+      }
+      await q2.cleanup()
+      await col.cleanup()
+
+      const observersAfterCleanup = queryClient
+        .getQueryCache()
+        .getAll()
+        .reduce((sum, q) => sum + q.getObserversCount(), 0)
+      observe(`reach`, `observer-added-throws-once`)
+      observe(`result`, {
+        firstRejectedOriginal,
+        retryLoaded,
+        observersAfterCleanup,
+      })
+    } finally {
+      unsubCache()
+      for (const q of queries) await q.cleanup()
+      await col.cleanup()
+      queryClient.clear()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const entry = trace.find((e) => e.checkpoint === `result`)
+    if (!entry) {
+      return violation(
+        `result`,
+        `missing refusal observation`,
+        `subset refusal rollback`,
+      )
+    }
+    const actual = entry.value as {
+      firstRejectedOriginal: boolean
+      retryLoaded: boolean
+      observersAfterCleanup: number
+    }
+    if (
+      actual.firstRejectedOriginal !== expected.firstRejectedOriginal ||
+      actual.retryLoaded !== expected.retryLoaded ||
+      actual.observersAfterCleanup !== expected.observersAfterCleanup
+    ) {
+      return violation(
+        `result.rollback`,
+        `expected ${JSON.stringify(expected)}, observed ${JSON.stringify(actual)}`,
+        `subset refusal rollback`,
+      )
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: `rejects leaked observer after refused observerAdded`,
+      history: {
+        constructed: `one-shot observerAdded throw rolls back partial subset observer`,
+      },
+      law: `subset refusal rollback`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  firstRejectedOriginal: true,
+                  retryLoaded: false,
+                  observersAfterCleanup: 1,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

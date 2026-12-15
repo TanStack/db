@@ -10,8 +10,11 @@ import {
   flushPromises,
 } from './utils.js'
 import {
+  differs,
   oraclePropertyOptions,
   oracleReplayRequested,
+  pass,
+  violation,
 } from './oracle-config.js'
 import { oracleProperty } from './oracle-property.js'
 import {
@@ -27,6 +30,7 @@ import {
   subscriberStartCleanupHistories,
 } from './collection-subscription-lifecycle-grammar-oracle.js'
 import type { LoadSubsetOptions, SyncConfig } from '../src/types.js'
+import type { Observation, Verdict } from './oracle-config.js'
 
 /**
  * This is the boundary matrix for subscription acquisition and retirement.
@@ -2284,4 +2288,458 @@ describe(`resumption notification error and surviving demand`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+})
+
+describe(`SubsetDemand.replaces retention space law`, () => {
+  // --- Space law: SubsetDemand.replaces pruning on releaseDemands (Law 13) ---
+  // Pure independent model: tracks live demand indices across chained
+  // replaceSnapshots + releaseSnapshot operations and requires zero retained
+  // references from active or released demands to any released demand.
+  type ReplacesPlan = {
+    chainLength: number
+    releaseOrder: Array<number>
+  }
+  type ReplacesObservation = {
+    releasedWithOwnReplaces: number
+    activeReferencingReleased: number
+    liveDemandCount: number
+  }
+  type ReplacesExpectation = {
+    releasedWithOwnReplaces: number
+    activeReferencingReleased: number
+    liveDemandCount: number
+  }
+
+  const replacesPlanArb: fc.Arbitrary<ReplacesPlan> = fc.record({
+    chainLength: fc.integer({ min: 3, max: 8 }),
+    releaseOrder: fc.uniqueArray(fc.integer({ min: 0, max: 7 }), {
+      minLength: 1,
+      maxLength: 6,
+    }),
+  })
+
+  function modelReplacesRetention(plan: ReplacesPlan): ReplacesExpectation {
+    const released = new Set(
+      plan.releaseOrder
+        .map((idx) => idx % plan.chainLength)
+        .filter((idx) => idx >= 0 && idx < plan.chainLength),
+    )
+    return {
+      releasedWithOwnReplaces: 0,
+      activeReferencingReleased: 0,
+      liveDemandCount: plan.chainLength - released.size,
+    }
+  }
+
+  async function driveReplacesRetention(
+    plan: ReplacesPlan,
+    observe: (checkpoint: string, value: unknown) => void,
+  ): Promise<void> {
+    const collection = createCollection<{ id: number; k: number }, number>({
+      id: `sub-replaces-retention`,
+      getKey: (row) => row.id,
+      syncMode: `on-demand`,
+      sync: {
+        sync: ({ markReady }) => {
+          markReady()
+          return {
+            loadSubset: () => new Promise<void>(() => {}),
+          }
+        },
+      },
+    })
+    const subscription = collection.subscribeChanges(() => {})
+    try {
+      const wheres = Array.from(
+        { length: plan.chainLength },
+        (_, i) => new Func(`eq`, [new PropRef([`k`]), new Value(i + 1)]),
+      )
+      for (let i = 0; i < wheres.length; i++) {
+        subscription.requestSnapshot({ where: wheres[i]! })
+        if (i > 0) {
+          subscription.replaceSnapshots(wheres[i]!, [wheres[i - 1]!])
+        }
+      }
+
+      // Diagnostic read of internal subsetDemands retention graph (Law 13).
+      type DemandRef = { replaces?: Array<DemandRef> }
+      const internal = subscription as unknown as {
+        subsetDemands: Array<DemandRef>
+      }
+      const allDemands = [...internal.subsetDemands]
+      const releaseIndices = [
+        ...new Set(plan.releaseOrder.map((idx) => idx % plan.chainLength)),
+      ]
+      const releasedDemands = new Set<DemandRef>()
+      let replacedWhileReplacementActive = false
+      let replacingReleased = false
+      for (const idx of releaseIndices) {
+        const demand = allDemands[idx]!
+        if (idx > 0) replacingReleased = true
+        if (
+          idx < plan.chainLength - 1 &&
+          !releasedDemands.has(allDemands[idx + 1]!)
+        ) {
+          replacedWhileReplacementActive = true
+        }
+        releasedDemands.add(demand)
+        subscription.releaseSnapshot(wheres[idx]!)
+      }
+
+      if (replacedWhileReplacementActive) {
+        observe(`reach`, `replaced demand released while replacement active`)
+      }
+      if (replacingReleased) {
+        observe(`reach`, `replacing demand released`)
+      }
+
+      const activeSet = new Set(internal.subsetDemands)
+      let releasedWithOwnReplaces = 0
+      for (const demand of releasedDemands) {
+        if (demand.replaces !== undefined) releasedWithOwnReplaces++
+      }
+      let activeReferencingReleased = 0
+      for (const active of activeSet) {
+        if (active.replaces?.some((ref) => releasedDemands.has(ref))) {
+          activeReferencingReleased++
+        }
+      }
+
+      observe(`retention`, {
+        releasedWithOwnReplaces,
+        activeReferencingReleased,
+        liveDemandCount: activeSet.size,
+      } satisfies ReplacesObservation)
+    } finally {
+      subscription.unsubscribe()
+      await collection.cleanup()
+    }
+  }
+
+  function checkReplacesRetention(
+    _plan: ReplacesPlan,
+    trace: ReadonlyArray<Observation>,
+    expected: ReplacesExpectation,
+  ): Verdict {
+    const entry = trace.find((item) => item.checkpoint === `retention`)
+    if (!entry) {
+      return violation(
+        `retention`,
+        `missing retention observation`,
+        `replaces retention`,
+      )
+    }
+    const actual = entry.value as ReplacesObservation
+    return (
+      differs(
+        `retention.releasedWithOwnReplaces`,
+        `replaces retention`,
+        actual.releasedWithOwnReplaces,
+        expected.releasedWithOwnReplaces,
+      ) ??
+      differs(
+        `retention.activeReferencingReleased`,
+        `replaces retention`,
+        actual.activeReferencingReleased,
+        expected.activeReferencingReleased,
+      ) ??
+      differs(
+        `retention.liveDemandCount`,
+        `replaces retention`,
+        actual.liveDemandCount,
+        expected.liveDemandCount,
+      ) ??
+      pass
+    )
+  }
+
+  oracleProperty<ReplacesPlan, ReplacesExpectation, ReplacesPlan>({
+    id: `subscription-lifecycle.replaces-retention`,
+    law: {
+      statement: `For every chain of replaceSnapshots demands, releasing any subset clears demand.replaces on each released demand and prunes released demands from every remaining active demand's replaces array so retired demands and their AbortSignals are never retained.`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md Law 13 (Space), approved by maintainer (2026-12-14).`,
+      limits: `In-flight on-demand replacement chains of length 3..8 with diagnostic inspection of subscription.subsetDemands.`,
+    },
+    owns: [`src/collection/subscription.ts`],
+    histories: {
+      arbitrary: replacesPlanArb,
+      runs: 40,
+      fixedSeeds: [20261214],
+      states: [
+        `replaced demand released while replacement active`,
+        `replacing demand released`,
+      ],
+      constructed: [
+        {
+          name: `release middle and head of a 4-link replacement chain`,
+          enters: [
+            `replaced demand released while replacement active`,
+            `replacing demand released`,
+          ],
+          build: (base): ReplacesPlan => ({
+            ...base,
+            chainLength: Math.max(4, base.chainLength),
+            releaseOrder: [0, 2],
+          }),
+        },
+      ],
+    },
+    resolve: (plan) => plan,
+    model: modelReplacesRetention,
+    driver: driveReplacesRetention,
+    check: checkReplacesRetention,
+    calibrations: [
+      {
+        name: `rejects active demand still retaining a released replaced demand`,
+        history: {
+          constructed: `release middle and head of a 4-link replacement chain`,
+        },
+        law: `replaces retention`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retention`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReplacesObservation),
+                    activeReferencingReleased: 1,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects released demand still retaining its own replaces chain`,
+        history: {
+          constructed: `release middle and head of a 4-link replacement chain`,
+        },
+        law: `replaces retention`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retention`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReplacesObservation),
+                    releasedWithOwnReplaces: 1,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  type RetiredDemandPruningHistory = {
+    scenario: `replay-release-unloaded` | `cleanup-starting-replaces`
+    churnCount: number
+  }
+
+  type RetiredDemandPruningObs = {
+    retainedRetiredCount: number
+  }
+
+  oracleProperty<RetiredDemandPruningHistory, { retainedRetiredCount: number }>(
+    {
+      id: `subscription-lifecycle.retired-demand-pruning`,
+      law: {
+        statement: `For every on-demand subscription, retiring demands during an open truncate replay does not retain retired demands in replayState.unloaded, and cleanup of a starting demand prunes it from every surviving demand's replaces array.`,
+        authority: `packages/db/src/query/live/ARCHITECTURE.md Law 13 (Space).`,
+        limits: `Controlled on-demand subscription inspecting replayState.unloaded and subsetDemands[].replaces after release churn and acquisition-time cleanup.`,
+      },
+      owns: [`src/collection/subscription.ts`],
+      histories: {
+        arbitrary: fc.record({
+          scenario: fc.constantFrom<RetiredDemandPruningHistory[`scenario`]>(
+            `replay-release-unloaded`,
+            `cleanup-starting-replaces`,
+          ),
+          churnCount: fc.integer({ min: 3, max: 6 }),
+        }),
+        runs: 20,
+        fixedSeeds: [20261215],
+        states: [`replay-release-unloaded`, `cleanup-starting-replaces`],
+        constructed: [
+          {
+            name: `request and release churn under open truncate replay leaves zero retired unloaded entries`,
+            enters: [`replay-release-unloaded`],
+            build: (base): RetiredDemandPruningHistory => ({
+              ...base,
+              scenario: `replay-release-unloaded`,
+              churnCount: 5,
+            }),
+          },
+          {
+            name: `cleanup during starting acquisition prunes starting demand from surviving replaces edges`,
+            enters: [`cleanup-starting-replaces`],
+            build: (base): RetiredDemandPruningHistory => ({
+              ...base,
+              scenario: `cleanup-starting-replaces`,
+            }),
+          },
+        ],
+      },
+      model: () => ({ retainedRetiredCount: 0 }),
+      driver: async (history, observe) => {
+        type Row = { id: number }
+        if (history.scenario === `replay-release-unloaded`) {
+          let syncOps!: {
+            begin: () => void
+            truncate: () => void
+            commit: () => void
+            markReady: () => void
+          }
+          const pendingResolvers: Array<() => void> = []
+          const col = createCollection<Row, number>({
+            id: `replay-unloaded-${history.churnCount}`,
+            getKey: (r) => r.id,
+            syncMode: `on-demand`,
+            sync: {
+              sync: (ops) => {
+                syncOps = ops
+                ops.markReady()
+                return {
+                  loadSubset: () =>
+                    new Promise<void>((resolve) => {
+                      pendingResolvers.push(resolve)
+                    }),
+                  unloadSubset: () => {},
+                }
+              },
+            },
+          })
+          const sub = col.subscribeChanges(() => {}, {
+            includeInitialState: false,
+          })
+          try {
+            const baseWhere = new Func(`eq`, [
+              new PropRef([`id`]),
+              new Value(0),
+            ])
+            sub.requestSnapshot({ where: baseWhere })
+            // Resolve initial base load so truncate starts an open replay held by baseWhere.
+            pendingResolvers.shift()?.()
+            await Promise.resolve()
+            syncOps.begin()
+            syncOps.truncate()
+            syncOps.commit()
+            await Promise.resolve()
+
+            for (let i = 1; i <= history.churnCount; i++) {
+              const w = new Func(`eq`, [new PropRef([`id`]), new Value(i)])
+              sub.requestSnapshot({ where: w })
+              sub.releaseSnapshot(w)
+            }
+            await Promise.resolve()
+            const replayState = (
+              sub as unknown as {
+                truncateReplayState?: { unloaded: Set<unknown> }
+                subsetDemands: Array<unknown>
+              }
+            ).truncateReplayState
+            const live = new Set(
+              (sub as unknown as { subsetDemands: Array<unknown> })
+                .subsetDemands,
+            )
+            let retiredInUnloaded = 0
+            for (const d of replayState?.unloaded ?? []) {
+              if (!live.has(d)) retiredInUnloaded++
+            }
+            observe(`reach`, `replay-release-unloaded`)
+            observe(`result`, {
+              retainedRetiredCount: retiredInUnloaded,
+            } satisfies RetiredDemandPruningObs)
+          } finally {
+            for (const r of pendingResolvers) r()
+            sub.unsubscribe()
+            await col.cleanup()
+          }
+          return
+        }
+
+        const col = createCollection<Row, number>({
+          id: `cleanup-starting-${history.churnCount}`,
+          getKey: (r) => r.id,
+          syncMode: `on-demand`,
+          sync: {
+            sync: (ops) => {
+              ops.markReady()
+              let call = 0
+              return {
+                loadSubset: () => {
+                  call++
+                  if (call === 2) {
+                    sub.replaceSnapshots(w1, [w2])
+                    void col.cleanup()
+                  }
+                  return true
+                },
+                unloadSubset: () => {},
+              }
+            },
+          },
+        })
+        const w1 = new Func(`eq`, [new PropRef([`id`]), new Value(1)])
+        const w2 = new Func(`eq`, [new PropRef([`id`]), new Value(2)])
+        const sub = col.subscribeChanges(() => {}, {
+          includeInitialState: false,
+        })
+        try {
+          sub.requestSnapshot({ where: w1 })
+          sub.requestSnapshot({ where: w2 })
+          await Promise.resolve()
+          const demands = (
+            sub as unknown as {
+              subsetDemands: Array<{ replaces?: Array<unknown> }>
+            }
+          ).subsetDemands
+          const live = new Set(demands)
+          let danglingReplaces = 0
+          for (const d of demands) {
+            for (const dep of d.replaces ?? []) {
+              if (!live.has(dep as { replaces?: Array<unknown> })) {
+                danglingReplaces++
+              }
+            }
+          }
+          observe(`reach`, `cleanup-starting-replaces`)
+          observe(`result`, {
+            retainedRetiredCount: danglingReplaces,
+          } satisfies RetiredDemandPruningObs)
+        } finally {
+          sub.unsubscribe()
+          await col.cleanup()
+        }
+      },
+      check: (_history, trace, expected) => {
+        const entry = trace.find((e) => e.checkpoint === `result`)
+        if (!entry) {
+          return violation(
+            `result`,
+            `missing observation`,
+            `retired demand pruning`,
+          )
+        }
+        return (
+          differs(`result`, `retired demand pruning`, entry.value, expected) ??
+          pass
+        )
+      },
+      calibrations: [
+        {
+          name: `rejects retired demands retained in replayState.unloaded`,
+          history: {
+            constructed: `request and release churn under open truncate replay leaves zero retired unloaded entries`,
+          },
+          law: `retired demand pruning`,
+          corrupt: (trace) =>
+            trace.map((entry) =>
+              entry.checkpoint === `result`
+                ? { ...entry, value: { retainedRetiredCount: 5 } }
+                : entry,
+            ),
+        },
+      ],
+    },
+  )
 })

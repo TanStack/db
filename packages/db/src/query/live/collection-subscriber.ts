@@ -27,7 +27,7 @@ import type { BasicExpression } from '../ir.js'
 import type { OrderByOptimizationInfo } from '../compiler/order-by.js'
 import type { CollectionConfigBuilder } from './collection-config-builder.js'
 import type { CollectionSubscription } from '../../collection/subscription.js'
-import type { LazyDemandPlan } from '../compiler/joins.js'
+import type { LazyDemandDelta, LazyDemandPlan } from '../compiler/joins.js'
 
 type TruncateReplayPublicationControl = NonNullable<
   SubscribeChangesOptions[`truncateReplayPublication`]
@@ -241,6 +241,7 @@ export class CollectionSubscriber<
     subscription: CollectionSubscription,
     plan: LazyDemandPlan,
     keys: ReadonlySet<unknown>,
+    delta?: LazyDemandDelta,
   ): void {
     const demand = (this.demand ??= new plan.SubsetDemandController(
       (planId, key, error) => {
@@ -250,7 +251,7 @@ export class CollectionSubscriber<
         else this.collectionConfigBuilder.clearFailedRequest(request)
       },
     ))
-    const update = demand.setDemand(subscription, plan, keys)
+    const update = demand.setDemand(subscription, plan, keys, delta)
     if (!update.changed) return
 
     if (update.empty) {

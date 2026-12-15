@@ -1,3 +1,4 @@
+import vm from 'node:vm'
 import { describe, expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import {
@@ -9,6 +10,7 @@ import {
   differs,
   oracleProperty,
   pass,
+  violation,
 } from '../../db/tests/oracle-property.js'
 import type {
   ConstructedHistory,
@@ -1389,5 +1391,299 @@ describe(`structuralIdentity`, () => {
       return Promise.resolve()
     },
     check: checkAgreement,
+  })
+
+  type SharedIdentityDagObs = {
+    bothDefined: boolean
+    identitiesEqual: boolean
+    leafReads: number
+  }
+
+  const sharedIdentityDagStates = [
+    `equal-dag`,
+    `unequal-dag`,
+    `mixed-depth-straddle`,
+    `adjacent-depth-2-3-straddle`,
+    `foreign-realm-sparse-arrays`,
+  ] as const
+
+  function buildWideSharedDag(
+    fanout: number,
+    leafValue: number,
+    onNodeRead: () => void,
+  ): object {
+    const leaf = new Proxy(
+      { v: leafValue },
+      {
+        get(target, prop, receiver) {
+          if (prop === `v`) onNodeRead()
+          return Reflect.get(target, prop, receiver)
+        },
+      },
+    )
+    const makeLevel = (child: object) => {
+      const obj: Record<string, object> = {}
+      for (let i = 0; i < fanout; i++) obj[`k${i}`] = child
+      return new Proxy(obj, {
+        get(target, prop, receiver) {
+          if (prop === `k0`) onNodeRead()
+          return Reflect.get(target, prop, receiver)
+        },
+      })
+    }
+    return makeLevel(makeLevel(makeLevel(leaf)))
+  }
+
+  type ExtendedSharedDagHistory = {
+    fanout: number
+    leafA: number
+    leafB: number
+    mode:
+      | `dag`
+      | `mixed-depth-straddle`
+      | `adjacent-depth-2-3-straddle`
+      | `foreign-realm-sparse-arrays`
+  }
+
+  oracleProperty<
+    ExtendedSharedDagHistory,
+    { equal: boolean; expectDefined: boolean; maxLeafReads: number }
+  >({
+    id: `structural-identity.shared-dag-work`,
+    law: {
+      statement: `For every eligible shared-reference DAG within MAX_IDENTITY_DEPTH, structuralIdentity returns defined identities agreeing with leaf equality while visiting each shared node once per depth (at both intermediate and leaf depths), returns undefined when a shared subtree crosses MAX_IDENTITY_DEPTH at adjacent depths, and assigns distinct identities to foreign-realm sparse arrays of different lengths.`,
+      authority: `AGENTS.md Algorithm Efficiency rule and src/hashing/hash.ts structuralIdentity contract.`,
+      limits: `Depth-3 shared-reference object DAGs with fanout 6..12, mixed/adjacent depth straddles, and vm foreign-realm sparse arrays.`,
+    },
+    owns: [`src/hashing/hash.ts#structuralIdentity`],
+    histories: {
+      arbitrary: fc.record({
+        fanout: fc.integer({ min: 6, max: 12 }),
+        leafA: fc.integer({ min: 0, max: 3 }),
+        leafB: fc.integer({ min: 0, max: 3 }),
+        mode: fc.constantFrom<ExtendedSharedDagHistory[`mode`]>(
+          `dag`,
+          `mixed-depth-straddle`,
+          `adjacent-depth-2-3-straddle`,
+          `foreign-realm-sparse-arrays`,
+        ),
+      }),
+      runs: 35,
+      fixedSeeds: [20261214],
+      states: sharedIdentityDagStates,
+      constructed: [
+        {
+          name: `equal wide shared DAG`,
+          enters: [`equal-dag`],
+          build: (base): ExtendedSharedDagHistory => ({
+            ...base,
+            leafB: base.leafA,
+            fanout: 10,
+            mode: `dag`,
+          }),
+        },
+        {
+          name: `unequal wide shared DAG`,
+          enters: [`unequal-dag`],
+          build: (base): ExtendedSharedDagHistory => ({
+            ...base,
+            leafB: (base.leafA + 1) % 4,
+            fanout: 10,
+            mode: `dag`,
+          }),
+        },
+        {
+          name: `shared object appearing on both sides of MAX_IDENTITY_DEPTH`,
+          enters: [`mixed-depth-straddle`],
+          build: (base): ExtendedSharedDagHistory => ({
+            ...base,
+            mode: `mixed-depth-straddle`,
+          }),
+        },
+        {
+          name: `shared object straddling adjacent depths 2 and 3`,
+          enters: [`adjacent-depth-2-3-straddle`],
+          build: (base): ExtendedSharedDagHistory => ({
+            ...base,
+            mode: `adjacent-depth-2-3-straddle`,
+          }),
+        },
+        {
+          name: `foreign-realm sparse arrays of different lengths stay distinct`,
+          enters: [`foreign-realm-sparse-arrays`],
+          build: (base): ExtendedSharedDagHistory => ({
+            ...base,
+            mode: `foreign-realm-sparse-arrays`,
+          }),
+        },
+      ],
+    },
+    model: (history) => {
+      if (
+        history.mode === `mixed-depth-straddle` ||
+        history.mode === `adjacent-depth-2-3-straddle`
+      ) {
+        return {
+          equal: true,
+          expectDefined: false,
+          maxLeafReads: 6,
+        }
+      }
+      if (history.mode === `foreign-realm-sparse-arrays`) {
+        return {
+          equal: false,
+          expectDefined: true,
+          maxLeafReads: 4,
+        }
+      }
+      return {
+        equal: history.leafA === history.leafB,
+        expectDefined: true,
+        // One read per level (depth 0, 1, 2 + leaf = 4 reads per side = 8 total),
+        // catching caching only at leaf depth (which explodes to 144+ reads).
+        maxLeafReads: 12,
+      }
+    },
+    driver: (history, observe) => {
+      if (history.mode === `mixed-depth-straddle`) {
+        const shared = { n: { v: history.leafA } }
+        const value = { a: shared, z: { l: { m: shared } } }
+        const id = structuralIdentity(value)
+        observe(`reach`, `mixed-depth-straddle`)
+        observe(`result`, {
+          bothDefined: id !== undefined,
+          identitiesEqual: id === undefined,
+          leafReads: 0,
+        } satisfies SharedIdentityDagObs)
+        return
+      }
+      if (history.mode === `adjacent-depth-2-3-straddle`) {
+        const shared = { n: { v: history.leafA } }
+        // `a.b` puts `shared` at depth 2 (shared.n at depth 3 = eligible);
+        // `c.d.e` puts `shared` at depth 3 (shared.n at depth 4 = ineligible).
+        const value = { a: { b: shared }, c: { d: { e: shared } } }
+        const id = structuralIdentity(value)
+        observe(`reach`, `adjacent-depth-2-3-straddle`)
+        observe(`result`, {
+          bothDefined: id !== undefined,
+          identitiesEqual: id === undefined,
+          leafReads: 0,
+        } satisfies SharedIdentityDagObs)
+        return
+      }
+      if (history.mode === `foreign-realm-sparse-arrays`) {
+        const lenA = history.leafA + 1
+        const lenB = history.leafA + 2
+        const arrA = vm.runInNewContext(`Array(${lenA})`)
+        const arrB = vm.runInNewContext(`Array(${lenB})`)
+        const idA = structuralIdentity(arrA)
+        const idB = structuralIdentity(arrB)
+        observe(`reach`, `foreign-realm-sparse-arrays`)
+        observe(`result`, {
+          bothDefined: idA !== undefined && idB !== undefined,
+          identitiesEqual: idA === idB,
+          leafReads: 0,
+        } satisfies SharedIdentityDagObs)
+        return
+      }
+      let nodeReads = 0
+      const dagA = buildWideSharedDag(history.fanout, history.leafA, () => {
+        nodeReads++
+      })
+      const dagB = buildWideSharedDag(history.fanout, history.leafB, () => {
+        nodeReads++
+      })
+      const idA = structuralIdentity(dagA)
+      const idB = structuralIdentity(dagB)
+      // Also exercise multi-depth slot preservation: memoizing `shared` at
+      // depth 2 must not overwrite its cached depth-1 slot for later depth-1 hits.
+      const multiShared = new Proxy(
+        { v: history.leafA },
+        {
+          get(target, prop, receiver) {
+            if (prop === `v`) nodeReads++
+            return Reflect.get(target, prop, receiver)
+          },
+        },
+      )
+      const multiHolder: Record<string, unknown> = {}
+      for (let i = 0; i < history.fanout; i++) {
+        const prefix = `k${String(i).padStart(2, `0`)}`
+        multiHolder[`${prefix}_a`] = multiShared
+        multiHolder[`${prefix}_b`] = { c: multiShared }
+      }
+      const multiId = structuralIdentity(multiHolder)
+      observe(
+        `reach`,
+        history.leafA === history.leafB ? `equal-dag` : `unequal-dag`,
+      )
+      observe(`result`, {
+        bothDefined:
+          idA !== undefined && idB !== undefined && multiId !== undefined,
+        identitiesEqual: idA === idB,
+        leafReads: nodeReads,
+      } satisfies SharedIdentityDagObs)
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(`result`, `missing result`, `shared DAG identity`)
+      }
+      const actual = entry.value as SharedIdentityDagObs
+      if (
+        actual.bothDefined !== expected.expectDefined ||
+        actual.identitiesEqual !== expected.equal
+      ) {
+        return violation(
+          `result.identity`,
+          `expected bothDefined=${String(expected.expectDefined)} and equal=${String(expected.equal)}, got ${JSON.stringify(actual)}`,
+          `shared DAG identity`,
+        )
+      }
+      if (actual.leafReads > expected.maxLeafReads) {
+        return violation(
+          `result.leafReads`,
+          `expected at most ${expected.maxLeafReads} leaf reads, observed ${actual.leafReads}`,
+          `shared DAG memoized work`,
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects wrong equality agreement`,
+        history: { constructed: `equal wide shared DAG` },
+        law: `shared DAG identity`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SharedIdentityDagObs),
+                    identitiesEqual: false,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects unmemoized DAG re-traversal`,
+        history: { constructed: `equal wide shared DAG` },
+        law: `shared DAG memoized work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SharedIdentityDagObs),
+                    leafReads: 2000,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 })

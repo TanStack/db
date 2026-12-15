@@ -8,6 +8,7 @@ import type { ValueIdentity } from '../equality-value-identity.js'
 import type { CollectionSubscription } from '../../collection/subscription.js'
 import type {
   LazyCollectionCallbacks,
+  LazyDemandDelta,
   LazyDemandPlan,
 } from '../compiler/joins.js'
 import type { BasicExpression } from '../ir.js'
@@ -23,7 +24,8 @@ type DemandSegment = {
 
 type DemandState = {
   keys: Map<string, unknown>
-  rawKeys: ReadonlySet<unknown>
+  immutableKeys?: ReadonlySet<unknown>
+  mutableKeys?: ReadonlySet<unknown>
   segments: Array<DemandSegment>
 }
 
@@ -35,8 +37,10 @@ export type DemandUpdate = {
 
 /**
  * Keeps lazy subset requests aligned with the current relation of demanded
- * keys. Growth loads only new keys. Churn replaces fragmented coverage after
- * the replacement applies, so prior coverage remains live in the meantime.
+ * keys. For on-demand sources, growth loads only new keys and churn replaces
+ * fragmented coverage after the replacement applies, keeping prior coverage
+ * live in the meantime. For eager non-deferred sources (all rows local),
+ * newly added keys are snapshotted directly without retaining segment churn.
  */
 export class SubsetDemandController {
   private readonly states = new Map<string, DemandState>()
@@ -72,18 +76,70 @@ export class SubsetDemandController {
   }
 
   /**
-   * Aligns lazy demand with `keys`. Callers must pass a fresh `ReadonlySet`
-   * whenever membership changes; reusing an identical reference short-circuits
-   * canonicalization while no segment is failed.
+   * Aligns lazy demand with `keys`. When `delta` is supplied by an internal
+   * caller, unchanged batches short-circuit in O(1) and eager collections
+   * request only newly added keys without rebuilding the full demanded key set.
    */
   setDemand(
     subscription: CollectionSubscription,
     plan: LazyDemandPlan,
     keys: ReadonlySet<unknown>,
+    delta?: LazyDemandDelta,
   ): DemandUpdate {
     const previous = this.states.get(plan.id)
+    const unchangedByRef =
+      delta !== undefined
+        ? previous?.mutableKeys === keys &&
+          delta.added.length === 0 &&
+          delta.removed.length === 0
+        : previous?.immutableKeys === keys
+    if (
+      previous &&
+      unchangedByRef &&
+      !previous.segments.some((segment) => segment.state === `failed`)
+    ) {
+      return { changed: false, empty: keys.size === 0, ready: true }
+    }
+
+    // Eager collections already hold all rows locally and never replay or
+    // unload server-side subset demands; load only newly added keys.
+    const isEager =
+      subscription.isEagerSync &&
+      !subscription.isDeferringAcquisition() &&
+      (!previous || previous.segments.length === 0)
+    const requestEager = (values: ReadonlyArray<unknown>) => {
+      if (values.length === 0) return
+      const where = inArray(new PropRef(plan.path), [...values])
+      subscription.requestSnapshot({
+        where,
+        trackLoadSubsetPromise: false,
+        onUnoptimized: () => this.warnUnoptimized(plan),
+      })
+      subscription.releaseSnapshot(where)
+    }
+    if (isEager && delta && (!previous || previous.mutableKeys === keys)) {
+      if (keys.size === 0) {
+        this.states.delete(plan.id)
+        return { changed: previous !== undefined, empty: true, ready: true }
+      }
+      const toRequest =
+        !previous && delta.added.length !== keys.size ? [...keys] : delta.added
+      if (previous) {
+        previous.mutableKeys = keys
+        previous.immutableKeys = undefined
+      } else {
+        this.states.set(plan.id, {
+          keys: new Map(),
+          mutableKeys: keys,
+          segments: [],
+        })
+      }
+      requestEager(toRequest)
+      return { changed: true, empty: false, ready: true }
+    }
+
     const nextKeys =
-      previous?.rawKeys === keys
+      delta === undefined && previous?.immutableKeys === keys
         ? previous.keys
         : canonicalizeKeys(keys, this.valueIdentity)
     if (
@@ -94,7 +150,13 @@ export class SubsetDemandController {
           segment.state === `failed` && intersects(segment.keys, nextKeys),
       )
     ) {
-      previous.rawKeys = keys
+      if (delta === undefined) {
+        previous.immutableKeys = keys
+        previous.mutableKeys = undefined
+      } else {
+        previous.mutableKeys = keys
+        previous.immutableKeys = undefined
+      }
       return { changed: false, empty: nextKeys.size === 0, ready: true }
     }
 
@@ -113,7 +175,12 @@ export class SubsetDemandController {
         segment.state === `failed` &&
         equalKeySets(segment.keys, nextKeys),
     )
-    const state: DemandState = { keys: nextKeys, rawKeys: keys, segments }
+    const state: DemandState = {
+      keys: nextKeys,
+      immutableKeys: delta === undefined ? keys : undefined,
+      mutableKeys: delta !== undefined ? keys : undefined,
+      segments,
+    }
     this.states.set(plan.id, state)
     // A key the plan no longer needs shows no request error.
     for (const key of previous?.keys.keys() ?? [])
@@ -128,6 +195,15 @@ export class SubsetDemandController {
       this.states.delete(plan.id)
       release()
       return { changed: true, empty: true, ready: true }
+    }
+
+    if (isEager) {
+      requestEager(
+        [...nextKeys]
+          .filter(([key]) => !previous?.keys.has(key))
+          .map(([, value]) => value),
+      )
+      return { changed: true, empty: false, ready: true }
     }
 
     const added = new Map(nextKeys)
