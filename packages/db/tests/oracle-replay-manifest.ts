@@ -1458,7 +1458,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/cursor-oracle.property.test.ts`,
     `cursor`,
-    `scalar-continuation exact-width exact-local-order partial-width partial-local-order filtered-bounded-scan filtered-bounded-scan-host indexed-snapshot refused-limit-message where-snapshot-failure throwing-order-read deleting-order-callback repeat-construction`,
+    `scalar-continuation exact-width exact-local-order partial-width partial-local-order filtered-bounded-scan filtered-bounded-scan-host indexed-snapshot refused-limit-message where-snapshot-failure throwing-order-read deleting-order-callback sent-boundary repeat-construction`,
   ],
   [
     `db/tests/stored-row-scan-oracle.property.test.ts`,

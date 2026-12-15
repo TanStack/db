@@ -23,6 +23,7 @@ import type { OrderBy } from '../src/query/ir.js'
 import type {
   CollectionConfig,
   CurrentStateAsChangesOptions,
+  LoadSubsetOptions,
 } from '../src/types.js'
 import type { Term } from './cursor-order-terms.js'
 import type {
@@ -4332,6 +4333,227 @@ oracleProperty({
               }
             : entry,
         ),
+    },
+  ],
+})
+
+/**
+ * `cursor.sent-boundary` owns the cursor that
+ * `CollectionSubscription.requestLimitedSnapshot` sends a provider when it
+ * continues from a boundary: it carries that boundary, and its predicates
+ * denote the boundary's tie and the strict suffix after it.
+ *
+ * ```ts
+ * subscription.requestLimitedSnapshot({ orderBy: [column0 asc], limit: 1, minValues: [1] })
+ * // → loadSubset({ cursor: { boundary: 1, whereCurrent: rows equal to 1, whereFrom: rows after 1 } })
+ * ```
+ *
+ * `CursorExpressions.boundary` is the value that `whereFrom` and
+ * `whereCurrent` are built from, so an adapter that orders with core's
+ * comparator can cut its rows at the boundary itself. A null and an
+ * undefined boundary give the same predicates and must stay apart in the
+ * boundary. The model compares each candidate with the boundary by direction
+ * and null place (`compareValue` above). The subscription's Collection is
+ * on demand and empty, so the request is the provider's whole page; the
+ * driver records the boundary it carries and each predicate's answer for
+ * every candidate, evaluated by the reference evaluator.
+ *
+ * Limits: one order term over integers -2 to 2, null and undefined; the
+ * provider's own reading of the cursor belongs to the provider owners, such
+ * as sqlite-persistence.cursor-continuation.
+ */
+type SentCase = {
+  term: Term
+  boundary: number | null | undefined
+  candidates: Array<number | null | undefined>
+}
+type SentCursor =
+  | `no cursor`
+  | { boundary: unknown; from: Array<boolean>; current: Array<boolean> }
+
+const sentLaw = `sent cursor boundary`
+// A boundary as the driver records it: `undefined` by name, so it stays
+// apart from null.
+const sentValue = (value: unknown) =>
+  value === undefined ? `undefined` : value
+
+function owedSentCursor({
+  term,
+  boundary,
+  candidates,
+}: ReadonlyHistory<SentCase>): SentCursor {
+  return {
+    boundary: sentValue(boundary),
+    from: candidates.map((value) => compareValue(value, boundary, term) > 0),
+    current: candidates.map(
+      (value) => compareValue(value, boundary, term) === 0,
+    ),
+  }
+}
+
+async function driveSentCursor(
+  history: ReadonlyHistory<SentCase>,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  const requests: Array<LoadSubsetOptions> = []
+  const collection = createCollection<Record<string, unknown>, number>({
+    getKey: (value) => value.id as number,
+    syncMode: `on-demand`,
+    sync: {
+      sync: ({ markReady }) => {
+        markReady()
+        return {
+          loadSubset: (request) => {
+            requests.push(request)
+            return true
+          },
+        }
+      },
+    },
+  })
+  const subscription = collection.subscribeChanges(() => {}, {
+    includeInitialState: false,
+  })
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      subscription.setOrderByIndex(
+        collection.createIndex((value) => value.column0, {
+          indexType: BTreeIndex,
+        }),
+      )
+      subscription.requestLimitedSnapshot({
+        orderBy: orderBy([history.term]),
+        limit: 1,
+        minValues: [history.boundary],
+        offset: 0,
+      })
+      const cursor = requests[0]?.cursor
+      const answer = (
+        expression: Parameters<typeof evaluateReferenceExpression>[0],
+      ) =>
+        history.candidates.map((value) =>
+          Boolean(evaluateReferenceExpression(expression, row([value]))),
+        )
+      observe(
+        `sent`,
+        cursor
+          ? {
+              boundary:
+                `boundary` in cursor ? sentValue(cursor.boundary) : `none`,
+              from: answer(cursor.whereFrom),
+              current: answer(cursor.whereCurrent),
+            }
+          : `no cursor`,
+      )
+    },
+    () => [() => subscription.unsubscribe(), () => collection.cleanup()],
+  )
+}
+
+const sentStates = {
+  nullish: `a nullish boundary beside a ranked candidate`,
+  ranked: `a ranked boundary beside a candidate that ties it and one after it`,
+} as const
+
+const sentCase: fc.Arbitrary<SentCase> = fc.record({
+  term: termArbitrary,
+  boundary: valueArbitrary,
+  candidates: fc.array(valueArbitrary, { minLength: 1, maxLength: 5 }),
+})
+
+const corruptSent =
+  (wrong: (sent: Exclude<SentCursor, `no cursor`>) => SentCursor) =>
+  (trace: ReadonlyArray<Observation>) =>
+    trace.map((entry) =>
+      entry.checkpoint === `sent`
+        ? {
+            ...entry,
+            value: wrong(entry.value as Exclude<SentCursor, `no cursor`>),
+          }
+        : entry,
+    )
+
+oracleProperty({
+  id: `cursor.sent-boundary`,
+  law: {
+    statement: `For every ordered continuation that requestLimitedSnapshot starts from a boundary value, the cursor it sends a provider carries that exact value as its boundary, whereCurrent holds exactly the rows that tie it under the order term, and whereFrom exactly the rows that the term puts after it.`,
+    authority: `CursorExpressions.boundary: "the value of the leading order term that the cursor continues from, from which whereFrom and whereCurrent are built. Core sets it on every cursor it sends." Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a SQLite cursor continuation returns the rows that follow the boundary in core's order. CursorExpressions.whereFrom and whereCurrent, as cursor.scalar-continuation states them.`,
+    limits: `One order term over integers -2 to 2, null and undefined, in either direction and null place; one continuation from an empty on-demand Collection. Composite boundaries, Dates, strings and other kinds, and how a provider reads the cursor, are outside.`,
+  },
+  owns: [
+    `src/collection/subscription.ts#CollectionSubscription.requestLimitedSnapshot`,
+  ],
+  histories: {
+    arbitrary: sentCase,
+    runs: 100,
+    fixedSeeds: [24910016],
+    states: Object.values(sentStates),
+    constructed: [
+      {
+        name: `a null boundary before a ranked candidate`,
+        enters: [sentStates.nullish],
+        build: (history): SentCase => ({
+          ...history,
+          boundary: null,
+          candidates: [undefined, 0, ...history.candidates.slice(0, 3)],
+        }),
+      },
+      {
+        name: `an undefined boundary beside a ranked candidate`,
+        enters: [sentStates.nullish],
+        build: (history): SentCase => ({
+          ...history,
+          boundary: undefined,
+          candidates: [null, 1, ...history.candidates.slice(0, 3)],
+        }),
+      },
+      {
+        name: `a ranked boundary between a tie and a later value`,
+        enters: [sentStates.ranked],
+        build: (history): SentCase => ({
+          ...history,
+          boundary: 0,
+          candidates: [0, history.term.direction === `asc` ? 1 : -1, null],
+        }),
+      },
+    ],
+  },
+  model: (plan) => plan,
+  reached: ({ boundary, candidates, term }) => [
+    ...(boundary == null && candidates.some((value) => value != null)
+      ? [sentStates.nullish]
+      : []),
+    ...(boundary != null &&
+    candidates.some((value) => compareValue(value, boundary, term) === 0) &&
+    candidates.some((value) => compareValue(value, boundary, term) > 0)
+      ? [sentStates.ranked]
+      : []),
+  ],
+  driver: driveSentCursor,
+  check: (plan, trace) =>
+    differs(
+      `sent`,
+      sentLaw,
+      trace.find(({ checkpoint }) => checkpoint === `sent`)?.value,
+      owedSentCursor(plan),
+    ) ?? pass,
+  calibrations: [
+    {
+      name: `sends no boundary`,
+      law: sentLaw,
+      history: {
+        constructed: `a ranked boundary between a tie and a later value`,
+      },
+      corrupt: corruptSent((sent) => ({ ...sent, boundary: `none` })),
+    },
+    {
+      name: `sends null for an undefined boundary`,
+      law: sentLaw,
+      history: {
+        constructed: `an undefined boundary beside a ranked candidate`,
+      },
+      corrupt: corruptSent((sent) => ({ ...sent, boundary: null })),
     },
   ],
 })

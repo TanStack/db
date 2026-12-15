@@ -2184,33 +2184,53 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
         transactionDriver,
       )
 
-      if (options.cursor) {
-        const whereCurrentOptions: LoadSubsetOptions = {
-          where: options.where
-            ? new IR.Func(`and`, [options.where, options.cursor.whereCurrent])
-            : options.cursor.whereCurrent,
-        }
-        const whereFromOptions: LoadSubsetOptions = {
-          where: options.where
-            ? new IR.Func(`and`, [options.where, options.cursor.whereFrom])
-            : options.cursor.whereFrom,
-          orderBy: options.orderBy,
-          limit: options.limit,
-        }
-
+      const { cursor } = options
+      let rows: Array<InMemoryRow<string | number, Record<string, unknown>>>
+      if (cursor && `boundary` in cursor) {
+        // Core's cursor names its boundary, so the page is the boundary's tie
+        // on the first clause and the first `limit` rows after it, by the
+        // order's own comparator. The cursor predicates compare values of
+        // different kinds as WHERE does (`'1' > 2` is false), not in order.
+        const { expression, compareOptions } = options.orderBy![0]!
+        const read = compileRowExpressionEvaluator(expression)
+        const compare = makeComparator(compareOptions)
+        const boundary = tieValue(cursor.boundary)
+        let after = options.limit ?? Infinity
+        rows = (
+          await this.loadSubsetInternal(
+            tableMapping,
+            { where: options.where, orderBy: options.orderBy },
+            transactionDriver,
+          )
+        ).filter((row) => {
+          const sign = compare(tieValue(read(row.value)), boundary)
+          return sign === 0 || (sign > 0 && after-- > 0)
+        })
+      } else if (cursor) {
+        // A cursor without a boundary, as a caller can build one: every
+        // whereCurrent row and the first `limit` whereFrom rows.
         const [whereCurrentRows, whereFromRows] = await Promise.all([
           this.loadSubsetInternal(
             tableMapping,
-            whereCurrentOptions,
+            {
+              where: options.where
+                ? new IR.Func(`and`, [options.where, cursor.whereCurrent])
+                : cursor.whereCurrent,
+            },
             transactionDriver,
           ),
           this.loadSubsetInternal(
             tableMapping,
-            whereFromOptions,
+            {
+              where: options.where
+                ? new IR.Func(`and`, [options.where, cursor.whereFrom])
+                : cursor.whereFrom,
+              orderBy: options.orderBy,
+              limit: options.limit,
+            },
             transactionDriver,
           ),
         ])
-
         const mergedRows = new Map<
           string,
           InMemoryRow<string | number, Record<string, unknown>>
@@ -2218,24 +2238,17 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
         for (const row of [...whereCurrentRows, ...whereFromRows]) {
           mergedRows.set(encodePersistedStorageKey(row.key), row)
         }
-
-        const orderedRows = this.applyInMemoryOrderBy(
+        rows = this.applyInMemoryOrderBy(
           Array.from(mergedRows.values()),
           options.orderBy,
         )
-
-        return orderedRows.map((row) => ({
-          key: row.key,
-          value: row.value,
-          metadata: row.metadata,
-        }))
+      } else {
+        rows = await this.loadSubsetInternal(
+          tableMapping,
+          options,
+          transactionDriver,
+        )
       }
-
-      const rows = await this.loadSubsetInternal(
-        tableMapping,
-        options,
-        transactionDriver,
-      )
       return rows.map((row) => ({
         key: row.key,
         value: row.value,

@@ -10,7 +10,7 @@
  * loadSubset(target, { orderBy: v asc })   // → 2 and new Date(1) among the numbers, then [1], then { a: 1 }, then Temporal, then '5'
  * loadSubset(target, { orderBy: v desc, nulls: 'first' }) // → null first, then the reverse of every other class and value
  * loadSubset(target, { orderBy, offset: 1, limit: 2 }) // → the second and third rows of that order
- * loadSubset(target, { orderBy, cursor, limit: 1 }) // → every whereCurrent row and the first whereFrom row, in that order
+ * loadSubset(target, { orderBy, cursor, limit: 1 }) // → every whereCurrent row and the first whereFrom row, in that order, for a cursor without a boundary
  * loadSubset(target, { orderBy: [v, w] })  // → rows that v ties (2 and 2n, { a: 1 } and { a: 2 }) in the order of w
  * loadSubset(target, { orderBy: v, offset: 1 }) // → rows tied on every clause by storage key: 10 before 2 before 'a'
  * subscription.requestLimitedSnapshot({ orderBy, limit: 1, minValues: [2] }) // → loadSubset: the rows tied with 2 (2n among them), then '1'
@@ -34,12 +34,13 @@
  * key orders the rows that every clause ties, in either direction: every
  * number key before every string key, a number key by its decimal text (`-0`
  * as `-0`), and text by UTF-16 code units, as JavaScript compares strings.
- * The window is the offset and limit of the request; a cursor request returns
- * its complete whereCurrent tie and the first `limit` rows of whereFrom, as
- * `CursorExpressions` describes. A live query's next page continues from a
- * boundary, the value of the last row it holds, and owes the boundary's tie
- * and the rows after it in the core order, whatever the predicates select:
- * the continuation law at the end of the file owns that page.
+ * The window is the offset and limit of the request; a cursor request without
+ * a boundary returns its complete whereCurrent tie and the first `limit` rows
+ * of whereFrom, as `CursorExpressions` describes. The cursor that core sends
+ * carries its boundary, the value of the last row a live query holds, and
+ * owes the boundary's tie and the rows after it in the core order, whatever
+ * the predicates select: the continuation law at the end of the file owns
+ * that page.
  *
  * The law: for every set of persisted rows of these kinds and keys,
  * `loadSubset` returns the rows of its window or cursor page in the core
@@ -845,9 +846,9 @@ const keyOf = (history: History, position: number) =>
 oracleProperty({
   id: `sqlite-persistence.mixed-kind-order`,
   law: {
-    statement: `For every set of rows stored through SQLite persistence under string or number keys, whose ordered values are numbers, bigints, booleans, Dates, NaN, the infinities, arrays, plain objects, one Temporal type, strings, nulls or missing fields, loadSubset returns the rows of its offset window, or its cursor page (every whereCurrent row and the first limit whereFrom rows), in the core mixed-kind order: numeric, array, plain object, Temporal, string, with the numeric class by value, a Date as its timestamp and NaN after Infinity, and two plain objects tied; nulls first or last as requested in either direction; descending reverses the other places; a second clause orders the rows that the first ties; and rows tied on every clause come in storage-key order, in either direction: every number key before every string key, a number key by its decimal text with -0 as -0, and text by UTF-16 code units.`,
+    statement: `For every set of rows stored through SQLite persistence under string or number keys, whose ordered values are numbers, bigints, booleans, Dates, NaN, the infinities, arrays, plain objects, one Temporal type, strings, nulls or missing fields, loadSubset returns the rows of its offset window, or the cursor page of a cursor without a boundary (every whereCurrent row and the first limit whereFrom rows), in the core mixed-kind order: numeric, array, plain object, Temporal, string, with the numeric class by value, a Date as its timestamp and NaN after Infinity, and two plain objects tied; nulls first or last as requested in either direction; descending reverses the other places; a second clause orders the rows that the first ties; and rows tied on every clause come in storage-key order, in either direction: every number key before every string key, a number key by its decimal text with -0 as -0, and text by UTF-16 code units.`,
     authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the SQLite persistence path follows the core mixed-kind order, which comparison.mixed-kind-order in packages/db/tests/comparison-oracle.property.test.ts states. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10: "Stable ordering is good": rows that a subset read ties come back in storage-key order, so offset pages neither repeat nor skip a tied row. CompareOptions.nulls places nulls; an OrderBy compares its clauses in turn; LoadSubsetOptions documents offset and cursor as alternatives, and CursorExpressions the whereCurrent tie and the whereFrom rows.`,
-    limits: `One value shape for each kind, built from an integer from -3 to 3; single-digit strings for lexical order, and for locale order the letters a, B, c, D, e, F, g, whose code-unit order differs from their English order; at most one Temporal type in a history; one in-memory node:sqlite database without reopen. Keys are integers from -12 to 12, -0, -2.5, 0.5, 1e21, and strings of at most two characters from a, B, 0, -, é, U+FFFD and an emoji; no lone surrogates. Binary values, invalid Dates, symbols and Temporal types other than Instant and PlainDate are not stored with their kind and are not generated. The WHERE prefilter and the cursor predicates belong to the boolean-arity and cursor owners. A read without an orderBy owes no order and is not generated.`,
+    limits: `One value shape for each kind, built from an integer from -3 to 3; single-digit strings for lexical order, and for locale order the letters a, B, c, D, e, F, g, whose code-unit order differs from their English order; at most one Temporal type in a history; one in-memory node:sqlite database without reopen. Keys are integers from -12 to 12, -0, -2.5, 0.5, 1e21, and strings of at most two characters from a, B, 0, -, é, U+FFFD and an emoji; no lone surrogates. Binary values, invalid Dates, symbols and Temporal types other than Instant and PlainDate are not stored with their kind and are not generated. The WHERE prefilter and the cursor predicates belong to the boolean-arity and cursor owners; a cursor with a boundary belongs to sqlite-persistence.cursor-continuation. A read without an orderBy owes no order and is not generated.`,
   },
   owns: [`src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`],
   histories: {
@@ -1337,11 +1338,13 @@ oracleProperty({
           ),
       },
       {
+        // Ascending, so the number is the boundary: an array boundary has
+        // no cursor.
         name: `a continuation from a number to an array`,
         enters: [continuationStates.crossClass],
         build: (base): History =>
           continueAtAdded(
-            withRows(base, [
+            withRows({ ...base, direction: `asc` }, [
               { kind: `number`, at: 2 },
               { kind: `Array`, at: -2 },
             ]),

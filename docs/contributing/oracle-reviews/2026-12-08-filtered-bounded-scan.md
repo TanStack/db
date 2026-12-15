@@ -1511,3 +1511,73 @@ judged here).
   `reachedBy` lists are copied on each append; the first whole-file state
   runs ran out of memory there, and the whole-file state runs above use a
   24 GiB heap.
+
+
+## Third review fixes (2026-12-15)
+
+Maintainer decisions on the CodeRabbit review of `65ec100e4`, 2026-12-15:
+CR-30 "we definitely should support that for true cursor pagination", CR-27
+"throw", CR-22 "single sort"; CR-15 and CR-29 stay as they are.
+
+### CR-30: a SQLite cursor continuation follows core's order
+
+- **Law:** `sqlite-persistence.cursor-continuation` (new). The request that
+  `requestLimitedSnapshot` sends from a first page's boundary owes, from
+  `SQLiteCorePersistenceAdapter.loadSubset`, every row that ties the
+  boundary on the first clause and the first `limit` rows after it in the
+  core mixed-kind order; a boundary that core builds no cursor for (array,
+  plain object, Temporal value) owes the offset window. The request reaches
+  the adapter as sent or as `toTransportedLoadSubsetOptions` projects it.
+  `cursor.sent-boundary` (new, core) owns the cursor that
+  `requestLimitedSnapshot` sends: it carries its exact boundary, and
+  `whereCurrent` and `whereFrom` denote the tie and the strict suffix. The
+  cursor page of `sqlite-persistence.mixed-kind-order` now names a cursor
+  without a boundary, as a caller builds one by hand.
+- **Design:** `CursorExpressions.boundary` (optional; core sets it on every
+  cursor it sends). With it, the adapter reads `where` once and cuts the
+  sorted rows by the order's comparator; it never evaluates `whereFrom` or
+  `whereCurrent`, so a Temporal value beside a number no longer throws
+  (N-04) and `2n` ties `2` (N-01). The coordinator wire admits and projects
+  the field. A cursor without a boundary keeps the two predicate reads
+  (`sqlite-persistence.mixed-kind-order`, the boolean-arity owner and the
+  binding-capacity test require them). Typed adapters (Electric, Supabase,
+  Convex) read only the predicates and are unchanged. Request identity
+  (`getLoadSubsetDemandKey`) does not include the boundary: the boundary
+  is the value both expressions are built from, so it adds no distinction
+  for any cursor that follows the type's contract.
+- **Reach:** nine constructed states of the continuation property (cross
+  class twice, numeric tie, Temporal beside a cursor boundary, same kind,
+  a limit that cuts the rows after the boundary, a tie on the first page,
+  a nullish boundary, a boundary without a cursor, and a numeric tie
+  across the wire), each in both campaigns.
+- **RED** (`af9cd7d96`, production of `62a0abb1d`): 17 of 104 units of
+  `sqlite-mixed-kind-order-oracle.test.ts` failed, all in the new property.
+  On 1,000 generated continuations (seed 25500001), 251 failed: 115
+  rejected with a TypeError (each with a Temporal value in the column) and
+  136 returned a wrong page. `cursor.sent-boundary` without the
+  `boundary: minValue` line: 10 of 393 units of the cursor oracle failed,
+  all in that property.
+- **GREEN:** every owner file of `sqlite-core-adapter.ts` and
+  `remote-subset-wire.ts` passes (27 files, 104 of 104 units in the
+  mixed-kind file); 0 of the same 1,000 continuations fail.
+- **Mutant:** the calibration `pages with the cursor predicates` strips the
+  boundary from the sent request, which runs the old two-predicate path on
+  the repaired adapter; the check rejects it on the numeric-tie
+  construction.
+- **Limits:** one first page and one continuation, without a WHERE or
+  optimistic rows, with the rows unchanged between the pages, from a
+  subscription Collection that holds no row. The ordered loader's tie
+  acquisition (`requestSnapshot({ where: whereCurrent })`) still asks with
+  WHERE equality, which leaves `2n` beside `2` to the cursor page that
+  follows it; no oracle judges that request on SQLite.
+
+### CR-27: a collation that deletes a row during a snapshot
+
+- **Law:** `cursor.deleting-order-callback` (new). See the coverage map
+  entry of that name. The read throws `CollectionChangedDuringSnapshotError`
+  (error 266) when a key it chose has no row.
+- **RED** (`c79951d98`): 12 of 377 units of the cursor oracle failed, all
+  in the new property; every route returned `{ key, value: undefined }`.
+- **GREEN:** the cursor oracle passes `cursor.deleting-order-callback` with
+  the throw.
+- **Limits:** inserts and updates by a collation are not detected.

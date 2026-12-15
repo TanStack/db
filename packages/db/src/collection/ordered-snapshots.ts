@@ -6,13 +6,13 @@
 import { and } from '../query/builder/functions.js'
 import { PropRef, getPropRefPropertyPath } from '../query/ir.js'
 import { codedMessage, devBuild } from '../error-message.js'
-import type { BasicExpression } from '../query/ir.js'
 import type { compileExpression } from '../query/compiler/evaluators.js'
 import type { IndexRuntime } from '../indexes/index-runtime.js'
 import type { createFilterFunctionFromExpression } from './change-events.js'
 import type { IndexReader } from '../indexes/base-index.js'
 import type {
   ChangeMessage,
+  CursorExpressions,
   LoadSubsetOptions,
   LoadSubsetRequestResult,
 } from '../types.js'
@@ -234,12 +234,7 @@ export function requestLimitedSnapshot(
   // so the sync layer can choose cursor-based or offset-based pagination.
   // A local key is not an authoritative provider cursor: sparse source rows
   // and callback reentry can leave lower-ranked provider rows unseen.
-  let cursorExpressions:
-    | {
-        whereFrom: BasicExpression<boolean>
-        whereCurrent: BasicExpression<boolean>
-      }
-    | undefined
+  let cursorExpressions: CursorExpressions | undefined
 
   if (whereFromCursor && minValues) {
     const whereCurrentCursor = indexRuntime?.buildCursorCurrent(
@@ -250,6 +245,7 @@ export function requestLimitedSnapshot(
       cursorExpressions = {
         whereFrom: whereFromCursor,
         whereCurrent: whereCurrentCursor,
+        boundary: minValue,
       }
     }
   }

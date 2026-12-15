@@ -316,6 +316,16 @@ export type CursorExpressions = {
    * without it.
    */
   lastKey?: string | number
+  /**
+   * The boundary: the value of the leading order term that the cursor
+   * continues from, from which `whereFrom` and `whereCurrent` are built.
+   * Core sets it on every cursor it sends. An adapter that orders with
+   * core's comparator can select the boundary's tie group and the rows after
+   * it by that comparator, which also orders values of different kinds that
+   * WHERE comparison cannot. A caller that sets it builds both expressions
+   * from it.
+   */
+  boundary?: unknown
 }
 
 /**

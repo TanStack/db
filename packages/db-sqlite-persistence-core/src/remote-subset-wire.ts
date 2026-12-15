@@ -64,6 +64,7 @@ export type RemoteSubsetWireCursor = {
   whereFrom: RemoteSubsetWireExpression
   whereCurrent: RemoteSubsetWireExpression
   lastKey?: string | number
+  boundary?: RemoteSubsetWireValue
 }
 
 /** The complete data portion transported by a remote-subset request. */
@@ -542,6 +543,7 @@ function projectCursor(
     `whereFrom`,
     `whereCurrent`,
     `lastKey`,
+    `boundary`,
   ])
   const projected: RemoteSubsetWireCursor = state.validateOnly
     ? (source as RemoteSubsetWireCursor)
@@ -576,6 +578,11 @@ function projectCursor(
       )
     }
     if (!state.validateOnly) projected.lastKey = lastKey.value
+  }
+  const boundary = readDataProperty(source, `boundary`, `${path}.boundary`)
+  if (boundary.present) {
+    const result = projectWireValue(boundary.value, `${path}.boundary`, state)
+    if (!state.validateOnly) projected.boundary = result
   }
   return projected
 }
