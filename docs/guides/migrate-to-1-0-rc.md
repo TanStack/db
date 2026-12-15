@@ -388,6 +388,23 @@ discards its rows. For a closed IndexedDB connection, create a new connection
 and affected Collections. See
 [When a Collection crashes](./error-handling.md#when-a-collection-crashes).
 
+## Handle a disabled query's undefined result
+
+A live query whose input returns `null` or `undefined` is disabled. In every
+framework adapter, a disabled query now has `data`, `state` and `collection`
+`undefined`, and `isEnabled` is `false`. Before, the Vue, Solid, Svelte and
+Angular adapters returned `[]`, an empty `Map` and `null`, and had no
+`isEnabled` field.
+
+```ts nocheck
+const { data, isEnabled } = useLiveQuery((q) =>
+  userId ? q.from({ todos }) : null,
+)
+const count = data?.length ?? 0 // data is undefined while userId is empty
+```
+
+Check `isEnabled`, or read `data` with optional chaining, wherever a query can
+be disabled.
 ## Prepare SSR data explicitly
 
 An ordinary server hook can render empty/loading state without preloading.
