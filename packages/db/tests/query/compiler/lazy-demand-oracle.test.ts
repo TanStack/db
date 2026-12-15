@@ -208,6 +208,9 @@ describe(`compiled lazy demand oracle`, () => {
       limits: `Single-column left/right equi-joins with up to 4 active rows and 3 join keys; does not model SubsetDemandController network scheduling.`,
     },
     owns: [`src/query/compiler/joins.ts`],
+    // Cached key membership also owes a deterministic work law. Public Set
+    // identity and iteration order remain outside the membership comparison.
+    work: { ratio: 1 },
     histories: {
       arbitrary: fc.tuple(
         fc.constantFrom<`left` | `right`>(`left`, `right`),

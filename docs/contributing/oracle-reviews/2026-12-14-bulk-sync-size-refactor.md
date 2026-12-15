@@ -187,7 +187,7 @@ history/determinism tests still pass, and the reach gate rejects count zero.
 The independent Map, numeric order, payload observations, generated histories
 and run budgets remain unchanged.
 
-Arca run `2f406c6493ea`, seed `20261214`, passes both 33-test baselines and
+Linux run `2f406c6493ea`, seed `20261214`, passes both 33-test baselines and
 kills all three selected mutants. Removing the first optional child access
 in `BNodeInternal.getPairOrNext` now fails the existing Map law rather than
 escaping as a production crash. Unconditional router refresh and merge work
@@ -205,3 +205,59 @@ The directive's equal-operands witness would require direction zero. These
 anchored gaps remain open for the framework owner; no guard or law was changed
 to force a kill. The broader mutation report and array-law question also
 remain open.
+
+## Accepted source rows and cached join work
+
+The Collection-state retention owner now compares the adapter's accepted-source
+baseline with a pure source Map while an unrelated optimistic insertion holds
+publication. D11/D15's accepted-row validation law supplies the authority.
+Four initial keys have generated values; the first source commit deletes a
+present key, and up to 12 later commits upsert or delete generated keys. The
+accepted baseline is checked before and during the optimistic insertion, after
+every source commit, and after settlement. It includes committed source writes
+and excludes optimistic intent. The first commit also records its pending
+receipt and the row still present in public reads, establishing the intended
+cut. Row snapshots retain wrong null/undefined yields as observations.
+
+The declared state reaches five constructed and 25 generated histories per
+fixed/random campaign. A calibration adds a null entry plus secondary cleanup
+diagnostics; the baseline mismatch must win. A second calibration removes the
+publication-hold premise. The recorder keeps copied observations through
+teardown, and the check preserves the first mismatching source cut and separate
+cleanup diagnostics. This adds no source behavior, so no product-defect RED is
+claimed. The selected omitted-null-filter mutant supplies the sensitivity RED.
+Full-row writes and one core hold bound this component witness; open
+transactions, truncate, metadata and external provider delivery remain outside it.
+
+The existing compiled-demand campaign also declares `work: { ratio: 1 }`
+under the framework's speed-shortcut cost law. Its row batches, independent
+Map, membership comparison, seeds and run budget are unchanged. Public Set
+identity and iteration order remain free. Run `ff302a85c334`, seed `20261215`,
+passes both eight-test baselines and kills all four selected cached-key/parity
+mutants under `work bound`, without claiming a membership defect.
+
+The final Boolean-drain check `0ce0b6e0299b`, seed `20261214`, has also
+completed: all 11 selected changed-line mutants are law kills, with zero
+production crashes or gaps. The 124-owner baseline passes. Its changed-line
+selection does not judge the other 882 state mutants. The broad refactor check,
+the original comparison gaps and the typed-direction framework anchors remain
+separate obligations; these focused results are not a readiness verdict.
+
+Final accepted-source run `a80ef77f79b1`, seed `20261215`, passes the complete
+117-test owner and core TypeScript checking. Its selected omitted-null-filter
+mutant is rejected under `accepted source baseline` at `source commit 0`.
+A later callback parameter annotation admits invalid null observations to the recorder without changing its runtime code. Earlier receiving-only controls
+passed on both the original and mutated implementation, showing why the
+component baseline observation was needed; they are not credited as kills.
+
+The six-source report `3ab7d2b343ca` is now complete. At seed `20261214`, it
+judged 157 changed-line mutants out of 3,430: 137 law kills, one production
+crash, 18 survivors and one unreached mutant, totaling 20 gaps. Both 124-owner
+baselines pass, with 68,891 checks and zero nondeterministic tests. The later
+BTree, accepted-source and cached-key checks supply targeted law rejections
+for eight of those anchors. Twelve anchors remain open: the two typed BTree
+direction predicates, the optional join callback access, five subset-demand
+controller anchors, two initial-demand builder anchors and two Effect anchors.
+The scalar-comparison report is separate and still has 14 open anchors in
+`ascComparator` after its five work-bound kills. These are incomplete mutation
+claims; no PR-readiness conclusion follows from the passing focused runs.

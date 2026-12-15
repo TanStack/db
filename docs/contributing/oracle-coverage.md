@@ -12825,3 +12825,28 @@ Held timing is admitted through correlated actual adapter-attempt, answer and ap
 Missing-answer controls retain the initial selected completed answer, native argument/key facts, selected-row writes, final window and reach markers while removing all nonselected answers, including unrelated earlier answers. Other controls remove applied receipt evidence, held-attempt identities or the intervening window, or move later answers past the promised cut. The 16 boundary builders/64 declared states, earlier 32/128 numeric source-transition builders/states and 80/80 immutable WHERE builders/states are definitions; actual native counts and controls remain unqualified. An unmet construction is an instrument reach gap, not an answer-availability promise.
 
 The selected row may correctly cease being the current boundary after an ordering write. Actual nullish helper entry, artificially held applied receipts, broader reset/replay/retirement histories and external-provider transfer remain open. Incremental passive facts retain already observed entry/argument evidence without replacing an earlier original comparison law/checkpoint. Date metadata or execution evidence does not transfer. The existing WHERE companion keeps refusal and inexact supersets legal, with no tight range, chosen reader or Work quota. No mutation allowance, equivalence or kill closes the nine remaining optimizer anchors through these unqualified source definitions.
+
+
+### Accepted source baseline and cached join work
+
+The Collection-state retention owner now declares
+`collection-state.accepted-source-baseline`. Its pure source Map predicts the
+adapter baseline before publication while an unrelated optimistic insertion
+holds committed source transactions. The driver reads
+`acceptedSyncedEntries()` before/during the insertion, after every committed
+upsert/delete, and after release. A pending deletion receipt and retained public
+row establish the held cut. Four initial keys, generated values, one mandatory
+present-key deletion and up to 12 generated full-row writes exercise the law.
+Each fixed/random campaign reaches five constructions and 25 generated held
+deletions. Null yields and a missing hold are rejected by the same comparison;
+secondary cleanup diagnostics preserve the first mismatching source cut.
+Open transactions, truncate, metadata and external provider delivery remain
+outside this component witness.
+
+`lazy-demand.compiled-presence` retains its independent membership model,
+histories and public caller-isolation comparison, and adds a deterministic
+site-work bound for unchanged key membership. It imposes no Set identity or
+iteration-order promise. The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
+records the accepted-source mutant, four cached-key work kills, and all 11
+selected final-drain kills. It also records the remaining refactor/comparison
+anchors and the typed-direction framework evidence; broad closure remains open.
