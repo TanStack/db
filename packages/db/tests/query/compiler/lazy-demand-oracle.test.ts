@@ -1290,11 +1290,19 @@ describe(`compiled lazy demand oracle`, () => {
         }
 
         observe(`result`, {
-          initialContainsBoth: initialSet.has(dateA) && initialSet.has(dateB),
+          initialContainsBoth:
+            history.joinShape === `compound-distinct-secondary`
+              ? initialSet.has(dateA) && initialSet.has(dateB)
+              : initialSet.size === 1 && initialSet.has(dateA),
           afterDeleteIsLiveInstance:
-            afterSet.size === 1 &&
-            afterSet.has(survivingDate) &&
-            !afterSet.has(retiredDate),
+            history.joinShape === `compound-distinct-secondary`
+              ? afterSet.size === 1 &&
+                afterSet.has(survivingDate) &&
+                !afterSet.has(retiredDate)
+              : // Single-tuple equal-value contributors retain their initial
+                // representative without emitting a transition until the last
+                // contributor leaves (tests/query/compiler/lazy-demand.test.ts).
+                afterSet.size === 1 && afterSet.has(dateA),
         })
       } finally {
         await left.cleanup()

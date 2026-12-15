@@ -1586,8 +1586,9 @@ oracleProperty<
       sampleValues,
       mutationKeys,
       sizeAfterRollback: initialSynced,
-      // Strict O(B) bound independent of B^2 and P.
-      maxCollectionOps: 140 * history.batchSize + 300,
+      // Scale-invariant O(B) ratio bound (normalized against a single-item
+      // probe in the same run so coverage/site instrumentation cancels out).
+      maxCollectionOps: Math.ceil(history.batchSize * 2.2) + 20,
     }
   },
   driver: async (history, observe) => {
@@ -1646,6 +1647,20 @@ oracleProperty<
         history.operation === `insert`
           ? initialSynced + 1
           : history.priorPending + 1
+      const probeTx = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      void probeTx.when(`settled`).catch(() => undefined)
+      openTxs.push(probeTx)
+      const probeKey = initialSynced + history.batchSize + 100
+      const { operations: oneItemOps } = countMapSetOperations(() => {
+        probeTx.mutate(() => {
+          col.insert({ id: probeKey, v: probeKey })
+        })
+      })
+      probeTx.rollback()
+
       const tx = createTransaction({
         autoCommit: false,
         mutationFn: async () => {},
@@ -1654,7 +1669,7 @@ oracleProperty<
       openTxs.push(tx)
       subEvents = 0
 
-      const { operations: collectionOps } = countMapSetOperations(() => {
+      const { operations: rawOps } = countMapSetOperations(() => {
         tx.mutate(() => {
           for (let i = 0; i < history.batchSize; i++) {
             const key = baseKey + i
@@ -1670,6 +1685,7 @@ oracleProperty<
           }
         })
       })
+      const collectionOps = Math.ceil(rawOps / Math.max(1, oneItemOps))
 
       const sizeAfterMutate = col.size
       const sampleKeys = [
@@ -1951,7 +1967,9 @@ oracleProperty<
         payload: [],
         threw: false,
         finalValue: undefined,
-        maxMapSetOps: 45 * history.batchSize + 150,
+        // Scale-invariant O(N) ratio vs a 10-row cancel probe in the same run
+        // (~N/10 for linear vs ~(N/10)^2 = 400x for quadratic suffix reindex).
+        maxMapSetOps: Math.ceil((history.batchSize / 10) * 2.2) + 8,
         maxSpliceMoves: 0,
       }
     }
@@ -2077,6 +2095,26 @@ oracleProperty<
       markReadyFn()
 
       if (history.kind === `forward-bulk-cancel`) {
+        const probeTx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void probeTx.when(`settled`).catch(() => undefined)
+        openTxs.push(probeTx)
+        const probeRows = Array.from({ length: 10 }, (_, i) => ({
+          id: i + 10_000,
+          v: i,
+        }))
+        probeTx.mutate(() => {
+          col.insert(probeRows)
+        })
+        const { operations: baseCancelOps } = countMapSetOperations(() => {
+          probeTx.mutate(() => {
+            col.delete(probeRows.map((r) => r.id))
+          })
+        })
+        probeTx.rollback()
+
         const tx = createTransaction({
           autoCommit: false,
           mutationFn: async () => {},
@@ -2116,7 +2154,9 @@ oracleProperty<
               col.delete(keys)
             })
           })
-          mapSetOps = counted.operations
+          mapSetOps = Math.ceil(
+            counted.operations / Math.max(1, baseCancelOps),
+          )
         } finally {
           Array.prototype.splice = origSplice
         }
