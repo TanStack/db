@@ -12942,6 +12942,23 @@ are recorded in the [size-refactor evidence](oracle-reviews/2026-12-14-bulk-sync
 This owner does not establish arbitrary comparator validation, balance/space
 properties, all numeric universes or complete mutation closure.
 
+The object-key overwrite property now separates an optional structural prelude
+from its generated action tail. Unprepared histories admit empty trees and
+single leaves; the construction preserves its base and forces endpoint and
+interior-child overwrites. A reach observation confirms that an overwritten
+interior router maximum later becomes the public maximum. Exact key identity,
+payload, scans, lookups and endpoints still refine the independent Map.
+The constructor's documented maximum entries or children per node supplies an
+additional input-derived occupancy bound. It constrains no particular packing,
+split or merge arrangement. A bound wrong-key-copy calibration and all three
+missing-state controls exercise this comparison. Four selected BTree mutation
+anchors remain open; the evidence record distinguishes these from law kills.
+
+The compiler lazy-demand owner also binds a lost-callback-key calibration to
+its existing construction. Its multi-delta same-key reach now requires a
+previous row with that key, and its stated limit explicitly names a/b/c/null
+keys. It does not establish other key classes or optional-handler behavior.
+
 ## Comparison and temporal observation fidelity (2026-12-15)
 
 The existing comparison owner also checks shorter equal integer-array prefixes

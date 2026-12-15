@@ -70,6 +70,7 @@ async function runCompiledDemandHistory(
   joinType: `left` | `right`,
   steps: ReadonlyArray<DemandStep>,
   reach: (state: string) => void,
+  recordDemand: (keys: Array<unknown>) => Array<unknown> = (keys) => keys,
 ): Promise<void> {
   const source = (id: string) =>
     createCollection<Record<string, unknown>>({
@@ -110,7 +111,7 @@ async function runCompiledDemandHistory(
   let lastObserved: Array<unknown> | undefined
   for (const state of Object.values(callbacks)) {
     state.setDemand = (_plan, keys) => {
-      lastObserved = [...keys]
+      lastObserved = recordDemand([...keys])
       // Hostile public caller mutates the Set it received.
       keys.clear()
     }
@@ -155,7 +156,7 @@ async function runCompiledDemandHistory(
           [[temp.id, temp], -1],
           [[finalRow.id, finalRow], 1],
         )
-        reach(`multi-delta same-key transition`)
+        if (existing?.key === step.key) reach(`multi-delta same-key transition`)
       } else {
         // Two distinct rows enter one previously absent key in the same D2
         // message. The first delta, not a later delta for the same key, owns
@@ -205,7 +206,7 @@ describe(`compiled lazy demand oracle`, () => {
     law: {
       statement: `Public compileQuery setDemand callbacks observe the exact active non-null join keys across single- and multi-delta batches even when the callback mutates its received Set.`,
       authority: `compileQuery public LazyCollectionCallbacks.setDemand contract in packages/db/src/query/compiler/joins.ts`,
-      limits: `Single-column left/right equi-joins with up to 4 active rows and 3 join keys; does not model SubsetDemandController network scheduling.`,
+      limits: `Single-column left/right equi-joins with up to 4 active rows and string keys a/b/c or null. No undefined, numeric, Date or other key classes, or SubsetDemandController network scheduling.`,
     },
     owns: [`src/query/compiler/joins.ts`],
     // Cached key membership also owes a deterministic work law. Public Set
@@ -254,5 +255,23 @@ describe(`compiled lazy demand oracle`, () => {
         ),
       ),
     check: forwardAssertionJudgment,
+    calibrations: [
+      {
+        name: `a callback loses an active demand key`,
+        history: {
+          constructed: `same-key update and multi-delta transition with caller Set.clear()`,
+        },
+        law: `compiled lazy demand`,
+        driver: (plan, observe) =>
+          recordAssertionJudgment(`compiled lazy demand`, plan, observe, () =>
+            runCompiledDemandHistory(
+              plan.joinType,
+              plan.steps,
+              () => {},
+              () => [],
+            ),
+          ),
+      },
+    ],
   })
 })

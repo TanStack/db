@@ -797,3 +797,67 @@ Local raw reports and exact control scripts are retained under
 `/tmp/pr2582-oracle-fidelity-controls`,
 `/tmp/pr2582-temporal-assertion-controls` and
 `/tmp/pr2582-fixture-reset-controls2`. Every temporary source fault was restored.
+
+## BTree grammar, capacity and compiled-demand reach (2026-12-15)
+
+The object-key BTree property no longer prepends a multi-level setup to every
+arbitrary history. Its input has an optional preparation flag and an independent
+action tail. A construction enables preparation while preserving that tail.
+Unprepared empty-tree and single-leaf fixed histories use the same model,
+driver and comparisons as generated histories. Prior prepared histories remain
+representable. Run budgets and every existing Map comparison are retained.
+
+- **Law and authority:** exact comparator-equal key replacement comes from the
+  BTree `set` contract. Its constructor separately documents a maximum number
+  of items or children per node. The oracle now checks that input-derived
+  maximum after every action. Expected key/value results still come only from
+  a flat Map; neither the Map nor the bound prescribes a tree arrangement.
+  Compiled demand retains its existing active-key and public mutable-Set laws.
+- **Reach:** the construction forces maximum-key overwrite, blocked overwrite,
+  and an actual interior-child overwrite that later becomes the public maximum,
+  five histories each per normal campaign. Shape inspection supplies reach,
+  not expected key/value results. The compiler's three existing states also
+  each reach five constructed histories. All six missing-state controls reject
+  their intended omission on the final snapshot.
+- **Instrument defect:** the old compiler driver reported a same-key transition
+  even with no prior row. Identical valid fixed inputs give three false reach
+  events before the guard repair and zero after it; both product comparisons
+  pass. The observation now requires `existing?.key === step.key`. Its limit
+  explicitly names its existing a/b/c/null key domain.
+- **Sensitivity:** a bound BTree calibration records equal copied key objects
+  instead of exact objects. A bound compiler calibration drops an active
+  callback key. Both reject through their existing shared judgments. A five-put
+  capacity probe at requested maximum four retains identical rows but observes
+  baseline node occupancies `[2, 2, 3]` versus mutant `[5]`.
+- **Validation:** full BTree **119/119**, compiler **9/9**, and core TypeScript
+  pass. Partial run `68af24343fab`, seed 20261215, rejects **12/16** selected
+  BTree mutants, including the authored stale-key object. It has zero production
+  crashes and nondeterminism. Run `74973981f432` rejects **4/4** compiler mutants,
+  including the authored lost-callback-key mutant, with zero nondeterminism.
+  Long-campaign and dense-cut work bounds retain three additional reproducible
+  work rejections. Earlier runs remain separate evidence.
+- **Remaining anchors:** BTree M72/M148 are the recorded typed-direction
+  predicates; M89 is the append/native-splice work observation; M174 removes
+  internal splitting without violating this history's observed capacity.
+  They remain open. Prior run `e5b04937d293` labelled five missing-state errors
+  as crashes after capacity/split mutations. Those were framework reach
+  failures, not production crashes or law kills. The new capacity comparison
+  rejects those cases under the sourced constructor constraint instead.
+- **Limits:** this is a targeted follow-up, not a full BTree or whole-PR
+  mutation-completion report. Constructor capacities outside integer 4–6,
+  other object-key orders, native append allocation cost and optional callback
+  registration remain separate work. Production source and shipped size are
+  unchanged.
+
+The final tested SHA256 values are
+`454b2eb001e29afea41ba9e8ea8a642b9bef316813df7e60ddb7fae9a1853b30`
+for `btree-map-oracle.test.ts` and
+`5875a4589c0bc916409f5cbab5ff1944e41127103631d05194fa19cc024c5f01`
+for `query/compiler/lazy-demand-oracle.test.ts`. Raw results and exact commands
+are retained under `/tmp/pr2582-btree-capacity-final-evidence`,
+`/tmp/pr2582-btree-lazy-reach-controls` and
+`/tmp/pr2582-lazy-premise-control`. The complete owners run with:
+
+```sh
+pnpm --filter @tanstack/db exec vitest run --coverage.enabled=false --maxWorkers=1 tests/btree-map-oracle.test.ts tests/query/compiler/lazy-demand-oracle.test.ts
+```
