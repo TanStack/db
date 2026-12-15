@@ -1458,7 +1458,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/cursor-oracle.property.test.ts`,
     `cursor`,
-    `scalar-continuation exact-width exact-local-order partial-width partial-local-order filtered-bounded-scan filtered-bounded-scan-host indexed-snapshot refused-limit-message where-snapshot-failure throwing-order-read repeat-construction`,
+    `scalar-continuation exact-width exact-local-order partial-width partial-local-order filtered-bounded-scan filtered-bounded-scan-host indexed-snapshot refused-limit-message where-snapshot-failure throwing-order-read deleting-order-callback repeat-construction`,
   ],
   [
     `db/tests/stored-row-scan-oracle.property.test.ts`,
@@ -2261,7 +2261,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sqlite-mixed-kind-order-oracle.test.ts`,
     `sqlite-persistence`,
-    `mixed-kind-order`,
+    `mixed-kind-order cursor-continuation`,
   ],
   [`db/tests/btree-map-oracle.test.ts`, `btree-map`, `history`],
   [

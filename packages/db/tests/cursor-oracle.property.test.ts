@@ -3994,3 +3994,344 @@ oracleProperty({
     },
   ],
 })
+
+/**
+ * `cursor.deleting-order-callback` owns what an ordered snapshot returns when
+ * its order callback deletes a row of the Collection while the snapshot reads.
+ * The callback is a custom string collation; `StringCollationConfig` requires
+ * one to stay deterministic and immutable, so a collation that changes the
+ * Collection breaks the contract. The snapshot reads its keys first, from an
+ * index or a scan, and then each key's row, so a row deleted between the two
+ * reads is gone when its change is built. Decision by Kyle Mathews (GitHub
+ * KyleAMathews), 2026-12-15: the snapshot throws then, and returns no change
+ * whose row is missing.
+ *
+ * ```ts
+ * currentStateAsChanges({ orderBy: name by a collation that deletes 'a', limit: 2 })
+ * // → throws CollectionChangedDuringSnapshotError when the answer held 'a'
+ * // → the answer without 'a' when the read had not chosen it
+ * // → never { key, value: undefined }
+ * ```
+ *
+ * Why does the read not always throw? Whether the deleted row was among the
+ * keys the read had chosen depends on when the collation ran, which the
+ * contract leaves to the implementation. The model gives two answers from
+ * the plan alone: the ordered prefix before the delete, owed when the
+ * collation never deleted, and the one after it, which a read that chose its
+ * keys after the delete returns. A read that the delete overtook may also
+ * throw the error. Each row has its own name, so no answer depends on the tie
+ * order, which no authority chooses.
+ *
+ * The histories read through an unindexed bounded or unbounded scan, through
+ * a BTreeIndex with the collation built before the read, and through the
+ * eager index that the first read builds. The collation deletes one row in an
+ * open optimistic transaction at its first, second or third call. The driver
+ * records the snapshot's keys and names, or the class of its error, and
+ * whether the row is gone after the read. Constructed histories delete the
+ * first row of the order at the first call, on each route, so every read owes
+ * that row; one deletes the last row of a one-row answer instead.
+ *
+ * Limits: a collation that inserts or updates a row, a WHERE, optimistic rows
+ * other than the delete, a subscription's snapshot request, and the index's
+ * own state after the read are outside.
+ */
+type DeletingCase = {
+  direction: `asc` | `desc`
+  route: `scan` | `index` | `eager`
+  limit: number | undefined
+  // Row `key` has the name of letter `ranks[key]`; every name is distinct.
+  ranks: Array<number>
+  // The key the collation deletes, and the call at which it deletes it.
+  victim: number
+  call: number
+}
+type DeletingSnapshot = Array<[number, string]> | string
+type DeletingAnswers = {
+  before: Array<[number, string]>
+  after: Array<[number, string]>
+}
+
+const deletingLaw = `deleting order callback`
+// A change's row, as the driver records it: its name, or `missing` for a
+// change whose row the Collection no longer holds.
+const nameOf = (value: { name: string } | undefined) => value?.name ?? `missing`
+const deletedDuringRead = `threw CollectionChangedDuringSnapshotError`
+const nameOfRank = (rank: number) => String.fromCharCode(97 + rank)
+
+// The ordered prefix of the rows by name, without the deleted row after it.
+function deletingAnswers(
+  history: ReadonlyHistory<DeletingCase>,
+): DeletingAnswers {
+  const sign = history.direction === `asc` ? 1 : -1
+  const rows = history.ranks
+    .map((rank, key): [number, string] => [key, nameOfRank(rank)])
+    .sort(([, left], [, right]) => sign * (left < right ? -1 : 1))
+  const prefix = (kept: Array<[number, string]>) => kept.slice(0, history.limit)
+  return {
+    before: prefix(rows),
+    after: prefix(rows.filter(([key]) => key !== history.victim)),
+  }
+}
+
+const deletingStates = {
+  scan: `a bounded scan whose collation deletes a row of its answer`,
+  unbounded: `an unbounded scan whose collation deletes a row of its answer`,
+  index: `an index read whose collation deletes a row of its answer`,
+  eager: `the first read of an eager Collection deletes a row of its answer`,
+  outside: `a collation deletes a row outside the answer`,
+} as const
+
+async function driveDeletingOrder(
+  history: ReadonlyHistory<DeletingCase>,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  const collection = createCollection<{ key: number; name: string }, number>({
+    getKey: (value) => value.key,
+    autoIndex: history.route === `eager` ? `eager` : `off`,
+    defaultIndexType: BTreeIndex,
+    sync: {
+      sync: ({ begin, write, commit, markReady }) => {
+        begin()
+        history.ranks.forEach((rank, key) =>
+          write({ type: `insert`, value: { key, name: nameOfRank(rank) } }),
+        )
+        commit()
+        markReady()
+      },
+    },
+  })
+  const transaction = createTransaction({
+    autoCommit: false,
+    mutationFn: async () => {},
+  })
+  let calls = 0
+  let armed = false
+  const compareOptions: CompareOptions = {
+    direction: history.direction,
+    nulls: `first`,
+    stringSort: `custom`,
+    compare: (left: string, right: string) => {
+      if (armed && ++calls === history.call) {
+        armed = false
+        transaction.mutate(() => collection.delete(history.victim))
+      }
+      return left < right ? -1 : left > right ? 1 : 0
+    },
+  }
+  await withHistoryCleanup(
+    async () => {
+      await collection.preload()
+      if (history.route === `index`)
+        collection.createIndex((stored) => stored.name, {
+          indexType: BTreeIndex,
+          options: { compareOptions },
+        })
+      armed = true
+      let snapshot: DeletingSnapshot
+      try {
+        snapshot = collection
+          .currentStateAsChanges({
+            orderBy: [{ expression: new PropRef([`name`]), compareOptions }],
+            limit: history.limit,
+          })!
+          .map(({ key, value }): [number, string] => [key, nameOf(value)])
+      } catch (error) {
+        snapshot =
+          error instanceof Error
+            ? `threw ${error.constructor.name}`
+            : `threw ${String(error)}`
+      }
+      const deleted = !collection.has(history.victim)
+      observe(`snapshot returned`, { snapshot, deleted })
+      const answered = deletingAnswers(history).before.some(
+        ([key]) => key === history.victim,
+      )
+      if (deleted && !answered) observe(`reach`, deletingStates.outside)
+      if (deleted && answered)
+        observe(
+          `reach`,
+          history.route !== `scan`
+            ? deletingStates[history.route]
+            : history.limit === undefined
+              ? deletingStates.unbounded
+              : deletingStates.scan,
+        )
+    },
+    () => [() => transaction.rollback(), () => collection.cleanup()],
+  )
+}
+
+// Without a delete the snapshot owes the answer before it; after one, the
+// answer without the row, or the error.
+function checkDeletingOrder(
+  history: ReadonlyHistory<DeletingCase>,
+  trace: ReadonlyArray<Observation>,
+): Verdict {
+  const entry = trace.find(
+    ({ checkpoint }) => checkpoint === `snapshot returned`,
+  )
+  if (!entry)
+    return violation(`snapshot returned`, `no snapshot returned`, deletingLaw)
+  const { snapshot, deleted } = entry.value as {
+    snapshot: DeletingSnapshot
+    deleted: boolean
+  }
+  const { before, after } = deletingAnswers(history)
+  if (!deleted)
+    return differs(entry.checkpoint, deletingLaw, snapshot, before) ?? pass
+  if (snapshot === deletedDuringRead) return pass
+  return (
+    differs(
+      entry.checkpoint,
+      deletingLaw,
+      snapshot,
+      after,
+      `a snapshot whose collation deleted row ${history.victim} owes ${JSON.stringify(after)} or ${deletedDuringRead}`,
+    ) ?? pass
+  )
+}
+
+const deletingCase: fc.Arbitrary<DeletingCase> = fc.record({
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  route: fc.constantFrom(`scan` as const, `index` as const, `eager` as const),
+  limit: fc.option(fc.integer({ min: 1, max: 4 }), { nil: undefined }),
+  ranks: fc.uniqueArray(fc.integer({ min: 0, max: 7 }), {
+    minLength: 1,
+    maxLength: 6,
+  }),
+  victim: fc.integer({ min: 0, max: 5 }),
+  call: fc.integer({ min: 1, max: 3 }),
+})
+
+// The collation deletes a row that exists.
+const resolveDeletingOrder = (
+  history: ReadonlyHistory<DeletingCase>,
+): DeletingCase => ({
+  ...history,
+  ranks: [...history.ranks],
+  victim: history.victim % history.ranks.length,
+})
+
+// Three rows or more, and a delete of the row that the order puts at
+// `place` (0 first, -1 last) at the collation's first call.
+const deleteAt = (
+  history: DeletingCase,
+  changes: Partial<DeletingCase>,
+  place = 0,
+): DeletingCase => {
+  const next = {
+    ...history,
+    ranks: history.ranks.length < 3 ? [2, 0, 1] : history.ranks,
+    call: 1,
+    ...changes,
+  }
+  const order = deletingAnswers({ ...next, limit: undefined }).before
+  return { ...next, victim: order.at(place)![0] }
+}
+
+oracleProperty({
+  id: `cursor.deleting-order-callback`,
+  law: {
+    statement: `For every ordered snapshot whose custom collation deletes a row of the Collection during currentStateAsChanges, the snapshot returns the ordered answer of the Collection after the delete or throws CollectionChangedDuringSnapshotError, and never returns a change whose row is missing; a snapshot whose collation deleted no row returns the answer before it.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a snapshot whose comparator deletes a row mid-read throws, and does not return { key, value: undefined }. StringCollationConfig: custom comparators must remain deterministic and immutable. cursor.filtered-bounded-scan: the snapshot is the ordered prefix of the visible rows.`,
+    limits: `One to six rows with distinct one-letter names, ascending or descending, limits 1 to 4 or none; the collation deletes one synced row in an open optimistic transaction at its first, second or third call, on an unindexed scan, a BTreeIndex built before the read with the collation, or the eager index the first read builds. Inserts and updates by the collation, a WHERE, other optimistic rows, a subscription's snapshot request and the index's state after the read are outside.`,
+  },
+  owns: [`src/collection/change-events.ts#currentStateAsChanges`],
+  histories: {
+    arbitrary: deletingCase,
+    runs: 100,
+    fixedSeeds: [24910015],
+    states: Object.values(deletingStates),
+    constructed: [
+      {
+        name: `a bounded scan deletes its first row`,
+        enters: [deletingStates.scan],
+        build: (history): DeletingCase =>
+          deleteAt(history, { route: `scan`, limit: 2 }),
+      },
+      {
+        name: `an unbounded scan deletes its first row`,
+        enters: [deletingStates.unbounded],
+        build: (history): DeletingCase =>
+          deleteAt(history, { route: `scan`, limit: undefined }),
+      },
+      {
+        name: `an index read deletes its first row`,
+        enters: [deletingStates.index],
+        build: (history): DeletingCase =>
+          deleteAt(history, { route: `index`, limit: 2 }),
+      },
+      {
+        name: `an eager first read deletes its first row`,
+        enters: [deletingStates.eager],
+        build: (history): DeletingCase =>
+          deleteAt(history, { route: `eager`, limit: 2 }),
+      },
+      {
+        name: `a one-row scan deletes the last row`,
+        enters: [deletingStates.outside],
+        build: (history): DeletingCase =>
+          deleteAt(history, { route: `scan`, limit: 1 }, -1),
+      },
+    ],
+  },
+  resolve: resolveDeletingOrder,
+  model: (plan) => plan,
+  driver: driveDeletingOrder,
+  check: (plan, trace) => checkDeletingOrder(plan, trace),
+  calibrations: [
+    {
+      name: `returns the deleted row without its value`,
+      law: deletingLaw,
+      history: { constructed: `a bounded scan deletes its first row` },
+      corrupt: (trace, history) =>
+        trace.map((entry) =>
+          entry.checkpoint === `snapshot returned`
+            ? {
+                ...entry,
+                value: {
+                  deleted: true,
+                  snapshot: deletingAnswers(history).before.map(
+                    ([key, name]) => [
+                      key,
+                      key === history.victim ? `missing` : name,
+                    ],
+                  ),
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `returns the answer before the delete`,
+      law: deletingLaw,
+      history: { constructed: `an index read deletes its first row` },
+      corrupt: (trace, history) =>
+        trace.map((entry) =>
+          entry.checkpoint === `snapshot returned`
+            ? {
+                ...entry,
+                value: {
+                  deleted: true,
+                  snapshot: deletingAnswers(history).before,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `throws where no row was deleted`,
+      law: deletingLaw,
+      history: { constructed: `a one-row scan deletes the last row` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `snapshot returned`
+            ? {
+                ...entry,
+                value: { deleted: false, snapshot: deletedDuringRead },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
