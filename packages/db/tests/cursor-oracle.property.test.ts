@@ -1190,17 +1190,18 @@ function constructedReachVerdict(
 
 type ScanObservation = {
   iteration: Array<number>
-  // Keys, or the text of what the snapshot threw.
-  bounded: Array<number> | string
+  // The returned keys, or the text of what the snapshot threw. A change that
+  // is not an insert records its type before its key.
+  bounded: Array<number | string> | string
   boundedComparisons: number
-  unbounded: Array<number> | string
-  empty: Array<number> | string
+  unbounded: Array<number | string> | string
+  empty: Array<number | string> | string
   // The snapshot without an order: its membership, sorted, as its order is
   // not part of this law.
-  unordered: Array<number> | string
-  limitWithoutOrder: Array<number> | string
+  unordered: Array<number | string> | string
+  limitWithoutOrder: Array<number | string> | string
   // The ordered snapshot at the history's requested limit.
-  requested: Array<number> | string
+  requested: Array<number | string> | string
 }
 
 type StoredScanRow = {
@@ -1301,14 +1302,17 @@ async function openScanCollection(
  * Reads the snapshots of one history through `read`, the host's snapshot
  * function, and records them at one cut. The comparison count covers the
  * bounded snapshot alone. A snapshot that throws, or returns no array, is an
- * observation for the check to reject. It is not a driver failure.
+ * observation for the check to reject. It is not a driver failure. Each
+ * returned change describes a current row, so it is an insert: the record
+ * keeps its key, and any other change records its type beside the key, which
+ * no owed snapshot holds.
  */
 function observeSnapshots(
   history: ReadonlyHistory<ScanCase>,
   iteration: Array<number>,
   read: (
     options: CurrentStateAsChangesOptions,
-  ) => Array<{ key: number }> | void,
+  ) => Array<{ key: number; type: string }> | void,
   observe: (checkpoint: string, value: unknown) => void,
 ): void {
   let comparisons = 0
@@ -1324,13 +1328,13 @@ function observeSnapshots(
   const snapshot = (
     limit: number | undefined,
     ordered = true,
-  ): Array<number> | string => {
+  ): Array<number | string> | string => {
     try {
       return read({
         where,
         limit,
         orderBy: ordered ? orderBy : undefined,
-      })!.map(({ key }) => key)
+      })!.map(({ key, type }) => (type === `insert` ? key : `${type} ${key}`))
     } catch (error) {
       return `threw ${String(error)}`
     }
@@ -1347,7 +1351,7 @@ function observeSnapshots(
     unordered:
       typeof unordered === `string`
         ? unordered
-        : unordered.sort((left, right) => left - right),
+        : unordered.sort((left, right) => Number(left) - Number(right) || 0),
     limitWithoutOrder: snapshot(history.limit, false),
     requested: snapshot(history.requestedLimit),
   } satisfies ScanObservation)
@@ -1396,6 +1400,7 @@ function driveHostScan(
   const host = {
     entries: () => rows.entries(),
     get: (key: number) => rows.get(key),
+    has: (key: number) => rows.has(key),
     // No index: a WHERE without an order asks the host for them.
     indexes: new Map(),
   } as unknown as Parameters<typeof currentStateAsChanges>[0]
@@ -1406,7 +1411,7 @@ function driveHostScan(
       currentStateAsChanges(host, options, (prefilter, visit) => {
         for (const [key, value] of rows)
           if (prefilter(value)) visit(key, value as never)
-      }) as Array<{ key: number }> | void,
+      }) as Array<{ key: number; type: string }> | void,
     observe,
   )
 }

@@ -266,9 +266,13 @@ export function currentStateAsChanges<
     })
 
     rows.sort(compare)
-    return rows
-      .slice(0, limit)
-      .map(([key, value]) => ({ type: `insert`, key, value }))
+    // The comparator ran during the scan and the sort. A returned key without
+    // a row lost it then: the comparator deleted it, which
+    // `StringCollationConfig` forbids.
+    return rows.slice(0, limit).map(([key, value]) => {
+      if (!collection.has(key)) throw new CollectionChangedDuringSnapshotError()
+      return { type: `insert`, key, value }
+    })
   }
 
   // If no orderBy OR orderBy optimization failed, use where clause optimization

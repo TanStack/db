@@ -1582,6 +1582,21 @@ CR-30 "we definitely should support that for true cursor pagination", CR-27
   the throw.
 - **Limits:** inserts and updates by a collation are not detected.
 
+### CR-27 after the maintainer's scan change
+
+The maintainer's commit `46e73f0b7` makes the unindexed ordered scan keep
+each row's value from the scan, so it no longer reads the returned keys
+again. On that head `cursor.deleting-order-callback` failed 7 of 393 units:
+a collation that deleted row 0 got row 0 back with its old value. The scan
+now checks `collection.has(key)` for each returned row and throws
+`CollectionChangedDuringSnapshotError`. The host driver of
+`cursor.filtered-bounded-scan-host` gained `has`, which `CollectionLike`
+declares. Gap run `d9e22d8d07bd` (`--diff-base 46e73f0b7`, seed 24910015)
+left one gap: `change-events.ts:M133`, the returned change without
+`type: 'insert'`. The snapshot observation now records a change that is
+not an insert with its type, which no owed snapshot holds. Gap run
+`c7803c8bc887`, same inputs: 15 of 15 mutants on changed lines killed.
+
 ### CR-22: one sort in the SQLite adapter
 
 `applyInMemoryOrderBy` sorted the rows by storage key and then by the
