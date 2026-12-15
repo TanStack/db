@@ -1,0 +1,799 @@
+# Bulk-sync size refactor evidence
+
+This record covers the follow-up to `d0512090b5c697daaf3ea279daa3bcfaea22df4a`
+on PR #2582. The production changes preserve the adopted Collection, demand,
+comparison and BTree laws. They remove redundant projected-row wrappers,
+duplicate event enrichment, duplicated BTree paths and duplicate demand
+dispatch machinery. A healthy sync drain returns progress as a boolean;
+only failure needs an error wrapper.
+
+## Shipped bytes
+
+`pnpm size:compare --packages db --files`, Node 24 on Linux, compared with
+merge base `e0825097fabd4752e73d9c78ce5bf6555cf0a604`:
+
+| Build | Raw delta | Gzip delta | Brotli delta |
+| --- | ---: | ---: | ---: |
+| DB package | — | -82 B | -2 B |
+| Eager app | -157 B | -36 B | +120 B |
+| Eager app with Effect | -139 B | -45 B | +118 B |
+| Eager app with includes | -164 B | +15 B | +111 B |
+
+The package is below baseline in both compression formats, and the typical
+app is below baseline in gzip. The app's Brotli output remains above baseline,
+and not every scenario shrinks.
+Tests and contract documentation are outside these shipped-byte measurements.
+
+The measured production snapshot is `457dcf9b7`. Its production files and
+mangle cache match the working production tree used for this record. A SHA-256
+over each changed production path, NUL, its bytes, NUL, in Git path order is
+`d607d1334c84b634556a8d39dc5f7e7addc6fb2bf23f75ffa5a951ea1d111201`.
+
+## Speed
+
+A quiet Linux host ran the pushed head, candidate, then the unchanged pushed
+head as a control. Each run used the production build, 1,000 and 10,000 issues,
+20 warmup writes, 100 measured writes and three independent fixture repetitions:
+
+```sh
+node scripts/bench/production.mjs scripts/bench/incremental-update.ts \
+  --levels=1000,10000 --warmup=20 --iterations=100 --repetitions=3 \
+  --outFile=<report.json>
+```
+
+Across 64 cases, candidate write geometric means were 0.97x and 0.98x the
+controls. Cold-hydration means were 0.98x and 0.97x. Both comparisons passed
+the existing regression gate, with no significant write or cold regressions.
+These measurements do not
+prove zero slowdown for every workload or runtime.
+
+The generated scaling campaign (`--runs=40 --seed=42`, 35 admitted scenarios)
+kept the same optimistic right-delete join cliff in all three runs. Its
+2,000-row write time was 7.595 ms for the candidate, versus 7.880 and 7.894 ms
+for the controls. This refactor does not close that larger scaling class.
+
+## Oracle evidence and remaining work
+
+- **Law:** Public membership and size agree with the independently modeled
+  visible rows. Authority: Collection's keyed-container contract and the
+  source/optimistic laws in `optimistic-history-oracle.ts`. The existing Map
+  models, histories and run budgets are retained.
+- **Reach:** The retention comparison reads present model keys, generated keys
+  0–3 and absent key 9 at every cut. The optimistic comparison reads public
+  size at every existing checkpoint, including optimistic deletions and
+  settlement. This observation extension adds no claimed history dimension.
+- **RED:** No product defect is claimed; these are refactors and stronger
+  observations over correct production. A defect RED is not applicable.
+- **GREEN:** The diagnostic owner set passed 4,282 checks before the BTree
+  error-observation extension. Core typechecking with `--rootDir .` passes.
+  The complete owner set and final mutation judgments remain pending.
+- **Mutant:** The `CollectionStateManager.has` return-undefined mutant changed
+  from a later production crash to a law rejection at `retained public
+  membership` (run `6f63dbbeefa3`, one selected mutant, zero gaps). A bound
+  wrong-size calibration changes only the initial public count and must fail
+  the existing `rows` judgment. The next diagnostic run killed the three
+  `calculateSize` guard mutants that had survived without the size observation.
+- **Limits:** Diagnostic owner subsets and changed-line mutation selections
+  are partial evidence. Run `a0394f24d4fa` judged 147 mutants: 107 law kills,
+  nine production crashes and 40 gaps. It is not a completion gate. A further
+  run uses every registered owner for the changed production lines. No gap is
+  closed here by a coverage-map entry or by the speed measurements.
+
+Legal BTree histories now reject a thrown production error as an outcome.
+Existing assertion and framework failures retain their original checkpoint;
+the independent Map and numeric ordering stay unchanged.
+
+The framework pooling fixture also fixes a timing premise. A framework flush
+does not guarantee that a replaced query's 1 ms GC timer fired. After a switch,
+the fixture waits for the unobserved replaced Collection to retire, bounded by
+the binding-retention owner's existing 500 ms allowance. It waits on that
+Collection's status, never on the expected subscriber count, and keeps every
+intervening row publication. Partition release timing remains with the
+binding-retention and pooled-query owners.
+
+## Rubric outcomes
+
+ORC-001/002: adopted laws and independent Maps are unchanged. ORC-003/005:
+prose and observations now name membership, size and the GC premise.
+ORC-004/007: histories, fixed seeds, random campaigns, replay interfaces and
+budgets are unchanged. ORC-006: membership mutant and bound size calibration
+are recorded above; broader mutation closure remains pending. ORC-008/009:
+no model state or domain vocabulary changed. ORC-010: BTree comparison errors
+are preserved, and cleanup behavior is unchanged. ORC-011: no new shared-model
+fault hypothesis is claimed. ORC-012: this record deliberately leaves the
+readiness verdict open. ORC-013: present/absent membership and visible/deleted
+row counts use the same model at neighboring cuts. ORC-014: no new real-provider
+claim is made. ORC-015: no generated state or construction was removed, and
+new aggregate reach is not claimed. ORC-016: changes extend shared comparisons
+and a calibration; they add no ordinary example test.
+
+## Minifier cache follow-up
+
+CI on `0790ae076` rejected four stale cache entries for the removed BTree
+methods. Commit `9181c71e7bb6e91164e9617508ec17b6fd5ac5b8` refreshes the
+generated cache. It changes no TypeScript production code. The cache checker
+passes with 660 names. The rebuilt consumer check passes 113 error names,
+index metadata, query rows and live updates. The production-error check passes
+266 literals, including 22 shared literals, in ESM and CommonJS builds.
+
+The refreshed cache gives the following measured sizes against the same
+merge base, with the same size command:
+
+| Build | Raw delta | Gzip delta | Brotli delta |
+| --- | ---: | ---: | ---: |
+| DB package | — | -116 B | -41 B |
+| Eager app | -192 B | -46 B | +39 B |
+| Eager app with Effect | -184 B | -49 B | +44 B |
+| Eager app with includes | -199 B | +1 B | +7 B |
+
+The production-path-and-bytes fingerprint, including the refreshed cache, is
+`e6be56a37431d468dd5d605b8daadc0251a6b5f880066c5a1508aeb0db336dd3`.
+The benchmark above predates only this cache correction. It was not repeated
+for the cache-only change. The consumer checks judge the renamed properties;
+the broader source-level mutation runs remain separate and pending.
+
+## Receiving size and deterministic comparison work
+
+This follow-up changes tests over production head
+`b46028d45988383c4d65ebc82e19697ad8116b1c`. Shipped bytes and benchmark inputs
+remain unchanged.
+
+The shared optimistic-history checker already requires public size to equal
+visible-row cardinality. Its real RxDB receiving driver omitted that public
+observation. CI and a local unchanged-driver run both rejected the initial cut
+(`undefined`, owed `0`). Recording `collection.size` repairs the driver without
+changing the model, histories or comparison. The complete receiving oracle
+passes **107/107**; each of its 15 CRUD/outcome/source-order constructions
+reaches five histories in each fixed/random campaign. The mutation-cleanup
+comparison also passes its focused test. The complete cleanup file's separate
+native-process test needs a built DB package, which this local checkout lacks.
+A scoped TypeScript check of both changed test modules passes with workspace
+source aliases; the whole RxDB project still reports unbuilt-package imports.
+
+The older comparison-only mutation run `f1a3cb6d9df5` has completed:
+**310 mutants, 205 law kills, six production crashes and 105 gaps**. It is
+not evidence of gap closure. Nineteen gaps are in `ascComparator`; the rest
+are in other comparison helpers. The array first-difference contract remains
+an open authority question, with no new expectation adopted here.
+
+Five extra-work gaps in `ascComparator` share the existing scalar reflexivity
+campaign. Under the framework's 2026-11-12 decision that a speed shortcut owes
+a cost law, the property now declares `work: { ratio: 1 }`. This compares
+instrumented production site evaluations, never elapsed time. No history,
+semantic judgment, seed or run budget changes. The design-grammar trigger
+(three or more gaps in one function) was checked: values/options determine
+the immediate return, with no added model state or mixed-kind policy.
+
+Targeted run `e8ad561aee49`, seed `20261214`, passes both **205-test** baselines
+with zero nondeterministic tests. It rejects all five selected mutants under
+`work bound`: removal of the numeric shortcut, three changes to its type
+guards, and widening the Temporal conjunction. This is a partial five-mutant
+check, not a full-function closure claim. The other gaps and the two running
+all-owner mutation jobs remain open.
+
+## BTree neighbor outcomes and read work
+
+The existing dense BTree history now runs through the same sorted-Map driver
+as the generated histories. Its 64 puts, reverse deletes, reinsertion,
+overwrites, clear and final put retain every after-action comparison. The
+shared driver also checks point membership and records a thrown production
+error as a failed legal-operation outcome. No production code changes.
+
+The declared state `strict neighbor above a multi-leaf maximum` is entered
+when the driver requests neighbors above every modeled key while more than
+one leaf capacity remains. All five enumerated node-size histories (4–8)
+reach it. A negative control removes only that reach observation: the six
+history/determinism tests still pass, and the reach gate rejects count zero.
+The independent Map, numeric order, payload observations, generated histories
+and run budgets remain unchanged.
+
+Linux run `2f406c6493ea`, seed `20261214`, passes both 33-test baselines and
+kills all three selected mutants. Removing the first optional child access
+in `BNodeInternal.getPairOrNext` now fails the existing Map law rather than
+escaping as a production crash. Unconditional router refresh and merge work
+in `BNodeInternal.forRange` fail the split-comparator property's deterministic
+`work: { ratio: 1 }` bound. The full BTree file passes 33/33, and core
+TypeScript checking passes. This is oracle strengthening over correct
+production, so no product-defect RED is claimed.
+
+Two other report anchors change `direction < 0` to `direction <= 0` in the
+leaf and internal neighbor helpers. Both signatures admit only `1 | -1`;
+public higher/lower callers supply those literals and recursion forwards
+them. Exhausting both directions across seven negative/nonnegative search
+indices gives the same pair index and fallback endpoint in all 14 cases.
+The directive's equal-operands witness would require direction zero. These
+anchored gaps remain open for the framework owner; no guard or law was changed
+to force a kill. The broader mutation report and array-law question also
+remain open.
+
+## Accepted source rows and cached join work
+
+The Collection-state retention owner now compares the adapter's accepted-source
+baseline with a pure source Map while an unrelated optimistic insertion holds
+publication. D11/D15's accepted-row validation law supplies the authority.
+Four initial keys have generated values; the first source commit deletes a
+present key, and up to 12 later commits upsert or delete generated keys. The
+accepted baseline is checked before and during the optimistic insertion, after
+every source commit, and after settlement. It includes committed source writes
+and excludes optimistic intent. The first commit also records its pending
+receipt and the row still present in public reads, establishing the intended
+cut. Row snapshots retain wrong null/undefined yields as observations.
+
+The declared state reaches five constructed and 25 generated histories per
+fixed/random campaign. A calibration adds a null entry plus secondary cleanup
+diagnostics; the baseline mismatch must win. A second calibration removes the
+publication-hold premise. The recorder keeps copied observations through
+teardown, and the check preserves the first mismatching source cut and separate
+cleanup diagnostics. This adds no source behavior, so no product-defect RED is
+claimed. The selected omitted-null-filter mutant supplies the sensitivity RED.
+Full-row writes and one core hold bound this component witness; open
+transactions, truncate, metadata and external provider delivery remain outside it.
+
+The existing compiled-demand campaign also declares `work: { ratio: 1 }`
+under the framework's speed-shortcut cost law. Its row batches, independent
+Map, membership comparison, seeds and run budget are unchanged. Public Set
+identity and iteration order remain free. Run `ff302a85c334`, seed `20261215`,
+passes both eight-test baselines and kills all four selected cached-key/parity
+mutants under `work bound`, without claiming a membership defect.
+
+The final Boolean-drain check `0ce0b6e0299b`, seed `20261214`, has also
+completed: all 11 selected changed-line mutants are law kills, with zero
+production crashes or gaps. The 124-owner baseline passes. Its changed-line
+selection does not judge the other 882 state mutants. The broad refactor check,
+the original comparison gaps and the typed-direction framework anchors remain
+separate obligations; these focused results are not a readiness verdict.
+
+Final accepted-source run `a80ef77f79b1`, seed `20261215`, passes the complete
+117-test owner and core TypeScript checking. Its selected omitted-null-filter
+mutant is rejected under `accepted source baseline` at `source commit 0`.
+A later callback parameter annotation admits invalid null observations to the recorder without changing its runtime code. Earlier receiving-only controls
+passed on both the original and mutated implementation, showing why the
+component baseline observation was needed; they are not credited as kills.
+
+The six-source report `3ab7d2b343ca` is now complete. At seed `20261214`, it
+judged 157 changed-line mutants out of 3,430: 137 law kills, one production
+crash, 18 survivors and one unreached mutant, totaling 20 gaps. Both 124-owner
+baselines pass, with 68,891 checks and zero nondeterministic tests. The later
+BTree, accepted-source and cached-key checks supply targeted law rejections
+for eight of those anchors. Twelve anchors remain open: the two typed BTree
+direction predicates, the optional join callback access, five subset-demand
+controller anchors, two initial-demand builder anchors and two Effect anchors.
+The scalar-comparison report is separate and still has 14 open anchors in
+`ascComparator` after its five work-bound kills. These are incomplete mutation
+claims; no PR-readiness conclusion follows from the passing focused runs.
+
+
+## Repeated covered demand and controller work
+
+This follow-up adds no production changes. The temporal oracle now exercises
+repeated demand through `SubsetDemandController` and a real Collection
+subscription over a ready, empty on-demand source. Architecture law 10 says
+growth loads only uncovered keys. A pure model therefore predicts one adapter
+request, including when later calls use fresh Sets with equal membership.
+The framework's 2026-11-12 cost-law decision supplies the deterministic
+`work: { ratio: 1 }` bound. Set identity and iteration order remain free.
+
+The grammar varies one to four distinct numeric keys, one to four repetitions,
+and reused versus fresh equal Sets. Two constructions force both forms, while
+100 generated histories per fixed/random campaign explore their product. Each
+construction reaches its declared state in five histories. The local generated
+campaigns reached reused/fresh states 51/49 and 45/55 times. A bound calibration
+injects a duplicate acquisition into the same comparison. The recorder keeps
+every request and captures production and cleanup errors as data.
+
+Source startup reads the GC clock even with GC disabled, so a suite fixture
+prepares the source before the campaign. The measured work begins on that ready
+source. Each history still owns and releases its own subscription and controller;
+the suite releases the empty source. This isolates controller work from source
+startup without replacing the real subscription or changing a clock. Earlier
+experiments with per-history startup, or the source-health driver's timer
+flushes, could not judge a count-only law. Their surviving results are retained
+as failed measurement experiments, not law kills.
+
+Targeted Linux run `7b7513c756b9`, seed `20261215`, passes both 12-check
+baselines with zero nondeterminism and rejects all five selected controller
+mutants under `work bound`: removing the unchanged-demand return, changing its
+key-set disjunction, omitting the content-equality check, widening the failed
+segment conjunction, and reversing its failed-state test. This is oracle
+strengthening over correct production. The mutants provide sensitivity RED;
+no product-defect RED is claimed for this test-only change.
+
+The complete temporal owner passes **983/983**, and core TypeScript checking
+passes. Each of two missing-state controls suppresses only its named reach
+observation. Both reject the intended construction with a zero count while
+the remaining comparisons pass. The direct component witness covers
+literal-true successful acquisitions. It establishes neither compiled/Effect forwarding nor failed,
+asynchronous or replayed demand, source startup cost, or real-provider behavior.
+Those paths retain their existing owners and limits. The targeted result
+closes five reported anchors only; it is not a full-function mutation result.
+Seven refactor anchors and fourteen `ascComparator` anchors remain open.
+
+
+## Static child demand through Collection and Effect startup
+
+The temporal owner's `includes-temporal.static-initial-demand` now receives
+the architecture's static-filter demand rule through both public consumers.
+An unwindowed literal parent filter seeds the named child's acquisition
+before that parent arrives. An ordered zero limit seeds none. The pure model
+derives the requested child-key set from the authored equality key and outer
+extent; it does not call the compiler's static-key extractor.
+
+The driver holds the parent's initial load without delivering rows. It records
+every child adapter request, the empty parent Collection, the held-load
+premise and startup errors before releasing anything. Two Promise turns allow
+startup to run without delivering a parent. Cleanup retains the copied cut
+and separate diagnostics. The grammar varies numeric keys 1–4, both consumers
+and the zero-limit control. Four constructions guarantee each receiving cell,
+with five bases per fixed/random campaign and 100 additional generated histories.
+Missing and extra child acquisitions calibrate the same comparison.
+
+The complete temporal owner passes **1,002/1,002**, and core TypeScript checking
+passes. Targeted Linux run `a03a7fb377ba`, seed `20261215`, passes both
+19-check baselines with zero nondeterminism. It rejects both selected
+`lazyCallbacks.setDemand(plan, plan.initialKeys)` deletion mutants under
+`static child demand`, through Collection and Effect startup respectively.
+An earlier command selected only the Effect source because the CLI takes one
+comma-separated source list; that one-mutant result is separate evidence.
+No production behavior changes, and no product-defect RED is claimed for
+this oracle extension. The two mutants supply sensitivity RED.
+
+Four missing-state controls each suppress only one receiving cell's reach
+observation. Every control rejects that cell's constructed history at count
+zero. Bound calibrations also refuse a selected history missing its required
+state. The native coverage comparisons remain unchanged. The witness covers
+one equality key and one inline child relation over controlled core adapters. It does not establish child row values, findOne's static-demand
+exception, nonzero windows, replay, asynchronous child fulfillment or actual
+provider delivery. Five refactor anchors and fourteen `ascComparator`
+anchors remain open. No full-function or readiness claim follows.
+
+
+## Symbol equality and order in the index comparator
+
+The comparison owner's separately named `comparison.symbol-index-order`
+receives the architecture's existing symbol contract through
+`makeComparator(options, 'index')`. An index comparator returns zero only
+for the same symbol and gives distinct symbols stable opposite numeric
+signs. The pure model uses only authored same/different identity. It accepts
+either strict orientation and models no runtime reference sequence.
+
+Each history creates two local symbols with one generated description,
+including empty descriptions, in either direction. The driver records both
+self-comparisons, both pair directions, a repeated pair and errors. The
+comparison rejects nonnumeric or NaN results before sign reduction. Two
+constructions force identical symbols and distinct symbols with equal
+descriptions, with five bases each per fixed/random campaign and 100 extra
+generated histories. A nonnumeric self-result and an incorrect distinct-symbol
+tie calibrate the shared comparison. The runtime identity namespace is warmed
+before the campaign, so the work claim excludes nonce creation.
+
+The full comparison owner passes **218/218**, and core TypeScript checking
+passes. Linux run `c8d2346f9134`, seed `20261215`, passes both 13-check
+baselines with zero nondeterminism and rejects all five selected mutants.
+Three fail `symbol index order`; the other two fail only the deterministic
+`work bound`.
+That run instruments both comparison code and its runtime reference helper.
+The first, comparison-only run rejected three mutants and left two open
+because it did not measure the helper's extra work. The broader instrumentation
+adds no semantic restriction: allocating an ID earlier may change the permitted
+strict orientation, and the value law still accepts that choice.
+
+Two missing-state controls suppress only their selected identity form's reach
+observation. Each rejects that construction at count zero, including its
+bound calibration's selected-history premise. The numeric comparisons stay
+unchanged. This is oracle strengthening over correct production, with mutant
+sensitivity RED and no product-defect RED. The existing numbered properties, models, seeds
+and budgets are unchanged. The new property covers immediate index-comparator
+returns over two local symbols. It establishes neither registered-symbol
+lifetime, mixed-kind order, array first-difference order, WHERE symbol ranges
+nor actual Collection/index delivery. Five refactor anchors and nine
+`ascComparator` anchors remain open. No full-function or readiness claim follows.
+
+
+## Invalid comparator results remain observations
+
+A self-generated authored mutant returns the original symbol from its
+self-comparison. Before this recorder change, run `a7069785b503` classified it
+as a crash: `OracleDataError` rejected the symbol before the numeric law
+could judge it. That was an observation gap, not a value-law rejection or
+a production defect on the baseline. The mutant was designed after inspecting
+the oracle and is not an independent challenge.
+
+The recorder now retains numeric results verbatim and records every nonnumeric
+result by its `typeof` tag. A symbol, function or cyclic object can therefore
+reach the existing numeric-validity check without trace serialization failing.
+The independent model, histories, sign freedoms, seeds and budgets are unchanged.
+
+Final Linux run `eb729c661f42`, seed `20261215`, passes both 13-check baselines
+with zero nondeterminism. It rejects all five original symbol anchors and
+the authored invalid-result control under registered laws. The full comparison
+owner remains **218/218**, and core TypeScript checking passes. The original
+symbol reach controls alter only identity-state observations; the normal
+numeric returns and all required states remain unchanged by the new encoding.
+
+A separate framework report records the reference-kind `>` to `>=` anchor.
+The captured kinds admit only 0, 1 and 2, and the enclosing branch requires
+different kinds. All six admitted unequal pairs produce the same signs under
+both operators. Equal-kind pairs do not reach that return. The anchored gap
+remains open, with no guard removal or new expectation. The two typed BTree
+guards, other open anchors and array-law question also remain open.
+
+
+## Mixed-index production failures reach the public-prefix law
+
+The existing mixed-kind owner promises that a physical index supplies the same
+public ordered prefix as a separate full-source scan. The authority remains the
+`orderBy`/`limit` contract in `docs/guides/live-queries.md`. Its five finite
+histories, both index types, both directions, source steps and exact direct/live
+comparisons are unchanged. No global mixed-kind precedence law is added.
+
+The production driver now records failures from physical index creation, initial
+ordered-query preload and direct ordered reads. Each catch contains only the
+production call. The original failure remains its cause. Setup, authored
+comparisons, framework failures and cleanup retain their existing handling.
+Four enumerated states require the first direct and live public-prefix
+comparisons over actual object/string source rows, separately for BasicIndex
+and BTreeIndex in ascending and descending order. Each state reaches one
+history in the complete enumeration.
+
+Linux run `658a7bb30d93`, seed `20261215`, passes both 22-check baselines with
+zero nondeterminism. The full owner passes **24/24**, and core TypeScript
+checking passes. Both selected comparator mutants now fail `mixed index public
+order` on a reproducible BasicIndex ascending route: replacing the string-pair
+`&&` guard with `||`, and removing the unequal-reference-kind guard. These
+mutants previously crashed outside the registered judgment. This is sensitivity
+RED for a tests-only observation repair over correct production, not
+product-defect RED or the missing original parent-commit evidence.
+
+An earlier experiment recorded only index-creation failures. Its native
+baseline and core types passed, but both mutants still crashed after index
+creation succeeded. That experiment establishes no rejection. Extending the
+recording to preload and ordered reads supplies the final result. All earlier
+reports remain retained. The unchanged independent scan still predicts the
+prefix, and all existing prefix and route comparisons remain.
+
+Four missing-state controls suppress only one receiving cell's reach event.
+Each rejects that cell at count zero while the ordinary prefix comparisons
+pass. The control wrapper restores the original source. The enumeration needs
+no random campaign or constructions. No model state, legal-history filter, run
+budget, product code or compression cache changes. The repair does not claim
+completion coverage for every later mutation path, arbitrary mixed-kind pairs,
+provider delivery or array first-difference order. Five refactor anchors and
+seven `ascComparator` anchors remain open. No readiness claim follows.
+
+
+## Date and number values cross the existing ordered-prefix boundary
+
+The mixed-index owner's same public-prefix law now receives Date/number source
+values through both indexes and directions. This reuses `orderBy`/`limit` on
+fully loaded local queries. The homogeneous-source restriction for ordered
+on-demand pagination does not apply here. No expected relative Date/number
+order is authored: the independent scan still supplies each prefix.
+
+Six additional finite histories vary three epoch origins (one day before zero,
+zero and one day after zero) and two numeric placements (below or above the
+Date epochs). Each history begins mixed, updates its numeric row to a Date,
+inserts another number and deletes it. Existing checks require full-scan
+routing while mixed and index routing while Date-only, with exact direct and
+live IDs throughout. The original five histories and comparisons remain.
+
+Four new receiving states require successful initial direct and live prefix
+comparisons over actual Date/number rows. Each state reaches six histories.
+The four original object/string states still reach one each. Eight missing-state
+controls each suppress only one receiving event and reject its zero count.
+All 45 other selected checks pass in each control, and the wrapper restores
+the source. This is bounded enumeration, with no random campaign or new run
+budget. It claims the stated finite histories, not every mixed-kind pair.
+
+The complete owner passes **48/48**, and core TypeScript checking passes. Linux
+run `f7d006e511d5`, seed `20261215`, passes both 46-check baselines with zero
+nondeterminism. It rejects all three selected comparator mutants under
+`mixed index public order`: the string-pair and reference-kind mutations from
+the previous repair remain rejected, and changing the two-Date `&&` guard to
+`||` now fails a reproducible Date/number BasicIndex ascending history. These
+are sensitivity results over correct production, not product-defect RED.
+
+The first remote admission lost its managed host before producing a result.
+A fresh checkout then passed build, native tests and types, but its config
+writer lacked a package scratch directory. Neither environment failure counts
+as a mutation verdict. Creating that directory and resuming the unchanged
+tested snapshot produced the final report and controls.
+
+No product source or compression cache changes. The evidence does not prescribe
+SQL coercion, global mixed-kind precedence, cross-type on-demand continuation,
+array first-difference order or arbitrary later-mutation completion. Five
+refactor anchors and six `ascComparator` anchors remain open.
+
+
+## Compiled covered demand retains its work shortcut
+
+The temporal owner's `includes-temporal.compiled-covered-demand-work` receives
+architecture laws 9 and 10 through real compiled Collection and Effect left
+joins. Updating non-join parent fields must publish their projection without
+acquiring already covered child keys again. Its independent model derives
+every projected numeric row and requested key from width and repetition inputs.
+The driver records Collection rows or accumulated Effect events after each
+committed source batch, together with every child acquisition. It observes no
+callback Set identity and prescribes no internal representation.
+
+The grammar varies one to four parent keys, one to four repeated updates and
+both consumers. Two constructions force each consumer over five generated
+bases per fixed/random campaign, followed by 100 generated histories. The
+final generated reach was 55/45 for Collection/Effect at the fixed seed and
+43/57 in the retained random run. Every history resets parent versions to zero
+and ends nonzero, so resetting the shared fixture always changes a row. Reach
+requires the actual source keys to remain unchanged and their versions to
+reach the authored final version. Redundant acquisitions and missing Effect
+projections calibrate the shared comparison.
+
+Eight ready fixtures retain source and query startup outside the measured
+history. They own real subscriptions and release all resources after the
+campaign. No timer flush, clock patch or asynchronous operation runs inside
+the measured update sequence. Work instrumentation includes the compiler and
+controller as well as the two consumer modules, because the callback markers
+are installed at startup while their saving occurs during later forwarding.
+The already adopted speed-shortcut work bound is 1.
+
+The complete temporal owner passes **1,015/1,015**, and core TypeScript checking
+passes. Linux run `8fb7fba4b71a`, seed `20261215`, passes both 13-check baselines
+with zero nondeterminism. Both selected callback-marker mutations fail the
+registered `work bound`: Collection startup's marker on the Collection
+construction, and Effect startup's marker on the Effect construction. Both
+also fail reproducibly in the generated fixed-seed campaign. Removing these
+markers still gives correct values; the new receiving path judges their extra
+canonicalization work. These are sensitivity results over correct production,
+not product-defect RED or an elapsed-speed claim.
+
+Two missing-state controls suppress only their selected consumer's reach
+observation. Each rejects that consumer's construction at count zero, and its
+bound calibration also refuses the missing premise. Other comparisons pass.
+The wrapper restores the exact tested source. The first native run passed,
+but a fixture callback's inferred return type stopped core tsc before mutation
+checking. An explicit void type fixed that setup error; the final file was
+rerun in full. That earlier run supplies no mutation result.
+
+This covers settled literal-true child acquisitions and synchronous same-key
+source updates. It does not cover failed loads, replay, key churn, provider
+delivery, arbitrary runtime latency or intermediate callback multiplicity.
+No product source or compression cache changes. Three refactor anchors and
+six `ascComparator` anchors remain open.
+
+
+## Array self-comparison protects the loop end without choosing array order
+
+The comparison owner's `comparison.array-reflexive-work` reuses comparator
+reflexivity over its existing primitive-array grammar. The pure model expects
+only numeric zero when one array compares with itself under default options.
+This does not choose an order between different arrays or adopt an array
+first-difference policy. That policy remains unresolved. The existing
+comparative models and numbered property IDs are unchanged.
+
+The grammar retains arrays of at most five existing comparable primitives.
+Empty and nonempty constructions each enter their declared state over five
+bases per fixed/random campaign, followed by 100 generated histories. The
+final generated reach is 18 empty/82 nonempty at the fixed seed and 29/71 in
+the retained random run. Numeric results remain raw, and nonnumeric results
+are type tags so the numeric law can reject them. Wrong nonzero and nonnumeric
+self returns calibrate the same comparison.
+
+The full comparison owner passes **231/231**, and core TypeScript checking
+passes. Linux run `dce0efa6d1e5`, seed `20261215`, passes both 13-check baselines
+with zero nondeterminism. The inclusive-loop-end mutant fails the registered
+`work bound` on both fixed constructions and the fixed generated campaign.
+The bound is 1 under the existing speed-shortcut cost law. This measures
+extra production evaluations, not elapsed latency. It provides sensitivity
+over correct production, not product-defect RED. Two missing-state controls
+each reject its selected construction at count zero and its bound
+calibration's missing premise. The wrapper restores the tested source.
+
+A separate experiment added two plain objects and their coercion text as a
+string to the existing mixed-index receiving histories. It varied every
+row-key assignment and both arrival orders, preserving the scan reference
+and exact public-prefix comparisons. The combined native run passed 327
+checks and core types passed, but the mixed-reference guard mutant still survived. Its
+changed value comparisons were not rejected by that differential law. That
+experiment establishes no closure or new mixed-kind semantics. Its draft and
+raw report remain diagnostic artifacts; none of its oracle edits are in this
+change. The existing mixed-index owner is unchanged.
+
+No product source, compression cache, earlier campaign or budget changes.
+The result covers one self-return and bounded work, not ordering between
+different arrays, unsupported value classes, query delivery or general
+runtime speed. Three refactor anchors and five `ascComparator` anchors remain
+open, including the mixed-reference guard and three comparative-array anchors.
+
+
+## Mixed-symbol prefix enforcement — 2026-12-15
+
+The existing mixed-index public-prefix owner now includes symbols beside
+numbers and strings. Its law remains that a physical index route supplies
+the same exact public prefix as an independent unindexed Collection. It
+chooses no global precedence among unlike values. The original two-object
+and coercion-string experiment remains an unsuccessful diagnostic. These
+new histories instead distinguish a reference-kind guard that falls through
+to JavaScript relational coercion of a symbol.
+
+Four finite histories vary numeric values -1 and 1, or strings empty and z.
+Each begins with two distinct symbols sharing a description and one scalar.
+An update makes the source symbol-only, preserving a nearby indexed read.
+A scalar then re-enters and retires. Both index types and directions retain
+every direct snapshot and live-prefix comparison. The model remains the
+independent scan. Existing histories and all prior states remain unchanged.
+Eight new receiving states inspect actual source content after successful
+prefix comparisons. Each reaches two enumerated histories. Removing one
+observation makes its intended zero-count reach check fail.
+
+On unchanged production, the complete owner passes **64/64** checks and core
+TypeScript passes. Targeted run `17052c561758`, seed `20261215`, rejects
+**4/4** selected mutants under `mixed index public order`: the original
+reference-kind `||` to `&&` mutant and the three prior string, Date and
+unequal-reference-kind mutants. The new mutant fails the reproducible
+BasicIndex ascending symbol/number history. Both 62-check selected baselines
+pass, with two unrelated checks skipped and zero nondeterminism. Eight
+missing-state controls reject their intended state. Their wrapper succeeds
+and restores the exact tested source.
+
+The tested owner SHA256 is
+`f4568b878941a317b5ac5eeec030fff3a7bf4c72c54bef87b08370566cd97717`.
+This is a tests-only enforcement improvement over correct production. It
+does not provide product-defect RED, an array ordering policy, every mixed
+value pair, or general runtime speed evidence. Three refactor anchors and
+four `ascComparator` anchors remain open.
+
+
+## NaN point deletion and final-source measurements (2026-12-15)
+
+Review of production at `9aa4c1db379fcce28e8d08d1f6ec91db63d7e017` found
+that absent `NaN` deletion could decrement size or remove an unrelated key.
+`NaN === NaN` is false, so the optimized point-range path was bypassed. Both
+leaf and internal range traversal now recognize identical bounds with
+`Object.is`. No additional deletion state or recovery path is needed.
+
+- **Law:** The existing supplied-comparator BTree Map contract removes only a
+  matching key and returns whether it existed. Absent deletion preserves every
+  entry and size. A caller may supply a consistent total order containing NaN.
+- **Reach:** `btree-map.total-number-history` varies NaN first/middle/last and
+  both directions. Each of its 24 empty, leaf, multi-leaf and present-key
+  constructions reaches five histories per normal campaign. Every construction
+  retains its generated action tail. All 24 missing-state controls reject
+  the intended omitted state. A six-key descending regression uses the same
+  model, production driver and check.
+- **RED:** Before production edits, the extended owner fails on unchanged
+  `9aa4c1db3` at registered `total-number Map refinement`. The empty ascending
+  tree and split descending tree distinguish wrong size and lost live rows.
+- **GREEN:** The complete local owner passes 114 tests after adding the fixed
+  regression. The Arca snapshot before that additive regression passes both
+  112-test mutation baselines, with zero nondeterministic tests, and core types.
+- **Mutant:** Restoring the original production source against the same new
+  oracle rejects the named Map law. Full BTree run `f8b4a188faf9` reports 244
+  mutants, 220 law rejections, zero production crashes and 24 gaps. This is
+  broader than the repaired point-range branches. Its extra-work directives
+  prompted a deterministic bound of 1 on the same total-number property; the
+  follow-up report is pending and no full-function closure is claimed here.
+- **Limits:** Keys are the declared finite numeric universe, infinities, NaN
+  and canonical zero; initial counts are 0–20, node sizes 4–8, and generated
+  tails contain at most 24 actions. The independent Map filters the caller's
+  declared order; it copies no tree search logic. Object-key identity remains
+  with the existing comparator-equal owner. Open mutation anchors and the
+  separate review's enforcement findings still prevent a readiness verdict.
+
+The production BTree SHA-256 is
+`9fd828e9337fd637396b62c1ac8f575e4c38fe4cb635438d673c3a3d882207ea`.
+The unchanged mangle-cache SHA-256 is
+`ffc23038856a77e766043c94305b747f723cb820d5ed95d2d5e7cbc87e4c3a05`.
+The measured and working production files match.
+
+A quiet three-run bracket compares unchanged `9aa4c1db3`, repaired production,
+and unchanged `9aa4c1db3` again on one Linux host. The 64-case benchmark uses
+20 warmups, 100 writes, three repetitions and the same 1,000/10,000-row scales.
+Both regression gates pass. Write geometric means are 0.98x/1.00x the two
+controls; cold means are 0.95x/0.99x. One cold case is a diagnostic regression
+against the first control only; the second comparison reports none. This is
+measured evidence for those workloads, not a universal no-slowdown guarantee.
+The existing 40-run scaling command also completed in all three bracket runs.
+
+A fresh `pnpm size:compare --packages db --files` against merge base
+`e0825097fabd4752e73d9c78ce5bf6555cf0a604` gives DB **-104 B gzip / -119 B
+Brotli**. Eager app remains **-46 B gzip / +39 B Brotli**. The repair adds
+12 gzip bytes to the previous package measurement while retaining net-negative
+package output in both formats. These numbers replace the earlier package
+measurement for the repaired production. The typical app's Brotli increase
+remains explicit. Tests, drivers and contract documentation do not ship.
+
+Raw RED, GREEN, original-defect, missing-state, mutation, size and bracket
+artifacts are retained in the task evidence ledger. The initial size attempt
+failed during baseline dependency installation; the staged exact-release
+installation and completed second measurement supply the numbers above.
+
+Rubric outcomes: ORC-001/002 reuse the supplied-comparator Map contract and an
+independent flat order/membership model. ORC-003/005 compare point returns,
+full entries, endpoints, reads and size after every operation. ORC-004/007/015
+retain reconstructible bounded histories, both campaign kinds, five bases per
+construction and the 24 negative reach controls. Removing either direction or
+NaN placement loses a declared boundary; out-of-universe keys are rejected by
+the grammar. ORC-006/013 have wrong-size and omitted-entry calibrations plus
+the original-defect rejection, present/absent and repeated-delete neighbors.
+ORC-008 adds no tree state to the Map; ORC-009 maps tags to NaN/infinities and
+zero explicitly. ORC-010 preserves framework errors outside production-error
+observations and needs no asynchronous cleanup. ORC-011 has no identified
+shared semantic fault requiring another formulation. ORC-014 has no external
+provider premise. ORC-016 retains the regression as shared oracle input.
+ORC-012 records these bounded results and leaves the mutation audit open.
+
+
+The full follow-up run `1cb4965cea6d`, with the deterministic bound and fixed
+regression, passes both **114-test** baselines with zero nondeterminism. It
+reports **244 mutants, 231 law rejections, zero crashes and 13 gaps**. Every
+mutant in the two repaired `forRange` functions is law-rejected, including the
+extra internal search and delayed merge work. Remaining gaps concern node
+capacity, native append cost, other split choices and the previously reported
+typed-direction guards. Two split mutants were rejected only in the random
+campaign and still need retained fixed histories. This report supplies no
+blanket closure for the rest of BTree or the PR.
+# Comparison and temporal observation fidelity (2026-12-15)
+
+This tests-only follow-up preserves the existing product models and observation
+cuts. It strengthens the comparison of equal prefixes, symbol direction,
+indexed public prefixes and temporal demand observations. It makes no new
+first-differing-element array-order promise.
+
+- **Law:** the existing shorter-equal-prefix law, resolved comparator direction,
+  index/scan public-prefix agreement, and the temporal laws cited by their
+  existing properties. Oracle rubric ORC-010 requires failure preservation;
+  cleanup and framework errors are instrument diagnostics, not product output.
+- **Reach:** the new integer-prefix property forces empty/nonempty prefixes
+  with nulls first/last: four states, five constructed histories each per
+  campaign. The partial-child property forces both array and materialized
+  pending prefixes: five constructed and twenty generated histories per form
+  in each recorded campaign. All six missing-state controls reject their
+  intended omission through the same drivers. Fixed regressions supply no
+  constructed-reach credit.
+- **Before repair:** two mixed-prefix calibrations and three partial-child
+  calibrations fail as unregistered assertion errors. Controlled missing
+  scheduled rows and a wrong release acquisition count likewise escape the
+  registered law. Cleanup-only faults in static and direct covered demand are
+  misclassified as product violations. Injected framework errors in those two
+  drivers and the symbol driver are swallowed into product strings.
+- **After repair:** the complete comparison, mixed-index and temporal owners
+  pass **1,339/1,339**, and core TypeScript passes. The same two helper faults
+  now fail the intended registered law at `scheduled current rows` and
+  `release reentry acquisition`. The five bound calibrations pass. Paired
+  product/cleanup faults retain the original product law and checkpoint plus
+  secondary cleanup diagnostics; cleanup-only faults remain driver failures.
+  The three injected framework failures retain `OracleDataError` identity.
+- **Mutation evidence:** partial runs `e9d905a29707`, `b000448d7a67` and
+  `32f8d5e929a4`, campaign seed 20261215, reject respectively **8/8**, **4/4**
+  and **7/7** selected mutants; no production crashes or nondeterminism. The
+  comparison run includes authored nonnumeric-symbol and wrong-direction
+  returns. Its array loop-end mutant is also rejected by `shorter equal
+  prefix`, independently of the retained self-comparison work law. Mixed
+  comparisons preserve all four earlier scalar/Date/symbol receiving kills;
+  temporal comparisons preserve the seven covered/static demand work kills.
+- **Fixture control:** one injected observation failure immediately after
+  version zero gives 228 subsequent reset observations. The original fixture
+  has one no-op reset; conditional restoration has zero. Both runs retain the
+  injected law failure. These are failure controls, not passing product runs.
+- **Limits:** targeted mutants do not prove full-function closure. The broad
+  lazy grammar, arbitrary comparator-equal BTree histories, remaining array
+  policy and framework anchors, full merge-base source audit and original
+  historical RED logs remain open. The pending PowerSync timing repair is
+  separate. No production source or mangle cache changes in this follow-up,
+  so the preceding measured byte and speed evidence still applies.
+
+Reproduce the passing owners with dependency-verification flags exported:
+
+```sh
+pnpm --filter @tanstack/db exec vitest run --coverage.enabled=false --maxWorkers=1 tests/comparison-oracle.property.test.ts tests/query/mixed-index-order-oracle.test.ts tests/query/includes-temporal-oracle.test.ts
+pnpm exec tsc --project packages/db/tsconfig.json --noEmit --rootDir .
+```
+
+The tested owner SHA256 values, in the command's order followed by the temporal
+checker module, are `35a4ae2f2e89180f2198967fffbb1ac99bee02075fffc4bcff11ed890fff0387`,
+`8605b71e3a68388f07dc60cb21edc1d93a0f2cebe2b5c518a06525f61153ac16`,
+`1ba7e04e370ee4907e13db208f6a51bf041faa71777ab4ee7aa00614ca17922b`, and
+`c8449f684f394e6f39035f354088c36e4e0571b7fa91858e74dcd93ab4a21e0b`.
+Local raw reports and exact control scripts are retained under
+`/tmp/pr2582-enforcement-final-evidence`,
+`/tmp/pr2582-enforcement-reach-controls`,
+`/tmp/pr2582-oracle-fidelity-controls`,
+`/tmp/pr2582-temporal-assertion-controls` and
+`/tmp/pr2582-fixture-reset-controls2`. Every temporary source fault was restored.

@@ -3,7 +3,7 @@ import { fc } from '@fast-check/vitest'
 import { BTree } from '../src/utils/btree.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { PropRef } from '../src/query/ir.js'
-import { oracleProperty, pass, violation } from './oracle-config.js'
+import { differs, oracleProperty, pass, violation } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -18,18 +18,30 @@ import {
   arbitraryAction,
   expectRange,
   expectRefinement,
-  expectValue,
+  modelTotalNumberHistory,
+  observeTotalNumberHistory,
+  resolveTotalNumberHistory,
   runMapHistory,
+  totalNumberHistory,
+  totalNumberReachState,
 } from './btree-map-oracle.js'
 import type { Verdict } from './oracle-config.js'
-import type { Action, Payload, ReferenceModel } from './btree-map-oracle.js'
+import type {
+  Action,
+  Payload,
+  ReferenceModel,
+  TotalNumberHistory,
+  TotalNumberObservation,
+} from './btree-map-oracle.js'
 
 /**
  * # When does the B+ tree behave like a sorted Map?
  *
  * The B+ tree can split, merge, collapse, and reuse private nodes. None of
- * those shapes are public. For numeric keys, the public contract is a Map with
- * one added rule: traversal and neighbor operations use numeric key order.
+ * those shapes are public. The public contract is a Map whose traversal uses
+ * the caller's consistent comparator. The finite-key properties below use
+ * numeric order; the total-number property declares its order explicitly to
+ * include NaN in ascending and descending histories.
  *
  * After each action, this oracle checks four laws:
  *
@@ -82,6 +94,131 @@ function runSplitComparator([size, rightKey]: [number, number]): void {
 
 const btreeAuthority = `BTree public API numeric Map contract stated above`
 
+// Comparator equality, rather than JavaScript ===, decides point membership.
+// A declared caller order places NaN first, between finite keys, or last and
+// may reverse that order. Filtering the order by an independent Map predicts
+// every point return, complete scan, endpoint and size after every operation.
+// Empty/leaf/multi-leaf absence and present/repeated deletion need separate
+// constructions in all six order cells. The generated action tail survives
+// each construction and explores reuse, overwrites, infinities and signed zero.
+const totalNumberConstructions = ([`asc`, `desc`] as const).flatMap(
+  (direction) =>
+    ([`first`, `middle`, `last`] as const).flatMap((nanPosition) =>
+      ([`empty`, `leaf`, `multi-level`, `present`] as const).map((regime) => {
+        const name = totalNumberReachState({ direction, nanPosition }, regime)
+        return {
+          name,
+          enters: [name],
+          build: (base: TotalNumberHistory): TotalNumberHistory => ({
+            ...base,
+            direction,
+            nanPosition,
+            initialNaN: regime === `present`,
+            finiteCount:
+              regime === `empty`
+                ? 0
+                : regime === `leaf`
+                  ? 1 + (base.finiteCount % base.nodeSize)
+                  : regime === `multi-level`
+                    ? base.nodeSize * 2 + 3
+                    : base.finiteCount,
+          }),
+        }
+      }),
+    ),
+)
+
+oracleProperty({
+  id: `btree-map.total-number-history`,
+  law: {
+    statement: `BTree point returns, complete ordered entries, endpoints and size agree with a Map under the caller's total numeric order, including NaN keys. Deleting an absent key preserves every entry and size.`,
+    authority: `${btreeAuthority}; the supplied total-order comparator and point-operation contracts in src/utils/btree.ts; deterministic speed-shortcut work law, decision 2026-11-12.`,
+    limits: `Integer keys -8..31, NaN, signed zero and infinities; node sizes 4..8, initial finite counts 0..20 and at most 24 generated tail actions. Signed zero shares Map key zero. NaN can be first, middle or last in either direction. Payload identity, arbitrary comparator validation and other key classes remain with the existing owners.`,
+  },
+  owns: [`src/utils/btree.ts`],
+  // Range and deletion shortcuts preserve deterministic work as well as rows.
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: totalNumberHistory,
+    runs: 100,
+    fixedSeeds: [20261215],
+    states: totalNumberConstructions.map(({ name }) => name),
+    constructed: totalNumberConstructions,
+    fixed: [
+      {
+        name: `absent NaN before a six-key descending tree`,
+        history: {
+          nodeSize: 4,
+          direction: `desc`,
+          nanPosition: `first`,
+          finiteCount: 6,
+          initialNaN: false,
+          valueSeed: 0,
+          tail: [],
+        },
+      },
+    ],
+  },
+  resolve: resolveTotalNumberHistory,
+  model: modelTotalNumberHistory,
+  driver: (plan, observe) => {
+    const actual = observeTotalNumberHistory(plan, (state) =>
+      observe(`reach`, state),
+    )
+    observe(`total-number history`, actual)
+  },
+  check: (_plan, trace, expected) =>
+    differs(
+      `total-number history`,
+      `total-number Map refinement`,
+      trace.find(({ checkpoint }) => checkpoint === `total-number history`)
+        ?.value,
+      expected,
+    ) ?? pass,
+  calibrations: [
+    {
+      name: `absent deletion changes size`,
+      history: { constructed: `empty asc NaN first` },
+      law: `total-number Map refinement`,
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `total-number history`) return entry
+          const value = entry.value as TotalNumberObservation
+          return {
+            ...entry,
+            value: {
+              ...value,
+              cuts: value.cuts.map((cut, index) =>
+                index === 1 ? { ...cut, size: cut.size + 1 } : cut,
+              ),
+            },
+          }
+        }),
+    },
+    {
+      name: `a scan omits a retained row`,
+      history: { constructed: `multi-level desc NaN first` },
+      law: `total-number Map refinement`,
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `total-number history`) return entry
+          const value = entry.value as TotalNumberObservation
+          return {
+            ...entry,
+            value: {
+              ...value,
+              cuts: value.cuts.map((cut) =>
+                cut.entries.length
+                  ? { ...cut, entries: cut.entries.slice(1) }
+                  : cut,
+              ),
+            },
+          }
+        }),
+    },
+  ],
+})
+
 oracleProperty({
   id: `btree-map.split-comparator`,
   law: {
@@ -90,6 +227,8 @@ oracleProperty({
     limits: `Node size 4 after 16 and 32 accepted entries, with NaN returned only for the pair such a comparison would use.`,
   },
   owns: [`src/utils/btree.ts`],
+  // A read must retain its shortcuts as well as its exact Map result.
+  work: { ratio: 1 },
   histories: [
     [16, 14],
     [32, 46],
@@ -363,42 +502,25 @@ describe(`BTree Map oracle`, () => {
     ],
   })
 
-  const runDenseCuts = (nodeSize: number) => {
-    const tree = new BTree<number, Payload>((a, b) => a - b, nodeSize)
-    const model: ReferenceModel = new Map()
-    expectRefinement(tree, model, 0)
+  const aboveMaximumNeighbor = `strict neighbor above a multi-leaf maximum`
+  const runDenseCuts = (nodeSize: number, onAboveMaximum: () => void) => {
     // 64 entries exceed every selected leaf capacity. Deleting all then
     // reinserting exercises collapse/reuse without asserting private shape.
     const keys = Array.from({ length: 64 }, (_, key) => key)
-    for (const key of keys) {
-      const value = { v: key }
-      expect(tree.set(key, value)).toBe(true)
-      model.set(key, Object.freeze({ reference: value, v: key }))
-      expectRefinement(tree, model, key)
-    }
-    for (const key of [...keys].reverse()) {
-      expect(tree.delete(key)).toBe(true)
-      model.delete(key)
-      expectValue(tree.get(key), undefined)
-      expectRefinement(tree, model, key)
-    }
-    for (const key of keys) {
-      const value = { v: key + 100 }
-      expect(tree.set(key, value)).toBe(true)
-      model.set(key, Object.freeze({ reference: value, v: key + 100 }))
-      expectRefinement(tree, model, key)
-      const replacement = { v: key + 200 }
-      expect(tree.set(key, replacement)).toBe(false)
-      model.set(key, Object.freeze({ reference: replacement, v: key + 200 }))
-      expectRefinement(tree, model, key)
-    }
-    tree.clear()
-    model.clear()
-    expectRefinement(tree, model, 0)
-    const value = { v: 500 }
-    tree.set(0, value)
-    model.set(0, Object.freeze({ reference: value, v: 500 }))
-    expectRefinement(tree, model, 0)
+    const actions: Array<Action> = [
+      ...keys.map((key): Action => ({ type: `put`, key, v: key })),
+      ...[...keys].reverse().map((key): Action => ({ type: `delete`, key })),
+      ...keys.flatMap((key): Array<Action> => [
+        { type: `put`, key, v: key + 100 },
+        { type: `put`, key, v: key + 200 },
+      ]),
+      { type: `clear`, key: 0 },
+      { type: `put`, key: 0, v: 500 },
+    ]
+    // Reuse every Map comparison and its production-error observation. The
+    // reverse deletions request strict neighbors above the retained maximum
+    // while more than one leaf capacity remains; no private node is inspected.
+    runMapHistory(nodeSize, actions, undefined, onAboveMaximum)
   }
   oracleProperty({
     id: `btree-map.dense-cuts`,
@@ -408,14 +530,19 @@ describe(`BTree Map oracle`, () => {
       limits: `64 dense puts, reverse deletes, reinsertion with overwrite, clear and one put, at node sizes 4 through 8.`,
     },
     owns: [`src/utils/btree.ts`],
-    histories: [4, 5, 6, 7, 8],
+    histories: {
+      enumerated: [4, 5, 6, 7, 8],
+      states: [aboveMaximumNeighbor],
+    },
     label: (nodeSize) =>
       `preserves every cut through dense growth, retirement and reuse with node size ${nodeSize}`,
     resolve: (nodeSize) => ({ nodeSize }),
     model: recordedAssertionJudgment,
     driver: (plan, observe) =>
       recordAssertionJudgment(`BTree Map refinement`, plan, observe, () =>
-        runDenseCuts(plan.nodeSize),
+        runDenseCuts(plan.nodeSize, () =>
+          observe(`reach`, aboveMaximumNeighbor),
+        ),
       ),
     check: forwardAssertionJudgment,
   })

@@ -41,7 +41,7 @@ import { createRequire } from 'node:module'
 import { dirname, extname, join } from 'node:path'
 import { chromium } from '@playwright/test'
 import webpack from 'webpack'
-import { afterAll, beforeAll, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest'
 import { packageDirectory, probeWorkers } from './packaged-consumer'
 import type { ChildProcess } from 'node:child_process'
 import type { AddressInfo } from 'node:net'
@@ -54,7 +54,7 @@ const nextBin = require.resolve(`next/dist/bin/next`)
 
 type StartedApp = {
   url: string
-  close: () => void
+  close: () => Promise<void>
   // The emitted client code, for a production build.
   productionOutput?: string
 }
@@ -89,9 +89,17 @@ const cases: Array<BundlerCase> = [
 ]
 
 let browser: Browser
+let activeApp: StartedApp | undefined
 beforeAll(async () => {
   rmSync(appsDirectory, { recursive: true, force: true })
   browser = await chromium.launch({ headless: true })
+})
+afterEach(async () => {
+  try {
+    await activeApp?.close()
+  } finally {
+    activeApp = undefined
+  }
 })
 afterAll(async () => {
   await browser.close()
@@ -156,7 +164,7 @@ const contentTypes: Record<string, string> = {
 
 async function serveStatic(directory: string): Promise<{
   url: string
-  close: () => void
+  close: () => Promise<void>
 }> {
   const server = createHttpServer((request, response) => {
     const pathname = new URL(request.url ?? `/`, `http://x`).pathname
@@ -174,7 +182,14 @@ async function serveStatic(directory: string): Promise<{
   })
   await new Promise<void>((resolve) => server.listen(0, `127.0.0.1`, resolve))
   const { port } = server.address() as AddressInfo
-  return { url: `http://127.0.0.1:${port}/`, close: () => server.close() }
+  let closing: Promise<void> | undefined
+  return {
+    url: `http://127.0.0.1:${port}/`,
+    close: () =>
+      (closing ??= new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      )),
+  }
 }
 
 async function startWebpackApp(
@@ -207,9 +222,9 @@ async function startWebpackApp(
     `<script src="/main.js"></script>`,
   )
   const app = await serveStatic(outputDirectory)
-  return mode === `production`
-    ? { ...app, productionOutput: outputDirectory }
-    : app
+  activeApp =
+    mode === `production` ? { ...app, productionOutput: outputDirectory } : app
+  return activeApp
 }
 
 function runNext(
@@ -223,8 +238,10 @@ function runNext(
   })
   child.stdout.on(`data`, (chunk: Buffer) => output.push(String(chunk)))
   child.stderr.on(`data`, (chunk: Buffer) => output.push(String(chunk)))
+  // Next.js can still write its cache after the signal. Wait for its pipes
+  // to close before teardown removes the app directory.
   const exited = new Promise<number>((resolve) =>
-    child.on(`exit`, (code) => resolve(code ?? 1)),
+    child.on(`close`, (code) => resolve(code ?? 1)),
   )
   return { child, output, exited }
 }
@@ -304,15 +321,20 @@ export default function Page() {
     await waitForPage(url, started.child)
   } catch (error) {
     started.child.kill()
+    await started.exited
     throw new Error(`${String(error)}\n${started.output.join(``)}`)
   }
-  return {
+  activeApp = {
     url,
-    close: () => started.child.kill(),
+    close: async () => {
+      started.child.kill()
+      await started.exited
+    },
     ...(server === `build and start`
       ? { productionOutput: join(appDirectory, `.next/static`) }
       : {}),
   }
+  return activeApp
 }
 
 function describeCase(bundlerCase: BundlerCase): string {

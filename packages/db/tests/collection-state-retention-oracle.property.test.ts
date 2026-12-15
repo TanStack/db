@@ -14,7 +14,10 @@ import {
   recordAssertionJudgment,
   recordedAssertionJudgment,
   rejectAt,
+  rethrowOracleFailure,
 } from './oracle-assertion-adapter.js'
+import { differs, pass } from './oracle-property.js'
+import { retainOracleCleanupObservation } from './oracle-cleanup.js'
 import {
   historyRow,
   optimisticHistory,
@@ -26,6 +29,7 @@ import type {
 } from './collection-state-retention-fixture.js'
 import type { HistoryRow, OptimisticStep } from './optimistic-history-oracle.js'
 import type { Collection } from '../src/collection/index.js'
+import type { Observation } from './oracle-property.js'
 
 /**
  * Retained collection state is the last accepted source snapshot plus local
@@ -37,7 +41,7 @@ import type { Collection } from '../src/collection/index.js'
  * model owns accepted local snapshots, rollback, and settlement. Neither model
  * borrows CollectionState's merge bookkeeping.
  *
- * The oracle compares retained source data, public rows, indexes, events, and
+ * The oracle compares retained source data, public rows and membership, indexes, events, and
  * sync-run ownership after every cut. This makes stale-sync-run writes and rows
  * that vanish or reappear only after unrelated work observable. After a plain
  * restart, and while a reentrant restart's new transaction is still open, the
@@ -237,6 +241,18 @@ function expectRetainedState(
   oracleAssertion('expectRetainedState', () =>
     expect(retainedRows).toEqual(expectedRows),
   )
+  oracleAssertion('retained public size', () =>
+    expect(collection.size).toBe(model.size),
+  )
+  // Membership must agree even for absent keys. Observe it before another
+  // operation can turn a wrong has() result into a production exception.
+  for (const key of new Set([0, 1, 2, 3, 9, ...model.keys()])) {
+    oracleAssertion('retained public membership', () =>
+      expect(collection.has(key), `membership of key ${key}`).toBe(
+        model.has(key),
+      ),
+    )
+  }
   oracleAssertion('expectRetainedState', () =>
     expect(
       [...collection._state.rowOrigins.keys()]
@@ -499,6 +515,286 @@ oracleProperty({
       () => runRetentionHistory(plan.history.actions),
     ),
   check: forwardAssertionJudgment,
+})
+
+/**
+ * An adapter diffs against accepted source rows, including writes that a
+ * persisting mutation keeps out of public reads. D11/D15's retired-demand
+ * validation law requires that baseline to omit an accepted deletion already.
+ * The projection combines applied synced rows and committed source writes;
+ * it never includes optimistic intent. This is a keyed baseline, not an order.
+ *
+ * The model folds authored full-row writes into an ordinary Map. An unrelated
+ * optimistic insertion holds publication while the driver reads the adapter
+ * boundary after each commit. The first deletion's pending receipt and still
+ * visible row establish that this really is the pre-publication cut. Open
+ * transactions, truncate, metadata and provider delivery are separate owners.
+ */
+type AcceptedSourceObservation = {
+  entries: Array<[number, RetainedRow | null | undefined]>
+  queuedDeletion?: { pendingReceipt: boolean; retainedRow: boolean }
+}
+const acceptedDeletionState = `accepted source deletion before publication`
+oracleProperty({
+  id: `collection-state.accepted-source-baseline`,
+  law: {
+    statement: `The adapter's accepted-source baseline folds committed source writes in order, omits their deleted keys before publication, and excludes optimistic rows.`,
+    authority: `Collection sync acceptance and publication contracts; sync metadata session D11/D15 accepted-row validation, recorded in oracle-coverage.md under retired on-demand validation.`,
+    limits: `Four initial source keys, one unrelated persisting insertion, and committed full-row upserts/deletes. No open-transaction reads, truncate, metadata or external provider claim.`,
+  },
+  owns: [`src/collection/state.ts`, `src/collection/sync.ts`],
+  histories: {
+    arbitrary: fc.record({
+      values: fc.array(fc.integer({ min: -10, max: 10 }), {
+        minLength: 4,
+        maxLength: 4,
+      }),
+      target: fc.integer({ min: 0, max: 3 }),
+      steps: fc.array(
+        fc.record({
+          remove: fc.boolean(),
+          key: fc.integer({ min: 0, max: 3 }),
+          value: fc.integer({ min: -10, max: 10 }),
+        }),
+        { maxLength: 12 },
+      ),
+    }),
+    runs: 25,
+    fixedSeeds: [20261215],
+    states: [acceptedDeletionState],
+    constructed: [
+      {
+        name: `a source deletion stays ahead of its publication`,
+        enters: [acceptedDeletionState],
+        build: (history) => ({ ...history }),
+      },
+    ],
+  },
+  resolve: ({ values, target, steps }) => ({
+    initial: values.map((value, id) => ({ id, value })),
+    steps: [{ remove: true, key: target, value: 0 }, ...steps],
+  }),
+  model: ({ initial, steps }) => {
+    const source = new Map(initial.map((row) => [row.id, { ...row }]))
+    const cuts: Array<{
+      checkpoint: string
+      value: AcceptedSourceObservation
+    }> = []
+    const capture = (
+      checkpoint: string,
+      queuedDeletion?: AcceptedSourceObservation['queuedDeletion'],
+    ) =>
+      cuts.push({
+        checkpoint,
+        value: {
+          entries: [...source]
+            .map(([key, row]): [number, RetainedRow] => [key, { ...row }])
+            .sort(([left], [right]) => left - right),
+          ...(queuedDeletion ? { queuedDeletion } : {}),
+        },
+      })
+    capture(`initial`)
+    capture(`optimistic insertion`)
+    for (const [index, step] of steps.entries()) {
+      if (step.remove) source.delete(step.key)
+      else source.set(step.key, { id: step.key, value: step.value })
+      capture(
+        `source commit ${index}`,
+        index === 0 ? { pendingReceipt: true, retainedRow: true } : undefined,
+      )
+    }
+    capture(`settled`)
+    return cuts
+  },
+  driver: async ({ initial, steps }, observe) => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let sync!: SyncActions
+    const collection = createCollection<RetainedRow, number>({
+      id: `accepted-source-baseline`,
+      getKey: (row) => row.id,
+      startSync: true,
+      onInsert: async () => {
+        await held
+      },
+      sync: {
+        rowUpdateMode: `full`,
+        sync: (actions) => {
+          sync = actions
+          actions.begin()
+          for (const row of initial)
+            actions.write({ type: `insert`, value: { ...row } })
+          actions.commit()
+          actions.markReady()
+        },
+      },
+    })
+    const serverRows = new Map(initial.map((row) => [row.id, { ...row }]))
+    const captured: Array<Observation> = []
+    let transaction: ReturnType<typeof collection.insert> | undefined
+    const capture = (
+      checkpoint: string,
+      queuedDeletion?: AcceptedSourceObservation['queuedDeletion'],
+    ) =>
+      captured.push({
+        checkpoint,
+        value: {
+          // Preserve a wrong null/undefined yield as data for the comparison.
+          entries: [...collection._state.acceptedSyncedEntries()]
+            .map(
+              ([key, row]: [number, RetainedRow | null | undefined]): [
+                number,
+                RetainedRow | null | undefined,
+              ] => [key, row == null ? row : snapshotRetainedRow(row)],
+            )
+            .sort(([left], [right]) => left - right),
+          ...(queuedDeletion ? { queuedDeletion } : {}),
+        },
+      })
+    const result = await retainOracleCleanupObservation<{
+      trace: Array<Observation>
+      cleanupErrors?: ReadonlyArray<string>
+    }>(async () => {
+      try {
+        capture(`initial`)
+        transaction = collection.insert({ id: 9, value: 99 })
+        capture(`optimistic insertion`)
+        for (const [index, step] of steps.entries()) {
+          sync.begin()
+          if (step.remove) {
+            sync.write({
+              type: `delete`,
+              value: serverRows.get(step.key) ?? { id: step.key, value: 0 },
+            })
+            serverRows.delete(step.key)
+          } else {
+            const value = { id: step.key, value: step.value }
+            sync.write({
+              type: serverRows.has(step.key) ? `update` : `insert`,
+              value,
+            })
+            serverRows.set(step.key, value)
+          }
+          const receipt = sync.commit()
+          capture(
+            `source commit ${index}`,
+            index === 0
+              ? {
+                  pendingReceipt: receipt !== true,
+                  retainedRow: collection.has(step.key),
+                }
+              : undefined,
+          )
+        }
+        release()
+        await transaction.when(`settled`)
+        capture(`settled`)
+      } catch (error) {
+        rethrowOracleFailure(error)
+        captured.push({ checkpoint: `production error`, value: { error } })
+      }
+      return { trace: captured }
+    }, [
+      () => release(),
+      () => transaction?.when(`settled`),
+      () => collection.cleanup(),
+    ])
+    // Values were copied at each named cut. Transport them after teardown so
+    // a cleanup diagnostic cannot hide the first product mismatch.
+    for (const cut of result.trace) observe(cut.checkpoint, cut.value)
+    if (result.cleanupErrors?.length)
+      observe(`cleanup diagnostics`, result.cleanupErrors)
+  },
+  check: (_plan, trace, expected) => {
+    const cleanup = trace.find(
+      ({ checkpoint }) => checkpoint === `cleanup diagnostics`,
+    )
+    const cuts = trace.filter(
+      ({ checkpoint }) => checkpoint !== `cleanup diagnostics`,
+    )
+    for (
+      let index = 0;
+      index < Math.max(cuts.length, expected.length);
+      index++
+    ) {
+      const mismatch = differs(
+        expected[index]?.checkpoint ?? cuts[index]!.checkpoint,
+        `accepted source baseline`,
+        cuts[index],
+        expected[index],
+      )
+      if (mismatch?.kind === `violation`)
+        return cleanup
+          ? {
+              ...mismatch,
+              difference: `${mismatch.difference}\nSecondary cleanup diagnostics: ${JSON.stringify(cleanup.value)}`,
+            }
+          : mismatch
+    }
+    if (cleanup)
+      throw new Error(`Oracle cleanup failed`, { cause: cleanup.value })
+    return pass
+  },
+  reached: (_plan, trace) =>
+    trace.some(({ checkpoint, value }) => {
+      if (checkpoint !== `source commit 0`) return false
+      const cut = value as AcceptedSourceObservation
+      return (
+        cut.queuedDeletion?.pendingReceipt && cut.queuedDeletion.retainedRow
+      )
+    })
+      ? [acceptedDeletionState]
+      : [],
+  calibrations: [
+    {
+      name: `rejects a null yield before secondary cleanup diagnostics`,
+      law: `accepted source baseline`,
+      history: {
+        constructed: `a source deletion stays ahead of its publication`,
+      },
+      corrupt: (trace) => [
+        ...trace.map((cut) =>
+          cut.checkpoint === `source commit 0`
+            ? {
+                ...cut,
+                value: {
+                  ...(cut.value as AcceptedSourceObservation),
+                  entries: [
+                    ...(cut.value as AcceptedSourceObservation).entries,
+                    [9, null],
+                  ],
+                },
+              }
+            : cut,
+        ),
+        {
+          checkpoint: `cleanup diagnostics`,
+          value: [`injected cleanup failure`],
+        },
+      ],
+    },
+    {
+      name: `rejects a deletion without the controlled publication hold`,
+      law: `accepted source baseline`,
+      history: {
+        constructed: `a source deletion stays ahead of its publication`,
+      },
+      corrupt: (trace) =>
+        trace.map((cut) =>
+          cut.checkpoint === `source commit 0`
+            ? {
+                ...cut,
+                value: {
+                  ...(cut.value as AcceptedSourceObservation),
+                  queuedDeletion: { pendingReceipt: false, retainedRow: true },
+                },
+              }
+            : cut,
+        ),
+    },
+  ],
 })
 
 const reentrantRestartCases = ([`insert`, `update`] as const).flatMap(
