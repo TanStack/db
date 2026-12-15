@@ -207,7 +207,7 @@ describe(`symbol index comparison`, () => {
   oracleProperty({
     id: `comparison.symbol-index-order`,
     law: {
-      statement: `An index comparator returns zero exactly for the same symbol, and orders distinct symbols with stable opposite numeric signs under one resolved direction.`,
+      statement: `An index comparator returns zero exactly for the same symbol, orders distinct symbols with stable opposite numeric signs, and reverses that sign when direction reverses.`,
       authority: `packages/db/src/query/live/ARCHITECTURE.md Identity: tree indexes give symbols a stable runtime-local order, and comparator equality holds only for the same symbol; existing comparison sign laws.`,
       limits: `Two local symbols sharing a generated description, ascending/descending index mode, and a warm runtime reference namespace. No prescribed strict orientation, registered-symbol lifetime, object/mixed-kind order, array order, WHERE ranges, or Collection delivery.`,
     },
@@ -249,12 +249,17 @@ describe(`symbol index comparison`, () => {
       equal: same,
       opposite: true,
       repeated: true,
+      directionOpposite: true,
       error: null,
     }),
     driver: ({ description, same, direction }, observe) => {
       const left = Symbol(description)
       const right = same ? left : Symbol(description)
       const compare = makeComparator({ ...lexicalOpts, direction }, `index`)
+      const reverse = makeComparator(
+        { ...lexicalOpts, direction: direction === `asc` ? `desc` : `asc` },
+        `index`,
+      )
       const observed: SymbolObservation = { results: [], error: null }
       try {
         observed.results = [
@@ -263,8 +268,10 @@ describe(`symbol index comparison`, () => {
           compare(left, right),
           compare(right, left),
           compare(left, right),
+          reverse(left, right),
         ]
       } catch (failure) {
+        rethrowOracleFailure(failure)
         observed.error =
           failure instanceof Error ? failure.message : String(failure)
       }
@@ -303,11 +310,12 @@ describe(`symbol index comparison`, () => {
           `symbol comparisons`,
           `symbol index order`,
           {
-            valid: signs.length === 5 && signs.every((value) => value !== null),
+            valid: signs.length === 6 && signs.every((value) => value !== null),
             self: signs.slice(0, 2),
             equal: signs[2] === 0,
             opposite: signs[2] === -(signs[3] ?? Number.NaN),
             repeated: signs[2] === signs[4],
+            directionOpposite: signs[2] === -(signs[5] ?? Number.NaN),
             error: observed?.error,
           },
           expected,
@@ -324,7 +332,10 @@ describe(`symbol index comparison`, () => {
             entry.checkpoint === `symbol comparisons`
               ? {
                   ...entry,
-                  value: { results: [undefined, 0, 0, 0, 0], error: null },
+                  value: {
+                    results: [{ invalidType: `symbol` }, 0, 0, 0, 0, 0],
+                    error: null,
+                  },
                 }
               : entry,
           ),
@@ -336,12 +347,134 @@ describe(`symbol index comparison`, () => {
         corrupt: (trace) =>
           trace.map((entry) =>
             entry.checkpoint === `symbol comparisons`
-              ? { ...entry, value: { results: [0, 0, 0, 0, 0], error: null } }
+              ? {
+                  ...entry,
+                  value: { results: [0, 0, 0, 0, 0, 0], error: null },
+                }
               : entry,
           ),
       },
+      {
+        name: `reversing direction keeps the same strict sign`,
+        history: { constructed: `distinct symbols with equal descriptions` },
+        law: `symbol index order`,
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `symbol comparisons`) return entry
+            const value = entry.value as SymbolObservation
+            return {
+              ...entry,
+              value: {
+                ...value,
+                results: [...value.results.slice(0, 5), value.results[2]],
+              },
+            }
+          }),
+      },
     ],
   })
+})
+
+// The existing shorter-equal-prefix law does not choose which differing
+// element wins. Null placement is an independent option axis: an absent
+// element past the prefix is not an authored undefined value to compare.
+oracleProperty({
+  id: `comparison.array-prefix-order`,
+  law: {
+    statement: `An ascending integer-array comparison puts a shorter equal prefix before its extension, with either null placement option.`,
+    authority: `The existing shorter-prefix array contract in this owner's array comparison section and the independent null-placement axis of CompareOptions.`,
+    limits: `Dense integer prefixes of length 0..4 followed by one integer, ascending direction and default string mode. No first-differing-element policy, recursive array order, nullish array elements or query/index receiving claim.`,
+  },
+  owns: [`src/utils/comparison.ts#ascComparator`],
+  histories: {
+    arbitrary: fc.record({
+      prefix: fc.array(fc.integer(), { maxLength: 4 }),
+      last: fc.integer(),
+      nulls: fc.constantFrom(`first` as const, `last` as const),
+    }),
+    runs: 100,
+    fixedSeeds: [20261215],
+    states: [
+      `first empty prefix`,
+      `first nonempty prefix`,
+      `last empty prefix`,
+      `last nonempty prefix`,
+    ],
+    constructed: ([`first`, `last`] as const).flatMap((nulls) =>
+      [true, false].map((empty) => ({
+        name: `${nulls} ${empty ? `empty` : `nonempty`} prefix`,
+        enters: [`${nulls} ${empty ? `empty` : `nonempty`} prefix`],
+        build: (base: {
+          prefix: Array<number>
+          last: number
+          nulls: `first` | `last`
+        }) => ({
+          ...base,
+          nulls,
+          prefix: empty
+            ? []
+            : base.prefix.length
+              ? [...base.prefix]
+              : [base.last],
+        }),
+      })),
+    ),
+    fixed: [
+      {
+        name: `nonempty equal prefix with nulls last`,
+        history: { prefix: [1], last: 2, nulls: `last` },
+      },
+    ],
+  },
+  model: () => ({ signs: [-1, 1], error: null }),
+  driver: ({ prefix, last, nulls }, observe) => {
+    const extension = [...prefix, last]
+    const options = { ...defaultOpts, nulls }
+    let results: Array<unknown> = []
+    let error: string | null = null
+    try {
+      results = [
+        ascComparator(prefix, extension, options),
+        ascComparator(extension, prefix, options),
+      ]
+    } catch (failure) {
+      rethrowOracleFailure(failure)
+      error = failure instanceof Error ? failure.message : String(failure)
+    }
+    observe(`prefix return`, {
+      signs: results.map((value) =>
+        typeof value === `number` && !Number.isNaN(value)
+          ? sign(value)
+          : { invalidType: typeof value },
+      ),
+      error,
+    })
+    if (extension.length === prefix.length + 1)
+      observe(
+        `reach`,
+        `${nulls} ${prefix.length === 0 ? `empty` : `nonempty`} prefix`,
+      )
+  },
+  check: (_plan, trace, expected) =>
+    differs(
+      `prefix return`,
+      `shorter equal prefix`,
+      trace.find((entry) => entry.checkpoint === `prefix return`)?.value,
+      expected,
+    ) ?? pass,
+  calibrations: [
+    {
+      name: `an out-of-range read reverses prefix order`,
+      history: { constructed: `last nonempty prefix` },
+      law: `shorter equal prefix`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `prefix return`
+            ? { ...entry, value: { signs: [1, -1], error: null } }
+            : entry,
+        ),
+    },
+  ],
 })
 
 // Reflexivity does not choose an order between different arrays. Every array

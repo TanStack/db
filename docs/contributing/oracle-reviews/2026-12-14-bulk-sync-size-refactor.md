@@ -729,3 +729,71 @@ capacity, native append cost, other split choices and the previously reported
 typed-direction guards. Two split mutants were rejected only in the random
 campaign and still need retained fixed histories. This report supplies no
 blanket closure for the rest of BTree or the PR.
+# Comparison and temporal observation fidelity (2026-12-15)
+
+This tests-only follow-up preserves the existing product models and observation
+cuts. It strengthens the comparison of equal prefixes, symbol direction,
+indexed public prefixes and temporal demand observations. It makes no new
+first-differing-element array-order promise.
+
+- **Law:** the existing shorter-equal-prefix law, resolved comparator direction,
+  index/scan public-prefix agreement, and the temporal laws cited by their
+  existing properties. Oracle rubric ORC-010 requires failure preservation;
+  cleanup and framework errors are instrument diagnostics, not product output.
+- **Reach:** the new integer-prefix property forces empty/nonempty prefixes
+  with nulls first/last: four states, five constructed histories each per
+  campaign. The partial-child property forces both array and materialized
+  pending prefixes: five constructed and twenty generated histories per form
+  in each recorded campaign. All six missing-state controls reject their
+  intended omission through the same drivers. Fixed regressions supply no
+  constructed-reach credit.
+- **Before repair:** two mixed-prefix calibrations and three partial-child
+  calibrations fail as unregistered assertion errors. Controlled missing
+  scheduled rows and a wrong release acquisition count likewise escape the
+  registered law. Cleanup-only faults in static and direct covered demand are
+  misclassified as product violations. Injected framework errors in those two
+  drivers and the symbol driver are swallowed into product strings.
+- **After repair:** the complete comparison, mixed-index and temporal owners
+  pass **1,339/1,339**, and core TypeScript passes. The same two helper faults
+  now fail the intended registered law at `scheduled current rows` and
+  `release reentry acquisition`. The five bound calibrations pass. Paired
+  product/cleanup faults retain the original product law and checkpoint plus
+  secondary cleanup diagnostics; cleanup-only faults remain driver failures.
+  The three injected framework failures retain `OracleDataError` identity.
+- **Mutation evidence:** partial runs `e9d905a29707`, `b000448d7a67` and
+  `32f8d5e929a4`, campaign seed 20261215, reject respectively **8/8**, **4/4**
+  and **7/7** selected mutants; no production crashes or nondeterminism. The
+  comparison run includes authored nonnumeric-symbol and wrong-direction
+  returns. Its array loop-end mutant is also rejected by `shorter equal
+  prefix`, independently of the retained self-comparison work law. Mixed
+  comparisons preserve all four earlier scalar/Date/symbol receiving kills;
+  temporal comparisons preserve the seven covered/static demand work kills.
+- **Fixture control:** one injected observation failure immediately after
+  version zero gives 228 subsequent reset observations. The original fixture
+  has one no-op reset; conditional restoration has zero. Both runs retain the
+  injected law failure. These are failure controls, not passing product runs.
+- **Limits:** targeted mutants do not prove full-function closure. The broad
+  lazy grammar, arbitrary comparator-equal BTree histories, remaining array
+  policy and framework anchors, full merge-base source audit and original
+  historical RED logs remain open. The pending PowerSync timing repair is
+  separate. No production source or mangle cache changes in this follow-up,
+  so the preceding measured byte and speed evidence still applies.
+
+Reproduce the passing owners with dependency-verification flags exported:
+
+```sh
+pnpm --filter @tanstack/db exec vitest run --coverage.enabled=false --maxWorkers=1 tests/comparison-oracle.property.test.ts tests/query/mixed-index-order-oracle.test.ts tests/query/includes-temporal-oracle.test.ts
+pnpm exec tsc --project packages/db/tsconfig.json --noEmit --rootDir .
+```
+
+The tested owner SHA256 values, in the command's order followed by the temporal
+checker module, are `35a4ae2f2e89180f2198967fffbb1ac99bee02075fffc4bcff11ed890fff0387`,
+`8605b71e3a68388f07dc60cb21edc1d93a0f2cebe2b5c518a06525f61153ac16`,
+`1ba7e04e370ee4907e13db208f6a51bf041faa71777ab4ee7aa00614ca17922b`, and
+`c8449f684f394e6f39035f354088c36e4e0571b7fa91858e74dcd93ab4a21e0b`.
+Local raw reports and exact control scripts are retained under
+`/tmp/pr2582-enforcement-final-evidence`,
+`/tmp/pr2582-enforcement-reach-controls`,
+`/tmp/pr2582-oracle-fidelity-controls`,
+`/tmp/pr2582-temporal-assertion-controls` and
+`/tmp/pr2582-fixture-reset-controls2`. Every temporary source fault was restored.

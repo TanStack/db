@@ -35,6 +35,7 @@ import { mockSyncCollectionOptions, withOracleCleanup } from '../utils.js'
 import { oracleProperty } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
   rejectAt,
@@ -239,6 +240,7 @@ async function expectIndexedPublicOrder(
   IndexType: typeof BasicIndex | typeof BTreeIndex,
   direction: `asc` | `desc`,
   onMixedPrefixCompared: (domain: MixedDomain) => void,
+  recordDirectPrefix: (ids: Array<string>) => Array<string> = (ids) => ids,
 ): Promise<void> {
   const scanOptions = mockSyncCollectionOptions<Row>({
     id: `mixed-order-scan-${scenario.name}-${IndexType.name}`,
@@ -275,34 +277,53 @@ async function expectIndexedPublicOrder(
     const check = (checkpoint: string, expectIndexRead: boolean) => {
       const expected = orderedSnapshot(scan, direction)
       const indexes = [...indexed.indexes.values()]
-      expect(indexes, `${checkpoint}: index exists`).toHaveLength(1)
+      oracleAssertion(`${checkpoint}: index exists`, () =>
+        expect(indexes, `${checkpoint}: index exists`).toHaveLength(1),
+      )
       const index = indexes[0] as BaseIndex<string>
-      expect(index, `${checkpoint}: index type`).toBeInstanceOf(IndexType)
-      expect(index.matchesDirection(`asc`)).toBe(true)
+      oracleAssertion(`${checkpoint}: index type`, () =>
+        expect(index, `${checkpoint}: index type`).toBeInstanceOf(IndexType),
+      )
+      oracleAssertion(`${checkpoint}: index direction`, () =>
+        expect(index.matchesDirection(`asc`)).toBe(true),
+      )
       const take = vi.spyOn(
         index,
         direction === `asc` ? `takeFromStart` : `takeReversedFromEnd`,
       )
       try {
-        expect(
+        const directPrefix = recordDirectPrefix(
           orderedSnapshot(indexed, direction),
-          `${checkpoint}: direct prefix`,
-        ).toEqual(expected)
+        )
+        oracleAssertion(`${checkpoint}: direct prefix`, () =>
+          expect(directPrefix, `${checkpoint}: direct prefix`).toEqual(
+            expected,
+          ),
+        )
         if (expectIndexRead)
-          expect(take, `${checkpoint}: indexed route`).toHaveBeenCalled()
+          oracleAssertion(`${checkpoint}: indexed route`, () =>
+            expect(take, `${checkpoint}: indexed route`).toHaveBeenCalled(),
+          )
         else
-          expect(take, `${checkpoint}: full-scan route`).not.toHaveBeenCalled()
+          oracleAssertion(`${checkpoint}: full-scan route`, () =>
+            expect(
+              take,
+              `${checkpoint}: full-scan route`,
+            ).not.toHaveBeenCalled(),
+          )
       } finally {
         take.mockRestore()
       }
-      expect(
-        [...scanLive!.values()].map((row) => row.id),
-        `${checkpoint}: scan live prefix`,
-      ).toEqual(expected)
-      expect(
-        [...indexedLive!.values()].map((row) => row.id),
-        `${checkpoint}: indexed live prefix`,
-      ).toEqual(expected)
+      const scanPrefix = [...scanLive!.values()].map((row) => row.id)
+      oracleAssertion(`${checkpoint}: scan live prefix`, () =>
+        expect(scanPrefix, `${checkpoint}: scan live prefix`).toEqual(expected),
+      )
+      const indexedPrefix = [...indexedLive!.values()].map((row) => row.id)
+      oracleAssertion(`${checkpoint}: indexed live prefix`, () =>
+        expect(indexedPrefix, `${checkpoint}: indexed live prefix`).toEqual(
+          expected,
+        ),
+      )
     }
     // Compile both live queries while the initial source domain is mixed.
     scanLive = createLiveQueryCollection((q) =>
@@ -425,6 +446,38 @@ oracleProperty({
       ),
     ),
   check: forwardAssertionJudgment,
+  calibrations: [
+    {
+      name: `the direct prefix reverses the right rows`,
+      history: { enumerated: 0 },
+      law: `mixed index public order`,
+      driver: (plan, observe) =>
+        recordAssertionJudgment(`mixed index public order`, plan, observe, () =>
+          expectIndexedPublicOrder(
+            scenarios.get(plan.cell.scenario)!,
+            indexTypes[plan.cell.index],
+            plan.cell.direction,
+            () => {},
+            (ids) => [...ids].reverse(),
+          ),
+        ),
+    },
+    {
+      name: `the direct prefix omits a row`,
+      history: { enumerated: 0 },
+      law: `mixed index public order`,
+      driver: (plan, observe) =>
+        recordAssertionJudgment(`mixed index public order`, plan, observe, () =>
+          expectIndexedPublicOrder(
+            scenarios.get(plan.cell.scenario)!,
+            indexTypes[plan.cell.index],
+            plan.cell.direction,
+            () => {},
+            (ids) => ids.slice(1),
+          ),
+        ),
+    },
+  ],
 })
 
 /**

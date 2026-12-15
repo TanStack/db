@@ -12941,3 +12941,28 @@ campaign; all have missing-state controls. Bounds and remaining mutation work
 are recorded in the [size-refactor evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#nan-point-deletion-and-final-source-measurements-2026-12-15).
 This owner does not establish arbitrary comparator validation, balance/space
 properties, all numeric universes or complete mutation closure.
+
+## Comparison and temporal observation fidelity (2026-12-15)
+
+The existing comparison owner also checks shorter equal integer-array prefixes
+with both null-placement options. Empty/nonempty prefixes form four declared
+states, each requiring five constructed histories per campaign. It defines no
+order between arrays with a differing element. The symbol property additionally
+checks direction reversal without choosing a strict orientation.
+
+The mixed-index owner marks its semantic comparisons explicitly and calibrates
+reversed prefixes and missing rows. The temporal owner does the same for
+scheduled acquisitions, release reentry and partial child prefixes. Its partial
+prefix grammar declares both inline forms while the acquisition remains pending;
+three bound calibrations lose a prefix, corrupt a child or omit its sibling.
+
+Static, direct covered and compiled covered demand observations keep cleanup
+diagnostics separate from product results. A product mismatch retains its law
+and checkpoint when cleanup also fails. Framework errors retain their identity.
+An incomplete compiled history restores a distinct source version before the
+next history reuses its prepared fixture. The
+[evidence record](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md#comparison-and-temporal-observation-fidelity-2026-12-15)
+records assertion-transport controls, cleanup/framework fault controls, all six
+missing-state controls and the bounded mutation results. Broader lazy histories,
+arbitrary BTree histories, comparative array authority and the full source audit
+remain separate open work.

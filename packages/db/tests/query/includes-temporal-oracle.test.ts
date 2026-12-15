@@ -21,6 +21,7 @@ import {
 } from '../oracle-cleanup.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
   rethrowOracleFailure,
@@ -50,6 +51,7 @@ import type { Effect } from '../../src/query/effect.js'
 import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
 import type { TraceDriver, TraceProjection } from '../trace-runner.js'
 import type { Scheduler } from 'fast-check'
+import type { Observation, Verdict } from '../oracle-property.js'
 import type {
   CapturedFailure,
   Comment,
@@ -314,14 +316,20 @@ async function expectScheduledAcquisitionsRespectCurrentDemand(
   let primaryFailure: CapturedFailure | undefined
   try {
     await flushPromises()
-    expect(requests).toHaveLength(1)
+    oracleAssertion(`initial scheduled acquisition`, () =>
+      expect(requests).toHaveLength(1),
+    )
 
     remove()
     await preload
     add()
     await flushPromises()
-    expect(requests).toHaveLength(2)
-    expect(requests[0]!.signal?.aborted).toBe(true)
+    oracleAssertion(`reactivated scheduled acquisition`, () =>
+      expect(requests).toHaveLength(2),
+    )
+    oracleAssertion(`retired scheduled acquisition aborted`, () =>
+      expect(requests[0]!.signal?.aborted).toBe(true),
+    )
 
     await scheduler.waitAll(async (task) => {
       await task()
@@ -346,13 +354,19 @@ async function expectScheduledAcquisitionsRespectCurrentDemand(
     await Promise.all(requests.map(({ outcome }) => outcome))
     await flushPromises()
 
-    expect(observations).toHaveLength(2)
+    oracleAssertion(`both scheduled completions observed`, () =>
+      expect(observations).toHaveLength(2),
+    )
     for (const [index, observation] of observations.entries()) {
       expectScheduledDemandObservation(observation, index)
     }
-    expect(live.isReady()).toBe(true)
-    expect(live.get(1)?.comments.map(({ id, body }) => ({ id, body }))).toEqual(
-      [{ id: 200, body: `current` }],
+    oracleAssertion(`scheduled final readiness`, () =>
+      expect(live.isReady()).toBe(true),
+    )
+    oracleAssertion(`scheduled final child rows`, () =>
+      expect(
+        live.get(1)?.comments.map(({ id, body }) => ({ id, body })),
+      ).toEqual([{ id: 200, body: `current` }]),
     )
   } catch (error) {
     primaryFailure = { error }
@@ -413,16 +427,25 @@ async function expectDemandReactivationRetriesAfterReleaseFailure(
 
   let primaryFailure: CapturedFailure | undefined
   try {
-    expect(
-      controller.setDemand(subscription, plan, new Set(keys)),
-    ).toMatchObject({ changed: true, empty: false })
-    expect(loadCount).toBe(1)
+    const acquired = controller.setDemand(subscription, plan, new Set(keys))
+    oracleAssertion(`initial release demand acquisition`, () =>
+      expect(acquired).toMatchObject({ changed: true, empty: false }),
+    )
+    oracleAssertion(`one initial release demand acquisition`, () =>
+      expect(loadCount).toBe(1),
+    )
 
     const retired = controller.setDemand(subscription, plan, new Set())
-    expect(retired).toMatchObject({ changed: true, empty: true })
-    expect(unloadCount).toBe(1)
+    oracleAssertion(`demand retirement`, () =>
+      expect(retired).toMatchObject({ changed: true, empty: true }),
+    )
+    oracleAssertion(`one failed adapter unload`, () =>
+      expect(unloadCount).toBe(1),
+    )
     await flushPromises()
-    expect(uncaught.errors).toEqual([releaseError])
+    oracleAssertion(`release failure reported uncaught`, () =>
+      expect(uncaught.errors).toEqual([releaseError]),
+    )
 
     const reactivated = controller.setDemand(subscription, plan, new Set(keys))
     expectReleaseReentryObservation(
@@ -1468,6 +1491,35 @@ const readinessFixedHistories = [
   },
 ]
 
+// Teardown belongs beside the public cut, not inside its product value. Keep
+// the product mismatch primary when both fail, with distinct cleanup details.
+function checkTemporalObservation(
+  trace: ReadonlyArray<Observation>,
+  checkpoint: string,
+  law: string,
+  expected: unknown,
+): Verdict {
+  const cleanup = trace.find(
+    (entry) => entry.checkpoint === `cleanup diagnostics`,
+  )
+  const mismatch = differs(
+    checkpoint,
+    law,
+    trace.find((entry) => entry.checkpoint === checkpoint)?.value,
+    expected,
+  )
+  if (mismatch?.kind === `violation`)
+    return cleanup
+      ? {
+          ...mismatch,
+          difference: `${mismatch.difference}\nSecondary cleanup diagnostics: ${JSON.stringify(cleanup.value)}`,
+        }
+      : mismatch
+  if (cleanup)
+    throw new Error(`Oracle cleanup failed`, { cause: cleanup.value })
+  return pass
+}
+
 describe(`includes temporal oracle`, () => {
   // A literal parent filter names the child's demand even before the parent
   // arrives. The architecture's static-demand rule starts that acquisition
@@ -1620,6 +1672,7 @@ describe(`includes temporal oracle`, () => {
           if (consumer === `collection`) {
             live = startLive()
             preload = live.preload().catch((failure: unknown) => {
+              rethrowOracleFailure(failure)
               error =
                 failure instanceof Error ? failure.message : String(failure)
             })
@@ -1627,6 +1680,7 @@ describe(`includes temporal oracle`, () => {
           await Promise.resolve()
           await Promise.resolve()
         } catch (failure) {
+          rethrowOracleFailure(failure)
           error = failure instanceof Error ? failure.message : String(failure)
         }
         const parentSize = parents.size
@@ -1652,16 +1706,17 @@ describe(`includes temporal oracle`, () => {
         () => parents.cleanup(),
         () => children.cleanup(),
       ])
-      observe(`before parent delivery`, result)
+      const { cleanupErrors, ...observation } = result
+      observe(`before parent delivery`, observation)
+      if (cleanupErrors?.length) observe(`cleanup diagnostics`, cleanupErrors)
     },
     check: (_plan, trace, expected) =>
-      differs(
+      checkTemporalObservation(
+        trace,
         `before parent delivery`,
         `static child demand`,
-        trace.find(({ checkpoint }) => checkpoint === `before parent delivery`)
-          ?.value,
         expected,
-      ) ?? pass,
+      ),
     calibrations: [
       {
         name: `a static child acquisition is omitted`,
@@ -1809,30 +1864,33 @@ describe(`includes temporal oracle`, () => {
                 plan,
                 fresh ? new Set(keys) : demand,
               )
+          } catch (failure) {
+            rethrowOracleFailure(failure)
+            error = failure instanceof Error ? failure.message : String(failure)
+          }
+          if (error === null)
             observe(
               `reach`,
               fresh
                 ? `fresh equal covered demand Set`
                 : `reused covered demand Set`,
             )
-          } catch (failure) {
-            error = failure instanceof Error ? failure.message : String(failure)
-          }
           return Promise.resolve({
             requests: requests.map((request) => [...request]),
             error,
           })
         }, [() => controller.clear(), () => subscription.unsubscribe()])
-        observe(`covered demand`, result)
+        const { cleanupErrors, ...observation } = result
+        observe(`covered demand`, observation)
+        if (cleanupErrors?.length) observe(`cleanup diagnostics`, cleanupErrors)
       },
       check: (_plan, trace, expected) =>
-        differs(
+        checkTemporalObservation(
+          trace,
           `covered demand`,
           `covered demand`,
-          trace.find(({ checkpoint }) => checkpoint === `covered demand`)
-            ?.value,
           expected,
-        ) ?? pass,
+        ),
       calibrations: [
         {
           name: `a repeated demand reacquires covered keys`,
@@ -2026,45 +2084,62 @@ describe(`includes temporal oracle`, () => {
           error: null,
         }
       },
-      driver: ({ consumer, width, repeats }, observe) => {
+      driver: async ({ consumer, width, repeats }, observe) => {
         const fixture = fixtures.get(`${consumer}:${width}`)!
         fixture.requests.length = 0
         const beforeKeys = fixture.sourceKeys()
         const cuts: Array<Array<Array<number>>> = []
         let error: string | null = null
-        try {
-          for (let version = 0; version <= repeats; version++) {
-            fixture.writeVersion(version)
-            cuts.push(fixture.snapshot())
+        let completed = false
+        const result = await retainOracleCleanupObservation<{
+          initialCoverage: Array<number>
+          cuts: Array<Array<Array<number>>>
+          sourceKeys: Array<string | number>
+          requests: Array<Array<number>>
+          error: string | null
+          cleanupErrors?: ReadonlyArray<string>
+        }>(async () => {
+          try {
+            for (let version = 0; version <= repeats; version++) {
+              fixture.writeVersion(version)
+              cuts.push(fixture.snapshot())
+            }
+            const afterKeys = fixture.sourceKeys()
+            completed =
+              afterKeys.length === width &&
+              afterKeys.every((key, index) => key === beforeKeys[index]) &&
+              fixture.sourceVersions().every((version) => version === repeats)
+          } catch (failure) {
+            rethrowOracleFailure(failure)
+            error = failure instanceof Error ? failure.message : String(failure)
           }
-          const afterKeys = fixture.sourceKeys()
-          if (
-            afterKeys.length === width &&
-            afterKeys.every((key, index) => key === beforeKeys[index]) &&
-            fixture.sourceVersions().every((version) => version === repeats)
-          )
-            observe(`reach`, `${consumer} same-key source batch`)
-        } catch (failure) {
-          rethrowOracleFailure(failure)
-          error = failure instanceof Error ? failure.message : String(failure)
-        }
-        observe(`compiled covered demand`, {
-          initialCoverage: fixture.initialCoverage,
-          cuts,
-          sourceKeys: fixture.sourceKeys(),
-          requests: fixture.requests.map((request) => [...request]),
-          error,
-        })
+          if (completed) observe(`reach`, `${consumer} same-key source batch`)
+          return {
+            initialCoverage: fixture.initialCoverage,
+            cuts,
+            sourceKeys: fixture.sourceKeys(),
+            requests: fixture.requests.map((request) => [...request]),
+            error,
+          }
+        }, [
+          () => {
+            // A failed history can stop at version zero. Restore a distinct
+            // source value before shrinking or replay, so its next reset is a
+            // real batch. Healthy histories already finish nonzero.
+            if (!completed) fixture.writeVersion(-1)
+          },
+        ])
+        const { cleanupErrors, ...observation } = result
+        observe(`compiled covered demand`, observation)
+        if (cleanupErrors?.length) observe(`cleanup diagnostics`, cleanupErrors)
       },
       check: (_plan, trace, expected) =>
-        differs(
+        checkTemporalObservation(
+          trace,
           `compiled covered demand`,
           `compiled covered demand`,
-          trace.find(
-            ({ checkpoint }) => checkpoint === `compiled covered demand`,
-          )?.value,
           expected,
-        ) ?? pass,
+        ),
       calibrations: [
         {
           name: `a compiled update reacquires covered keys`,
@@ -2356,7 +2431,7 @@ describe(`includes temporal oracle`, () => {
     maxLength: 4,
   })
 
-  oracleProperty({
+  oracleProperty<Array<string>, Verdict, { bodies: Array<string> }>({
     id: `includes-temporal.partial-values`,
     law: {
       statement: partialValuesLaw,
@@ -2371,14 +2446,60 @@ describe(`includes temporal oracle`, () => {
       `src/query/live/subset-demand-controller.ts`,
       `src/query/query-once.ts#queryOnce`,
     ],
-    histories: { arbitrary: partialBodies, runs: 20, fixedSeeds: [1_658_303] },
+    histories: {
+      arbitrary: partialBodies,
+      runs: 20,
+      fixedSeeds: [1_658_303],
+      states: [
+        `array partial prefix pending`,
+        `materialized partial prefix pending`,
+      ],
+      constructed: [
+        {
+          name: `pending partial prefix`,
+          enters: [
+            `array partial prefix pending`,
+            `materialized partial prefix pending`,
+          ],
+          build: (bodies) => [...bodies],
+        },
+      ],
+    },
     resolve: (bodies) => ({ bodies }),
     model: recordedAssertionJudgment,
     driver: (plan, observe) =>
       recordAssertionJudgment(partialValuesLaw, plan, observe, () =>
-        expectPartialPrefixesPublished(plan.bodies),
+        expectPartialPrefixesPublished(plan.bodies, (form) =>
+          observe(`reach`, `${form} partial prefix pending`),
+        ),
       ),
     check: forwardAssertionJudgment,
+    calibrations: (
+      [`missing prefix`, `wrong child value`, `missing sibling`] as const
+    ).map((fault) => ({
+      name: fault,
+      history: { constructed: `pending partial prefix` },
+      law: partialValuesLaw,
+      driver: (
+        plan: { bodies: Array<string> },
+        observe: (checkpoint: string, value: unknown) => void,
+      ) =>
+        recordAssertionJudgment(partialValuesLaw, plan, observe, () =>
+          expectPartialPrefixesPublished(
+            plan.bodies,
+            () => {},
+            (rows, count) => {
+              if (count !== 1) return rows
+              const bad = structuredClone(rows)
+              if (fault === `missing prefix`) bad[0]!.children = []
+              else if (fault === `wrong child value`)
+                bad[0]!.children[0]!.body += `corrupt`
+              else return bad.slice(0, 1)
+              return bad
+            },
+          ),
+        ),
+    })),
   })
 })
 
@@ -2386,6 +2507,11 @@ describe(`includes temporal oracle`, () => {
 // acquisition promise fulfills; see the partial-values grammar above.
 async function expectPartialPrefixesPublished(
   bodies: ReadonlyArray<string>,
+  pendingPrefix: (form: `array` | `materialized`) => void = () => {},
+  recordRows: (
+    rows: Array<{ id: number; children: Array<Comment> }>,
+    count: number,
+  ) => Array<{ id: number; children: Array<Comment> }> = (rows) => rows,
 ): Promise<void> {
   for (const form of [`array`, `materialized`] as const) {
     const parents = createMutablePosts([
@@ -2464,16 +2590,20 @@ async function expectPartialPrefixesPublished(
         }))
         .sort((a, b) => a.id - b.id)
     const assertRows = (actual: ReturnType<typeof observe>) => {
-      expect(actual).toEqual([
-        { id: 1, children: expected },
-        { id: 2, children: [] },
-      ])
+      oracleAssertion(`partial child rows`, () =>
+        expect(actual).toEqual([
+          { id: 1, children: expected },
+          { id: 2, children: [] },
+        ]),
+      )
     }
     let primaryFailure: CapturedFailure | undefined
     try {
       await acquired.promise
       await flushPromises()
-      expect([...requested].sort()).toEqual([1, 2])
+      oracleAssertion(`partial child demand keys`, () =>
+        expect([...requested].sort()).toEqual([1, 2]),
+      )
       for (let count = 0; count <= bodies.length; count++) {
         if (count > 0) {
           const row = { id: count, postId: 1, body: bodies[count - 1]! }
@@ -2481,24 +2611,20 @@ async function expectPartialPrefixesPublished(
           await deliver(row)
         }
         const actual = observe()
-        assertRows(actual)
-        if (count === 1) {
-          const lostPrefix = structuredClone(actual)
-          lostPrefix[0]!.children = []
-          const wrongValue = structuredClone(actual)
-          wrongValue[0]!.children[0]!.body += `corrupt`
-          for (const bad of [lostPrefix, wrongValue, actual.slice(0, 1)]) {
-            expect(() => assertRows(bad)).toThrowError(
-              expect.objectContaining({ name: `AssertionError` }),
-            )
-          }
-        }
-        expect(live.isReady()).toBe(false)
-        expect(preload.preloadSettled).toBe(false)
+        assertRows(recordRows(actual, count))
+        if (count === 1) pendingPrefix(form)
+        oracleAssertion(`partial query remains unready`, () =>
+          expect(live.isReady()).toBe(false),
+        )
+        oracleAssertion(`partial preload remains pending`, () =>
+          expect(preload.preloadSettled).toBe(false),
+        )
       }
       complete()
       await finishPreload(preload)
-      expect(live.isReady()).toBe(true)
+      oracleAssertion(`complete partial acquisition readiness`, () =>
+        expect(live.isReady()).toBe(true),
+      )
       assertRows(observe())
     } catch (error) {
       primaryFailure = { error }
