@@ -2466,6 +2466,14 @@ independent supplied values predict direct comparator signs and ties. The
 the retired examples. Mixed-kind order, cross-realm values, modified built-ins,
 and public indexed reads are outside this transfer.
 
+The BTree Map owner's dense enumeration also declares strict neighbor reads
+above the retained maximum while more than one leaf capacity remains. It
+reuses the generated history driver's production-error observation and every
+sorted-Map comparison. Its split-comparator property has a deterministic
+site-work bound for read-only traversal. The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
+records the three targeted law kills and the missing-reach control. The two
+typed-direction mutation anchors remain open with their finite-domain evidence.
+
 The [deep-equality oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/utils-oracle.property.test.ts)
 owns the transferred same-realm Date and RegExp equality boundaries: equal
 copies, changed values, and inequality with timestamp, ISO, or source text.

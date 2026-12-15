@@ -16,7 +16,6 @@ import {
   arbitraryAction,
   expectRange,
   expectRefinement,
-  expectValue,
   runMapHistory,
 } from './btree-map-oracle.js'
 import type { Verdict } from './oracle-config.js'
@@ -88,6 +87,8 @@ oracleProperty({
     limits: `Node size 4 after 16 and 32 accepted entries, with NaN returned only for the pair such a comparison would use.`,
   },
   owns: [`src/utils/btree.ts`],
+  // A read must retain its shortcuts as well as its exact Map result.
+  work: { ratio: 1 },
   histories: [
     [16, 14],
     [32, 46],
@@ -361,42 +362,25 @@ describe(`BTree Map oracle`, () => {
     ],
   })
 
-  const runDenseCuts = (nodeSize: number) => {
-    const tree = new BTree<number, Payload>((a, b) => a - b, nodeSize)
-    const model: ReferenceModel = new Map()
-    expectRefinement(tree, model, 0)
+  const aboveMaximumNeighbor = `strict neighbor above a multi-leaf maximum`
+  const runDenseCuts = (nodeSize: number, onAboveMaximum: () => void) => {
     // 64 entries exceed every selected leaf capacity. Deleting all then
     // reinserting exercises collapse/reuse without asserting private shape.
     const keys = Array.from({ length: 64 }, (_, key) => key)
-    for (const key of keys) {
-      const value = { v: key }
-      expect(tree.set(key, value)).toBe(true)
-      model.set(key, Object.freeze({ reference: value, v: key }))
-      expectRefinement(tree, model, key)
-    }
-    for (const key of [...keys].reverse()) {
-      expect(tree.delete(key)).toBe(true)
-      model.delete(key)
-      expectValue(tree.get(key), undefined)
-      expectRefinement(tree, model, key)
-    }
-    for (const key of keys) {
-      const value = { v: key + 100 }
-      expect(tree.set(key, value)).toBe(true)
-      model.set(key, Object.freeze({ reference: value, v: key + 100 }))
-      expectRefinement(tree, model, key)
-      const replacement = { v: key + 200 }
-      expect(tree.set(key, replacement)).toBe(false)
-      model.set(key, Object.freeze({ reference: replacement, v: key + 200 }))
-      expectRefinement(tree, model, key)
-    }
-    tree.clear()
-    model.clear()
-    expectRefinement(tree, model, 0)
-    const value = { v: 500 }
-    tree.set(0, value)
-    model.set(0, Object.freeze({ reference: value, v: 500 }))
-    expectRefinement(tree, model, 0)
+    const actions: Array<Action> = [
+      ...keys.map((key): Action => ({ type: `put`, key, v: key })),
+      ...[...keys].reverse().map((key): Action => ({ type: `delete`, key })),
+      ...keys.flatMap((key): Array<Action> => [
+        { type: `put`, key, v: key + 100 },
+        { type: `put`, key, v: key + 200 },
+      ]),
+      { type: `clear`, key: 0 },
+      { type: `put`, key: 0, v: 500 },
+    ]
+    // Reuse every Map comparison and its production-error observation. The
+    // reverse deletions request strict neighbors above the retained maximum
+    // while more than one leaf capacity remains; no private node is inspected.
+    runMapHistory(nodeSize, actions, undefined, onAboveMaximum)
   }
   oracleProperty({
     id: `btree-map.dense-cuts`,
@@ -406,14 +390,19 @@ describe(`BTree Map oracle`, () => {
       limits: `64 dense puts, reverse deletes, reinsertion with overwrite, clear and one put, at node sizes 4 through 8.`,
     },
     owns: [`src/utils/btree.ts`],
-    histories: [4, 5, 6, 7, 8],
+    histories: {
+      enumerated: [4, 5, 6, 7, 8],
+      states: [aboveMaximumNeighbor],
+    },
     label: (nodeSize) =>
       `preserves every cut through dense growth, retirement and reuse with node size ${nodeSize}`,
     resolve: (nodeSize) => ({ nodeSize }),
     model: recordedAssertionJudgment,
     driver: (plan, observe) =>
       recordAssertionJudgment(`BTree Map refinement`, plan, observe, () =>
-        runDenseCuts(plan.nodeSize),
+        runDenseCuts(plan.nodeSize, () =>
+          observe(`reach`, aboveMaximumNeighbor),
+        ),
       ),
     check: forwardAssertionJudgment,
   })

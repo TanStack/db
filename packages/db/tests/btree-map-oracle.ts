@@ -44,6 +44,7 @@ export function runMapHistory(
   nodeSize: number,
   actions: Array<Action>,
   onOverwriteBlocked?: () => void,
+  onAboveMaximumNeighbor?: () => void,
 ): void {
   const tree = new BTree<number, Payload>((a, b) => a - b, nodeSize)
   const model: ReferenceModel = new Map()
@@ -61,6 +62,12 @@ export function runMapHistory(
         onOverwriteBlocked?.()
       }
       applyAction(tree, model, action)
+      if (
+        onAboveMaximumNeighbor &&
+        model.size > nodeSize &&
+        [...model.keys()].every((key) => key < action.key)
+      )
+        onAboveMaximumNeighbor()
       expectRefinement(tree, model, action.key)
     }
   } catch (error) {

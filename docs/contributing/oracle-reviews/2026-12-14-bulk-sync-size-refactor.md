@@ -170,3 +170,38 @@ with zero nondeterministic tests. It rejects all five selected mutants under
 guards, and widening the Temporal conjunction. This is a partial five-mutant
 check, not a full-function closure claim. The other gaps and the two running
 all-owner mutation jobs remain open.
+
+## BTree neighbor outcomes and read work
+
+The existing dense BTree history now runs through the same sorted-Map driver
+as the generated histories. Its 64 puts, reverse deletes, reinsertion,
+overwrites, clear and final put retain every after-action comparison. The
+shared driver also checks point membership and records a thrown production
+error as a failed legal-operation outcome. No production code changes.
+
+The declared state `strict neighbor above a multi-leaf maximum` is entered
+when the driver requests neighbors above every modeled key while more than
+one leaf capacity remains. All five enumerated node-size histories (4–8)
+reach it. A negative control removes only that reach observation: the six
+history/determinism tests still pass, and the reach gate rejects count zero.
+The independent Map, numeric order, payload observations, generated histories
+and run budgets remain unchanged.
+
+Arca run `2f406c6493ea`, seed `20261214`, passes both 33-test baselines and
+kills all three selected mutants. Removing the first optional child access
+in `BNodeInternal.getPairOrNext` now fails the existing Map law rather than
+escaping as a production crash. Unconditional router refresh and merge work
+in `BNodeInternal.forRange` fail the split-comparator property's deterministic
+`work: { ratio: 1 }` bound. The full BTree file passes 33/33, and core
+TypeScript checking passes. This is oracle strengthening over correct
+production, so no product-defect RED is claimed.
+
+Two other report anchors change `direction < 0` to `direction <= 0` in the
+leaf and internal neighbor helpers. Both signatures admit only `1 | -1`;
+public higher/lower callers supply those literals and recursion forwards
+them. Exhausting both directions across seven negative/nonnegative search
+indices gives the same pair index and fallback endpoint in all 14 cases.
+The directive's equal-operands witness would require direction zero. These
+anchored gaps remain open for the framework owner; no guard or law was changed
+to force a kill. The broader mutation report and array-law question also
+remain open.
