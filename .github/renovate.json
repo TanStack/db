@@ -17,7 +17,7 @@
   "rangeStrategy": "bump",
   "postUpdateOptions": ["pnpmDedupe"],
   "ignoreDeps": ["@types/node", "node", "typescript"],
-  "minimumReleaseAge": "1 day",
+  "minimumReleaseAge": "7 days",
   "packageRules": [
     {
       "description": "Each Expo SDK pins React Native, React, and these native modules. Update them together with an Expo SDK upgrade, not in the non-major group (#2374).",
@@ -68,6 +68,12 @@
       "description": "@tanstack/eslint-config stays on 0.3.4 (#2374). 0.4.0 requires @eslint/js 10, and this repository uses ESLint 9. 0.5.0 applies a different assertion policy to existing code.",
       "matchPackageNames": ["@tanstack/eslint-config"],
       "allowedVersions": "<0.4.0"
+    },
+    {
+      "description": "The pnpm-workspace.yaml override keeps the typescript-eslint rules of @tanstack/eslint-config 0.3.4 on 8.47.0. 8.75.0 reports assertions that change inference as unnecessary.",
+      "matchFileNames": ["pnpm-workspace.yaml"],
+      "matchPackageNames": ["typescript-eslint"],
+      "enabled": false
     },
     {
       "description": "Chokidar 4.0.2 and 4.0.3 fail the pnpm trust policy, so the pnpm-workspace.yaml override stays on 4.0.1 (#1530).",

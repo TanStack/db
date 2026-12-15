@@ -5,6 +5,7 @@ import { describe, expect, vi } from 'vitest'
 import { OutboxManager } from '../src/outbox/OutboxManager'
 import { TransactionSerializer } from '../src/outbox/TransactionSerializer'
 import { oracleProperty } from '../../db/tests/oracle-property'
+import { oracleCellId } from '../../db/tests/oracle-config'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -101,7 +102,8 @@ describe.each([`modified`, `original`, `changes`] as const)(
   `malformed escaped objects in %s`,
   (field) => {
     oracleProperty({
-      id: `offline.serializer.malformed-object`,
+      // One law per mutation field, each with its own cell id.
+      id: oracleCellId(`offline.serializer.malformed-object`, field),
       owns: [
         `src/outbox/TransactionSerializer.ts#TransactionSerializer.serialize`,
         `src/outbox/TransactionSerializer.ts#TransactionSerializer.deserialize`,

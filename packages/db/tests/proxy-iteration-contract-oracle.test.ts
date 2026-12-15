@@ -5,7 +5,12 @@ import { createChangeProxy, withChangeTracking } from '../src/proxy.js'
 import { asProductionError } from './oracle-error-observation'
 import { registerReplacement } from './proxy-replacement-oracle'
 import { expectMembers, protocols, visit } from './proxy-iteration-fixture.js'
-import { differs, oracleProperty, pass } from './oracle-config.js'
+import {
+  differs,
+  oracleCellId,
+  oracleProperty,
+  pass,
+} from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -117,11 +122,12 @@ describe(`Array draft iteration`, () => {
     expectNativeVisits(changes, { items: native.items })
   }
 
-  describe.each(iterations)(`%s`, (_name, iterate) => {
+  describe.each(iterations)(`%s`, (iteration, iterate) => {
     // What this oracle owns: the gap report judges the draft's Map, Set, and
     // Array iteration in proxy.ts by this file's tests.
     oracleProperty({
-      id: `proxy.iteration-array-edits`,
+      // One law per iteration, each with its own cell id.
+      id: oracleCellId(`proxy.iteration-array-edits`, iteration),
       law: {
         statement: `An edit made while a draft array iterator is open changes what it visits next as on a native array, and the detached changes equal the native result.`,
         authority: iterationAuthority,
@@ -181,7 +187,8 @@ describe.each([`Map`, `Set`] as const)(
       )
     }
     oracleProperty({
-      id: `proxy.iteration-insertion-values`,
+      // One law per collection kind, each with its own cell id.
+      id: oracleCellId(`proxy.iteration-insertion-values`, kind),
       work: { ratio: 1 },
       law: {
         statement: `A caller-owned object inserted into a draft Map or Set stays shared while the callback runs, then detaches with the native final values.`,
@@ -242,7 +249,8 @@ describe.each([`Map`, `Set`] as const)(`%s nested iteration laws`, (kind) => {
     ]).toEqual(expected.values)
   }
   oracleProperty({
-    id: `proxy.iteration-nested-membership`,
+    // One law per collection kind, each with its own cell id.
+    id: oracleCellId(`proxy.iteration-nested-membership`, kind),
     law: {
       statement: `A draft Map or Set iteration protocol sees membership changes made before an entry is consumed, visits each entry once, and ends with the native values.`,
       authority: iterationAuthority,

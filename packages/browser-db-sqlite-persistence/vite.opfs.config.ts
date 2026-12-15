@@ -1,10 +1,15 @@
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vitest/config'
 
 const packageDirectory = dirname(fileURLToPath(import.meta.url))
 
 export default defineConfig({
+  // This config serves pages to Playwright and runs no Vitest tests. Without an
+  // empty include, a search for the config that runs a test file, such as
+  // oracle-replay's, finds it before the package's Vitest configs and runs that
+  // file under Vitest's defaults.
+  test: { include: [] },
   base: `./`,
   define: { __SUPABASE_DB_COLLECTION_VERSION__: JSON.stringify(`test`) },
   resolve: {

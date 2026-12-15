@@ -9,6 +9,7 @@
 import { DbClient } from '@tanstack/db'
 import { afterAll } from 'vitest'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
+import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
 import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
 import {
@@ -21,6 +22,9 @@ const pageClient = new DbClient()
 afterAll(() => pageClient.cleanup())
 
 registerBindingRetentionOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerPoolingOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
 registerResultShapeOracle(svelteDriver, {

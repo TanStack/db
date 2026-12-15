@@ -22,6 +22,7 @@ import {
   withOracleCleanup,
 } from '../utils.js'
 import {
+  oracleCellId,
   oracleProperty,
   oraclePropertyOptions,
   oracleReplayRequested,
@@ -3602,6 +3603,9 @@ for (const campaign of generatedCampaigns(
         [distinctHistory],
         {
           ...campaign.options,
+          // An oracleProperty id names one law in its file, so each form's
+          // law has its own id, and a printed replay line names the form.
+          property: oracleCellId(campaign.options.property, form),
           owns: [
             `src/collection/change-events.ts#createFilterFunctionFromExpression`,
             `src/collection/index.ts#createCollection`,
@@ -3621,7 +3625,7 @@ for (const campaign of generatedCampaigns(
                 .map(([state, count]) => `${state} (${count})`)
               if (missed.length)
                 throw new Error(
-                  `includes.bucket-collisions: generated histories reached these states fewer than 1 times, so their laws were not enforced there: ${missed.join(', ')}`,
+                  `${oracleCellId(`includes.bucket-collisions`, form)}: generated histories reached these states fewer than 1 times, so their laws were not enforced there: ${missed.join(', ')}`,
                 )
             }
             process.stdout.write(

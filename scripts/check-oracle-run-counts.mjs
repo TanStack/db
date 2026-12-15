@@ -15,7 +15,9 @@
  * A budget is keyed by its registered property where the code names one
  * (`oraclePropertyOptions(n, 'p')`, `oracleRandomParameters(n, _, 'p')`,
  * `{ property: 'p', defaultRuns: n }`, or the framework definition
- * `oracleProperty({ id: 'p', histories: { runs: n } })`), and otherwise by its
+ * `oracleProperty({ id: 'p', histories: { runs: n } })`, whose id may be a cell
+ * id `oracleCellId('p', ...cells)`: one call site registered once per cell of
+ * a table has one budget, keyed by `p`), and otherwise by its
  * fixed seed (`{ seed: s, numRuns: oracleRuns(n) }`, its declared form
  * `oracleFixedSeed(s, { numRuns: oracleRuns(n) })`, or a seed `s` in that
  * definition's `fixedSeeds`, whose campaign runs the same `n`). A key or count is a literal, a
@@ -204,7 +206,8 @@ function nameOf(node) {
 
 /**
  * The number or string that an expression is: a literal, a constant that the
- * file declares or imports, or `oracleRuns` of one of those.
+ * file declares or imports, `oracleRuns` of one of those, or the base id of a
+ * cell id `oracleCellId(base, ...cells)`.
  */
 function valueOf(node, file, reader, revision, depth) {
   if (node === null || node === undefined || depth > 25) return undefined
@@ -223,7 +226,7 @@ function valueOf(node, file, reader, revision, depth) {
   if (
     node.type === `CallExpression` &&
     node.callee.type === `Identifier` &&
-    node.callee.name === `oracleRuns`
+    (node.callee.name === `oracleRuns` || node.callee.name === `oracleCellId`)
   ) {
     return valueOf(node.arguments[0], file, reader, revision, depth + 1)
   }
