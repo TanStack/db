@@ -861,3 +861,86 @@ are retained under `/tmp/pr2582-btree-capacity-final-evidence`,
 ```sh
 pnpm --filter @tanstack/db exec vitest run --coverage.enabled=false --maxWorkers=1 tests/btree-map-oracle.test.ts tests/query/compiler/lazy-demand-oracle.test.ts
 ```
+
+## Accounting for the remaining scenario growth (2026-12-15)
+
+The size work merged projected-row wrappers into row-or-null entries, combined
+normal and optimistic event enrichment, removed duplicated virtual-field cache
+metadata, consolidated BTree point/neighbor traversal, shared internal demand
+callbacks and made the healthy sync-drain result a boolean. The measured source
+candidate reduced minified state by 326 bytes, virtual fields by 162 bytes and
+BTree by 89 bytes. Its DB package was -82 B gzip/-2 B Brotli; its eager app was
+-36 B gzip/+120 B Brotli. Those measurements did not meet an all-scenarios,
+all-formats reduction claim, so that claim was never made.
+
+Refreshing the required minifier cache improved the DB result to -116 B gzip/
+-41 B Brotli and the eager app to -46 B gzip/+39 B Brotli. It also reduced the
+Effect scenario to -49 B gzip/+44 B Brotli, and includes to +1 B gzip/+7 B
+Brotli. The earlier candidate therefore supplies no better compression result;
+its stale cache also failed CI. The later NaN deletion repair is required by
+the Map counterexample and leaves the final package at -104 B gzip/-119 B
+Brotli, with the eager app unchanged.
+
+The eager app imports the join, comparison and demand changes without importing
+all of the package's BTree savings; the per-file scenario report records that
+difference. Its raw output still shrinks by 192 bytes. Compression operates on
+the combined output, so that raw reduction does not establish a Brotli
+reduction. The remaining +39 B is disclosed, rather than offset with test-file
+changes or removed checks. These experiments establish the reported candidates,
+not a minimum possible bundle size. The raw before/cache/final reports remain
+in `/tmp/pr2582-netnegative-evidence/size-baseline.txt`,
+`/tmp/pr2582-mangle-evidence/size/size-baseline.txt` and
+`/tmp/pr2582-nan-size-evidence/pr2582-nan-size/size.txt`.
+
+## PowerSync settled-load observation (2026-12-15)
+
+The native decoding receiver recorded its settled observation after eight timer
+turns. Actual SQLite work could reject while the public requested load still
+awaited that rejection. The old observation then accused production of losing
+both the rejection and its cause. The repair releases the controlled native
+return and joins the existing public load before recording it. A two-second
+instrument bound leaves an unfinished load visible as pending to the original
+comparison. It does not grant production a new deadline or a successful result.
+
+- **Law and authority:** the existing native fatal-deserialization contract
+  requires the refused initial request to reject with its cause while preserving
+  previously accepted pages. The model, production code and refinement check
+  are unchanged.
+- **Reach:** the grammar optionally holds an initial on-demand refusal after
+  real SQL/schema work rejects. Five constructions over five bases require
+  25 held-return histories per normal campaign on each host. Removing the
+  construction's hold fails the intended reach on both Node and Chromium.
+  The original two-row CI history remains a fixed input to the shared judgment.
+- **RED:** the extended receiver without the public-load join reproduces
+  `refusal crossed the wrong loading boundary; loading refusal lost its cause`.
+  The controlled native-return experiment reproduces those exact differences
+  with unchanged production, model and check.
+- **GREEN:** the final receiver passes **705/705 native** and **705/705 real
+  Chromium** checks, plus the PowerSync package typecheck. Tested before/after
+  hashes and both missing-state controls match the committed three-file source.
+- **Sensitivity:** bound calibrations reject pending loads, wrong fulfillment
+  and lost causes under the native decoding law. A hold beyond the join bound
+  preserves both original violations; missing accepted rows remain rejected.
+- **Limits:** this repairs the initial requested-load observation. Later subset
+  and restart timer cuts remain separate unproven timing risks. The first full
+  attempt held eager startup too early and produced 113 fixture-premise
+  timeouts; these are preserved as instrument failures, not production failures
+  or law rejections. No whole-PowerSync mutation closure is claimed.
+
+The final tested SHA256 values are
+`3c05c8914d6848c090ba4c4f025dd8db7a52c1dc5f18c2687f4879a922b5dd89`
+for `batch-decode-driver.ts`,
+`9ec9d5169f2719f0646a64c033504f160dc8cda547bd8499330f14d1faac5428`
+for `batch-decode-oracle.ts`, and
+`ab2fd3f42234b67b5deb5276974cb9b500480dfe9dd810f4c9382479b77c39e2`
+for `batch-decode-oracle-suite.ts`. Raw logs and exact scripts are retained in
+`/tmp/pr2582-powersync-held-red-evidence`,
+`/tmp/pr2582-powersync-held-green2-final-evidence`,
+`/tmp/pr2582-powersync-held-state-controls-evidence` and
+`/tmp/pr2582-powersync-review`. The full receiving commands are:
+
+```sh
+pnpm --filter @tanstack/powersync-db-collection exec vitest run --maxWorkers=1 --coverage.enabled=false tests/batch-decode-conformance-oracle.property.test.ts
+pnpm --filter @tanstack/powersync-db-collection exec tsc --noEmit
+pnpm --filter @tanstack/browser-db-sqlite-persistence exec vitest run --config vitest.adapter-oracles.config.ts --maxWorkers=1 e2e/native-powersync-batch-decode-oracle.browser.test.ts
+```
