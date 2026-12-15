@@ -12,6 +12,7 @@ import {
   equalityKey,
   readPath,
 } from '../query/equality-conjunct.js'
+import { getPropRefPropertyPath } from '../query/ir.js'
 import { CollectionSubscription } from './subscription.js'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type { ChangeMessage, SubscribeChangesOptions } from '../types'
@@ -45,7 +46,11 @@ function extractLeadingEqualityConjunct(
 ): EqualityConjunct | undefined {
   if (!expr || expr.type !== `func`) return undefined
   if (expr.name === `eq`) {
-    const conjunct = equalityConjunct(expr, (ref) => ref.path)
+    // Strip any explicit source alias using the same property-path rule as
+    // single-row predicate compilation (`compileSingleRowRef`).
+    const conjunct = equalityConjunct(expr, (ref) =>
+      getPropRefPropertyPath(ref),
+    )
     if (!conjunct) return undefined
     const literal =
       expr.args[0]?.type === `val`
@@ -67,6 +72,19 @@ function extractLeadingEqualityConjunct(
     }
   }
   return undefined
+}
+
+function safeEqualityKey(
+  row: Record<string, unknown>,
+  path: Array<string>,
+): string | undefined {
+  try {
+    return equalityKey(readPath(row, path))
+  } catch {
+    // Single-row WHERE predicates treat throwing conversions (e.g. Date subclass
+    // throwing in getTime()) as non-matching rather than aborting publication.
+    return undefined
+  }
 }
 
 export class CollectionChangesManager<
@@ -406,16 +424,15 @@ export class CollectionChangesManager<
       for (const group of this.equalityRoutes.values()) {
         const { path, buckets } = group
         for (const change of enrichedEvents) {
-          const valKey = equalityKey(
-            readPath(change.value as Record<string, unknown>, path),
+          const valKey = safeEqualityKey(
+            change.value as Record<string, unknown>,
+            path,
           )
           const prevKey =
             change.type === `update` && change.previousValue !== undefined
-              ? equalityKey(
-                  readPath(
-                    change.previousValue as Record<string, unknown>,
-                    path,
-                  ),
+              ? safeEqualityKey(
+                  change.previousValue as Record<string, unknown>,
+                  path,
                 )
               : undefined
           const addBucket = (key: string | undefined) => {

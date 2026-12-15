@@ -35,6 +35,9 @@ export const INDEX_RUNTIME = Symbol(`tanstack_db_index_runtime`)
 /** Internal access to an exact bucket for synchronous index intersections. */
 export const readExactBucket = Symbol()
 
+/** Internal marker: true when an ordered index uses the built-in BTree tie order. */
+export const usesBuiltInOrder = Symbol()
+
 export const reversedRangeOperation = {
   gt: `lt`,
   gte: `lte`,

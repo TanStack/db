@@ -1457,4 +1457,186 @@ describe(`shared-reference DAG comparison work`, () => {
       },
     ],
   })
+
+  /**
+   * Memoizing proven-equal pairs must never distort cycle-sensitive equality or
+   * mutate caller-owned WeakSet operands. Comparing cyclic graphs that share
+   * references across both operands (`a.c = c, c.a = a, b.c = { a }, e.a = b`)
+   * must agree with an unmemoized cycle-aware walk, and comparing WeakSet
+   * instances with enumerable fields must leave every WeakSet untouched.
+   */
+  type MemoSoundnessHistory = {
+    caseKind:
+      | `shared-cycle-conflict`
+      | `weakset-no-mutation`
+      | `weakset-preloaded-unequal`
+    leaf: number
+  }
+
+  type MemoSoundnessObs = {
+    equal: boolean
+    weakSetMutated: boolean
+  }
+
+  const memoSoundnessStates = [
+    `shared-cycle-conflict`,
+    `weakset-no-mutation`,
+    `weakset-preloaded-unequal`,
+  ] as const
+
+  oracleProperty<
+    MemoSoundnessHistory,
+    { equal: boolean; weakSetMutated: boolean }
+  >({
+    id: `utils.memo-soundness`,
+    law: {
+      statement: `For every cyclic graph sharing references across operands and every WeakSet operand with enumerable properties, deepEquals and sameRowValue preserve exact unmemoized cycle semantics and never mutate caller WeakSet contents.`,
+      authority: `src/utils.ts deepEquals / sameRowValue cycle and immutability contract.`,
+      limits: `Covers cross-operand shared cycles revisiting a pair under conflicting ancestor bindings, plus WeakSet instances carrying enumerable fields.`,
+    },
+    owns: [`src/utils.ts#deepEqualsInternal`],
+    histories: {
+      arbitrary: fc.record({
+        caseKind: fc.constantFrom(
+          `shared-cycle-conflict`,
+          `weakset-no-mutation`,
+          `weakset-preloaded-unequal`,
+        ),
+        leaf: fc.integer({ min: 0, max: 5 }),
+      }),
+      runs: 30,
+      fixedSeeds: [20261214],
+      states: memoSoundnessStates,
+      constructed: [
+        {
+          name: `cross-operand cycle revisits pair under conflicting ancestor binding`,
+          enters: [`shared-cycle-conflict`],
+          build: (base) => ({ ...base, caseKind: `shared-cycle-conflict` }),
+        },
+        {
+          name: `WeakSet operands are never mutated by memo storage`,
+          enters: [`weakset-no-mutation`],
+          build: (base) => ({ ...base, caseKind: `weakset-no-mutation` }),
+        },
+        {
+          name: `preloaded WeakSet operand cannot trigger false equality`,
+          enters: [`weakset-preloaded-unequal`],
+          build: (base) => ({
+            ...base,
+            caseKind: `weakset-preloaded-unequal`,
+          }),
+        },
+      ],
+    },
+    model: (history) => ({
+      equal: history.caseKind === `weakset-no-mutation`,
+      weakSetMutated: false,
+    }),
+    driver: (history, observe) => {
+      observe(`reach`, history.caseKind)
+      if (history.caseKind === `shared-cycle-conflict`) {
+        const a: Record<string, unknown> = { tag: history.leaf }
+        const c: Record<string, unknown> = { a }
+        a.c = c
+        const b: Record<string, unknown> = { tag: history.leaf, c: { a } }
+        const e: Record<string, unknown> = { a: b }
+        const equal = deepEquals([a, c], [b, e]) || sameRowValue([a, c], [b, e])
+        observe(`result`, {
+          equal,
+          weakSetMutated: false,
+        } satisfies MemoSoundnessObs)
+        return
+      }
+      if (history.caseKind === `weakset-no-mutation`) {
+        const makeWs = (v: number) =>
+          Object.assign(new WeakSet<object>(), { child: { v } })
+        const a = makeWs(history.leaf)
+        const b = makeWs(history.leaf)
+        const c = makeWs(history.leaf)
+        const equal = deepEquals([a, a], [b, c])
+        observe(`result`, {
+          equal,
+          weakSetMutated: b.has(c),
+        } satisfies MemoSoundnessObs)
+        return
+      }
+      const a = Object.assign(new WeakSet<object>(), {
+        child: { v: history.leaf },
+      })
+      const b = Object.assign(new WeakSet<object>(), {
+        child: { v: history.leaf },
+      })
+      const unequal = Object.assign(new WeakSet<object>(), {
+        child: { v: history.leaf + 1 },
+      })
+      b.add(unequal)
+      const equal = deepEquals([a, a], [b, unequal])
+      observe(`result`, {
+        equal,
+        weakSetMutated: false,
+      } satisfies MemoSoundnessObs)
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(`result`, `missing result`, `memo soundness`)
+      }
+      const actual = entry.value as MemoSoundnessObs
+      if (actual.equal !== expected.equal) {
+        return violation(
+          `result.equal`,
+          `expected equal=${String(expected.equal)}, observed ${String(actual.equal)}`,
+          `memo cycle soundness`,
+        )
+      }
+      if (actual.weakSetMutated !== expected.weakSetMutated) {
+        return violation(
+          `result.weakSetMutated`,
+          `caller WeakSet was mutated during deepEquals`,
+          `memo input immutability`,
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects false equality on conflicting cycle binding`,
+        history: {
+          constructed: `cross-operand cycle revisits pair under conflicting ancestor binding`,
+        },
+        law: `memo cycle soundness`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as MemoSoundnessObs),
+                    equal: true,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects mutating caller WeakSet`,
+        history: {
+          constructed: `WeakSet operands are never mutated by memo storage`,
+        },
+        law: `memo input immutability`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as MemoSoundnessObs),
+                    weakSetMutated: true,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
 })

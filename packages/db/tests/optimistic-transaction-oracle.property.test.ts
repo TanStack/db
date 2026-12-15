@@ -1765,3 +1765,408 @@ oracleProperty<
     },
   ],
 })
+
+/**
+ * Transaction mutation merging (`Transaction.applyMutations`) and incremental
+ * optimistic deltas must preserve:
+ * 1. Linear O(N) work for bulk forward insert-then-delete cancellation.
+ * 2. Exact key alignment after public `tx.mutations.reverse()` reordering.
+ * 3. Atomic rejection when a batch contains an invalid merge (`delete-update`).
+ * 4. Exact overlay precedence across overlapping same-key pending transactions.
+ */
+type MergeInvariantsHistory = {
+  kind:
+    | `forward-bulk-cancel`
+    | `reordered-mutations`
+    | `rejected-merge-atomic`
+    | `overlapping-same-key`
+  batchSize: number
+  seedVal: number
+}
+
+type MergeInvariantsObs = {
+  payload: Array<[number, number | string]>
+  threw: boolean
+  finalValue: number | undefined
+  mapSetOps: number
+}
+
+const mergeInvariantsStates = [
+  `forward-bulk-cancel`,
+  `reordered-mutations`,
+  `rejected-merge-atomic`,
+  `overlapping-same-key`,
+] as const
+
+oracleProperty<
+  MergeInvariantsHistory,
+  {
+    payload: Array<[number, number | string]>
+    threw: boolean
+    finalValue: number | undefined
+    maxMapSetOps: number
+  }
+>({
+  id: `optimistic-transaction.merge-invariants`,
+  law: {
+    statement: `For every transaction merge batch, forward bulk insert-then-delete stays O(N) in Map/Set ops, external reordering of tx.mutations still merges by key, rejected merges leave tx.mutations unchanged, and overlapping same-key pending transactions preserve transaction precedence.`,
+    authority: `AGENTS.md Algorithm Efficiency rule and public Transaction.applyMutations / optimistic overlay contracts.`,
+    limits: `Single collection with N=60..140 for forward bulk cancel, 2-key reorder, delete-update atomic throw, and 2 overlapping same-key transactions.`,
+  },
+  owns: [
+    `src/transactions.ts#Transaction.applyMutations`,
+    `src/collection/state.ts`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      kind: fc.constantFrom(
+        `forward-bulk-cancel`,
+        `reordered-mutations`,
+        `rejected-merge-atomic`,
+        `overlapping-same-key`,
+      ),
+      batchSize: fc.integer({ min: 120, max: 240 }),
+      seedVal: fc.integer({ min: 1, max: 20 }),
+    }),
+    runs: 30,
+    fixedSeeds: [20261214],
+    states: mergeInvariantsStates,
+    constructed: [
+      {
+        name: `forward bulk insert then delete cancels in O(N)`,
+        enters: [`forward-bulk-cancel`],
+        build: (base) => ({
+          ...base,
+          kind: `forward-bulk-cancel`,
+          batchSize: 200,
+        }),
+      },
+      {
+        name: `public tx.mutations.reverse() still updates matching key`,
+        enters: [`reordered-mutations`],
+        build: (base) => ({
+          ...base,
+          kind: `reordered-mutations`,
+          seedVal: 5,
+        }),
+      },
+      {
+        name: `rejected delete-update batch leaves prior tx.mutations untouched`,
+        enters: [`rejected-merge-atomic`],
+        build: (base) => ({
+          ...base,
+          kind: `rejected-merge-atomic`,
+        }),
+      },
+      {
+        name: `overlapping same-key pending transactions preserve precedence`,
+        enters: [`overlapping-same-key`],
+        build: (base) => ({
+          ...base,
+          kind: `overlapping-same-key`,
+          seedVal: 7,
+        }),
+      },
+    ],
+  },
+  model: (history) => {
+    if (history.kind === `forward-bulk-cancel`) {
+      return {
+        payload: [],
+        threw: false,
+        finalValue: undefined,
+        // Linear O(N) bound (~33*N including recomputeOptimisticState);
+        // per-delete suffix reindex does N*(N-1)/2 (~20,000+ at N=200).
+        maxMapSetOps: 45 * history.batchSize + 150,
+      }
+    }
+    if (history.kind === `reordered-mutations`) {
+      return {
+        payload: [
+          [2, history.seedVal],
+          [1, history.seedVal + 1],
+        ],
+        threw: false,
+        finalValue: history.seedVal + 1,
+        maxMapSetOps: 200,
+      }
+    }
+    if (history.kind === `rejected-merge-atomic`) {
+      return {
+        payload: [[1, `delete`]],
+        threw: true,
+        finalValue: undefined,
+        maxMapSetOps: 200,
+      }
+    }
+    return {
+      payload: [[1, history.seedVal + 20]],
+      threw: false,
+      finalValue: history.seedVal + 20,
+      maxMapSetOps: 400,
+    }
+  },
+  driver: async (history, observe) => {
+    observe(`reach`, history.kind)
+    let beginFn!: () => void
+    let writeFn!: (
+      msg: Omit<ChangeMessage<{ id: number; v: number }, number>, `key`>,
+    ) => void
+    let commitFn!: () => void
+    let markReadyFn!: () => void
+    const col = createCollection<{ id: number; v: number }, number>({
+      id: `merge-inv-${history.kind}-${history.batchSize}-${history.seedVal}`,
+      getKey: (row) => row.id,
+      startSync: true,
+      autoIndex: `off`,
+      sync: {
+        sync: ({ begin, write, commit, markReady }) => {
+          beginFn = begin
+          writeFn = write
+          commitFn = commit
+          markReadyFn = markReady
+          return () => {}
+        },
+      },
+    })
+    const openTxs: Array<
+      ReturnType<typeof createTransaction<Record<string, unknown>>>
+    > = []
+    try {
+      beginFn()
+      writeFn({ type: `insert`, value: { id: 1, v: history.seedVal } })
+      commitFn()
+      markReadyFn()
+
+      if (history.kind === `forward-bulk-cancel`) {
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        openTxs.push(tx)
+        const rows = Array.from({ length: history.batchSize }, (_, i) => ({
+          id: i + 10,
+          v: i,
+        }))
+        const keys = rows.map((r) => r.id)
+        tx.mutate(() => {
+          col.insert(rows)
+        })
+        const { operations: mapSetOps } = countMapSetOperations(() => {
+          tx.mutate(() => {
+            col.delete(keys)
+          })
+        })
+        observe(`result`, {
+          payload: tx.mutations.map((m) => [m.key as number, m.type]),
+          threw: false,
+          finalValue: col.get(10)?.v,
+          mapSetOps,
+        } satisfies MergeInvariantsObs)
+        return
+      }
+
+      if (history.kind === `reordered-mutations`) {
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        openTxs.push(tx)
+        tx.mutate(() => {
+          col.insert([
+            { id: 101, v: history.seedVal },
+            { id: 102, v: history.seedVal },
+          ])
+        })
+        tx.mutations.reverse()
+        tx.mutate(() => {
+          col.update(101, (d) => {
+            d.v = history.seedVal + 1
+          })
+        })
+        observe(`result`, {
+          payload: tx.mutations.map((m) => [
+            (m.key as number) - 100,
+            (m.modified as { v: number }).v,
+          ]),
+          threw: false,
+          finalValue: col.get(101)?.v,
+          mapSetOps: 0,
+        } satisfies MergeInvariantsObs)
+        return
+      }
+
+      if (history.kind === `rejected-merge-atomic`) {
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        openTxs.push(tx)
+        tx.mutate(() => {
+          col.delete(1)
+        })
+        const deleteGlobalKey = tx.mutations[0]!.globalKey
+        let threw = false
+        try {
+          tx.applyMutations([
+            {
+              mutationId: `m-ins`,
+              type: `insert`,
+              collection: col,
+              key: 2,
+              globalKey: `${deleteGlobalKey}:other`,
+              original: {},
+              modified: { id: 2, v: 2 },
+              changes: { id: 2, v: 2 },
+              metadata: undefined,
+              syncMetadata: {},
+              optimistic: true,
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+            {
+              mutationId: `m-upd`,
+              type: `update`,
+              collection: col,
+              key: 1,
+              globalKey: deleteGlobalKey,
+              original: { id: 1, v: history.seedVal },
+              modified: { id: 1, v: history.seedVal + 1 },
+              changes: { v: history.seedVal + 1 },
+              metadata: undefined,
+              syncMetadata: {},
+              optimistic: true,
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            },
+          ])
+        } catch {
+          threw = true
+        }
+        observe(`result`, {
+          payload: tx.mutations.map((m) => [m.key as number, m.type]),
+          threw,
+          finalValue: undefined,
+          mapSetOps: 0,
+        } satisfies MergeInvariantsObs)
+        return
+      }
+
+      // overlapping-same-key: tx1 updates key 1, tx2 updates key 1, then tx1
+      // updates key 1 again — newer tx2 must retain visible precedence.
+      const tx1 = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      const tx2 = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      void tx1.when(`settled`).catch(() => undefined)
+      void tx2.when(`settled`).catch(() => undefined)
+      openTxs.push(tx1, tx2)
+      tx1.mutate(() => {
+        col.update(1, (d) => {
+          d.v = history.seedVal + 10
+        })
+      })
+      tx2.mutate(() => {
+        col.update(1, (d) => {
+          d.v = history.seedVal + 20
+        })
+      })
+      tx1.mutate(() => {
+        col.update(1, (d) => {
+          d.v = history.seedVal + 11
+        })
+      })
+      observe(`result`, {
+        payload: [[1, col.get(1)?.v ?? -1]],
+        threw: false,
+        finalValue: col.get(1)?.v,
+        mapSetOps: 0,
+      } satisfies MergeInvariantsObs)
+    } finally {
+      for (const t of openTxs) {
+        if (t.state === `pending`) t.rollback()
+      }
+      await col.cleanup()
+    }
+  },
+  check: (_history, trace, expected) => {
+    const entry = trace.find((item) => item.checkpoint === `result`)
+    if (!entry) {
+      return violation(
+        `result`,
+        `missing result`,
+        `transaction merge invariants`,
+      )
+    }
+    const actual = entry.value as MergeInvariantsObs
+    if (
+      actual.threw !== expected.threw ||
+      actual.finalValue !== expected.finalValue ||
+      JSON.stringify(actual.payload) !== JSON.stringify(expected.payload)
+    ) {
+      return violation(
+        `result.payload`,
+        `mismatch: actual=${JSON.stringify(actual)} expected=${JSON.stringify(expected)}`,
+        `transaction merge semantics`,
+      )
+    }
+    if (actual.mapSetOps > expected.maxMapSetOps) {
+      return violation(
+        `result.mapSetOps`,
+        `expected at most ${expected.maxMapSetOps} Map/Set ops, observed ${actual.mapSetOps}`,
+        `transaction bulk cancel linear work`,
+      )
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: `rejects quadratic forward bulk cancel`,
+      history: {
+        constructed: `forward bulk insert then delete cancels in O(N)`,
+      },
+      law: `transaction bulk cancel linear work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as MergeInvariantsObs),
+                  mapSetOps: 50_000,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects partial mutation retention after rejected merge`,
+      history: {
+        constructed: `rejected delete-update batch leaves prior tx.mutations untouched`,
+      },
+      law: `transaction merge semantics`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as MergeInvariantsObs),
+                  payload: [
+                    [1, `delete`],
+                    [2, `insert`],
+                  ],
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})

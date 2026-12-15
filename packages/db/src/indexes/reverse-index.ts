@@ -3,6 +3,7 @@ import {
   INDEX_RUNTIME,
   readExactBucket,
   reversedRangeOperation,
+  usesBuiltInOrder,
 } from './index-runtime.js'
 import type { IndexRuntime } from './index-runtime.js'
 import type {
@@ -25,6 +26,14 @@ export class ReverseIndex<
   TKey extends string | number,
 > implements IndexReader<TKey> {
   private originalIndex: IndexInterface<TKey>
+
+  get [usesBuiltInOrder](): boolean {
+    return (
+      (this.originalIndex as { readonly [usesBuiltInOrder]?: boolean })[
+        usesBuiltInOrder
+      ] === true
+    )
+  }
 
   get [INDEX_RUNTIME](): IndexRuntime | undefined {
     return (this.originalIndex as { readonly [INDEX_RUNTIME]?: IndexRuntime })[

@@ -2371,16 +2371,25 @@ describe(`SubsetDemand.replaces retention space law`, () => {
         ...new Set(plan.releaseOrder.map((idx) => idx % plan.chainLength)),
       ]
       const releasedDemands = new Set<DemandRef>()
+      let replacedWhileReplacementActive = false
+      let replacingReleased = false
       for (const idx of releaseIndices) {
         const demand = allDemands[idx]!
+        if (idx > 0) replacingReleased = true
+        if (
+          idx < plan.chainLength - 1 &&
+          !releasedDemands.has(allDemands[idx + 1]!)
+        ) {
+          replacedWhileReplacementActive = true
+        }
         releasedDemands.add(demand)
         subscription.releaseSnapshot(wheres[idx]!)
       }
 
-      if (releaseIndices.some((idx) => idx < plan.chainLength - 1)) {
+      if (replacedWhileReplacementActive) {
         observe(`reach`, `replaced demand released while replacement active`)
       }
-      if (releaseIndices.some((idx) => idx > 0)) {
+      if (replacingReleased) {
         observe(`reach`, `replacing demand released`)
       }
 

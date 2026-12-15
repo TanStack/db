@@ -1537,4 +1537,170 @@ describe(`buildCursor properties`, () => {
       },
     ],
   })
+
+  oracleProperty<
+    { rowCount: number; tieScore: number },
+    { expectedKey: number }
+  >({
+    id: `cursor.custom-order-filter-parity`,
+    law: {
+      statement: `Adding a non-orderBy equality filter index must preserve the tie-breaking order of a custom ordered index reader on currentStateAsChanges({ where, orderBy, limit: 1 }).`,
+      authority: `packages/db/src/collection/change-events.ts custom index tie-order contract.`,
+      limits: `Custom ordered index returning key 2 before key 1 at a tied score across 32..64 rows.`,
+    },
+    owns: [`src/collection/change-events.ts`],
+    histories: {
+      arbitrary: fc.record({
+        rowCount: fc.integer({ min: 32, max: 64 }),
+        tieScore: fc.integer({ min: 1, max: 5 }),
+      }),
+      runs: 20,
+      fixedSeeds: [20261214],
+      states: [`custom-order-reader-tie`],
+      constructed: [
+        {
+          name: `custom ordered reader tie order preserved with filter index`,
+          enters: [`custom-order-reader-tie`],
+          build: (base) => ({ ...base, rowCount: 32, tieScore: 1 }),
+        },
+      ],
+    },
+    model: () => ({ expectedKey: 2 }),
+    driver: async (history, observe) => {
+      observe(`reach`, `custom-order-reader-tie`)
+      class CustomTieBTreeIndex extends BTreeIndex<number> {
+        override takeFromStart(
+          n: number,
+          filterFn?: (key: number) => boolean,
+        ): Array<number> {
+          const base = super.takeFromStart(n + 4, filterFn)
+          // Deliberately order key 2 ahead of key 1 on ties.
+          const idx1 = base.indexOf(1)
+          const idx2 = base.indexOf(2)
+          if (idx1 !== -1 && idx2 !== -1 && idx1 < idx2) {
+            base[idx1] = 2
+            base[idx2] = 1
+          }
+          return base.slice(0, n)
+        }
+      }
+      const makeCol = (withFilterIndex: boolean, suffix: string) => {
+        let b!: () => void
+        let w!: (m: any) => void
+        let c!: () => void
+        let m!: () => void
+        const col = createCollection<
+          { id: number; score: number; tag: number },
+          number
+        >({
+          id: `custom-tie-${suffix}-${history.rowCount}-${history.tieScore}`,
+          getKey: (r) => r.id,
+          startSync: true,
+          autoIndex: `off`,
+          defaultIndexType: BTreeIndex,
+          sync: {
+            sync: (s) => {
+              b = s.begin
+              w = s.write
+              c = s.commit
+              m = s.markReady
+              return () => {}
+            },
+          },
+        })
+        col.createIndex((r) => r.score, {
+          indexType: CustomTieBTreeIndex,
+          options: {
+            compareOptions: {
+              direction: `asc`,
+              nulls: `first`,
+              stringSort: `lexical`,
+            },
+          },
+        })
+        if (withFilterIndex) col.createIndex((r) => r.tag)
+        b()
+        for (let i = 1; i <= history.rowCount; i++) {
+          w({
+            type: `insert`,
+            value: {
+              id: i,
+              score: i <= 2 ? history.tieScore : history.tieScore + i,
+              tag: i <= 2 ? 1 : i + 100,
+            },
+          })
+        }
+        c()
+        m()
+        return col
+      }
+      const baseline = makeCol(false, `base`)
+      const indexed = makeCol(true, `idx`)
+      try {
+        const readOpts = {
+          where: new Func(`eq`, [new PropRef([`tag`]), new Value(1)]),
+          orderBy: [
+            {
+              expression: new PropRef([`score`]),
+              compareOptions: {
+                direction: `asc` as const,
+                nulls: `first` as const,
+                stringSort: `lexical` as const,
+              },
+            },
+          ],
+          limit: 1,
+        }
+        const baseKey = baseline.currentStateAsChanges(readOpts)?.[0]?.key
+        const idxKey = indexed.currentStateAsChanges(readOpts)?.[0]?.key
+        observe(`result`, { baseKey, idxKey })
+      } finally {
+        await baseline.cleanup()
+        await indexed.cleanup()
+      }
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(
+          `result`,
+          `missing result`,
+          `custom order reader parity`,
+        )
+      }
+      const actual = entry.value as { baseKey: unknown; idxKey: unknown }
+      if (
+        actual.baseKey !== expected.expectedKey ||
+        actual.idxKey !== expected.expectedKey
+      ) {
+        return violation(
+          `result.key`,
+          `expected baseKey=${expected.expectedKey} and idxKey=${expected.expectedKey}, got baseKey=${String(actual.baseKey)}, idxKey=${String(actual.idxKey)}`,
+          `custom order reader parity`,
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects filter index overriding custom reader tie order`,
+        history: {
+          constructed: `custom ordered reader tie order preserved with filter index`,
+        },
+        law: `custom order reader parity`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as { baseKey: unknown; idxKey: unknown }),
+                    idxKey: 1,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
 })

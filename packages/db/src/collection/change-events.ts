@@ -10,6 +10,7 @@ import {
   readExactBucket,
   supportsOrderedIndexStructure,
   supportsOrderedRange,
+  usesBuiltInOrder,
 } from '../indexes/index-runtime.js'
 import { getPropRefPropertyPath } from '../query/ir.js'
 import {
@@ -397,7 +398,13 @@ function getOrderedKeys<T extends object, TKey extends string | number>(
         // field than `orderBy`, sorting those few matching keys avoids walking
         // the full orderBy index while matching BTreeIndex/ReverseIndex tie order.
         const collectionSize = (collection as { size?: number }).size
-        if (whereExpression && collectionSize) {
+        // Only bypass the orderBy index when it uses built-in BTree/ReverseIndex
+        // tie ordering; custom ordered index subclasses own their own tie order.
+        const isBuiltInOrderIndex =
+          (index as { readonly [usesBuiltInOrder]?: boolean })[
+            usesBuiltInOrder
+          ] === true
+        if (whereExpression && collectionSize && isBuiltInOrderIndex) {
           if (limit === 0) return []
           const maxKeys =
             limit !== undefined

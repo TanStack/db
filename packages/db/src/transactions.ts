@@ -380,40 +380,80 @@ export function applyTransactionMutationsAndCollect<T extends object>(
     indices = rebuildMutationIndicesFor(transaction)
   }
 
+  // Stage every merge before mutating `transaction.mutations` or `indices` so
+  // a thrown invalid combination (e.g. delete + update) leaves state atomic,
+  // and bulk cancellations compact once in O(N) instead of splicing per key.
+  const stagedByKey = new Map<string, PendingMutation<T> | null>()
+  const stagedOrder: Array<string> = []
   let requiresFullRecompute = false
-  const mergedResults: Array<PendingMutation<T>> = []
 
   for (const newMutation of mutations) {
     const globalKey = newMutation.globalKey
-    const existingIndex = indices.get(globalKey)
-
-    if (existingIndex === undefined) {
-      indices.set(globalKey, transaction.mutations.length)
-      transaction.mutations.push(newMutation)
-      mergedResults.push(newMutation)
-      continue
+    let existingMutation: PendingMutation<T> | undefined
+    if (stagedByKey.has(globalKey)) {
+      existingMutation = stagedByKey.get(globalKey) ?? undefined
+    } else {
+      let existingIndex = indices.get(globalKey)
+      if (
+        existingIndex !== undefined &&
+        transaction.mutations[existingIndex]?.globalKey !== globalKey
+      ) {
+        // Public `tx.mutations` was reordered externally; resync once.
+        indices = rebuildMutationIndicesFor(transaction)
+        existingIndex = indices.get(globalKey)
+      }
+      existingMutation =
+        existingIndex !== undefined
+          ? transaction.mutations[existingIndex]
+          : undefined
     }
 
-    const existingMutation = transaction.mutations[existingIndex]!
-    const mergeResult = mergePendingMutations(existingMutation, newMutation)
+    const mergeResult = existingMutation
+      ? mergePendingMutations(existingMutation, newMutation)
+      : newMutation
+
     if (mergeResult === null) {
       requiresFullRecompute = true
-      indices.delete(globalKey)
-      if (existingIndex === transaction.mutations.length - 1) {
-        transaction.mutations.pop()
-      } else {
-        transaction.mutations.splice(existingIndex, 1)
-        for (let i = existingIndex; i < transaction.mutations.length; i++) {
-          indices.set(transaction.mutations[i]!.globalKey, i)
-        }
+    } else if (existingMutation?.optimistic && !mergeResult.optimistic) {
+      requiresFullRecompute = true
+    }
+
+    if (!stagedByKey.has(globalKey)) stagedOrder.push(globalKey)
+    stagedByKey.set(globalKey, mergeResult)
+  }
+
+  const mergedResults: Array<PendingMutation<T>> = []
+  let canceledIndices: Set<number> | undefined
+
+  for (const globalKey of stagedOrder) {
+    const mergeResult = stagedByKey.get(globalKey)
+    const existingIndex = indices.get(globalKey)
+    if (mergeResult === null || mergeResult === undefined) {
+      if (existingIndex !== undefined) {
+        ;(canceledIndices ??= new Set()).add(existingIndex)
+        indices.delete(globalKey)
       }
+    } else if (existingIndex === undefined) {
+      indices.set(globalKey, transaction.mutations.length)
+      transaction.mutations.push(mergeResult)
+      mergedResults.push(mergeResult)
     } else {
-      if (existingMutation.optimistic && !mergeResult.optimistic) {
-        requiresFullRecompute = true
-      }
       transaction.mutations[existingIndex] = mergeResult
       mergedResults.push(mergeResult)
     }
+  }
+
+  if (canceledIndices) {
+    // Compact surviving entries in one linear O(N) pass and refresh indices.
+    let write = 0
+    for (let read = 0; read < transaction.mutations.length; read++) {
+      if (canceledIndices.has(read)) continue
+      const mutation = transaction.mutations[read]!
+      transaction.mutations[write] = mutation
+      indices.set(mutation.globalKey, write)
+      write++
+    }
+    transaction.mutations.length = write
   }
 
   return requiresFullRecompute ? null : mergedResults
@@ -581,7 +621,10 @@ class Transaction<T extends object = Record<string, unknown>> {
         [...before, ...this.mutations].map((mutation) => mutation.collection),
       )
       if (previousMutations) {
-        this.mutations.splice(0, this.mutations.length, ...previousMutations)
+        this.mutations.length = 0
+        for (const mutation of previousMutations) {
+          this.mutations.push(mutation)
+        }
         rebuildMutationIndicesFor(this)
       }
       // Restoration publishes outside the failed callback's transaction

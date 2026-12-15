@@ -102,11 +102,11 @@ export class Scheduler {
     context.completed.delete(jobId)
     context.jobs.set(jobId, run)
 
-    // If other already-queued jobs wait on `jobId` (reverse schedule order or
-    // another job re-queuing a previously finished dep), count this newly
-    // active dependency against them. A job re-queuing itself while running
-    // still holds its existing count in waiters' unmetCounts.
-    if (!wasQueued && context.runningJob?.id !== jobId) {
+    // Maintain the exact invariant for every queued job `W`:
+    //   unmetCounts.get(W) === |{ dep in dependencies.get(W) : jobs.has(dep) }|
+    // Because `jobId` just entered `jobs` (from absent/running/completed), every
+    // queued waiter depending on `jobId` now has one more unmet prerequisite.
+    if (!wasQueued) {
       const waiters = context.dependents.get(jobId)
       if (waiters) {
         for (const waiter of waiters) {
@@ -202,6 +202,22 @@ export class Scheduler {
         dependencies.delete(jobId)
       }
 
+      // Preserve the exact `unmetCounts` invariant immediately when `jobId`
+      // leaves `jobs`: decrement every currently queued waiter now, keep their
+      // reverse edges in `dependents` (so a cross-job or mid-run re-queue of
+      // `jobId` still blocks them), and enqueue any ready waiters in `finally`
+      // once `run()` settles (even if `run()` throws).
+      const preRunWaiters = dependents.get(jobId)
+      if (preRunWaiters) {
+        for (const waiter of preRunWaiters) {
+          if (!jobs.has(waiter)) continue
+          unmetCounts.set(
+            waiter,
+            Math.max(0, (unmetCounts.get(waiter) ?? 1) - 1),
+          )
+        }
+      }
+
       // A reentrant schedule now owns a fresh pending job; finishing this
       // callback must not mark that replacement as complete.
       const prevRunning = context.runningJob
@@ -210,20 +226,19 @@ export class Scheduler {
         run()
       } finally {
         context.runningJob = prevRunning
-      }
-
-      if (!jobs.has(jobId)) {
-        completed.add(jobId)
-        const waiters = dependents.get(jobId)
-        if (waiters) {
-          dependents.delete(jobId)
-          for (const waiter of waiters) {
-            if (!jobs.has(waiter)) continue
-            const remaining = (unmetCounts.get(waiter) ?? 1) - 1
-            unmetCounts.set(waiter, remaining)
-            if (remaining === 0 && !queuedReady.has(waiter)) {
-              queuedReady.add(waiter)
-              readyQueue.push(waiter)
+        if (!jobs.has(jobId)) {
+          completed.add(jobId)
+          const waiters = dependents.get(jobId)
+          if (waiters) {
+            for (const waiter of waiters) {
+              if (!jobs.has(waiter)) continue
+              if (
+                (unmetCounts.get(waiter) ?? 0) === 0 &&
+                !queuedReady.has(waiter)
+              ) {
+                queuedReady.add(waiter)
+                readyQueue.push(waiter)
+              }
             }
           }
         }

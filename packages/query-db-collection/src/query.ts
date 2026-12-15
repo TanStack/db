@@ -829,11 +829,39 @@ function createQueryRuntime(
     throw new GetKeyRequiredError()
   }
 
+  // Maps each physical Query's `queryHash` to the logical subset hashes whose
+  // observers resolve to it, keeping fetch-start attribution O(1). Backed by a
+  // reverse lookup so observer retirement prunes entries eagerly (zero leak).
+  const physicalToLogicalHashes = new Map<string, Set<string>>()
+  const logicalToPhysicalHash = new Map<string, string>()
+
+  const removePhysicalIndex = (logicalHash: string): void => {
+    const physicalHash = logicalToPhysicalHash.get(logicalHash)
+    if (physicalHash === undefined) return
+    logicalToPhysicalHash.delete(logicalHash)
+    const logicals = physicalToLogicalHashes.get(physicalHash)
+    if (logicals) {
+      logicals.delete(logicalHash)
+      if (logicals.size === 0) physicalToLogicalHashes.delete(physicalHash)
+    }
+  }
+
   /** State object to hold error tracking and observer reference */
-  const observers = new Map<
+  class IndexedObserverMap extends Map<
     string,
     QueryObserver<Array<any>, any, Array<any>, Array<any>, any>
-  >()
+  > {
+    override delete(key: string): boolean {
+      removePhysicalIndex(key)
+      return super.delete(key)
+    }
+    override clear(): void {
+      physicalToLogicalHashes.clear()
+      logicalToPhysicalHash.clear()
+      super.clear()
+    }
+  }
+  const observers = new IndexedObserverMap()
   const state: QueryCollectionState = { observers }
   const getQueryCache = (): QueryCache => queryClient.getQueryCache()
   const findCachedQuery = (queryKey: QueryKey): AnyQuery | undefined =>
@@ -1015,10 +1043,6 @@ function createQueryRuntime(
   const awaitingFetchSuccessNotification = new WeakSet<object>()
   const awaitingFetchSuccessVersions = new WeakMap<AnyQuery, number>()
   const fetchStartGenerations = new Map<string, number>()
-  // Maps each physical Query's `queryHash` to the logical subset hashes whose
-  // observers resolve to it, keeping fetch-start attribution O(1) instead of
-  // scanning all K observers on every QueryCache update.
-  const physicalToLogicalHashes = new Map<string, Set<string>>()
   const cancelPreWriteFetch = (
     query: AnyQuery,
     hashedQueryKey: string,
@@ -1801,7 +1825,9 @@ function createQueryRuntime(
       Array<any>,
       any
     >(queryClient, defaulted)
+    removePhysicalIndex(hashedQueryKey)
     observers.set(hashedQueryKey, localObserver)
+    logicalToPhysicalHash.set(hashedQueryKey, localQuery.queryHash)
     let logicalSet = physicalToLogicalHashes.get(localQuery.queryHash)
     if (!logicalSet) {
       logicalSet = new Set()

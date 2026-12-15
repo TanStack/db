@@ -1396,6 +1396,7 @@ describe(`structuralIdentity`, () => {
     fanout: number
     leafA: number
     leafB: number
+    mixedDepthStraddle: boolean
   }
 
   type SharedIdentityDagObs = {
@@ -1404,7 +1405,11 @@ describe(`structuralIdentity`, () => {
     leafReads: number
   }
 
-  const sharedIdentityDagStates = [`equal-dag`, `unequal-dag`] as const
+  const sharedIdentityDagStates = [
+    `equal-dag`,
+    `unequal-dag`,
+    `mixed-depth-straddle`,
+  ] as const
 
   function buildWideSharedDag(
     fanout: number,
@@ -1430,7 +1435,7 @@ describe(`structuralIdentity`, () => {
 
   oracleProperty<
     SharedIdentityDagHistory,
-    { equal: boolean; maxLeafReads: number }
+    { equal: boolean; expectDefined: boolean; maxLeafReads: number }
   >({
     id: `structural-identity.shared-dag-work`,
     law: {
@@ -1444,6 +1449,7 @@ describe(`structuralIdentity`, () => {
         fanout: fc.integer({ min: 6, max: 12 }),
         leafA: fc.integer({ min: 0, max: 3 }),
         leafB: fc.integer({ min: 0, max: 3 }),
+        mixedDepthStraddle: fc.boolean(),
       }),
       runs: 30,
       fixedSeeds: [20261214],
@@ -1452,7 +1458,12 @@ describe(`structuralIdentity`, () => {
         {
           name: `equal wide shared DAG`,
           enters: [`equal-dag`],
-          build: (base) => ({ ...base, leafB: base.leafA, fanout: 10 }),
+          build: (base) => ({
+            ...base,
+            leafB: base.leafA,
+            fanout: 10,
+            mixedDepthStraddle: false,
+          }),
         },
         {
           name: `unequal wide shared DAG`,
@@ -1461,16 +1472,45 @@ describe(`structuralIdentity`, () => {
             ...base,
             leafB: (base.leafA + 1) % 4,
             fanout: 10,
+            mixedDepthStraddle: false,
+          }),
+        },
+        {
+          name: `shared object appearing on both sides of MAX_IDENTITY_DEPTH`,
+          enters: [`mixed-depth-straddle`],
+          build: (base) => ({
+            ...base,
+            mixedDepthStraddle: true,
           }),
         },
       ],
     },
-    model: (history) => ({
-      equal: history.leafA === history.leafB,
-      // One read of leaf.v per side (2 total) instead of 2 * fanout^3 reads.
-      maxLeafReads: 4,
-    }),
+    model: (history) =>
+      history.mixedDepthStraddle
+        ? {
+            equal: true,
+            expectDefined: false,
+            maxLeafReads: 4,
+          }
+        : {
+            equal: history.leafA === history.leafB,
+            expectDefined: true,
+            // One read of leaf.v per side (2 total) instead of 2 * fanout^3 reads.
+            maxLeafReads: 4,
+          },
     driver: (history, observe) => {
+      if (history.mixedDepthStraddle) {
+        observe(`reach`, `mixed-depth-straddle`)
+        const shared = { n: { v: history.leafA } }
+        const value = { a: shared, z: { l: { m: shared } } }
+        const id = structuralIdentity(value)
+        observe(`result`, {
+          bothDefined: id !== undefined,
+          identitiesEqual: id === undefined,
+          leafReads: 0,
+        } satisfies SharedIdentityDagObs)
+        return
+      }
       observe(
         `reach`,
         history.leafA === history.leafB ? `equal-dag` : `unequal-dag`,
@@ -1496,10 +1536,13 @@ describe(`structuralIdentity`, () => {
         return violation(`result`, `missing result`, `shared DAG identity`)
       }
       const actual = entry.value as SharedIdentityDagObs
-      if (!actual.bothDefined || actual.identitiesEqual !== expected.equal) {
+      if (
+        actual.bothDefined !== expected.expectDefined ||
+        actual.identitiesEqual !== expected.equal
+      ) {
         return violation(
           `result.identity`,
-          `expected bothDefined=true and equal=${String(expected.equal)}, got ${JSON.stringify(actual)}`,
+          `expected bothDefined=${String(expected.expectDefined)} and equal=${String(expected.equal)}, got ${JSON.stringify(actual)}`,
           `shared DAG identity`,
         )
       }

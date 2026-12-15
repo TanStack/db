@@ -3,6 +3,7 @@ import { compareKeysReversed } from '../utils/array-utils.js'
 import { BTree } from '../utils/btree.js'
 import { areSameValueZeroEqual, normalizeValue } from '../utils/comparison.js'
 import { codedMessage, devBuild } from '../error-message.js'
+import { usesBuiltInOrder } from './index-runtime.js'
 import {
   BaseIndex,
   builtInIndexResolverNames,
@@ -101,7 +102,7 @@ export class BTreeIndex<
       this.valueMap.delete(exact)
       group.buckets?.delete(exact)
     }
-    if (group.keys.size && group.representativeKey === key) {
+    if (group.keys.size && Object.is(group.representativeKey, key)) {
       // Advancing one iterator skips each removed Map slot at most once.
       const [nextKey, nextValue] = (group.nextRepresentative ??=
         group.keys.entries()).next().value as [TKey, any]
@@ -173,6 +174,10 @@ export class BTreeIndex<
 
   protected exactBucketKeys(value: any): Iterable<TKey> | undefined {
     return this.getExactBucket(value)?.keys()
+  }
+
+  get [usesBuiltInOrder](): boolean {
+    return this.constructor === BTreeIndex
   }
 
   [readExactBucket](value: unknown): KeyBucket<TKey> | undefined {

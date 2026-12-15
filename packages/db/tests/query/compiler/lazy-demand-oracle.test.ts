@@ -21,7 +21,7 @@
  * then compares the observed `setDemand` snapshot against the model's active
  * non-null keys.
  */
-import { D2, output } from '@tanstack/db-ivm'
+import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { describe, expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { createCollection } from '../../../src/collection/index.js'
@@ -1068,6 +1068,169 @@ describe(`compiled lazy demand oracle`, () => {
                   value: {
                     ...(entry.value as CompoundObservation),
                     snapshotCalls: 1,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  oracleProperty<
+    { dateOffset: number },
+    { initialContainsBoth: boolean; afterDeleteIsLiveInstance: boolean }
+  >({
+    id: `lazy-demand.compound-live-instance`,
+    law: {
+      statement: `Public compileQuery setDemand callbacks receive live Date key instances rather than a retired row's Date instance after one of two equal-timestamp rows is deleted in a compound join.`,
+      authority: `compileQuery public LazyCollectionCallbacks.setDemand contract in packages/db/src/query/compiler/joins.ts.`,
+      limits: `Compound left join with two distinct Date instances sharing the same timestamp and distinct secondary keys.`,
+    },
+    owns: [`src/query/compiler/joins.ts`],
+    histories: {
+      arbitrary: fc.record({
+        dateOffset: fc.integer({ min: 1, max: 100 }),
+      }),
+      runs: 20,
+      fixedSeeds: [20261214],
+      states: [`shared-date-retire-first`],
+      constructed: [
+        {
+          name: `deleting first equal-timestamp row keeps second live Date instance in setDemand`,
+          enters: [`shared-date-retire-first`],
+          build: (base) => ({ ...base, dateOffset: 1 }),
+        },
+      ],
+    },
+    model: () => ({
+      initialContainsBoth: true,
+      afterDeleteIsLiveInstance: true,
+    }),
+    driver: async (history, observe) => {
+      observe(`reach`, `shared-date-retire-first`)
+      type Ev = { id: number; day: Date; tag: string }
+      type Sl = { id: number; day: Date; tag: string }
+      const left = createCollection<Ev>({
+        id: `live-inst-l-${history.dateOffset}`,
+        getKey: (r) => r.id,
+        sync: { sync: () => {} },
+      })
+      const right = createCollection<Sl>({
+        id: `live-inst-r-${history.dateOffset}`,
+        getKey: (r) => r.id,
+        sync: { sync: () => {} },
+      })
+      try {
+        const ts = 1_700_000_000_000 + history.dateOffset * 1000
+        const dateA = new Date(ts)
+        const dateB = new Date(ts)
+        const graph = new D2()
+        const leftInput = graph.newInput<[number, Ev]>()
+        const rightInput = graph.newInput<[number, Sl]>()
+        const observedSets: Array<Set<unknown>> = []
+        const callbacks: Record<string, LazyCollectionCallbacks> = {}
+        const lazySources = new Set<string>()
+        const { pipeline } = compileQuery(
+          {
+            from: new CollectionRef(left, `ev`),
+            join: [
+              {
+                type: `left`,
+                from: new CollectionRef(right, `sl`),
+                on: new Func(`and`, [
+                  new Func(`eq`, [
+                    new PropRef([`ev`, `day`]),
+                    new PropRef([`sl`, `day`]),
+                  ]),
+                  new Func(`eq`, [
+                    new PropRef([`ev`, `tag`]),
+                    new PropRef([`sl`, `tag`]),
+                  ]),
+                ]),
+              },
+            ],
+          },
+          { ev: leftInput, sl: rightInput },
+          { [left.id]: left, [right.id]: right },
+          {},
+          callbacks,
+          lazySources,
+          {},
+          () => {},
+        )
+        for (const state of Object.values(callbacks)) {
+          state.setDemand = (_plan, keys) => {
+            observedSets.push(new Set(keys))
+          }
+        }
+        pipeline.pipe(output(() => {}))
+        graph.finalize()
+
+        const rowA: Ev = { id: 1, day: dateA, tag: `a` }
+        const rowB: Ev = { id: 2, day: dateB, tag: `b` }
+        leftInput.sendData(
+          new MultiSet([
+            [[1, rowA], 1],
+            [[2, rowB], 1],
+          ]),
+        )
+        graph.run()
+        const initialSet = observedSets[observedSets.length - 1]!
+
+        leftInput.sendData(new MultiSet([[[1, rowA], -1]]))
+        graph.run()
+        const afterSet = observedSets[observedSets.length - 1]!
+
+        observe(`result`, {
+          initialContainsBoth: initialSet.has(dateA) && initialSet.has(dateB),
+          afterDeleteIsLiveInstance:
+            afterSet.size === 1 && afterSet.has(dateB) && !afterSet.has(dateA),
+        })
+      } finally {
+        await left.cleanup()
+        await right.cleanup()
+      }
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(
+          `result`,
+          `missing result`,
+          `live key instance identity`,
+        )
+      }
+      const actual = entry.value as {
+        initialContainsBoth: boolean
+        afterDeleteIsLiveInstance: boolean
+      }
+      if (
+        actual.initialContainsBoth !== expected.initialContainsBoth ||
+        actual.afterDeleteIsLiveInstance !== expected.afterDeleteIsLiveInstance
+      ) {
+        return violation(
+          `result.instances`,
+          `expected ${JSON.stringify(expected)}, observed ${JSON.stringify(actual)}`,
+          `live key instance identity`,
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects retaining retired Date instance after deletion`,
+        history: {
+          constructed: `deleting first equal-timestamp row keeps second live Date instance in setDemand`,
+        },
+        law: `live key instance identity`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    initialContainsBoth: true,
+                    afterDeleteIsLiveInstance: false,
                   },
                 }
               : entry,

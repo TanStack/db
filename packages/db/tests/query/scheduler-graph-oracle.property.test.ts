@@ -39,7 +39,14 @@ import type { ChangeMessage } from '../../src/types.js'
  */
 
 type SchedulerDagHistory = {
-  topology: `forward-chain` | `reverse-chain` | `diamond` | `cycle`
+  topology:
+    | `forward-chain`
+    | `reverse-chain`
+    | `diamond`
+    | `cycle`
+    | `cross-job-requeue`
+    | `mid-run-dependent`
+    | `throw-then-reflush`
   depth: number
   requeueRoot: boolean
 }
@@ -57,6 +64,9 @@ const schedulerDagStates = [
   `diamond`,
   `cycle`,
   `requeue-root`,
+  `cross-job-requeue`,
+  `mid-run-dependent`,
+  `throw-then-reflush`,
 ] as const
 
 function countMapSetOps<T>(fn: () => T): { result: T; ops: number } {
@@ -154,11 +164,14 @@ describe(`scheduler topological and live-query DAG work`, () => {
           `reverse-chain`,
           `diamond`,
           `cycle`,
+          `cross-job-requeue`,
+          `mid-run-dependent`,
+          `throw-then-reflush`,
         ),
         depth: fc.integer({ min: 25, max: 60 }),
         requeueRoot: fc.boolean(),
       }),
-      runs: 40,
+      runs: 50,
       fixedSeeds: [20261214],
       states: schedulerDagStates,
       constructed: [
@@ -202,9 +215,69 @@ describe(`scheduler topological and live-query DAG work`, () => {
             requeueRoot: false,
           }),
         },
+        {
+          name: `cross-job requeue blocks waiting dependent`,
+          enters: [`cross-job-requeue`],
+          build: (base) => ({
+            ...base,
+            topology: `cross-job-requeue`,
+            depth: 25,
+            requeueRoot: false,
+          }),
+        },
+        {
+          name: `mid-run dependent waits for dependency self-requeue`,
+          enters: [`mid-run-dependent`],
+          build: (base) => ({
+            ...base,
+            topology: `mid-run-dependent`,
+            depth: 25,
+            requeueRoot: false,
+          }),
+        },
+        {
+          name: `throwing prerequisite does not strand waiters on next flush`,
+          enters: [`throw-then-reflush`],
+          build: (base) => ({
+            ...base,
+            topology: `throw-then-reflush`,
+            depth: 25,
+            requeueRoot: false,
+          }),
+        },
       ],
     },
     model: (history) => {
+      if (history.topology === `cross-job-requeue`) {
+        // Nodes: 0=X (runs twice), 1=B, 2=A (waits on X -> runs after X2).
+        return {
+          shouldThrow: false,
+          nodeCount: 3,
+          edges: [[0, 2]],
+          expectedRootRuns: 2,
+          maxOps: 150,
+        }
+      }
+      if (history.topology === `mid-run-dependent`) {
+        // Nodes: 0=D (runs twice), 1=W (scheduled during D#1 with dep [0] -> runs after D#2).
+        return {
+          shouldThrow: false,
+          nodeCount: 2,
+          edges: [[0, 1]],
+          expectedRootRuns: 2,
+          maxOps: 150,
+        }
+      }
+      if (history.topology === `throw-then-reflush`) {
+        // Nodes: 0=X (throws on 1st flush), 1=A (waits on X -> drains on 2nd flush).
+        return {
+          shouldThrow: false,
+          nodeCount: 2,
+          edges: [[0, 1]],
+          expectedRootRuns: 1,
+          maxOps: 150,
+        }
+      }
       const { nodeCount, edges } = buildSchedulerDagEdges(history)
       return {
         shouldThrow: history.topology === `cycle`,
@@ -218,6 +291,132 @@ describe(`scheduler topological and live-query DAG work`, () => {
     driver: (history, observe) => {
       observe(`reach`, history.topology)
       if (history.requeueRoot) observe(`reach`, `requeue-root`)
+      const scheduler = new Scheduler()
+      const contextId = Symbol(`dag`)
+
+      if (history.topology === `cross-job-requeue`) {
+        const runOrder: Array<number> = []
+        const runCounts = [0, 0, 0]
+        const runX = () => {
+          runCounts[0]!++
+          runOrder.push(0)
+        }
+        scheduler.schedule({
+          contextId,
+          jobId: 2,
+          dependencies: [0],
+          run: () => {
+            runCounts[2]!++
+            runOrder.push(2)
+          },
+        })
+        scheduler.schedule({ contextId, jobId: 0, run: runX })
+        scheduler.schedule({
+          contextId,
+          jobId: 1,
+          run: () => {
+            runCounts[1]!++
+            runOrder.push(1)
+            scheduler.schedule({ contextId, jobId: 0, run: runX })
+          },
+        })
+        let threw = false
+        const { ops } = countMapSetOps(() => {
+          try {
+            scheduler.flush(contextId)
+          } catch {
+            threw = true
+          }
+        })
+        observe(`result`, {
+          threw,
+          runOrder,
+          runCounts,
+          ops,
+        } satisfies SchedulerDagObservation)
+        return
+      }
+
+      if (history.topology === `mid-run-dependent`) {
+        const runOrder: Array<number> = []
+        const runCounts = [0, 0]
+        const runD = () => {
+          runCounts[0]!++
+          runOrder.push(0)
+          if (runCounts[0] === 1) {
+            scheduler.schedule({
+              contextId,
+              jobId: 1,
+              dependencies: [0],
+              run: () => {
+                runCounts[1]!++
+                runOrder.push(1)
+              },
+            })
+            scheduler.schedule({ contextId, jobId: 0, run: runD })
+          }
+        }
+        scheduler.schedule({ contextId, jobId: 0, run: runD })
+        let threw = false
+        const { ops } = countMapSetOps(() => {
+          try {
+            scheduler.flush(contextId)
+          } catch {
+            threw = true
+          }
+        })
+        observe(`result`, {
+          threw,
+          runOrder,
+          runCounts,
+          ops,
+        } satisfies SchedulerDagObservation)
+        return
+      }
+
+      if (history.topology === `throw-then-reflush`) {
+        const runOrder: Array<number> = []
+        const runCounts = [0, 0]
+        scheduler.schedule({
+          contextId,
+          jobId: 0,
+          run: () => {
+            runCounts[0]!++
+            runOrder.push(0)
+            throw new Error(`prerequisite failed`)
+          },
+        })
+        scheduler.schedule({
+          contextId,
+          jobId: 1,
+          dependencies: [0],
+          run: () => {
+            runCounts[1]!++
+            runOrder.push(1)
+          },
+        })
+        let secondFlushThrew = false
+        const { ops } = countMapSetOps(() => {
+          try {
+            scheduler.flush(contextId)
+          } catch {
+            // Expected first-flush callback throw; next flush must drain waiter A.
+          }
+          try {
+            scheduler.flush(contextId)
+          } catch {
+            secondFlushThrew = true
+          }
+        })
+        observe(`result`, {
+          threw: secondFlushThrew,
+          runOrder,
+          runCounts,
+          ops,
+        } satisfies SchedulerDagObservation)
+        return
+      }
+
       const { nodeCount, edges, scheduleOrder } =
         buildSchedulerDagEdges(history)
       const depsByNode: Array<Array<number>> = Array.from(
@@ -226,8 +425,6 @@ describe(`scheduler topological and live-query DAG work`, () => {
       )
       for (const [from, to] of edges) depsByNode[to]!.push(from)
 
-      const scheduler = new Scheduler()
-      const contextId = Symbol(`dag`)
       const runOrder: Array<number> = []
       const runCounts = Array<number>(nodeCount).fill(0)
 

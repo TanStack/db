@@ -567,10 +567,11 @@ function analyzeWhereClause(
   let hasNamespaceOnlyRef = false
   let hasExternalBinding = false
 
-  /**
-   * Recursively collect all table aliases referenced in an expression
-   */
-  function collectSources(expr: BasicExpression | any): void {
+  // Iteratively collect all table aliases referenced in the expression so deep
+  // nested AND/OR trees do not overflow the JavaScript call stack.
+  const stack: Array<BasicExpression | any> = [clause]
+  while (stack.length > 0) {
+    const expr = stack.pop()!
     switch (expr.type) {
       case `ref`:
         if (
@@ -595,24 +596,18 @@ function analyzeWhereClause(
         }
         break
       case `func`:
-        // Recursively analyze function arguments (e.g., eq, gt, and, or)
+      case `agg`:
         if (expr.args) {
-          expr.args.forEach(collectSources)
+          for (let i = expr.args.length - 1; i >= 0; i--) {
+            stack.push(expr.args[i])
+          }
         }
         break
       case `val`:
         // Values don't reference any sources
         break
-      case `agg`:
-        // Aggregates can reference sources in their arguments
-        if (expr.args) {
-          expr.args.forEach(collectSources)
-        }
-        break
     }
   }
-
-  collectSources(clause)
 
   return {
     expression: clause,

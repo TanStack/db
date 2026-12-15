@@ -637,6 +637,7 @@ describe(`BTree Map oracle`, () => {
     takeCount: number
     fromOffset: number | null
     reversed: boolean
+    tiedNanRemoval: boolean
   }
 
   type BTreeTakeWorkObs = {
@@ -649,6 +650,7 @@ describe(`BTree Map oracle`, () => {
     `asc-from-cursor`,
     `desc-from-end`,
     `desc-from-cursor`,
+    `tied-nan-removal`,
   ] as const
 
   oracleProperty<
@@ -657,9 +659,9 @@ describe(`BTree Map oracle`, () => {
   >({
     id: `btree-map.take-sequential-work`,
     law: {
-      statement: `For every BTreeIndex take/takeFromStart/takeReversed/takeReversedFromEnd call returning k keys from an N-key index, the returned keys match sorted order and comparator invocations stay O(log N) rather than O(k log N) root re-seeks.`,
+      statement: `For every BTreeIndex take/takeFromStart/takeReversed/takeReversedFromEnd call returning k keys from an N-key index (including tied groups after removing a NaN representative key), the returned keys match live sorted order and comparator invocations stay O(log N) rather than O(k log N) root re-seeks.`,
       authority: `AGENTS.md Algorithm Efficiency rule and src/indexes/btree-index.ts take contract.`,
-      limits: `Distinct numeric keys 1..N (N=200..500), k=30..80, both directions with and without cursor.`,
+      limits: `Numeric keys 1..N (N=200..500), k=30..80, both directions with and without cursor, plus tied NaN key removal.`,
     },
     owns: [`src/utils/btree.ts`, `src/indexes/btree-index.ts`],
     histories: {
@@ -671,6 +673,7 @@ describe(`BTree Map oracle`, () => {
           fc.integer({ min: 20, max: 120 }),
         ),
         reversed: fc.boolean(),
+        tiedNanRemoval: fc.boolean(),
       }),
       runs: 40,
       fixedSeeds: [20261214],
@@ -685,6 +688,7 @@ describe(`BTree Map oracle`, () => {
             takeCount: 60,
             fromOffset: null,
             reversed: false,
+            tiedNanRemoval: false,
           }),
         },
         {
@@ -696,6 +700,7 @@ describe(`BTree Map oracle`, () => {
             takeCount: 60,
             fromOffset: 100,
             reversed: false,
+            tiedNanRemoval: false,
           }),
         },
         {
@@ -707,6 +712,7 @@ describe(`BTree Map oracle`, () => {
             takeCount: 60,
             fromOffset: null,
             reversed: true,
+            tiedNanRemoval: false,
           }),
         },
         {
@@ -718,11 +724,23 @@ describe(`BTree Map oracle`, () => {
             takeCount: 60,
             fromOffset: 100,
             reversed: true,
+            tiedNanRemoval: false,
+          }),
+        },
+        {
+          name: `tied NaN key removed before singleton takeFromStart`,
+          enters: [`tied-nan-removal`],
+          build: (base) => ({
+            ...base,
+            tiedNanRemoval: true,
           }),
         },
       ],
     },
     model: (history) => {
+      if (history.tiedNanRemoval) {
+        return { keys: [2], maxComparisons: 20 }
+      }
       const all = Array.from({ length: history.size }, (_, i) => i + 1)
       let slice: Array<number>
       if (!history.reversed) {
@@ -743,6 +761,16 @@ describe(`BTree Map oracle`, () => {
       }
     },
     driver: (history, observe) => {
+      if (history.tiedNanRemoval) {
+        observe(`reach`, `tied-nan-removal`)
+        const index = new BTreeIndex<number>(0, new PropRef([`score`]), `score`)
+        index.add(Number.NaN, { id: Number.NaN, score: 1 })
+        index.add(2, { id: 2, score: 1 })
+        index.remove(Number.NaN, { id: Number.NaN, score: 1 })
+        const keys = index.takeFromStart(1)
+        observe(`result`, { keys, comparisons: 0 } satisfies BTreeTakeWorkObs)
+        return
+      }
       observe(
         `reach`,
         history.reversed

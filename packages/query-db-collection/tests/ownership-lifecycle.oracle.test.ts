@@ -1705,7 +1705,7 @@ oracleProperty<
         queryClient,
         syncMode: `on-demand`,
         getKey: (row) => row.id,
-        queryFn: async (ctx) => {
+        queryFn: (ctx) => {
           const where = ctx.meta?.loadSubsetOptions?.where
           const id =
             where &&
@@ -1714,7 +1714,7 @@ oracleProperty<
             typeof where.args[1].value === `number`
               ? where.args[1].value
               : 1
-          return [{ id, v: id + history.valueOffset }]
+          return Promise.resolve([{ id, v: id + history.valueOffset }])
         },
       }),
     )

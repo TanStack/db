@@ -615,19 +615,24 @@ describe(`optimizer residual convergence`, () => {
   oracleProperty({
     id: `optimizer-semantics.deep-and-stack-safety`,
     law: {
-      statement: `Deep left-nested AND chains (up to 4,000 conjuncts) optimize without overflowing the JavaScript call stack and publish the exact rows matching every conjunct.`,
-      authority: `AGENTS.md Algorithm Efficiency rule and src/query/optimizer.ts splitAndClauses contract.`,
-      limits: `Enumerated depths 50, 500, and 4,000 on a single-source query.`,
+      statement: `Deep left-nested AND and OR chains (up to 4,000 terms with decisive true, false, and null/UNKNOWN operands) optimize and compile without overflowing the JavaScript call stack and publish the exact rows matching the independent 3VL model.`,
+      authority: `AGENTS.md Algorithm Efficiency rule and src/query/optimizer.ts / evaluators.ts SQL 3VL logical contract.`,
+      limits: `Enumerated operators AND/OR at depths 50 and 4,000 with decisive matching, rejecting, and nullish rows.`,
     },
     owns: [
       `src/query/optimizer.ts#optimizeQuery`,
       `src/query/ir.ts#collectPropRefs`,
       `src/query/compiler/evaluators.ts`,
     ],
-    histories: [50, 500, 4000],
-    label: (depth) =>
-      `optimizes ${depth} nested AND conjuncts without stack overflow`,
-    resolve: (depth) => ({ depth }),
+    histories: [
+      { op: `and` as const, depth: 50 },
+      { op: `and` as const, depth: 4000 },
+      { op: `or` as const, depth: 50 },
+      { op: `or` as const, depth: 4000 },
+    ],
+    label: ({ op, depth }) =>
+      `optimizes ${depth} nested ${op.toUpperCase()} terms without stack overflow`,
+    resolve: (spec) => spec,
     model: recordedAssertionJudgment,
     driver: (plan, observe) =>
       recordAssertionJudgment(
@@ -635,15 +640,35 @@ describe(`optimizer residual convergence`, () => {
         plan,
         observe,
         async () => {
-          const col = createCollection<{ id: number; v: number }, number>({
-            id: `deep-and-stack-${plan.depth}`,
+          type DeepRow = { id: number; v: number | null; keep: boolean }
+          const sourceRows: Array<DeepRow> = [
+            { id: 1, v: 1, keep: true },
+            { id: 2, v: 0, keep: true },
+            { id: 3, v: null, keep: true },
+            { id: 4, v: 1, keep: false },
+          ]
+          // Independent 3VL model:
+          // - AND: eq(v, 1) AND (depth copies of gte(id, 0)) AND eq(keep, true)
+          //   => only rows with v === 1 && id >= 0 && keep === true
+          // - OR: eq(v, 999) OR (depth copies of eq(v, -1)) OR eq(v, 1)
+          //   => only rows with v === 1 (null yields UNKNOWN, not true)
+          const expectedIds = sourceRows
+            .filter((row) =>
+              plan.op === `and`
+                ? row.v === 1 && row.id >= 0 && row.keep === true
+                : row.v === 1,
+            )
+            .map((row) => row.id)
+          const col = createCollection<DeepRow, number>({
+            id: `deep-${plan.op}-stack-${plan.depth}`,
             getKey: (row) => row.id,
             startSync: true,
             sync: {
               sync: ({ begin, write, commit, markReady }) => {
                 begin()
-                write({ type: `insert`, value: { id: 1, v: 1 } })
-                write({ type: `insert`, value: { id: 2, v: 0 } })
+                for (const row of sourceRows) {
+                  write({ type: `insert`, value: row })
+                }
                 commit()
                 markReady()
                 return () => {}
@@ -652,18 +677,25 @@ describe(`optimizer residual convergence`, () => {
           })
           const q = createLiveQueryCollection((qb) =>
             qb.from({ r: col }).where(({ r }) => {
-              let expr = eq(r.v, 1)
-              for (let i = 0; i < plan.depth; i++) {
-                expr = and(expr, gte(r.id, 0))
+              if (plan.op === `and`) {
+                let expr = eq(r.v, 1)
+                for (let i = 0; i < plan.depth; i++) {
+                  expr = and(expr, gte(r.id, 0))
+                }
+                return and(expr, eq(r.keep, true))
               }
-              return expr
+              let expr = eq(r.v, 999)
+              for (let i = 0; i < plan.depth; i++) {
+                expr = or(expr, eq(r.v, -1))
+              }
+              return or(expr, eq(r.v, 1))
             }),
           )
           try {
             await q.preload()
-            expect(q.toArray.map(({ id, v }) => ({ id, v }))).toEqual([
-              { id: 1, v: 1 },
-            ])
+            expect(q.toArray.map((r) => r.id).sort((a, b) => a - b)).toEqual(
+              expectedIds,
+            )
           } finally {
             await q.cleanup()
             await col.cleanup()

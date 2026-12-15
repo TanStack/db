@@ -422,12 +422,14 @@ export function processJoins(
         }
 
         // Track active demand keys incrementally by canonical equality identity
-        // so unchanged or small-delta batches stay O(|batch|) and value-equal
-        // keys (e.g. distinct Date instances) share one reference count.
+        // Maintain canonical equality ref-counts for O(|delta|) eager demand
+        // netting alongside exact live key instance counts so public setDemand
+        // callbacks always observe live key instances (never a retired Date).
         const activeKeyRefCounts = new Map<
           string,
           { key: unknown; count: number }
         >()
+        const liveKeyInstanceCounts = new Map<unknown, number>()
         const activePipelineWithLoading: IStreamBuilder<
           [key: string, value: JoinInputValue]
         > = activePipeline.pipe(
@@ -471,8 +473,17 @@ export function processJoins(
               const isPositive = current !== undefined && current.weight > 0
               if (info.wasPositive === isPositive) continue
               const key = isPositive ? current.key : info.key
-              const canonical = valueIdentity.serializeEquality(key)
               const step = isPositive ? 1 : -1
+              const nextInstanceCount =
+                (liveKeyInstanceCounts.get(key) ?? 0) + step
+              if (nextInstanceCount > 0) {
+                liveKeyInstanceCounts.set(key, nextInstanceCount)
+                activeDemandKeys.add(key)
+              } else {
+                liveKeyInstanceCounts.delete(key)
+                activeDemandKeys.delete(key)
+              }
+              const canonical = valueIdentity.serializeEquality(key)
               const pending = canonicalDeltas.get(canonical)
               if (pending) pending.delta += step
               else canonicalDeltas.set(canonical, { key, delta: step })
@@ -488,14 +499,12 @@ export function processJoins(
                   entry.count += step
                 } else {
                   activeKeyRefCounts.set(canonical, { key, count: step })
-                  activeDemandKeys.add(key)
                   ;(added ??= []).push(key)
                 }
               } else if (entry) {
                 entry.count += step
                 if (entry.count <= 0) {
                   activeKeyRefCounts.delete(canonical)
-                  activeDemandKeys.delete(entry.key)
                   ;(removed ??= []).push(entry.key)
                 }
               }

@@ -17,7 +17,7 @@
  */
 import { expect } from 'vitest'
 import fc from 'fast-check'
-import { createCollection, createLiveQueryCollection, eq } from '../src'
+import { IR, createCollection, createLiveQueryCollection, eq } from '../src'
 import { CollectionSubscription } from '../src/collection/subscription'
 import {
   expectNotificationHistory,
@@ -332,7 +332,12 @@ oracleProperty({
  * (enter) must still be notified in exact registration order.
  */
 type EqualityRoutingHistory = {
-  kind: `single-update-fanout` | `bucket-move` | `bilinear-batch`
+  kind:
+    | `single-update-fanout`
+    | `bucket-move`
+    | `bilinear-batch`
+    | `qualified-prop-ref`
+    | `throwing-value-conversion`
   subscriberCount: number
   targetIndex: number
   nextValue: number
@@ -343,12 +348,15 @@ type EqualityRoutingObservation = {
   targetValues: Array<number | undefined>
   deliveredChangeCount: number
   emitEventCalls: number
+  commitThrew: boolean
 }
 
 const equalityRoutingStates = [
   `single-update-fanout`,
   `bucket-move`,
   `bilinear-batch`,
+  `qualified-prop-ref`,
+  `throwing-value-conversion`,
 ] as const
 
 oracleProperty<
@@ -358,13 +366,14 @@ oracleProperty<
     targetValues: Array<number | undefined>
     maxDeliveredChanges: number
     maxEmitEventCalls: number
+    commitThrew: boolean
   }
 >({
   id: `notification-laws.equality-subscription-routing`,
   law: {
-    statement: `For every collection with M disjoint equality-scoped subscriptions, publishing B changes delivers exact enter/update/exit notifications in registration order while calling emitEvents O(B) times with O(B) total change messages rather than O(B * M).`,
+    statement: `For every collection with M disjoint equality-scoped subscriptions (including explicitly alias-qualified PropRefs and rows with throwing value conversions), publishing B changes never throws and delivers exact enter/update/exit notifications in registration order while calling emitEvents O(B) times with O(B) total change messages rather than O(B * M).`,
     authority: `AGENTS.md Algorithm Efficiency rule and CollectionChangesManager subscription publication contract.`,
-    limits: `Disjoint primitive equality predicates (eq(r.group, i)) across M=30..80 subscriptions on an eager collection.`,
+    limits: `Disjoint primitive equality predicates across M=30..80 subscriptions on an eager collection, plus qualified PropRef and throwing Date.getTime() edge cases.`,
   },
   owns: [`src/collection/changes.ts`],
   histories: {
@@ -373,12 +382,14 @@ oracleProperty<
         `single-update-fanout`,
         `bucket-move`,
         `bilinear-batch`,
+        `qualified-prop-ref`,
+        `throwing-value-conversion`,
       ),
       subscriberCount: fc.integer({ min: 30, max: 80 }),
       targetIndex: fc.integer({ min: 0, max: 29 }),
       nextValue: fc.integer({ min: 100, max: 999 }),
     }),
-    runs: 30,
+    runs: 35,
     fixedSeeds: [20261214],
     states: equalityRoutingStates,
     constructed: [
@@ -411,17 +422,50 @@ oracleProperty<
           subscriberCount: 50,
         }),
       },
+      {
+        name: `explicitly qualified PropRef equality subscription receives matching updates`,
+        enters: [`qualified-prop-ref`],
+        build: (base) => ({
+          ...base,
+          kind: `qualified-prop-ref`,
+          subscriberCount: 40,
+          targetIndex: 3,
+        }),
+      },
+      {
+        name: `throwing Date.getTime() conversion isolates error and delivers to unfiltered listener`,
+        enters: [`throwing-value-conversion`],
+        build: (base) => ({
+          ...base,
+          kind: `throwing-value-conversion`,
+          subscriberCount: 30,
+          targetIndex: 0,
+        }),
+      },
     ],
   },
   model: (history) => {
     const m = history.subscriberCount
     const idx = history.targetIndex % m
-    if (history.kind === `single-update-fanout`) {
+    if (history.kind === `throwing-value-conversion`) {
+      return {
+        notifiedSubscribers: [0],
+        targetValues: [history.nextValue],
+        maxDeliveredChanges: 2,
+        maxEmitEventCalls: 2,
+        commitThrew: false,
+      }
+    }
+    if (
+      history.kind === `single-update-fanout` ||
+      history.kind === `qualified-prop-ref`
+    ) {
       return {
         notifiedSubscribers: [idx],
         targetValues: [history.nextValue],
         maxDeliveredChanges: 2,
         maxEmitEventCalls: 2,
+        commitThrew: false,
       }
     }
     if (history.kind === `bucket-move`) {
@@ -432,6 +476,7 @@ oracleProperty<
         targetValues: [undefined, history.nextValue],
         maxDeliveredChanges: 4,
         maxEmitEventCalls: 4,
+        commitThrew: false,
       }
     }
     return {
@@ -440,6 +485,7 @@ oracleProperty<
       // O(M) total delivered changes across all M subscribers (not O(M^2)).
       maxDeliveredChanges: m + 4,
       maxEmitEventCalls: m + 4,
+      commitThrew: false,
     }
   },
   driver: async (history, observe) => {
@@ -447,7 +493,7 @@ oracleProperty<
     const m = history.subscriberCount
     const idx = history.targetIndex % m
     const dest = (idx + 1) % m
-    type GroupRow = { id: number; group: number; v: number }
+    type GroupRow = { id: number; group: unknown; v: number }
     let beginFn!: () => void
     let writeFn!: (msg: {
       type: `insert` | `update` | `delete`
@@ -472,6 +518,79 @@ oracleProperty<
     })
     const subs: Array<ReturnType<typeof col.subscribeChanges>> = []
     try {
+      if (history.kind === `throwing-value-conversion`) {
+        markReadyFn()
+        const notifiedSubscribers: Array<number> = []
+        let unfilteredValue: number | undefined
+        subs.push(
+          col.subscribeChanges((changes) => {
+            if (changes.length > 0) {
+              notifiedSubscribers.push(0)
+              unfilteredValue = changes[0]!.value.v
+            }
+          }),
+        )
+        subs.push(
+          col.subscribeChanges(
+            (changes) => {
+              if (changes.length > 0) notifiedSubscribers.push(1)
+            },
+            { where: (r) => eq(r.group, `match`) },
+          ),
+        )
+        class ThrowingDate extends Date {
+          override getTime(): number {
+            throw new Error(`boom getTime`)
+          }
+        }
+        let emitEventCalls = 0
+        let deliveredChangeCount = 0
+        let commitThrew = false
+        const origEmit = Object.getOwnPropertyDescriptor(
+          CollectionSubscription.prototype,
+          `emitEvents`,
+        )!
+        Object.defineProperty(CollectionSubscription.prototype, `emitEvents`, {
+          ...origEmit,
+          value: function (
+            this: CollectionSubscription,
+            changes: Array<unknown>,
+          ) {
+            emitEventCalls++
+            deliveredChangeCount += changes.length
+            return Reflect.apply(origEmit.value, this, [changes])
+          },
+        })
+        try {
+          beginFn()
+          writeFn({
+            type: `insert`,
+            value: {
+              id: 1,
+              group: new ThrowingDate(0),
+              v: history.nextValue,
+            },
+          })
+          commitFn()
+        } catch {
+          commitThrew = true
+        } finally {
+          Object.defineProperty(
+            CollectionSubscription.prototype,
+            `emitEvents`,
+            origEmit,
+          )
+        }
+        observe(`result`, {
+          notifiedSubscribers,
+          targetValues: [unfilteredValue],
+          deliveredChangeCount,
+          emitEventCalls,
+          commitThrew,
+        } satisfies EqualityRoutingObservation)
+        return
+      }
+
       beginFn()
       for (let i = 0; i < m; i++) {
         writeFn({ type: `insert`, value: { id: i + 1, group: i, v: i } })
@@ -495,10 +614,18 @@ oracleProperty<
               else map.set(c.key, c.value.v)
             }
           },
-          {
-            includeInitialState: true,
-            where: (r) => eq(r.group, subIndex),
-          },
+          history.kind === `qualified-prop-ref`
+            ? {
+                includeInitialState: true,
+                whereExpression: eq(
+                  new IR.PropRef([`source`, `group`], `source`),
+                  new IR.Value(subIndex),
+                ),
+              }
+            : {
+                includeInitialState: true,
+                where: (r) => eq(r.group, subIndex),
+              },
         )
         subs.push(sub)
       }
@@ -523,7 +650,10 @@ oracleProperty<
       })
       try {
         beginFn()
-        if (history.kind === `single-update-fanout`) {
+        if (
+          history.kind === `single-update-fanout` ||
+          history.kind === `qualified-prop-ref`
+        ) {
           writeFn({
             type: `update`,
             value: { id: idx + 1, group: idx, v: history.nextValue },
@@ -560,6 +690,7 @@ oracleProperty<
         targetValues,
         deliveredChangeCount,
         emitEventCalls,
+        commitThrew: false,
       } satisfies EqualityRoutingObservation)
     } finally {
       for (const s of subs) s.unsubscribe()
@@ -572,6 +703,13 @@ oracleProperty<
       return violation(`result`, `missing result`, `equality routing delivery`)
     }
     const actual = entry.value as EqualityRoutingObservation
+    if (actual.commitThrew !== expected.commitThrew) {
+      return violation(
+        `result.commitThrew`,
+        `expected commitThrew=${String(expected.commitThrew)}, got ${String(actual.commitThrew)}`,
+        `equality routing delivery`,
+      )
+    }
     if (
       JSON.stringify(actual.notifiedSubscribers) !==
         JSON.stringify(expected.notifiedSubscribers) ||

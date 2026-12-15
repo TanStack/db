@@ -97,17 +97,21 @@ export const ROW = 4
 /** An ordered Effect's publication also compares a class instance by identity. */
 const PUBLICATION = 8
 
+// Private subclass so multi-partner memo slots can never be confused with (or
+// mutate) a caller-supplied WeakSet operand.
+class PartnerWeakSet extends WeakSet<object> {}
+
 interface DeepEqualsMemo {
   // Most DAG nodes match a single partner, so store it directly and promote to
-  // a WeakSet only when the same `a` proves equal to a second distinct `b`.
-  equal: WeakMap<object, object | WeakSet<object>>
+  // a PartnerWeakSet only when the same `a` proves equal to a second distinct `b`.
+  equal: WeakMap<object, object | PartnerWeakSet>
   cycleHits: number
 }
 
 function hasProvenEqual(memo: DeepEqualsMemo, a: object, b: object): boolean {
   const entry = memo.equal.get(a)
   if (entry === undefined) return false
-  return entry === b || (entry instanceof WeakSet && entry.has(b))
+  return entry === b || (entry instanceof PartnerWeakSet && entry.has(b))
 }
 
 function recordProvenEqual(memo: DeepEqualsMemo, a: object, b: object): void {
@@ -116,11 +120,11 @@ function recordProvenEqual(memo: DeepEqualsMemo, a: object, b: object): void {
     memo.equal.set(a, b)
     return
   }
-  if (entry instanceof WeakSet) {
+  if (entry instanceof PartnerWeakSet) {
     entry.add(b)
     return
   }
-  memo.equal.set(a, new WeakSet([entry, b]))
+  memo.equal.set(a, new PartnerWeakSet([entry, b]))
 }
 
 /**
@@ -139,8 +143,14 @@ export function deepEqualsInternal(
 ): boolean {
   const draft = mode & DRAFT
   // Handle strict equality (primitives, same reference); a row value tells
-  // -0 from 0.
-  if ((!(mode & ROW) && a === b) || Object.is(a, b)) return true
+  // -0 from 0. If `a` is already an active ancestor bound to another partner,
+  // mark a cycle hit so enclosing subtrees are not memoized as cycle-free.
+  if ((!(mode & ROW) && a === b) || Object.is(a, b)) {
+    if (memo && typeof a === `object` && a !== null && visited?.has(a)) {
+      memo.cycleHits++
+    }
+    return true
+  }
 
   // Handle null/undefined
   if (a == null || b == null) return false
