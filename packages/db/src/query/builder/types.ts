@@ -613,7 +613,8 @@ export type OrderByCallback<TContext extends Context> = (
  *
  * Combines direction and null handling with string-specific sorting options.
  * The intersection with StringCollationConfig allows lexical, locale-aware,
- * or custom local string sorting.
+ * or custom local string sorting. Nulls default to first in either direction.
+ * See the [sorting law](https://tanstack.com/db/latest/docs/guides/sorting).
  */
 export type OrderByOptions = {
   direction?: OrderByDirection
