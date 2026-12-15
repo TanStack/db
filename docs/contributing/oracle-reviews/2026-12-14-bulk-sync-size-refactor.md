@@ -992,3 +992,119 @@ Exact commands, compact reports, hashes and controls are retained in
 ```sh
 pnpm exec oracle-gaps --package packages/db --source src/utils/btree.ts --config .tmp/pr2582-btree-complete.config.ts --seed 20261215 --contexts 2 --mutants .tmp/pr2582-btree-complete/mutants --out .tmp/pr2582-btree-complete/gaps --daemon
 ```
+
+## Metadata cache after facade rollback (2026-12-15)
+
+A legal facade history exposed retention that ordinary delete tests missed.
+Start an active empty bucket, insert a fresh row, prepare its flush, then roll
+back as for a failed root commit. Retract that row before the next successful
+flush. Public rows return to empty, but the old previous-row enrichment cached
+its deleted key before rollback discarded the event. Repeating four fresh keys
+left all four cached after successful cancellation.
+
+The existing facade rollback owner now generates this family alongside ordinary
+published insert/delete rounds. A simple input-derived baseline supplies the
+expected rows and allowed retained keys. It uses zero to three baseline rows,
+one to six rounds and varied payloads. The constructed mixed schedule preserves
+each base's other inputs. A second construction retains current rows and reads
+them repeatedly at the same completed cut. Expected values do not use cache or
+adapter internals.
+
+- **Law and authority:** architecture law 13 bounds state by retained rows and
+  unfinished publication work. Its coherent-publication contract supplies the
+  rollback/retry history. The existing speed-shortcut cost decision protects
+  current-row enrichment reuse without requiring wrapper identity.
+- **RED:** unchanged `ac806e3b8` fails `facade retained-state space` at
+  `settled facade`, with `metadata retained retracted keys`. The smallest
+  reduced history has no baseline rows and one rollback/cancellation round.
+  The original four-round probe remains a fixed input to the same judgment.
+- **Repair:** previous-row event snapshots reuse cached enrichment when
+  available, but no longer populate the current-row cache on a miss. Public
+  reads and published current-row enrichment retain their caching behavior.
+  This preserves the consolidated enrichment helper and removes an unused
+  cache write from previous-row handling.
+- **Reach and sensitivity:** the mixed construction requires both rollback
+  cancellation and ordinary deletion. The nonempty construction requires
+  repeated current-row reads. Each requires five histories per campaign, and
+  all three missing-state controls reject their intended omissions. Bound
+  wrong-key and wrong-row calibrations use the shared comparison. Restoring
+  previous-row caching reproduces the original violation.
+- **Candidate accounting:** an initial extra delete fixed retention and passed
+  7,181 neighboring checks, but two benchmark brackets showed consistent
+  4–7% increases despite passing gates. That candidate was not committed. The
+  revised helper avoids the write instead. Its unchanged-source bracket gives
+  write means 0.95×/1.01× and cold means 0.98×/1.02× against the controls.
+  Both gates pass. One cold diagnostic occurs only against the first control.
+  The existing optimistic right-delete scaling cliff remains.
+- **Limits:** this is the real D2/facade component path, with public facade
+  rows and private row-keyed metadata cardinality. It does not establish total
+  heap usage, a complete root-query commit path or optimistic-held rollback.
+  A delete still materializes its previous-row event value. No minimum total
+  allocation or universal latency claim follows.
+
+Raw probes, RED histories, restored-source controls and candidate measurements
+are retained under `/tmp/pr2582-cache-rollback-probe.log`,
+`/tmp/pr2582-cache-controls`, `/tmp/pr2582-cache-final-controls`,
+`/tmp/pr2582-cache-verify-evidence`, `/tmp/pr2582-cache-speed-evidence`,
+`/tmp/pr2582-cache-speed2-evidence` and
+`/tmp/pr2582-cache-candidate2-speed-evidence`. The corrected source's final
+mutation and size reports remain pending until recorded below.
+
+Final cache validation uses source SHA256
+`7f448f8a77851dcbbae67003e5801e0a9d94d7ba68a4c5d2135bc5fa7760ef08`
+and owner SHA256
+`d646ee28c7db33f3691945df46c7f4dd6a5bec83f77f6cbe233a543b1bdc4f9e`.
+Both match the restored local files and the remote before/after hashes.
+Full eight-file validation passes **7,185/7,185**, including the 30-check facade
+owner. Core typechecking, the 660-name minifier-cache check and all three
+missing-state controls pass. Run `fab2223d9548`, seed 20261215, rejects **9/9**
+changed-line mutations, including the authored original defect, with zero
+production crashes or nondeterminism. Both 30-check baselines pass. This is a
+partial changed-line check, not full source closure.
+
+The native-work observation matters: site counts alone left four cache-work
+mutations open. A direct Collection retains an authored getter that always
+returns the same row value. Two unchanged public reads must perform at most
+one native getter read per retained row. Normal warm reads perform zero;
+clearing the cache before each read performs two. This is a property-read
+counter, not a wrapper-identity or total-allocation assertion. The shared
+comparison rejects all four mutations under `enrichment cache work`. A bound
+wrong-work calibration uses the same observation and comparison. Runtime
+failures from missing enrichment now reject the product law instead of
+escaping its observation.
+
+The final size report keeps the package **104 B smaller in gzip**, with
+**25 B more Brotli**. The eager app is **44 B smaller in gzip**, with
+**96 B more Brotli**. The initial extra-delete candidate measured package
+-98 B gzip/-16 B Brotli and app -41 B gzip/+182 B Brotli. The revised helper
+improves eager-app compression and avoids that candidate's repeated benchmark
+slowdown. Its package Brotli tradeoff remains explicit. These are required
+cache-correctness candidates, not an all-formats reduction claim.
+
+Final evidence is retained in `/tmp/pr2582-cache-native-work-final-evidence`,
+`/tmp/pr2582-cache-native-work-controls`,
+`/tmp/pr2582-cache-candidate2-size-evidence` and
+`/tmp/pr2582-cache-candidate2-speed-evidence`. A first size attempt failed while
+installing the merge-base worktree. The staged baseline install and repeated
+size command then passed. Its benchmark gates had already passed, independently
+of that setup failure. Earlier partial mutation reports and unsuccessful
+instrument attempts remain preserved.
+
+## Full-scope audit instrument failure (2026-12-15)
+
+The ten-source changed-line audit did not establish a passing broad baseline.
+Its instrumentation changes the semantics of the continuous optional chain
+`group.buckets?.get(exact)!.add(key)` in `btree-index.ts`. A value wrapper ends
+the chain before `.add`, so an absent bucket throws in generated code while
+the original returns normally. A present-bucket control succeeds in both.
+The existing native index-work file passes 5/5; its instrumented baseline fails
+3/5 with that same error. Captured progress includes 34 failing files, whose
+remaining causes are not all classified.
+
+The invalid audit job was stopped after preserving progress, generated source
+and state. This is no production-law kill or full-scope completion result.
+Production was not changed to accommodate the instrument. The framework must
+preserve the optional chain before this audit can resume on the final snapshot.
+Local evidence is in `/tmp/pr2582-whole-pr-framework-blocker.md` and
+`/tmp/pr2582-whole-pr-baseline-progress`. The multi-gigabyte raw captures remain
+with the managed job and its saved-job archive.

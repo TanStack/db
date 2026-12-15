@@ -12989,3 +12989,31 @@ records assertion-transport controls, cleanup/framework fault controls, all six
 missing-state controls and the bounded mutation results. Broader lazy histories,
 arbitrary BTree histories, comparative array authority and the full source audit
 remain separate open work.
+
+## Facade rollback and metadata retention (2026-12-15)
+
+The [existing facade rollback owner](../../packages/db/tests/query/bucket-facade-rollback-oracle.property.test.ts)
+also checks row-keyed metadata after completed cancellation and deletion.
+Architecture law 13 permits retained rows and unfinished publication work,
+rather than settled delta history. The independent baseline contains zero to
+three rows. One to six rounds insert fresh rows, optionally roll back after
+`prepare()`, then retract them before successful publication. The real D2 and
+facade adapter must preserve the baseline without retaining those removed keys.
+
+Both settled schedules require five constructed histories per normal campaign.
+A second construction requires nonempty current rows. A direct Collection
+receiver counts reads of a transparent value getter across two unchanged public
+reads, enforcing native enrichment work without requiring wrapper identity.
+Missing-state
+controls reject omission of each of these three states. Wrong retained-key and
+wrong public-row calibrations share the same judgment. Legal-operation errors
+remain observations, framework failures escape, and cleanup diagnostics remain
+separate from the primary comparison.
+
+This component path does not establish total heap usage, complete root-query
+rollback, optimistic holds, or arbitrary provider schedules. The
+[versioned evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
+keeps the original RED, subsequent candidates and final validation separate.
+The final changed-line check rejects all nine selected mutations, including
+the restored cache-retention defect and four native cache-work cases. It does
+not establish full source mutation closure.
