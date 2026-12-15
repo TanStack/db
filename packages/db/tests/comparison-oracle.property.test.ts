@@ -28,6 +28,7 @@ import {
   recordAssertionJudgment,
   recordedAssertionJudgment,
   rejectAt,
+  rethrowOracleFailure,
 } from './oracle-assertion-adapter'
 import {
   arbitraryChangedBytes,
@@ -341,6 +342,94 @@ describe(`symbol index comparison`, () => {
       },
     ],
   })
+})
+
+// Reflexivity does not choose an order between different arrays. Every array
+// below is supported by the existing primitive-array grammar. The pure model
+// predicts only numeric zero at self-return, while deterministic work protects
+// the loop boundary without adopting a first-difference comparison policy.
+oracleProperty({
+  id: `comparison.array-reflexive-work`,
+  law: {
+    statement: `Self-comparison of a supported primitive array returns numeric zero without throwing under the default comparison options.`,
+    authority: `The existing comparator reflexivity law and bounded primitive-array domain stated at the start of this owner; deterministic speed-shortcut work law, maintainer decision 2026-11-12.`,
+    limits: `One self-comparison of an array of at most five existing comparable primitives under default options. No order between different arrays, array first-difference rule, mixed-kind precedence or query delivery.`,
+  },
+  owns: [`src/utils/comparison.ts#ascComparator`],
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: arbitraryComparableArray,
+    runs: 100,
+    fixedSeeds: [20261215],
+    states: [`empty array self-comparison`, `nonempty array self-comparison`],
+    constructed: [
+      {
+        name: `empty array`,
+        enters: [`empty array self-comparison`],
+        build: () => [],
+      },
+      {
+        name: `nonempty array`,
+        enters: [`nonempty array self-comparison`],
+        build: (base) => [0, ...base.slice(0, 4)],
+      },
+    ],
+  },
+  model: () => ({ result: 0, error: null }),
+  driver: (values, observe) => {
+    let result: unknown
+    let error: string | null = null
+    try {
+      result = ascComparator(values, values, defaultOpts)
+    } catch (failure) {
+      rethrowOracleFailure(failure)
+      error = failure instanceof Error ? failure.message : String(failure)
+    }
+    observe(`array self-return`, {
+      result:
+        typeof result === `number` ? result : { invalidType: typeof result },
+      error,
+    })
+    const state =
+      values.length === 0
+        ? `empty array self-comparison`
+        : `nonempty array self-comparison`
+    observe(`reach`, state)
+  },
+  check: (_plan, trace, expected) =>
+    differs(
+      `array self-return`,
+      `array reflexivity`,
+      trace.find(({ checkpoint }) => checkpoint === `array self-return`)?.value,
+      expected,
+    ) ?? pass,
+  calibrations: [
+    {
+      name: `self-comparison returns nonzero`,
+      history: { constructed: `empty array` },
+      law: `array reflexivity`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `array self-return`
+            ? { ...entry, value: { result: 1, error: null } }
+            : entry,
+        ),
+    },
+    {
+      name: `self-comparison returns a non-number`,
+      history: { constructed: `nonempty array` },
+      law: `array reflexivity`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `array self-return`
+            ? {
+                ...entry,
+                value: { result: { invalidType: `symbol` }, error: null },
+              }
+            : entry,
+        ),
+    },
+  ],
 })
 
 describe(`ascComparator property-based tests`, () => {

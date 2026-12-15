@@ -12914,3 +12914,13 @@ namespace warmup bounds the work claim. The [bulk-sync evidence](oracle-reviews/
 records three value-law and two helper-work rejections. Registered-symbol
 lifetime, mixed-kind and array order, WHERE ranges and actual index/Collection
 delivery remain outside this direct-return witness.
+
+The comparison owner's `comparison.array-reflexive-work` property checks the
+already adopted reflexivity law over its existing bounded primitive-array
+grammar. It predicts only numeric zero from one array's self-comparison.
+Empty and nonempty constructions guarantee both loop boundaries, and a
+deterministic work bound rejects an extra end iteration. Nonnumeric and
+nonzero results calibrate the same comparison. This property defines no order
+between different arrays and supplies no first-difference comparison law.
+The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
+records the work rejection, reach controls and remaining open anchors.

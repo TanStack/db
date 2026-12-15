@@ -556,3 +556,47 @@ source updates. It does not cover failed loads, replay, key churn, provider
 delivery, arbitrary runtime latency or intermediate callback multiplicity.
 No product source or compression cache changes. Three refactor anchors and
 six `ascComparator` anchors remain open.
+
+
+## Array self-comparison protects the loop end without choosing array order
+
+The comparison owner's `comparison.array-reflexive-work` reuses comparator
+reflexivity over its existing primitive-array grammar. The pure model expects
+only numeric zero when one array compares with itself under default options.
+This does not choose an order between different arrays or adopt an array
+first-difference policy. That policy remains unresolved. The existing
+comparative models and numbered property IDs are unchanged.
+
+The grammar retains arrays of at most five existing comparable primitives.
+Empty and nonempty constructions each enter their declared state over five
+bases per fixed/random campaign, followed by 100 generated histories. The
+final generated reach is 18 empty/82 nonempty at the fixed seed and 29/71 in
+the retained random run. Numeric results remain raw, and nonnumeric results
+are type tags so the numeric law can reject them. Wrong nonzero and nonnumeric
+self returns calibrate the same comparison.
+
+The full comparison owner passes **231/231**, and core TypeScript checking
+passes. Linux run `dce0efa6d1e5`, seed `20261215`, passes both 13-check baselines
+with zero nondeterminism. The inclusive-loop-end mutant fails the registered
+`work bound` on both fixed constructions and the fixed generated campaign.
+The bound is 1 under the existing speed-shortcut cost law. This measures
+extra production evaluations, not elapsed latency. It provides sensitivity
+over correct production, not product-defect RED. Two missing-state controls
+each reject its selected construction at count zero and its bound
+calibration's missing premise. The wrapper restores the tested source.
+
+A separate experiment added two plain objects and their coercion text as a
+string to the existing mixed-index receiving histories. It varied every
+row-key assignment and both arrival orders, preserving the scan reference
+and exact public-prefix comparisons. The combined native run passed 327
+checks and core types passed, but the mixed-reference guard mutant still survived. Its
+changed value comparisons were not rejected by that differential law. That
+experiment establishes no closure or new mixed-kind semantics. Its draft and
+raw report remain diagnostic artifacts; none of its oracle edits are in this
+change. The existing mixed-index owner is unchanged.
+
+No product source, compression cache, earlier campaign or budget changes.
+The result covers one self-return and bounded work, not ordering between
+different arrays, unsupported value classes, query delivery or general
+runtime speed. Three refactor anchors and five `ascComparator` anchors remain
+open, including the mixed-reference guard and three comparative-array anchors.
