@@ -262,6 +262,16 @@ export class InvalidKeyError extends CollectionOperationError {
   }
 }
 
+export class CollectionChangedDuringSnapshotError extends CollectionOperationError {
+  constructor() {
+    super(
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `A row was deleted while a snapshot of the Collection read it. A comparator must not change the Collection it orders.`
+        : codedMessage(266),
+    )
+  }
+}
+
 export class DuplicateKeyError extends CollectionOperationError {
   constructor(key: string | number) {
     super(

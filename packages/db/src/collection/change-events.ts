@@ -13,6 +13,7 @@ import { equalityConjunct, readPath } from '../query/equality-conjunct.js'
 import { makeComparator, normalizeValue } from '../utils/comparison.js'
 import { buildCompareOptions } from '../query/compiler/order-by'
 import { codedMessage, devBuild } from '../error-message.js'
+import { CollectionChangedDuringSnapshotError } from '../errors.js'
 import type {
   ChangeMessage,
   CollectionLike,
@@ -139,10 +140,13 @@ export function currentStateAsChanges<
     const result: Array<ChangeMessage<WithVirtualProps<T, TKey>, TKey>> = []
     if (keys) {
       // A loop of its own: an indexed read pays no call per row. The keys
-      // come from an index or from a scan of the visible rows, and an index
-      // holds exactly the visible keys, so each key has a row.
+      // come from an index or from a scan of the visible rows, so a key
+      // without a row lost it during the read: a comparator deleted it,
+      // which `StringCollationConfig` forbids.
       for (const key of keys) {
-        const value = collection.get(key)!
+        const value = collection.get(key)
+        if (value === undefined)
+          throw new CollectionChangedDuringSnapshotError()
         if (filterFn?.(value) ?? true)
           result.push({ type: `insert`, key, value })
       }

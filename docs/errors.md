@@ -211,6 +211,16 @@ getKey returned an invalid key type. Expected string or number, but got null: nu
 getKey returned an invalid key type. Expected string or number, but got object: {"id":1}. Item: {"name":"item"}
 ```
 
+<a id="error-266"></a>
+
+## Error 266: `CollectionChangedDuringSnapshotError`
+
+Development builds show the full message. For example:
+
+```text
+A row was deleted while a snapshot of the Collection read it. A comparator must not change the Collection it orders.
+```
+
 <a id="error-16"></a>
 
 ## Error 16: `DuplicateKeyError`

@@ -49,6 +49,9 @@
     "getKey returned an invalid key type. Expected string or number, but got null: null. Item: {\"name\":\"item\"}",
     "getKey returned an invalid key type. Expected string or number, but got object: {\"id\":1}. Item: {\"name\":\"item\"}"
   ],
+  "CollectionChangedDuringSnapshotError": [
+    "A row was deleted while a snapshot of the Collection read it. A comparator must not change the Collection it orders."
+  ],
   "DuplicateKeyError": [
     "Cannot insert document with ID \"key-1\" because it already exists in the collection"
   ],
