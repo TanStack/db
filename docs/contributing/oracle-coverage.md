@@ -12877,3 +12877,16 @@ The component witness covers numeric keys 1–4 and one inline relation, not
 findOne, nonzero windows, replay, asynchronous child replies or provider
 delivery. The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
 records the two initial-dispatch mutant rejections and remaining open anchors.
+
+
+The comparison owner's `comparison.symbol-index-order` property receives the
+architecture's stable runtime-local symbol order through the executable index
+comparator factory. It compares raw numeric returns against identity-derived
+equality and sign symmetry without prescribing which distinct symbol comes
+first. Both local-symbol identity forms share a generated description and
+run in both directions; two constructions force each form. Nonnumeric self
+results and collapsed distinct symbols calibrate the comparison. Runtime
+namespace warmup bounds the work claim. The [bulk-sync evidence](oracle-reviews/2026-12-14-bulk-sync-size-refactor.md)
+records three value-law and two helper-work rejections. Registered-symbol
+lifetime, mixed-kind and array order, WHERE ranges and actual index/Collection
+delivery remain outside this direct-return witness.

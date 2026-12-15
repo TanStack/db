@@ -345,3 +345,45 @@ one equality key and one inline child relation over controlled core adapters. It
 exception, nonzero windows, replay, asynchronous child fulfillment or actual
 provider delivery. Five refactor anchors and fourteen `ascComparator`
 anchors remain open. No full-function or readiness claim follows.
+
+
+## Symbol equality and order in the index comparator
+
+The comparison owner's separately named `comparison.symbol-index-order`
+receives the architecture's existing symbol contract through
+`makeComparator(options, 'index')`. An index comparator returns zero only
+for the same symbol and gives distinct symbols stable opposite numeric
+signs. The pure model uses only authored same/different identity. It accepts
+either strict orientation and models no runtime reference sequence.
+
+Each history creates two local symbols with one generated description,
+including empty descriptions, in either direction. The driver records both
+self-comparisons, both pair directions, a repeated pair and errors. The
+comparison rejects nonnumeric or NaN results before sign reduction. Two
+constructions force identical symbols and distinct symbols with equal
+descriptions, with five bases each per fixed/random campaign and 100 extra
+generated histories. A nonnumeric self-result and an incorrect distinct-symbol
+tie calibrate the shared comparison. The runtime identity namespace is warmed
+before the campaign, so the work claim excludes nonce creation.
+
+The full comparison owner passes **218/218**, and core TypeScript checking
+passes. Linux run `c8d2346f9134`, seed `20261215`, passes both 13-check
+baselines with zero nondeterminism and rejects all five selected mutants.
+Three fail `symbol index order`; the other two fail only the deterministic
+`work bound`.
+That run instruments both comparison code and its runtime reference helper.
+The first, comparison-only run rejected three mutants and left two open
+because it did not measure the helper's extra work. The broader instrumentation
+adds no semantic restriction: allocating an ID earlier may change the permitted
+strict orientation, and the value law still accepts that choice.
+
+Two missing-state controls suppress only their selected identity form's reach
+observation. Each rejects that construction at count zero, including its
+bound calibration's selected-history premise. The numeric comparisons stay
+unchanged. This is oracle strengthening over correct production, with mutant
+sensitivity RED and no product-defect RED. The existing numbered properties, models, seeds
+and budgets are unchanged. The new property covers immediate index-comparator
+returns over two local symbols. It establishes neither registered-symbol
+lifetime, mixed-kind order, array first-difference order, WHERE symbol ranges
+nor actual Collection/index delivery. Five refactor anchors and nine
+`ascComparator` anchors remain open. No full-function or readiness claim follows.

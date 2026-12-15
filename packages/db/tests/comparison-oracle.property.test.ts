@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect } from 'vitest'
+import { beforeAll, beforeEach, describe, expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { Temporal } from 'temporal-polyfill'
 import {
@@ -10,7 +10,12 @@ import {
   normalizeValue,
 } from '../src/utils/comparison'
 import { DEFAULT_COMPARE_OPTIONS } from '../src/utils'
-import { oracleProperty, oracleReplayRequested } from './oracle-config.js'
+import {
+  differs,
+  oracleProperty,
+  oracleReplayRequested,
+  pass,
+} from './oracle-config.js'
 import { defaultOpts, lexicalOpts } from './comparison-options.js'
 import { rejection } from './calibration-rejection.js'
 import { nativeCampaignReceipt } from './native-campaign-receipt'
@@ -62,6 +67,9 @@ import type { ComparisonFailure } from './comparison-failure-support'
  * input tags and finite epoch-day values, rather than the production
  * unorderable classifier. It covers number-only and Date-only sorts with
  * optional null; it does not claim mixed-type order or query/index paths.
+ * A separate symbol property receives the architecture's physical index
+ * comparator law through `makeComparator(..., 'index')`. It accepts either
+ * strict orientation for distinct symbols and fixes no creation-order IDs.
  * Equality laws separately cover normalized value classes and changed-byte
  * controls. Comparator signs reject NaN and non-number results before
  * reduction. Signed infinity is a valid comparator result, including for
@@ -186,6 +194,146 @@ function comparisonProperty<Ts extends [unknown, ...Array<unknown>]>(
     })
   }
 }
+
+describe(`symbol index comparison`, () => {
+  // Warm only the runtime reference namespace, before work is measured.
+  // Every history creates its own symbols; their relative order remains free.
+  beforeAll(() => {
+    makeComparator(lexicalOpts, `index`)(Symbol(`warm`), Symbol(`warm`))
+  })
+
+  type SymbolObservation = { results: Array<unknown>; error: string | null }
+  oracleProperty({
+    id: `comparison.symbol-index-order`,
+    law: {
+      statement: `An index comparator returns zero exactly for the same symbol, and orders distinct symbols with stable opposite numeric signs under one resolved direction.`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md Identity: tree indexes give symbols a stable runtime-local order, and comparator equality holds only for the same symbol; existing comparison sign laws.`,
+      limits: `Two local symbols sharing a generated description, ascending/descending index mode, and a warm runtime reference namespace. No prescribed strict orientation, registered-symbol lifetime, object/mixed-kind order, array order, WHERE ranges, or Collection delivery.`,
+    },
+    owns: [
+      `src/utils/comparison.ts#ascComparator`,
+      `src/utils/comparison.ts#makeComparator`,
+    ],
+    work: { ratio: 1 },
+    histories: {
+      arbitrary: fc.record({
+        description: fc.string({ maxLength: 8 }),
+        same: fc.boolean(),
+        direction: fc.constantFrom(`asc` as const, `desc` as const),
+      }),
+      runs: 100,
+      fixedSeeds: [20261215],
+      states: [
+        `same local symbol`,
+        `distinct local symbols with equal descriptions`,
+      ],
+      constructed: [
+        {
+          name: `same symbol`,
+          enters: [`same local symbol`],
+          build: (base) => ({ ...base, same: true }),
+        },
+        {
+          name: `distinct symbols with equal descriptions`,
+          enters: [`distinct local symbols with equal descriptions`],
+          build: (base) => ({ ...base, same: false }),
+        },
+      ],
+    },
+    // Symbol identity, not description text or production's allocated IDs,
+    // predicts equality. Either nonzero orientation is an allowed answer.
+    model: ({ same }) => ({
+      valid: true,
+      self: [0, 0],
+      equal: same,
+      opposite: true,
+      repeated: true,
+      error: null,
+    }),
+    driver: ({ description, same, direction }, observe) => {
+      const left = Symbol(description)
+      const right = same ? left : Symbol(description)
+      const compare = makeComparator({ ...lexicalOpts, direction }, `index`)
+      const observed: SymbolObservation = { results: [], error: null }
+      try {
+        observed.results = [
+          compare(left, left),
+          compare(right, right),
+          compare(left, right),
+          compare(right, left),
+          compare(left, right),
+        ]
+      } catch (failure) {
+        observed.error =
+          failure instanceof Error ? failure.message : String(failure)
+      }
+      observe(`symbol comparisons`, observed)
+      if (left.description === right.description)
+        observe(
+          `reach`,
+          left === right
+            ? `same local symbol`
+            : `distinct local symbols with equal descriptions`,
+        )
+    },
+    check: (_plan, trace, expected) => {
+      const observed = trace.find(
+        ({ checkpoint }) => checkpoint === `symbol comparisons`,
+      )?.value as SymbolObservation | undefined
+      const signs = (observed?.results ?? []).map((value) =>
+        typeof value === `number` && !Number.isNaN(value)
+          ? value < 0
+            ? -1
+            : value > 0
+              ? 1
+              : 0
+          : null,
+      )
+      return (
+        differs(
+          `symbol comparisons`,
+          `symbol index order`,
+          {
+            valid: signs.length === 5 && signs.every((value) => value !== null),
+            self: signs.slice(0, 2),
+            equal: signs[2] === 0,
+            opposite: signs[2] === -(signs[3] ?? Number.NaN),
+            repeated: signs[2] === signs[4],
+            error: observed?.error,
+          },
+          expected,
+        ) ?? pass
+      )
+    },
+    calibrations: [
+      {
+        name: `a symbol self-comparison returns a non-number`,
+        history: { constructed: `same symbol` },
+        law: `symbol index order`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `symbol comparisons`
+              ? {
+                  ...entry,
+                  value: { results: [undefined, 0, 0, 0, 0], error: null },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `equal descriptions collapse distinct symbols`,
+        history: { constructed: `distinct symbols with equal descriptions` },
+        law: `symbol index order`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `symbol comparisons`
+              ? { ...entry, value: { results: [0, 0, 0, 0, 0], error: null } }
+              : entry,
+          ),
+      },
+    ],
+  })
+})
 
 describe(`ascComparator property-based tests`, () => {
   describe(`comparator laws`, () => {
