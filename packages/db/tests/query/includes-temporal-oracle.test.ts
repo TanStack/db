@@ -555,87 +555,80 @@ async function driveReplayReplacementRetention(churn: {
     if (ready instanceof Promise) await ready
     await flushPromises()
   }
-  return retainOracleCleanupObservation(
-    async (): Promise<
-      ReplayRetentionTrace & { cleanupErrors?: ReadonlyArray<string> }
-    > => {
-      const kept = churn.established.filter((key) => key !== churn.retire)
-      const union = [...kept, churn.growth]
-      for (let size = 1; size <= churn.established.length; size++) {
-        const update = controller.setDemand(
-          subscription,
-          plan,
-          new Set(churn.established.slice(0, size)),
-        )
-        await settle(requests.length - 1, update.ready)
-      }
-
-      // The truncate replay re-acquires every established segment in demand
-      // order and holds publication until the replay's loads settle.
-      childParams.begin()
-      childParams.truncate({ markReady: false })
-      childParams.commit()
-      await flushPromises()
-      const replayAt = (key: number) =>
-        requests[churn.established.length + churn.established.indexOf(key)]!
-      const replayedRetired = replayAt(churn.retire)
-      const replayedSuperseded = replayAt(kept[0]!)
-      const replacementIndex = churn.established.length * 2
-
-      // The contraction starts one union replacement during the open replay:
-      // it supersedes the kept segments and retires the rest at once.
-      const replacement = controller.setDemand(
+  return retainOracleCleanupObservation(async (): Promise<
+    ReplayRetentionTrace & { cleanupErrors?: ReadonlyArray<string> }
+  > => {
+    const kept = churn.established.filter((key) => key !== churn.retire)
+    const union = [...kept, churn.growth]
+    for (let size = 1; size <= churn.established.length; size++) {
+      const update = controller.setDemand(
         subscription,
         plan,
-        new Set(union),
+        new Set(churn.established.slice(0, size)),
       )
-      if (!(replacement.ready instanceof Promise)) {
-        throw new Error(`Expected replacement demand to be asynchronous`)
-      }
-      const retiredReplayLoadAbortedAtContraction =
-        replayedRetired.signal?.aborted === true
+      await settle(requests.length - 1, update.ready)
+    }
 
-      // The union rejects while the replay's re-acquisition of the superseded
-      // segment is still held.
-      const failure = new Error(`replacement failed`)
-      requests[replacementIndex]!.deferred.reject(failure)
-      await requests[replacementIndex]!.outcome.catch(() => undefined)
-      await replacement.ready
-      await flushPromises()
-      const afterRejection = replayedSuperseded.signal?.aborted === true
+    // The truncate replay re-acquires every established segment in demand
+    // order and holds publication until the replay's loads settle.
+    childParams.begin()
+    childParams.truncate({ markReady: false })
+    childParams.commit()
+    await flushPromises()
+    const replayAt = (key: number) =>
+      requests[churn.established.length + churn.established.indexOf(key)]!
+    const replayedRetired = replayAt(churn.retire)
+    const replayedSuperseded = replayAt(kept[0]!)
+    const replacementIndex = churn.established.length * 2
 
-      // The replay's remaining held load settles: its verdict fails, and the
-      // superseded segment's acquisition stays live through it.
-      await settle(replacementIndex - 1, true)
-      const afterVerdict = replayedSuperseded.signal?.aborted === true
+    // The contraction starts one union replacement during the open replay:
+    // it supersedes the kept segments and retires the rest at once.
+    const replacement = controller.setDemand(subscription, plan, new Set(union))
+    if (!(replacement.ready instanceof Promise)) {
+      throw new Error(`Expected replacement demand to be asynchronous`)
+    }
+    const retiredReplayLoadAbortedAtContraction =
+      replayedRetired.signal?.aborted === true
 
-      // A later demand retries the same union; the retried union's applied
-      // settlement retires the superseded coverage.
-      const retry = controller.setDemand(subscription, plan, new Set(union))
-      await settle(requests.length - 1, retry.ready)
-      const afterRetryApplies = replayedSuperseded.signal?.aborted === true
+    // The union rejects while the replay's re-acquisition of the superseded
+    // segment is still held.
+    const failure = new Error(`replacement failed`)
+    requests[replacementIndex]!.deferred.reject(failure)
+    await requests[replacementIndex]!.outcome.catch(() => undefined)
+    await replacement.ready
+    await flushPromises()
+    const afterRejection = replayedSuperseded.signal?.aborted === true
 
-      return {
-        requests: requests.map(({ keys }) => keys),
-        unloads: [...unloads],
-        retiredReplayLoadAbortedAtContraction,
-        supersededReplayLoadAborted: {
-          afterRejection,
-          afterVerdict,
-          afterRetryApplies,
-        },
-      }
-    },
-    [
-      () => {
-        for (const request of requests) request.deferred.resolve()
-        return Promise.allSettled(requests.map(({ outcome }) => outcome))
+    // The replay's remaining held load settles: its verdict fails, and the
+    // superseded segment's acquisition stays live through it.
+    await settle(replacementIndex - 1, true)
+    const afterVerdict = replayedSuperseded.signal?.aborted === true
+
+    // A later demand retries the same union; the retried union's applied
+    // settlement retires the superseded coverage.
+    const retry = controller.setDemand(subscription, plan, new Set(union))
+    await settle(requests.length - 1, retry.ready)
+    const afterRetryApplies = replayedSuperseded.signal?.aborted === true
+
+    return {
+      requests: requests.map(({ keys }) => keys),
+      unloads: [...unloads],
+      retiredReplayLoadAbortedAtContraction,
+      supersededReplayLoadAborted: {
+        afterRejection,
+        afterVerdict,
+        afterRetryApplies,
       },
-      () => controller.clear(),
-      () => subscription.unsubscribe(),
-      () => comments.cleanup(),
-    ],
-  )
+    }
+  }, [
+    () => {
+      for (const request of requests) request.deferred.resolve()
+      return Promise.allSettled(requests.map(({ outcome }) => outcome))
+    },
+    () => controller.clear(),
+    () => subscription.unsubscribe(),
+    () => comments.cleanup(),
+  ])
 }
 
 // Model D: source Collection readiness gates initial-query readiness only for
@@ -2548,12 +2541,7 @@ describe(`includes temporal oracle`, () => {
           union,
           union,
         ],
-        unloads: [
-          ...established.map((key) => [key]),
-          [retire],
-          union,
-          kept,
-        ],
+        unloads: [...established.map((key) => [key]), [retire], union, kept],
         retiredReplayLoadAbortedAtContraction: true,
         supersededReplayLoadAborted: {
           afterRejection: false,

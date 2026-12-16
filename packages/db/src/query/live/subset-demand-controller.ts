@@ -173,13 +173,11 @@ export class SubsetDemandController {
         // it: a segment whose own load the replay aborted still waits on the
         // verdict, while a segment whose load was never aborted is either
         // live work or that fresh acquisition, parked or in flight.
-        if (
-          !(
-            unresolved(key) &&
-            segment.state === `pending` &&
-            segment.replayPending
-          )
-        )
+        if (!(
+          unresolved(key) &&
+          segment.state === `pending` &&
+          segment.replayPending
+        ))
           added.delete(key)
     const removed = previous
       ? [...previous.keys.keys()].some((key) => !nextKeys.has(key))
