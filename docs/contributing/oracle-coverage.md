@@ -5753,7 +5753,9 @@ restarted over one persist directory, in the cloud-mobile job), React Native
 (an op-sqlite-shaped driver, in the cloud-mobile job), Expo (an expo-sqlite
 shim), and Tauri and Capacitor (their unit-suite SQLite stand-ins). The React,
 Solid, Vue, Svelte, and Angular witnesses run the covered, never-loaded, and
-failure histories through their own hook or primitive. With the contract's
+failure histories through their own hook or primitive; Solid's three are an
+`oracleProperty`, `framework.solid.persisted-demand-coverage`, whose limits
+the oracle file's header states. With the contract's
 session-2 source forced to a 60 s wait and an upstream that never answers,
 every host and framework reports violations on its covered histories. The
 OPFS witness also checks the guide's statement that a multi-tab coordinator
@@ -8225,6 +8227,28 @@ descriptors and setter calls after preload and a synced update. It crosses flat
 and nested fields with writable data, getters and setters installed on
 `Object.prototype` after compilation. The [review](oracle-reviews/2026-12-12-joined-result-keys.md#compiler-fast-paths)
 bounds this to Core and to copies of the conditional node with constructed operands.
+
+**Persisted demand coverage, Solid (2026-12-16):**
+[`framework.solid.persisted-demand-coverage`](../../packages/solid-db/tests/persisted-demand-coverage-oracle.test.tsx)
+is Solid's registration of the shared [persisted demand coverage
+law](oracle-reviews/2026-10-20-on-demand-network-first-law.md), once three
+ordinary examples and now an `oracleProperty` that owns
+`src/useLiveQuery.ts#useLiveQuery`. The receiving contract's three filter
+histories, checkpoint records and judge (`coverageViolations`) are the shared
+ones; the file adds the Solid render path alone, `<Loading>` over
+`useLiveQuery` on a real `node:sqlite` database, and states no expected
+result. Its declared states are read from the plan and the driver's clock,
+never from the boundary's output: `covered load waits for the deadline`,
+`uncovered demand`, `upstream fails at once`; a run too slow for the first
+fails its reach instead of passing untested. Its calibration shows a demand
+settled that no session loaded, and the judge rejects it. Limits: one filter
+and one render path; the host judges query readiness, which the persisted
+wrapper's settlement feeds, not the wrapper's own timing; a wait that ends
+between the two checkpoints is not told from one that had ended before the
+first; an uncovered demand is judged while its upstream load is pending; a
+window history would need `recordData` to copy a cursor whole. Nothing here
+is skipped, narrowed or relaxed, so no decision is asked. Eight examples were removed from `useLiveQuery.test.tsx` that day, each observed by a named scenario or law at the same cut, and a ninth restored because nothing else observes its form of the switch (the record's ratchet section names them);
+the ratchet's 51 remaining registrations wait for laws or an allowance.
 
 **Core source-field and destination preservation:** the maintainer authorized
 fixing the sibling Core boundary in this PR. The existing context-transport

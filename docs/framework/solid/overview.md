@@ -69,7 +69,23 @@ function TodoList() {
 
 The same rule applies to a component that receives the rows as a prop: read `props.todos` in JSX or a memo, not in the component body. The one read that must never be in a component body is the gate below: a body read runs once, so a boundary re-runs the component to retry it, and that loop never lets the load finish.
 
+#### Long lists: read a row's fields in one expression
+
+A row is a reactive view, and every JSX expression that reads a field is one render effect per row. In a long list, where the markup allows it, show a row's fields in one expression:
+
+```tsx
+function TodoList() {
+  const query = useLiveQuery((q) => q.from({ todos: todosCollection }))
+
+  return <For each={query()}>{(todo) => <li>{`${todo.id}: ${todo.text}`}</li>}</For>
+}
+```
+
+Mounting 10,000 rows of `<li>{todo.id}: {todo.text}</li>` takes about a third longer than
+10,000 rows of the form above, on the same query; an update costs the same either way.
+
 ### Opt-in gate with loaded
+
 
 Data reads never suspend. To gate rendering on first data, read `query.loaded()` inside a `<Loading>` boundary — it throws `NotReadyError` until the query's first load has settled, then returns the rows exactly like `query()`. Errors flow to `<Errored>`:
 
