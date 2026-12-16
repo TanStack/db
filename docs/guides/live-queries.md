@@ -2009,6 +2009,20 @@ const sortedUsers = createLiveQueryCollection((q) =>
 )
 ```
 
+### Array-Valued Sort Fields
+
+Array-valued fields use the first-difference ordering rule of
+[PostgreSQL native arrays](https://www.postgresql.org/docs/current/functions-array.html).
+Compare corresponding elements in order, using the configured element comparison.
+The first unequal pair decides the result; later elements are not compared.
+If every compared pair is equal, the shorter array comes first in ascending order.
+For example, `[1, 9]` comes before `[2]`, and `[1]` comes before `[1, 9]`.
+Descending order reverses these results.
+
+This adopts the array ordering rule within TanStack DB's existing value domains
+and comparison options. It does not adopt PostgreSQL array dimensions or lower
+bounds. Equal arrays require comparing every element.
+
 ### Multiple Column Ordering
 
 Order by multiple columns with repeated `orderBy` calls. Call order defines

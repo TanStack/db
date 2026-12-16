@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { Temporal } from 'temporal-polyfill'
 import {
@@ -38,6 +38,7 @@ import {
   recordAssertionJudgment,
   recordedAssertionJudgment,
   rejectAt,
+  rethrowOracleFailure,
 } from './oracle-assertion-adapter'
 import {
   arbitraryChangedBytes,
@@ -60,6 +61,7 @@ import {
 import type { CompareOptions } from '../src/query/builder/types'
 import type { ComparisonFailure } from './comparison-failure-support'
 import type { NonFiniteInput } from './comparison-laws-oracle'
+import type { Observation } from './oracle-config.js'
 /**
  * Comparison defines the order and equality domains used by queries and
  * indexes. The laws are reflexivity, deterministic sign, antisymmetry, and
@@ -86,6 +88,9 @@ import type { NonFiniteInput } from './comparison-laws-oracle'
  * which order is owed: the configured collation for two strings, the first
  * differing element for two arrays, and identity for symbols, which follow
  * numbers. Its models read only the generated history.
+ * A separate symbol property receives the architecture's physical index
+ * comparator law through `makeComparator(..., 'index')`. It accepts either
+ * strict orientation for distinct symbols and fixes no creation-order IDs.
  * Equality laws separately cover normalized value classes and changed-byte
  * controls. Comparator signs reject NaN and non-number results before
  * reduction. Signed infinity is a valid comparator result, including for
@@ -119,12 +124,10 @@ const campaignRuns = 100
 // replay selects one with TANSTACK_DB_ORACLE_PROPERTY=comparison.<number>.
 let nextPropertyId = 0
 
-function comparisonProperty<
-  Ts extends [unknown, ...Array<unknown>],
->(arbitraries: { [K in keyof Ts]: fc.Arbitrary<Ts[K]> }): (
-  name: string,
-  check: (...values: Ts) => void,
-) => void {
+function comparisonProperty<Ts extends [unknown, ...Array<unknown>]>(
+  arbitraries: { [K in keyof Ts]: fc.Arbitrary<Ts[K]> },
+  work?: { ratio: number },
+): (name: string, check: (...values: Ts) => void) => void {
   return (name: string, check: (...values: Ts) => void): void => {
     const id = ++nextPropertyId
     const property = `comparison.${id}`
@@ -185,11 +188,7 @@ function comparisonProperty<
         // utils/comparison.ts, which the comparison-laws-oracle companion's
         // checks and models judge through this file's properties.
         owns: [`src/utils/comparison.ts`],
-        // Two numbers compare without the general rules, with the same sign.
-        // No law can see that shortcut, so the gap check judges it by work:
-        // a mutant that drops it evaluates 1.714 times the production sites
-        // in the reflexivity campaign.
-        work: { ratio: 1.71 },
+        work,
         histories: { arbitrary, runs: campaignRuns, fixedSeeds: [fixedSeed] },
         resolve: (history) => ({ history }),
         model: recordedAssertionJudgment,
@@ -217,9 +216,604 @@ function comparisonProperty<
   }
 }
 
+describe(`symbol index comparison`, () => {
+  // Warm only the runtime reference namespace, before work is measured.
+  // Every history creates its own symbols; their relative order remains free.
+  beforeAll(() => {
+    makeComparator(lexicalOpts, `index`)(Symbol(`warm`), Symbol(`warm`))
+  })
+
+  type SymbolObservation = { results: Array<unknown>; error: string | null }
+  oracleProperty({
+    id: `comparison.symbol-index-order`,
+    law: {
+      statement: `An index comparator returns zero exactly for the same symbol, orders distinct symbols with stable opposite numeric signs, and reverses that sign when direction reverses.`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md Identity: tree indexes give symbols a stable runtime-local order, and comparator equality holds only for the same symbol; existing comparison sign laws.`,
+      limits: `Two local symbols sharing a generated description, ascending/descending index mode, and a warm runtime reference namespace. No prescribed strict orientation, registered-symbol lifetime, object/mixed-kind order, array order, WHERE ranges, or Collection delivery.`,
+    },
+    owns: [
+      `src/utils/comparison.ts#ascComparator`,
+      `src/utils/comparison.ts#makeComparator`,
+    ],
+    work: { ratio: 1 },
+    histories: {
+      arbitrary: fc.record({
+        description: fc.string({ maxLength: 8 }),
+        same: fc.boolean(),
+        direction: fc.constantFrom(`asc` as const, `desc` as const),
+      }),
+      runs: 100,
+      fixedSeeds: [20261215],
+      states: [
+        `same local symbol`,
+        `distinct local symbols with equal descriptions`,
+      ],
+      constructed: [
+        {
+          name: `same symbol`,
+          enters: [`same local symbol`],
+          build: (base) => ({ ...base, same: true }),
+        },
+        {
+          name: `distinct symbols with equal descriptions`,
+          enters: [`distinct local symbols with equal descriptions`],
+          build: (base) => ({ ...base, same: false }),
+        },
+      ],
+    },
+    // Symbol identity, not description text or production's allocated IDs,
+    // predicts equality. Either nonzero orientation is an allowed answer.
+    model: ({ same }) => ({
+      valid: true,
+      self: [0, 0],
+      equal: same,
+      opposite: true,
+      repeated: true,
+      directionOpposite: true,
+      error: null,
+    }),
+    driver: ({ description, same, direction }, observe) => {
+      const left = Symbol(description)
+      const right = same ? left : Symbol(description)
+      const compare = makeComparator({ ...lexicalOpts, direction }, `index`)
+      const reverse = makeComparator(
+        { ...lexicalOpts, direction: direction === `asc` ? `desc` : `asc` },
+        `index`,
+      )
+      const observed: SymbolObservation = { results: [], error: null }
+      try {
+        observed.results = [
+          compare(left, left),
+          compare(right, right),
+          compare(left, right),
+          compare(right, left),
+          compare(left, right),
+          reverse(left, right),
+        ]
+      } catch (failure) {
+        rethrowOracleFailure(failure)
+        observed.error =
+          failure instanceof Error ? failure.message : String(failure)
+      }
+      // A wrong Symbol, function or cyclic object cannot enter the data
+      // trace directly. Its type is sufficient to violate a numeric result;
+      // preserve numeric values verbatim, including NaN and signed infinity.
+      observe(`symbol comparisons`, {
+        ...observed,
+        results: observed.results.map((value) =>
+          typeof value === `number` ? value : { invalidType: typeof value },
+        ),
+      })
+      if (left.description === right.description)
+        observe(
+          `reach`,
+          left === right
+            ? `same local symbol`
+            : `distinct local symbols with equal descriptions`,
+        )
+    },
+    check: (_plan, trace, expected) => {
+      const observed = trace.find(
+        ({ checkpoint }) => checkpoint === `symbol comparisons`,
+      )?.value as SymbolObservation | undefined
+      const signs = (observed?.results ?? []).map((value) =>
+        typeof value === `number` && !Number.isNaN(value)
+          ? value < 0
+            ? -1
+            : value > 0
+              ? 1
+              : 0
+          : null,
+      )
+      return (
+        differs(
+          `symbol comparisons`,
+          `symbol index order`,
+          {
+            valid: signs.length === 6 && signs.every((value) => value !== null),
+            self: signs.slice(0, 2),
+            equal: signs[2] === 0,
+            opposite: signs[2] === -(signs[3] ?? Number.NaN),
+            repeated: signs[2] === signs[4],
+            directionOpposite: signs[2] === -(signs[5] ?? Number.NaN),
+            error: observed?.error,
+          },
+          expected,
+        ) ?? pass
+      )
+    },
+    calibrations: [
+      {
+        name: `a symbol self-comparison returns a non-number`,
+        history: { constructed: `same symbol` },
+        law: `symbol index order`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `symbol comparisons`
+              ? {
+                  ...entry,
+                  value: {
+                    results: [{ invalidType: `symbol` }, 0, 0, 0, 0, 0],
+                    error: null,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `equal descriptions collapse distinct symbols`,
+        history: { constructed: `distinct symbols with equal descriptions` },
+        law: `symbol index order`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `symbol comparisons`
+              ? {
+                  ...entry,
+                  value: { results: [0, 0, 0, 0, 0, 0], error: null },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `reversing direction keeps the same strict sign`,
+        history: { constructed: `distinct symbols with equal descriptions` },
+        law: `symbol index order`,
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `symbol comparisons`) return entry
+            const value = entry.value as SymbolObservation
+            return {
+              ...entry,
+              value: {
+                ...value,
+                results: [...value.results.slice(0, 5), value.results[2]],
+              },
+            }
+          }),
+      },
+    ],
+  })
+})
+
+// Maintainer decision ARRAY-ORDER-2026-12-15 adopts PostgreSQL native-array
+// first-difference order. The input supplies a smaller value and a positive
+// gap, so the model needs no array comparator: the shorter left operand has
+// the larger first differing number, despite its length and opposing suffix.
+// Reverse numeric string collation checks that options reach each element.
+// Both empty and nonempty equal prefixes preserve every generated prefix and
+// suffix. We compare at return, and count custom-collation calls separately:
+// no call after the decisive pair is necessary. This is a direct comparator
+// witness, not proof of query/index delivery or PostgreSQL dimension metadata.
+type ArrayOrderInput = {
+  prefix: Array<number>
+  suffix: Array<number>
+  lower: number
+  gap: number
+  mode: `number` | `custom string`
+  direction: `asc` | `desc`
+}
+const arrayOrderCells = ([`number`, `custom string`] as const).flatMap((mode) =>
+  ([`asc`, `desc`] as const).map((direction) => ({
+    mode,
+    direction,
+    name: `${mode} ${direction}`,
+  })),
+)
+oracleProperty({
+  id: `comparison.array-first-difference`,
+  law: {
+    statement: `The first unequal element decides array order under the resolved element comparison. Length decides only an equal prefix. Custom collation stops at the decisive pair.`,
+    authority: `ARRAY-ORDER-2026-12-15 in docs/contributing/oracle-reviews/2026-12-15-array-order.md; PostgreSQL native-array comparison, with existing CompareOptions.`,
+    limits: `Dense finite integer arrays and reverse-numeric custom string arrays, both directions, generated prefixes and suffixes of length 0..4. Direct makeComparator returns and callback counts only; no nested/nullish elements, PostgreSQL dimensions, query/index receiving or provider claim.`,
+  },
+  owns: [
+    `src/utils/comparison.ts#ascComparator`,
+    `src/utils/comparison.ts#descComparator`,
+    `src/utils/comparison.ts#makeComparator`,
+  ],
+  histories: {
+    arbitrary: fc.record({
+      prefix: fc.array(fc.integer({ min: -100, max: 100 }), { maxLength: 4 }),
+      suffix: fc.array(fc.integer({ min: -100, max: 100 }), { maxLength: 4 }),
+      lower: fc.integer({ min: -100, max: 100 }),
+      gap: fc.integer({ min: 1, max: 10 }),
+      mode: fc.constantFrom(`number` as const, `custom string` as const),
+      direction: fc.constantFrom(`asc` as const, `desc` as const),
+    }),
+    runs: 100,
+    fixedSeeds: [20261215],
+    states: arrayOrderCells.map(({ name }) => name),
+    constructed: arrayOrderCells.map(({ mode, direction, name }) => ({
+      name,
+      enters: [name],
+      build: (base: ArrayOrderInput) => ({ ...base, mode, direction }),
+    })),
+  },
+  // Authored ordinals determine the result, independently of the production
+  // loop. Prefix/equal cases have no differing pair and still need a scan.
+  model: ({ mode, direction, prefix }: ArrayOrderInput) => {
+    const order = (direction === `asc` ? 1 : -1) * (mode === `number` ? 1 : -1)
+    return {
+      signs: [order, -order, direction === `asc` ? -1 : 1, 0],
+      callBounds: [0, prefix.length + 1].map((length) => [
+        length + 1,
+        length + 1,
+        length,
+        length,
+      ]),
+    }
+  },
+  driver: ({ prefix, suffix, lower, gap, mode, direction }, observe) => {
+    const upper = lower + gap
+    for (const common of [[], [lower, ...prefix]]) {
+      const left = [...common, upper, lower, ...suffix]
+      const right = [...common, lower, upper, ...suffix, lower]
+      const pairs = [
+        [left, right],
+        [right, left],
+        [common, [...common, lower]],
+        [common, [...common]],
+      ] as const
+      const returns = pairs.map(([a, b]) => {
+        let calls = 0
+        const options: CompareOptions = {
+          direction,
+          nulls: `first`,
+          stringSort: `custom`,
+          compare: (x, y) => {
+            calls++
+            return Number(y) - Number(x)
+          },
+        }
+        let result: unknown
+        let error: string | null = null
+        try {
+          const compare = makeComparator(options)
+          result =
+            mode === `number`
+              ? compare(a, b)
+              : compare(a.map(String), b.map(String))
+        } catch (failure) {
+          rethrowOracleFailure(failure)
+          error = failure instanceof Error ? failure.message : String(failure)
+        }
+        return {
+          sign:
+            typeof result === `number` && !Number.isNaN(result)
+              ? result < 0
+                ? -1
+                : result > 0
+                  ? 1
+                  : 0
+              : { invalidType: typeof result },
+          calls,
+          error,
+        }
+      })
+      observe(`array returns`, returns)
+    }
+    observe(`reach`, `${mode} ${direction}`)
+  },
+  check: (history, trace, expected) => {
+    const returns = trace.filter(
+      ({ checkpoint }) => checkpoint === `array returns`,
+    )
+    for (const [index, entry] of returns.entries()) {
+      const actual = entry.value as Array<{
+        sign: unknown
+        calls: number
+        error: string | null
+      }>
+      const valueFailure = differs(
+        `array returns`,
+        `first difference decides order`,
+        actual.map(({ sign: resultSign, error }) => ({
+          sign: resultSign,
+          error,
+        })),
+        expected.signs.map((resultSign) => ({ sign: resultSign, error: null })),
+      )
+      if (valueFailure) return valueFailure
+      const bound = expected.callBounds[index]
+      const workFailure = differs(
+        `array returns`,
+        `stop at first difference`,
+        actual.every(
+          ({ calls }, pair) =>
+            bound !== undefined &&
+            Number.isInteger(calls) &&
+            calls >= 0 &&
+            calls <= bound[pair]!,
+        ),
+        true,
+      )
+      if (workFailure) return workFailure
+    }
+    return (
+      differs(
+        `array returns`,
+        `all array comparisons ran`,
+        returns.length,
+        2,
+      ) ??
+      differs(
+        `reach`,
+        `array comparison reach`,
+        trace.some(
+          ({ checkpoint, value }) =>
+            checkpoint === `reach` &&
+            value === `${history.mode} ${history.direction}`,
+        ),
+        true,
+      ) ??
+      pass
+    )
+  },
+  calibrations: [
+    {
+      name: `length-first order reverses a shorter array with a larger first element`,
+      history: { constructed: `number asc` },
+      law: `first difference decides order`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `array returns`
+            ? {
+                ...entry,
+                value: (entry.value as Array<{ sign: number }>).map(
+                  (value, index) =>
+                    index < 2 ? { ...value, sign: -value.sign } : value,
+                ),
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `a correct result still compares the suffix after the first difference`,
+      history: { constructed: `custom string asc` },
+      law: `stop at first difference`,
+      corrupt: (trace, history) =>
+        trace.map((entry, cut) =>
+          entry.checkpoint === `array returns`
+            ? {
+                ...entry,
+                value: (entry.value as Array<{ calls: number }>).map(
+                  (value, index) =>
+                    index < 2
+                      ? {
+                          ...value,
+                          calls: cut === 0 ? 2 : history.prefix.length + 3,
+                        }
+                      : value,
+                ),
+              }
+            : entry,
+        ),
+    },
+    ...arrayOrderCells.map(({ name }) => ({
+      name: `missing ${name} receiving state`,
+      history: { constructed: name },
+      law: `array comparison reach`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+  ],
+})
+
+// The existing shorter-equal-prefix law does not choose which differing
+// element wins. Null placement is an independent option axis: an absent
+// element past the prefix is not an authored undefined value to compare.
+oracleProperty({
+  id: `comparison.array-prefix-order`,
+  law: {
+    statement: `An ascending integer-array comparison puts a shorter equal prefix before its extension, with either null placement option.`,
+    authority: `The existing shorter-prefix array contract in this owner's array comparison section and the independent null-placement axis of CompareOptions.`,
+    limits: `Dense integer prefixes of length 0..4 followed by one integer, ascending direction and default string mode. No first-differing-element policy, recursive array order, nullish array elements or query/index receiving claim.`,
+  },
+  owns: [`src/utils/comparison.ts#ascComparator`],
+  histories: {
+    arbitrary: fc.record({
+      prefix: fc.array(fc.integer(), { maxLength: 4 }),
+      last: fc.integer(),
+      nulls: fc.constantFrom(`first` as const, `last` as const),
+    }),
+    runs: 100,
+    fixedSeeds: [20261215],
+    states: [
+      `first empty prefix`,
+      `first nonempty prefix`,
+      `last empty prefix`,
+      `last nonempty prefix`,
+    ],
+    constructed: ([`first`, `last`] as const).flatMap((nulls) =>
+      [true, false].map((empty) => ({
+        name: `${nulls} ${empty ? `empty` : `nonempty`} prefix`,
+        enters: [`${nulls} ${empty ? `empty` : `nonempty`} prefix`],
+        build: (base: {
+          prefix: Array<number>
+          last: number
+          nulls: `first` | `last`
+        }) => ({
+          ...base,
+          nulls,
+          prefix: empty
+            ? []
+            : base.prefix.length
+              ? [...base.prefix]
+              : [base.last],
+        }),
+      })),
+    ),
+    fixed: [
+      {
+        name: `nonempty equal prefix with nulls last`,
+        history: { prefix: [1], last: 2, nulls: `last` },
+      },
+    ],
+  },
+  model: () => ({ signs: [-1, 1], error: null }),
+  driver: ({ prefix, last, nulls }, observe) => {
+    const extension = [...prefix, last]
+    const options = { ...defaultOpts, nulls }
+    let results: Array<unknown> = []
+    let error: string | null = null
+    try {
+      results = [
+        ascComparator(prefix, extension, options),
+        ascComparator(extension, prefix, options),
+      ]
+    } catch (failure) {
+      rethrowOracleFailure(failure)
+      error = failure instanceof Error ? failure.message : String(failure)
+    }
+    observe(`prefix return`, {
+      signs: results.map((value) =>
+        typeof value === `number` && !Number.isNaN(value)
+          ? sign(value)
+          : { invalidType: typeof value },
+      ),
+      error,
+    })
+    if (extension.length === prefix.length + 1)
+      observe(
+        `reach`,
+        `${nulls} ${prefix.length === 0 ? `empty` : `nonempty`} prefix`,
+      )
+  },
+  check: (_plan, trace, expected) =>
+    differs(
+      `prefix return`,
+      `shorter equal prefix`,
+      trace.find((entry) => entry.checkpoint === `prefix return`)?.value,
+      expected,
+    ) ?? pass,
+  calibrations: [
+    {
+      name: `an out-of-range read reverses prefix order`,
+      history: { constructed: `last nonempty prefix` },
+      law: `shorter equal prefix`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `prefix return`
+            ? { ...entry, value: { signs: [1, -1], error: null } }
+            : entry,
+        ),
+    },
+  ],
+})
+
+// Reflexivity does not choose an order between different arrays. Every array
+// below is supported by the existing primitive-array grammar. The pure model
+// predicts only numeric zero at self-return, while deterministic work protects
+// the loop boundary without adopting a first-difference comparison policy.
+oracleProperty({
+  id: `comparison.array-reflexive-work`,
+  law: {
+    statement: `Self-comparison of a supported primitive array returns numeric zero without throwing under the default comparison options.`,
+    authority: `The existing comparator reflexivity law and bounded primitive-array domain stated at the start of this owner; deterministic speed-shortcut work law, maintainer decision 2026-11-12.`,
+    limits: `One self-comparison of an array of at most five existing comparable primitives under default options. No order between different arrays, array first-difference rule, mixed-kind precedence or query delivery.`,
+  },
+  owns: [`src/utils/comparison.ts#ascComparator`],
+  work: { ratio: 1 },
+  histories: {
+    arbitrary: arbitraryComparableArray,
+    runs: 100,
+    fixedSeeds: [20261215],
+    states: [`empty array self-comparison`, `nonempty array self-comparison`],
+    constructed: [
+      {
+        name: `empty array`,
+        enters: [`empty array self-comparison`],
+        build: () => [],
+      },
+      {
+        name: `nonempty array`,
+        enters: [`nonempty array self-comparison`],
+        build: (base) => [0, ...base.slice(0, 4)],
+      },
+    ],
+  },
+  model: () => ({ result: 0, error: null }),
+  driver: (values, observe) => {
+    let result: unknown
+    let error: string | null = null
+    try {
+      result = ascComparator(values, values, defaultOpts)
+    } catch (failure) {
+      rethrowOracleFailure(failure)
+      error = failure instanceof Error ? failure.message : String(failure)
+    }
+    observe(`array self-return`, {
+      result:
+        typeof result === `number` ? result : { invalidType: typeof result },
+      error,
+    })
+    const state =
+      values.length === 0
+        ? `empty array self-comparison`
+        : `nonempty array self-comparison`
+    observe(`reach`, state)
+  },
+  check: (_plan, trace, expected) =>
+    differs(
+      `array self-return`,
+      `array reflexivity`,
+      trace.find(({ checkpoint }) => checkpoint === `array self-return`)?.value,
+      expected,
+    ) ?? pass,
+  calibrations: [
+    {
+      name: `self-comparison returns nonzero`,
+      history: { constructed: `empty array` },
+      law: `array reflexivity`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `array self-return`
+            ? { ...entry, value: { result: 1, error: null } }
+            : entry,
+        ),
+    },
+    {
+      name: `self-comparison returns a non-number`,
+      history: { constructed: `nonempty array` },
+      law: `array reflexivity`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `array self-return`
+            ? {
+                ...entry,
+                value: { result: { invalidType: `symbol` }, error: null },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
 describe(`ascComparator property-based tests`, () => {
   describe(`comparator laws`, () => {
-    comparisonProperty([arbitraryComparablePrimitive])(
+    // The numeric fast path owes a cost law as well as its value law. Site
+    // counts distinguish its removal without depending on elapsed time.
+    comparisonProperty([arbitraryComparablePrimitive], { ratio: 1 })(
       `reflexivity: compare(a, a) === 0`,
       (a) => {
         expect(ascComparator(a, a, defaultOpts)).toBe(0)
@@ -306,11 +900,24 @@ describe(`ascComparator property-based tests`, () => {
     )
 
     comparisonProperty([fc.string(), fc.string()])(
-      `lexical sort: antisymmetry holds for strings`,
+      `lexical sort: antisymmetry and UTF-16 code-unit order hold for strings`,
       (a, b) => {
         const ab = ascComparator(a, b, lexicalOpts)
         const ba = ascComparator(b, a, lexicalOpts)
         expect(checkAntisymmetry(ab, ba)).toBe(true)
+        const len = Math.min(a.length, b.length)
+        let expected: -1 | 0 | 1 = 0
+        for (let i = 0; i < len; i++) {
+          const diff = a.charCodeAt(i) - b.charCodeAt(i)
+          if (diff !== 0) {
+            expected = diff < 0 ? -1 : 1
+            break
+          }
+        }
+        if (expected === 0 && a.length !== b.length) {
+          expected = a.length < b.length ? -1 : 1
+        }
+        expect(sign(ab)).toBe(expected)
       },
     )
   })

@@ -26,6 +26,7 @@
     "vite.config.ts",
     "vitest.dist.config.ts",
     "vitest.index-scans.config.ts",
+    "vitest.proxy-slice.config.ts",
     "vitest.local-stores.config.ts",
     "vitest.source-health-browser.config.ts",
     "playwright.indexed-db.config.ts",

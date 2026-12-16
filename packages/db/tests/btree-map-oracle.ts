@@ -7,13 +7,16 @@
 import { expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { BTree } from '../src/utils/btree.js'
-import { oracleAssertion } from './oracle-assertion-adapter.js'
+import {
+  oracleAssertion,
+  rethrowOracleFailure,
+} from './oracle-assertion-adapter.js'
 
 export type Payload = { v: number }
 export type Stored = Readonly<{ reference: Payload; v: number }>
 export type ReferenceModel = Map<number, Stored>
 export type Action =
-  | { type: `put`; key: number; v: number }
+  | { type: `put`; key: number; v: number; overwrite?: boolean }
   | { type: `delete` | `read` | `clear`; key: number }
 export type ActionResult = boolean | undefined
 
@@ -22,6 +25,7 @@ export const arbitraryAction: fc.Arbitrary<Action> = fc.oneof(
     type: fc.constant(`put` as const),
     key: fc.integer({ min: 0, max: 199 }),
     v: fc.integer(),
+    overwrite: fc.boolean(),
   }),
   fc.record({
     type: fc.constantFrom(`delete` as const, `read` as const, `clear` as const),
@@ -36,20 +40,49 @@ export const arbitraryAction: fc.Arbitrary<Action> = fc.oneof(
 // TANSTACK_DB_ORACLE_PROPERTY=btree-map.history, and its
 // `pnpm exec oracle-replay packages/db/tests/btree-map-oracle.test.ts` command.
 
-export function runMapHistory(nodeSize: number, actions: Array<Action>): void {
+export function runMapHistory(
+  nodeSize: number,
+  actions: Array<Action>,
+  onOverwriteBlocked?: () => void,
+  onAboveMaximumNeighbor?: () => void,
+): void {
   const tree = new BTree<number, Payload>((a, b) => a - b, nodeSize)
   const model: ReferenceModel = new Map()
-  expectRefinement(tree, model, 0)
-  for (const action of actions) {
-    applyAction(tree, model, action)
-    expectRefinement(tree, model, action.key)
+  // Every operation in this grammar is legal. A thrown production error is
+  // an outcome to reject, not a crash outside the Map comparison. Preserve
+  // existing comparison and framework failures at their original checkpoint.
+  try {
+    expectRefinement(tree, model, 0)
+    for (const action of actions) {
+      if (
+        action.type === `put` &&
+        action.overwrite === false &&
+        model.has(action.key)
+      ) {
+        onOverwriteBlocked?.()
+      }
+      applyAction(tree, model, action)
+      if (
+        onAboveMaximumNeighbor &&
+        model.size > nodeSize &&
+        [...model.keys()].every((key) => key < action.key)
+      )
+        onAboveMaximumNeighbor()
+      expectRefinement(tree, model, action.key)
+    }
+  } catch (error) {
+    rethrowOracleFailure(error)
+    if (error instanceof Error && error.name === `AssertionError`) throw error
+    oracleAssertion(`legal BTree history returns`, () =>
+      expect({ threw: true, error }).toEqual({ threw: false }),
+    )
   }
 }
 
 export const mapHistoryProperty = fc.property(
   fc.integer({ min: 4, max: 8 }),
   fc.array(arbitraryAction, { minLength: 1, maxLength: 64 }),
-  runMapHistory,
+  (nodeSize, actions) => runMapHistory(nodeSize, actions),
 )
 
 // The model uses only Map operations and the declared numeric order. It does
@@ -61,7 +94,9 @@ export function stepModel(
 ): ActionResult {
   if (action.type === `put`) {
     const inserted = !model.has(action.key)
-    model.set(action.key, Object.freeze({ reference: value!, v: action.v }))
+    if (inserted || action.overwrite !== false) {
+      model.set(action.key, Object.freeze({ reference: value!, v: action.v }))
+    }
     return inserted
   }
   if (action.type === `delete`) return model.delete(action.key)
@@ -76,7 +111,8 @@ export function stepTree(
   action: Action,
   value: Payload | undefined,
 ): ActionResult {
-  if (action.type === `put`) return tree.set(action.key, value!)
+  if (action.type === `put`)
+    return tree.set(action.key, value!, action.overwrite)
   if (action.type === `delete`) return tree.delete(action.key)
   if (action.type === `clear`) tree.clear()
   return undefined
@@ -210,4 +246,287 @@ export function expectRefinement(
   )
   expectPair(tree.nextHigherPair(undefined), sorted[0], model)
   expectPair(tree.nextLowerPair(undefined), sorted[sorted.length - 1], model)
+}
+
+// A caller can give NaN a position in a total numeric order. JavaScript's
+// strict equality is not that comparator's equality. These tags keep the
+// independent Map and recorded observations free of numeric serialization
+// ambiguity; signed zero shares key zero, as the supplied comparator requires.
+type TotalNumberKey = number | `NaN` | `negative infinity` | `positive infinity`
+type TotalNumberInputKey = TotalNumberKey | `negative zero`
+type TotalNumberAction = {
+  type: `put` | `delete` | `read` | `clear`
+  key: TotalNumberInputKey
+  value: number
+  overwrite: boolean
+}
+export type TotalNumberHistory = {
+  nodeSize: number
+  direction: `asc` | `desc`
+  nanPosition: `first` | `middle` | `last`
+  finiteCount: number
+  initialNaN: boolean
+  valueSeed: number
+  tail: Array<TotalNumberAction>
+}
+export type TotalNumberPlan = {
+  history: TotalNumberHistory
+  order: Array<TotalNumberKey>
+  actions: Array<TotalNumberAction>
+  deletionIndex: number
+}
+type TotalNumberCut = {
+  result: number | boolean | null | undefined
+  size: number
+  entries: Array<[TotalNumberKey, number | null]>
+  minimum: TotalNumberKey | null
+  maximum: TotalNumberKey | null
+  lookup: number | null | undefined
+  nanValue: number | null | undefined
+  hasKey: boolean
+  hasNaN: boolean
+}
+export type TotalNumberObservation = {
+  cuts: Array<TotalNumberCut>
+  error: string | null
+}
+
+const totalNumberInputKey: fc.Arbitrary<TotalNumberInputKey> = fc.oneof(
+  fc.integer({ min: -8, max: 31 }),
+  fc.constantFrom(
+    `NaN` as const,
+    `negative infinity` as const,
+    `positive infinity` as const,
+    `negative zero` as const,
+  ),
+)
+export const totalNumberHistory: fc.Arbitrary<TotalNumberHistory> = fc.record({
+  nodeSize: fc.integer({ min: 4, max: 8 }),
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  nanPosition: fc.constantFrom(
+    `first` as const,
+    `middle` as const,
+    `last` as const,
+  ),
+  finiteCount: fc.integer({ min: 0, max: 20 }),
+  initialNaN: fc.boolean(),
+  valueSeed: fc.integer({ min: -1000, max: 1000 }),
+  tail: fc.array(
+    fc.record({
+      type: fc.constantFrom(
+        `put` as const,
+        `delete` as const,
+        `read` as const,
+        `clear` as const,
+      ),
+      key: totalNumberInputKey,
+      value: fc.integer({ min: -1000, max: 1000 }),
+      overwrite: fc.boolean(),
+    }),
+    { maxLength: 24 },
+  ),
+})
+
+export function resolveTotalNumberHistory(
+  history: TotalNumberHistory,
+): TotalNumberPlan {
+  const order: Array<TotalNumberKey> = [
+    `negative infinity`,
+    ...Array.from({ length: 40 }, (_, index) => index - 8),
+    `positive infinity`,
+  ]
+  if (history.direction === `desc`) order.reverse()
+  const nanIndex =
+    history.nanPosition === `first`
+      ? 0
+      : history.nanPosition === `last`
+        ? order.length
+        : 10
+  order.splice(nanIndex, 0, `NaN`)
+  const actions: Array<TotalNumberAction> = Array.from(
+    { length: history.finiteCount },
+    (_, key) => ({
+      type: `put`,
+      key,
+      value: history.valueSeed + key,
+      overwrite: true,
+    }),
+  )
+  if (history.initialNaN)
+    actions.push({
+      type: `put`,
+      key: `NaN`,
+      value: history.valueSeed,
+      overwrite: true,
+    })
+  const deletionIndex = actions.length
+  actions.push(
+    { type: `delete`, key: `NaN`, value: 0, overwrite: true },
+    { type: `delete`, key: `NaN`, value: 0, overwrite: true },
+    ...history.tail,
+  )
+  return { history, order, actions, deletionIndex }
+}
+
+const canonicalNumberKey = (key: TotalNumberInputKey): TotalNumberKey =>
+  key === `negative zero` ? 0 : key
+
+// The model is the same abstract keyed Map as the finite-number owner above.
+// Its caller-declared order is a flat list: filtering it by membership gives
+// every expected scan and endpoint, independently of BTree search or shape.
+export function modelTotalNumberHistory(
+  plan: TotalNumberPlan,
+): TotalNumberObservation {
+  const rows = new Map<TotalNumberKey, number>()
+  const cut = (
+    result: TotalNumberCut[`result`],
+    key?: TotalNumberKey,
+  ): TotalNumberCut => {
+    const keys = plan.order.filter((candidate) => rows.has(candidate))
+    return {
+      result,
+      size: rows.size,
+      entries: keys.map((candidate) => [candidate, rows.get(candidate)!]),
+      minimum: keys[0] ?? null,
+      maximum: keys.at(-1) ?? null,
+      lookup: key === undefined ? null : (rows.get(key) ?? null),
+      nanValue: rows.get(`NaN`) ?? null,
+      hasKey: key === undefined ? false : rows.has(key),
+      hasNaN: rows.has(`NaN`),
+    }
+  }
+  const cuts = [cut(null)]
+  for (const action of plan.actions) {
+    const key = canonicalNumberKey(action.key)
+    let result: TotalNumberCut[`result`] = null
+    switch (action.type) {
+      case `put`:
+        result = !rows.has(key)
+        if (result || action.overwrite) rows.set(key, action.value)
+        break
+      case `delete`:
+        result = rows.delete(key)
+        break
+      case `read`:
+        result = rows.get(key) ?? null
+        break
+      case `clear`:
+        rows.clear()
+    }
+    cuts.push(cut(result, key))
+  }
+  return { cuts, error: null }
+}
+
+function numberFromKey(key: TotalNumberInputKey): number {
+  switch (key) {
+    case `NaN`:
+      return Number.NaN
+    case `negative infinity`:
+      return Number.NEGATIVE_INFINITY
+    case `positive infinity`:
+      return Number.POSITIVE_INFINITY
+    case `negative zero`:
+      return -0
+    default:
+      return key
+  }
+}
+function keyFromNumber(key: number | undefined): TotalNumberKey | null {
+  if (key === undefined) return null
+  if (Number.isNaN(key)) return `NaN`
+  if (key === Number.NEGATIVE_INFINITY) return `negative infinity`
+  if (key === Number.POSITIVE_INFINITY) return `positive infinity`
+  return key === 0 ? 0 : key
+}
+
+export function totalNumberReachState(
+  history: Pick<TotalNumberHistory, `direction` | `nanPosition`>,
+  regime: `empty` | `leaf` | `multi-level` | `present`,
+): string {
+  return `${regime} ${history.direction} NaN ${history.nanPosition}`
+}
+
+// The rank Map is the caller's supplied comparator, not an expected BTree
+// result. Public snapshots record all entries and both queried-key reads after
+// every operation. A production throw is data; framework failures still escape.
+export function observeTotalNumberHistory(
+  plan: TotalNumberPlan,
+  enter: (state: string) => void,
+): TotalNumberObservation {
+  const ranks = new Map(
+    plan.order.map((key, index) => [numberFromKey(key), index]),
+  )
+  const tree = new BTree<number, number | null>(
+    (left, right) => ranks.get(left)! - ranks.get(right)!,
+    plan.history.nodeSize,
+  )
+  const cut = (
+    result: TotalNumberCut[`result`],
+    key?: number,
+  ): TotalNumberCut => {
+    const minimum = tree.minKey()
+    const maximum = tree.maxKey()
+    const entries: TotalNumberCut[`entries`] = []
+    if (minimum !== undefined && maximum !== undefined)
+      tree.forRange(minimum, maximum, true, (current, value) => {
+        entries.push([keyFromNumber(current)!, value])
+      })
+    return {
+      result,
+      size: tree.size,
+      entries,
+      minimum: keyFromNumber(minimum),
+      maximum: keyFromNumber(maximum),
+      lookup: key === undefined ? null : tree.get(key, null),
+      nanValue: tree.get(Number.NaN, null),
+      hasKey: key === undefined ? false : tree.has(key),
+      hasNaN: tree.has(Number.NaN),
+    }
+  }
+  const cuts: Array<TotalNumberCut> = []
+  let error: string | null = null
+  try {
+    cuts.push(cut(null))
+  } catch (failure) {
+    rethrowOracleFailure(failure)
+    error = failure instanceof Error ? failure.message : String(failure)
+  }
+  for (const [index, action] of plan.actions.entries()) {
+    if (error !== null) break
+    if (index === plan.deletionIndex) {
+      const before = cuts.at(-1)!
+      const regime = before.hasNaN
+        ? `present`
+        : before.size === 0
+          ? `empty`
+          : before.size <= plan.history.nodeSize
+            ? `leaf`
+            : `multi-level`
+      // Reach records already captured public facts, outside product catches.
+      enter(totalNumberReachState(plan.history, regime))
+    }
+    try {
+      const key = numberFromKey(action.key)
+      let result: TotalNumberCut[`result`] = null
+      switch (action.type) {
+        case `put`:
+          result = tree.set(key, action.value, action.overwrite)
+          break
+        case `delete`:
+          result = tree.delete(key)
+          break
+        case `read`:
+          result = tree.get(key, null)
+          break
+        case `clear`:
+          tree.clear()
+      }
+      cuts.push(cut(result, key))
+    } catch (failure) {
+      rethrowOracleFailure(failure)
+      error = failure instanceof Error ? failure.message : String(failure)
+    }
+  }
+  return { cuts, error }
 }

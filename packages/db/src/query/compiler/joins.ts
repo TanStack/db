@@ -81,6 +81,8 @@ export type LazyDemandPlan = {
 export type LazyCollectionCallbacks = {
   plans?: Array<LazyDemandPlan>
   setDemand?: (plan: LazyDemandPlan, keys: Set<unknown>) => void
+  /** @internal Trusted receivers promise not to mutate the demand Set. */
+  readonlyKeys?: true
 }
 
 type JoinInputValue = [
@@ -373,6 +375,7 @@ export function processJoins(
           string,
           { key: unknown; weight: number }
         >()
+        let activeDemandKeys = new Set<unknown>()
 
         const activePipeline =
           activeSource === `main` ? mainPipeline : joinedPipeline
@@ -389,6 +392,9 @@ export function processJoins(
           [key: string, value: JoinInputValue]
         > = activePipeline.pipe(
           tap((data) => {
+            // Crossing zero twice restores the batch's original membership.
+            // Only keys with a net positivity change invalidate the cached Set.
+            const changedKeys = new Set<string>()
             for (const [
               [joinKey, [, , joinValue]],
               weight,
@@ -396,6 +402,9 @@ export function processJoins(
               if (joinValue == null) continue
               const previous = demandWeights.get(joinKey)
               const nextWeight = (previous?.weight ?? 0) + weight
+              if ((previous?.weight ?? 0) > 0 !== nextWeight > 0) {
+                if (!changedKeys.delete(joinKey)) changedKeys.add(joinKey)
+              }
               if (nextWeight === 0) {
                 demandWeights.delete(joinKey)
               } else {
@@ -406,14 +415,22 @@ export function processJoins(
               }
             }
 
-            const keys = new Set(
-              [...demandWeights.values()]
-                .filter(({ weight }) => weight > 0)
-                .map(({ key }) => key),
-            )
+            if (changedKeys.size > 0) {
+              const nextKeys = new Set<unknown>()
+              for (const entry of demandWeights.values()) {
+                if (entry.weight > 0) nextKeys.add(entry.key)
+              }
+              activeDemandKeys = nextKeys
+            }
             for (let index = 0; index < lazyTargets.length; index++) {
               const target = lazyTargets[index]!
-              callbacks[target.sourceId]?.setDemand?.(demandPlans[index]!, keys)
+              const targetCallbacks = callbacks[target.sourceId]
+              targetCallbacks?.setDemand?.(
+                demandPlans[index]!,
+                targetCallbacks.readonlyKeys
+                  ? activeDemandKeys
+                  : new Set(activeDemandKeys),
+              )
             }
           }),
         )

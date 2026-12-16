@@ -3436,6 +3436,7 @@ async function checkAuthorityCaseBody(
       | `deferred-refill`
       | `reset-continuation`
       | `release-pass-continuation`
+      | `pending request during blocked release reentry`
       | `release-pass-refill-resumed`
       | `release-pass-refill-revalidation`
       | `current-acquisition-before-replay-success`
@@ -3674,6 +3675,7 @@ async function checkAuthorityCaseBody(
   let truncatesAfterFailedReplay = 0
   let replayFailedSinceTruncate = false
   let reentering = false
+  let blockedReleaseReentry = false
   let reentrantPasses = 0
   let hungRequests = 0
   let settlingChainMember = false
@@ -4168,6 +4170,7 @@ async function checkAuthorityCaseBody(
           }
         }
         reentering = true
+        blockedReleaseReentry = !selfRelease
         reentrantPasses++
         try {
           // The loader blocks ordered refinement until its release pass
@@ -4178,6 +4181,7 @@ async function checkAuthorityCaseBody(
           // ordinary one.
           run(() => loader.loadMore(), selfRelease)
         } finally {
+          blockedReleaseReentry = false
           reentering = false
         }
       }
@@ -4408,6 +4412,8 @@ async function checkAuthorityCaseBody(
     const previous = explicitRetrying
     explicitRetrying ||=
       windowOperationGeneration !== undefined && !continuesOrderedPrefixRepair
+    const blockedAtEntry = blockedReleaseReentry
+    const requestsAtEntry = ledger.length
     const outermost = loadMoreDepth === 0
     loadMoreDepth++
     try {
@@ -4415,6 +4421,8 @@ async function checkAuthorityCaseBody(
         windowOperationGeneration,
         continuesOrderedPrefixRepair,
       )
+      if (blockedAtEntry && ledger.length !== requestsAtEntry)
+        loadMoreParticipantViolation ??= `a blocked release pass issued a request`
       // The loader's pending participant is the newest request while it is in
       // flight. A driver's loadMore call with no participant leaves its caller
       // untracked: collection-subscriber.ts passes the result to the
@@ -4432,11 +4440,19 @@ async function checkAuthorityCaseBody(
         !newest.aborted
       ) {
         if (newest.outcome === `inflight`) {
-          const tracked = participantOf.get(newest)
-          if (!(result instanceof Promise))
-            loadMoreParticipantViolation ??= `loadMore returned no participant while its newest request ${newest.index} is in flight`
-          else if (tracked !== undefined && result !== tracked)
-            loadMoreParticipantViolation ??= `loadMore returned a participant other than its newest request ${newest.index}'s`
+          // A graph pass inside acquisition release is blocked until that
+          // release pass unwinds. It starts no request and owes no returned
+          // participant; the existing request still reports its own result.
+          if (blockedAtEntry) {
+            if (reentering)
+              reached?.(`pending request during blocked release reentry`)
+          } else {
+            const tracked = participantOf.get(newest)
+            if (!(result instanceof Promise))
+              loadMoreParticipantViolation ??= `loadMore returned no participant while its newest request ${newest.index} is in flight`
+            else if (tracked !== undefined && result !== tracked)
+              loadMoreParticipantViolation ??= `loadMore returned a participant other than its newest request ${newest.index}'s`
+          }
         }
       }
       return result
@@ -6351,6 +6367,7 @@ function registerAuthorityStateProperty({
   statement,
   limits,
   probe = false,
+  roundTrip = !probe,
 }: {
   id: string
   state: string
@@ -6360,6 +6377,8 @@ function registerAuthorityStateProperty({
   limits: string
   // Judge the repair-completion law at quiescence (checkRepairCompletion).
   probe?: boolean
+  // Constant command objects in a generated suffix retain their identities.
+  roundTrip?: boolean
 }): void {
   // A JSON round trip copies each command, and the repair-completion grammar
   // shares its command constants by reference, so it takes only fresh builds.
@@ -6369,7 +6388,7 @@ function registerAuthorityStateProperty({
       enters: [state],
       build: (history: AuthorityCase) => construct(history),
     },
-    ...(probe
+    ...(!roundTrip
       ? []
       : [
           {
@@ -6436,6 +6455,78 @@ function registerAuthorityStateProperty({
 }
 
 describe(`Ordered source request authority`, () => {
+  // A superseded failure and optimistic departure leave overlapping requests.
+  // Settling the oldest request releases acquisitions while another request
+  // remains pending. Its unload runs a graph pass, which the loader blocks.
+  // The shared participant judgment still applies to every unblocked call.
+  // Width, offset, installed extent, release errors and the complete generated
+  // suffix vary independently; the prefix reaches the cut before that suffix.
+  type BlockedReleaseAxes = {
+    limit: 1 | 2
+    offset: 0 | 1
+    snapshotRows: 1 | 3
+    releaseFault: boolean
+    suffix: Array<AuthorityCommand>
+  }
+  const blockedReleasePrefix: Array<AuthorityCommand> = [
+    { type: `truncate` },
+    { type: `replaySucceeds` },
+    { type: `settle`, pick: 1, ok: true },
+    { type: `settleNewest` },
+    { type: `failOldestThrowingRecovery` },
+    { type: `optimisticDeparture` },
+    { type: `settle`, pick: 0, ok: true },
+  ]
+  const blockedReleaseFrom = (axes: BlockedReleaseAxes): AuthorityCase => ({
+    ...ordinaryScenario,
+    limit: axes.limit,
+    offset: axes.offset,
+    snapshotRows: axes.snapshotRows,
+    releaseFault: axes.releaseFault,
+    indexed: false,
+    settledFirst: false,
+    syncRepair: false,
+    releaseReenters: true,
+    releaseInvalidates: false,
+    history: [
+      ...blockedReleasePrefix.map((command) => ({ ...command })),
+      ...axes.suffix,
+    ],
+  })
+  const blockedReleaseCase = fc
+    .record({
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      snapshotRows: fc.constantFrom(1 as const, 3 as const),
+      releaseFault: fc.boolean(),
+      suffix: fc.array(authorityCommand, { maxLength: 8 }),
+    })
+    .map(blockedReleaseFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes: BlockedReleaseAxes = {
+        limit: history.limit,
+        offset: history.offset,
+        snapshotRows: history.snapshotRows,
+        releaseFault: history.releaseFault,
+        suffix: history.history.slice(blockedReleasePrefix.length),
+      }
+      if (!isDeepStrictEqual(history, blockedReleaseFrom(axes)))
+        throw new Error(`Not a blocked release reentry history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.blocked-release-participant`,
+    state: `pending request during blocked release reentry`,
+    arbitrary: blockedReleaseCase,
+    roundTrip: false,
+    construct: (history) => ({
+      ...history,
+      history: [...history.history],
+    }),
+    statement: `A graph pass blocked by acquisition release starts no request and owes no returned participant; unblocked calls retain the shared request-participant and authority obligations.`,
+    limits: `One controlled unindexed asynchronous loader, widths 1/2, offsets 0/1, installed extents 1/3, optional release errors and up to eight later commands. Reach observes the driver's synchronous release-callback boundary with another request pending. This repairs the component oracle's classification, without a new public-window, provider or framework claim.`,
+  })
+
   // The source's installed extent can be shorter than the requested window.
   // A successful ordinary prefix still replaces an earlier smaller scope.
   // Apply the larger prefix while its new tie is pending, before final drain,
@@ -7772,6 +7863,27 @@ describe(`Ordered source request authority`, () => {
             { type: `replaySucceeds` },
             { type: `optimisticDeparture` },
             { type: `joinedBusy` },
+          ],
+        },
+      },
+      {
+        name: `a blocked release pass while another request remains pending`,
+        testCase: {
+          ...ordinaryScenario,
+          indexed: false,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: false,
+          releaseReenters: true,
+          releaseInvalidates: false,
+          history: [
+            { type: `truncate` },
+            { type: `replaySucceeds` },
+            { type: `settle`, pick: 1, ok: true },
+            { type: `settleNewest` },
+            { type: `failOldestThrowingRecovery` },
+            { type: `optimisticDeparture` },
           ],
         },
       },

@@ -1,8 +1,4 @@
-import {
-  withArrayChangeTracking,
-  withChangeTracking,
-  withFlatChangeTracking,
-} from '../proxy'
+import { withArrayChangeTracking, withFlatChangeTracking } from '../proxy'
 import { assertCollectionKey } from '../utils'
 import { normalizeError } from '../utils/error.js'
 import { safeRandomUUID } from '../utils/uuid'
@@ -50,6 +46,16 @@ let mutationCount = 0
 function createMutationId(): string {
   mutationIdPrefix ??= safeRandomUUID()
   return `${mutationIdPrefix}-${++mutationCount}`
+}
+
+// Keep the caller's keys even when validation adds defaults or transforms.
+function authoredFields<T extends object>(
+  input: object,
+  validated: T,
+): Partial<T> {
+  return Object.fromEntries(
+    Object.keys(input).map((key) => [key, validated[key as keyof T]]),
+  ) as Partial<T>
 }
 
 export class CollectionMutationsManager<
@@ -118,50 +124,13 @@ export class CollectionMutationsManager<
 
     const standardSchema = this.ensureStandardSchema(this.config.schema)
 
-    // For updates, we need to merge with the existing data before validation
-    if (type === `update` && key) {
-      // Get the existing data for this key
-      const existingData = this.state.get(key)
-
-      if (
-        existingData &&
-        data &&
-        typeof data === `object` &&
-        typeof existingData === `object`
-      ) {
-        // Merge the update with the existing data
-        const mergedData = { ...existingData, ...data }
-
-        // Validate the merged data
-        const result = standardSchema[`~standard`].validate(mergedData)
-
-        // Ensure validation is synchronous
-        if (result instanceof Promise) {
-          throw new SchemaMustBeSynchronousError()
-        }
-
-        // If validation fails, throw a SchemaValidationError with the issues
-        if (`issues` in result && result.issues) {
-          const typedIssues = result.issues.map((issue) => ({
-            message: issue.message,
-            path: issue.path?.map((p) => String(p)),
-          }))
-          throw new SchemaValidationError(type, typedIssues)
-        }
-
-        // Extract only the modified keys from the validated result
-        const validatedMergedData = result.value as TOutput
-        const modifiedKeys = Object.keys(data)
-        const extractedChanges = Object.fromEntries(
-          modifiedKeys.map((k) => [k, validatedMergedData[k as keyof TOutput]]),
-        ) as TOutput
-
-        return extractedChanges
-      }
-    }
-
-    // For inserts or updates without existing data, validate the data directly
-    const result = standardSchema[`~standard`].validate(data)
+    // Updates validate the complete row, but only the authored fields
+    // belong in the patch. Inserts keep the schema's defaults.
+    const existing = type === `update` && key ? this.state.get(key) : undefined
+    const merge = existing && data !== null && typeof data === 'object'
+    const result = standardSchema[`~standard`].validate(
+      merge ? { ...existing, ...data } : data,
+    )
 
     // Ensure validation is synchronous
     if (result instanceof Promise) {
@@ -177,7 +146,8 @@ export class CollectionMutationsManager<
       throw new SchemaValidationError(type, typedIssues)
     }
 
-    return result.value as TOutput
+    const validated = result.value as TOutput
+    return merge ? (authoredFields(data, validated) as TOutput) : validated
   }
 
   public generateGlobalKey(key: any, item: any): string {
@@ -234,8 +204,9 @@ export class CollectionMutationsManager<
     this.state.recomputeOptimisticState(true)
   }
 
-  /** Commit mutations in a new transaction that calls the operation's handler. */
+  /** Join the caller's transaction or run the Collection's own handler. */
   private commitDirect<TOperation extends OperationType>(
+    ambient: TransactionType | undefined,
     type: TOperation,
     handler: (params: {
       transaction: TransactionWithMutations<
@@ -246,7 +217,11 @@ export class CollectionMutationsManager<
       collection: Collection<TOutput, TKey, TUtils>
     }) => unknown,
     mutations: Array<PendingMutation<TOutput>>,
-  ): TransactionType<TOutput> {
+  ) {
+    if (ambient) {
+      this.applyOwnedMutations(ambient, mutations)
+      return ambient
+    }
     const localOnly = this.commitLocalOnlyDirect(mutations, type)
     if (localOnly) return localOnly
     const transaction = this.createTransaction<TOutput>({
@@ -287,6 +262,41 @@ export class CollectionMutationsManager<
     return transaction
   }
 
+  private pendingMutation<Op extends OperationType>(
+    type: Op,
+    key: TKey,
+    globalKey: string,
+    original: PendingMutation<TOutput, Op>['original'],
+    modified: TOutput,
+    changes: PendingMutation<TOutput, Op>['changes'],
+    config: OperationConfig | undefined,
+    now: Date,
+  ): PendingMutation<
+    TOutput,
+    Op,
+    CollectionImpl<TOutput, TKey, TUtils, TSchema, TInput>
+  > {
+    return {
+      mutationId: createMutationId(),
+      original,
+      modified,
+      changes,
+      globalKey,
+      key,
+      metadata: config?.metadata,
+      syncMetadata:
+        ((type === 'insert'
+          ? this.config.sync.getSyncMetadata?.()
+          : this.state.syncedMetadata.get(key)) as
+          Record<string, unknown> | undefined) || {},
+      optimistic: config?.optimistic ?? true,
+      type,
+      createdAt: now,
+      updatedAt: now,
+      collection: this.collection,
+    }
+  }
+
   /**
    * Inserts one or more items into the collection
    */
@@ -319,49 +329,33 @@ export class CollectionMutationsManager<
       keysInCurrentBatch.add(key)
       const globalKey = this.generateGlobalKey(key, item)
 
-      const mutation: PendingMutation<TOutput, `insert`> = {
-        mutationId: createMutationId(),
-        original: {},
-        modified: validatedData,
-        // Pick the values from validatedData based on what's passed in - this is for cases
-        // where a schema has default values. The validated data has the extra default
-        // values but for changes, we just want to show the data that was actually passed in.
-        changes: Object.fromEntries(
-          Object.keys(item).map((k) => [
-            k,
-            validatedData[k as keyof typeof validatedData],
-          ]),
-        ) as TInput,
-        globalKey,
-        key,
-        metadata: config?.metadata as unknown,
-        syncMetadata: this.config.sync.getSyncMetadata?.() || {},
-        optimistic: config?.optimistic ?? true,
-        type: `insert`,
-        createdAt: now,
-        updatedAt: now,
-        collection: this.collection,
-      }
-
-      mutations.push(mutation)
+      mutations.push(
+        this.pendingMutation(
+          'insert',
+          key,
+          globalKey,
+          {},
+          validatedData,
+          authoredFields(item, validatedData),
+          config,
+          now,
+        ),
+      )
     })
 
     // Reject duplicates already visible before explicitly starting sync; startup may
     // synchronously reveal additional keys, so check again afterward.
-    let duplicate = mutations.find(({ key }) => state.has(key))
-    if (duplicate) throw new DuplicateKeyError(duplicate.key)
-    this.collection._sync.startSync()
-    duplicate = mutations.find(({ key }) => state.has(key))
-    if (duplicate) throw new DuplicateKeyError(duplicate.key)
-
-    // If an ambient transaction exists, use it
-    if (ambientTransaction) {
-      this.applyOwnedMutations(ambientTransaction, mutations)
-      return ambientTransaction
+    const checkDuplicates = () => {
+      for (const key of keysInCurrentBatch) {
+        if (state.has(key)) throw new DuplicateKeyError(key)
+      }
     }
+    checkDuplicates()
+    this.collection._sync.startSync()
+    checkDuplicates()
 
-    // Call each handler through the config so a method keeps its `this`.
     return this.commitDirect(
+      ambientTransaction,
       `insert`,
       (params) => this.config.onInsert!(params),
       mutations,
@@ -385,7 +379,6 @@ export class CollectionMutationsManager<
       throw new MissingUpdateArgumentError()
     }
 
-    const state = this.state
     this.lifecycle.validateCollectionUsable(`update`)
 
     const ambientTransaction = this.getActiveTransaction()
@@ -398,7 +391,7 @@ export class CollectionMutationsManager<
     const isArray = Array.isArray(keys)
     const keysArray = isArray ? keys : [keys]
 
-    if (isArray && keysArray.length === 0) {
+    if (keysArray.length === 0) {
       throw new NoKeysPassedToUpdateError()
     }
 
@@ -410,7 +403,7 @@ export class CollectionMutationsManager<
 
     this.collection._sync.startSync()
 
-    // Get the current objects or empty objects if they don't exist
+    // Check all keys before the callback can edit any row.
     const currentObjects = keysArray.map((key) => {
       const item = this.state.get(key)
       if (!item) {
@@ -421,102 +414,64 @@ export class CollectionMutationsManager<
     }) as unknown as Array<TInput>
 
     // Flat rows need no proxy; nested rows track changes through drafts.
+    const edit = callback as (drafts: Array<TInput> | TInput) => void
     const changesArray =
-      withFlatChangeTracking(
-        currentObjects,
-        callback as (drafts: Array<TInput> | TInput) => void,
-        isArray,
-      ) ??
-      (isArray
-        ? withArrayChangeTracking(
-            currentObjects,
-            callback as (draft: Array<TInput>) => void,
-          )
-        : [
-            withChangeTracking(
-              currentObjects[0]!,
-              callback as (draft: TInput) => void,
-            ),
-          ])
+      withFlatChangeTracking(currentObjects, edit, isArray) ??
+      withArrayChangeTracking(currentObjects, (drafts) =>
+        edit(isArray ? drafts : drafts[0]!),
+      )
 
     // Create mutations for each object that has changes
     // One timestamp per call; mutations replace these rather than mutate them.
     const now = new Date()
-    const mutations: Array<
-      PendingMutation<
-        TOutput,
+    const mutations: Array<PendingMutation<TOutput>> = []
+    keysArray.forEach((key, index) => {
+      const itemChanges = changesArray[index] // A fresh object the tracker recorded for this item
+
+      // Skip items with no changes
+      if (!itemChanges || Object.keys(itemChanges).length === 0) {
+        return
+      }
+
+      const originalItem = currentObjects[index] as unknown as TOutput
+      // Validate the user-provided changes for this item
+      const validatedUpdatePayload = this.validateData(
+        itemChanges,
         `update`,
-        CollectionImpl<TOutput, TKey, TUtils, TSchema, TInput>
-      >
-    > = keysArray
-      .map((key, index) => {
-        const itemChanges = changesArray[index] // A fresh object the tracker recorded for this item
+        key,
+      )
 
-        // Skip items with no changes
-        if (!itemChanges || Object.keys(itemChanges).length === 0) {
-          return null
-        }
+      // Construct the full modified item by applying the validated update payload to the original item
+      const modifiedItem = { ...originalItem, ...validatedUpdatePayload }
 
-        const originalItem = currentObjects[index] as unknown as TOutput
-        // Validate the user-provided changes for this item
-        const validatedUpdatePayload = this.validateData(
-          itemChanges,
-          `update`,
+      // Check if the ID of the item is being changed
+      const originalItemId = this.config.getKey(originalItem)
+      const modifiedItemId = this.config.getKey(modifiedItem)
+
+      if (originalItemId !== modifiedItemId) {
+        throw new KeyUpdateNotAllowedError(originalItemId, modifiedItemId)
+      }
+
+      const globalKey = this.generateGlobalKey(modifiedItemId, modifiedItem)
+
+      // Without a schema the tracker already returned this exact patch.
+      const changes =
+        validatedUpdatePayload === itemChanges
+          ? (itemChanges as Partial<TOutput>)
+          : authoredFields(itemChanges, modifiedItem)
+      mutations.push(
+        this.pendingMutation(
+          'update',
           key,
-        )
-
-        // Construct the full modified item by applying the validated update payload to the original item
-        const modifiedItem = { ...originalItem, ...validatedUpdatePayload }
-
-        // Check if the ID of the item is being changed
-        const originalItemId = this.config.getKey(originalItem)
-        const modifiedItemId = this.config.getKey(modifiedItem)
-
-        if (originalItemId !== modifiedItemId) {
-          throw new KeyUpdateNotAllowedError(originalItemId, modifiedItemId)
-        }
-
-        const globalKey = this.generateGlobalKey(modifiedItemId, modifiedItem)
-
-        return {
-          mutationId: createMutationId(),
-          original: originalItem,
-          modified: modifiedItem,
-          // Pick the values from modifiedItem based on what's passed in - this is for cases
-          // where a schema has default values or transforms. The modified data has the extra
-          // default or transformed values but for changes, we just want to show the data that
-          // was actually passed in.
-          // Without a schema, validation returns the tracker's fresh change
-          // object, which already holds exactly these values.
-          changes: (validatedUpdatePayload === itemChanges
-            ? itemChanges
-            : Object.fromEntries(
-                Object.keys(itemChanges).map((k) => [
-                  k,
-                  modifiedItem[k as keyof typeof modifiedItem],
-                ]),
-              )) as TInput,
           globalKey,
-          key,
-          metadata: config.metadata as unknown,
-          syncMetadata: (state.syncedMetadata.get(key) || {}) as Record<
-            string,
-            unknown
-          >,
-          optimistic: config.optimistic ?? true,
-          type: `update`,
-          createdAt: now,
-          updatedAt: now,
-          collection: this.collection,
-        }
-      })
-      .filter(Boolean) as Array<
-      PendingMutation<
-        TOutput,
-        `update`,
-        CollectionImpl<TOutput, TKey, TUtils, TSchema, TInput>
-      >
-    >
+          originalItem,
+          modifiedItem,
+          changes,
+          config,
+          now,
+        ),
+      )
+    })
 
     // If no changes were made, return an empty transaction early
     if (mutations.length === 0) {
@@ -528,13 +483,8 @@ export class CollectionMutationsManager<
       return emptyTransaction
     }
 
-    // If an ambient transaction exists, use it
-    if (ambientTransaction) {
-      this.applyOwnedMutations(ambientTransaction, mutations)
-      return ambientTransaction
-    }
-
     return this.commitDirect(
+      ambientTransaction,
       `update`,
       (params) => this.config.onUpdate!(params),
       mutations,
@@ -548,7 +498,6 @@ export class CollectionMutationsManager<
     keys: Array<TKey> | TKey,
     config?: OperationConfig,
   ): TransactionType<any> => {
-    const state = this.state
     this.lifecycle.validateCollectionUsable(`delete`)
 
     const ambientTransaction = this.getActiveTransaction()
@@ -558,60 +507,37 @@ export class CollectionMutationsManager<
       throw new MissingDeleteHandlerError()
     }
 
-    if (Array.isArray(keys) && keys.length === 0) {
+    const keysArray = Array.isArray(keys) ? keys : [keys]
+    if (keysArray.length === 0) {
       throw new NoKeysPassedToDeleteError()
     }
 
-    const keysArray = Array.isArray(keys) ? keys : [keys]
     this.collection._sync.startSync()
     // One timestamp per call; mutations replace these rather than mutate them.
     const now = new Date()
-    const mutations: Array<
-      PendingMutation<
-        TOutput,
-        `delete`,
-        CollectionImpl<TOutput, TKey, TUtils, TSchema, TInput>
-      >
-    > = []
+    const mutations: Array<PendingMutation<TOutput>> = []
 
     for (const key of keysArray) {
-      if (!this.state.has(key)) {
+      const row = this.state.get(key)
+      if (!row) {
         throw new DeleteKeyNotFoundError(key)
       }
-      const globalKey = this.generateGlobalKey(key, this.state.get(key)!)
-      const mutation: PendingMutation<
-        TOutput,
-        `delete`,
-        CollectionImpl<TOutput, TKey, TUtils, TSchema, TInput>
-      > = {
-        mutationId: createMutationId(),
-        original: this.state.get(key)!,
-        modified: this.state.get(key)!,
-        changes: this.state.get(key)!,
-        globalKey,
-        key,
-        metadata: config?.metadata as unknown,
-        syncMetadata: (state.syncedMetadata.get(key) || {}) as Record<
-          string,
-          unknown
-        >,
-        optimistic: config?.optimistic ?? true,
-        type: `delete`,
-        createdAt: now,
-        updatedAt: now,
-        collection: this.collection,
-      }
-
-      mutations.push(mutation)
-    }
-
-    // If an ambient transaction exists, use it
-    if (ambientTransaction) {
-      this.applyOwnedMutations(ambientTransaction, mutations)
-      return ambientTransaction
+      mutations.push(
+        this.pendingMutation(
+          'delete',
+          key,
+          this.generateGlobalKey(key, row),
+          row,
+          row,
+          row,
+          config,
+          now,
+        ),
+      )
     }
 
     return this.commitDirect(
+      ambientTransaction,
       `delete`,
       (params) => this.config.onDelete!(params),
       mutations,
