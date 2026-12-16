@@ -7,6 +7,9 @@
  *
  * The first/9-counter boundaries, independent stable work, maximum bump type,
  * direct versus peer edges and insertion order form a finite exhaustive set.
+ * Each history also runs with react moved to major line 2 right after the
+ * first candidate: the maintainer writes 2.0.0-rc.0 to its manifest beside a
+ * major changeset, and react joins the strongest pending bump.
  * Unknown packages, reused IDs and release types outside the grammar are not
  * legal histories. Failure histories inject one seed write/pre-entry/changelog
  * failure and demand exact restoration before a successful retry. These are
@@ -30,6 +33,7 @@ import {
   checkReleaseObservation,
   createReleaseModel,
   queueRelease,
+  startMajorLine,
   releaseHistories,
   seedFailureHistories,
 } from './release-history-oracle.js'
@@ -37,10 +41,13 @@ import {
   addFixtureChangeset,
   enterRealPreMode,
   exitRealPreMode,
+  manifestPath,
   observeRelease,
+  readJson,
   repeatStableVersion,
   withReleaseWorkspace,
   workspaceBytes,
+  writeJson,
 } from './release-fixture.js'
 import {
   seedFirstCandidate,
@@ -118,6 +125,9 @@ async function receiveVersion(history, observe) {
         ? ['candidate-nine-to-ten']
         : []),
       ...(history.boundary === 'patch-nine' ? ['patch-nine-to-ten'] : []),
+      ...(history.majorLine === 2
+        ? ['later-major-start', 'later-major-candidate', 'later-major-exit']
+        : []),
       ...(history.stableDependency ? ['dependent-stable-exit'] : []),
       ...(history.exitWork !== 'none' && history.strongest === 'minor'
         ? ['consumed-minor-pending-patch-exit']
@@ -156,6 +166,15 @@ async function receiveVersion(history, observe) {
     compare('first candidate')
     reached('first-candidate')
 
+    if (history.majorLine === 2) {
+      const path = manifestPath(root, 'react')
+      writeJson(path, { ...readJson(path), version: '2.0.0-rc.0' })
+      startMajorLine(model, 'react', 2)
+      queue('later-major-line', { react: 'major' })
+      await version('candidate moves to major line 2')
+      reached('later-major-start')
+    }
+
     if (history.boundary === 'candidate-nine') {
       for (let index = 1; index <= 8; index++) {
         queue(`warm-minor-${index}`, { db: 'minor' })
@@ -192,12 +211,20 @@ async function receiveVersion(history, observe) {
 
     const precedence = [
       ['weaker', { db: 'patch', query: 'patch' }],
-      ['stronger', { db: history.strongest, query: history.strongest }],
+      [
+        'stronger',
+        {
+          db: history.strongest,
+          query: history.strongest,
+          ...(history.majorLine === 2 ? { react: history.strongest } : {}),
+        },
+      ],
     ]
     if (history.reverse) precedence.reverse()
     for (const [id, releases] of precedence) queue(id, releases)
     await version('strongest pending bump wins')
     reached('bump-precedence')
+    if (history.majorLine === 2) reached('later-major-candidate')
     if (history.boundary === 'candidate-nine') reached('candidate-nine-to-ten')
     queue('independent-candidate', { react: 'patch' })
     await version('independent candidate patch')
@@ -220,6 +247,7 @@ async function receiveVersion(history, observe) {
           : 'exit-candidate-pending',
     )
     if (history.stableDependency) reached('dependent-stable-exit')
+    if (history.majorLine === 2) reached('later-major-exit')
     const afterExit = workspaceBytes(root)
     repeatStableVersion(root)
     compare('stable no-op after exit')
@@ -331,9 +359,9 @@ oracleProperty({
     statement:
       'Release versioning and publication refine the independent ledger at every original observation cut.',
     authority:
-      'CONTRIBUTING.md: Changesets and Releases; maintainer policy decision 2026-10-29.',
+      'CONTRIBUTING.md: Changesets and Releases; maintainer policy decisions 2026-10-29 and 2026-12-16.',
     limits:
-      'The unchanged finite histories and real-tool receiving boundary described above.',
+      'The finite histories and real-tool receiving boundary described above.',
   },
   histories: releaseHistories,
   label: (history) => 'release version history ' + JSON.stringify(history),

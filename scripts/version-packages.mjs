@@ -168,6 +168,10 @@ export async function seedFirstCandidate(
   }
 }
 
+// A candidate is M.0.0-rc.N or M.0.0-rc.N.P. A maintainer can move a package
+// to a later major line during the RC by setting its manifest to M.0.0-rc.0.
+const candidateVersion = /^(\d+)\.0\.0-rc\.(\d+)(?:\.(\d+))?$/
+
 /**
  * Changesets tracks which changesets were consumed and determines dependent
  * releases. Its prerelease counter does not distinguish patch from minor, so
@@ -176,16 +180,12 @@ export async function seedFirstCandidate(
 export function versionForRcRelease(release) {
   if (release.type === 'none') return release.oldVersion
 
-  const candidate = /^1\.0\.0-rc\.(\d+)(?:\.(\d+))?$/.exec(release.oldVersion)
+  const candidate = candidateVersion.exec(release.oldVersion)
   if (candidate) {
-    const generation = Number(candidate[1])
-    if (release.type === 'patch') {
-      const patch = Number(candidate[2] ?? 0) + 1
-      return `1.0.0-rc.${generation}.${patch}`
-    }
-    if (release.type === 'minor' || release.type === 'major') {
-      return `1.0.0-rc.${generation + 1}`
-    }
+    const [, line, generation, patch = '0'] = candidate
+    return release.type === 'patch'
+      ? `${line}.0.0-rc.${generation}.${Number(patch) + 1}`
+      : `${line}.0.0-rc.${Number(generation) + 1}`
   }
 
   if (/^\d+\.\d+\.\d+$/.test(release.oldVersion)) {
@@ -245,9 +245,7 @@ export async function versionOnRcExit(rootDirectory = root) {
     throw new Error(`The reserved changeset ID ${exitChangesetId} is in use.`)
   }
   const candidateNames = packages.packages
-    .filter(({ packageJson }) =>
-      /^1\.0\.0-rc\.\d+(?:\.\d+)?$/.test(packageJson.version),
-    )
+    .filter(({ packageJson }) => candidateVersion.test(packageJson.version))
     .map(({ packageJson }) => packageJson.name)
   const exitChangeset = {
     id: exitChangesetId,
@@ -278,8 +276,9 @@ export async function versionOnRcExit(rootDirectory = root) {
   )
   plan.releases = plan.releases.filter((release) => {
     if (privatePackages.has(release.name)) return false
-    if (/^1\.0\.0-rc\.\d+(?:\.\d+)?$/.test(release.oldVersion)) {
-      release.newVersion = '1.0.0'
+    const candidate = candidateVersion.exec(release.oldVersion)
+    if (candidate) {
+      release.newVersion = `${candidate[1]}.0.0`
       return true
     }
     if (/^\d+\.\d+\.\d+$/.test(release.oldVersion)) {

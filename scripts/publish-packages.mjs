@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { getPackages } from '@manypkg/get-packages'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const candidateVersion = /^1\.0\.0-rc\.\d+(?:\.\d+)?$/
+// Line 1 and any later major line that a maintainer starts during the RC.
+const candidateVersion = /^\d+\.0\.0-rc\.\d+(?:\.\d+)?$/
 const stableVersion = /^\d+\.\d+\.\d+$/
 
 function publishChangesets(rootDirectory, publication) {

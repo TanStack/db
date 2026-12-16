@@ -93,6 +93,30 @@ GREEN, or mutant campaign was run for this policy change; execution evidence
 is pending CI. The command/HTTP owners do not cover manual tag promotion,
 production npm credentials, or Actions authentication.
 
+## RC major lines, 2026-12-16
+
+The maintainer decided on 2026-12-16 that `@tanstack/solid-db` 1.x supports
+Solid 1 and 2.x supports Solid 2, and `CONTRIBUTING.md` records the rule. A
+candidate whose manifest a maintainer sets to `M.0.0-rc.0` follows the
+candidate rules within line M and exits to `M.0.0`. The owners are
+`scripts.release-version` (each history also runs with react moved to line 2
+after the first candidate, then bumped with the strongest pending work),
+`scripts.publish-command` (a line-2 react candidate beside a line-1 db
+candidate across every registry and failure history) and `scripts.publish-http`
+(four line-2 neighbors of the mixed-candidate histories). Reach:
+`later-major-start`, `later-major-candidate` and `later-major-exit` in all 72
+line-2 version histories, and `later-major-line` in 20 command and 4 HTTP
+histories. RED on the parent: 98 failures, with `Cannot calculate an RC
+version for @tanstack/react-db: 2.0.0-rc.0 (major)` and `RC publishing found a
+public package with an unexpected version`. Mutants that exit every candidate
+to `1.0.0`, or start a bumped candidate on line 1, fail every line-2 version
+history that the run selects.
+
+Limits: the grammar moves one package to line 2. It does not cover a move to
+line 3, a move without a changeset, two packages on different later lines, or
+a dependent of a line-2 package. Publishing from the `solid-db-v1` branch is a
+separate workflow and has no owner yet.
+
 ## RC scope partition, 2026-10-29
 
 The [deferred oracle record](oracle-reviews/2026-10-29-pr-2171-deferred-oracles.md)
