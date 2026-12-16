@@ -8,11 +8,11 @@
     "build": "vite build && tsc --noEmit"
   },
   "dependencies": {
-    "@tanstack/browser-db-sqlite-persistence": "^1.0.0-rc.1.8",
-    "@tanstack/db": "^1.0.0-rc.1.8",
+    "@tanstack/browser-db-sqlite-persistence": "^1.0.0-rc.1.10",
+    "@tanstack/db": "^1.0.0-rc.1.10",
     "@tanstack/offline-transactions": "^1.2.1",
-    "@tanstack/query-db-collection": "^1.5.4",
-    "@tanstack/react-db": "^1.0.0-rc.1.8",
+    "@tanstack/query-db-collection": "^1.5.5",
+    "@tanstack/react-db": "^1.0.0-rc.1.10",
     "@tanstack/react-query": "^5.108.7",
     "@tanstack/react-router": "^1.171.0",
     "@tanstack/react-router-devtools": "^1.167.5",

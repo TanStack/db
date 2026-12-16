@@ -30,6 +30,23 @@ const schema = new Schema({
   rows: new Table({ flag: column.integer, when: column.text }),
 })
 const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+// This bound belongs to the instrument, not the source contract. Expiry leaves
+// "pending" visible to the shared comparison rather than replacing its error.
+async function settleNativeLoad(pending: Promise<void> | undefined) {
+  if (!pending) return
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      pending,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, 2_000)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 export async function observeNativeBatchDecode(
   open: NativeReceivingOpen,
   h: NativeDecodeHistory,
@@ -49,6 +66,10 @@ export async function observeNativeBatchDecode(
     let initialTrackingSettled = false
     let providerSetups = 0
     let decodedRows = 0
+    const heldNativeReturns: Array<() => void> = []
+    const releaseNativeReturns = () => {
+      for (const release of heldNativeReturns.splice(0)) release()
+    }
     const seenReads = new WeakSet<Array<unknown>>()
     const recordContext = <T extends LockContext>(context: T): T =>
       new Proxy(context, {
@@ -99,8 +120,25 @@ export async function observeNativeBatchDecode(
     database.writeTransaction = (callback, timeout) =>
       transact((context) => callback(recordContext(context)), timeout)
     const writeLock = database.writeLock.bind(database)
-    database.writeLock = (callback) =>
-      writeLock((context) => callback(recordContext(context)))
+    database.writeLock = async (callback) => {
+      try {
+        return await writeLock((context) => callback(recordContext(context)))
+      } catch (error) {
+        // Actual SQL and schema refusal have finished. Hold only a requested
+        // on-demand load's outward rejection. Eager startup uses this lock to
+        // finish the setup premise that the recorder waits for below.
+        if (
+          h.holdNativeReturn &&
+          h.mode === `on-demand` &&
+          h.phase === `initial` &&
+          h.outcome !== `valid` &&
+          recording &&
+          decodedRows > 0
+        )
+          await new Promise<void>((resolve) => heldNativeReturns.push(resolve))
+        throw error
+      }
+    }
     const watcherReleases: Array<number> = []
     let running = 0
     const register = database.onChangeWithCallback.bind(database)
@@ -266,6 +304,12 @@ export async function observeNativeBatchDecode(
       // Let the startup catch and its disposal continuation reach their public cut.
       for (let index = 0; index < 8; index++) await turn()
       const reached: Array<string> = [`${h.mode}:${h.phase}:${h.outcome}`]
+      if (heldNativeReturns.length > 0 && load === `pending`)
+        reached.push(`initial requested refusal return held`)
+      // This explicit event releases the native return before the settled cut.
+      // Merely releasing it does not run the public rejection's continuation.
+      releaseNativeReturns()
+      await settleNativeLoad(initialLoad)
       if (h.transformKeys) reached.push(`transformed-key`)
       if (h.phase === `live`)
         reached.push(h.overlap ? `live-overlap` : `live-fresh`)
@@ -465,6 +509,7 @@ export async function observeNativeBatchDecode(
       }
       return observed
     }, [
+      releaseNativeReturns,
       () => {
         for (const current of subscriptions) current.unsubscribe()
       },

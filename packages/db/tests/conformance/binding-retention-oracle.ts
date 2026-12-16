@@ -533,8 +533,8 @@ type ReleasedSeen = { label: string; gcTime: unknown; subscribers: number }
  */
 type SurvivalSeen = {
   label: string
-  /** Null for a sample the law does not judge (see the driver). */
-  retired: boolean | null
+  /** Only for a subscriber: survival relative to its release. */
+  retired?: boolean
   subscribed: boolean
   /**
    * Only without a subscriber: whether it was still live 1 ms before its
@@ -685,14 +685,7 @@ function retentionDriver(driver: LiveQueryDriver) {
                 subscribed: collection.subscriberCount > 0,
               }
               const timer = setTimeout(() => {
-                // Only a sample the law judges records whether it retired:
-                // one that never had a subscriber before an unsettled
-                // release races core's startup retention, which the
-                // `startupKept` sample judges instead.
-                entry.retired =
-                  entry.subscribed || history.settled
-                    ? retiredOrder.includes(seen)
-                    : null
+                entry.retired = retiredOrder.includes(seen)
                 survival.push(entry)
                 resolve()
               }, policy - 1)
@@ -934,13 +927,17 @@ function retentionDriver(driver: LiveQueryDriver) {
             [...survival]
               .map((entry) => {
                 if (entry.subscribed) return entry
+                // An unsubscribed Collection counts from sync start. Its
+                // release-relative sample may legally fall before or after
+                // retirement, so retain only the startup-retention verdict.
                 const at = retiredAt.get(entry.label)
                 const startupEnd =
                   mountStart +
                   Math.max(delayOfLabel(entry.label), STARTUP_GRACE_MS) -
                   1
                 return {
-                  ...entry,
+                  label: entry.label,
+                  subscribed: entry.subscribed,
                   startupKept: at === undefined || at >= startupEnd,
                 }
               })
@@ -1343,6 +1340,19 @@ const delayOf = (history: RetentionHistory) =>
 // The review histories that the first draft of this oracle could not judge,
 // kept as fixed histories of the same model, driver, and check.
 const reviewHistories: Array<{ name: string; history: RetentionHistory }> = [
+  {
+    name: `an unsubscribed caller-owned Collection before the first flush`,
+    history: {
+      ages: [1],
+      projected: true,
+      settled: false,
+      bindings: [
+        { form: `callback` },
+        { form: `config retained`, gcTime: 84 },
+        { form: `controllable`, params: [1] },
+      ],
+    },
+  },
   {
     // A random campaign found this driver race: a 1 ms sample that a kept
     // Collection took during its step must be dropped.

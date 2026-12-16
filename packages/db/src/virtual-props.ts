@@ -178,49 +178,6 @@ export function hasVirtualProps(
 }
 
 /**
- * Enriches a row with virtual properties using the "add-if-missing" pattern.
- *
- * If the row already has virtual properties (from an upstream collection),
- * they are preserved. If not, new virtual properties are computed and added.
- *
- * This is the key function that enables pass-through semantics for nested
- * live query collections.
- *
- * @param row - The row to enrich
- * @param key - The row's key
- * @param collectionId - The collection's ID
- * @param computePendingWrites - Function to compute $hasPendingWrites if missing
- * @param computeOrigin - Function to compute $origin if missing
- * @returns The row with virtual properties (possibly the same object if already present)
- *
- * @internal
- */
-export function enrichRowWithVirtualProps<
-  T extends object,
-  TKey extends string | number,
->(
-  row: T,
-  key: TKey,
-  collectionId: string,
-  computePendingWrites: () => boolean,
-  computeOrigin: () => VirtualOrigin,
-): WithVirtualProps<T, TKey> {
-  // Use nullish coalescing to preserve existing virtual properties (pass-through)
-  // This is the "add-if-missing" pattern described in the RFC
-  const existingRow = row as Partial<VirtualRowProps<TKey>>
-  const hasPendingWrites =
-    existingRow.$hasPendingWrites ?? computePendingWrites()
-
-  return {
-    ...row,
-    $hasPendingWrites: hasPendingWrites,
-    $origin: existingRow.$origin ?? computeOrigin(),
-    $key: existingRow.$key ?? key,
-    $collectionId: existingRow.$collectionId ?? collectionId,
-  } as WithVirtualProps<T, TKey>
-}
-
-/**
  * List of virtual property names for iteration and checking.
  * @internal
  */

@@ -482,7 +482,9 @@ CI on `2f5a5a56d` failed four neighbouring laws, each from this branch:
 - The retention oracle's retirement determinism on Angular and Svelte: a
   survival sample of a Collection that never had a subscriber recorded
   whether it retired, which races core's startup retention and which the law
-  does not judge; such a sample now records no retirement.
+  does not judge. `main` fixed the same race in #2582 (a sample of a
+  Collection that never had a subscriber keeps only its startup-retention
+  verdict), and the merge of `main` keeps that fix in place of this branch's.
 
 Decision 19: the status grammar's `reject` step throws an Error, `undefined`
 or a plain object, and the lifecycle law requires the first report (a

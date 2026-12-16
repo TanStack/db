@@ -22,6 +22,7 @@
  * that still drive `runOptimisticHistory` with fixed histories (coverage map).
  */
 import { oracleProperty } from './oracle-property.js'
+import { corruptAt } from './conformance/trace-edits.js'
 import {
   checkOptimisticHistory,
   optimisticHistory,
@@ -35,6 +36,7 @@ import {
 import type {
   HistoryRow,
   OptimisticHistory,
+  OptimisticObservation,
   OptimisticStep,
 } from './optimistic-history-oracle.js'
 
@@ -251,5 +253,16 @@ oracleProperty({
   reached: optimisticHistoryReach,
   driver: optimisticHistoryDriver(),
   check: checkOptimisticHistory,
-  calibrations: optimisticHistoryCalibrations,
+  calibrations: [
+    ...optimisticHistoryCalibrations,
+    {
+      name: `visible rows with a wrong public size`,
+      law: `rows`,
+      history: { fixed: `one confirmation for repeated queued writes` },
+      corrupt: corruptAt<OptimisticObservation>(`initial`, (seen) => ({
+        ...seen,
+        size: seen.size + 1,
+      })),
+    },
+  ],
 })

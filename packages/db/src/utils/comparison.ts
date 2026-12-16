@@ -22,23 +22,21 @@ export function isUnorderable(value: any): boolean {
 /**
  * Universal comparison function for all data types
  * Handles null/undefined, strings, arrays, dates, objects, and primitives
- * Always sorts null/undefined values first
+ * Null and undefined tie at the end selected by opts.nulls.
+ * See docs/guides/sorting.md for the comparison law and its scope.
  */
 export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
-  const { nulls } = opts
+  if (Number.isFinite(a) && Number.isFinite(b)) return a - b
 
   // Handle null/undefined
-  if (a == null && b == null) return 0
-  if (a == null) return nulls === `first` ? -1 : 1
-  if (b == null) return nulls === `first` ? 1 : -1
+  if (a == null) return b == null ? 0 : opts.nulls === `first` ? -1 : 1
+  if (b == null) return opts.nulls === `first` ? 1 : -1
 
-  // Handle NaN / invalid Dates. Following PostgreSQL float semantics, they are
-  // all equal and sort greater than every other non-null value. This keeps the
-  // order total (NaN would otherwise compare equal to everything), so such
-  // values can be sorted and stored in tree-based indexes.
-  const aUnordered = isUnorderable(a)
-  const bUnordered = isUnorderable(b)
-  if (aUnordered || bUnordered) return +aUnordered - +bUnordered
+  // Fast path for numbers (including NaN per PostgreSQL float semantics:
+  // NaN equals NaN and sorts greater than every other non-null value).
+  if (typeof a === `number` && typeof b === `number`) {
+    return a < b ? -1 : a > b ? 1 : a === b ? 0 : +(a !== a) - +(b !== b)
+  }
 
   // If both values are strings, apply the configured string collation.
   if (typeof a === `string` && typeof b === `string`) {
@@ -48,8 +46,16 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
     if (opts.stringSort === `locale`) {
       return a.localeCompare(b, opts.locale, opts.localeOptions)
     }
-    // For lexical sort we rely on direct comparison for primitive values
+    return a < b ? -1 : a > b ? 1 : 0
   }
+
+  // Handle NaN / invalid Dates. Following PostgreSQL float semantics, they are
+  // all equal and sort greater than every other non-null value. This keeps the
+  // order total (NaN would otherwise compare equal to everything), so such
+  // values can be sorted and stored in tree-based indexes.
+  const aUnordered = isUnorderable(a)
+  const bUnordered = isUnorderable(b)
+  if (aUnordered || bUnordered) return +aUnordered - +bUnordered
 
   // if a and b are both arrays, compare them element by element
   if (Array.isArray(a) && Array.isArray(b)) {
@@ -87,14 +93,12 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
   }
 
   // For primitive values, use direct comparison
-  if (a < b) return -1
-  if (a > b) return 1
-  return 0
+  return a < b ? -1 : a > b ? 1 : 0
 }
 
 /**
  * Descending comparator function for ordering values
- * Handles null/undefined as largest values (opposite of ascending)
+ * Reverse the non-null order and keep the configured null placement.
  */
 export const descComparator = (
   a: unknown,
