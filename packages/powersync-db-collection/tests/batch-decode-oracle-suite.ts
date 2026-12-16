@@ -49,6 +49,14 @@ export function registerNativeBatchDecode(
               position === `first` ? 0 : position === `middle` ? 1 : 2,
             hydrateAfterRefusal: true,
           }
+        } else if (state === `initial requested refusal return held`) {
+          built = {
+            ...built,
+            mode: `on-demand`,
+            phase: `initial`,
+            outcome: h.outcome === `valid` ? `issues` : h.outcome,
+            holdNativeReturn: true,
+          }
         } else if (state.includes(`:`)) {
           const [mode, phase, outcome] = state.split(`:`)
           built = {
@@ -105,6 +113,23 @@ export function registerNativeBatchDecode(
       runs: 12,
       fixedSeeds: [2377],
       fixed: [
+        {
+          name: `requested initial refusal after an accepted page`,
+          history: {
+            mode: `on-demand`,
+            phase: `initial`,
+            outcome: `throw`,
+            count: 2,
+            batchSize: 1,
+            refusalIndex: 1,
+            transformKeys: false,
+            overlap: false,
+            coordinate: 59837,
+            epoch: 771724215256,
+            hydrateAfterRefusal: false,
+            holdNativeReturn: true,
+          },
+        },
         {
           name: `valid native transformed pages`,
           history: {
@@ -198,6 +223,27 @@ export function registerNativeBatchDecode(
       return pass
     },
     calibrations: [
+      ...([`fulfilled`, `pending`, `lost cause`] as const).map((fault) => ({
+        name: `held native rejection reports ${fault}`,
+        history: { fixed: `requested initial refusal after an accepted page` },
+        law: `native batch decoding`,
+        difference:
+          fault === `lost cause`
+            ? `loading refusal lost its cause`
+            : `refusal crossed the wrong loading boundary`,
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `after native source batch`) return entry
+            const value = entry.value as NativeDecodeObservation
+            return {
+              ...entry,
+              value:
+                fault === `lost cause`
+                  ? { ...value, rejectedCauseMatches: false }
+                  : { ...value, load: fault },
+            }
+          }),
+      })),
       {
         name: `partial SQL page publication is rejected`,
         history: { fixed: `valid native transformed pages` },

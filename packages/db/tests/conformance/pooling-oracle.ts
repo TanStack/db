@@ -62,7 +62,9 @@
  * predicts the subscriber count and each binding's rows and keyed entries at
  * each settled checkpoint, and the rows a publication log may hold. The
  * driver mounts every binding through the framework's driver, flushes, then
- * applies each step, flushing after each one that ends its turn. It records
+ * applies each step, flushing after each one that ends its turn. A switch
+ * also waits for a replaced, unobserved Collection's garbage collection,
+ * bounded by 500 ms; flushing a framework does not flush its GC timer. It records
  * `subscriberCount`, each binding's `current()` rows and keyed entries as the
  * binding gave them, its status, and each reactive binding's publication log
  * from mount and from each switch. After unmount it waits up to 500 ms for
@@ -579,9 +581,9 @@ function logOf(
 
 const UNMOUNT_BOUND_MS = 500
 // The gcTime beside a pool only names the key the sharing rule reads. It is
-// the adapters' default, 1 ms, so a binding's replaced live-query Collection
-// retires before the next settled checkpoint as it does without the key; when
-// it retires is the binding retention oracle's law.
+// the adapters' default, 1 ms. A switch observes sharing after the replaced
+// live-query Collection retires; when it retires is the binding retention
+// oracle's law, whose 500 ms bound also bounds this fixture's wait.
 const GC_TIME_MS = 1
 
 // The config a binding mounts with, exactly as its history names it.
@@ -680,8 +682,21 @@ function poolDriver(driver: LiveQueryDriver) {
           if (step.kind === `switch`) {
             const handle = controllable(step.binding)
             const before = handle.publications().length
+            const previous = handle.collection()
             await handle.setParam(step.to)
             await settle()
+            // A framework flush can finish before the 1 ms GC timer fires.
+            // Wait for retirement itself, never for the model's subscriber
+            // count. Keep every intervening publication in the switch log.
+            const deadline = performance.now() + UNMOUNT_BOUND_MS
+            while (
+              previous &&
+              previous !== handle.collection() &&
+              previous.subscriberCount === 0 &&
+              previous.status !== `cleaned-up` &&
+              performance.now() < deadline
+            )
+              await new Promise((resolve) => setTimeout(resolve, 5))
             observe(
               `step ${index}`,
               seen([logOf(handle, step.binding, before)]),

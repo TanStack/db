@@ -32,6 +32,12 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
   if (a == null) return b == null ? 0 : opts.nulls === `first` ? -1 : 1
   if (b == null) return opts.nulls === `first` ? 1 : -1
 
+  // Fast path for numbers (including NaN per PostgreSQL float semantics:
+  // NaN equals NaN and sorts greater than every other non-null value).
+  if (typeof a === `number` && typeof b === `number`) {
+    return a < b ? -1 : a > b ? 1 : a === b ? 0 : +(a !== a) - +(b !== b)
+  }
+
   // If both values are strings, apply the configured string collation.
   if (typeof a === `string` && typeof b === `string`) {
     if (opts.stringSort === `custom`) {
