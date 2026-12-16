@@ -242,11 +242,11 @@ suites (`live-query-observer-history`, `ordered-source-loader`,
 `oracle-gaps --env-prefix TANSTACK_DB_ORACLE --package packages/db
 --source src/collection/changes.ts,src/collection/subscription.ts,src/live-query-observer.ts,src/scheduler.ts,src/query/pooled-live-query.ts,src/utils/callbacks.ts`
 runs against the reviewed head on the Arca host `arca.ssh`, report
-`db2602-gap6`; its summary is bound to this head and covers every changed
+`db2602-gap7`; its summary is bound to this head and covers every changed
 delivery function, including `publishSnapshot`, `publishReplayRows`, and
 `flushPublications`. Earlier partial runs on intermediate heads
-(`db2602-gap`, `-gap2` through `-gap5`) were discarded when the tree moved
-under them; the first four also omitted `subscription.ts` and
+(`db2602-gap` through `-gap6`) were discarded when the tree moved under
+them; the first four also omitted `subscription.ts` and
 `live-query-observer.ts` from `--source`.
 
 ## Removed tests
