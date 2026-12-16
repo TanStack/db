@@ -2506,7 +2506,8 @@ on equal fields), bare or as the one element of an array, whose elements an
 index compares in its own scope.
 `comparison.total-order`: for three values of any kinds, functions, symbols,
 null and undefined included, the signs of both scopes form one total
-preorder; only a scan may throw, and only on two Temporal values. Before the
+preorder; only a scan may throw, only on two Temporal values that it cannot
+order (two types, or a type without an order), and then both ways. Before the
 review fixes of 2026-12-09, an order by `typeof` name that carved out the
 numeric class put a function between `boolean` and `number`, a cycle.
 Each declared state has a constructed history that five generated bases

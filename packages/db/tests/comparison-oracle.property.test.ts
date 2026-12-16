@@ -3514,7 +3514,10 @@ const indexResult = (result: KindSeen) =>
  * of consistency needs no place for them in the list.
  *
  * The model names, for each pair, whether a throw is allowed: only in a scan,
- * and only for two Temporal values (`compareTemporalValues`). The driver
+ * and only for two Temporal values that `compareTemporalValues` cannot order
+ * (two types, or a type without an order); a throw allowed one way must come
+ * the other way too. Two Instants, or an Instant against itself, owe a
+ * sign. The driver
  * builds the three operands, calls both public comparators on every ordered
  * pair, and records each sign or the thrown error's name. The check judges
  * the relation at that one checkpoint.
@@ -3556,14 +3559,18 @@ const tripleOperand = (kind: TripleKind, at: number): unknown =>
 
 function owedTriple({ kinds: three }: TripleHistory) {
   return {
-    // A scan may throw only between two Temporal values.
+    // A scan may throw only on two Temporal values that it cannot order:
+    // two types (a calendar Duration is a kind apart from a clock one), or a
+    // type without an order. Two values of one ordered type, and an operand
+    // against itself, owe a sign.
     scanMayThrow: three.map((left) =>
       three.map(
         (right) =>
           left !== `function` &&
           right !== `function` &&
           isTemporalKind(left as Kind) &&
-          isTemporalKind(right as Kind),
+          isTemporalKind(right as Kind) &&
+          (left !== right || unorderedInScan.includes(left as Kind)),
       ),
     ),
   }
@@ -3653,7 +3660,9 @@ function driveTriple(
 
 // The first pair, or chain of two pairs, that no total preorder allows. A
 // value ties itself, and only a throw that `mayThrow` allows stands in for a
-// sign: a result that is not a sign, such as NaN, never does.
+// sign: a result that is not a sign, such as NaN, never does. A pair that
+// throws one way and returns a sign the other way has no consistent order,
+// so an allowed throw needs a throw in the reverse direction too.
 function totalOrderBreak(
   signs: ReadonlyArray<ReadonlyArray<KindSeen>>,
   mayThrow: (left: number, right: number) => boolean,
@@ -3664,8 +3673,12 @@ function totalOrderBreak(
       const forward = signs[left]![right]!
       const reverse = signs[right]![left]!
       if (typeof forward !== `number`) {
-        if (!forward.startsWith(`threw`) || !mayThrow(left, right))
-          return `${left} against ${right}: ${forward}`
+        if (
+          !forward.startsWith(`threw`) ||
+          !mayThrow(left, right) ||
+          typeof reverse === `number`
+        )
+          return `${left} against ${right}: ${forward}, reversed ${reverse}`
         continue
       }
       if (left === right) {
@@ -4326,7 +4339,7 @@ describe(`order across kinds`, () => {
   oracleProperty({
     id: `comparison.total-order`,
     law: {
-      statement: `For every three values of any kinds, functions, symbols, null and undefined included, the signs that makeComparator(options) and makeComparator(options, 'index') return for their pairs form a total preorder: the reversed pair has the opposite sign, and a <= b with b <= c gives a <= c. Only the scan comparator may throw, and only on two Temporal values.`,
+      statement: `For every three values of any kinds, functions, symbols, null and undefined included, the signs that makeComparator(options) and makeComparator(options, 'index') return for their pairs form a total preorder: the reversed pair has the opposite sign, and a <= b with b <= c gives a <= c. Only the scan comparator may throw, only on two Temporal values that it cannot order (two types, or a type without an order), and then in both directions.`,
       authority: `The comparator laws of this owner: reflexivity, deterministic sign, antisymmetry and transitivity under one resolved option set, here over values of different kinds. Array.prototype.sort orders only by a consistent comparator (ECMA-262, SortCompare), and an index stores every value, so its comparator is total. compareTemporalValues documents that a scan throws on Temporal values it cannot order.`,
       limits: `Three values of the kinds of the mixed-kind law, a function, null or undefined, each built from an integer from -3 to 3; nulls first or last; both directions; lexical and en-locale strings. Which order the classes take is the mixed-kind law's; this law claims only that the signs are consistent.`,
     },
@@ -4375,6 +4388,19 @@ describe(`order across kinds`, () => {
           build: (base): TripleHistory => ({
             ...base,
             kinds: [`Temporal.Instant`, `Temporal.PlainDate`, `number`],
+          }),
+        },
+        {
+          // Two values of one ordered Temporal type owe a sign in a scan.
+          name: `two Instants beside a PlainDate`,
+          enters: [tripleStates.twoTemporalTypes],
+          build: (base): TripleHistory => ({
+            ...base,
+            kinds: [
+              `Temporal.Instant`,
+              `Temporal.Instant`,
+              `Temporal.PlainDate`,
+            ],
           }),
         },
         {
@@ -4434,6 +4460,29 @@ describe(`order across kinds`, () => {
         law: `total order`,
         history: { constructed: `an Instant and a PlainDate beside a number` },
         corrupt: wrongTriple(`values`, [[0, 1, `not a sign: NaN`]]),
+      },
+      {
+        // compareTemporalValues orders two Instants, and a value ties itself.
+        name: `throws on an Instant against itself in a scan`,
+        law: `total order`,
+        history: { constructed: `an Instant and a PlainDate beside a number` },
+        corrupt: wrongTriple(`values`, [[0, 0, `threw TypeError`]]),
+      },
+      {
+        name: `throws on two Instants in a scan`,
+        law: `total order`,
+        history: { constructed: `two Instants beside a PlainDate` },
+        corrupt: wrongTriple(`values`, [
+          [0, 1, `threw TypeError`],
+          [1, 0, `threw TypeError`],
+        ]),
+      },
+      {
+        // The scan throws both ways on an Instant and a PlainDate.
+        name: `throws on two Temporal types in one direction only`,
+        law: `total order`,
+        history: { constructed: `an Instant and a PlainDate beside a number` },
+        corrupt: wrongTriple(`values`, [[1, 0, 1]]),
       },
       {
         name: `orders a function after itself in a scan`,
