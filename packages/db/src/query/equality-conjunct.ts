@@ -4,23 +4,23 @@ import type { BasicExpression, PropRef } from './ir.js'
 
 type Row = Record<string, unknown>
 
-/** An `eq(field, literal)` conjunct on a row's own field. */
-export type EqualityConjunct = {
-  path: Array<string>
-  literal: string | number | boolean
-}
+export type EqualityValue = string | number | boolean
 
-// Typed so that 1, '1', and true stay distinct.
-export function equalityKey(value: unknown): string | undefined {
-  const normalized = normalizeValue(value)
-  const type = typeof normalized
-  return type === `string` || type === `number` || type === `boolean`
-    ? `${type}:${String(normalized)}`
-    : undefined
+/** Scalar keys supported by equality filters and pooled partitions. */
+export function equalityValue(value: unknown): EqualityValue | undefined {
+  const normalized: unknown = normalizeValue(value)
+  if (
+    typeof normalized === `string` ||
+    typeof normalized === `number` ||
+    typeof normalized === `boolean`
+  )
+    return normalized
+  return undefined
 }
 
 export function readPath(row: Row, path: Array<string>): unknown {
   try {
+    if (path.length === 1) return row[path[0]!]
     let value: unknown = row
     for (const segment of path) value = (value as Row | undefined)?.[segment]
     return value
@@ -30,27 +30,23 @@ export function readPath(row: Row, path: Array<string>): unknown {
   }
 }
 
-/**
- * The `eq(field, literal)` conjunct `expression` is, with the field's path in
- * the row as `rowPath` gives it, or undefined for any other expression.
- */
+/** Match either orientation of eq(field, literal) and normalize the literal once. */
 export function equalityConjunct(
   expression: BasicExpression,
   rowPath: (ref: PropRef) => Array<string> | undefined,
-): EqualityConjunct | undefined {
+) {
   if (expression.type !== `func` || expression.name !== `eq`) return undefined
   const args = expression.args
   if (args.length !== 2) return undefined
-  const left = args[0]!
-  const right = args[1]!
-  const ref = left.type === `ref` ? left : right
-  const literal = left.type === `val` ? left : right
+  const reversed = args[0]!.type === `val`
+  const ref = args[reversed ? 1 : 0]!
+  const literal = args[reversed ? 0 : 1]!
   if (ref.type !== `ref` || literal.type !== `val`) return undefined
   const path = rowPath(ref)
   if (!path?.length || isVirtualPropName(path[0]!)) return undefined
-  const normalized = normalizeValue(literal.value)
-  const type = typeof normalized
-  return type === `string` || type === `number` || type === `boolean`
-    ? { path, literal: normalized }
-    : undefined
+  const raw = literal.value
+  const value = equalityValue(raw)
+  return value === undefined
+    ? undefined
+    : { path, value, direct: value === raw }
 }

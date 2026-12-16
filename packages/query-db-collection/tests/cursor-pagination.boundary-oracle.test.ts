@@ -8,6 +8,7 @@ import {
   oracleProperty,
   pass,
 } from '../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../db/tests/oracle-config.js'
 import { createCursorPager, queryCollectionOptions } from '../src/index.js'
 import {
   makeClient,
@@ -100,7 +101,11 @@ describe(`cursor Query fetch boundaries`, () => {
     `nested cancellation replacement=%s`,
     (replace) => {
       oracleProperty({
-        id: `cursor-pagination.nested-cancellation`,
+        // One law per replacement setting, each with its own cell id.
+        id: oracleCellId(
+          `cursor-pagination.nested-cancellation`,
+          replace ? `replacement` : `no-replacement`,
+        ),
         law: {
           statement: `Canceling nested pages rejects preload; replacing pages fulfills it with replacement rows.`,
           authority: `cursor-pagination/README.md, Contract before implementation; createCursorPager and queryCollectionOptions`,

@@ -10,7 +10,11 @@ import {
 } from '../indexes/index-runtime.js'
 import { PropRef, getPropRefPropertyPath } from '../query/ir.js'
 import { equalityConjunct, readPath } from '../query/equality-conjunct.js'
-import { makeComparator, normalizeValue } from '../utils/comparison.js'
+import {
+  areSameValueZeroEqual,
+  makeComparator,
+  normalizeValue,
+} from '../utils/comparison.js'
 import { buildCompareOptions } from '../query/compiler/order-by'
 import { codedMessage, devBuild } from '../error-message.js'
 import { CollectionChangedDuringSnapshotError } from '../errors.js'
@@ -63,12 +67,14 @@ export function compileStoredRowPrefilter(
   for (const conjunct of conjuncts) {
     const eq = equalityConjunct(conjunct, getPropRefPropertyPath)
     if (eq) {
-      const target = eq.literal
+      const { path, value, direct } = eq
       return (row) => {
-        const value = normalizeValue(
-          readPath(row as Record<string, unknown>, eq.path),
-        )
-        return value === target || (value !== value && target !== target)
+        const field = readPath(row as Record<string, unknown>, path)
+        // Unchanged primitive literals cannot collide with encoded keys.
+        // NaN, reserved strings and object values need normalized equality.
+        return direct && typeof field !== `object`
+          ? field === value
+          : areSameValueZeroEqual(normalizeValue(field), value)
       }
     }
   }
@@ -167,12 +173,12 @@ export function currentStateAsChanges<
     )
   }
 
+  const compileWhere = () => createFilterFunctionFromExpression(options.where!)
+
   // First check if orderBy is present (optionally with limit)
   if (options.orderBy) {
     const orderBy = options.orderBy
-    const whereFilter = options.where
-      ? createFilterFunctionFromExpression(options.where)
-      : undefined
+    const whereFilter = options.where ? compileWhere() : undefined
     // A limit is a PostgreSQL window count: it rounds, and an invalid one
     // throws before any index or row is read.
     const limit = normalizeWindowCount(options.limit)
@@ -294,11 +300,11 @@ export function currentStateAsChanges<
     // served by an index), so re-check each row against the full expression.
     const filterFn = optimizationResult.isExact
       ? undefined
-      : createFilterFunctionFromExpression(expression)
+      : compileWhere()
     return collect(filterFn, optimizationResult.matchingKeys)
   }
   if (!options.optimizedOnly)
-    return collect(createFilterFunctionFromExpression(expression))
+    return collect(compileWhere())
 }
 
 /**

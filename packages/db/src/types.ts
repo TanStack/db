@@ -30,6 +30,7 @@ export interface CollectionLike<
  *
  * Custom comparators must remain deterministic and immutable for their lifetime.
  * Runtime query and index identity uses the exact function reference.
+ * See the [sorting law](https://tanstack.com/db/latest/docs/guides/sorting).
  */
 export type StringCollationConfig =
   | {
@@ -345,8 +346,9 @@ export type CursorExpressions = {
  * that domain: comparison-zero is sort equivalence, strict comparison is
  * transitive, and exactly one of less, equal or greater holds for each
  * non-nullish pair. Sort-equivalent values compare with identical signs against
- * every other domain value in
- * either argument position. This SQL-style ordering precondition adds no
+ * every other domain value in either argument position. See the
+ * [sorting law](https://tanstack.com/db/latest/docs/guides/sorting).
+ * This SQL-style ordering precondition adds no
  * runtime validation or fallback and changes no local-query comparison.
  * Mixed numeric/textual values in one sort expression are unsupported.
  *

@@ -11,11 +11,17 @@ import { makeComparator } from '../utils/comparison.js'
 import { reportUncaught, runAllCallbacks } from '../utils/callbacks.js'
 import { isVirtualPropName } from '../virtual-props.js'
 import { getWhereExpression } from './ir.js'
-import { equalityConjunct, equalityKey, readPath } from './equality-conjunct.js'
+import {
+  equalityConjunct,
+  equalityValue,
+  readPath,
+} from './equality-conjunct.js'
 import { compileExpression, toBooleanPredicate } from './compiler/evaluators.js'
 import { buildCompareOptions } from './compiler/order-by.js'
 import { createLiveQueryCollection } from './live-query-collection.js'
 import { registerPooledSource } from './pooled-source.js'
+import { POOLED_LIVE_QUERIES } from './live/internal.js'
+import type { EqualityValue } from './equality-conjunct.js'
 import type { BasicExpression, OrderBy, QueryIR } from './ir.js'
 import type { BaseQueryBuilder } from './builder/index.js'
 import type { Collection, CollectionImpl } from '../collection/index.js'
@@ -70,7 +76,8 @@ const EMPTY_GROUP: PartitionGroup = {
 }
 
 // Length-prefixed, so no two part lists share an encoding.
-function appendGroupKeyPart(groupKey: string, part: string): string {
+function appendGroupKeyPart(groupKey: string, value: EqualityValue): string {
+  const part = `${typeof value}:${value}`
   return `${groupKey}${part.length}:${part}`
 }
 
@@ -119,7 +126,7 @@ class Partition {
     if (row === undefined) return undefined
     let groupKey = ``
     for (const path of this.paths) {
-      const key = equalityKey(readPath(row, path))
+      const key = equalityValue(readPath(row, path))
       if (key === undefined) return undefined
       groupKey = appendGroupKeyPart(groupKey, key)
     }
@@ -393,7 +400,11 @@ class Partition {
   }
 }
 
-type Conjunct = { path: Array<string>; pathKey: string; literalKey: string }
+type Conjunct = {
+  path: Array<string>
+  pathKey: string
+  value: EqualityValue
+}
 
 type PoolableShape = {
   paths: Array<Array<string>>
@@ -429,27 +440,15 @@ function collectConjuncts(
     }
     return true
   }
-  const conjunct = equalityConjunctOf(expression, alias)
-  if (conjunct) out.push(conjunct)
-  else if (readsOnlyRow(expression, alias)) residual.push(expression)
-  else return false
-  return true
-}
-
-function equalityConjunctOf(
-  expression: BasicExpression,
-  alias: string,
-): Conjunct | undefined {
   const conjunct = equalityConjunct(expression, (ref) =>
     ref.path[0] === alias ? ref.path.slice(1) : undefined,
   )
-  return (
-    conjunct && {
-      path: conjunct.path,
-      literalKey: `${typeof conjunct.literal}:${String(conjunct.literal)}`,
-      pathKey: JSON.stringify(conjunct.path),
-    }
-  )
+  if (conjunct) {
+    const { path, value } = conjunct
+    out.push({ path, value, pathKey: JSON.stringify(path) })
+  } else if (readsOnlyRow(expression, alias)) residual.push(expression)
+  else return false
+  return true
 }
 
 // Whether a row passes every residual conjunct, as a WHERE filter decides.
@@ -520,11 +519,11 @@ function poolableShape(query: QueryIR): PoolableShape | undefined {
   const paths: Array<Array<string>> = []
   let shapeKey = ``
   let groupKey = ``
-  for (const { path, pathKey, literalKey } of conjuncts) {
+  for (const { path, pathKey, value } of conjuncts) {
     paths.push(path)
     // Each JSON path delimits itself, so concatenation stays unambiguous.
     shapeKey += pathKey
-    groupKey = appendGroupKeyPart(groupKey, literalKey)
+    groupKey = appendGroupKeyPart(groupKey, value)
   }
   // Groups of one shape share a row order, so the order is part of it.
   if (orderKey) shapeKey += `|${orderKey}`
@@ -899,5 +898,7 @@ export const pooledLiveQueries = {
   createPooledLiveQuery,
   getPooledQueryIdentity,
 }
+
+POOLED_LIVE_QUERIES.add(pooledLiveQueries)
 
 export type PooledLiveQueries = typeof pooledLiveQueries

@@ -39,6 +39,8 @@ const typeClass = (value: unknown): string => {
  * rule, so a sort does not depend on whether an index serves it. They differ
  * only where a scan has no content order: two binary values, two Temporal
  * types.
+ *
+ * See docs/guides/sorting.md for the comparison law and its scope.
  */
 export const ascComparator = (
   a: any,
@@ -135,7 +137,7 @@ export const ascComparator = (
 
 /**
  * Descending comparator function for ordering values
- * Handles null/undefined as largest values (opposite of ascending)
+ * Reverse the non-null order and keep the configured null placement.
  */
 export const descComparator = (
   a: unknown,

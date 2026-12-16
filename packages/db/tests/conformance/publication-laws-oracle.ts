@@ -7,8 +7,8 @@
  * recorded turn must contain only the selected input's rows; once the driver
  * has settled, the final turn must contain the source model's complete rows.
  *
- * The existing source-ID and pooled histories supply those rows independently
- * of the hook. This check does not infer readiness from production output.
+ * The source-ID histories of suite.ts supply those rows independently of the
+ * hook; pooling-oracle.ts applies the same law with its own model. This check does not infer readiness from production output.
  * Limits: the tiny list-query histories in suite.ts, selected values at the
  * final cut and ID membership at earlier cuts. It does not judge findOne,
  * arbitrary scheduling, status traces, or changes hidden within one turn.
