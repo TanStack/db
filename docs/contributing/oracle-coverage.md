@@ -3266,7 +3266,13 @@ The following related oracles own distinct production paths or observation cuts:
   These finite matrices do not establish arbitrary overlapping optimistic
   histories, ties, or provider-specific cursor behavior.
 - The [IR identity oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/query/ir-stable-identity-oracle.test.ts)
-  owns demand-key encoding in only two generated tests. The fixed demand-key cases live in [ir-stable-identity.test.ts](https://github.com/TanStack/db/blob/main/packages/db/tests/query/ir-stable-identity.test.ts), not in this owner. The
+  owns demand-key encoding in three generated tests. `ir-identity.cursor-boundary`
+  keeps two cursors with one pair of predicates apart when their boundaries
+  do not tie under the sorting law, or when only one has a boundary, and
+  requires one key for a boundary and its copy (decision by Kyle Mathews,
+  GitHub KyleAMathews, 2026-12-16). Boundaries of two kinds that tie may
+  share a key; array, object, binary and Temporal boundaries are not
+  generated. The fixed demand-key cases live in [ir-stable-identity.test.ts](https://github.com/TanStack/db/blob/main/packages/db/tests/query/ir-stable-identity.test.ts), not in this owner. The
   [load-subset oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/query/load-subset-oracle.property.test.ts)
   owns runtime sharing and retry. The
   [transaction refinement oracle](https://github.com/TanStack/db/blob/main/packages/db/tests/query/load-subset-transaction-refinement-oracle.test.ts)

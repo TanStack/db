@@ -96,7 +96,10 @@ export function getQueryIdentity(query: QueryIR): QueryIdentity {
  * not affect identity. A demand generation scopes one asynchronous attempt
  * rather than the data it requests. Code that rejects stale work compares this
  * key alongside its generation; query-db uses the key alone so equivalent data
- * demands can reuse one cache entry across generations.
+ * demands can reuse one cache entry across generations. A cursor's boundary is
+ * requested data: two cursors with one pair of predicates and different
+ * boundaries have different keys, and so do a cursor without a boundary and
+ * one whose boundary is `undefined`.
  */
 export function getLoadSubsetDemandKey(
   options: LoadSubsetOptions,
@@ -152,6 +155,15 @@ export function getLoadSubsetDemandKey(
       cursor.lastKey = canonicalizeRuntimeValue(
         options.cursor.lastKey,
         `loadSubset.cursor.lastKey`,
+        seen,
+      )
+    }
+    // An adapter can select the page by the boundary alone, so it is request
+    // data. A boundary that is present but undefined still names one.
+    if (`boundary` in options.cursor) {
+      cursor.boundary = canonicalizeOrderingRuntimeValue(
+        options.cursor.boundary,
+        `loadSubset.cursor.boundary`,
         seen,
       )
     }

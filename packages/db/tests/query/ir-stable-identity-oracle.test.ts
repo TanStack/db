@@ -6,6 +6,9 @@
 // projected identities with that same denotation.
 // The generated properties check canonical boolean forms, IN candidates as a
 // set, alias renaming, and reference-valued captures against inputs they read.
+// The demand properties keep two loadSubset demands apart exactly when they
+// ask for different data, a cursor boundary included by the sorting law's
+// ties, and give the unconstrained demand no key.
 // The production driver compiles through the public entry point, including
 // cold IR that no builder registered. Fixed scenarios and literal identities
 // live in ir-stable-identity.test.ts.
@@ -54,6 +57,7 @@ import {
 } from './ir-stable-identity-support.js'
 import type { Observation, Verdict } from '../oracle-config.js'
 import type { BasicExpression, QueryIR } from '../../src/query/ir.js'
+import type { CursorExpressions, LoadSubsetOptions } from '../../src/types.js'
 
 // These metamorphic laws specify relations, rather than one literal identity.
 // Production identity strings can contain process-local reference handles, so
@@ -593,6 +597,722 @@ describe(`semantic expression identity`, () => {
       )
     },
     check: checkIdentityRelations,
+  })
+})
+
+// A loadSubset demand key is the exact identity of the data that a request
+// asks for. The query-collection guide promises that filters, ordering,
+// limits, offsets and cursor hints distinguish cache entries when they change
+// the requested data, `limit: 0` included, and that the unconstrained demand
+// has no key (`getLoadSubsetDemandKey({})` is `undefined`, so a custom query
+// key falls back to its base). Equivalent demands share one key, so an offset
+// of 0 is the same demand as no offset.
+//
+// A cursor boundary is request data too. With `CursorExpressions.boundary`, an
+// adapter that orders with core's comparator selects the boundary's tie group
+// and the rows after it from the boundary alone, so two cursors that carry the
+// same `whereFrom` and `whereCurrent` can still ask for different rows: a
+// SQLite cursor with boundary `2` returns a `2n` tie that the same predicates
+// without a boundary miss. A key that ignored the boundary would let a settled
+// boundary-less request answer the boundary request from its hydrated rows.
+//
+// The model reads the sorting law, not the key encoder. Numbers, bigints,
+// booleans (0 and 1) and Dates (their timestamp) compare by numeric value,
+// invalid Dates tie NaN at the end of that class, null and undefined tie, and
+// lexical strings compare by code units. Two boundaries that do not tie order
+// some row differently, so their keys must differ; a cursor without a boundary
+// differs from every cursor with one, an undefined boundary included. Two
+// boundaries of one kind and one value ask for the same rows and must share a
+// key, even when each request allocates its own Date. Boundaries of two kinds
+// that tie may share a key or not: the model leaves that relation out.
+//
+// The grammar builds each request afresh from small integers: a WHERE on
+// `group`, an order on `rank`, a limit, an offset, and a cursor of two
+// predicates, a last key and a boundary. A pair changes one field of the
+// first request, or copies it, so a key that drops one field is seen.
+type BoundaryKind =
+  | `none`
+  | `undefined`
+  | `null`
+  | `number`
+  | `bigint`
+  | `boolean`
+  | `Date`
+  | `invalid Date`
+  | `string`
+type BoundarySlot = { kind: BoundaryKind; value: number }
+type CursorPlan = {
+  from: number
+  current: number
+  lastKey: number | null
+  boundary: BoundarySlot
+}
+type DemandPlan = {
+  where: number | null
+  order: `none` | `asc` | `desc`
+  limit: number | null
+  offset: number | null
+  cursor: CursorPlan | null
+}
+type DemandField =
+  | `where`
+  | `order`
+  | `limit`
+  | `offset`
+  | `cursor`
+  | `from`
+  | `current`
+  | `lastKey`
+  | `boundary`
+type DemandPairHistory = {
+  first: DemandPlan
+  // `copy` repeats the first request; a field takes that field from `other`.
+  change: DemandField | `copy`
+  other: DemandPlan
+}
+type DemandPair = { first: DemandPlan; second: DemandPlan }
+
+const boundaryKinds: ReadonlyArray<BoundaryKind> = [
+  `none`,
+  `undefined`,
+  `null`,
+  `number`,
+  `bigint`,
+  `boolean`,
+  `Date`,
+  `invalid Date`,
+  `string`,
+]
+const smallOption = (max: number) =>
+  fc.option(fc.integer({ min: 0, max }), { nil: null })
+const boundarySlotArbitrary: fc.Arbitrary<BoundarySlot> = fc.record({
+  kind: fc.constantFrom(...boundaryKinds),
+  value: fc.integer({ min: -2, max: 2 }),
+})
+const demandPlanArbitrary: fc.Arbitrary<DemandPlan> = fc.record({
+  where: smallOption(1),
+  order: fc.constantFrom(`none` as const, `asc` as const, `desc` as const),
+  limit: smallOption(2),
+  offset: smallOption(2),
+  cursor: fc.option(
+    fc.record({
+      from: fc.integer({ min: 0, max: 1 }),
+      current: fc.integer({ min: 0, max: 1 }),
+      lastKey: smallOption(1),
+      boundary: boundarySlotArbitrary,
+    }),
+    { nil: null },
+  ),
+})
+const demandPairArbitrary: fc.Arbitrary<DemandPairHistory> = fc.record({
+  first: demandPlanArbitrary,
+  change: fc.constantFrom<DemandField | `copy`>(
+    `copy`,
+    `where`,
+    `order`,
+    `limit`,
+    `offset`,
+    `cursor`,
+    `from`,
+    `current`,
+    `lastKey`,
+    `boundary`,
+  ),
+  other: demandPlanArbitrary,
+})
+
+function resolveDemandPair({
+  first,
+  change,
+  other,
+}: DemandPairHistory): DemandPair {
+  if (change === `copy`) return { first, second: first }
+  if (
+    change === `from` ||
+    change === `current` ||
+    change === `lastKey` ||
+    change === `boundary`
+  ) {
+    const cursor =
+      first.cursor && other.cursor
+        ? { ...first.cursor, [change]: other.cursor[change] }
+        : other.cursor
+    return { first, second: { ...first, cursor } }
+  }
+  return { first, second: { ...first, [change]: other[change] } }
+}
+
+function boundaryValue({ kind, value }: BoundarySlot): unknown {
+  switch (kind) {
+    case `none`:
+    case `undefined`:
+      return undefined
+    case `null`:
+      return null
+    case `number`:
+      return value
+    case `bigint`:
+      return BigInt(value)
+    case `boolean`:
+      return value % 2 !== 0
+    case `Date`:
+      return new Date(value)
+    case `invalid Date`:
+      return new Date(Number.NaN)
+    case `string`:
+      return String(value)
+  }
+}
+
+// The sorting law's tie class and position of one boundary.
+function boundaryOrder(slot: BoundarySlot): string {
+  switch (slot.kind) {
+    case `none`:
+      return `none`
+    case `undefined`:
+    case `null`:
+      return `nullish`
+    case `string`:
+      return `string ${slot.value}`
+    case `invalid Date`:
+      return `numeric NaN`
+    case `boolean`:
+      return `numeric ${slot.value % 2 !== 0 ? 1 : 0}`
+    default:
+      return `numeric ${slot.value}`
+  }
+}
+
+type Relation = `same` | `different` | `open`
+
+// `same`: the two boundaries ask for one page. `different`: some row orders
+// differently against them. `open`: the law leaves the key relation free.
+function boundaryRelation(first: BoundarySlot, second: BoundarySlot): Relation {
+  if (first.kind === `none` || second.kind === `none`)
+    return first.kind === second.kind ? `same` : `different`
+  if (boundaryOrder(first) !== boundaryOrder(second)) return `different`
+  return first.kind === second.kind ? `same` : `open`
+}
+
+// Two requests ask for the same data when every field agrees, an offset of 0
+// standing for none, and their cursors agree as the boundary law reads them.
+function demandRelation({ first, second }: DemandPair): Relation {
+  if (
+    first.where !== second.where ||
+    first.order !== second.order ||
+    first.limit !== second.limit ||
+    (first.offset ?? 0) !== (second.offset ?? 0)
+  )
+    return `different`
+  if (!first.cursor || !second.cursor)
+    return first.cursor === second.cursor ? `same` : `different`
+  if (
+    first.cursor.from !== second.cursor.from ||
+    first.cursor.current !== second.cursor.current ||
+    first.cursor.lastKey !== second.cursor.lastKey
+  )
+    return `different`
+  return boundaryRelation(first.cursor.boundary, second.cursor.boundary)
+}
+
+const isUnconstrained = (plan: DemandPlan) =>
+  plan.where === null &&
+  plan.order === `none` &&
+  plan.limit === null &&
+  !plan.offset &&
+  plan.cursor === null
+
+// The fields in which the two requests differ, an offset of 0 against none
+// counted apart, since it must not split the key.
+function differingFields({ first, second }: DemandPair): Array<string> {
+  const fields: Array<string> = []
+  if (first.where !== second.where) fields.push(`where`)
+  if (first.order !== second.order) fields.push(`order`)
+  if (first.limit !== second.limit) fields.push(`limit`)
+  if ((first.offset ?? 0) !== (second.offset ?? 0)) fields.push(`offset`)
+  else if (first.offset !== second.offset) fields.push(`offset 0 and none`)
+  if (!first.cursor || !second.cursor) {
+    if (first.cursor !== second.cursor) fields.push(`cursor`)
+    return fields
+  }
+  for (const field of [`from`, `current`, `lastKey`] as const)
+    if (first.cursor[field] !== second.cursor[field]) fields.push(field)
+  if (
+    boundaryRelation(first.cursor.boundary, second.cursor.boundary) !== `same`
+  )
+    fields.push(`boundary`)
+  return fields
+}
+
+function demandRequest(plan: DemandPlan): LoadSubsetOptions {
+  const rank = new PropRef<unknown>([`row`, `rank`])
+  const request: LoadSubsetOptions = {}
+  if (plan.where !== null)
+    request.where = new Func<boolean>(`eq`, [
+      new PropRef<unknown>([`row`, `group`]),
+      new Value(plan.where),
+    ])
+  if (plan.order !== `none`)
+    request.orderBy = [
+      {
+        expression: rank,
+        compareOptions: {
+          direction: plan.order,
+          nulls: `first`,
+          stringSort: `lexical`,
+        },
+      },
+    ]
+  if (plan.limit !== null) request.limit = plan.limit
+  if (plan.offset !== null) request.offset = plan.offset
+  if (plan.cursor) {
+    const cursor: CursorExpressions = {
+      whereFrom: new Func<boolean>(`gt`, [rank, new Value(plan.cursor.from)]),
+      whereCurrent: new Func<boolean>(`eq`, [
+        rank,
+        new Value(plan.cursor.current),
+      ]),
+    }
+    if (plan.cursor.lastKey !== null) cursor.lastKey = plan.cursor.lastKey
+    if (plan.cursor.boundary.kind !== `none`)
+      cursor.boundary = boundaryValue(plan.cursor.boundary)
+    request.cursor = cursor
+  }
+  return request
+}
+
+// The driver builds both requests afresh and records whether their keys are
+// equal, whether each has a key, and any error the key function throws.
+// `undefinedAsNone` is the calibration's wrong key: it reads an undefined
+// boundary as no boundary.
+const demandDriver =
+  (undefinedAsNone: boolean) =>
+  (pair: DemandPair, observe: (checkpoint: string, value: unknown) => void) => {
+    try {
+      const [first, second] = [pair.first, pair.second].map((plan) => {
+        const request = demandRequest(plan)
+        if (undefinedAsNone && request.cursor?.boundary === undefined)
+          delete request.cursor?.boundary
+        return getLoadSubsetDemandKey(request)
+      })
+      observe(`sameDemandIdentity`, first === second)
+      observe(`first unconstrained`, first === undefined)
+      observe(`second unconstrained`, second === undefined)
+      observe(`error`, null)
+    } catch (error) {
+      observe(`error`, String(error))
+    }
+  }
+
+// A request whose only cursor field is its boundary, beside the fixed WHERE,
+// order, limit and predicate pair that the boundary property holds still.
+const boundaryDemand = (boundary: BoundarySlot): DemandPlan => ({
+  where: 0,
+  order: `asc`,
+  limit: 2,
+  offset: null,
+  cursor: { from: 0, current: 0, lastKey: null, boundary },
+})
+type BoundaryHistory = {
+  first: BoundarySlot
+  second: BoundarySlot
+  // The second request carries a separately built copy of the first boundary.
+  copy: boolean
+}
+
+function boundaryStates({ first, second }: BoundaryHistory): Array<string> {
+  const relation = boundaryRelation(first, second)
+  const absent = [first, second].filter(({ kind }) => kind === `none`).length
+  if (absent === 1)
+    return [
+      [first, second].some(({ kind }) => kind === `undefined`)
+        ? `an undefined boundary beside a cursor without one`
+        : `a boundary beside a cursor without one`,
+    ]
+  if (absent === 2) return []
+  if (relation === `different`)
+    return [`two boundaries that order rows differently`]
+  if (relation === `same`) return [`a boundary and a separately built copy`]
+  return [`two boundaries of two kinds that tie`]
+}
+
+const corruptSameDemandIdentity =
+  (value: boolean) => (trace: ReadonlyArray<Observation>) =>
+    trace.map((entry) =>
+      entry.checkpoint === `sameDemandIdentity` ? { ...entry, value } : entry,
+    )
+
+describe(`loadSubset demand identity`, () => {
+  oracleProperty({
+    id: `ir-identity.demand-fields`,
+    law: {
+      statement: `For every two loadSubset requests, the demand keys are equal exactly when the requests ask for the same data: the same WHERE, order, limit and offset (an offset of 0 as none), and no cursor or cursors with the same predicates, last key and boundary.`,
+      authority: `The query-collection guide (Using Query Key Builders): filters, ordering, limits, offsets and cursor hints distinguish cache entries when they change the requested data, limit 0 included. getLoadSubsetDemandKey: "the exact semantic identity of a loadSubset request", and equivalent data demands reuse one cache entry. ir-identity.cursor-boundary decides boundaries.`,
+      limits: `A WHERE of one equality on 0 or 1, an order on one field in either direction, limits and offsets of 0 to 2, cursor predicates on 0 or 1, numeric last keys, and the boundary grammar of ir-identity.cursor-boundary. Owner fields (signal, subscription, refetch, generation) are not generated. Pairs whose boundaries tie across kinds leave the key relation open.`,
+    },
+    owns: ['src/query/ir-stable-identity.ts#getLoadSubsetDemandKey'],
+    histories: {
+      arbitrary: demandPairArbitrary,
+      runs: 100,
+      fixedSeeds: [20261216],
+      states: [
+        `two requests that differ only in where`,
+        `two requests that differ only in order`,
+        `two requests that differ only in limit`,
+        `two requests that differ only in offset`,
+        `two requests that differ only in offset 0 and none`,
+        `two requests that differ only in cursor`,
+        `two requests that differ only in from`,
+        `two requests that differ only in current`,
+        `two requests that differ only in lastKey`,
+        `a request and its copy`,
+      ],
+      measured: [
+        `two requests that differ only in boundary`,
+        `two requests that differ in several fields`,
+      ],
+      constructed: (
+        [
+          [`where`, { where: 0 }, { where: 1 }],
+          [`order`, { order: `asc` }, { order: `desc` }],
+          [`limit`, { limit: 0 }, { limit: null }],
+          [`offset`, { offset: 1 }, { offset: null }],
+          [`offset 0 and none`, { offset: 0 }, { offset: null }],
+          [
+            `cursor`,
+            {
+              cursor: {
+                from: 0,
+                current: 0,
+                lastKey: null,
+                boundary: { kind: `number`, value: 0 },
+              },
+            },
+            { cursor: null },
+          ],
+        ] as const
+      )
+        .map(([field, first, second]) => ({
+          name: `two requests that differ only in ${field}`,
+          enters: [`two requests that differ only in ${field}`],
+          build: (base: DemandPairHistory): DemandPairHistory => ({
+            first: { ...base.first, ...first },
+            change: field === `offset 0 and none` ? `offset` : field,
+            other: { ...base.other, ...second },
+          }),
+        }))
+        .concat(
+          ([`from`, `current`, `lastKey`] as const).map((field) => ({
+            name: `two requests that differ only in ${field}`,
+            enters: [`two requests that differ only in ${field}`],
+            build: (base: DemandPairHistory): DemandPairHistory => ({
+              first: {
+                ...base.first,
+                cursor: {
+                  from: 0,
+                  current: 0,
+                  lastKey: 0,
+                  boundary: { kind: `none`, value: 0 },
+                },
+              },
+              change: field,
+              other: {
+                ...base.other,
+                cursor: {
+                  from: 1,
+                  current: 1,
+                  lastKey: 1,
+                  boundary: { kind: `none`, value: 0 },
+                },
+              },
+            }),
+          })),
+          [
+            {
+              name: `a request and its copy`,
+              enters: [`a request and its copy`],
+              build: (base: DemandPairHistory): DemandPairHistory => ({
+                ...base,
+                first: {
+                  ...base.first,
+                  cursor: {
+                    from: 0,
+                    current: 0,
+                    lastKey: 0,
+                    boundary: { kind: `Date`, value: 0 },
+                  },
+                },
+                change: `copy`,
+              }),
+            },
+          ],
+        ),
+    },
+    resolve: resolveDemandPair,
+    model: (pair) => {
+      const relation = demandRelation(pair)
+      const expected: Record<string, boolean | null> = { error: null }
+      if (relation !== `open`) expected.sameDemandIdentity = relation === `same`
+      return expected
+    },
+    reached: (pair) => {
+      const fields = differingFields(pair)
+      if (fields.length === 0) return [`a request and its copy`]
+      return fields.length === 1
+        ? [`two requests that differ only in ${fields[0]}`]
+        : [`two requests that differ in several fields`]
+    },
+    driver: demandDriver(false),
+    check: checkIdentityRelations,
+    // Each skipped field costs work: an absent limit, offset or last key is
+    // not encoded.
+    work: { ratio: 1 },
+    calibrations: [
+      {
+        name: `rejects a key that ignores the limit`,
+        law: `identity relations`,
+        history: { constructed: `two requests that differ only in limit` },
+        corrupt: corruptSameDemandIdentity(true),
+      },
+      {
+        name: `rejects a key that splits an offset of 0 from none`,
+        law: `identity relations`,
+        history: {
+          constructed: `two requests that differ only in offset 0 and none`,
+        },
+        corrupt: corruptSameDemandIdentity(false),
+      },
+    ],
+  })
+
+  oracleProperty({
+    id: `ir-identity.unconstrained-demand`,
+    law: {
+      statement: `For every loadSubset request, getLoadSubsetDemandKey returns undefined exactly when the request has no WHERE, no order, no limit, no cursor, and an offset of 0 or none.`,
+      authority: `The query-collection guide (Using Query Key Builders and Query Key Prefix Convention): the base key is what queryKey({}) returns, and getLoadSubsetDemandKey is undefined for that demand, so every other demand extends the base key.`,
+      limits: `The request grammar of ir-identity.demand-fields; owner fields are not generated.`,
+    },
+    owns: ['src/query/ir-stable-identity.ts#getLoadSubsetDemandKey'],
+    histories: {
+      arbitrary: demandPairArbitrary,
+      runs: 100,
+      fixedSeeds: [20261216],
+      states: [
+        `an unconstrained request`,
+        `an unconstrained request with offset 0`,
+        `a request with one field set`,
+      ],
+      constructed: [
+        {
+          name: `an unconstrained request`,
+          enters: [`an unconstrained request`],
+          build: (base): DemandPairHistory => ({
+            ...base,
+            first: {
+              where: null,
+              order: `none`,
+              limit: null,
+              offset: null,
+              cursor: null,
+            },
+            change: `copy`,
+          }),
+        },
+        {
+          name: `an unconstrained request with offset 0`,
+          enters: [`an unconstrained request with offset 0`],
+          build: (base): DemandPairHistory => ({
+            ...base,
+            first: {
+              where: null,
+              order: `none`,
+              limit: null,
+              offset: 0,
+              cursor: null,
+            },
+            change: `copy`,
+          }),
+        },
+        ...(
+          [
+            { where: 0 },
+            { order: `asc` },
+            { limit: 0 },
+            { offset: 1 },
+            {
+              cursor: {
+                from: 0,
+                current: 0,
+                lastKey: null,
+                boundary: { kind: `none`, value: 0 },
+              },
+            },
+          ] as const
+        ).map((field) => ({
+          name: `a request with only ${Object.keys(field)[0]} set`,
+          enters: [`a request with one field set`],
+          build: (base: DemandPairHistory): DemandPairHistory => ({
+            ...base,
+            first: {
+              where: null,
+              order: `none`,
+              limit: null,
+              offset: null,
+              cursor: null,
+              ...field,
+            },
+            change: `copy`,
+          }),
+        })),
+      ],
+    },
+    resolve: resolveDemandPair,
+    model: ({ first, second }) => ({
+      error: null,
+      'first unconstrained': isUnconstrained(first),
+      'second unconstrained': isUnconstrained(second),
+    }),
+    reached: ({ first }) => {
+      if (isUnconstrained(first))
+        return [
+          first.offset === 0
+            ? `an unconstrained request with offset 0`
+            : `an unconstrained request`,
+        ]
+      const set =
+        Number(first.where !== null) +
+        Number(first.order !== `none`) +
+        Number(first.limit !== null) +
+        Number(!!first.offset) +
+        Number(first.cursor !== null)
+      return set === 1 ? [`a request with one field set`] : []
+    },
+    driver: demandDriver(false),
+    check: checkIdentityRelations,
+    calibrations: [
+      {
+        name: `rejects a key for the unconstrained request`,
+        law: `identity relations`,
+        history: { constructed: `an unconstrained request` },
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `first unconstrained`
+              ? { ...entry, value: false }
+              : entry,
+          ),
+      },
+    ],
+  })
+})
+
+describe(`cursor boundary demand identity`, () => {
+  oracleProperty({
+    id: `ir-identity.cursor-boundary`,
+    law: {
+      statement: `For every two loadSubset requests that differ only in their cursor boundary, the demand keys are equal when neither cursor has a boundary or both boundaries are one value of one kind, and differ when only one cursor has a boundary (an undefined boundary included) or the two boundaries do not tie under the sorting law.`,
+      authority: `CursorExpressions.boundary in types.ts: an adapter that orders with core's comparator selects the boundary's tie group and the rows after it, so the boundary is request data, and DemandKey is the "exact identity for one loadSubset demand". getLoadSubsetDemandKey: equivalent data demands reuse one cache entry. The sorting law (docs/guides/sorting.md) decides which boundaries tie. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: the demand key includes the boundary, and a cursor without one differs from a cursor whose boundary is undefined.`,
+      limits: `Boundaries of the numeric class, nullish values, invalid Dates and lexical strings, built from -2..2, beside one fixed WHERE, order, limit and predicate pair. Two boundaries of different kinds that tie (2 and 2n, a Date and its timestamp, 1 and true, null and undefined) may share a key or not. Array, object, binary and Temporal boundaries, which core never sends, are not generated. The adapter's answers are not observed here; the relation between boundary and answer comes from the CursorExpressions contract.`,
+    },
+    owns: ['src/query/ir-stable-identity.ts#getLoadSubsetDemandKey'],
+    histories: {
+      arbitrary: fc.record({
+        first: boundarySlotArbitrary,
+        second: boundarySlotArbitrary,
+        copy: fc.boolean(),
+      }),
+      runs: 100,
+      fixedSeeds: [20261216],
+      states: [
+        `a boundary beside a cursor without one`,
+        `an undefined boundary beside a cursor without one`,
+        `two boundaries that order rows differently`,
+        `a boundary and a separately built copy`,
+      ],
+      measured: [`two boundaries of two kinds that tie`],
+      constructed: [
+        {
+          name: `a number boundary beside a cursor without one`,
+          enters: [`a boundary beside a cursor without one`],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `number`, value: base.first.value },
+            second: { kind: `none`, value: base.second.value },
+            copy: false,
+          }),
+        },
+        {
+          name: `an undefined boundary beside a cursor without one`,
+          enters: [`an undefined boundary beside a cursor without one`],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `none`, value: base.first.value },
+            second: { kind: `undefined`, value: base.second.value },
+            copy: false,
+          }),
+        },
+        {
+          name: `two numbers one apart`,
+          enters: [`two boundaries that order rows differently`],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `number`, value: base.first.value },
+            second: {
+              kind: `number`,
+              value: base.first.value === 2 ? 1 : base.first.value + 1,
+            },
+            copy: false,
+          }),
+        },
+        {
+          name: `a Date boundary and its copy`,
+          enters: [`a boundary and a separately built copy`],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `Date`, value: base.first.value },
+            second: base.second,
+            copy: true,
+          }),
+        },
+      ],
+    },
+    resolve: ({ first, second, copy }): DemandPair => ({
+      first: boundaryDemand(first),
+      second: boundaryDemand(copy ? first : second),
+    }),
+    model: (pair) => {
+      const relation = demandRelation(pair)
+      const expected: Record<string, boolean | null> = { error: null }
+      if (relation !== `open`) expected.sameDemandIdentity = relation === `same`
+      return expected
+    },
+    reached: ({ first, second }) =>
+      boundaryStates({
+        first: first.cursor!.boundary,
+        second: second.cursor!.boundary,
+        copy: false,
+      }),
+    driver: demandDriver(false),
+    check: checkIdentityRelations,
+    calibrations: [
+      {
+        name: `rejects a key that ignores the boundary`,
+        law: `identity relations`,
+        history: {
+          constructed: `a number boundary beside a cursor without one`,
+        },
+        corrupt: corruptSameDemandIdentity(true),
+      },
+      {
+        name: `rejects a key that reads an undefined boundary as none`,
+        law: `identity relations`,
+        history: {
+          constructed: `an undefined boundary beside a cursor without one`,
+        },
+        driver: demandDriver(true),
+      },
+      {
+        name: `rejects a key that splits a boundary from its copy`,
+        law: `identity relations`,
+        history: { constructed: `a Date boundary and its copy` },
+        corrupt: corruptSameDemandIdentity(false),
+      },
+    ],
   })
 })
 

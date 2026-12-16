@@ -1546,13 +1546,14 @@ CR-30 "we definitely should support that for true cursor pagination", CR-27
   (`sqlite-persistence.mixed-kind-order`, the boolean-arity owner and the
   binding-capacity test require them). Typed adapters (Electric, Supabase,
   Convex) read only the predicates and are unchanged. Request identity
-  (`getLoadSubsetDemandKey`) does not include the boundary. That is not
-  free of consequence: a cursor with `boundary: 2` and one without a
-  boundary can carry the same predicates and so the same demand key, and
-  SQLite returns the `2n` tie only for the first. A boundary-less cursor
-  follows the type's contract (the field is optional), so whether the key should
-  include the boundary is an open question of request identity, not a
-  breach.
+  (`getLoadSubsetDemandKey`) includes the boundary (decision by Kyle
+  Mathews, GitHub KyleAMathews, 2026-12-16): a cursor with `boundary: 2`
+  and one without a boundary can carry the same predicates, and SQLite
+  returns the `2n` tie only for the first, so their keys differ. A cursor
+  whose boundary is `undefined` differs from one without a boundary, as
+  SQLite's `boundary in cursor` test does. Two boundaries that tie under the
+  sorting law but differ in kind (`2` and `2n`) may share a key or not.
+  `ir-identity.cursor-boundary` in the IR identity oracle owns the rule.
 - **Reach:** nine constructed states of the continuation property (cross
   class twice, numeric tie, Temporal beside a cursor boundary, same kind,
   a limit that cuts the rows after the boundary, a tie on the first page,
