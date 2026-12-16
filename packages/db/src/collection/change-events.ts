@@ -298,13 +298,10 @@ export function currentStateAsChanges<
     // Use index optimization. When the index lookup is inexact, the keys
     // are a superset of the true result (some conditions could not be
     // served by an index), so re-check each row against the full expression.
-    const filterFn = optimizationResult.isExact
-      ? undefined
-      : compileWhere()
+    const filterFn = optimizationResult.isExact ? undefined : compileWhere()
     return collect(filterFn, optimizationResult.matchingKeys)
   }
-  if (!options.optimizedOnly)
-    return collect(compileWhere())
+  if (!options.optimizedOnly) return collect(compileWhere())
 }
 
 /**

@@ -282,7 +282,8 @@ const cursorless = (kind: Kind) =>
 // `held` is false. Both pages hold only kept rows: `where` filters the rows
 // that the cursor and the offset then page ("does NOT include cursor
 // expressions").
-const whereKeeps = (history: History, row: Row) => !history.filtered || !row.held
+const whereKeeps = (history: History, row: Row) =>
+  !history.filtered || !row.held
 
 // The rows a continuation owes, as positions in the owed order: the first
 // page, then the next page, both of the rows the WHERE keeps. With a cursor
@@ -1352,8 +1353,8 @@ function reachedContinuation(history: History): Array<string> {
     continuationStates.tieOnFirstPage,
   )
   add(
-    history.rows.filter((row) => whereKeeps(history, row) && sign(row) > 0).length >
-      after.length,
+    history.rows.filter((row) => whereKeeps(history, row) && sign(row) > 0)
+      .length > after.length,
     continuationStates.cutAfter,
   )
   add(

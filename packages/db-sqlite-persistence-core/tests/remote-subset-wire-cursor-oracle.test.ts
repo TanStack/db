@@ -93,8 +93,7 @@ type History = {
 
 // The outcome each call owes.
 type Outcome =
-  | { returned: true }
-  | { rejected: `RemoteSubsetWireValueError`; path: string }
+  { returned: true } | { rejected: `RemoteSubsetWireValueError`; path: string }
 
 function model(history: History): Outcome {
   return history.stray === undefined
@@ -246,7 +245,11 @@ function reached(history: History): Array<string> {
 
 const arbitraryHistory: fc.Arbitrary<History> = fc.record({
   boundary: fc.constantFrom(...boundaries),
-  lastKey: fc.constantFrom(`none` as const, `string` as const, `number` as const),
+  lastKey: fc.constantFrom(
+    `none` as const,
+    `string` as const,
+    `number` as const,
+  ),
   stray: fc.option(fc.constantFrom(...strayNames), { nil: undefined }),
   strayValue: fc.constantFrom(`undefined` as const, `number` as const),
   strayFirst: fc.boolean(),
