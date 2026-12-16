@@ -507,6 +507,14 @@ async function runFailure(
   const restore = capture.restore
   // How many batches the views' throwing change subscribers received.
   let changeListenerCalls = 0
+  // The ready listener's inserts and the drain reactor's deletes, observed
+  // so a history that skips them cannot credit its declared state.
+  let drainInserts = 0
+  let drainDeletes = 0
+  // Batches a reload reconciliation delivered to a throwing subscriber.
+  let reconcileBatches = 0
+  // Whether a view's own reload is reconciling its held rows right now.
+  let reconciling = false
   const source = makeControlledSource<Row>(
     createCollection,
     `pooled-failure-${serial++}`,
@@ -557,6 +565,7 @@ async function runFailure(
         if (!changes.some((change) => change.key === armedRow!.id)) return
         const row = armedRow
         armedRow = undefined
+        drainDeletes++
         source.remove(row)
       }).unsubscribe
       drainReactors.set(index, {
@@ -575,6 +584,9 @@ async function runFailure(
         }
       ).subscribeChanges(() => {
         changeListenerCalls++
+        // A batch received while a reload reconciles credits the
+        // reconciliation state, observed rather than assumed.
+        if (reconciling) reconcileBatches++
         throwingChangeListener()
       }).unsubscribe
       throwingChanges.set(index, offThrowingChange)
@@ -679,6 +691,7 @@ async function runFailure(
               ({ status }) => {
                 if (written || status !== `ready`) return
                 written = true
+                drainInserts++
                 source.insert(write.row)
               },
             ),
@@ -696,7 +709,13 @@ async function runFailure(
             ),
           )
         }
-        await getPublicCollection(entry.view)!.reload()
+        const wasReconciling = reconciling
+        reconciling = true
+        try {
+          await getPublicCollection(entry.view)!.reload()
+        } finally {
+          reconciling = wasReconciling
+        }
         for (const stop of off) stop()
         observe(`step ${index} pooled`, [seen(step.peer, entry)])
         await entry.reference.reload()
@@ -709,6 +728,9 @@ async function runFailure(
     observe(`app change listener reports`, {
       calls: changeListenerCalls,
       reports: capture.reports(appChangeListenerError),
+      drainInserts,
+      drainDeletes,
+      reconcileBatches,
     })
   }, [
     () =>
@@ -755,11 +777,41 @@ function checkFailure(
   // above compare.
   const reports = trace.find(
     (entry) => entry.checkpoint === `app change listener reports`,
-  )?.value as { calls: number; reports: number } | undefined
+  )?.value as
+    | {
+        calls: number
+        reports: number
+        drainInserts: number
+        drainDeletes: number
+        reconcileBatches: number
+      }
+    | undefined
   if (!reports)
     return violation(
       `app change listener reports`,
       `the driver recorded no report counts`,
+      `throwing change subscriber`,
+    )
+  // The declared states' events, observed: a write-in-drain history must
+  // have inserted and deleted its row, and a reconciliation state must
+  // have delivered a batch to the throwing subscriber.
+  if (expected.reached.has(`write in a reload's drain`)) {
+    if (reports.drainInserts < 1 || reports.drainDeletes < 1)
+      return violation(
+        `write in a reload's drain`,
+        `the drain write was not observed: ${reports.drainInserts} inserts, ${reports.drainDeletes} deletes`,
+        `throwing change subscriber`,
+      )
+  }
+  if (
+    expected.reached.has(
+      `reload reconciliation delivers to a throwing subscriber`,
+    ) &&
+    reports.reconcileBatches < 1
+  )
+    return violation(
+      `reload reconciliation delivers to a throwing subscriber`,
+      `no reconciliation batch reached the throwing subscriber`,
       `throwing change subscriber`,
     )
   if (reports.calls !== reports.reports)

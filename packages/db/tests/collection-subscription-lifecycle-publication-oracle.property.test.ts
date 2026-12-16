@@ -53,6 +53,7 @@ import {
   replacementRetirementCases,
   successfulReplacementCases,
 } from './collection-subscription-lifecycle-publication-product-oracle.js'
+import type { InitialQueryBuilder } from '../src/query/builder/index.js'
 import type {
   PublicationChange,
   PublicationPhase,
@@ -3329,8 +3330,8 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
           build: (generated) => ({
             ...generated,
             lifecycle: [
-              { type: `cleanup` },
-              { type: `restart` },
+              { type: `cleanup` } as LifecycleCommand,
+              { type: `restart` } as LifecycleCommand,
               ...generated.lifecycle,
             ].slice(0, 20),
           }),
@@ -3570,7 +3571,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
         calls.push(`layout:first`)
         if (!firstPublication) return
         if (history.unsubLayoutSecond) unsubscribeSecondLayout()
-        if (history.unsubPublicSecond) secondPublic.unsubscribe()
+        if (history.unsubPublicSecond) secondPublic?.unsubscribe()
         if (history.addDuring) {
           addedLayout ??= ordered._subscribeLayoutChanges(() =>
             calls.push(`layout:added`),
@@ -3748,11 +3749,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
         },
       },
     })
-    const query = (
-      q: Parameters<
-        Parameters<typeof createLiveQueryCollection>[0][`query`]
-      >[0],
-    ) => q.from({ user: source })
+    const query = (q: InitialQueryBuilder) => q.from({ user: source })
     const throwingFailure = new Error(`throwing change subscriber failed`)
     const recordBatches = (
       collection: ReturnType<typeof createLiveQueryCollection>,
@@ -3948,8 +3945,10 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       oracleAssertion(`replay release keeps the collection ready`, () =>
         expect(collection.status).toBe(`ready`),
       )
-      const plainRows = (rows: Iterable<Record<string, unknown>>) =>
-        [...rows].map((row) => stripVirtualProps(row))
+      const plainRows = (rows: Iterable<object>) =>
+        [...rows].map((row) =>
+          stripVirtualProps(row as Record<string, unknown>),
+        )
       oracleAssertion(`replay release rows follow the source`, () =>
         expect(plainRows(collection.values())).toEqual([{ id: `a`, value: 2 }]),
       )

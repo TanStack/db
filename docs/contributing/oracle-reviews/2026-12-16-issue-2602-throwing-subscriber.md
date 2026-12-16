@@ -174,6 +174,23 @@ subscriber's batches and rows against a reference live-query Collection
 rule also forces, since moving them to ordinary example tests is not
 permitted.
 
+### Third CodeRabbit round (PR #2607, 2026-12-16)
+
+Three findings. The architecture finding - a late subscriber's initial
+callback could write to the source, and an existing listener's throw on
+that ordinary update rethrew to the late subscribe() call, because the
+setup-depth rule marked every publication emitted during setup - is
+closed by replacing the depth rule with a per-record bootstrap: a
+subscription record's first delivery is its bootstrap (a throw rethrows
+to the subscribe() call that owns its setup, and releases that record
+alone); every later delivery is an ordinary publication whose throws
+report uncaught per listener. This also subsumes the second round's
+bootstrap-flag refinement. The `secondPublic` handle is guarded, and
+the pooled failure oracle's `reached` now requires the observed events -
+the ready listener's insert, the drain reactor's delete, and a
+reconciliation batch to the throwing subscriber - not just the model's
+state.
+
 ### Ledger totals (23 findings)
 
 fixed-now 19; confirmed-open 3 (the cross-adapter witnesses, recorded
