@@ -110,10 +110,13 @@ export class SubsetDemandController {
     // error awaits the verdict of an open replay that owns its latest load:
     // a fresh acquisition for it joins the replay, so the verdict is decided
     // by that acquisition instead of sealing the replay stand-in (laws 9, 10).
-    const unresolved = (key: string): boolean =>
+    // The corner is rare, so one gate keeps the hot path free of per-key work.
+    const unresolvedCorner =
       subscription.hasFailedFirstLoad &&
       subscription.pendingTruncateReplacement !== undefined &&
-      (previous?.openErrors.has(key) ?? false)
+      (previous?.openErrors.size ?? 0) > 0
+    const unresolved = (key: string): boolean =>
+      unresolvedCorner && (previous?.openErrors.has(key) ?? false)
     if (
       previous &&
       (previous.keys === nextKeys || equalKeySets(previous.keys, nextKeys)) &&
@@ -121,7 +124,7 @@ export class SubsetDemandController {
         (segment) =>
           segment.state === `failed` && intersects(segment.keys, nextKeys),
       ) &&
-      ![...nextKeys.keys()].some(unresolved)
+      !(unresolvedCorner && [...nextKeys.keys()].some(unresolved))
     ) {
       previous.rawKeys = keys
       return { changed: false, empty: nextKeys.size === 0, ready: true }
