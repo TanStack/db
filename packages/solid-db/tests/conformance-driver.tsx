@@ -22,8 +22,13 @@ import {
   gt,
   sum,
 } from '@tanstack/db'
-import { createRenderEffect, createRoot, createSignal } from 'solid-js'
-import { createStore } from 'solid-js/store'
+import {
+  createEffect,
+  createRoot,
+  createSignal,
+  createStore,
+  flush,
+} from 'solid-js'
 import { useLiveQuery } from '../src/useLiveQuery'
 import { createPublicationLog } from '../../db/tests/conformance/publication-log'
 import { conformanceSources } from '../../db/tests/conformance/source-handles'
@@ -70,8 +75,8 @@ export function makeHandle(
         health: result?.health,
       })
     },
-    // The hook's flags are getters that do not read the resource, so they
-    // stay readable when reading `data` throws for an <ErrorBoundary>.
+    // The hook's flags are their own reactive values, so they stay readable
+    // when reading `data` throws for an <Errored> boundary.
     statusSurface() {
       const result = getResult()
       return {
@@ -144,20 +149,30 @@ function mountControllable<P>(
   initial: P,
   opts?: { pool?: PooledLiveQueries; gcTime?: number },
 ): ControllableHandle<P> {
-  const [param, setParam] = createSignal<P>(initial)
+  // A parameter is data. Solid 2 reads a function value as the writable
+  // derived form, so the signal holds `unknown` and narrows at its reads.
+  const [param, setParam] = createSignal<unknown>(initial)
   const published = createPublicationLog()
   const { getResult, dispose } = inRoot(() => {
     const query =
       opts !== undefined && Object.keys(opts).length > 0
         ? // Reading param() in the config accessor makes Solid recompute on change.
           useLiveQuery(() => {
-            const value = param()
+            const value = param() as P
             return { ...opts, query: (q: any) => build(q, value) }
           })
         : // Reading param() inside the query fn makes Solid recompute on change.
-          useLiveQuery((q: any) => build(q, param()))
-    // Solid renders the value each render effect reads.
-    createRenderEffect(() => published.record(query(), query.state))
+          useLiveQuery((q: any) => build(q, param() as P))
+    // Each read the binding publishes is recorded. The copy reads the rows
+    // and the keyed map's values, so it belongs to the tracked phase; Solid 2
+    // runs the effect in the turn the change landed in, and the driver flushes
+    // and records at its cut as well. A rejected input throws from the read:
+    // that publishes no rows and must not escape as an uncaught error, which
+    // Solid 2 answers by halting the reactive system.
+    createEffect(() => published.record(query(), query.state), {
+      effect: () => {},
+      error: () => {},
+    })
     return query
   })
   const handle = makeHandle(getResult, dispose)
@@ -167,9 +182,10 @@ function mountControllable<P>(
     statePublications: published.stateValues,
     async setParam(next: P, observe?: () => void) {
       setParam(() => next)
+      // Solid 2 propagates on flush: apply the change now so the first paint
+      // after it has run the framework's reactive work, but no later task.
+      flush()
       observe?.()
-      // The first paint after the change: the framework ran its reactive
-      // work synchronously, but no later task has run.
       published.record(getResult()(), getResult().state)
       await settle()
     },
@@ -185,16 +201,17 @@ export const solidDriver: LiveQueryDriver = {
   ops: { eq, gt, count, sum, coalesce, groupKeys, createOptimisticAction },
   indexTypes: { basic: BasicIndex, btree: BTreeIndex },
   ...sources,
-  wrapSnapshotValue: <T extends object>(value: T) => createStore(value)[0],
+  wrapSnapshotValue: <T extends object>(value: T) =>
+    createStore(value as Record<PropertyKey, unknown>)[0] as T,
   mount,
   mountControllable,
   mountCollection,
   mountConfig,
   mountDisabled,
-  // solid-db routes errors through its createResource/Suspense path: reading an
-  // errored query throws (CollectionStateError) for an <ErrorBoundary> to catch,
-  // rather than exposing a readable isLoadingError flag. That's a framework idiom, not a
-  // gap — the error-status scenario is parametrized to assert it via the boundary.
+  // Reading the accessor of a query whose first load failed, or whose
+  // Collection crashed, throws an Error for an <Errored> boundary to catch.
+  // That is Solid's error idiom, not a gap: the error-status scenario is
+  // parametrized to assert it through the boundary.
   errorSurface: `throw`,
   limits: [],
   features: { serverSnapshot: false, suspense: true, pooledEqFilters: true },
