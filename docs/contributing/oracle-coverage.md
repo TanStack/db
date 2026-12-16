@@ -11660,7 +11660,9 @@ snapshot request are outside.
 
 Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a snapshot whose
 comparator deletes a row of the Collection while it reads throws, and does
-not return `{ key, value: undefined }`. `cursor.deleting-order-callback`
+not return `{ key, value: undefined }`. The read throws only when a row it
+returns is gone: a delete outside a bounded scan's returned prefix lets the
+snapshot return normally, which the law allows. `cursor.deleting-order-callback`
 owns it over `currentStateAsChanges` and `CollectionChangedDuringSnapshotError`
 (error 266). A custom string collation deletes one synced row in an open
 optimistic transaction at its first, second or third call, on an unindexed
@@ -11693,7 +11695,10 @@ warning 216, "change in this PR but let's skip further mutation runs". So
 an index removal or update whose read of the row throws now throws that
 error with the index unchanged, except that an update whose new row's read
 throws removes the old entry before error 99 (see the limits below); either
-way `updateIndexes` crashes the Collection.
+way `updateIndexes` crashes the Collection. An update whose old row's read
+throws once and then succeeds does not throw: the fallback of both index
+types reads the old row again to remove it, adds the new row and returns,
+so the Collection stays ready.
 Warning 216 and `warnRemovalFailure` are gone, and gap runs for the changed
 functions are waived by that decision
 ([the record](oracle-reviews/2026-12-08-filtered-bounded-scan.md#warning-216-removed-decided-2026-12-11)).
@@ -11743,7 +11748,10 @@ Limits: one Collection in partial row update mode, keys 0 to 4, at most
 twelve generated steps and one optimistic transaction at a time, on key 0,
 which no sync write deletes; optimistic ranks lie outside the synced ones,
 so each optimistic update holds a mutation. A full-mode update or an insert
-whose field throws reads no field in `write`; a nested field that throws
+whose field throws reads no field in `write`, except the fields that
+`getKey` reads for a message without a `key` (a throwing `id`, or `meta`
+under `getKey: (row) => row.meta.id`): that read throws from `write` before
+it stages the row. Another nested field that throws
 is not read by `write`, whose merge copies top-level fields, and throws only
 where an index, the row comparison or a subscriber reads it, at commit or
 later; and a value that changes after `write` returns. Core

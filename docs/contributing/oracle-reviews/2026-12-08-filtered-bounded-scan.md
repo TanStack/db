@@ -1530,8 +1530,12 @@ CR-30 "we definitely should support that for true cursor pagination", CR-27
   the adapter as sent or as `toTransportedLoadSubsetOptions` projects it.
   `cursor.sent-boundary` (new, core) owns the cursor that
   `requestLimitedSnapshot` sends: it carries its exact boundary, and
-  `whereCurrent` and `whereFrom` denote the tie and the strict suffix. The
-  cursor page of `sqlite-persistence.mixed-kind-order` now names a cursor
+  `whereCurrent` and `whereFrom` denote the tie and the strict suffix. That
+  property generates integers, null and undefined only. The predicates
+  compare as WHERE does, which agrees with core's order only within one
+  kind: for a boundary of `2`, `whereCurrent` misses a `2n` row that core's
+  order ties. Across kinds only the boundary states the tie and the suffix.
+  The cursor page of `sqlite-persistence.mixed-kind-order` now names a cursor
   without a boundary, as a caller builds one by hand.
 - **Design:** `CursorExpressions.boundary` (optional; core sets it on every
   cursor it sends). With it, the adapter reads `where` once and cuts the
@@ -1542,9 +1546,13 @@ CR-30 "we definitely should support that for true cursor pagination", CR-27
   (`sqlite-persistence.mixed-kind-order`, the boolean-arity owner and the
   binding-capacity test require them). Typed adapters (Electric, Supabase,
   Convex) read only the predicates and are unchanged. Request identity
-  (`getLoadSubsetDemandKey`) does not include the boundary: the boundary
-  is the value both expressions are built from, so it adds no distinction
-  for any cursor that follows the type's contract.
+  (`getLoadSubsetDemandKey`) does not include the boundary. That is not
+  free of consequence: a cursor with `boundary: 2` and one without a
+  boundary can carry the same predicates and so the same demand key, and
+  SQLite returns the `2n` tie only for the first. A boundary-less cursor
+  follows the type's contract (the field is optional), so whether the key should
+  include the boundary is an open question of request identity, not a
+  breach.
 - **Reach:** nine constructed states of the continuation property (cross
   class twice, numeric tie, Temporal beside a cursor boundary, same kind,
   a limit that cuts the rows after the boundary, a tie on the first page,
