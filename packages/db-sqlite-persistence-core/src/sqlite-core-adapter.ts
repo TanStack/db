@@ -2204,7 +2204,7 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
           )
         ).filter((row) => {
           const sign = compare(tieValue(read(row.value)), boundary)
-          return sign === 0 || (sign > 0 && after-- > 0)
+          return sign >= 0 && (sign === 0 || after-- > 0)
         })
       } else if (cursor) {
         // A cursor without a boundary, as a caller can build one: every
