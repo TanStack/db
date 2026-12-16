@@ -9,7 +9,7 @@ title: SyncConfigRes
 type SyncConfigRes = object;
 ```
 
-Defined in: [packages/db/src/types.ts:432](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L432)
+Defined in: [packages/db/src/types.ts:455](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L455)
 
 ## Properties
 
@@ -19,7 +19,7 @@ Defined in: [packages/db/src/types.ts:432](https://github.com/TanStack/db/blob/m
 optional cleanup?: CleanupFn;
 ```
 
-Defined in: [packages/db/src/types.ts:433](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L433)
+Defined in: [packages/db/src/types.ts:456](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L456)
 
 ***
 
@@ -29,7 +29,7 @@ Defined in: [packages/db/src/types.ts:433](https://github.com/TanStack/db/blob/m
 optional loadSubset?: LoadSubsetFn;
 ```
 
-Defined in: [packages/db/src/types.ts:434](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L434)
+Defined in: [packages/db/src/types.ts:457](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L457)
 
 ***
 
@@ -39,7 +39,7 @@ Defined in: [packages/db/src/types.ts:434](https://github.com/TanStack/db/blob/m
 optional restartAfterScopedRecovery?: (cacheRotated) => void | Promise<void>;
 ```
 
-Defined in: [packages/db/src/types.ts:442](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L442)
+Defined in: [packages/db/src/types.ts:465](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L465)
 
 Optional provider-controlled restart for a lost managed cache claim.
 Retire old provider callbacks synchronously and start the replacement only
@@ -64,4 +64,4 @@ absent, the persistence wrapper cleans up and reenters `sync` itself.
 optional unloadSubset?: UnloadSubsetFn;
 ```
 
-Defined in: [packages/db/src/types.ts:435](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L435)
+Defined in: [packages/db/src/types.ts:458](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L458)

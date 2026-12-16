@@ -9,7 +9,7 @@ title: fetchNextLiveQueryWindowPage
 function fetchNextLiveQueryWindowPage(controller): Promise<void>;
 ```
 
-Defined in: [packages/db/src/live-query-window-controller.ts:577](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-window-controller.ts#L577)
+Defined in: [packages/db/src/live-query-window-controller.ts:583](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-window-controller.ts#L583)
 
 **`Internal`**
 

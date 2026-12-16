@@ -9,7 +9,7 @@ title: SyncPersistenceCapabilityV1
 type SyncPersistenceCapabilityV1<TKey> = object;
 ```
 
-Defined in: [packages/db/src/types.ts:602](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L602)
+Defined in: [packages/db/src/types.ts:628](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L628)
 
 **`Internal`**
 
@@ -29,7 +29,7 @@ Unstable cross-package protocol for persistence-aware adapters.
 readonly hydrateBaseline: () => Promise<void>;
 ```
 
-Defined in: [packages/db/src/types.ts:611](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L611)
+Defined in: [packages/db/src/types.ts:637](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L637)
 
 #### Returns
 
@@ -43,7 +43,7 @@ Defined in: [packages/db/src/types.ts:611](https://github.com/TanStack/db/blob/m
 readonly optional managedCacheGeneration?: boolean;
 ```
 
-Defined in: [packages/db/src/types.ts:608](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L608)
+Defined in: [packages/db/src/types.ts:634](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L634)
 
 This run owns a claimed on-demand cache generation.
 
@@ -55,7 +55,7 @@ This run owns a claimed on-demand cache generation.
 readonly protocol: "@tanstack/db/sync-persistence";
 ```
 
-Defined in: [packages/db/src/types.ts:605](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L605)
+Defined in: [packages/db/src/types.ts:631](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L631)
 
 ***
 
@@ -65,7 +65,7 @@ Defined in: [packages/db/src/types.ts:605](https://github.com/TanStack/db/blob/m
 readonly reserveCommitTurn: () => void;
 ```
 
-Defined in: [packages/db/src/types.ts:634](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L634)
+Defined in: [packages/db/src/types.ts:660](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L660)
 
 Reserve the open sync transaction's FIFO turn. Every persisted hydration
 that would start before it commits waits for that commit: a subset load,
@@ -95,7 +95,7 @@ reservation is open: that baseline waits for the commit. Calling
 readonly resumeSnapshot: object;
 ```
 
-Defined in: [packages/db/src/types.ts:638](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L638)
+Defined in: [packages/db/src/types.ts:664](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L664)
 
 #### certify
 
@@ -180,7 +180,7 @@ Source progress evidence from the atomic persisted resume snapshot.
 readonly scanPersistedRows: (options?) => Promise<SyncPersistenceScannedRow<TKey>[]>;
 ```
 
-Defined in: [packages/db/src/types.ts:635](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L635)
+Defined in: [packages/db/src/types.ts:661](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L661)
 
 #### Parameters
 
@@ -200,7 +200,7 @@ Defined in: [packages/db/src/types.ts:635](https://github.com/TanStack/db/blob/m
 readonly optional startScopedRecovery?: (resetMetadata?) => Promise<void>;
 ```
 
-Defined in: [packages/db/src/types.ts:613](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L613)
+Defined in: [packages/db/src/types.ts:639](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L639)
 
 Retire untrusted on-demand rows and retain the provider's reset metadata.
 
@@ -228,7 +228,7 @@ Retire untrusted on-demand rows and retain the provider's reset metadata.
 readonly optional startupCacheGenerationRotated?: boolean;
 ```
 
-Defined in: [packages/db/src/types.ts:610](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L610)
+Defined in: [packages/db/src/types.ts:636](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L636)
 
 The on-demand cache generation rotated before the source sync run entered.
 
@@ -240,4 +240,4 @@ The on-demand cache generation rotated before the source sync run entered.
 readonly version: 1;
 ```
 
-Defined in: [packages/db/src/types.ts:606](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L606)
+Defined in: [packages/db/src/types.ts:632](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L632)

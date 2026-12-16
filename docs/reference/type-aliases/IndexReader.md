@@ -15,10 +15,11 @@ type IndexReader<TKey> = Pick<IndexInterface<TKey>,
   | "supports"
   | "supportsRangeOptimization"
   | "supportsOrderOptimization"
-| "canOptimizeRangeFor">;
+  | "canOptimizeRangeFor"
+| typeof readExactBucket>;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:61](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L61)
+Defined in: [packages/db/src/indexes/base-index.ts:98](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L98)
 
 The read-side surface consumers use on a resolved (possibly reversed) index.
 

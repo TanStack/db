@@ -9,7 +9,7 @@ title: LoadSubsetOptions
 type LoadSubsetOptions = object;
 ```
 
-Defined in: [packages/db/src/types.ts:338](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L338)
+Defined in: [packages/db/src/types.ts:352](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L352)
 
 Immutable request data. From submission onward, callers and adapters must
 not mutate these options, their expression trees, comparison options, or
@@ -19,12 +19,26 @@ Use stable data properties, not stateful getters, for request data.
 Signal and subscription references stay fixed, but their lifecycle remains
 live: aborting the signal or releasing the subscription is supported.
 
-An ordered request with `orderBy` serves a prefix: every matching row from
-the start of the order through its boundary, the leading order value of the
-last row the request returned, ties included. A request that returned no
-rows served no prefix. The ordered loader treats every row in a served
-prefix as loaded. See `LoadSubsetFn` for what a sync adapter owes after it
-refetches.
+An ordered request with `orderBy` fulfills the filter, order, continuation
+and limit in these options. Each ordered on-demand sort expression has one
+supported non-nullish value type across its declared source domain; null
+and undefined may accompany it. Strings use the resolved string collation.
+The resolved sort comparison must define a consistent total preorder over
+that domain: comparison-zero is sort equivalence, strict comparison is
+transitive, and exactly one of less, equal or greater holds for each
+non-nullish pair. Sort-equivalent values compare with identical signs against
+every other domain value in either argument position. See the
+[sorting law](https://tanstack.com/db/latest/docs/guides/sorting).
+This SQL-style ordering precondition adds no
+runtime validation or fallback and changes no local-query comparison.
+Mixed numeric/textual values in one sort expression are unsupported.
+
+The ordered loader establishes its source prefix and separately acquires
+the leading tie group before continuing. An individual finite response need
+not expand beyond its limit to include that group. Core acquires any
+remaining rows needed to establish its ordered window before publication.
+A request that returned no rows establishes no boundary. See `LoadSubsetFn`
+for what a sync adapter owes after it refetches.
 
 ## Properties
 
@@ -34,7 +48,7 @@ refetches.
 optional cursor?: CursorExpressions;
 ```
 
-Defined in: [packages/db/src/types.ts:356](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L356)
+Defined in: [packages/db/src/types.ts:370](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L370)
 
 Cursor expressions for cursor-based pagination.
 These are separate from `where` - the sync layer should combine them if using cursor-based pagination.
@@ -48,7 +62,7 @@ Neither expression includes the main `where` clause.
 optional limit?: number;
 ```
 
-Defined in: [packages/db/src/types.ts:350](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L350)
+Defined in: [packages/db/src/types.ts:364](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L364)
 
 The limit of the data to load
 
@@ -60,7 +74,7 @@ The limit of the data to load
 optional offset?: number;
 ```
 
-Defined in: [packages/db/src/types.ts:361](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L361)
+Defined in: [packages/db/src/types.ts:375](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L375)
 
 Row offset for offset-based pagination.
 The sync layer can use this instead of `cursor` if it prefers offset-based pagination.
@@ -73,7 +87,7 @@ The sync layer can use this instead of `cursor` if it prefers offset-based pagin
 optional orderBy?: OrderBy;
 ```
 
-Defined in: [packages/db/src/types.ts:348](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L348)
+Defined in: [packages/db/src/types.ts:362](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L362)
 
 The order by clause to sort the data
 
@@ -85,7 +99,7 @@ The order by clause to sort the data
 optional refetch?: boolean;
 ```
 
-Defined in: [packages/db/src/types.ts:344](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L344)
+Defined in: [packages/db/src/types.ts:358](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L358)
 
 Revalidate this exact semantic demand even when an adapter has already
 completed or cached it. This controls the acquisition attempt; it does
@@ -99,7 +113,7 @@ not change demand identity or the matching unload operation.
 optional signal?: AbortSignal;
 ```
 
-Defined in: [packages/db/src/types.ts:369](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L369)
+Defined in: [packages/db/src/types.ts:383](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L383)
 
 Aborted when this exact subset request is no longer current. Cancellation
 is cooperative: async adapters should stop before installing more
@@ -115,7 +129,7 @@ core can keep overlapping replay private until then.
 optional subscription?: Subscription;
 ```
 
-Defined in: [packages/db/src/types.ts:378](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L378)
+Defined in: [packages/db/src/types.ts:392](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L392)
 
 The subscription that triggered the load.
 Advanced sync implementations can use this for:
@@ -135,6 +149,6 @@ Available when called from CollectionSubscription, may be undefined for direct c
 optional where?: BasicExpression<boolean>;
 ```
 
-Defined in: [packages/db/src/types.ts:346](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L346)
+Defined in: [packages/db/src/types.ts:360](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L360)
 
 The where expression to filter the data (does NOT include cursor expressions)

@@ -10,7 +10,7 @@ function liveQueryCollectionOptions<TQuery, TContext, TResult>(config): Collecti
 }> & object;
 ```
 
-Defined in: [packages/db/src/query/live-query-collection.ts:72](https://github.com/TanStack/db/blob/main/packages/db/src/query/live-query-collection.ts#L72)
+Defined in: [packages/db/src/query/live-query-collection.ts:68](https://github.com/TanStack/db/blob/main/packages/db/src/query/live-query-collection.ts#L68)
 
 Creates live query collection options for use with createCollection
 

@@ -14,7 +14,7 @@ function findIndexForField<TKey>(
 ): IndexReader<TKey> | undefined;
 ```
 
-Defined in: [packages/db/src/utils/index-optimization.ts:59](https://github.com/TanStack/db/blob/main/packages/db/src/utils/index-optimization.ts#L59)
+Defined in: [packages/db/src/utils/index-optimization.ts:114](https://github.com/TanStack/db/blob/main/packages/db/src/utils/index-optimization.ts#L114)
 
 Finds the first usable index matching a field path and comparison options.
 

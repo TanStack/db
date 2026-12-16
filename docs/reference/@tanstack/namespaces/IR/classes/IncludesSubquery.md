@@ -51,13 +51,7 @@ Defined in: [packages/db/src/query/ir.ts:289](https://github.com/TanStack/db/blo
 
 ##### runtime
 
-###### createBucketFacades
-
-(...`args`) => `BucketFacadeAdapter` = `...`
-
-###### materializeCompilation
-
-(`compilation`, `getRootKey?`) => `MaterializedRootCompilation`
+[`IncludesRuntime`](../../../../interfaces/IncludesRuntime.md)
 
 ##### parentFilters?
 
@@ -180,50 +174,10 @@ Defined in: [packages/db/src/query/ir.ts:290](https://github.com/TanStack/db/blo
 ### runtime
 
 ```ts
-runtime: object;
+runtime: IncludesRuntime;
 ```
 
 Defined in: [packages/db/src/query/ir.ts:295](https://github.com/TanStack/db/blob/main/packages/db/src/query/ir.ts#L295)
-
-#### createBucketFacades
-
-```ts
-createBucketFacades: (...args) => BucketFacadeAdapter;
-```
-
-##### Parameters
-
-###### args
-
-...\[`parentId`: `string`, `compilations`: `BucketFacadeCompilation`[], `onMessages`: (`count`) => `void`, `resolveRoot`: `ValueResolver`\]
-
-##### Returns
-
-`BucketFacadeAdapter`
-
-#### materializeCompilation
-
-```ts
-materializeCompilation: (compilation, getRootKey?) => MaterializedRootCompilation;
-```
-
-Compiles inline includes into the same D2 graph as their parent relation.
-Collection-valued includes become inert bucket references. The public facade
-adapter resolves those references after the graph reaches quiescence.
-
-##### Parameters
-
-###### compilation
-
-`CompilationResult`
-
-###### getRootKey?
-
-(`row`) => `unknown`
-
-##### Returns
-
-`MaterializedRootCompilation`
 
 ***
 

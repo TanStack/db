@@ -11,7 +11,7 @@ title: concat
 function concat<T>(arg): ConcatToArrayWrapper<T>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:388](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L388)
+Defined in: [packages/db/src/query/builder/functions.ts:392](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L392)
 
 ### Type Parameters
 
@@ -35,7 +35,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:388](https://github.com/
 function concat<T>(...args): WithAggregate<BasicExpression<string>, T>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:391](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L391)
+Defined in: [packages/db/src/query/builder/functions.ts:395](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L395)
 
 ### Type Parameters
 

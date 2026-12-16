@@ -9,7 +9,7 @@ title: getLiveQueryHash
 function getLiveQueryHash(preparedValue, queryKey?): string;
 ```
 
-Defined in: [packages/db/src/live-query-options.ts:290](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L290)
+Defined in: [packages/db/src/live-query-options.ts:292](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L292)
 
 ## Parameters
 

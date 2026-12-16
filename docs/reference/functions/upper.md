@@ -9,7 +9,7 @@ title: upper
 function upper<T>(arg): WithAggregate<StringFunctionReturnType<T>, T>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:361](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L361)
+Defined in: [packages/db/src/query/builder/functions.ts:365](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L365)
 
 ## Type Parameters
 

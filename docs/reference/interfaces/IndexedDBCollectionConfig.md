@@ -35,7 +35,7 @@ Configuration options for creating an IndexedDB Collection
 optional autoIndex?: "eager" | "off";
 ```
 
-Defined in: [packages/db/src/types.ts:937](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L937)
+Defined in: [packages/db/src/types.ts:963](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L963)
 
 Auto-indexing mode for the collection.
 When enabled, indexes will be automatically created for simple where expressions.
@@ -64,7 +64,7 @@ When enabled, indexes will be automatically created for simple where expressions
 optional compare?: (x, y) => number;
 ```
 
-Defined in: [packages/db/src/types.ts:962](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L962)
+Defined in: [packages/db/src/types.ts:988](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L988)
 
 Optional function to compare two items.
 This is used to order the items in the collection.
@@ -121,7 +121,7 @@ REQUIRED - must create database before collections
 optional defaultIndexType?: IndexConstructor<TKey>;
 ```
 
-Defined in: [packages/db/src/types.ts:951](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L951)
+Defined in: [packages/db/src/types.ts:977](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L977)
 
 Default index type to use when creating indexes without an explicit type.
 Required for auto-indexing. Import from '@tanstack/db'.
@@ -149,7 +149,7 @@ const collection = createCollection({
 optional defaultStringCollation?: StringCollationConfig;
 ```
 
-Defined in: [packages/db/src/types.ts:1137](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1137)
+Defined in: [packages/db/src/types.ts:1163](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1163)
 
 Specifies how to compare data in the collection.
 This should be configured to match data ordering on the backend.
@@ -168,7 +168,7 @@ E.g., when using the Electric DB collection these options
 optional gcTime?: number;
 ```
 
-Defined in: [packages/db/src/types.ts:916](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L916)
+Defined in: [packages/db/src/types.ts:942](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L942)
 
 Time in milliseconds after which the collection will be garbage collected
 when it has no active subscribers. Defaults to 5 minutes (300000ms).
@@ -198,7 +198,7 @@ disables automatic garbage collection.
 getKey: (item) => TKey;
 ```
 
-Defined in: [packages/db/src/types.ts:898](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L898)
+Defined in: [packages/db/src/types.ts:924](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L924)
 
 Function to extract the ID from an object
 This is required for update/delete operations which now only accept IDs
@@ -236,7 +236,7 @@ getKey: (item) => item.uuid
 optional id?: string;
 ```
 
-Defined in: [packages/db/src/types.ts:887](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L887)
+Defined in: [packages/db/src/types.ts:913](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L913)
 
 #### Inherited from
 
@@ -263,7 +263,7 @@ Must exist in the underlying database
 optional onDelete?: DeleteMutationFn<T, TKey, UtilsRecord>;
 ```
 
-Defined in: [packages/db/src/types.ts:1129](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1129)
+Defined in: [packages/db/src/types.ts:1155](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1155)
 
 Optional asynchronous handler function called before a delete operation
 
@@ -335,7 +335,7 @@ onDelete: async ({ transaction, collection }) => {
 optional onInsert?: InsertMutationFn<T, TKey, UtilsRecord>;
 ```
 
-Defined in: [packages/db/src/types.ts:1021](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1021)
+Defined in: [packages/db/src/types.ts:1047](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1047)
 
 Optional asynchronous handler function called before an insert operation
 
@@ -404,7 +404,7 @@ onInsert: async ({ transaction, collection }) => {
 optional onUpdate?: UpdateMutationFn<T, TKey, UtilsRecord>;
 ```
 
-Defined in: [packages/db/src/types.ts:1076](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1076)
+Defined in: [packages/db/src/types.ts:1102](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1102)
 
 Optional asynchronous handler function called before an update operation
 
@@ -477,7 +477,7 @@ onUpdate: async ({ transaction, collection }) => {
 optional schema?: TSchema;
 ```
 
-Defined in: [packages/db/src/types.ts:888](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L888)
+Defined in: [packages/db/src/types.ts:914](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L914)
 
 #### Inherited from
 
@@ -491,7 +491,7 @@ Defined in: [packages/db/src/types.ts:888](https://github.com/TanStack/db/blob/m
 optional startSync?: boolean;
 ```
 
-Defined in: [packages/db/src/types.ts:927](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L927)
+Defined in: [packages/db/src/types.ts:953](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L953)
 
 Whether to eagerly start syncing on collection creation.
 When true, syncing begins immediately. When false, syncing starts when the first subscriber attaches.
@@ -518,7 +518,7 @@ false
 optional syncMode?: SyncMode;
 ```
 
-Defined in: [packages/db/src/types.ts:971](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L971)
+Defined in: [packages/db/src/types.ts:997](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L997)
 
 The mode of sync to use for the collection.
 
@@ -544,7 +544,7 @@ The exact implementation of the sync mode is up to the sync implementation.
 optional utils?: UtilsRecord;
 ```
 
-Defined in: [packages/db/src/types.ts:1139](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1139)
+Defined in: [packages/db/src/types.ts:1165](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1165)
 
 #### Inherited from
 

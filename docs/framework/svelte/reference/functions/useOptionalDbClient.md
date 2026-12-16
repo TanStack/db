@@ -9,7 +9,7 @@ title: useOptionalDbClient
 function useOptionalDbClient(): DbClient | undefined;
 ```
 
-Defined in: [packages/svelte-db/src/db-context.ts:27](https://github.com/TanStack/db/blob/main/packages/svelte-db/src/db-context.ts#L27)
+Defined in: [db-context.ts:35](https://github.com/TanStack/db/blob/main/packages/svelte-db/src/db-context.ts#L35)
 
 ## Returns
 

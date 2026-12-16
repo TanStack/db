@@ -25,7 +25,7 @@ type SyncOperation<TRow, TKey, TInsertInput> =
 };
 ```
 
-Defined in: [packages/query-db-collection/src/manual-sync.ts:30](https://github.com/TanStack/db/blob/main/packages/query-db-collection/src/manual-sync.ts#L30)
+Defined in: [packages/query-db-collection/src/manual-sync.ts:31](https://github.com/TanStack/db/blob/main/packages/query-db-collection/src/manual-sync.ts#L31)
 
 ## Type Parameters
 

@@ -11,7 +11,7 @@ title: lt
 function lt<L, R>(left, right): WithAggregate<BasicExpression<boolean>, [L, R]>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:237](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L237)
+Defined in: [packages/db/src/query/builder/functions.ts:241](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L241)
 
 ### Type Parameters
 
@@ -43,7 +43,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:237](https://github.com/
 function lt<T>(left, right): BasicExpression<boolean>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:241](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L241)
+Defined in: [packages/db/src/query/builder/functions.ts:245](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L245)
 
 ### Type Parameters
 
@@ -71,7 +71,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:241](https://github.com/
 function lt<T>(left, right): BasicExpression<boolean>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:245](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L245)
+Defined in: [packages/db/src/query/builder/functions.ts:249](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L249)
 
 ### Type Parameters
 
@@ -99,7 +99,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:245](https://github.com/
 function lt<T>(left, right): BasicExpression<boolean>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:249](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L249)
+Defined in: [packages/db/src/query/builder/functions.ts:253](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L253)
 
 ### Type Parameters
 

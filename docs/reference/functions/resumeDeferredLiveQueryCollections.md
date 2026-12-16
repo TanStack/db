@@ -9,7 +9,7 @@ title: resumeDeferredLiveQueryCollections
 function resumeDeferredLiveQueryCollections(collections, reportSourceErrors?): void;
 ```
 
-Defined in: [packages/db/src/live-query-options.ts:118](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L118)
+Defined in: [packages/db/src/live-query-options.ts:119](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L119)
 
 Release every deferred source, then report the first startup failure.
 

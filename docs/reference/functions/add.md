@@ -9,7 +9,7 @@ title: add
 function add<T1, T2>(left, right): WithAggregate<BinaryNumericReturnType, [T1, T2]>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:528](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L528)
+Defined in: [packages/db/src/query/builder/functions.ts:532](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L532)
 
 ## Type Parameters
 

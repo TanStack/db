@@ -9,7 +9,7 @@ title: MergeContextWithJoinType
 type MergeContextWithJoinType<TContext, TNewSchema, TJoinType> = Omit<TContext, "schema" | "refsSchema" | "hasJoins" | "joinTypes"> & object;
 ```
 
-Defined in: [packages/db/src/query/builder/types.ts:1022](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L1022)
+Defined in: [packages/db/src/query/builder/types.ts:1023](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L1023)
 
 MergeContextWithJoinType - Creates a new context after a join operation
 

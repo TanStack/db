@@ -11,7 +11,7 @@ title: lte
 function lte<L, R>(left, right): WithAggregate<BasicExpression<boolean>, [L, R]>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:254](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L254)
+Defined in: [packages/db/src/query/builder/functions.ts:258](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L258)
 
 ### Type Parameters
 
@@ -43,7 +43,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:254](https://github.com/
 function lte<T>(left, right): BasicExpression<boolean>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:258](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L258)
+Defined in: [packages/db/src/query/builder/functions.ts:262](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L262)
 
 ### Type Parameters
 
@@ -71,7 +71,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:258](https://github.com/
 function lte<T>(left, right): BasicExpression<boolean>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:262](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L262)
+Defined in: [packages/db/src/query/builder/functions.ts:266](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L266)
 
 ### Type Parameters
 
@@ -99,7 +99,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:262](https://github.com/
 function lte<T>(left, right): BasicExpression<boolean>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:266](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L266)
+Defined in: [packages/db/src/query/builder/functions.ts:270](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L270)
 
 ### Type Parameters
 

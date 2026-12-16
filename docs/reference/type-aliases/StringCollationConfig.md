@@ -21,7 +21,7 @@ type StringCollationConfig =
 };
 ```
 
-Defined in: [packages/db/src/types.ts:34](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L34)
+Defined in: [packages/db/src/types.ts:35](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L35)
 
 StringCollationConfig - Options for string sorting behavior
 
@@ -32,3 +32,4 @@ This discriminated union allows for three types of string sorting:
 
 Custom comparators must remain deterministic and immutable for their lifetime.
 Runtime query and index identity uses the exact function reference.
+See the [sorting law](https://tanstack.com/db/latest/docs/guides/sorting).

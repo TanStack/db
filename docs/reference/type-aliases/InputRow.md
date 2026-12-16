@@ -9,6 +9,6 @@ title: InputRow
 type InputRow = [unknown, Record<string, unknown>];
 ```
 
-Defined in: [packages/db/src/types.ts:1182](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1182)
+Defined in: [packages/db/src/types.ts:1208](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1208)
 
 An input row from a collection

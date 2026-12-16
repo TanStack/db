@@ -9,7 +9,7 @@ title: ChangeListener
 type ChangeListener<T, TKey> = (changes) => void;
 ```
 
-Defined in: [packages/db/src/types.ts:1378](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1378)
+Defined in: [packages/db/src/types.ts:1404](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1404)
 
 Function type for listening to collection changes
 Changes to the same key retain their causal order within a callback.

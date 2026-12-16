@@ -9,7 +9,7 @@ title: rejectLiveQueryInput
 function rejectLiveQueryInput(collections, rejection): never;
 ```
 
-Defined in: [packages/db/src/live-query-options.ts:68](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L68)
+Defined in: [packages/db/src/live-query-options.ts:69](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L69)
 
 Release the sync starts a rejected query input deferred, then rethrow its
 rejection. A framework hook calls this around its own render work, so a

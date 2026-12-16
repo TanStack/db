@@ -9,7 +9,7 @@ title: WithResult
 type WithResult<TContext, TResult, TSelection> = Prettify<Omit<TContext, "result" | "hasResult" | "hasAggregate"> & Pick<TContext, "baseSchema" | "schema" | "fromSourceName"> & object>;
 ```
 
-Defined in: [packages/db/src/query/builder/types.ts:1470](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L1470)
+Defined in: [packages/db/src/query/builder/types.ts:1471](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L1471)
 
 ## Type Parameters
 

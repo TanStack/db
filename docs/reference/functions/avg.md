@@ -11,7 +11,7 @@ title: avg
 function avg<T>(arg): Aggregate<number>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:574](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L574)
+Defined in: [packages/db/src/query/builder/functions.ts:578](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L578)
 
 ### Type Parameters
 
@@ -35,7 +35,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:574](https://github.com/
 function avg<T>(arg): Aggregate<number>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:575](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L575)
+Defined in: [packages/db/src/query/builder/functions.ts:579](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L579)
 
 ### Type Parameters
 
@@ -59,7 +59,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:575](https://github.com/
 function avg<T>(arg): Aggregate<number>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:578](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L578)
+Defined in: [packages/db/src/query/builder/functions.ts:582](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L582)
 
 ### Type Parameters
 

@@ -9,4 +9,4 @@ title: TransactionState
 type TransactionState = "pending" | "persisting" | "completed" | "failed";
 ```
 
-Defined in: [packages/db/src/types.ts:70](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L70)
+Defined in: [packages/db/src/types.ts:71](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L71)
