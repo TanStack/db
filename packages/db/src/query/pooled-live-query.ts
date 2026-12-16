@@ -621,10 +621,6 @@ class PooledLiveQuery {
     registerPooledSource(this, source)
   }
 
-  private get held(): boolean {
-    return this.hold !== undefined
-  }
-
   // A source failure holds the rows the view shows; a partition that ended
   // is the cleanup's, not a failure.
   private readonly holdAtFailure: StatusListener = ({ status }) => {
@@ -636,7 +632,7 @@ class PooledLiveQuery {
   get status(): CollectionStatus {
     if (this.released) return `cleaned-up`
     const status = this.partition.terminated ?? this.source.status
-    return this.held && !isFailedStatus(status) && !this.partition.terminated
+    return this.hold && !isFailedStatus(status) && !this.partition.terminated
       ? `error`
       : status
   }
@@ -683,16 +679,19 @@ class PooledLiveQuery {
     return this.partition.peek(this.groupKey)
   }
 
-  // A cleaned-up view's revisions never match a group's, which start at 0,
-  // so a reader that cached its rows reads them again.
-  // A held view's revisions never match a group's either, so a reader that
-  // cached its empty rows reads them again once a reload ends `held`.
+  // A cleaned-up or held view's revisions never match a group's, which
+  // start at 0, so a reader that cached its rows reads them again once a
+  // reload ends the hold.
+  private revision(groupRevision: number): number {
+    return this.released ? -1 : this.hold ? -2 : groupRevision
+  }
+
   get _stateRevision(): number {
-    return this.released ? -1 : this.held ? -2 : this.group.revision
+    return this.revision(this.group.revision)
   }
 
   get _layoutRevision(): number {
-    return this.released ? -1 : this.held ? -2 : this.group.layoutRevision
+    return this.revision(this.group.layoutRevision)
   }
 
   entries(): Iterable<[string | number, Row]> {
@@ -712,7 +711,7 @@ class PooledLiveQuery {
     const deliver = this.passes ? this.filterChanges(callback) : callback
     // A held view delivers none of its group's changes.
     const listener: Listener = (changes) => {
-      if (!this.held) deliver(changes)
+      if (!this.hold) deliver(changes)
     }
     const group = this.partition.group(this.groupKey)
     this.partition.addListener(group, listener)
