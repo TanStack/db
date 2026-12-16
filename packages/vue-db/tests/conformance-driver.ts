@@ -184,6 +184,7 @@ function mountControllable<P>(
     statePublications: published.stateValues,
     statusPublications: published.statusValues,
     async setParam(next: P, observe?: () => void, observeNow?: () => void) {
+      const unchanged = Object.is(next, param.value)
       param.value = next
       // Refs and computed values read synchronously, before Vue flushes.
       observeNow?.()
@@ -191,11 +192,15 @@ function mountControllable<P>(
       // reactive work, but no later task has run.
       await nextTick()
       observe?.()
-      published.record(
-        result.data.value,
-        result.state.value,
-        result.status.value,
-      )
+      // Only the pre-flush watcher records a change's publications. An
+      // unchanged input publishes nothing new: the binding keeps showing
+      // its last value, which the log repeats for that step.
+      if (unchanged)
+        published.record(
+          result.data.value,
+          result.state.value,
+          result.status.value,
+        )
       await settle()
     },
   }
@@ -205,6 +210,7 @@ export const vueDriver: LiveQueryDriver = {
   name: `vue`,
   parameterObservationCut: `nextTick before a later task`,
   synchronousReads: true,
+  rejectedInputReads: `last snapshot`,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
   disabledRepresentation: `absent`,

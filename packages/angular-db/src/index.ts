@@ -198,13 +198,20 @@ export function injectLiveQuery(opts: any) {
 
     throw new Error(`Invalid options provided to injectLiveQuery`)
   }
-  const resolved = computed<{
+  // Once the injector is destroyed, the binding keeps the input it resolved
+  // last: a retained signal read after a later input change shows the last
+  // snapshot and builds no Collection or observer.
+  let destroyed = false
+  type Resolved = {
     collection: ReturnType<typeof resolveLiveQueryValue>
     move: (() => void) | undefined
-  }>(() => {
+  }
+  let last: Resolved | undefined
+  const resolved = computed<Resolved>(() => {
+    if (destroyed && last) return last
     pendingWindow = undefined
     const collection = resolveInput()
-    return { collection, move: pendingWindow }
+    return (last = { collection, move: pendingWindow })
   })
   const collection = computed(() => resolved().collection)
 
@@ -226,7 +233,10 @@ export function injectLiveQuery(opts: any) {
     untracked(() => current.subscribe(publish))
     return current
   })
-  inject(DestroyRef).onDestroy(() => attached?.dispose())
+  inject(DestroyRef).onDestroy(() => {
+    destroyed = true
+    attached?.dispose()
+  })
   const snapshot = computed(() => {
     publications()
     return observer().getSnapshot()

@@ -396,11 +396,28 @@ framework adapter, a disabled query now has `data`, `state` and `collection`
 Angular adapters returned `[]`, an empty `Map` and `null`, and had no
 `isEnabled` field.
 
+In React and Preact:
+
 ```ts nocheck
 const { data, isEnabled } = useLiveQuery((q) =>
   userId ? q.from({ todos }) : null,
 )
 const count = data?.length ?? 0 // data is undefined while userId is empty
+```
+
+In Vue, `data` is a computed ref, and in Solid the result is an accessor:
+
+```ts nocheck
+// Vue
+const { data } = useLiveQuery(
+  (q) => (userId.value ? q.from({ todos }) : null),
+  [userId],
+)
+const count = computed(() => data.value?.length ?? 0)
+
+// Solid
+const todosQuery = useLiveQuery((q) => (userId() ? q.from({ todos }) : null))
+const count = () => todosQuery()?.length ?? 0
 ```
 
 Check `isEnabled`, or read `data` with optional chaining, wherever a query can

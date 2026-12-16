@@ -604,7 +604,7 @@ A sync adapter reports failures with three calls:
 | Call | Meaning | Effect |
 | --- | --- | --- |
 | `reportError(error)` | Something went wrong; I am still trying. | Sets `failureReason` and adds the failure to its `errors`. An `error` value that is already listed changes nothing. Only after the first ready. |
-| `fail(error)` | I stopped. | Before the first ready: `status: 'error'`. After: the node's `error`; the rows stay. |
+| `fail(error)` | I stopped. | Before the first ready: `status: 'error'`. After: the node's `error`; the rows stay. A write the sync adapter still makes applies, before the first ready too. |
 | `reportHealthy()` | Sync works again. | Clears `failureReason`. Only after the first ready. |
 | `reportHealthy(error)` | This part works again. | Removes the failure whose cause is `error` from `errors`. `failureReason` clears when no failure is left. Only after the first ready. |
 

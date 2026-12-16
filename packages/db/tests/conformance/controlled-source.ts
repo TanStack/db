@@ -17,6 +17,9 @@ import type {
  *   first load, after it the node's `error`.
  * - `crash(error)` calls `reload()`, whose new run throws: a throwing sync
  *   function crashes the Collection from any active status.
+ * - Any later run that does not throw succeeds: a `reload()` of the source,
+ *   or of a live query over it, starts a run that writes the rows the source
+ *   holds as one snapshot and marks it ready.
  * - `settle()` resolves every pending on-demand subset request.
  * - `reportError`, `reportHealthy` are the run's reports.
  */
@@ -39,6 +42,13 @@ export function makeControlledSource<T extends { id: string }>(
   const startupError = new Error(`conformance: failed at startup`)
   let throwOnStart: unknown = start === `crashes` ? startupError : undefined
   const pendingLoads: Array<() => void> = []
+  // The rows the source holds, as its runs and writes left them.
+  const held = new Map<string, T>(
+    start === `fails` || start === `crashes`
+      ? []
+      : rows.map((row) => [row.id, row]),
+  )
+  let runs = 0
   const collection = createCollection({
     id,
     getKey: (row: T) => row.id,
@@ -48,6 +58,7 @@ export function makeControlledSource<T extends { id: string }>(
       sync: (params: any) => {
         if (throwOnStart !== undefined) throw throwOnStart
         controls = params
+        runs++
         // An on-demand sync function always returns its loader.
         const loader =
           syncMode === `on-demand`
@@ -56,6 +67,13 @@ export function makeControlledSource<T extends { id: string }>(
                   new Promise<void>((resolve) => pendingLoads.push(resolve)),
               }
             : undefined
+        if (runs > 1) {
+          params.begin({ snapshot: true })
+          held.forEach((value) => params.write({ type: `insert`, value }))
+          params.commit()
+          params.markReady()
+          return loader
+        }
         if (start === `fails`) {
           params.fail(startupError)
           return loader
@@ -75,6 +93,8 @@ export function makeControlledSource<T extends { id: string }>(
     startup = { returned: false, error }
   }
   const writeRow = (type: string, row: T) => {
+    if (type === `delete`) held.delete(row.id)
+    else held.set(row.id, row)
     controls!.begin()
     controls!.write({ type, value: row })
     controls!.commit()

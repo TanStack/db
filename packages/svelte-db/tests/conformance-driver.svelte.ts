@@ -183,6 +183,7 @@ export const mountControllableWith = (withClient: boolean | DbClient = false) =>
       statePublications: published.stateValues,
       statusPublications: published.statusValues,
       async setParam(next: P, observe?: () => void, observeNow?: () => void) {
+        const unchanged = Object.is(next, param)
         param = next
         // Getters read synchronously, before Svelte flushes.
         observeNow?.()
@@ -190,7 +191,10 @@ export const mountControllableWith = (withClient: boolean | DbClient = false) =>
         // reactive work, but no later task has run.
         flushSync()
         observe?.()
-        published.record(query.data, query.state, query.status)
+        // Only the pre-effect records a change's publications. An
+        // unchanged input publishes nothing new: the binding keeps showing
+        // its last value, which the log repeats for that step.
+        if (unchanged) published.record(query.data, query.state, query.status)
         await settle()
       },
     }

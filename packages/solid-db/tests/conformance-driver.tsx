@@ -22,7 +22,7 @@ import {
   gt,
   sum,
 } from '@tanstack/db'
-import { createRenderEffect, createRoot, createSignal } from 'solid-js'
+import { batch, createRenderEffect, createRoot, createSignal } from 'solid-js'
 import { createStore } from 'solid-js/store'
 import { useLiveQuery } from '../src/useLiveQuery'
 import { createPublicationLog } from '../../db/tests/conformance/publication-log'
@@ -198,16 +198,19 @@ function mountControllable<P>(
     statePublications: published.stateValues,
     statusPublications: published.statusValues,
     async setParam(next: P, observe?: () => void, observeNow?: () => void) {
+      const unchanged = Object.is(next, param())
       setParam(() => next)
       observeNow?.()
       observe?.()
-      // The first paint after the change: the framework ran its reactive
-      // work synchronously, but no later task has run.
-      published.record(
-        paintedData(getResult()),
-        getResult().state,
-        getResult().status,
-      )
+      // Only the render effect records a change's publications. An
+      // unchanged input publishes nothing new: the binding keeps showing
+      // its last value, which the log repeats for that step.
+      if (unchanged)
+        published.record(
+          paintedData(getResult()),
+          getResult().state,
+          getResult().status,
+        )
       await settle()
     },
   }
@@ -226,6 +229,8 @@ export const solidDriver: LiveQueryDriver = {
   name: `solid`,
   parameterObservationCut: `synchronous reactive propagation`,
   synchronousReads: true,
+  batch,
+  rejectedInputReads: `last snapshot`,
   // A root runs its effects before `createRoot` returns, so a read after
   // mount would follow them; a component body reads before them.
   mountWithSetupRead(run, atSetup) {

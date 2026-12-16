@@ -228,6 +228,7 @@ function mountControllable<P>(
     statePublications: published.stateValues,
     statusPublications: published.statusValues,
     async setParam(next: P, observe?: () => void, observeNow?: () => void) {
+      const unchanged = Object.is(next, param())
       param.set(next)
       // Public Signal reads can compile the new input before effects run.
       // Do not tick or await before the shared oracle makes these reads.
@@ -236,7 +237,11 @@ function mountControllable<P>(
       // The first paint after the change: the framework has flushed its
       // reactive work, but no later task has run.
       TestBed.tick()
-      published.record(result.data(), result.state(), result.status())
+      // Only the effect records a change's publications. An
+      // unchanged input publishes nothing new: the binding keeps showing
+      // its last value, which the log repeats for that step.
+      if (unchanged)
+        published.record(result.data(), result.state(), result.status())
       await settle()
     },
   }

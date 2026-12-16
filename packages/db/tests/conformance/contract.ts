@@ -456,6 +456,19 @@ export interface LiveQueryDriver {
    * a component body reads it. A driver whose read after mount already
    * precedes those effects leaves this out.
    */
+  /**
+   * Run `update` inside one synchronous framework update, so the framework
+   * reacts once to everything it changes (Solid's `batch`). A driver whose
+   * framework has no such scope leaves this out.
+   */
+  batch?: (update: () => void) => void
+  /**
+   * The adapter's rule for a read after a reactive input's query callback
+   * throws: `last snapshot` when the status and flags keep showing the last
+   * result the binding showed (Vue, Solid). Left out when reads throw the
+   * rejection, as a render-based hook does.
+   */
+  rejectedInputReads?: `last snapshot`
   mountWithSetupRead?: <H extends LiveQueryHandle>(
     mount: () => H,
     atSetup: (handle: LiveQueryHandle) => void,

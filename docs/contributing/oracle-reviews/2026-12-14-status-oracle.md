@@ -94,6 +94,28 @@ Mathews (GitHub KyleAMathews):
     readiness still apply. The removed `sync-errors-after-readiness` scenario
     is the prior authority. error-handling.md says that the adapter sends no
     more updates, but that a write it still makes applies.
+13. (2026-12-15) `reload()` recovery is in the status oracle's grammar. A
+    pooled live query created over a failed source holds no rows only until
+    its source loads again; results are the same with or without pooling,
+    and a live query created after its source failed still holds none while
+    the source stays failed.
+14. (2026-12-15) After a toggle, the rows law requires at least one real
+    framework publication, and the last published turn equals the settled
+    read. Drivers record only the framework's own publications, as
+    `publication-laws-oracle.ts` requires.
+15. (2026-12-15) In Vue, reads after a rejected input show the last good
+    snapshot, kept in a variable rather than computed's previous-value
+    argument. Each adapter keeps its own rule for its rows and Collection;
+    the oracle judges the status and flags of the adapters whose rule is the
+    last snapshot.
+16. (2026-12-15) A read after unmount returns the last snapshot and never
+    builds or subscribes an observer.
+17. (2026-12-15) Decision 12 extends to writes before readiness: a sync
+    run's writes after its own `fail()` apply before readiness too.
+18. (2026-12-15) Pooled and unpooled behave the same, by the guide's rule: a
+    live query at `error` keeps the rows it held and takes no later writes
+    (error-handling.md: it "no longer updates"). Decision 17's writes apply
+    to the source, not to a live query at `error`.
 
 The design grammar card ran before the oracle was written (trigger: the work
 replaces an existing model). Its reduced model replaces the scenarios'
@@ -297,6 +319,91 @@ new observer when read after the injector is destroyed and the input
 changed; Solid's `data` throws when its Collection becomes ready and crashes
 inside one Solid `batch`; and whether the final published turn after a
 toggle must equal the settled read.
+
+## Decisions 13 to 17
+
+Each change below ran RED on the production before it, one adapter at a
+time, with `-t "status|pooling|binding-retention"`, then GREEN after it.
+
+- Reload (decision 13). The status grammar gains `reload`: a reload of the
+  binding's own Collection after its eager source's run stopped. The
+  controlled source's runs after its first write the rows it holds as one
+  snapshot and mark it ready. RED: every adapter failed `rows` at the
+  settled read after the reload of a pooled live query created after a
+  failed first load (ready, no rows). A new core oracle,
+  `packages/db/tests/query/pooled-live-query-failure-oracle.property.test.ts`,
+  judges the view against the live-query Collection created and reloaded
+  with it; RED 9 of 17 on unchanged core. Fix: a pooled view created over a
+  failed source is held (status `error`, no rows) until its own Collection's
+  `reload()` loads the source again, which delivers its rows and status.
+  GREEN: core 17 of 17; the existing pooled live query oracle 20 of 20 and
+  the pooled GC oracle 58 of 58. Mutants: a view never held, and a reload
+  that keeps the hold (9 failures each). Core's surviving `>` to `>=` mutant
+  on `shape.residual.length > 0` also survived before this branch (as M547
+  on `c1458a133`); it changes only work (an always-true filter copies the
+  group's rows), which no oracle observes.
+  The random campaign then found the reload delivering its rows before its
+  status, which left the observer's health tree at the old `error`; the
+  pooled late-reload history now writes after the reload (Solid failed it
+  twice on that order), and the reload announces its status first. The
+  health law does not compare the root node's status, which is how the
+  stale tree passed the read right after the reload.
+- Published turns (decision 14). After a toggle the rows law requires at
+  least one publication and a last published turn equal to the settled
+  state; the Angular, Solid, Vue and Svelte drivers no longer append a turn
+  read from the getters after an input change. No adapter failed it; two
+  calibrations reject an empty log and a stale last turn. Dropping the
+  appended turn for an unchanged input too failed the suite's existing
+  `source-id-reuse` scenario on Vue and Angular (a step that repeats the
+  input owes a publication, and a signal binding publishes nothing for it),
+  and the unit-test ratchet forbids changing that scenario, so the drivers
+  still repeat the last value for an unchanged input only. Every toggle the
+  status oracle judges changes its input. By the maintainer's ruling
+  (2026-12-15), decision 14 is a law for steps that change the input, and
+  the repeated record for an unchanged input is an implementation detail of
+  the drivers.
+- Rejected input (decision 15). The grammar gains `reject`, last in its
+  history, optionally before any read. React, Preact, Angular and Svelte
+  throw the rejection from their reads; Vue and Solid declare that their
+  status and flags keep the last snapshot, and only they are judged. RED on
+  Solid: a status read after a rejection before any read threw. Vue's
+  `TypeError` needs a first read after the rejection, which the Vue driver's
+  publication watcher never leaves (it reads at mount); a direct probe
+  reproduced it on Vue 3.5. Fix: Vue keeps the last snapshot in a variable,
+  and Solid falls back to its last snapshot when its observer memo throws.
+- Reads after unmount (decision 16). The binding retention oracle changes
+  each controllable binding's input once after unmount, for drivers whose
+  fields read synchronously, and requires the same result and the same
+  exposed Collection. RED: Vue 15 and Angular 15 failures (the result showed
+  the new input's rows). Fix: Angular's resolved input and Vue's binding
+  stay as they were at destroy or unmount, so nothing is rebuilt. Mutants:
+  Angular's guard removed (15), Vue's guard removed (15, through the exposed
+  Collection).
+- Writes after a failed first load (decisions 17 and 18). The grammar
+  generates a write after `fail()` before readiness for every input: the
+  source takes it, and a live query at `error`, pooled or not, keeps the
+  rows it held. RED, React's status laws: the pooled histories failed
+  `rows` at the read after the write (3; the unpooled ones passed); the core
+  failure oracle, extended with views created while the source loads and a
+  later `fail` step, failed 5 of 21, every difference on the pooled view
+  (the live-query Collection matched the model). Fix: a pooled view holds
+  the rows it showed when its source failed, takes no later change, and on
+  its own reload delivers the changes from the held rows to its group's.
+  GREEN: core 21 of 21. Mutant: a failure that holds nothing (5 of 21
+  fail).
+- Solid ready and crashed in one `batch` (R2-05): the contract's `batch`
+  seam and a `ready-crash` step. RED on Solid: `data` threw. Fix: Solid
+  records readiness when the observer publishes it. Mutant: readiness only
+  in the memo (rows, 2).
+- A source step during an input change (R2-07): `toggle-then` runs the next
+  synchronous step after the input changes and before its flush. RED on Vue:
+  the read before the flush kept `loading` and the old rows. Fix: Vue's
+  fields and rows are read through a ref that evaluates on every read.
+  Mutant: the cached reads (lifecycle 2, rows 2).
+
+GREEN, status, pooling and binding retention laws, after decision 18: React
+811, Preact 811, Vue 817, Angular 814, Svelte 814, Solid 819; the suites of the four adapters
+whose drivers changed (Vue 90, Angular 45, Solid 54, Svelte 87) pass too.
 
 ## Open
 

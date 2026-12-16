@@ -12,6 +12,7 @@
  * bind(supplied)                       // → `supplied` itself, under its own gcTime
  * unmount(), a changed plan, a disabled input // → the released Collection has no subscriber
  * writes after unmount                 // → the released result does not change
+ * an input change after unmount        // → the released result does not change
  * ```
  *
  * Which binding owns the projection? A callback, or a config or reactive input
@@ -45,8 +46,9 @@
  *   Collection.
  * - No publication after unmount: a settled binding's last result holds the
  *   rows its input selects, and source inserts, updates and deletes after
- *   unmount do not change its rows (their values too), keyed state entries,
- *   or status.
+ *   unmount, or a change to its input then, do not change its rows (their
+ *   values too), keyed state entries, or status, nor the Collection it
+ *   exposes.
  *
  * The authority is the lifecycle law in suite.ts and PR #2172 (decision by
  * Kyle Mathews, GitHub KyleAMathews, 2026-10-15): "an adapter-created
@@ -758,6 +760,7 @@ function retentionDriver(driver: LiveQueryDriver) {
 
         const finals = handles.map((handle) => handle.collection())
         const before = handles.map(resultOf)
+        const exposed = handles.map((handle) => handle.collection())
         finals.forEach((collection, binding) =>
           watchSurvival(binding, collection),
         )
@@ -785,6 +788,18 @@ function retentionDriver(driver: LiveQueryDriver) {
               : null,
           ),
         )
+        // A binding whose fields read synchronously can still see its input
+        // change after it unmounts; a read after that returns its last result
+        // and builds nothing (decision 16). The later writes match every
+        // threshold, so a binding that compiled the new input would show them.
+        if (driver.synchronousReads)
+          for (const [binding, input] of history.bindings.entries()) {
+            if (input.form !== `controllable`) continue
+            const next = input.params.at(-1) === 0 ? 1 : 0
+            await (
+              handles[binding] as ControllableHandle<number | null>
+            ).setParam(next)
+          }
         source.insert({ id: `late`, age: LATE_AGE })
         const [first, ...rest] = sourceRows(history)
         if (first) source.update({ ...first, age: LATE_AGE })
@@ -795,6 +810,8 @@ function retentionDriver(driver: LiveQueryDriver) {
           handles.map((handle, binding) => ({
             before: before[binding],
             after: resultOf(handle),
+            // A binding that built a Collection for its later input exposes it.
+            sameCollection: handle.collection() === exposed[binding],
           })),
         )
         observe(
@@ -1131,7 +1148,7 @@ function checkRetirement(
   // the sample was armed; without one the survival sample proves nothing.
   if (expected.settled) {
     const unread = survival.find(
-      ({ label, subscribed }) => owed.has(label) && !subscribed,
+      ({ label, subscribed: had }) => owed.has(label) && !had,
     )
     if (unread)
       return violation(
@@ -1186,9 +1203,16 @@ function checkNoPublicationAfterUnmount(
   const thrown = productionError(trace, law)
   if (thrown) return thrown
   const seen = observed(trace, `after unmount writes`) as
-    Array<{ before: ResultSeen; after: ResultSeen }> | undefined
+    | Array<{ before: ResultSeen; after: ResultSeen; sameCollection: boolean }>
+    | undefined
   if (!seen) return missing(`after unmount writes`, law)
-  for (const [binding, { before, after }] of seen.entries()) {
+  for (const [binding, { before, after, sameCollection }] of seen.entries()) {
+    if (!sameCollection)
+      return violation(
+        `after unmount writes`,
+        `binding ${binding} exposes another Collection after unmount`,
+        law,
+      )
     // Settled rows are owed by the model; an unsettled binding may show none.
     if (expected.settled) {
       const wrongRows = differs(
@@ -1705,6 +1729,18 @@ const calibrationsFor: Record<
   'no publication after unmount': [
     thrownCalibration(`no publication after unmount`),
     {
+      name: `an unmounted binding exposes another Collection`,
+      law: `no publication after unmount`,
+      history: at(ADAPTER_FORMS),
+      corrupt: corruptAt(
+        `after unmount writes`,
+        (seen: Array<{ sameCollection: boolean }>) =>
+          seen.map((entry, index) =>
+            index === 0 ? { ...entry, sameCollection: false } : entry,
+          ),
+      ),
+    },
+    {
       name: `an unmounted binding publishes the late insert`,
       law: `no publication after unmount`,
       history: at(ADAPTER_FORMS),
@@ -1856,8 +1892,8 @@ const laws: Record<
     check: checkRetirement,
   },
   'no publication after unmount': {
-    statement: `A settled binding's last result before unmount holds the source rows its input selects, and source inserts, updates and deletes after it unmounts do not change that result: its rows and their values, its keyed state entries, and its status.`,
-    authority: ``,
+    statement: `A settled binding's last result before unmount holds the source rows its input selects, and source inserts, updates and deletes after it unmounts, or a change to a controllable binding's input after it unmounts, do not change that result: its rows and their values, its keyed state entries, its status, and the Collection it exposes.`,
+    authority: `; decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a read after unmount returns the last snapshot and never builds or subscribes an observer`,
     check: checkNoPublicationAfterUnmount,
   },
 }
@@ -1874,7 +1910,7 @@ export function registerBindingRetentionOracle(
       law: {
         statement: laws[law].statement,
         authority: `packages/db/tests/conformance/suite.ts lifecycle law; decision by Kyle Mathews (GitHub KyleAMathews), 2026-10-15, PR #2172 (closes #2164); CollectionConfig.gcTime documentation (packages/db/src/types.ts); docs/guides/live-queries.md gcTime option (5 s default)${laws[law].authority}`,
-        limits: `One source Collection of up to three rows; caller gcTime a whole 1 to 150 ms or 0, -1, Infinity, NaN, and a supplied Collection may use createLiveQueryCollection's 5 s default; controllable bindings filter by a parameter without a window, pooled or not, and are the only form re-rendered with an unchanged input (query identity owns the rest). A disabling policy, or a delay of 300 ms or more, is observed for 300 ms only. Retirement is judged 500 ms after the delay ends, the removed scenarios' bound for core's idle cleanup. No history preloads a Collection or holds a transaction on it: the Collection GC retention oracle owns those holds. Every exposed Collection has started its sync. React and Preact cannot re-render an unmounted hook, so their no-publication result is frozen and release carries the subscription evidence; each result is read once after the writes, so a publish retracted within the write turn is not seen. Before its first flush a binding may or may not expose its Collection, and it owes survival only for a Collection that had a subscriber before release. Query identity, windows, pool sharing, DbClient and Suspense stay with their existing owners.`,
+        limits: `One source Collection of up to three rows; caller gcTime a whole 1 to 150 ms or 0, -1, Infinity, NaN, and a supplied Collection may use createLiveQueryCollection's 5 s default; controllable bindings filter by a parameter without a window, pooled or not, and are the only form re-rendered with an unchanged input (query identity owns the rest). A disabling policy, or a delay of 300 ms or more, is observed for 300 ms only. Retirement is judged 500 ms after the delay ends, the removed scenarios' bound for core's idle cleanup. No history preloads a Collection or holds a transaction on it: the Collection GC retention oracle owns those holds. Every exposed Collection has started its sync. React and Preact cannot re-render an unmounted hook, so their no-publication result is frozen and release carries the subscription evidence; every other driver changes each controllable binding's input once after unmount, before the writes, and a Collection it might build then is seen only through the result; each result is read once after the writes, so a publish retracted within the write turn is not seen. Before its first flush a binding may or may not expose its Collection, and it owes survival only for a Collection that had a subscriber before release. Query identity, windows, pool sharing, DbClient and Suspense stay with their existing owners.`,
       },
       histories: retentionHistories,
       resolve: (history: RetentionHistory): RetentionPlan => ({ history, law }),

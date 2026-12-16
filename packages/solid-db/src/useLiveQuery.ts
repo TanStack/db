@@ -303,7 +303,8 @@ export function useLiveQuery(
   // subscribes. Every read asks the observer, so a read before that
   // subscription, or right after the input changes, shows the true status;
   // `published` makes the read reactive. An unmounted binding keeps its last
-  // snapshot.
+  // snapshot, and so does a rejected input: its query callback threw, so it
+  // has no observer to ask.
   const observer = createMemo(() => {
     const current = createLiveQueryObserver(collection())
     onCleanup(() => current.dispose())
@@ -311,7 +312,17 @@ export function useLiveQuery(
   })
   const [published, publish] = createSignal(undefined, { equals: false })
   let released: LiveQuerySnapshot<any, any> | undefined
-  const snapshot = () => released ?? (published(), observer().getSnapshot())
+  let last: LiveQuerySnapshot<any, any> | undefined
+  const snapshot = () => {
+    if (released) return released
+    published()
+    try {
+      return (last = observer().getSnapshot())
+    } catch (error) {
+      if (last) return last
+      throw error
+    }
+  }
   const syncState = (entries: Iterable<[string | number, any]>) => {
     state.clear()
     for (const [key, value] of entries) state.set(key, value)
@@ -366,6 +377,8 @@ export function useLiveQuery(
       }
     | undefined
   let subscribedCollection: Collection<any, any, any> | undefined
+  // The Collections this binding saw ready, from a publication or a read.
+  const readyCollections = new WeakSet<Collection<any, any, any>>()
   const releaseLocalWait = () => {
     localWait?.observer.dispose()
     localWait = undefined
@@ -452,6 +465,10 @@ export function useLiveQuery(
     // materializes into its keyed ReactiveMap (granular) + reconciled store.
     const unsubscribe = currentObserver.subscribe(
       (changes: Array<ChangeMessage<any>> | undefined) => {
+        // Readiness counts when the observer publishes it, even if the
+        // Collection crashes before a reader runs, as inside one batch.
+        if (currentObserver.getSnapshot().isReady)
+          readyCollections.add(currentCollection)
         batch(() => {
           if (changes) {
             for (const change of changes) {
@@ -499,7 +516,6 @@ export function useLiveQuery(
   // current Collection was never ready. After its first ready a failure keeps
   // the rows readable, and the flags and `health` report it. Data readers
   // follow this memo, not every publication.
-  const readyCollections = new WeakSet<Collection<any, any, any>>()
   const failedBeforeReady = createMemo(() => {
     const currentCollection = collection()
     const { isReady, isLoadingError, isCrashed } = snapshot()
