@@ -71,9 +71,10 @@
  * with. The check compares that sequence with the owed one.
  *
  * Limits: one value shape for each kind, from an integer from -3 to 3, with
- * single-digit strings for lexical order and the letters a, B, c, D, e, F, g
- * for locale order, whose code-unit order is not their English order (`B`
- * before `a`); at most one Temporal type in a history, because two
+ * the strings 1, 3, B, D, a, c, e for lexical order and the letters a, B, c,
+ * D, e, F, g for locale order. In each mode the integer's order is the
+ * order owed, and the other collation orders some pair the other way (`B`
+ * before `a` by code units, `a` before `B` in English); at most one Temporal type in a history, because two
  * Temporal types have no scan order. Binary values, invalid Dates, symbols
  * and other Temporal types are not stored with their kind, so they are not
  * generated. Keys are integers from -12 to 12, `-0`, -2.5, 0.5, 1e21, and
@@ -321,13 +322,18 @@ function model(history: History): Owed {
   return { keys: first.map(label), next: next.map(label) }
 }
 
-// A string's value. Lexical strings are digits, whose code-unit order is the
-// integer's. Locale strings alternate case, so English collation keeps the
-// integer's order (a, B, c, …) where code units do not (B before a): an
-// adapter that ignores `stringSort: 'locale'` returns another order.
+// A string's value. Lexical strings put digits, then capitals, then small
+// letters, so their code-unit order is the integer's while English
+// collation puts `a` before `B`: an adapter that collates every string by
+// locale returns another order. Locale strings alternate case, so English
+// collation keeps the integer's order (a, B, c, …) where code units do not
+// (B before a): an adapter that ignores `stringSort: 'locale'` returns
+// another order. Two lexical strings are digits, so a numeric string still
+// meets the numbers.
+const lexicalStrings = [`1`, `3`, `B`, `D`, `a`, `c`, `e`]
 const localeLetters = [`a`, `B`, `c`, `D`, `e`, `F`, `g`]
 const stringValue = (mode: History[`mode`], at: number) =>
-  mode === `locale` ? localeLetters[at + 3]! : String(at + 3)
+  (mode === `locale` ? localeLetters : lexicalStrings)[at + 3]!
 
 // The value that the driver stores for a row. The model reads only the kind
 // and the integer.
@@ -610,6 +616,7 @@ const states = {
   tiedNumberText: `two tied number keys whose decimal text and value disagree`,
   tiedCodeUnits: `two tied string keys whose UTF-16 and UTF-8 order disagree`,
   localeOrder: `two locale strings whose code-unit order is not their locale order`,
+  lexicalOrder: `two lexical strings whose English order is not their code-unit order`,
   wireCursor: `a cursor without a boundary across the wire beside a held row`,
 } as const
 
@@ -621,6 +628,18 @@ const localeDisagrees = (history: History, left: Row, right: Row) =>
   right.kind === `string` &&
   left.at < right.at &&
   stringValue(`locale`, left.at) > stringValue(`locale`, right.at)
+
+// Whether two string rows of a lexical history order one way by code units
+// (their integers) and the other way by English collation.
+const lexicalDisagrees = (history: History, left: Row, right: Row) =>
+  history.mode === `lexical` &&
+  left.kind === `string` &&
+  right.kind === `string` &&
+  left.at < right.at &&
+  stringValue(`lexical`, left.at).localeCompare(
+    stringValue(`lexical`, right.at),
+    `en`,
+  ) > 0
 
 // Whether two strings order differently by UTF-16 code units and by code
 // points, which is the UTF-8 byte order that SQLite's `key` column uses.
@@ -765,6 +784,12 @@ function reached(history: History): Array<string> {
       rows.some((right) => localeDisagrees(history, left, right)),
     ),
     states.localeOrder,
+  )
+  add(
+    rows.some((left) =>
+      rows.some((right) => lexicalDisagrees(history, left, right)),
+    ),
+    states.lexicalOrder,
   )
   add(
     history.route === `cursor` &&
@@ -924,7 +949,7 @@ oracleProperty({
   law: {
     statement: `For every set of rows stored through SQLite persistence under string or number keys, whose ordered values are numbers, bigints, booleans, Dates, NaN, the infinities, arrays, plain objects, one Temporal type, strings, nulls or missing fields, loadSubset returns the rows of its offset window, or the cursor page of a cursor without a boundary (every whereCurrent row and the first limit whereFrom rows), in the core mixed-kind order: numeric, array, plain object, Temporal, string, with the numeric class by value, a Date as its timestamp and NaN after Infinity, and two plain objects tied; nulls first or last as requested in either direction; descending reverses the other places; a second clause orders the rows that the first ties; and rows tied on every clause come in storage-key order, in either direction: every number key before every string key, a number key by its decimal text with -0 as -0, and text by UTF-16 code units. It returns the same rows for the request as built, as toTransportedLoadSubsetOptions projects it for the coordinator wire, and as a frozen copy after validateRemoteSubsetOptions admits it.`,
     authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the SQLite persistence path follows the core mixed-kind order, which comparison.mixed-kind-order in packages/db/tests/comparison-oracle.property.test.ts states. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10: "Stable ordering is good": rows that a subset read ties come back in storage-key order, so offset pages neither repeat nor skip a tied row. CompareOptions.nulls places nulls; an OrderBy compares its clauses in turn; LoadSubsetOptions documents offset and cursor as alternatives, and CursorExpressions the whereCurrent tie and the whereFrom rows. remote-subset-wire: the projection carries values "whose complete semantics survive a coordinator transport boundary", and validation, which the persisted wrapper runs before it reads a request in this tab, keeps "read-only input behavior" (docs/contributing/oracle-reviews/issue-2034-wire-validation-work.md); LoadSubsetOptions makes request data immutable, so a caller may freeze it.`,
-    limits: `One value shape for each kind, built from an integer from -3 to 3; single-digit strings for lexical order, and for locale order the letters a, B, c, D, e, F, g, whose code-unit order differs from their English order; at most one Temporal type in a history; one in-memory node:sqlite database without reopen. Keys are integers from -12 to 12, -0, -2.5, 0.5, 1e21, and strings of at most two characters from a, B, 0, -, é, U+FFFD and an emoji; no lone surrogates. Binary values, invalid Dates, symbols and Temporal types other than Instant and PlainDate are not stored with their kind and are not generated. The WHERE prefilter and the cursor predicates belong to the boolean-arity and cursor owners; a cursor with a boundary belongs to sqlite-persistence.cursor-continuation. A read without an orderBy owes no order and is not generated.`,
+    limits: `One value shape for each kind, built from an integer from -3 to 3; the strings 1, 3, B, D, a, c, e for lexical order, whose English order differs from their code-unit order, and for locale order the letters a, B, c, D, e, F, g, whose code-unit order differs from their English order; at most one Temporal type in a history; one in-memory node:sqlite database without reopen. Keys are integers from -12 to 12, -0, -2.5, 0.5, 1e21, and strings of at most two characters from a, B, 0, -, é, U+FFFD and an emoji; no lone surrogates. Binary values, invalid Dates, symbols and Temporal types other than Instant and PlainDate are not stored with their kind and are not generated. The WHERE prefilter and the cursor predicates belong to the boolean-arity and cursor owners; a cursor with a boundary belongs to sqlite-persistence.cursor-continuation. A read without an orderBy owes no order and is not generated.`,
   },
   owns: [
     `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`,
@@ -1136,6 +1161,19 @@ oracleProperty({
           mode: `locale`,
         }),
       },
+      {
+        // `B` and `a`: code units put `B` first, English collation `a`.
+        name: `lexical strings B and a`,
+        enters: [states.lexicalOrder],
+        build: (base): History => ({
+          ...withRows(base, [
+            { kind: `string`, at: -1 },
+            { kind: `string`, at: 1 },
+          ]),
+          ...wholeRead,
+          mode: `lexical`,
+        }),
+      },
     ],
   },
   model,
@@ -1225,6 +1263,13 @@ oracleProperty({
       history: { constructed: `locale strings a and B` },
       // An adapter that compares every string by code units.
       driver: (history, observe) => driver(history, observe, `lexical`),
+    },
+    {
+      name: `collates lexical strings by locale`,
+      law,
+      history: { constructed: `lexical strings B and a` },
+      // An adapter that collates every string in English.
+      driver: (history, observe) => driver(history, observe, `locale`),
     },
     {
       // The wire's projection with an own `boundary: undefined`, which turns
