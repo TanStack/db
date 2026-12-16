@@ -41,6 +41,14 @@ receiving paths are controlled.
 - Pooled delivery: every mounted view of the pooled live-query oracle
   carries a throwing app change subscriber attached before its observers;
   the observers' comparisons are the other subscribers.
+- Pooled reload reconciliation (#2591's held views): the pooled failure
+  oracle carries the same throwing change subscriber on every view; a held
+  view's own reload delivers the reconciled rows to its subscribers in one
+  loop. RED on the merged tree: the reload rejected with the listener
+  error. GREEN after the fix: each subscriber gets its own call, each
+  throw is reported uncaught once, and the rethrow mutant (the loop
+  without per-subscriber catches) fails it at the `production error`
+  checkpoint.
 - Receiving oracles that modeled the retired rethrow were updated to the
   new law in the same change: the offline disposal-handoff oracle (the
   processing promise settles normally; the driver counts the uncaught
