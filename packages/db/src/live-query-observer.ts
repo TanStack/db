@@ -717,16 +717,19 @@ class LiveQueryObserverImpl<
         if (deliver) {
           for (const subRecord of publication.targets) {
             if (this.disposed) break
-            // Each listener gets its own call. A record's first delivery is
-            // its bootstrap: a throw belongs to the subscribe() call that
-            // owns setup teardown, rethrows after the batch drains, and
-            // releases that record alone. Every later delivery is an
-            // ordinary publication: its throws are reported uncaught per
-            // listener, as a Collection's publication does, so one
-            // listener's bug stops neither the other listeners nor the
+            // Each listener gets its own call. A record's bootstrap is its
+            // first row delivery: a throw belongs to the subscribe() call
+            // that owns setup teardown, rethrows after the batch drains, and
+            // releases that record alone. A status notification that arrives
+            // before the snapshot does not complete the bootstrap, so a
+            // throw on the snapshot rows still fails the setup. Every later
+            // delivery is an ordinary publication: its throws are reported
+            // uncaught per listener, as a Collection's publication does, so
+            // one listener's bug stops neither the other listeners nor the
             // writer (issue #2602).
             const bootstrap = subRecord.seeded !== true
-            subRecord.seeded = true
+            if ((publication.changes?.length ?? 0) > 0)
+              subRecord.seeded = true
             try {
               subRecord.listener(publication.changes)
             } catch (error) {

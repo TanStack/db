@@ -515,6 +515,8 @@ async function runFailure(
   let reconcileBatches = 0
   // Whether a view's own reload is reconciling its held rows right now.
   let reconciling = false
+  // Whether the current reload window's reconciliation batch was seen.
+  let reconcileSeen = false
   const source = makeControlledSource<Row>(
     createCollection,
     `pooled-failure-${serial++}`,
@@ -584,9 +586,13 @@ async function runFailure(
         }
       ).subscribeChanges(() => {
         changeListenerCalls++
-        // A batch received while a reload reconciles credits the
-        // reconciliation state, observed rather than assumed.
-        if (reconciling) reconcileBatches++
+        // The FIRST batch inside a reload window is the reconciliation's
+        // row diff; the queued insert and delete that follow are ordinary
+        // writes, so only that first one credits the reconciliation state.
+        if (reconciling && !reconcileSeen) {
+          reconcileBatches++
+          reconcileSeen = true
+        }
         throwingChangeListener()
       }).unsubscribe
       throwingChanges.set(index, offThrowingChange)
@@ -710,11 +716,14 @@ async function runFailure(
           )
         }
         const wasReconciling = reconciling
+        const wasReconcileSeen = reconcileSeen
         reconciling = true
+        reconcileSeen = false
         try {
           await getPublicCollection(entry.view)!.reload()
         } finally {
           reconciling = wasReconciling
+          reconcileSeen = wasReconcileSeen
         }
         for (const stop of off) stop()
         observe(`step ${index} pooled`, [seen(step.peer, entry)])

@@ -191,6 +191,18 @@ the ready listener's insert, the drain reactor's delete, and a
 reconciliation batch to the throwing subscriber - not just the model's
 state.
 
+### Fourth CodeRabbit round (PR #2607, 2026-12-16)
+
+Two findings. The architecture finding - an empty status notification
+that precedes the initial snapshot completed a record's bootstrap, so a
+throw on the snapshot rows no longer failed the setup - is closed: the
+bootstrap mark now comes only from the first row delivery, so a
+status-first startup keeps the setup armed until the rows arrive. The
+reconciliation observation in the pooled failure oracle counts only the
+first throwing-listener batch inside a reload window - the
+reconciliation's row diff - not the queued insert and delete that
+follow it.
+
 ### Ledger totals (23 findings)
 
 fixed-now 19; confirmed-open 3 (the cross-adapter witnesses, recorded
