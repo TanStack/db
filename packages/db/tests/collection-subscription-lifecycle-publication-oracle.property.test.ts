@@ -3907,8 +3907,9 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       } catch (error) {
         requestError = error
       }
-      oracleAssertion(`replay release snapshot request throws to its caller`, () =>
-        expect(requestError).toBe(throwingFailure),
+      oracleAssertion(
+        `replay release snapshot request throws to its caller`,
+        () => expect(requestError).toBe(throwingFailure),
       )
       ops.begin()
       ops.write({ type: `insert`, value: { id: `a`, value: 1 } })

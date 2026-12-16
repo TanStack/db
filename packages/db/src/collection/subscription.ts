@@ -1807,7 +1807,6 @@ export class CollectionSubscription
     this.skipFiltering = true
   }
 
-
   unsubscribe() {
     if (this.unsubscribed) return
     this.unsubscribed = true
