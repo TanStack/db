@@ -443,7 +443,28 @@ describe(`sync publication reentrancy`, () => {
       })
 
     try {
-      if (prior) apply(prior)
+      let parkedReceipt: { settled: boolean } | undefined
+      if (prior) {
+        apply(prior)
+        // The prior optimistic request holds the source, so an earlier
+        // sync write's receipt parks behind it. The truncate must settle
+        // that parked receipt even when a ready callback or subscriber
+        // throws.
+        sync.begin()
+        sync.write({ type: `insert`, value: { id: 5, value: `parked` } })
+        const receipt = sync.commit()
+        if (receipt !== true) {
+          parkedReceipt = { settled: false }
+          void (receipt as Promise<unknown>).then(
+            () => {
+              parkedReceipt!.settled = true
+            },
+            () => {
+              parkedReceipt!.settled = true
+            },
+          )
+        }
+      }
       expect(
         [...collection.state].map(([key, row]) => [key, row.value]),
       ).toEqual([...overlay(sourceBefore, [prior])])
@@ -471,8 +492,12 @@ describe(`sync publication reentrancy`, () => {
 
       expect(callbackRan).toBe(true)
       await flushPromises()
-      if (hookCase.throws && hook !== `onFirstReady`)
-        expect(uncaught).toEqual([readyFailure])
+      if (parkedReceipt) expect(parkedReceipt.settled).toBe(true)
+      // Only the status listener's throw reports uncaught; every other
+      // case - including the rethrowing onFirstReady effect - reports
+      // nothing.
+      if (hookCase.throws)
+        expect(uncaught).toEqual(hook === `status:change` ? [readyFailure] : [])
       expect(violations).toEqual([])
       const expected = [...overlay(replacement, [prior, callback])].sort(
         ([a], [b]) => a - b,

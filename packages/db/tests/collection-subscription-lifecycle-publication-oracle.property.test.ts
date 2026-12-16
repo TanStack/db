@@ -233,6 +233,9 @@ type PublicationRunOptions = {
     filtered?: boolean
     // Counts each batch the throwing subscriber receives.
     onCall?: () => void
+    // Observes each batch's size, so an empty delivery - a restart's
+    // ready batch - is distinguishable from an ordinary one.
+    onBatch?: (size: number) => void
   }
   terminal?: {
     order: `oldest-first` | `newest-first`
@@ -1115,8 +1118,9 @@ async function runPublicationHistory(
     ReturnType<typeof collection.subscribeChanges> | undefined
   if (throwing) {
     throwingSubscription = collection.subscribeChanges(
-      () => {
+      (changes) => {
         throwing.onCall?.()
+        throwing.onBatch?.(changes.length)
         throw throwing.failure
       },
       throwing.filtered
@@ -3343,6 +3347,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
         async () => {
           const history = plan.history
           let calls = 0
+          let emptyReadyCalls = 0
           const capture = captureUncaughtReports()
           try {
             await runPublicationHistory(throwingSubscriberCommands(history), {
@@ -3354,6 +3359,9 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
                 filtered: history.filtered,
                 onCall: () => {
                   calls++
+                },
+                onBatch: (size) => {
+                  if (size === 0) emptyReadyCalls++
                 },
               },
             })
@@ -3368,11 +3376,10 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
             capture.restore()
           }
           if (calls > 0) observe(`reach`, `throwing-subscriber-batch`)
-          if (
-            history.lifecycle.some((command) => command.type === `cleanup`) &&
-            history.lifecycle.some((command) => command.type === `restart`) &&
-            calls > 0
-          )
+          // Only the restart's own empty delivery to the throwing
+          // subscriber credits the state, so a skipped empty batch fails
+          // the reach.
+          if (emptyReadyCalls > 0)
             observe(`reach`, `throwing-subscriber-empty-ready`)
         },
       )
@@ -3545,52 +3552,58 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     let firstPublication = true
     let addedLayout: (() => void) | undefined
     let addedPublic: { unsubscribe: () => void } | undefined
-    // Attach after the preload: the initial rows publish before any listener,
-    // and the model covers the two layout batches that follow.
-    await ordered.preload()
-    const unsubscribeFirstLayout = ordered._subscribeLayoutChanges(() => {
-      calls.push(`layout:first`)
-      if (!firstPublication) return
-      if (history.unsubLayoutSecond) unsubscribeSecondLayout()
-      if (history.unsubPublicSecond) secondPublic.unsubscribe()
-      if (history.addDuring) {
-        addedLayout ??= ordered._subscribeLayoutChanges(() =>
-          calls.push(`layout:added`),
-        )
-        addedPublic ??= ordered.subscribeChanges(
-          () => calls.push(`public:added`),
-          { includeInitialState: false },
-        )
-      }
-      if (history.layoutFirstThrows) throw layoutFailure
-    })
-    const unsubscribeSecondLayout = ordered._subscribeLayoutChanges(() => {
-      calls.push(`layout:second`)
-      // A graph job the batch schedules still runs when the publication
-      // flushes it, after every listener of the batch.
-      transactionScopedScheduler.schedule({
-        contextId: getActivePublicationContext(),
-        jobId: graphJob,
-        run: graphJob,
-      })
-    })
-    const firstPublic = ordered.subscribeChanges(
-      () => {
-        calls.push(`public:first`)
-        if (firstPublication && history.publicFirstThrows) throw publicFailure
-      },
-      { includeInitialState: false },
-    )
-    const secondPublic = ordered.subscribeChanges(
-      () => calls.push(`public:second`),
-      { includeInitialState: false },
-    )
-
+    // Attach after the preload: the initial rows publish before any
+    // listener, and the model covers the two layout batches that follow.
+    // Setup runs inside the restoring try so a failed setup cannot leave
+    // the wrapped microtask queue installed.
     const expected = frozenMembershipBatches(history, {
       layout: layoutFailure,
       public: publicFailure,
     })
+    let unsubscribeFirstLayout: () => void = () => {}
+    let unsubscribeSecondLayout: () => void = () => {}
+    let firstPublic: { unsubscribe: () => void } | undefined
+    let secondPublic: { unsubscribe: () => void } | undefined
     try {
+      await ordered.preload()
+      unsubscribeFirstLayout = ordered._subscribeLayoutChanges(() => {
+        calls.push(`layout:first`)
+        if (!firstPublication) return
+        if (history.unsubLayoutSecond) unsubscribeSecondLayout()
+        if (history.unsubPublicSecond) secondPublic.unsubscribe()
+        if (history.addDuring) {
+          addedLayout ??= ordered._subscribeLayoutChanges(() =>
+            calls.push(`layout:added`),
+          )
+          addedPublic ??= ordered.subscribeChanges(
+            () => calls.push(`public:added`),
+            { includeInitialState: false },
+          )
+        }
+        if (history.layoutFirstThrows) throw layoutFailure
+      })
+      unsubscribeSecondLayout = ordered._subscribeLayoutChanges(() => {
+        calls.push(`layout:second`)
+        // A graph job the batch schedules still runs when the publication
+        // flushes it, after every listener of the batch.
+        transactionScopedScheduler.schedule({
+          contextId: getActivePublicationContext(),
+          jobId: graphJob,
+          run: graphJob,
+        })
+      })
+      firstPublic = ordered.subscribeChanges(
+        () => {
+          calls.push(`public:first`)
+          if (firstPublication && history.publicFirstThrows) throw publicFailure
+        },
+        { includeInitialState: false },
+      )
+      secondPublic = ordered.subscribeChanges(
+        () => calls.push(`public:second`),
+        { includeInitialState: false },
+      )
+
       // Two layout-only batches: a rank-only update reorders the rows
       // without changing any selected value.
       for (const [batch, batchIndex] of [
@@ -3637,8 +3650,8 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       unsubscribeFirstLayout()
       unsubscribeSecondLayout()
       addedLayout?.()
-      firstPublic.unsubscribe()
-      secondPublic.unsubscribe()
+      firstPublic?.unsubscribe()
+      secondPublic?.unsubscribe()
       addedPublic?.unsubscribe()
       await ordered.cleanup()
       await source.cleanup()
@@ -3875,9 +3888,11 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     // The reference folds the same batches the throwing subscriber receives.
     const folded = new Map<string, SourceRow>()
     const referenceBatches: Array<number> = []
+    const referenceBatchRows: Array<Array<unknown>> = []
     const reference = collection.subscribeChanges(
       (changes) => {
         referenceBatches.push(changes.length)
+        referenceBatchRows.push(changes.map((change) => change.value))
         for (const change of changes)
           if (change.type === `delete`) folded.delete(change.key)
           else folded.set(change.key, change.value)
@@ -3885,15 +3900,21 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       { includeInitialState: false },
     )
     let throwingCalls = 0
+    const throwingBatchRows: Array<Array<unknown>> = []
     const capture = captureUncaughtReports()
-    const throwing = collection.subscribeChanges(
-      () => {
-        throwingCalls++
-        throw throwingFailure
-      },
-      { includeInitialState: false },
-    )
+    // The throwing subscription is created inside the restoring try: a
+    // failed subscribeChanges cannot leave the wrapped microtask queue
+    // installed.
+    let throwing: ReturnType<typeof collection.subscribeChanges> | undefined
     try {
+      throwing = collection.subscribeChanges(
+        (changes) => {
+          throwingCalls++
+          throwingBatchRows.push(changes.map((change) => change.value))
+          throw throwingFailure
+        },
+        { includeInitialState: false },
+      )
       // Both subscriptions open the same held snapshot demand, so each owns
       // an identical truncate replay; only the throwing subscriber throws.
       // The throwing subscriber's snapshot request throws to its caller -
@@ -3940,6 +3961,12 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       oracleAssertion(`replay release differential batches`, () =>
         expect(throwingCalls).toBe(referenceBatches.length),
       )
+      // The rows match too: a different replacement value in the throwing
+      // subscriber's batch would still throw once, so the counts alone
+      // would pass.
+      oracleAssertion(`replay release differential batch rows`, () =>
+        expect(throwingBatchRows).toEqual(referenceBatchRows),
+      )
       oracleAssertion(`reload witness reached the throwing subscriber`, () =>
         expect(throwingCalls).toBeGreaterThan(0),
       )
@@ -3951,7 +3978,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     } finally {
       capture.restore()
       reference.unsubscribe()
-      throwing.unsubscribe()
+      throwing?.unsubscribe()
       for (const release of heldLoads.splice(0)) release()
       await collection.cleanup()
     }

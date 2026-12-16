@@ -37,9 +37,9 @@ the core receiving paths are controlled.
 
 All commands ran from `packages/db` with `--coverage.enabled=false`
 unless noted. The changed production files are
-`src/collection/changes.ts`, `src/scheduler.ts`,
-`src/utils/callbacks.ts`, `src/collection/subscription.ts`,
-`src/live-query-observer.ts`, and `src/query/pooled-live-query.ts`.
+`src/collection/changes.ts`, `src/collection/subscription.ts`,
+`src/live-query-observer.ts`, `src/scheduler.ts`,
+`src/utils/callbacks.ts`, and `src/query/pooled-live-query.ts`.
 
 ### Core law
 
@@ -125,6 +125,35 @@ one with its disposition. The decisive items:
    decided-authority citation format, and stale comments were all
    closed.
 
+### CodeRabbit round (PR #2607, 2026-12-16)
+
+Fourteen inline findings and one architecture note, evaluated the same
+way. The majors: a duplicate `calibrations` key in the pooled failure
+oracle silently replaced its array (merged; the dropped-report
+calibration now runs), two uncaught-capture restores that a failed
+setup or model assertion could skip (both restructured so the restore
+runs in `finally` over the whole protected scope), and the
+parked-receipt cell of the removed truncate test (restored: the
+ready-truncate throwing twins now park an earlier sync receipt behind
+the prior optimistic request and require the truncate to settle it, with
+`onFirstReady` rethrowing and the `status:change` listener's throw
+reported uncaught). The minors closed: the reload witness now snapshots
+its counters so the reload's own delivery is required; the replay
+differential compares batch rows, not just counts; the empty-ready
+reach counts the restart's empty batch itself; the observer history
+distinguishes a thrown `undefined` from normal completion and cleans up
+before a failing report comparison; and the coverage map's retired
+pooled defect and outer-write claims are updated to the closed law. The
+architecture note (uncaught reports escape the writer's containment to
+the host's) is the accepted design itself - the issue's decision; the
+observer and ready-callback setup paths still rethrow to their callers.
+The gap check's source list gained `subscription.ts` and
+`live-query-observer.ts` (above). The one nitpick - the query-db
+refetch fixed procedure asserting its own subscriber-error checks
+instead of routing them through the shared comparison - is
+confirmed-open with the refetch owner (a heavy lift; recorded as an
+open limit).
+
 ### Ledger totals (23 findings)
 
 fixed-now 19; confirmed-open 3 (the cross-adapter witnesses, recorded
@@ -174,11 +203,14 @@ suites (`live-query-observer-history`, `ordered-source-loader`,
 ### Gap check
 
 `oracle-gaps --env-prefix TANSTACK_DB_ORACLE --package packages/db
---source src/collection/changes.ts,src/scheduler.ts,src/query/pooled-live-query.ts,src/utils/callbacks.ts`
-ran against the reviewed head on the Arca host `arca.ssh`, report
-`db2602-gap5`; its summary is bound to this head. Earlier partial runs
-on intermediate heads (`db2602-gap`, `-gap2`, `-gap3`, `-gap4`) were
-discarded when the tree moved under them.
+--source src/collection/changes.ts,src/collection/subscription.ts,src/live-query-observer.ts,src/scheduler.ts,src/query/pooled-live-query.ts,src/utils/callbacks.ts`
+runs against the reviewed head on the Arca host `arca.ssh`, report
+`db2602-gap6`; its summary is bound to this head and covers every changed
+delivery function, including `publishSnapshot`, `publishReplayRows`, and
+`flushPublications`. Earlier partial runs on intermediate heads
+(`db2602-gap`, `-gap2` through `-gap5`) were discarded when the tree moved
+under them; the first four also omitted `subscription.ts` and
+`live-query-observer.ts` from `--source`.
 
 ## Removed tests
 

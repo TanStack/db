@@ -457,15 +457,24 @@ async function runHistory(steps: ReadonlyArray<Step>): Promise<void> {
     armed = true
     let result: { ok: true } | { ok: false; error: unknown } = { ok: true }
     try {
-      run()
-    } catch (error) {
-      result = { ok: false, error }
-    }
-    applyModel()
-    try {
+      try {
+        run()
+      } catch (error) {
+        result = { ok: false, error }
+      }
+      applyModel()
       await flush()
     } finally {
-      for (const subscription of subscriptions) subscription.unsubscribe()
+      // The original queue is restored even when applyModel's model
+      // assertion or a subscriber teardown throws, so a failed history
+      // cannot leave the wrapper installed for the next one.
+      for (const subscription of subscriptions) {
+        try {
+          subscription.unsubscribe()
+        } catch {
+          // Keep the queue restoration primary.
+        }
+      }
       globalThis.queueMicrotask = queueMicrotask
     }
     oracleAssertion(`${label}: every throw reported uncaught`, () =>

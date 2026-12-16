@@ -1018,8 +1018,14 @@ oracleProperty({
     ],
   },
   resolve: (history: FailureHistory) => replay(history).plan,
+  model: (plan: FailurePlan) => replay(plan.history).expected,
+  reached: (_plan, _trace, expected) => [...expected.reached],
+  driver: runFailure,
+  check: checkFailure,
   calibrations: [
     {
+      // A dropped uncaught report must fail the throwing-subscriber count
+      // comparison (issue #2602).
       name: `a dropped uncaught report fails the throwing-subscriber count`,
       law: `throwing change subscriber`,
       corrupt: (trace) =>
@@ -1037,12 +1043,6 @@ oracleProperty({
             })
           : undefined,
     },
-  ],
-  model: (plan: FailurePlan) => replay(plan.history).expected,
-  reached: (_plan, _trace, expected) => [...expected.reached],
-  driver: runFailure,
-  check: checkFailure,
-  calibrations: [
     {
       name: `a view at error takes a write`,
       law: `pooled view over a failed source`,

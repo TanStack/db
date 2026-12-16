@@ -1254,16 +1254,17 @@ async function runHistory(
                 fired: new Set<number>(),
                 throwUndefined: nextCommand.throwUndefined,
               }
-        let caught: unknown
+        let threw = false
         try {
           publish(nextCommand.version)
-        } catch (error) {
-          caught = error
+        } catch {
+          threw = true
         }
         // The throwing listener's failure never reaches the writer (issue
-        // #2602): the publish returns normally and the failure is reported
-        // uncaught, compared once the history ends.
-        oracleAssertion(`runHistory:1184`, () => expect(caught).toBeUndefined())
+        // #2602): the publish returns normally - a thrown `undefined`
+        // failure is distinguishable from that - and the failure is
+        // reported uncaught, compared once the history ends.
+        oracleAssertion(`runHistory:1184`, () => expect(threw).toBe(false))
         predictedFailures.push(
           ...expectedOutcome.failures.map(({ failure }) => failure),
         )
@@ -1307,16 +1308,18 @@ async function runHistory(
   } finally {
     globalThis.queueMicrotask = queueMicrotask
   }
+  await finishHistory(
+    [() => observer.dispose(), () => source.cleanup()],
+    failure,
+  )
+  // After cleanup, so a missing or duplicated report cannot skip it; the
+  // comparison failure is the history's primary error instead.
   if (!failure) {
     for (let index = 0; index < 5; index++) await Promise.resolve()
     oracleAssertion(`runHistory:throwing listener reports uncaught`, () =>
       expect(uncaught).toEqual(predictedFailures),
     )
   }
-  await finishHistory(
-    [() => observer.dispose(), () => source.cleanup()],
-    failure,
-  )
   return reach
 }
 
