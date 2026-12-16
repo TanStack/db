@@ -693,6 +693,9 @@ class LiveQueryObserverImpl<
   private flushPublications(deliver = true): void {
     if (this.dispatching) return
 
+    // The first seed failure rethrows to its owning subscribe() call; a
+    // later one belongs to a caller that cannot receive it, so it is
+    // reported uncaught instead of dropped.
     let seedFailure: { error: unknown } | undefined
     this.dispatching = true
     try {
@@ -728,8 +731,10 @@ class LiveQueryObserverImpl<
             try {
               subRecord.listener(publication.changes)
             } catch (error) {
-              if (publication.seed) seedFailure ??= { error }
-              else reportUncaught(error)
+              if (publication.seed) {
+                if (seedFailure) reportUncaught(error)
+                else seedFailure = { error }
+              } else reportUncaught(error)
             }
           }
         }

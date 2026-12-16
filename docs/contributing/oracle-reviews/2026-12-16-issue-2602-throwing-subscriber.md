@@ -154,6 +154,26 @@ instead of routing them through the shared comparison - is
 confirmed-open with the refetch owner (a heavy lift; recorded as an
 open limit).
 
+### Second CodeRabbit round (PR #2607, 2026-12-16)
+
+Three findings. The first - a second seed failure during one setup was
+silently dropped by the first-only `seedFailure` holder - is closed: the
+first still rethrows to its owning `subscribe()` call, and a later one,
+whose caller cannot receive it, is reported uncaught. The second - an
+explicit bootstrap flag on `emit` instead of the setup depth, so only
+seed publications rethrow and an ordinary write queued during another
+listener's setup reports uncaught - is a design refinement, not a
+defect: no tested path distinguishes the two (the setup-depth rule gives
+the same caller the same error on every owned history), and changing it
+re-routes errors in an untested corner; recorded for the maintainer
+with the pooled/observer owners. The third - the fixed reload and
+replay-release histories assert through dedicated differential runners -
+is the rubric's differential-law category: each compares the healthy
+subscriber's batches and rows against a reference live-query Collection
+(the second formulation), which the unit-test ratchet's no-new-tests
+rule also forces, since moving them to ordinary example tests is not
+permitted.
+
 ### Ledger totals (23 findings)
 
 fixed-now 19; confirmed-open 3 (the cross-adapter witnesses, recorded
