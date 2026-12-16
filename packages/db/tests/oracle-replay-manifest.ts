@@ -1725,6 +1725,11 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/ordered-work-oracle.property.test.ts`,
     `ordered-work`,
+    `index-domain-recovery-rows index-domain-recovery-scan`,
+  ],
+  [
+    `db/tests/query/ordered-work-oracle.property.test.ts`,
+    `ordered-work`,
     `date-accessor-distinct-demand date-accessor-exhaustion`,
     `db/tests/query/ordered-date-accessor-oracle.ts`,
   ],
@@ -3361,6 +3366,8 @@ function directReplayTestName(property: string): string | undefined {
       `query-db.refetch-shared-query-health`,
       `query-db.refetch-shared-eager-projection`,
       `ordered-work.ready-fallback-scan`,
+      `ordered-work.index-domain-recovery-rows`,
+      `ordered-work.index-domain-recovery-scan`,
       `ordered-work.stale-cursor-after-replacement`,
       `ordered-work.date-accessor-distinct-demand`,
       `ordered-work.date-accessor-exhaustion`,

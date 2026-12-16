@@ -13092,3 +13092,62 @@ Held timing is admitted through correlated actual adapter-attempt, answer and ap
 Missing-answer controls retain the initial selected completed answer, native argument/key facts, selected-row writes, final window and reach markers while removing all nonselected answers, including unrelated earlier answers. Other controls remove applied receipt evidence, held-attempt identities or the intervening window, or move later answers past the promised cut. The 16 boundary builders/64 declared states, earlier 32/128 numeric source-transition builders/states and 80/80 immutable WHERE builders/states are definitions; actual native counts and controls remain unqualified. An unmet construction is an instrument reach gap, not an answer-availability promise.
 
 The selected row may correctly cease being the current boundary after an ordering write. Actual nullish helper entry, artificially held applied receipts, broader reset/replay/retirement histories and external-provider transfer remain open. Incremental passive facts retain already observed entry/argument evidence without replacing an earlier original comparison law/checkpoint. Date metadata or execution evidence does not transfer. The existing WHERE companion keeps refusal and inexact supersets legal, with no tight range, chosen reader or Work quota. No mutation allowance, equivalence or kill closes the nine remaining optimizer anchors through these unqualified source definitions.
+
+### Index-domain recovery of range snapshots, 2026-12-15
+
+Owner: `packages/db/tests/query/ordered-work-oracle.property.test.ts`,
+properties `ordered-work.index-domain-recovery-rows` and
+`ordered-work.index-domain-recovery-scan`. Maintainer decision, 2026-12-15:
+the law of the ordinary `index-domain-recovery-work.test.ts` moves into the
+ordered-work owner, and that test is removed. Since `46e73f0b7` it counted
+scans through a spy on `Collection.entries`, which snapshots no longer call,
+so it failed all eight cases while production was correct.
+
+The law: for every BasicIndex or BTreeIndex on a numeric field, an unordered
+`currentStateAsChanges({ where: gt(value, c) })` snapshot reads no stored row
+while every indexed value is a number. It reads each stored row exactly once
+while a row holds a value outside the operand's domain. Once that row is
+deleted, updated back to a number, or rebuilt away, the snapshot reads none
+again. The rows law requires each snapshot to hold the numeric rows above `c`
+and the foreign rows that an unindexed Collection admits for the same WHERE.
+The docs define `gt` only for numbers, strings and dates, so foreign
+membership is this relation, not a stated rule. Authority: the
+`IndexInterface` contract of `canOptimizeRangeFor` and
+`supportsRangeOptimization`, and the retired test's counts (`0, size + 1, 0,
+0`).
+
+Histories vary the index type, 2–10,000 numeric rows, the cut, one to three
+foreign rows of seven shapes (one- and two-element arrays, a numeric string,
+a bigint, a boolean, a Date, a plain object), and a delete or update
+retirement for each. They also vary a rebuild while a foreign value is
+stored and one to three snapshots after each retirement. The retired test's
+eight cases are fixed histories. Fifteen declared states (index ×
+retirement, rebuild while foreign, a retirement that leaves another foreign
+row, and each shape) each have a constructed history, and each reached five
+times by construction per campaign at seed 24910015. The 30 generated
+histories reached each 3–13 times more. Calibrations reject a snapshot that
+drops a numeric row, one that omits an admitted foreign row, one that keeps
+scanning after the last retirement, and one that trusts the index while a
+foreign value is stored.
+
+Gap evidence at seed 24910015, with authored mutants on the recovery code
+(`--source src/indexes/base-index.ts,src/indexes/basic-index.ts --only
+authored:...`). Before this change (run `db275aadc578`), the five mutants in
+`BaseIndex.removeRangeValue` and `BaseIndex.canOptimizeRangeFor` had no
+owner. The three `BasicIndex` call-site mutants were killed by
+`index-update.mixed-public-snapshot` and `mixed-index-order.public-order`.
+After it (run `8601d64a08cc`), `range snapshot scan` kills all eight. Examples:
+a census that never forgets a retired domain, a lost decrement, a guard that
+ignores the census or tolerates one foreign domain, and a BasicIndex remove,
+update or build that skips the census.
+
+Limits: one `gt` predicate on a top-level numeric field, sync writes only (no
+optimistic state, which changes the stored-row traversal), no ordered,
+limited or live-query read, and no update from one foreign value to another.
+The ordered-plan domain guard belongs to `mixed-index-order-oracle.test.ts`.
+BTreeIndex mutants could not run through the gap check: adding
+`src/indexes/btree-index.ts` to `--source` makes the unmutated baseline throw
+`Cannot read properties of undefined (reading 'add')` in 12 of 21 owner files.
+This is an instrumentation defect in `oracle-gaps`, likely at
+`group.buckets?.get(exact)!.add(key)`. The BTree cases run in the campaigns,
+but no BTree mutant has been judged.

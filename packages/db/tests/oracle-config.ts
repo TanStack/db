@@ -1161,6 +1161,8 @@ const staticOracleProperties = [
   `ordered-work.eager-indexed-window`,
   `ordered-work.source-predicate-exit-refill`,
   `ordered-work.ready-fallback-scan`,
+  `ordered-work.index-domain-recovery-rows`,
+  `ordered-work.index-domain-recovery-scan`,
   `ordered-work.stale-cursor-after-replacement`,
   `ordered-work.date-accessor-distinct-demand`,
   `ordered-work.date-accessor-exhaustion`,

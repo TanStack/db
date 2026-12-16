@@ -11,6 +11,7 @@ import {
 import { createCollection } from '../../src/collection/index.js'
 import { localOnlyCollectionOptions } from '../../src/local-only.js'
 import { createDeferred } from '../../src/deferred.js'
+import { BasicIndex } from '../../src/indexes/basic-index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { INDEX_RUNTIME } from '../../src/indexes/index-runtime.js'
 import { createEffect } from '../../src/query/effect.js'
@@ -26,13 +27,15 @@ import {
   not,
   or,
 } from '../../src/query/builder/functions.js'
-import { PropRef, Value } from '../../src/query/ir.js'
+import { Func, PropRef, Value } from '../../src/query/ir.js'
 import { getQueryIR } from '../../src/query/builder/index.js'
 import {
+  differs,
   isGeneratedOracleCampaign,
   oracleFixedSeed,
   oracleProperty,
   oracleReplayRequested,
+  pass,
   readOracleRunConfig,
   violation,
 } from '../oracle-config.js'
@@ -10187,4 +10190,606 @@ oracleProperty({
     })),
   ],
   timeout: 30_000,
+})
+
+/**
+ * ## A foreign range value costs a scan only while it is stored
+ *
+ * This section owns the index-domain recovery of an unordered WHERE range
+ * snapshot, `collection.currentStateAsChanges({ where: gt(row.value, c) })`,
+ * over a `BasicIndex` or `BTreeIndex` on a numeric field. It owns the range
+ * value domains in `src/indexes/base-index.ts` and the index methods that
+ * keep them.
+ *
+ * ```ts
+ * currentStateAsChanges({ where: gt(row.value, c) }) // → the rows the WHERE admits, always
+ * // → reads no stored row, when every indexed value is a number
+ * // → reads each stored row once, while any row holds a foreign value such as [c + 7]
+ * // → reads no stored row again, once that row is deleted or updated to a number
+ * index.build(collection.entries()) // → the same, after a rebuild
+ * ```
+ *
+ * Why should one array in a numeric index cost anything after it is gone? A
+ * value outside the operand's domain can sort apart from the numbers in the
+ * index and still satisfy the WHERE, so a range lookup could omit it. The
+ * IndexInterface says callers "must fall back to a full scan" then. The trap
+ * is the return: the index must forget the foreign value when its row is
+ * deleted, updated back to a number, or rebuilt, or every later snapshot
+ * keeps scanning (the old `index-domain-recovery-work` test, adopted into
+ * this owner by maintainer decision, 2026-12-15).
+ *
+ * The parts are the domain census (how many indexed values each value
+ * domain holds), the guard (a range lookup is served by the index only when
+ * the census holds the operand's domain alone), and the scan (the stored-row
+ * traversal that answers when the guard refuses).
+ *
+ * `index-domain-recovery-rows`: for every history, each snapshot holds
+ * exactly the numeric rows whose value exceeds `c`, and exactly the foreign
+ * rows that the same WHERE admits without an index. The docs define `gt` for
+ * numbers, strings, and dates, not for a number beside an array, so the
+ * foreign rows' expected membership is a relation: a second Collection with
+ * no index holds only the foreign rows and answers the same snapshot. An
+ * index must not change a snapshot's rows.
+ * `index-domain-recovery-scan`: for every history, a snapshot reads no stored
+ * row while the census holds numbers alone, and reads each stored row exactly
+ * once while a foreign value is stored, as the old test required (size + 1
+ * for one foreign row).
+ *
+ * Histories vary the index type, the source size (2 to 10,000 numeric rows
+ * with `value = id`), the cut `c` just below the top values, one to three
+ * foreign rows of seven shapes (a one-element array, a two-element array, a
+ * numeric string, a bigint, a boolean, a Date, a plain object), each retired
+ * by a delete or by an update to a number, a rebuild while a foreign value is
+ * stored, and one to three snapshots after each retirement. The model reads
+ * only the plan. The driver counts every row the indexed Collection's
+ * stored-row traversal and `entries()` visit during each snapshot.
+ *
+ * Limits: one range operator (`gt`) on a top-level numeric field, sync writes
+ * only (no optimistic state, which changes the traversal), no ordered or
+ * limited snapshot, no live query, and no foreign value that stays after its
+ * row is updated (an update to another foreign value). The scan bound is
+ * exact for an unordered snapshot; it does not bound ordered reads, whose
+ * domain guard is the ordered-plan eligibility that
+ * `mixed-index-order-oracle.test.ts` owns.
+ */
+const foreignShapes = [
+  `array`,
+  `pair`,
+  `string`,
+  `bigint`,
+  `boolean`,
+  `date`,
+  `object`,
+] as const
+type ForeignShape = (typeof foreignShapes)[number]
+const domainRecoveryHistory = fc.record({
+  index: fc.constantFrom(`basic` as const, `btree` as const),
+  size: fc.integer({ min: 2, max: 10_000 }),
+  // The cut sits `above` rows below the largest numeric value, so at least
+  // one numeric row always matches and the index range is never empty.
+  above: fc.integer({ min: 1, max: 6 }),
+  foreign: fc.array(
+    fc.record({
+      shape: fc.constantFrom(...foreignShapes),
+      // The foreign value's number, relative to the cut.
+      offset: fc.integer({ min: -3, max: 8 }),
+      retirement: fc.constantFrom(`delete` as const, `update` as const),
+      // An update's numeric value, relative to the cut.
+      updateOffset: fc.integer({ min: -10_000, max: 3 }),
+    }),
+    { minLength: 1, maxLength: 3 },
+  ),
+  rebuildWhileForeign: fc.boolean(),
+  rereads: fc.integer({ min: 1, max: 3 }),
+})
+type DomainRecoveryHistory =
+  typeof domainRecoveryHistory extends fc.Arbitrary<infer H> ? H : never
+const domainCut = (h: Pick<DomainRecoveryHistory, `size` | `above`>) =>
+  h.size - 1 - h.above
+
+function foreignValue(shape: ForeignShape, value: number): unknown {
+  if (shape === `array`) return [value]
+  if (shape === `pair`) return [value, 0]
+  if (shape === `string`) return String(value)
+  if (shape === `bigint`) return BigInt(value)
+  if (shape === `boolean`) return value > 0
+  if (shape === `date`) return new Date(value)
+  return { value }
+}
+
+/**
+ * The plan's snapshot reads, in order. Each names what is stored when it
+ * runs: the numeric rows the WHERE admits by arithmetic, the foreign rows
+ * whose membership the unindexed relation decides, and the stored-row count.
+ */
+type DomainRecoveryRead = {
+  label: string
+  numericMatches: Array<number>
+  foreignKeys: Array<number>
+  stored: number
+}
+function domainRecoveryReads(
+  h: DomainRecoveryHistory,
+): Array<DomainRecoveryRead> {
+  const c = domainCut(h)
+  // Rows are a plain Map from key to either a number or `foreign`.
+  const rows = new Map<number, number | `foreign`>()
+  for (let id = 0; id < h.size; id++) rows.set(id, id)
+  const reads: Array<DomainRecoveryRead> = []
+  const read = (label: string) =>
+    reads.push({
+      label,
+      numericMatches: [...rows]
+        .filter(([, value]) => value !== `foreign` && value > c)
+        .map(([key]) => key)
+        .sort((a, b) => a - b),
+      foreignKeys: [...rows]
+        .filter(([, value]) => value === `foreign`)
+        .map(([key]) => key)
+        .sort((a, b) => a - b),
+      stored: rows.size,
+    })
+  read(`numeric rows only`)
+  h.foreign.forEach((_, i) => {
+    rows.set(h.size + i, `foreign`)
+    read(`foreign row ${i} inserted`)
+  })
+  if (h.rebuildWhileForeign) read(`rebuilt while foreign`)
+  h.foreign.forEach(({ retirement, updateOffset }, i) => {
+    if (retirement === `delete`) rows.delete(h.size + i)
+    else rows.set(h.size + i, c + updateOffset)
+    for (let n = 0; n < h.rereads; n++) read(`foreign row ${i} ${retirement}d`)
+  })
+  read(`rebuilt after retirement`)
+  return reads
+}
+
+/** The scan law's owed count: none unless a foreign value is stored. */
+const owedScan = (read: DomainRecoveryRead) =>
+  read.foreignKeys.length > 0 ? read.stored : 0
+
+const domainRecoveryStates = {
+  retired: (index: string, retirement: string) =>
+    `${index} ${retirement} retires the last foreign value`,
+  rebuilt: (index: string) =>
+    `${index} rebuilt while a foreign value is stored`,
+  remaining: (index: string) =>
+    `${index} retirement leaves another foreign value stored`,
+  shape: (shape: ForeignShape) => `${shape} foreign value read`,
+}
+const domainIndexes = [`basic`, `btree`] as const
+const domainRetirements = [`delete`, `update`] as const
+const domainRecoveryConstructions = [
+  ...domainIndexes.flatMap((index) =>
+    domainRetirements.map((retirement) => ({
+      name: domainRecoveryStates.retired(index, retirement),
+      enters: [domainRecoveryStates.retired(index, retirement)],
+      build: (base: DomainRecoveryHistory): DomainRecoveryHistory => ({
+        ...base,
+        index,
+        foreign: base.foreign.map((row) => ({ ...row, retirement })),
+      }),
+    })),
+  ),
+  ...domainIndexes.map((index) => ({
+    name: domainRecoveryStates.rebuilt(index),
+    enters: [domainRecoveryStates.rebuilt(index)],
+    build: (base: DomainRecoveryHistory): DomainRecoveryHistory => ({
+      ...base,
+      index,
+      rebuildWhileForeign: true,
+    }),
+  })),
+  ...domainIndexes.map((index) => ({
+    name: domainRecoveryStates.remaining(index),
+    enters: [domainRecoveryStates.remaining(index)],
+    build: (base: DomainRecoveryHistory): DomainRecoveryHistory => ({
+      ...base,
+      index,
+      foreign: [base.foreign[0]!, base.foreign[1] ?? base.foreign[0]!],
+    }),
+  })),
+  ...foreignShapes.map((shape) => ({
+    name: domainRecoveryStates.shape(shape),
+    enters: [domainRecoveryStates.shape(shape)],
+    build: (base: DomainRecoveryHistory): DomainRecoveryHistory => ({
+      ...base,
+      foreign: [{ ...base.foreign[0]!, shape }, ...base.foreign.slice(1)],
+    }),
+  })),
+]
+// The old test's eight cases: one array `[size + 5]` above the cut
+// `size - 2`, retired by a delete or by an update to 0, then three snapshots
+// and a rebuild.
+const domainRecoveryFixed = domainIndexes.flatMap((index) =>
+  [100, 10_000].flatMap((size) =>
+    domainRetirements.map((retirement) => ({
+      name: `${index} restores range lookup after ${retirement} in ${size} rows`,
+      history: {
+        index,
+        size,
+        above: 1,
+        foreign: [
+          {
+            shape: `array` as const,
+            offset: 7,
+            retirement,
+            updateOffset: retirement === `update` ? 2 - size : 0,
+          },
+        ],
+        rebuildWhileForeign: false,
+        rereads: 3,
+      } satisfies DomainRecoveryHistory,
+    })),
+  ),
+)
+
+type DomainRecoverySnapshot = {
+  label: string
+  keys: Array<number>
+  admitted: Array<number>
+  scanned: number
+}
+
+/**
+ * The driver syncs the numeric rows, creates the index, and then applies the
+ * plan through sync transactions. A second Collection with no index receives
+ * only the foreign rows, so its snapshot is the unindexed answer for them.
+ * A row updated back to a number leaves that Collection. Each snapshot records
+ * the indexed keys, the unindexed foreign keys, and the rows the indexed
+ * Collection visited. Reach names production facts: what
+ * `collection.get` holds at each read.
+ */
+async function receiveDomainRecovery(
+  h: DomainRecoveryHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  type DomainRow = { id: number; value: unknown }
+  const c = domainCut(h)
+  const syncs: Array<Parameters<SyncConfig<DomainRow>[`sync`]>[0]> = []
+  const open = (initial: number) =>
+    createCollection<DomainRow>({
+      getKey: (row) => row.id,
+      autoIndex: `off`,
+      sync: {
+        sync: (context) => {
+          syncs.push(context)
+          context.begin()
+          for (let id = 0; id < initial; id++)
+            context.write({ type: `insert`, value: { id, value: id } })
+          context.commit()
+          context.markReady()
+        },
+      },
+    })
+  const indexed = open(h.size)
+  const reference = open(0)
+  try {
+    await indexed.preload()
+    await reference.preload()
+    const [indexedSync, referenceSync] = syncs as [
+      (typeof syncs)[number],
+      (typeof syncs)[number],
+    ]
+    const index = indexed.createIndex((row) => row.value, {
+      indexType: h.index === `basic` ? BasicIndex : BTreeIndex,
+    })
+    let scanned = 0
+    const entries = indexed.entries.bind(indexed)
+    indexed.entries = function* () {
+      for (const entry of entries()) {
+        scanned++
+        yield entry
+      }
+    } as typeof indexed.entries
+    const storedEntries = indexed._state.visitEntriesPassing.bind(
+      indexed._state,
+    )
+    indexed._state.visitEntriesPassing = function (prefilter, visit) {
+      storedEntries((row) => {
+        scanned++
+        return prefilter(row)
+      }, visit)
+    }
+    const where = new Func<boolean>(`gt`, [
+      new PropRef([`value`]),
+      new Value(c),
+    ])
+    // `currentStateAsChanges` is typed `void` for an unready Collection.
+    const keysOf = (collection: typeof indexed) =>
+      (
+        (collection.currentStateAsChanges({ where }) as
+          Array<{ key: string | number }> | undefined) ?? []
+      )
+        .map(({ key }) => Number(key))
+        .sort((a, b) => a - b)
+    // The foreign rows that production still stores with a non-number value.
+    const foreignStored = () =>
+      h.foreign.filter((_, i) => {
+        const value = indexed.get(h.size + i)?.value
+        return value !== undefined && typeof value !== `number`
+      })
+    const read = (label: string) => {
+      for (const { shape } of foreignStored())
+        observe(`reach`, domainRecoveryStates.shape(shape))
+      scanned = 0
+      const keys = keysOf(indexed)
+      const visited = scanned
+      observe(`range snapshot`, {
+        label,
+        keys,
+        admitted: keysOf(reference),
+        scanned: visited,
+      } satisfies DomainRecoverySnapshot)
+    }
+    type DomainChange =
+      | { type: `insert` | `update`; value: DomainRow }
+      | { type: `delete`; key: number }
+    const commit = (context: (typeof syncs)[number], change: DomainChange) => {
+      context.begin()
+      context.write(change)
+      context.commit()
+    }
+    // The reference holds only the rows that are foreign now, so a row
+    // updated back to a number leaves it: its membership is arithmetic.
+    const write = (change: DomainChange) => {
+      commit(indexedSync, change)
+      commit(
+        referenceSync,
+        change.type === `update`
+          ? { type: `delete`, key: change.value.id }
+          : change,
+      )
+    }
+    read(`numeric rows only`)
+    h.foreign.forEach(({ shape, offset }, i) => {
+      write({
+        type: `insert`,
+        value: { id: h.size + i, value: foreignValue(shape, c + offset) },
+      })
+      read(`foreign row ${i} inserted`)
+    })
+    if (h.rebuildWhileForeign) {
+      if (foreignStored().length > 0)
+        observe(`reach`, domainRecoveryStates.rebuilt(h.index))
+      index.build(entries())
+      read(`rebuilt while foreign`)
+    }
+    h.foreign.forEach(({ retirement, updateOffset }, i) => {
+      const before = foreignStored().length
+      write(
+        retirement === `delete`
+          ? { type: `delete`, key: h.size + i }
+          : {
+              type: `update`,
+              value: { id: h.size + i, value: c + updateOffset },
+            },
+      )
+      const after = foreignStored().length
+      if (before > 0 && after === 0)
+        observe(`reach`, domainRecoveryStates.retired(h.index, retirement))
+      if (after > 0 && after < before)
+        observe(`reach`, domainRecoveryStates.remaining(h.index))
+      for (let n = 0; n < h.rereads; n++)
+        read(`foreign row ${i} ${retirement}d`)
+    })
+    index.build(entries())
+    read(`rebuilt after retirement`)
+  } finally {
+    await indexed.cleanup()
+    await reference.cleanup()
+  }
+}
+
+const snapshotsOf = (observations: ReadonlyArray<Observation>) =>
+  observations
+    .filter((o) => o.checkpoint === `range snapshot`)
+    .map((o) => o.value as DomainRecoverySnapshot)
+const domainRecoveryHistories = {
+  arbitrary: domainRecoveryHistory,
+  runs: 30,
+  fixedSeeds: [24910015],
+  states: [
+    ...domainIndexes.flatMap((index) =>
+      domainRetirements.map((retirement) =>
+        domainRecoveryStates.retired(index, retirement),
+      ),
+    ),
+    ...domainIndexes.map(domainRecoveryStates.rebuilt),
+    ...domainIndexes.map(domainRecoveryStates.remaining),
+    ...foreignShapes.map(domainRecoveryStates.shape),
+  ],
+  constructed: domainRecoveryConstructions,
+  fixed: domainRecoveryFixed,
+}
+const domainRecoveryLabel = (read: DomainRecoveryRead, i: number) =>
+  `snapshot ${i} (${read.label})`
+
+oracleProperty({
+  id: `ordered-work.index-domain-recovery-rows`,
+  law: {
+    statement: `For every BasicIndex or BTreeIndex history on a numeric field that stores, rebuilds and retires foreign values, each gt range snapshot holds exactly the numeric rows above the cut and exactly the foreign rows that the same WHERE admits without an index.`,
+    authority: `IndexInterface.canOptimizeRangeFor and supportsRangeOptimization (an index must not omit matching rows; callers fall back to a full scan); docs/guides/live-queries.md gt for numbers; the old index-domain-recovery-work test, adopted into this owner by maintainer decision, 2026-12-15.`,
+    limits: `One gt predicate on a top-level numeric field; sync writes; seven foreign shapes, whose membership is the unindexed relation, not a stated rule; no ordered, limited or optimistic snapshot.`,
+  },
+  owns: [
+    'src/indexes/base-index.ts#BaseIndex.canOptimizeRangeFor',
+    'src/indexes/base-index.ts#BaseIndex.addRangeValue',
+    'src/indexes/base-index.ts#BaseIndex.removeRangeValue',
+    'src/indexes/base-index.ts#BaseIndex.clearRangeValues',
+    'src/indexes/basic-index.ts#BasicIndex.add',
+    'src/indexes/basic-index.ts#BasicIndex.remove',
+    'src/indexes/basic-index.ts#BasicIndex.update',
+    'src/indexes/basic-index.ts#BasicIndex.build',
+    'src/indexes/basic-index.ts#BasicIndex.clear',
+    'src/indexes/btree-index.ts#BTreeIndex.add',
+    'src/indexes/btree-index.ts#BTreeIndex.remove',
+    'src/indexes/btree-index.ts#BTreeIndex.update',
+    'src/indexes/btree-index.ts#BTreeIndex.build',
+    'src/indexes/btree-index.ts#BTreeIndex.clear',
+  ],
+  histories: domainRecoveryHistories,
+  model: domainRecoveryReads,
+  driver: receiveDomainRecovery,
+  // The relation: the indexed keys are the model's numeric matches plus the
+  // foreign rows the unindexed Collection admits, which must be stored ones.
+  check: (_h, observations, reads) => {
+    const snapshots = snapshotsOf(observations)
+    for (const [i, read] of reads.entries()) {
+      const actual = snapshots[i]
+      const checkpoint = domainRecoveryLabel(read, i)
+      const strays = (actual?.admitted ?? []).filter(
+        (key) => !read.foreignKeys.includes(key),
+      )
+      const verdict =
+        differs(checkpoint, `range snapshot rows`, actual?.label, read.label) ??
+        differs(checkpoint, `range snapshot rows`, strays, []) ??
+        differs(
+          checkpoint,
+          `range snapshot rows`,
+          actual?.keys,
+          [...read.numericMatches, ...(actual?.admitted ?? [])].sort(
+            (a, b) => a - b,
+          ),
+        )
+      if (verdict) return verdict
+    }
+    return (
+      differs(
+        `range snapshots`,
+        `range snapshot rows`,
+        snapshots.length,
+        reads.length,
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      name: `rejects an indexed snapshot that drops a matching numeric row`,
+      history: { fixed: domainRecoveryFixed[0]!.name },
+      law: `range snapshot rows`,
+      corrupt: (trace) =>
+        trace.map((o, i) =>
+          o.checkpoint === `range snapshot` &&
+          i === trace.findIndex((p) => p.checkpoint === `range snapshot`)
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as DomainRecoverySnapshot),
+                  keys: (o.value as DomainRecoverySnapshot).keys.slice(1),
+                },
+              }
+            : o,
+        ),
+    },
+    {
+      name: `rejects an indexed snapshot that omits an admitted foreign row`,
+      history: { fixed: domainRecoveryFixed[0]!.name },
+      law: `range snapshot rows`,
+      corrupt: (trace) =>
+        trace.map((o) => {
+          if (o.checkpoint !== `range snapshot`) return o
+          const snapshot = o.value as DomainRecoverySnapshot
+          return {
+            ...o,
+            value: {
+              ...snapshot,
+              keys: snapshot.keys.filter(
+                (key) => !snapshot.admitted.includes(key),
+              ),
+            },
+          }
+        }),
+    },
+  ],
+  timeout: 120_000,
+})
+
+oracleProperty({
+  id: `ordered-work.index-domain-recovery-scan`,
+  law: {
+    statement: `For every BasicIndex or BTreeIndex history on a numeric field that stores, rebuilds and retires foreign values, a gt range snapshot reads no stored row while every indexed value is a number, and reads each stored row exactly once while a foreign value is stored.`,
+    authority: `IndexInterface.canOptimizeRangeFor and supportsRangeOptimization (a mixed domain falls back to a full scan); the old index-domain-recovery-work test (scan counts 0, size + 1, 0, 0), adopted into this owner by maintainer decision, 2026-12-15.`,
+    limits: `Unordered gt snapshots on a top-level numeric field; sync writes; counts rows that the stored-row traversal and entries() visit, not index node visits; no ordered, limited or optimistic snapshot.`,
+  },
+  owns: [
+    'src/indexes/base-index.ts#BaseIndex.canOptimizeRangeFor',
+    'src/indexes/base-index.ts#BaseIndex.addRangeValue',
+    'src/indexes/base-index.ts#BaseIndex.removeRangeValue',
+    'src/indexes/base-index.ts#BaseIndex.clearRangeValues',
+    'src/indexes/basic-index.ts#BasicIndex.add',
+    'src/indexes/basic-index.ts#BasicIndex.remove',
+    'src/indexes/basic-index.ts#BasicIndex.update',
+    'src/indexes/basic-index.ts#BasicIndex.build',
+    'src/indexes/basic-index.ts#BasicIndex.clear',
+    'src/indexes/btree-index.ts#BTreeIndex.add',
+    'src/indexes/btree-index.ts#BTreeIndex.remove',
+    'src/indexes/btree-index.ts#BTreeIndex.update',
+    'src/indexes/btree-index.ts#BTreeIndex.build',
+    'src/indexes/btree-index.ts#BTreeIndex.clear',
+  ],
+  histories: domainRecoveryHistories,
+  model: domainRecoveryReads,
+  driver: receiveDomainRecovery,
+  check: (_h, observations, reads) => {
+    const snapshots = snapshotsOf(observations)
+    for (const [i, read] of reads.entries()) {
+      const verdict = differs(
+        domainRecoveryLabel(read, i),
+        `range snapshot scan`,
+        { label: snapshots[i]?.label, scanned: snapshots[i]?.scanned },
+        { label: read.label, scanned: owedScan(read) },
+      )
+      if (verdict) return verdict
+    }
+    return (
+      differs(
+        `range snapshots`,
+        `range snapshot scan`,
+        snapshots.length,
+        reads.length,
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      name: `rejects a snapshot that keeps scanning after the foreign value retires`,
+      history: { constructed: domainRecoveryStates.retired(`basic`, `delete`) },
+      law: `range snapshot scan`,
+      corrupt: (trace, h) => {
+        const owed = domainRecoveryReads(h)
+        let i = -1
+        return trace.map((o) => {
+          if (o.checkpoint !== `range snapshot`) return o
+          i++
+          const read = owed[i]!
+          return read.foreignKeys.length === 0 && i > h.foreign.length
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as DomainRecoverySnapshot),
+                  scanned: read.stored,
+                },
+              }
+            : o
+        })
+      },
+    },
+    {
+      name: `rejects a snapshot that trusts the index while a foreign value is stored`,
+      history: { constructed: domainRecoveryStates.retired(`btree`, `update`) },
+      law: `range snapshot scan`,
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === `range snapshot` &&
+          (o.value as DomainRecoverySnapshot).label === `foreign row 0 inserted`
+            ? {
+                ...o,
+                value: { ...(o.value as DomainRecoverySnapshot), scanned: 0 },
+              }
+            : o,
+        ),
+    },
+  ],
+  timeout: 120_000,
 })
