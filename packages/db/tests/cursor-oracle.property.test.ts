@@ -4030,12 +4030,19 @@ oracleProperty({
  *
  * The histories read through an unindexed bounded or unbounded scan, through
  * a BTreeIndex with the collation built before the read, and through the
- * eager index that the first read builds. The collation deletes one row in an
- * open optimistic transaction at its first, second or third call. The driver
- * records the snapshot's keys and names, or the class of its error, and
- * whether the row is gone after the read. Constructed histories delete the
- * first row of the order at the first call, on each route, so every read owes
- * that row; one deletes the last row of a one-row answer instead.
+ * eager index that the first read builds. The collation deletes one row at
+ * its first, second or third call, in an open optimistic transaction or by
+ * committing a sync delete, alone or in a large batch with deletes of keys
+ * that the Collection never held. A sync delete removes the row's key from
+ * the synced order under an open iteration, so a scan, or the build of the
+ * eager index, that reads on misses the row after it, which the answer may
+ * need even when the deleted row was outside it. The driver records the
+ * snapshot's keys and names, or the class of its error, and whether the row
+ * is gone after the read. Constructed histories delete the first row of the
+ * order at the first call, on each route, so every read owes that row; four
+ * delete the last row of a one-row answer instead: one optimistically, and
+ * three by a sync delete that a bounded scan, alone or batched, and an eager
+ * first read pass over.
  *
  * Limits: a collation that inserts or updates a row, a WHERE, optimistic rows
  * other than the delete, a subscription's snapshot request, and the index's
@@ -4047,9 +4054,13 @@ type DeletingCase = {
   limit: number | undefined
   // Row `key` has the name of letter `ranks[key]`; every name is distinct.
   ranks: Array<number>
-  // The key the collation deletes, and the call at which it deletes it.
+  // The key the collation deletes, the call at which it deletes it, and
+  // whether it deletes in an open optimistic transaction, commits a sync
+  // delete, or commits it in a batch with deletes of keys the Collection never
+  // held.
   victim: number
   call: number
+  writer: `optimistic` | `sync` | `sync batch`
 }
 type DeletingSnapshot = Array<[number, string]> | string
 type DeletingAnswers = {
@@ -4063,6 +4074,8 @@ const deletingLaw = `deleting order callback`
 const nameOf = (value: { name: string } | undefined) => value?.name ?? `missing`
 const deletedDuringRead = `threw CollectionChangedDuringSnapshotError`
 const nameOfRank = (rank: number) => String.fromCharCode(97 + rank)
+// Deletes of absent keys that make a sync batch large.
+const largeSyncBatch = 600
 
 // The ordered prefix of the rows by name, without the deleted row after it.
 function deletingAnswers(
@@ -4091,6 +4104,7 @@ async function driveDeletingOrder(
   history: ReadonlyHistory<DeletingCase>,
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
+  let syncDelete: (key: number) => void = () => {}
   const collection = createCollection<{ key: number; name: string }, number>({
     getKey: (value) => value.key,
     autoIndex: history.route === `eager` ? `eager` : `off`,
@@ -4103,6 +4117,16 @@ async function driveDeletingOrder(
         )
         commit()
         markReady()
+        syncDelete = (key) => {
+          begin()
+          write({ type: `delete`, key })
+          // A large batch applies its writes before it orders the keys again,
+          // the path a sync source's bulk load takes.
+          if (history.writer === `sync batch`)
+            for (let absent = 0; absent < largeSyncBatch; absent++)
+              write({ type: `delete`, key: history.ranks.length + absent })
+          commit()
+        }
       },
     },
   })
@@ -4119,7 +4143,9 @@ async function driveDeletingOrder(
     compare: (left: string, right: string) => {
       if (armed && ++calls === history.call) {
         armed = false
-        transaction.mutate(() => collection.delete(history.victim))
+        if (history.writer === `optimistic`)
+          transaction.mutate(() => collection.delete(history.victim))
+        else syncDelete(history.victim)
       }
       return left < right ? -1 : left > right ? 1 : 0
     },
@@ -4207,6 +4233,11 @@ const deletingCase: fc.Arbitrary<DeletingCase> = fc.record({
   }),
   victim: fc.integer({ min: 0, max: 5 }),
   call: fc.integer({ min: 1, max: 3 }),
+  writer: fc.constantFrom(
+    `optimistic` as const,
+    `sync` as const,
+    `sync batch` as const,
+  ),
 })
 
 // The collation deletes a row that exists.
@@ -4240,7 +4271,7 @@ oracleProperty({
   law: {
     statement: `For every ordered snapshot whose custom collation deletes a row of the Collection during currentStateAsChanges, the snapshot returns the ordered answer of the Collection after the delete or throws CollectionChangedDuringSnapshotError, and never returns a change whose row is missing; a snapshot whose collation deleted no row returns the answer before it.`,
     authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a snapshot whose comparator deletes a row mid-read throws, and does not return { key, value: undefined }. StringCollationConfig: custom comparators must remain deterministic and immutable. cursor.filtered-bounded-scan: the snapshot is the ordered prefix of the visible rows.`,
-    limits: `One to six rows with distinct one-letter names, ascending or descending, limits 1 to 4 or none; the collation deletes one synced row in an open optimistic transaction at its first, second or third call, on an unindexed scan, a BTreeIndex built before the read with the collation, or the eager index the first read builds. Inserts and updates by the collation, a WHERE, other optimistic rows, a subscription's snapshot request and the index's state after the read are outside.`,
+    limits: `One to six rows with distinct one-letter names, ascending or descending, limits 1 to 4 or none; the collation deletes one synced row in an open optimistic transaction or by a sync commit, alone or with 600 deletes of absent keys, at its first, second or third call, on an unindexed scan, a BTreeIndex built before the read with the collation, or the eager index the first read builds. Inserts and updates by the collation, a WHERE, other optimistic rows, a subscription's snapshot request and the index's state after the read are outside.`,
   },
   owns: [`src/collection/change-events.ts#currentStateAsChanges`],
   histories: {
@@ -4272,6 +4303,47 @@ oracleProperty({
         enters: [deletingStates.eager],
         build: (history): DeletingCase =>
           deleteAt(history, { route: `eager`, limit: 2 }),
+      },
+      {
+        name: `a bounded scan's sync delete passes its answer`,
+        enters: [deletingStates.outside],
+        build: (history): DeletingCase =>
+          deleteAt(
+            history,
+            { route: `scan`, limit: 1, ranks: [2, 1, 0], writer: `sync` },
+            -1,
+          ),
+      },
+      {
+        name: `a bounded scan's batched sync delete passes its answer`,
+        enters: [deletingStates.outside],
+        build: (history): DeletingCase =>
+          deleteAt(
+            history,
+            {
+              route: `scan`,
+              limit: 1,
+              ranks: [2, 1, 0],
+              writer: `sync batch`,
+            },
+            -1,
+          ),
+      },
+      {
+        name: `an eager first read's sync delete passes its answer`,
+        enters: [deletingStates.outside],
+        build: (history): DeletingCase =>
+          deleteAt(
+            history,
+            {
+              direction: `asc`,
+              route: `eager`,
+              limit: 1,
+              ranks: [3, 1, 0, 2],
+              writer: `sync`,
+            },
+            -1,
+          ),
       },
       {
         name: `a one-row scan deletes the last row`,

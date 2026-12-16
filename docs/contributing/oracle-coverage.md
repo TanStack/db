@@ -11661,12 +11661,16 @@ snapshot request are outside.
 
 Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a snapshot whose
 comparator deletes a row of the Collection while it reads throws, and does
-not return `{ key, value: undefined }`. The read throws only when a row it
-returns is gone: a delete outside a bounded scan's returned prefix lets the
-snapshot return normally, which the law allows. `cursor.deleting-order-callback`
-owns it over `currentStateAsChanges` and `CollectionChangedDuringSnapshotError`
-(error 266). A custom string collation deletes one synced row in an open
-optimistic transaction at its first, second or third call, on an unindexed
+not return `{ key, value: undefined }`. The read throws when a row it
+returns is gone, and when a sync write removed a key from the synced key
+order while a scan or an index build iterated it: the open iterator then
+skips the key after the removed one. An optimistic delete outside a bounded scan's returned
+prefix lets the snapshot return normally, which the law allows.
+`cursor.deleting-order-callback` owns it over `currentStateAsChanges` and
+`CollectionChangedDuringSnapshotError` (error 266). A custom string collation
+deletes one synced row in an open optimistic transaction or by a sync commit,
+alone or in a large batch with deletes of absent keys, at its first, second or
+third call, on an unindexed
 bounded or unbounded scan, a BTreeIndex built before the read with the
 collation, or the eager index the first read builds. The snapshot owes the
 ordered answer after the delete or the error, and never a change whose row
@@ -11676,11 +11680,15 @@ the collation ran, so the model allows both. The read throws when a key it
 chose has no row: the keys come from an index or a scan of visible rows,
 so only a change during the read leaves one. Every route returned the
 missing row on the parent commit (12 of 377 units of the cursor oracle
-failed, all in this property).
+failed, all in this property). A sync delete that a bounded scan or the eager
+index build passed over returned the wrong row before the order check (6 of
+399 units failed).
 
-Limits: a collation that inserts or updates a row is a breach of
-`StringCollationConfig` that the read does not detect, and its answer is not
-judged; a WHERE, other optimistic rows, a subscription's snapshot request and
+Limits: a collation that inserts or updates a row optimistically is a breach
+of `StringCollationConfig` that the read does not detect, and its answer is
+not judged, and so is a sync insert. A sync update under the Collection's
+`compare` removes its old slot and throws, but no history writes one. A loop over `collection.keys()` that writes the
+Collection still skips keys; the read check does not change that. A WHERE, other optimistic rows, a subscription's snapshot request and
 the index's own state after the read are outside.
 
 ### An index read that fails on removal (retired 2026-12-11)
