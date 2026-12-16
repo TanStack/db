@@ -1120,12 +1120,12 @@ async function runPublicationHistory(
         throwing.onCall?.()
         throw throwing.failure
       },
-      {
-        includeInitialState: false,
-        ...(throwing.filtered
-          ? { where: (row: { id: RowKey }) => eq(row.id, `a`) }
-          : {}),
-      },
+      throwing.filtered
+        ? {
+            includeInitialState: false,
+            where: (row) => eq(row.id, `a`),
+          }
+        : { includeInitialState: false },
     )
   }
   const subscription = collection.subscribeChanges(
