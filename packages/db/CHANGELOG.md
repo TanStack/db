@@ -1,5 +1,20 @@
 # @tanstack/db
 
+## 1.0.0-rc.1.10
+
+### Patch Changes
+
+- Speed up bulk sync hydration and join batch updates by skipping unchanged lazy join-demand recomputation, performing single-pass BTree index insertions, and avoiding unnecessary allocations and scans during initial sync commits and primitive comparisons. ([#2582](https://github.com/TanStack/db/pull/2582))
+
+  Avoid duplicate lazy join requests after successful truncate or reload replay.
+
+- Reduce the time for optimistic updates that replace a whole field on a plain row. Preserve edits through shared references in replacement arrays, objects, Maps, and Sets without changing the original row. A new object replaces the old one even when their contents match. Later edits through a saved reference to the old object no longer affect that field. ([#2574](https://github.com/TanStack/db/pull/2574))
+
+- Reduce per-row work for projections, joins, expression evaluation, comparisons, and key serialization. Keep the same public key for a joined row when different parent contexts include it. ([#2573](https://github.com/TanStack/db/pull/2573))
+
+- Updated dependencies [[`afa53c0`](https://github.com/TanStack/db/commit/afa53c04a56479900040b12606a0466f19483e21)]:
+  - @tanstack/db-ivm@1.0.0-rc.1.7
+
 ## 1.0.0-rc.1.9
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @tanstack/db-ivm
 
+## 1.0.0-rc.1.7
+
+### Patch Changes
+
+- Reduce per-row work for projections, joins, expression evaluation, comparisons, and key serialization. Keep the same public key for a joined row when different parent contexts include it. ([#2573](https://github.com/TanStack/db/pull/2573))
+
 ## 1.0.0-rc.1.6
 
 ### Patch Changes

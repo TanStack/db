@@ -1,5 +1,15 @@
 # @tanstack/supabase-db-collection
 
+## 1.0.0-rc.1.3
+
+### Patch Changes
+
+- Publish the Supabase collection package after renewing its trusted publisher configuration. ([#2589](https://github.com/TanStack/db/pull/2589))
+
+- Updated dependencies [[`876fb87`](https://github.com/TanStack/db/commit/876fb877218291c0d6bacee648cde30db8971255), [`32f9278`](https://github.com/TanStack/db/commit/32f927878577ddcd33773a50c20d067611386a52), [`afa53c0`](https://github.com/TanStack/db/commit/afa53c04a56479900040b12606a0466f19483e21)]:
+  - @tanstack/db@1.0.0-rc.1.10
+  - @tanstack/query-db-collection@1.5.5
+
 ## 1.0.0-rc.1.2
 
 ### Patch Changes
