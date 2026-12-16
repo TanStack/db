@@ -728,8 +728,7 @@ class LiveQueryObserverImpl<
             // one listener's bug stops neither the other listeners nor the
             // writer (issue #2602).
             const bootstrap = subRecord.seeded !== true
-            if ((publication.changes?.length ?? 0) > 0)
-              subRecord.seeded = true
+            if ((publication.changes?.length ?? 0) > 0) subRecord.seeded = true
             try {
               subRecord.listener(publication.changes)
             } catch (error) {
