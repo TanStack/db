@@ -880,12 +880,25 @@ class PooledLiveQuery {
       } catch (error) {
         reportUncaught(error)
       }
-    try {
-      if (changes.length > 0)
-        for (const deliver of [...this.deliveries]) deliver(changes)
-    } finally {
-      this.waiting = undefined
-      for (const run of waiting) run()
+    // Each subscriber gets its own call, and a throw is reported uncaught,
+    // as the status listeners above: a view's bug stops neither its other
+    // subscribers nor the reload (issue #2602). A write a listener queued
+    // runs too, waiting behind the reconciliation as its own call.
+    if (changes.length > 0)
+      for (const deliver of [...this.deliveries]) {
+        try {
+          deliver(changes)
+        } catch (error) {
+          reportUncaught(error)
+        }
+      }
+    this.waiting = undefined
+    for (const run of waiting) {
+      try {
+        run()
+      } catch (error) {
+        reportUncaught(error)
+      }
     }
   }
 

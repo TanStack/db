@@ -388,7 +388,12 @@ function replay(history: FailureHistory): {
 // both created at once. On each, an app status listener that throws
 // subscribes first: a live-query Collection's emitter gives every listener
 // its own call and reports a throw as uncaught, and the driver swallows and
-// counts those reports. The view is observed in wholesale mode, as the
+// counts those reports. Every view also carries an app change subscriber
+// that throws, attached before its observers: it receives the rows a reload
+// reconciles, and its throw must change nothing for the view's other
+// subscribers or the reload itself (issue #2602, the DOM EventTarget
+// model); the driver counts one uncaught report per call. The view is
+// observed in wholesale mode, as the
 // adapters observe it, and by a granular subscriber that folds its changes
 // and records each one that contradicts what it holds. A reload calls the
 // view's public Collection's `reload()`, reads the view, then reloads the
@@ -413,25 +418,44 @@ const seenRows = (rows: Iterable<unknown>) =>
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 let serial = 0
 
-const appListenerError = `app status listener threw`
+const appStatusListenerError = `app status listener threw`
 function throwingStatusListener(): void {
-  throw new Error(appListenerError)
+  throw new Error(appStatusListenerError)
+}
+const appChangeListenerError = `app change listener threw`
+// A view's app change subscriber, standing for a component whose render
+// path has a bug; the driver counts its calls and their uncaught reports.
+function throwingChangeListener(): void {
+  throw new Error(appChangeListenerError)
 }
 // Swallows the uncaught reports of the throwing app listeners, which core
-// queues as microtasks; any other error still throws.
-function swallowAppListenerErrors(): () => void {
+// queues as microtasks, counting each by its message; any other error
+// still throws.
+function swallowAppListenerErrors(): {
+  reports: (message: string) => number
+  restore: () => void
+} {
   const original = globalThis.queueMicrotask
+  const counts = new Map<string, number>()
   globalThis.queueMicrotask = (callback) =>
     original(() => {
       try {
         callback()
       } catch (error) {
-        if ((error as Error | undefined)?.message !== appListenerError)
+        const message = (error as Error | undefined)?.message
+        if (
+          message !== appStatusListenerError &&
+          message !== appChangeListenerError
+        )
           throw error
+        counts.set(message, (counts.get(message) ?? 0) + 1)
       }
     })
-  return () => {
-    globalThis.queueMicrotask = original
+  return {
+    reports: (message) => counts.get(message) ?? 0,
+    restore: () => {
+      globalThis.queueMicrotask = original
+    },
   }
 }
 
@@ -439,7 +463,10 @@ async function runFailure(
   plan: FailurePlan,
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
-  const restore = swallowAppListenerErrors()
+  const capture = swallowAppListenerErrors()
+  const restore = capture.restore
+  // How many batches the views' throwing change subscribers received.
+  let changeListenerCalls = 0
   const source = makeControlledSource<Row>(
     createCollection,
     `pooled-failure-${serial++}`,
@@ -466,6 +493,16 @@ async function runFailure(
         `status:change`,
         throwingStatusListener,
       )
+      // The throwing app change subscriber attaches before the observers,
+      // so a delivery that stops at its throw leaves them without the batch.
+      ;(
+        view as unknown as {
+          subscribeChanges: (callback: () => void) => { unsubscribe: () => void }
+        }
+      ).subscribeChanges(() => {
+        changeListenerCalls++
+        throwingChangeListener()
+      })
       const observer = createLiveQueryObserver(view as any, {
         mode: `wholesale`,
       })
@@ -568,6 +605,11 @@ async function runFailure(
       else source.remove(step.row)
       await record(`step ${index}`)
     }
+    await settle()
+    observe(`app change listener reports`, {
+      calls: changeListenerCalls,
+      reports: capture.reports(appChangeListenerError),
+    })
   }, [
     () =>
       peers.forEach(({ observer, granular }) => {
@@ -604,6 +646,19 @@ function checkFailure(
       `production error`,
       `production threw: ${JSON.stringify(thrown.value)}`,
       law,
+    )
+  // A view's throwing change subscriber changes nothing (issue #2602): one
+  // uncaught report per call, and the reload that reconciles a held view
+  // still delivers to the view's other subscribers, which the checkpoints
+  // above compare.
+  const reports = trace.find(
+    (entry) => entry.checkpoint === `app change listener reports`,
+  )?.value as { calls: number; reports: number } | undefined
+  if (reports && reports.calls !== reports.reports)
+    return violation(
+      `app change listener reports`,
+      `the throwing change subscriber received ${reports.calls} batches and was reported uncaught ${reports.reports} times`,
+      `throwing change subscriber`,
     )
   for (const { checkpoint, peers } of expected.checkpoints) {
     const seen = trace.find((entry) => entry.checkpoint === checkpoint)
@@ -697,7 +752,7 @@ oracleProperty({
   law: {
     statement: `For every history over an eager source whose first load fails, a pooled view created while its source has not loaded again shows status error and no rows until its own Collection reloads, and one created while the source loaded keeps the rows it showed at the failure and takes no later write until then; a view reloaded, or created after a reload, shows status ready and the source rows its query selects through later writes; and at every checkpoint each view shows the same status and rows as the live-query Collection created and reloaded with it.`,
     authority: `packages/db/src/query/live/ARCHITECTURE.md law 16 (a live query created after its source failed shows its status with no rows); docs/guides/error-handling.md ("call reload() to load again"); docs/guides/live-queries.md, pooling ("Results are the same with or without pooling."). Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a pooled view created over a failed source holds no rows only until its source loads again through a reload (decision 13), and a sync run's writes after its own fail() apply before readiness too (decision 17), and a live query at error, pooled or not, keeps the rows it held and takes no later write (decision 18).`,
-    limits: `One eager source of up to four rows on two teams whose first run fails, at once or after it loaded; up to three peers; no crash, unmount or residual conjunct; a reload only through a peer's own Collection, never through the source alone; health is judged only by whether each root shows an error, not at a cleanup; a throwing app listener only on status changes, not on row changes.`,
+    limits: `One eager source of up to four rows on two teams whose first run fails, at once or after it loaded; up to three peers; no crash, unmount or residual conjunct; a reload only through a peer's own Collection, never through the source alone; health is judged only by whether each root shows an error, not at a cleanup; a throwing app listener on status changes, and on a view's own row changes.`,
   },
   histories: {
     arbitrary: failureHistory,
