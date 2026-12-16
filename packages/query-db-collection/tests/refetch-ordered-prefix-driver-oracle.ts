@@ -794,7 +794,9 @@ export async function startRun(
         try {
           callback()
         } catch (error) {
-          if ((error as Error | undefined)?.message === `change subscriber failed`)
+          if (
+            (error as Error | undefined)?.message === `change subscriber failed`
+          )
             applicationFailures.push(error)
           else throw error
         }

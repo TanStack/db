@@ -528,10 +528,7 @@ describe(`sync publication reentrancy`, () => {
   // The same grammar with every ready callback throwing after its write:
   // an `onFirstReady` effect rethrows through the commit; a `status:change`
   // listener's throw is reported uncaught (issue #2602).
-  oracleProperty<
-    (typeof throwingReadyCases)[number],
-    Verdict
-  >({
+  oracleProperty<(typeof throwingReadyCases)[number], Verdict>({
     id: `collection-sync.ready-truncate-throw`,
     law: {
       statement: `A ready callback that writes during a truncate and then throws still publishes, with the truncate batch, valid messages for every subscriber after the Collection is ready, ending at the overlay of active intents on the replacement rows; an onFirstReady effect rethrows through the commit with its write landed, while a status:change listener's throw is reported uncaught and the commit returns normally.`,
@@ -552,7 +549,6 @@ describe(`sync publication reentrancy`, () => {
       ),
     check: forwardAssertionJudgment,
   })
-
 
   oracleProperty({
     id: `collection-sync.reentrant-drain-bounded`,

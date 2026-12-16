@@ -111,7 +111,6 @@ describe(`local-only direct writes`, () => {
     expect(orders.get(1)?.value).toBe(`a`)
   })
 
-
   // A subscriber may write the key it was told about, as a normalizing or
   // rejecting subscriber does. The first write stored its rows before that,
   // so it completes and does not throw.

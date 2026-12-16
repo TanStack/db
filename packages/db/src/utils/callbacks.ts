@@ -16,9 +16,7 @@ export function runAllCallbacks(callbacks: Iterable<() => void>): void {
  * target reports a listener's throw: the other callbacks still run, and no
  * failure reaches the caller (maintainer decision, issue #2602).
  */
-export function runAllCallbacksUncaught(
-  callbacks: Iterable<() => void>,
-): void {
+export function runAllCallbacksUncaught(callbacks: Iterable<() => void>): void {
   for (const callback of callbacks) {
     try {
       callback()

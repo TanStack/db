@@ -484,7 +484,6 @@ describe(`sync publication reentrancy`, () => {
     }
   })
 
-
   // A sync function can make the Collection ready by calling markReady or
   // by committing a truncate. If a ready callback throws during sync entry,
   // the error surfaces once the sync function returns: the sync function

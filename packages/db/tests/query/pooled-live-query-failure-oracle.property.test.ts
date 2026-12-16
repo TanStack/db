@@ -168,7 +168,11 @@ type PlanStep =
   | { kind: `fail` }
   | { kind: `mount`; peer: number }
   | { kind: `reload`; peer: number }
-  | { kind: `reload-write` | `reload-delete` | `reload-drain-write`; peer: number; row: Row }
+  | {
+      kind: `reload-write` | `reload-delete` | `reload-drain-write`
+      peer: number
+      row: Row
+    }
   | { kind: `cleanup` }
 type FailurePlan = {
   history: FailureHistory
@@ -565,7 +569,9 @@ async function runFailure(
       // so a delivery that stops at its throw leaves them without the batch.
       const offThrowingChange = (
         view as unknown as {
-          subscribeChanges: (callback: () => void) => { unsubscribe: () => void }
+          subscribeChanges: (callback: () => void) => {
+            unsubscribe: () => void
+          }
         }
       ).subscribeChanges(() => {
         changeListenerCalls++
@@ -667,14 +673,16 @@ async function runFailure(
           // that queue, so a delete that overtakes a queued insert shows as
           // a delete of a row the subscriber does not hold.
           drainReactors.get(step.peer)?.arm(write.row)
-          off.push((entry.view as unknown as Collection).on(
-            `status:change`,
-            ({ status }) => {
-              if (written || status !== `ready`) return
-              written = true
-              source.insert(write.row)
-            },
-          ))
+          off.push(
+            (entry.view as unknown as Collection).on(
+              `status:change`,
+              ({ status }) => {
+                if (written || status !== `ready`) return
+                written = true
+                source.insert(write.row)
+              },
+            ),
+          )
         } else {
           off.push(
             (entry.view as unknown as Collection).on(

@@ -1112,8 +1112,7 @@ async function runPublicationHistory(
   // writer's commit below.
   const throwing = runOptions.throwingSubscriber
   let throwingSubscription:
-    | ReturnType<typeof collection.subscribeChanges>
-    | undefined
+    ReturnType<typeof collection.subscribeChanges> | undefined
   if (throwing) {
     throwingSubscription = collection.subscribeChanges(
       () => {
@@ -3293,10 +3292,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       arbitrary: throwingSubscriberHistoryArbitrary,
       runs: 40,
       fixedSeeds: [31426021],
-      states: [
-        `throwing-subscriber-batch`,
-        `throwing-subscriber-empty-ready`,
-      ],
+      states: [`throwing-subscriber-batch`, `throwing-subscriber-empty-ready`],
       constructed: [
         {
           name: `a source write reaches a throwing subscriber`,
@@ -3349,21 +3345,18 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
           let calls = 0
           const capture = captureUncaughtReports()
           try {
-            await runPublicationHistory(
-              throwingSubscriberCommands(history),
-              {
-                historyName: `throwing subscriber ${
-                  history.filtered ? `filtered` : `unfiltered`
-                } failure ${history.failureIndex}`,
-                throwingSubscriber: {
-                  failure: throwingSubscriberFailures[history.failureIndex]!,
-                  filtered: history.filtered,
-                  onCall: () => {
-                    calls++
-                  },
+            await runPublicationHistory(throwingSubscriberCommands(history), {
+              historyName: `throwing subscriber ${
+                history.filtered ? `filtered` : `unfiltered`
+              } failure ${history.failureIndex}`,
+              throwingSubscriber: {
+                failure: throwingSubscriberFailures[history.failureIndex]!,
+                filtered: history.filtered,
+                onCall: () => {
+                  calls++
                 },
               },
-            )
+            })
             await flushPromises()
             expectUncaughtSubscriberReports(capture.uncaught(), [
               {
@@ -3376,9 +3369,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
           }
           if (calls > 0) observe(`reach`, `throwing-subscriber-batch`)
           if (
-            history.lifecycle.some(
-              (command) => command.type === `cleanup`,
-            ) &&
+            history.lifecycle.some((command) => command.type === `cleanup`) &&
             history.lifecycle.some((command) => command.type === `restart`) &&
             calls > 0
           )
@@ -3586,8 +3577,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     const firstPublic = ordered.subscribeChanges(
       () => {
         calls.push(`public:first`)
-        if (firstPublication && history.publicFirstThrows)
-          throw publicFailure
+        if (firstPublication && history.publicFirstThrows) throw publicFailure
       },
       { includeInitialState: false },
     )
@@ -3745,8 +3735,11 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
         },
       },
     })
-    const query = (q: Parameters<Parameters<typeof createLiveQueryCollection>[0][`query`]>[0]) =>
-      q.from({ user: source })
+    const query = (
+      q: Parameters<
+        Parameters<typeof createLiveQueryCollection>[0][`query`]
+      >[0],
+    ) => q.from({ user: source })
     const throwingFailure = new Error(`throwing change subscriber failed`)
     const recordBatches = (
       collection: ReturnType<typeof createLiveQueryCollection>,

@@ -1263,9 +1263,7 @@ async function runHistory(
         // The throwing listener's failure never reaches the writer (issue
         // #2602): the publish returns normally and the failure is reported
         // uncaught, compared once the history ends.
-        oracleAssertion(`runHistory:1184`, () =>
-          expect(caught).toBeUndefined(),
-        )
+        oracleAssertion(`runHistory:1184`, () => expect(caught).toBeUndefined())
         predictedFailures.push(
           ...expectedOutcome.failures.map(({ failure }) => failure),
         )
@@ -1377,7 +1375,9 @@ const joiningHistory: Array<Command> = [
     nestedVersion: 0,
     reactor: 0,
     peer: 1,
-    reaction: `addPeer`,    secondThrower: false,    throwUndefined: false,
+    reaction: `addPeer`,
+    secondThrower: false,
+    throwUndefined: false,
   },
   {
     type: `publish`,
@@ -1385,7 +1385,9 @@ const joiningHistory: Array<Command> = [
     nestedVersion: 0,
     reactor: 0,
     peer: 0,
-    reaction: `none`,    secondThrower: false,    throwUndefined: false,
+    reaction: `none`,
+    secondThrower: false,
+    throwUndefined: false,
   },
 ]
 
@@ -1396,7 +1398,9 @@ const duplicateBootstrapHistory: Array<Command> = [
     nestedVersion: 0,
     reactor: 0,
     peer: 0,
-    reaction: `none`,    secondThrower: false,    throwUndefined: false,
+    reaction: `none`,
+    secondThrower: false,
+    throwUndefined: false,
   },
   { type: `subscribe`, listener: 0 },
 ]
@@ -1408,7 +1412,9 @@ const versionMarginHistory: Array<Command> = [
     nestedVersion: -20,
     reactor: 0,
     peer: 0,
-    reaction: `none`,    secondThrower: false,    throwUndefined: false,
+    reaction: `none`,
+    secondThrower: false,
+    throwUndefined: false,
   },
   { type: `subscribe`, listener: 0 },
   {
@@ -1417,7 +1423,9 @@ const versionMarginHistory: Array<Command> = [
     nestedVersion: 20,
     reactor: 0,
     peer: 0,
-    reaction: `nested`,    secondThrower: false,    throwUndefined: false,
+    reaction: `nested`,
+    secondThrower: false,
+    throwUndefined: false,
   },
   {
     type: `publish`,
@@ -1425,7 +1433,9 @@ const versionMarginHistory: Array<Command> = [
     nestedVersion: 20,
     reactor: 0,
     peer: 0,
-    reaction: `none`,    secondThrower: false,    throwUndefined: false,
+    reaction: `none`,
+    secondThrower: false,
+    throwUndefined: false,
   },
 ]
 
@@ -1594,7 +1604,11 @@ for (const [mode, id] of [
           // A throwing listener throws undefined; the uncaught report is the
           // thrown value itself.
           name: `throwing undefined publication`,
-          enters: [`command:publish`, `reaction:throw`, `reaction:throwUndefined`],
+          enters: [
+            `command:publish`,
+            `reaction:throw`,
+            `reaction:throwUndefined`,
+          ],
           build: (generated: Array<Command>) => [
             { type: `subscribe`, listener: 0 },
             {
@@ -1648,33 +1662,41 @@ async function executeEveryKind() {
     for (const reaction of reactions) {
       await runHistory(mode, reactionHistory(reaction), { reach })
     }
-    await runHistory(mode, [
-      { type: `subscribe`, listener: 0 },
-      { type: `subscribe`, listener: 1 },
-      {
-        type: `publish`,
-        version: 1,
-        nestedVersion: 2,
-        reactor: 0,
-        peer: 1,
-        reaction: `throw`,
-        secondThrower: true,
-        throwUndefined: false,
-      },
-    ], { reach })
-    await runHistory(mode, [
-      { type: `subscribe`, listener: 0 },
-      {
-        type: `publish`,
-        version: 1,
-        nestedVersion: 2,
-        reactor: 0,
-        peer: 0,
-        reaction: `throw`,
-        secondThrower: false,
-        throwUndefined: true,
-      },
-    ], { reach })
+    await runHistory(
+      mode,
+      [
+        { type: `subscribe`, listener: 0 },
+        { type: `subscribe`, listener: 1 },
+        {
+          type: `publish`,
+          version: 1,
+          nestedVersion: 2,
+          reactor: 0,
+          peer: 1,
+          reaction: `throw`,
+          secondThrower: true,
+          throwUndefined: false,
+        },
+      ],
+      { reach },
+    )
+    await runHistory(
+      mode,
+      [
+        { type: `subscribe`, listener: 0 },
+        {
+          type: `publish`,
+          version: 1,
+          nestedVersion: 2,
+          reactor: 0,
+          peer: 0,
+          reaction: `throw`,
+          secondThrower: false,
+          throwUndefined: true,
+        },
+      ],
+      { reach },
+    )
   }
 
   expect(Object.values(reach.commands).every((count) => count > 0)).toBe(true)
