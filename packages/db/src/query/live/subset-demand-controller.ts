@@ -19,12 +19,20 @@ type DemandSegment = {
   ready: true | Promise<void>
   state: `starting` | `pending` | `settled` | `failed`
   replaces?: Array<DemandSegment>
+  // Its load was aborted, so the segment waits on the open replay's verdict
+  // for its coverage; a fresh acquisition starts no such wait (law 10).
+  replayPending?: true
 }
 
 type DemandState = {
   keys: Map<string, unknown>
   rawKeys: ReadonlySet<unknown>
   segments: Array<DemandSegment>
+  // Held keys whose latest decided load failed, while that failure is still
+  // open: a later success or a replay's verdict clears it. An open replay
+  // owns the latest load of such a key, so its coverage is unresolved until
+  // the verdict (law 16).
+  openErrors: Set<string>
 }
 
 export type DemandUpdate = {
@@ -74,6 +82,9 @@ export class SubsetDemandController {
             this.finishReplacement(subscription, planId, segment)
         } else if (segment.state === `pending`) segment.state = `failed`
       }
+      // The verdict decided every outcome it judged; after a failure the
+      // failed segments drive the retry of their keys instead.
+      state.openErrors.clear()
       for (const key of state.keys.keys()) this.onKeyOutcome?.(planId, key)
     }
   }
@@ -93,13 +104,24 @@ export class SubsetDemandController {
       previous?.rawKeys === keys
         ? previous.keys
         : canonicalizeKeys(keys, this.valueIdentity)
+    // While the source shows a failed first load, a demand change starts the
+    // acquisitions law 10 asks for without a request, and they join an open
+    // replay (law 16). A held key's coverage is unresolved while its open
+    // error awaits the verdict of an open replay that owns its latest load:
+    // a fresh acquisition for it joins the replay, so the verdict is decided
+    // by that acquisition instead of sealing the replay stand-in (laws 9, 10).
+    const unresolved = (key: string): boolean =>
+      subscription.hasFailedFirstLoad &&
+      subscription.pendingTruncateReplacement !== undefined &&
+      (previous?.openErrors.has(key) ?? false)
     if (
       previous &&
       (previous.keys === nextKeys || equalKeySets(previous.keys, nextKeys)) &&
       !previous.segments.some(
         (segment) =>
           segment.state === `failed` && intersects(segment.keys, nextKeys),
-      )
+      ) &&
+      ![...nextKeys.keys()].some(unresolved)
     ) {
       previous.rawKeys = keys
       return { changed: false, empty: nextKeys.size === 0, ready: true }
@@ -120,11 +142,19 @@ export class SubsetDemandController {
         segment.state === `failed` &&
         equalKeySets(segment.keys, nextKeys),
     )
-    const state: DemandState = { keys: nextKeys, rawKeys: keys, segments }
+    const state: DemandState = {
+      keys: nextKeys,
+      rawKeys: keys,
+      segments,
+      openErrors: previous?.openErrors ?? new Set(),
+    }
     this.states.set(plan.id, state)
     // A key the plan no longer needs shows no request error.
     for (const key of previous?.keys.keys() ?? [])
-      if (!nextKeys.has(key)) this.onKeyOutcome?.(plan.id, key)
+      if (!nextKeys.has(key)) {
+        state.openErrors.delete(key)
+        this.onKeyOutcome?.(plan.id, key)
+      }
 
     // Law 9: a demand change is one step. Start its new demand before it
     // releases the retired segments, and release them together, so an open
@@ -138,7 +168,19 @@ export class SubsetDemandController {
 
     const added = new Map(nextKeys)
     for (const segment of segments)
-      for (const key of segment.keys.keys()) added.delete(key)
+      for (const key of segment.keys.keys())
+        // An unresolved key owes one fresh acquisition, which then covers
+        // it: a segment whose own load the replay aborted still waits on the
+        // verdict, while a segment whose load was never aborted is either
+        // live work or that fresh acquisition, parked or in flight.
+        if (
+          !(
+            unresolved(key) &&
+            segment.state === `pending` &&
+            segment.replayPending
+          )
+        )
+          added.delete(key)
     const removed = previous
       ? [...previous.keys.keys()].some((key) => !nextKeys.has(key))
       : false
@@ -223,8 +265,11 @@ export class SubsetDemandController {
       if (
         state.keys.has(key) &&
         !(error && later.some((loader) => loader.keys.has(key)))
-      )
+      ) {
+        if (error) state.openErrors.add(key)
+        else state.openErrors.delete(key)
         this.onKeyOutcome?.(planId, key, error)
+      }
   }
 
   clear(): void {
@@ -249,6 +294,11 @@ export class SubsetDemandController {
     planId: string,
     replacement: DemandSegment,
   ): void {
+    // A failed or obsolete replacement cannot retire established coverage:
+    // only its applied settlement finishes it. While a replay judges the
+    // load, a rejection resolves `ready` without settling the segment, so
+    // promise completion alone cannot stand in for settlement here.
+    if (replacement.state !== `settled`) return
     const state = this.states.get(planId)
     if (
       !state?.segments.includes(replacement) ||
@@ -365,7 +415,10 @@ function startSegment(
       const settle = (failure?: {
         error: unknown
       }): Promise<void> | undefined => {
-        if (options.signal?.aborted) return replayed(subscription)
+        if (options.signal?.aborted) {
+          segment.replayPending = true
+          return replayed(subscription)
+        }
         segment.state = failure ? `failed` : `settled`
         if (subscription.pendingTruncateReplacement) return undefined
         const error = failure && normalizeError(failure.error)
