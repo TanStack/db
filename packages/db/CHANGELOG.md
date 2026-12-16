@@ -1,5 +1,25 @@
 # @tanstack/db
 
+## 1.0.0-rc.1.9
+
+### Patch Changes
+
+- A live query built with `DbClient.collection()`, with `createCollection(liveQueryCollectionOptions(...))`, or with those options spread and their `utils` replaced now lists its sources in `collection.health`, as one built with `createLiveQueryCollection` does. Before, its health tree had no sources, so a source's sync error after readiness never reached the query's health tree or `isSyncError`. ([#2531](https://github.com/TanStack/db/pull/2531))
+
+  A live query or Effect that reads such a query now also waits for it in a transaction that writes several of its sources. Before, it could publish two change batches for one transaction, the first with a joined row missing one side, then retract that row.
+
+- Fix ordered on-demand pagination when the first sort column has ties. ([#2557](https://github.com/TanStack/db/pull/2557))
+
+  - Ordered live queries now acquire the complete leading-value tie before they continue. The next request's offset counts every source row through the settled boundary, also when a joined filter or a tie makes that prefix longer than the window.
+  - A successful prefix retires the settled prefixes it covers: those with a smaller or equal limit from the same ordered source.
+  - A change to a later sort column no longer starts a broader acquisition when the settled tie already proves the window.
+  - Index range optimization requires the index to support each bound operation of a compound range and reads only the tightest bounds. A range comparison with a `null` or `undefined` operand selects no index candidates, which matches query evaluation.
+  - Reverse-direction index reads with nulls last no longer gather the whole nullish group when the page ends before it.
+  - Query collections report `invalidateLoadedSubsets()` once the refetch writes are accepted, compare page ends on every sort column, and repair when an empty page gains rows.
+  - On-demand Convex collections apply a change to a loaded range at once, also while a request still waits for a later page. A successful mutation handler no longer settles before its own delete or update is visible.
+
+- A hook config's `pool` now accepts only the `pooledLiveQueries` value itself. Before, any object with a `createPooledLiveQuery` function, such as `{ ...pooledLiveQueries }`, was accepted and pooled. Now such a value throws `InvalidPoolOptionError`, as every other invalid `pool` does. Apps that do not pool still bundle no pooling code. ([#2569](https://github.com/TanStack/db/pull/2569))
+
 ## 1.0.0-rc.1.8
 
 ### Patch Changes

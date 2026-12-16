@@ -1,5 +1,14 @@
 # @tanstack/svelte-db
 
+## 1.0.0-rc.1.9
+
+### Patch Changes
+
+- Keep an imperative `setWindow` change after a rejected `queryKey` read. With Svelte 5.60, recovery to the same client key replayed the earlier declarative window move, so the result returned to the old page. ([#2496](https://github.com/TanStack/db/pull/2496))
+
+- Updated dependencies [[`3249a92`](https://github.com/TanStack/db/commit/3249a92ae9d3bba30891c8f1ab4a83892645e1c2), [`30ba93c`](https://github.com/TanStack/db/commit/30ba93c087e65a306d4b191ad398287947c859a4), [`0b53950`](https://github.com/TanStack/db/commit/0b539501be38762c895345d11dafe6af41b170dc)]:
+  - @tanstack/db@1.0.0-rc.1.9
+
 ## 1.0.0-rc.1.8
 
 ### Patch Changes
