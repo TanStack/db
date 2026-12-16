@@ -79,6 +79,36 @@ export function attachRouteMetadataToResult(
   )
 }
 
+/**
+ * Wrap a source row with route metadata in a lightweight envelope instead of
+ * cloning the row to attach internal symbols that wrapInputRow would
+ * immediately strip via Object.getOwnPropertyDescriptors/defineProperties.
+ */
+export function createRoutedEnvelope(
+  value: unknown,
+  correlationKey: unknown,
+  parentContext: unknown,
+  publicKey: unknown,
+): object {
+  const hasRouting = hasTag(value, INCLUDES_ROUTING)
+  const clean =
+    hasRouting ||
+    hasTag(value, ROUTE_METADATA) ||
+    hasTag(value, INCLUDES_PUBLIC_KEY)
+      ? stripInternalCallbackMetadata(value)
+      : value
+  const envelope: Record<PropertyKey, unknown> = {
+    [ROUTED_SCALAR_VALUE]: clean,
+    [INCLUDES_PUBLIC_KEY]: publicKey,
+  }
+  if (hasRouting) {
+    envelope[INCLUDES_ROUTING] = (value as Record<PropertyKey, unknown>)[
+      INCLUDES_ROUTING
+    ]
+  }
+  return attachRouteMetadata(envelope, correlationKey, parentContext)
+}
+
 /** An envelope's value may itself be nullish. */
 export function unwrapRoutedValue(value: unknown): unknown {
   return hasTag(value, ROUTED_SCALAR_VALUE) ? value[ROUTED_SCALAR_VALUE] : value

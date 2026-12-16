@@ -42,8 +42,10 @@ type SnapshotRow = {
 }
 
 type FacadeSnapshot = {
-  activeBuckets: Map<string, Set<string>>
-  entries: Map<string, Map<string, FacadeEntry>>
+  addedActive: Array<[edgeId: string, bucketKey: string]>
+  removedActive: Array<[edgeId: string, bucketKey: string]>
+  createdEntries: Array<[edgeId: string, bucketKey: string, entry: FacadeEntry]>
+  retiredEntries: Array<[edgeId: string, bucketKey: string, entry: FacadeEntry]>
   rows: Map<FacadeEntry, Array<SnapshotRow>>
   /** Keys the flush wrote to each facade, including writes a facade holds. */
   written: Map<FacadeEntry, Set<string | number>>
@@ -77,6 +79,7 @@ export class BucketFacadeAdapter {
     WeakMap<object, unknown>
   >()
   private cleanedUp = false
+  private activeSnapshot: FacadeSnapshot | undefined
 
   constructor(
     private readonly parentId: string,
@@ -113,6 +116,7 @@ export class BucketFacadeAdapter {
   flush(): FacadePublication {
     if (!this.hasPendingChanges()) return NO_FACADE_CHANGES
     const snapshot = this.snapshot()
+    this.activeSnapshot = snapshot
     const publications: Array<PublicationDeferral> = []
     const newBaselines: Array<FacadeEntry> = []
 
@@ -125,6 +129,7 @@ export class BucketFacadeAdapter {
         for (const [bucketKey, multiplicity] of activity ?? []) {
           if (multiplicity > 0 && !active.has(bucketKey)) {
             active.add(bucketKey)
+            snapshot.addedActive.push([compilation.edgeId, bucketKey])
             newBaselines.push(this.getEntry(compilation.edgeId, bucketKey))
           }
         }
@@ -174,11 +179,14 @@ export class BucketFacadeAdapter {
         }
         for (const [bucketKey, multiplicity] of activity ?? []) {
           if (multiplicity >= 0) continue
-          active.delete(bucketKey)
+          if (active.delete(bucketKey)) {
+            snapshot.removedActive.push([compilation.edgeId, bucketKey])
+          }
           this.retireEntry(compilation.edgeId, bucketKey)
         }
       }
     } catch (error) {
+      this.activeSnapshot = undefined
       this.abort(snapshot, publications)
       throw error
     }
@@ -202,6 +210,7 @@ export class BucketFacadeAdapter {
         if (closed) return
         prepare()
         closed = true
+        this.activeSnapshot = undefined
         // A throwing subscriber of one facade must not hold back the others.
         let publicationError: { error: unknown } | undefined
         for (const publication of publications) {
@@ -219,6 +228,7 @@ export class BucketFacadeAdapter {
       rollback: () => {
         if (closed || this.cleanedUp) return
         closed = true
+        this.activeSnapshot = undefined
         this.abort(snapshot, publications)
         // The flush runs inside the graph run, so no graph output can reach
         // the adapter before its rollback. Restoring the consumed deltas over
@@ -279,18 +289,10 @@ export class BucketFacadeAdapter {
 
   private snapshot(): FacadeSnapshot {
     return {
-      activeBuckets: new Map(
-        [...this.activeBuckets].map(([edgeId, buckets]) => [
-          edgeId,
-          new Set(buckets),
-        ]),
-      ),
-      entries: new Map(
-        [...this.entries].map(([edgeId, byBucket]) => [
-          edgeId,
-          new Map(byBucket),
-        ]),
-      ),
+      addedActive: [],
+      removedActive: [],
+      createdEntries: [],
+      retiredEntries: [],
       rows: new Map(),
       written: new Map(),
     }
@@ -310,17 +312,12 @@ export class BucketFacadeAdapter {
   }
 
   private restore(snapshot: FacadeSnapshot): void {
-    const previousEntries = new Set(
-      [...snapshot.entries.values()].flatMap((byBucket) => [
-        ...byBucket.values(),
-      ]),
-    )
-    const currentEntries = new Set(
-      [...this.entries.values()].flatMap((byBucket) => [...byBucket.values()]),
+    const createdSet = new Set(
+      snapshot.createdEntries.map(([, , entry]) => entry),
     )
 
     for (const [entry, rows] of snapshot.rows) {
-      if (!previousEntries.has(entry)) continue
+      if (createdSet.has(entry)) continue
       const sync = entry.sync
       if (!sync) continue
       const before = new Map(rows.map((row) => [row.key, row]))
@@ -350,19 +347,26 @@ export class BucketFacadeAdapter {
       sync.commit()
     }
 
-    // A rollback consumes its snapshot once. Keep the outer map identities,
-    // adopting their already-isolated bucket maps and sets without recopying.
-    this.entries.clear()
-    for (const [edgeId, byBucket] of snapshot.entries)
-      this.entries.set(edgeId, byBucket)
-    this.activeBuckets.clear()
-    for (const [edgeId, buckets] of snapshot.activeBuckets)
-      this.activeBuckets.set(edgeId, buckets)
-    this.resolvedValues = new WeakMap()
-
-    for (const entry of currentEntries) {
-      if (!previousEntries.has(entry)) void entry.dispose()
+    // Undo only the active-bucket and entry mutations performed during this flush.
+    for (const [edgeId, bucketKey] of snapshot.addedActive) {
+      this.activeBuckets.get(edgeId)?.delete(bucketKey)
     }
+    for (const [edgeId, bucketKey] of snapshot.removedActive) {
+      this.getActiveBuckets(edgeId).add(bucketKey)
+    }
+    for (const [edgeId, bucketKey, entry] of snapshot.createdEntries) {
+      const byBucket = this.entries.get(edgeId)
+      if (byBucket?.get(bucketKey) === entry) {
+        byBucket.delete(bucketKey)
+        if (byBucket.size === 0) this.entries.delete(edgeId)
+      }
+      void entry.dispose()
+    }
+    for (const [edgeId, bucketKey, entry] of snapshot.retiredEntries) {
+      if (createdSet.has(entry)) continue
+      getOrCreate(this.entries, edgeId, () => new Map()).set(bucketKey, entry)
+    }
+    this.resolvedValues = new WeakMap()
   }
 
   private accumulateActivity(
@@ -399,6 +403,7 @@ export class BucketFacadeAdapter {
     // so those rows leave when their transactions settle.
     byBucket!.delete(bucketKey)
     if (byBucket!.size === 0) this.entries.delete(edgeId)
+    this.activeSnapshot?.retiredEntries.push([edgeId, bucketKey, entry])
     const retired = getOrCreate(this.retiredEntries, edgeId, () => new Map())
     retired.set(bucketKey, entry)
   }
@@ -465,6 +470,7 @@ export class BucketFacadeAdapter {
       order,
     }
     byBucket.set(bucketKey, entry)
+    this.activeSnapshot?.createdEntries.push([edgeId, bucketKey, entry])
     return entry
   }
 
