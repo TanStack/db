@@ -248,7 +248,9 @@ export function equalHashValues(left: unknown, right: unknown): boolean {
 }
 
 function enumerableSymbols(value: object): Array<symbol> {
-  return Object.getOwnPropertySymbols(value).filter((key) =>
+  const symbols = Object.getOwnPropertySymbols(value)
+  if (symbols.length === 0) return symbols
+  return symbols.filter((key) =>
     Object.prototype.propertyIsEnumerable.call(value, key),
   )
 }
@@ -257,7 +259,12 @@ function enumerableSymbols(value: object): Array<symbol> {
 // of `Reflect.ownKeys`. `Object.keys` lists the string keys natively.
 function enumerableKeys(value: object): Array<PropertyKey> {
   const keys: Array<PropertyKey> = Object.keys(value)
-  keys.push(...enumerableSymbols(value))
+  const symbols = Object.getOwnPropertySymbols(value)
+  if (symbols.length > 0) {
+    for (const sym of symbols) {
+      if (Object.prototype.propertyIsEnumerable.call(value, sym)) keys.push(sym)
+    }
+  }
   return keys
 }
 
@@ -305,21 +312,82 @@ export function compareHashValues(
       // body, after their markers and headers match.
       const peers = compared?.get(left)
       if (!peers?.has(right)) {
-        const [aMarker, aHeader, aBody] = objectParts(left)
-        const [bMarker, bHeader, bBody] = objectParts(right)
+        const aProto = Object.getPrototypeOf(left)
+        const bProto = Object.getPrototypeOf(right)
+        let aBody: object | undefined
+        let bBody: object | undefined
         if (
-          aMarker !== bMarker ||
-          !aHeader.every((value, index) => value === bHeader[index])
-        )
-          return false
+          (aProto === Object.prototype && bProto === Object.prototype) ||
+          (aProto === Array.prototype &&
+            bProto === Array.prototype &&
+            (left as Array<unknown>).length ===
+              (right as Array<unknown>).length)
+        ) {
+          aBody = left
+          bBody = right
+        } else {
+          const [aMarker, aHeader, bodyA] = objectParts(left)
+          const [bMarker, bHeader, bodyB] = objectParts(right)
+          if (aMarker !== bMarker || aHeader.length !== bHeader.length)
+            return false
+          for (let i = 0; i < aHeader.length; i++) {
+            if (aHeader[i] !== bHeader[i]) return false
+          }
+          aBody = bodyA
+          bBody = bodyB
+        }
+
         if (aBody) {
-          if (peers) peers.add(right)
-          else (compared ??= new Map()).set(left, new Set([right]))
+          // Once a traversal has descended, record every visited body pair so
+          // shared sibling subtrees are compared at most once. Top-level flat
+          // objects still avoid allocating `compared`.
+          if (compared) {
+            if (peers) peers.add(right)
+            else compared.set(left, new Set([right]))
+          }
           const aKeys = enumerableKeys(aBody)
           const bKeys = enumerableKeys(bBody!)
           if (aKeys.length !== bKeys.length) return false
-          if (aKeys.length > 0)
-            (stack ??= []).push([aBody, bBody!, aKeys, bKeys, 0])
+          if (aKeys.length > 0) {
+            // Fast scan flat primitive/same-ref fields inline without
+            // allocating cycle maps or pushing stack frames unless a nested
+            // differing object pair is reached.
+            let i = 0
+            let nestedLeft: unknown
+            let nestedRight: unknown
+            let foundNested = false
+            for (; i < aKeys.length; i++) {
+              const key = aKeys[i]!
+              if (!Object.prototype.propertyIsEnumerable.call(bBody, key))
+                return false
+              const lv = (aBody as Record<PropertyKey, unknown>)[key]
+              const rv = (bBody as Record<PropertyKey, unknown>)[key]
+              if ((!signedZero && lv === rv) || Object.is(lv, rv)) continue
+              if (
+                lv === null ||
+                rv === null ||
+                typeof lv !== `object` ||
+                typeof rv !== `object`
+              )
+                return false
+              nestedLeft = lv
+              nestedRight = rv
+              foundNested = true
+              i++
+              break
+            }
+            if (foundNested) {
+              if (!compared) {
+                ;(compared = new Map()).set(left, new Set([right]))
+              }
+              if (i < aKeys.length) {
+                ;(stack ??= []).push([aBody, bBody!, aKeys, bKeys, i])
+              }
+              left = nestedLeft
+              right = nestedRight
+              continue
+            }
+          }
         }
       }
     }
@@ -327,18 +395,41 @@ export function compareHashValues(
     const frame = stack?.at(-1)
     if (!frame) return true
     const [aBody, bBody, keys, bKeys] = frame
-    const key = keys[frame[4]]!
-    // The two bodies have as many keys, so they have the same keys when the
-    // second has every key of the first. Equal rows list a key at the same
-    // position, which settles it without a property lookup.
-    if (
-      bKeys[frame[4]++] !== key &&
-      !Object.prototype.propertyIsEnumerable.call(bBody, key)
-    )
-      return false
-    if (frame[4] >= keys.length) stack!.pop()
-    left = aBody[key as keyof object]
-    right = bBody[key as keyof object]
+    let pos = frame[4]
+    let nextLeft: unknown
+    let nextRight: unknown
+    let foundNested = false
+    while (pos < keys.length) {
+      const key = keys[pos]!
+      if (
+        bKeys[pos] !== key &&
+        !Object.prototype.propertyIsEnumerable.call(bBody, key)
+      )
+        return false
+      pos++
+      const lv = (aBody as Record<PropertyKey, unknown>)[key]
+      const rv = (bBody as Record<PropertyKey, unknown>)[key]
+      if ((!signedZero && lv === rv) || Object.is(lv, rv)) continue
+      if (
+        lv === null ||
+        rv === null ||
+        typeof lv !== `object` ||
+        typeof rv !== `object`
+      )
+        return false
+      nextLeft = lv
+      nextRight = rv
+      foundNested = true
+      break
+    }
+    frame[4] = pos
+    if (pos >= keys.length) stack!.pop()
+    if (!foundNested) {
+      left = right = undefined
+      continue
+    }
+    left = nextLeft
+    right = nextRight
   }
 }
 

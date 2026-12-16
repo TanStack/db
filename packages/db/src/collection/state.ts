@@ -137,6 +137,8 @@ type InternalChangeMessage<
     value?: VirtualRowProps<TKey>
     previousValue?: VirtualRowProps<TKey>
   }
+  __valueEnriched?: boolean
+  __previousEnriched?: boolean
 }
 export class CollectionStateManager<
   TOutput extends object = Record<string, unknown>,
@@ -416,20 +418,28 @@ export class CollectionStateManager<
   public enrichChangeMessage(
     change: ChangeMessage<TOutput, TKey>,
   ): ChangeMessage<WithVirtualProps<TOutput, TKey>, TKey> {
-    const { __virtualProps } = change as InternalChangeMessage<TOutput, TKey>
-    // The cache holds one row per key, so the previous row goes first and
-    // the published value stays the row that later reads return.
+    const { __virtualProps, __valueEnriched, __previousEnriched } =
+      change as InternalChangeMessage<TOutput, TKey>
+    // Do not populate virtualPropsCache with previousValue: it is immediately
+    // superseded by the current row (or deleted).
     const enrichedPreviousValue = change.previousValue
-      ? this.enrichWithVirtualPropsSnapshot(
-          change.previousValue,
-          __virtualProps?.previousValue ??
-            this.getVirtualPropsSnapshotForState(change.key),
-        )
+      ? __previousEnriched
+        ? (change.previousValue as WithVirtualProps<TOutput, TKey>)
+        : this.enrichWithVirtualPropsSnapshot(
+            change.previousValue,
+            __virtualProps?.previousValue ??
+              this.getVirtualPropsSnapshotForState(change.key),
+            false,
+          )
       : undefined
-    const enrichedValue = this.enrichWithVirtualPropsSnapshot(
-      change.value,
-      __virtualProps?.value ?? this.getVirtualPropsSnapshotForState(change.key),
-    )
+    const enrichedValue = __valueEnriched
+      ? (change.value as WithVirtualProps<TOutput, TKey>)
+      : this.enrichWithVirtualPropsSnapshot(
+          change.value,
+          __virtualProps?.value ??
+            this.getVirtualPropsSnapshotForState(change.key),
+          change.type !== `delete`,
+        )
     // A deleted key, such as a rolled-back insert, has no row to read again.
     if (change.type === `delete`) this.virtualPropsCache.delete(change.key)
 
@@ -1214,8 +1224,11 @@ export class CollectionStateManager<
         }
       }
 
-      const events: Array<ChangeMessage<TOutput, TKey>> = []
+      const events: Array<InternalChangeMessage<TOutput, TKey>> = []
       let reappliedKeys: ReadonlySet<TKey> | undefined
+      let previousCachedVirtual:
+        | Map<TKey, { row: TOutput; enriched: WithVirtualProps<TOutput, TKey> }>
+        | undefined
       if (hasTruncateSync) {
         // All queued transactions publish as one batch. Its clear prefix must
         // describe the prior visible rows, not intermediate queued writes.
@@ -1300,9 +1313,18 @@ export class CollectionStateManager<
           if (origin === `local`) localKeys.add(key)
 
           // A sync source may reuse a live-reading row object, making an
-          // enriched snapshot cached for an earlier publication stale.
-          if (this.virtualPropsCache.size > 0)
-            this.virtualPropsCache.delete(key)
+          // enriched snapshot cached for an earlier publication stale. Preserve
+          // the prior cache entry so unchanged previousValue snapshots can be
+          // reused without cloning the row twice.
+          if (this.virtualPropsCache.size > 0) {
+            const cached = this.virtualPropsCache.get(key)
+            if (cached !== undefined) {
+              if (!previousCachedVirtual?.has(key)) {
+                ;(previousCachedVirtual ??= new Map()).set(key, cached)
+              }
+              this.virtualPropsCache.delete(key)
+            }
+          }
 
           if (operation.type === `delete`) {
             this.syncedData.delete(key, deferOrder)
@@ -1439,18 +1461,39 @@ export class CollectionStateManager<
           })
         // Previous-row events can be discarded after rollback, so their
         // snapshots must not repopulate the current-row read cache.
-        const withPreviousVirtualProps = (value: TOutput) =>
-          this.enrichWithVirtualPropsSnapshot(
+        const withPreviousVirtualProps = (value: TOutput) => {
+          const cached = previousCachedVirtual?.get(key)
+          if (
+            cached &&
+            cached.row === value &&
+            cached.enriched.$hasPendingWrites ===
+              ((value as Partial<WithVirtualProps<TOutput, TKey>>)
+                .$hasPendingWrites ?? previousVirtualProps.$hasPendingWrites) &&
+            cached.enriched.$origin ===
+              ((value as Partial<WithVirtualProps<TOutput, TKey>>).$origin ??
+                previousVirtualProps.$origin) &&
+            cached.enriched.$key ===
+              ((value as Partial<WithVirtualProps<TOutput, TKey>>).$key ??
+                previousVirtualProps.$key) &&
+            cached.enriched.$collectionId ===
+              ((value as Partial<WithVirtualProps<TOutput, TKey>>)
+                .$collectionId ?? previousVirtualProps.$collectionId)
+          ) {
+            return cached.enriched
+          }
+          return this.enrichWithVirtualPropsSnapshot(
             value,
             previousVirtualProps,
             false,
           )
+        }
 
         if (newVisibleValue === undefined) {
           events.push({
             type: `delete`,
             key,
             value: withPreviousVirtualProps(previousVisibleValue),
+            __valueEnriched: true,
           })
           continue
         }
@@ -1466,6 +1509,7 @@ export class CollectionStateManager<
             key,
             value: newVisibleValue,
             previousValue: withPreviousVirtualProps(previousVisibleValue),
+            __previousEnriched: true,
           })
         }
       }
