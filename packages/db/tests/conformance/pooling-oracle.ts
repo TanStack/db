@@ -33,9 +33,11 @@
  * other than `query`, `pool`, `gcTime` and the hook's `queryKey`.
  *
  * - Pool sharing: at every settled checkpoint, counted once a Collection a
- *   parameter change replaced has retired, the source has one subscriber
- *   per set of equality fields among sharing bindings, plus one per other
- *   binding, and none after every binding unmounts.
+ *   parameter change replaced has retired, or at the 500 ms bound if it has
+ *   not (when it retires is the binding retention law's), and at once for a
+ *   sharing binding or a switch that replaced no Collection, the source has
+ *   one subscriber per set of equality fields among sharing bindings, plus
+ *   one per other binding, and none after every binding unmounts.
  * - Pooled rows: at every settled checkpoint, each binding publishes the
  *   source rows its filter selects, with their values, in key order, in
  *   `data` and as a keyed `state` Map from each row's key to the row, with

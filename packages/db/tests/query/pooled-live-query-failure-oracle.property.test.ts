@@ -39,15 +39,20 @@
  *   without pooling", live-queries guide).
  *
  * The model reads the history only: the rows the source holds, whether it
- * loaded again, and which peers are held. The driver records each peer's
- * pooled observer snapshot and its live-query Collection's rows and status
- * after each step settles. The check compares the pooled view with the model
- * and with the live-query Collection.
+ * loaded again, which peers are held and with which rows. The driver records
+ * each peer's pooled observer snapshot, the rows its granular subscriber
+ * folds to, and its live-query Collection's rows, status and root `error`,
+ * after each step settles and right after a view's own reload. An app status
+ * listener that throws subscribes first to every view and Collection. The
+ * check compares the pooled view with the model and with the live-query
+ * Collection, and the live-query Collection with the model.
  *
  * Limits: one eager source of up to four rows on two teams whose first run
- * fails, at once or after it loaded; up to three peers; no crash, cleanup, unmount or residual conjunct;
- * a reload only through a peer's own Collection, never the source's alone;
- * health is not judged.
+ * fails, at once or after it loaded; up to three peers; no crash, unmount or
+ * residual conjunct; a reload only through a peer's own Collection, never
+ * the source's alone; health is judged only by whether each root shows an
+ * `error`, and not after a cleanup; the throwing app listener is on status
+ * changes only.
  */
 import fc from 'fast-check'
 import { createCollection } from '../../src/collection/index.js'
@@ -63,6 +68,7 @@ import { differs, oracleProperty, pass, violation } from '../oracle-property'
 import { rethrowOracleFailure } from '../oracle-assertion-adapter'
 import { withOracleCleanup } from '../utils.js'
 import type { Observation, Verdict } from '../oracle-property'
+import type { Collection } from '../../src/collection/index.js'
 
 // ---------------------------------------------------------------------------
 // History grammar
@@ -70,19 +76,27 @@ import type { Observation, Verdict } from '../oracle-property'
 //
 // A history names how the source starts (its first run fails at once, or it
 // loads and a `fail` step fails it later), the teams of the peers, how many
-// mount at once, and the steps: a write, the failure, a peer mounted later,
-// or a reload of a peer's own Collection. `resolve` drops a failure of a
-// source that is not loading, a mount of a mounted peer, and a reload of an
-// unmounted peer or while the source still loads.
+// mount at once, and the steps: a write (insert, update or delete), the
+// failure, a peer mounted later, a reload of a peer's own Collection
+// (`reload-write` also inserts a row from a listener of the view's `ready`,
+// and `reload-delete` deletes the first row the peer selects from one),
+// or a cleanup of the source with its dependents, which ends the history.
+// `resolve` drops a failure of a source that is not loading, a mount of a
+// mounted peer, a reload of an unmounted peer or while the source still
+// loads, and a `reload-write` of a peer that is not held.
 
 const TEAMS = [`a`, `b`] as const
 type Team = (typeof TEAMS)[number]
 type Step =
   | { kind: `insert`; team: Team }
   | { kind: `update`; at: number; team: Team }
+  | { kind: `delete`; at: number }
   | { kind: `fail` }
   | { kind: `mount`; peer: number }
   | { kind: `reload`; peer: number }
+  | { kind: `reload-write`; peer: number }
+  | { kind: `reload-delete`; peer: number }
+  | { kind: `cleanup` }
 type FailureHistory = {
   start: `fails` | `loading`
   peers: Array<Team>
@@ -105,9 +119,16 @@ const failureHistory: fc.Arbitrary<FailureHistory> = fc.record({
         at: fc.nat({ max: 3 }),
         team,
       }),
+      fc.record({
+        kind: fc.constant(`delete` as const),
+        at: fc.nat({ max: 3 }),
+      }),
       fc.record({ kind: fc.constant(`fail` as const) }),
       fc.record({ kind: fc.constant(`mount` as const), peer }),
       fc.record({ kind: fc.constant(`reload` as const), peer }),
+      fc.record({ kind: fc.constant(`reload-write` as const), peer }),
+      fc.record({ kind: fc.constant(`reload-delete` as const), peer }),
+      fc.record({ kind: fc.constant(`cleanup` as const) }),
     ),
     { maxLength: 8 },
   ),
@@ -125,21 +146,36 @@ const failureHistory: fc.Arbitrary<FailureHistory> = fc.record({
 //   and stops being held when its own Collection reloads, which loads the
 //   source again (law 16, decisions 13 and 18; error-handling: a query at
 //   `error` "no longer updates").
-// - A held peer shows `error`; any other shows `loading` while the source
-//   loads and `ready` after, with the rows whose team is its literal.
+// - A held peer shows `error`, with its own failure as its root `error`; any
+//   other shows `loading` while the source loads and `ready` after, with no
+//   root `error` and the rows whose team is its literal.
+// - A write a `ready` listener makes during a reload applies once, after the
+//   reload; a cleanup with dependents ends every peer `cleaned-up` with no
+//   rows, as it ends its live query. A granular subscriber receives each
+//   change once and folds to the rows the peer shows; a cleanup sends it no
+//   deletes, so it still folds to the rows the peer showed before.
 
 type Row = { id: string; team: Team }
 type PlanStep =
-  | { kind: `insert` | `update`; row: Row }
+  | { kind: `insert` | `update` | `delete`; row: Row }
   | { kind: `fail` }
   | { kind: `mount`; peer: number }
   | { kind: `reload`; peer: number }
+  | { kind: `reload-write` | `reload-delete`; peer: number; row: Row }
+  | { kind: `cleanup` }
 type FailurePlan = {
   history: FailureHistory
   mounted: Array<number>
   steps: Array<PlanStep>
 }
-type PeerOwed = { peer: number; status: string; rows: Array<string> }
+type PeerOwed = {
+  peer: number
+  status: string
+  rows: Array<string>
+  granular: Array<string>
+  /** Whether the root shows an `error`; null where it is not judged. */
+  rootError: boolean | null
+}
 type FailureState =
   | `view created before its source failed`
   | `view at error keeps its rows through a write`
@@ -148,6 +184,10 @@ type FailureState =
   | `view reloaded after its source failed`
   | `held view beside a reloaded one`
   | `view created after a reload`
+  | `held row deleted, then reloaded`
+  | `write in a reload's ready notification`
+  | `delete in a reload's ready notification`
+  | `cleanup ends a view that holds rows`
 const states: ReadonlyArray<FailureState> = [
   `view created before its source failed`,
   `view at error keeps its rows through a write`,
@@ -156,6 +196,10 @@ const states: ReadonlyArray<FailureState> = [
   `view reloaded after its source failed`,
   `held view beside a reloaded one`,
   `view created after a reload`,
+  `held row deleted, then reloaded`,
+  `write in a reload's ready notification`,
+  `delete in a reload's ready notification`,
+  `cleanup ends a view that holds rows`,
 ]
 type FailureExpected = {
   checkpoints: Array<{ checkpoint: string; peers: Array<PeerOwed> }>
@@ -169,16 +213,22 @@ function replay(history: FailureHistory): {
   expected: FailureExpected
 } {
   const reached = new Set<FailureState>()
-  const rows: Array<Row> = []
-  let phase: `loading` | `error` | `ready` =
+  let rows: Array<Row> = []
+  let next = 0
+  let phase: `loading` | `error` | `ready` | `cleaned-up` =
     history.start === `fails` ? `error` : `loading`
   // Each mounted peer's held rows, or undefined while it follows the source.
   const held = new Map<number, Array<string> | undefined>()
+  // Rows a held peer held that the source deleted, until it reloads.
+  const deletedWhileHeld = new Map<number, boolean>()
+  // The rows each peer's granular subscriber folds to after a cleanup.
+  const folded = new Map<number, Array<string>>()
   const selection = (index: number) =>
     rows
       .filter((row) => row.team === history.peers[index])
       .map(rowValue)
       .sort()
+  const shown = (index: number) => held.get(index) ?? selection(index)
   const mount = (index: number) => {
     held.set(index, phase === `error` ? [] : undefined)
     reached.add(
@@ -189,35 +239,68 @@ function replay(history: FailureHistory): {
           : `view created after a reload`,
     )
   }
+  const reload = (index: number) => {
+    if (held.get(index) !== undefined)
+      reached.add(`view reloaded after its source failed`)
+    if (deletedWhileHeld.get(index))
+      reached.add(`held row deleted, then reloaded`)
+    deletedWhileHeld.delete(index)
+    phase = `ready`
+    held.set(index, undefined)
+  }
   const mounted = [...history.peers.keys()].slice(0, history.mounted)
   mounted.forEach(mount)
   const owed = (checkpoint: string) => ({
     checkpoint,
-    peers: [...held.entries()].map(([index, rowsHeld]) => ({
-      peer: index,
-      status:
-        rowsHeld !== undefined
-          ? `error`
-          : phase === `loading`
-            ? `loading`
-            : `ready`,
-      rows: rowsHeld ?? selection(index),
-    })),
+    peers: [...held.entries()].map(([index, rowsHeld]): PeerOwed => {
+      if (phase === `cleaned-up`)
+        return {
+          peer: index,
+          status: `cleaned-up`,
+          rows: [],
+          granular: folded.get(index)!,
+          rootError: null,
+        }
+      return {
+        peer: index,
+        status:
+          rowsHeld !== undefined
+            ? `error`
+            : phase === `loading`
+              ? `loading`
+              : `ready`,
+        rows: shown(index),
+        granular: shown(index),
+        rootError: rowsHeld !== undefined,
+      }
+    }),
   })
   const checkpoints = [owed(`mount`)]
   const steps: Array<PlanStep> = []
   for (const raw of history.steps) {
+    if (phase === `cleaned-up`) break
     let planned: PlanStep | undefined
+    let pooledRead = false
     if (raw.kind === `insert`) {
-      const row = { id: `r${rows.length}`, team: raw.team }
-      rows.push(row)
+      const row = { id: `r${next++}`, team: raw.team }
+      rows = [...rows, row]
       planned = { kind: `insert`, row }
-    } else if (raw.kind === `update`) {
+    } else if (raw.kind === `update` || raw.kind === `delete`) {
       const target = rows[raw.at]
       if (target) {
-        const row = { id: target.id, team: raw.team }
-        rows[raw.at] = row
-        planned = { kind: `update`, row }
+        if (raw.kind === `delete`) {
+          rows = rows.filter((row) => row.id !== target.id)
+          for (const [index, rowsHeld] of held)
+            if (rowsHeld?.includes(rowValue(target)))
+              deletedWhileHeld.set(index, true)
+          planned = { kind: `delete`, row: target }
+        } else {
+          const row = { id: target.id, team: raw.team }
+          rows = rows.map((existing) =>
+            existing.id === row.id ? row : existing,
+          )
+          planned = { kind: `update`, row }
+        }
       }
     } else if (raw.kind === `fail`) {
       if (phase === `loading`) {
@@ -230,17 +313,47 @@ function replay(history: FailureHistory): {
         mount(raw.peer)
         planned = raw
       }
-    } else if (held.has(raw.peer) && phase !== `loading`) {
-      if (held.get(raw.peer) !== undefined)
-        reached.add(`view reloaded after its source failed`)
-      phase = `ready`
-      held.set(raw.peer, undefined)
+    } else if (raw.kind === `cleanup`) {
+      for (const index of held.keys()) {
+        folded.set(index, shown(index))
+        if ((held.get(index)?.length ?? 0) > 0)
+          reached.add(`cleanup ends a view that holds rows`)
+      }
+      phase = `cleaned-up`
       planned = raw
+    } else if (held.has(raw.peer) && phase !== `loading`) {
+      if (raw.kind === `reload`) {
+        reload(raw.peer)
+        planned = raw
+        pooledRead = true
+      } else if (held.get(raw.peer) !== undefined) {
+        const selected = rows.find(
+          (row) => row.team === history.peers[raw.peer],
+        )
+        if (raw.kind === `reload-write`) {
+          reload(raw.peer)
+          reached.add(`write in a reload's ready notification`)
+          const row = { id: `r${next++}`, team: history.peers[raw.peer]! }
+          rows = [...rows, row]
+          planned = { kind: `reload-write`, peer: raw.peer, row }
+          pooledRead = true
+        } else if (selected) {
+          // The delete reaches the view after the reload's own changes,
+          // which insert that row.
+          reload(raw.peer)
+          reached.add(`delete in a reload's ready notification`)
+          rows = rows.filter((row) => row.id !== selected.id)
+          planned = { kind: `reload-delete`, peer: raw.peer, row: selected }
+          pooledRead = true
+        }
+      }
     }
     if (!planned) continue
     const values = [...held.values()].map((value) => value !== undefined)
     if (
-      (planned.kind === `insert` || planned.kind === `update`) &&
+      (planned.kind === `insert` ||
+        planned.kind === `update` ||
+        planned.kind === `delete`) &&
       values.some(Boolean)
     ) {
       reached.add(`held view takes no write`)
@@ -249,6 +362,15 @@ function replay(history: FailureHistory): {
     }
     if (values.includes(true) && values.includes(false))
       reached.add(`held view beside a reloaded one`)
+    // The reloaded view is read as soon as its own reload settles, before the
+    // live-query Collection's reload could load the source for it.
+    if (pooledRead) {
+      const index = (planned as { peer: number }).peer
+      checkpoints.push({
+        checkpoint: `step ${steps.length} pooled`,
+        peers: owed(``).peers.filter((entry) => entry.peer === index),
+      })
+    }
     checkpoints.push(owed(`step ${steps.length}`))
     steps.push(planned)
   }
@@ -262,17 +384,24 @@ function replay(history: FailureHistory): {
 // Production driver
 // ---------------------------------------------------------------------------
 //
-// Each peer gets a pooled view, observed in wholesale mode as the adapters
-// observe it, and the live-query Collection for its query, both created at
-// once. A reload calls the view's public Collection's `reload()` and then the
-// live-query Collection's, each of which reloads the source. Each checkpoint
-// records the view's snapshot and the live-query Collection's rows and
-// status, as sorted row values.
+// Each peer gets a pooled view and the live-query Collection for its query,
+// both created at once. On each, an app status listener that throws
+// subscribes first: a live-query Collection's emitter gives every listener
+// its own call and reports a throw as uncaught, and the driver swallows and
+// counts those reports. The view is observed in wholesale mode, as the
+// adapters observe it, and by a granular subscriber that folds its changes
+// and records each one that contradicts what it holds. A reload calls the
+// view's public Collection's `reload()`, reads the view, then reloads the
+// live-query Collection; each reloads the source. Each checkpoint records,
+// as sorted row values, the view's snapshot and folded rows, the live-query
+// Collection's rows and status, and whether each root shows an `error`.
 
+type Side = { status: unknown; rows: Array<string>; rootError: boolean }
 type Seen = {
   peer: number
-  pooled: { status: unknown; rows: Array<string> }
-  unpooled: { status: unknown; rows: Array<string> }
+  pooled: Side
+  granular: { rows: Array<string>; violations: Array<string> }
+  unpooled: Side
 }
 const seenRows = (rows: Iterable<unknown>) =>
   [...rows]
@@ -284,23 +413,47 @@ const seenRows = (rows: Iterable<unknown>) =>
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 let serial = 0
 
+const appListenerError = `app status listener threw`
+function throwingStatusListener(): void {
+  throw new Error(appListenerError)
+}
+// Swallows the uncaught reports of the throwing app listeners, which core
+// queues as microtasks; any other error still throws.
+function swallowAppListenerErrors(): () => void {
+  const original = globalThis.queueMicrotask
+  globalThis.queueMicrotask = (callback) =>
+    original(() => {
+      try {
+        callback()
+      } catch (error) {
+        if ((error as Error | undefined)?.message !== appListenerError)
+          throw error
+      }
+    })
+  return () => {
+    globalThis.queueMicrotask = original
+  }
+}
+
 async function runFailure(
   plan: FailurePlan,
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
+  const restore = swallowAppListenerErrors()
   const source = makeControlledSource<Row>(
     createCollection,
     `pooled-failure-${serial++}`,
     { rows: [], start: plan.history.start, syncMode: `eager` },
   )
-  const peers = new Map<
-    number,
-    {
-      view: ReturnType<typeof createPooledLiveQuery>
-      reference: ReturnType<typeof createLiveQueryCollection>
-      observer: ReturnType<typeof createLiveQueryObserver<any, any>>
-    }
-  >()
+  type Peer = {
+    view: ReturnType<typeof createPooledLiveQuery>
+    reference: ReturnType<typeof createLiveQueryCollection>
+    observer: ReturnType<typeof createLiveQueryObserver<any, any>>
+    granular: ReturnType<typeof createLiveQueryObserver<any, any>>
+    folded: Map<string | number, unknown>
+    violations: Array<string>
+  }
+  const peers = new Map<number, Peer>()
   await withOracleCleanup(async () => {
     const query = (literal: Team) => (q: any) =>
       q
@@ -309,35 +462,77 @@ async function runFailure(
     const mount = (index: number) => {
       const literal = plan.history.peers[index]!
       const view = createPooledLiveQuery(query(literal)(new Query()))!
+      ;(view as unknown as Collection).on(
+        `status:change`,
+        throwingStatusListener,
+      )
       const observer = createLiveQueryObserver(view as any, {
         mode: `wholesale`,
       })
       observer.subscribe(() => {})
-      const reference = createLiveQueryCollection({
-        query: query(literal),
-        startSync: true,
+      const granular = createLiveQueryObserver(view as any)
+      const entry: Peer = {
+        view,
+        reference: createLiveQueryCollection({
+          query: query(literal),
+          startSync: true,
+        }),
+        observer,
+        granular,
+        folded: new Map(),
+        violations: [],
+      }
+      granular.subscribe((changes) => {
+        for (const change of (changes ?? []) as Array<{
+          type: string
+          key: string | number
+          value: unknown
+        }>) {
+          const has = entry.folded.has(change.key)
+          if (change.type === `insert` ? has : !has)
+            entry.violations.push(`${change.type} ${String(change.key)}`)
+          if (change.type === `delete`) entry.folded.delete(change.key)
+          else entry.folded.set(change.key, change.value)
+        }
       })
-      reference.subscribeChanges(() => {})
-      peers.set(index, { view, reference, observer })
+      entry.reference.on(`status:change`, throwingStatusListener)
+      entry.reference.subscribeChanges(() => {})
+      peers.set(index, entry)
+    }
+    const side = (
+      status: unknown,
+      rows: Iterable<unknown>,
+      health: { error?: unknown } | undefined,
+    ): Side => ({
+      status,
+      rows: seenRows(rows),
+      rootError: health?.error != null,
+    })
+    const seen = (index: number, entry: Peer): Seen => {
+      const snapshot = entry.observer.getSnapshot()
+      return {
+        peer: index,
+        pooled: side(
+          snapshot.status,
+          snapshot.data as Array<unknown>,
+          snapshot.health as { error?: unknown } | undefined,
+        ),
+        granular: {
+          rows: seenRows(entry.folded.values()),
+          violations: [...entry.violations],
+        },
+        unpooled: side(
+          entry.reference.status,
+          entry.reference.toArray,
+          entry.reference.health as { error?: unknown } | undefined,
+        ),
+      }
     }
     const record = async (checkpoint: string) => {
       await settle()
       observe(
         checkpoint,
-        [...peers.entries()].map(([index, { reference, observer }]): Seen => {
-          const snapshot = observer.getSnapshot()
-          return {
-            peer: index,
-            pooled: {
-              status: snapshot.status,
-              rows: seenRows(snapshot.data as Array<unknown>),
-            },
-            unpooled: {
-              status: reference.status,
-              rows: seenRows(reference.toArray),
-            },
-          }
-        }),
+        [...peers.entries()].map(([index, entry]) => seen(index, entry)),
       )
     }
     plan.mounted.forEach(mount)
@@ -345,17 +540,42 @@ async function runFailure(
     for (const [index, step] of plan.steps.entries()) {
       if (step.kind === `fail`) source.fail(new Error(`first load failed`))
       else if (step.kind === `mount`) mount(step.peer)
-      else if (step.kind === `reload`) {
-        const { view, reference } = peers.get(step.peer)!
-        await getPublicCollection(view)!.reload()
-        await reference.reload()
+      else if (step.kind === `cleanup`)
+        await source.collection.cleanup({ dependents: true })
+      else if (
+        step.kind === `reload` ||
+        step.kind === `reload-write` ||
+        step.kind === `reload-delete`
+      ) {
+        const entry = peers.get(step.peer)!
+        const write = step.kind === `reload` ? undefined : step
+        let written = !write
+        const off = (entry.view as unknown as Collection).on(
+          `status:change`,
+          ({ status }) => {
+            if (written || status !== `ready`) return
+            written = true
+            if (write!.kind === `reload-write`) source.insert(write!.row)
+            else source.remove(write!.row)
+          },
+        )
+        await getPublicCollection(entry.view)!.reload()
+        off()
+        observe(`step ${index} pooled`, [seen(step.peer, entry)])
+        await entry.reference.reload()
       } else if (step.kind === `insert`) source.insert(step.row)
-      else source.update(step.row)
+      else if (step.kind === `update`) source.update(step.row)
+      else source.remove(step.row)
       await record(`step ${index}`)
     }
   }, [
-    () => peers.forEach(({ observer }) => observer.dispose()),
+    () =>
+      peers.forEach(({ observer, granular }) => {
+        observer.dispose()
+        granular.dispose()
+      }),
     () => source.collection.cleanup({ dependents: true }),
+    restore,
   ]).catch((error: unknown) => {
     rethrowOracleFailure(error)
     observe(`production error`, { message: String(error) })
@@ -367,7 +587,10 @@ async function runFailure(
 // ---------------------------------------------------------------------------
 //
 // At each checkpoint the live-query Collection and the pooled view must each
-// show the model's status and rows, and the view the same as the Collection.
+// show the model's status, rows and root `error`, the view the same as the
+// Collection, and the view's granular subscriber the model's folded rows with
+// no contradicting change. The read right after a view's own reload judges
+// the view alone.
 
 function checkFailure(
   _plan: FailurePlan,
@@ -391,30 +614,53 @@ function checkFailure(
         `the driver recorded no "${checkpoint}"`,
         law,
       )
+    const viewOnly = checkpoint.endsWith(` pooled`)
     for (const owed of peers) {
       const peerSeen = seen.find((entry) => entry.peer === owed.peer)
+      const judged = (side: Side | undefined) =>
+        side && {
+          status: side.status,
+          rows: side.rows,
+          ...(owed.rootError !== null && { rootError: side.rootError }),
+        }
+      const model = {
+        status: owed.status,
+        rows: owed.rows,
+        ...(owed.rootError !== null && { rootError: owed.rootError }),
+      }
       const wrong =
+        (viewOnly
+          ? undefined
+          : differs(
+              checkpoint,
+              law,
+              judged(peerSeen?.unpooled),
+              model,
+              `peer ${owed.peer}'s live-query Collection does not show the status, rows and root error its query owes`,
+            )) ??
         differs(
           checkpoint,
           law,
-          peerSeen?.unpooled,
-          { status: owed.status, rows: owed.rows },
-          `peer ${owed.peer}'s live-query Collection does not show the status and rows its query owes`,
+          judged(peerSeen?.pooled),
+          model,
+          `peer ${owed.peer}'s pooled view does not show the status, rows and root error its query owes`,
         ) ??
         differs(
           checkpoint,
           law,
-          peerSeen?.pooled,
-          { status: owed.status, rows: owed.rows },
-          `peer ${owed.peer}'s pooled view does not show the status and rows its query owes`,
+          peerSeen?.granular,
+          { rows: owed.granular, violations: [] },
+          `peer ${owed.peer}'s granular subscriber does not fold to the rows the view shows, once each`,
         ) ??
-        differs(
-          checkpoint,
-          law,
-          peerSeen?.pooled,
-          peerSeen?.unpooled,
-          `peer ${owed.peer}'s pooled view differs from its live-query Collection`,
-        )
+        (viewOnly
+          ? undefined
+          : differs(
+              checkpoint,
+              law,
+              judged(peerSeen?.pooled),
+              judged(peerSeen?.unpooled),
+              `peer ${owed.peer}'s pooled view differs from its live-query Collection`,
+            ))
       if (wrong) return wrong
     }
   }
@@ -429,6 +675,10 @@ const HELD = `a view created over a failed source takes a write`
 const RELOADED = `one of two views reloads after its source failed`
 const LATE = `a view created after another view's reload`
 const FROZEN = `views created while loading keep their rows through a failure`
+const DELETE_HELD = `a row a view holds is deleted, then the view reloads`
+const WRITE_ON_READY = `a ready listener writes during a reload`
+const DELETE_ON_READY = `a ready listener deletes a row the reload brings in`
+const CLEANUP_HELD = `a cleanup ends a view that holds rows`
 
 const editPeer =
   (index: number, edit: (seen: Seen[`pooled`]) => Seen[`pooled`]) =>
@@ -447,7 +697,7 @@ oracleProperty({
   law: {
     statement: `For every history over an eager source whose first load fails, a pooled view created while its source has not loaded again shows status error and no rows until its own Collection reloads, and one created while the source loaded keeps the rows it showed at the failure and takes no later write until then; a view reloaded, or created after a reload, shows status ready and the source rows its query selects through later writes; and at every checkpoint each view shows the same status and rows as the live-query Collection created and reloaded with it.`,
     authority: `packages/db/src/query/live/ARCHITECTURE.md law 16 (a live query created after its source failed shows its status with no rows); docs/guides/error-handling.md ("call reload() to load again"); docs/guides/live-queries.md, pooling ("Results are the same with or without pooling."). Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a pooled view created over a failed source holds no rows only until its source loads again through a reload (decision 13), and a sync run's writes after its own fail() apply before readiness too (decision 17), and a live query at error, pooled or not, keeps the rows it held and takes no later write (decision 18).`,
-    limits: `One eager source of up to four rows on two teams whose first run fails, at once or after it loaded; up to three peers; no crash, cleanup, unmount or residual conjunct; a reload only through a peer's own Collection, never through the source alone; health is not judged.`,
+    limits: `One eager source of up to four rows on two teams whose first run fails, at once or after it loaded; up to three peers; no crash, unmount or residual conjunct; a reload only through a peer's own Collection, never through the source alone; health is judged only by whether each root shows an error, not at a cleanup; a throwing app listener only on status changes, not on row changes.`,
   },
   histories: {
     arbitrary: failureHistory,
@@ -455,6 +705,64 @@ oracleProperty({
     runs: 40,
     fixedSeeds: [2541],
     constructed: [
+      {
+        name: DELETE_HELD,
+        enters: [`held row deleted, then reloaded`],
+        build: (generated): FailureHistory => ({
+          start: `loading`,
+          peers: [`a`, `a`, ...generated.peers.slice(2)],
+          mounted: 2,
+          steps: [
+            { kind: `insert`, team: `a` } as Step,
+            { kind: `fail` } as Step,
+            { kind: `delete`, at: 0 } as Step,
+            { kind: `reload`, peer: 0 } as Step,
+            ...generated.steps,
+          ].slice(0, 8),
+        }),
+      },
+      {
+        name: WRITE_ON_READY,
+        enters: [`write in a reload's ready notification`],
+        build: (generated): FailureHistory => ({
+          start: `fails`,
+          peers: [`a`, ...generated.peers.slice(1)],
+          mounted: 1,
+          steps: [
+            { kind: `insert`, team: `a` } as Step,
+            { kind: `reload-write`, peer: 0 } as Step,
+            ...generated.steps,
+          ].slice(0, 8),
+        }),
+      },
+      {
+        name: DELETE_ON_READY,
+        enters: [`delete in a reload's ready notification`],
+        build: (generated): FailureHistory => ({
+          start: `fails`,
+          peers: [`a`, ...generated.peers.slice(1)],
+          mounted: 1,
+          steps: [
+            { kind: `insert`, team: `a` } as Step,
+            { kind: `reload-delete`, peer: 0 } as Step,
+            ...generated.steps,
+          ].slice(0, 8),
+        }),
+      },
+      {
+        name: CLEANUP_HELD,
+        enters: [`cleanup ends a view that holds rows`],
+        build: (generated): FailureHistory => ({
+          start: `loading`,
+          peers: [`a`, ...generated.peers.slice(1)],
+          mounted: 1,
+          steps: [
+            { kind: `insert`, team: `a` } as Step,
+            { kind: `fail` } as Step,
+            { kind: `cleanup` } as Step,
+          ],
+        }),
+      },
       {
         name: FROZEN,
         enters: [

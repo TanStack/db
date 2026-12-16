@@ -142,11 +142,16 @@ function mountDisabled() {
   return makeHandle(result, scope)
 }
 
+// Set by `mountControllableUnread` for the one mount it runs.
+let unrecorded = false
+
 function mountControllable<P>(
   build: (q: any, param: P) => any,
   initial: P,
   opts?: { pool?: PooledLiveQueries; gcTime?: number },
 ): ControllableHandle<P> {
+  const record = !unrecorded
+  unrecorded = false
   const param = ref(initial) as { value: P }
   const published = createPublicationLog()
   const { result, scope } = runInScope(() => {
@@ -161,20 +166,21 @@ function mountControllable<P>(
           )
         : useLiveQuery((q: any) => build(q, param.value), [() => param.value])
     // Vue renders the value present at each pre-flush.
-    watch(
-      // A disabled input has no state map, whatever the overload's type says.
-      () => [
-        query.data.value,
-        query.status.value,
-        [
-          ...((
-            query.state.value as Map<unknown, unknown> | undefined
-          )?.values() ?? []),
+    if (record)
+      watch(
+        // A disabled input has no state map, whatever the overload's type says.
+        () => [
+          query.data.value,
+          query.status.value,
+          [
+            ...((
+              query.state.value as Map<unknown, unknown> | undefined
+            )?.values() ?? []),
+          ],
         ],
-      ],
-      ([data, status]) => published.record(data, query.state.value, status),
-      { flush: `pre`, immediate: true },
-    )
+        ([data, status]) => published.record(data, query.state.value, status),
+        { flush: `pre`, immediate: true },
+      )
     return query
   })
   const handle = makeHandle(result, scope)
@@ -219,6 +225,10 @@ export const vueDriver: LiveQueryDriver = {
   ...sources,
   mount,
   mountControllable,
+  mountControllableUnread(build, initial, opts) {
+    unrecorded = true
+    return mountControllable(build, initial, opts)
+  },
   mountCollection,
   mountConfig,
   mountDisabled,

@@ -535,6 +535,9 @@ export function useLiveQuery(
       throw toBoundaryError(untrack(snapshot).health?.error?.cause)
     }
     getDataResource()
+    // Inside a batch, the effect above has not moved the views to this
+    // Collection yet; its snapshot holds the rows its status describes.
+    if (rowsCollection !== currentCollection) return snapshot().data
     return isSingleResultCollection(currentCollection) ? readData[0] : readData
   }
 
@@ -546,7 +549,9 @@ export function useLiveQuery(
     },
     state: {
       get() {
-        return collection() ? state : undefined
+        const currentCollection = collection()
+        if (!currentCollection) return undefined
+        return rowsCollection === currentCollection ? state : snapshot().state
       },
     },
   })

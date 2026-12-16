@@ -320,7 +320,7 @@ changed; Solid's `data` throws when its Collection becomes ready and crashes
 inside one Solid `batch`; and whether the final published turn after a
 toggle must equal the settled read.
 
-## Decisions 13 to 17
+## Decisions 13 to 18
 
 Each change below ran RED on the production before it, one adapter at a
 time, with `-t "status|pooling|binding-retention"`, then GREEN after it.
@@ -404,6 +404,72 @@ time, with `-t "status|pooling|binding-retention"`, then GREEN after it.
 GREEN, status, pooling and binding retention laws, after decision 18: React
 811, Preact 811, Vue 817, Angular 814, Svelte 814, Solid 819; the suites of the four adapters
 whose drivers changed (Vue 90, Angular 45, Solid 54, Svelte 87) pass too.
+
+## CodeRabbit's fourth review
+
+CodeRabbit reviewed `a1518a346` (19 findings). The core failure oracle now
+reads each view's root `error`, folds a granular subscriber's changes, reads
+a view right after its own reload, puts an app status listener that throws
+first on every view and Collection, and generates deletes, a cleanup with
+dependents, and a write or delete from a `ready` listener during a reload.
+RED on the pooled view of `a1518a346`: 21 of 33 (a reload's throwing status
+listener rejected the reload, masking the rest). Each fix has its own mutant
+in that oracle:
+
+- a cleanup that ends the partition discards the held rows (mutant: the hold
+  kept, 5 failures);
+- each status listener of the reload gets its own call and a throw is
+  reported uncaught, as from a Collection's emitter (mutant: 16 failures);
+- the reload reconciles one snapshot taken before it notifies, and changes
+  made meanwhile wait behind it (mutant without the wait: 3 granular
+  failures);
+- a held view keeps its own failure as its root `error` after another view's
+  reload recovers the source (mutant: 11 failures);
+- a delete during a hold reaches the view on its reload (mutant: a
+  reconciliation without deletes, 2 failures).
+
+GREEN: core 33 of 33. Solid: a read inside a `batch` right after an input
+change showed the previous Collection's rows beside the new status (the
+Solid driver now runs the change and that read in one `batch`; RED 12 rows
+failures); Solid reads rows from the snapshot until its effect moves the
+views (mutant: `state` from the stores, 12). Angular: a first read after
+destroy subscribed when nothing had read the binding before (the retention
+oracle gained histories that read nothing before unmount; RED 8, the
+supplied Collection had a subscriber again); the observer of a destroyed
+binding stays detached.
+
+## Code weight
+
+`pnpm size:compare --files` against `c1458a133`, at `a1518a346`, in gzip bytes
+of each package's production bundle:
+
+| Package | Base | Head | Change |
+| --- | --- | --- | --- |
+| `@tanstack/db` | 111583 | 111930 | +347 (all in `query/pooled-live-query.js`) |
+| `@tanstack/vue-db` | 1773 | 1879 | +106 |
+| `@tanstack/solid-db` | 2665 | 2707 | +42 |
+| `@tanstack/angular-db` | 1084 | 1006 | -78 |
+| `@tanstack/svelte-db` | 1647 | 1645 | -2 (see below) |
+
+The `app` scenario and every other tree-shaken scenario stay the same: none
+of them imports a pooled live query or the four hooks. `size:compare` cannot
+build Svelte (`svelte-package` has no `index.html` entry), so the Svelte row
+is esbuild's minified `dist/useLiveQuery.svelte.js` before the Svelte
+compiler, in gzip -9 bytes.
+
+Core's growth is the pooled view's hold (decisions 13 and 18): the rows it
+snapshots when its source fails, the status listener that takes the
+snapshot, the status a held view shows, and the changes its own reload
+delivers from the held rows to its group's. Folding the `held` getter into
+the hold's truthiness and the two revision getters into one helper saved 3
+bytes. The reload must deliver changes, because the observer applies a
+subscriber's changes to its rows. Delivering a delete for each held row and
+then an insert for each current row would be smaller, but it would show
+every unchanged row as removed and added again, and no law has judged that.
+Vue's growth pays for reads that are true at every point (decision 4), for
+the last snapshot after a rejected input (decision 15), and for the freeze
+after unmount (decision 16). Angular's observer, subscribed once when it is
+built, replaces its detached reads.
 
 ## Open
 

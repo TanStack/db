@@ -469,6 +469,16 @@ export interface LiveQueryDriver {
    * rejection, as a render-based hook does.
    */
   rejectedInputReads?: `last snapshot`
+  /**
+   * `mountControllable` with nothing that reads the binding at mount (no
+   * publication recorder), for a history whose first read follows a rejected
+   * input. A driver whose rule keeps the last snapshot supplies it.
+   */
+  mountControllableUnread?: <P>(
+    build: (q: any, param: P) => any,
+    initial: P,
+    opts?: { pool?: PooledLiveQueries; gcTime?: number },
+  ) => ControllableHandle<P>
   mountWithSetupRead?: <H extends LiveQueryHandle>(
     mount: () => H,
     atSetup: (handle: LiveQueryHandle) => void,

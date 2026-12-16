@@ -160,6 +160,12 @@ type RetentionHistory = {
   projected: boolean
   /** False: unmount every binding before its first flush. */
   settled: boolean
+  /**
+   * With `settled` false: nothing reads a binding's result before it
+   * unmounts, only the Collection it exposes, so the first read of its
+   * status is the one after unmount.
+   */
+  unread?: boolean
   bindings: Array<BindingInput>
 }
 
@@ -211,12 +217,16 @@ const bindingInput: fc.Arbitrary<BindingInput> = fc.oneof(
     weight: 4,
   },
 )
-const retentionHistory: fc.Arbitrary<RetentionHistory> = fc.record({
-  ages: fc.array(fc.integer({ min: 0, max: 5 }), { maxLength: 3 }),
-  projected: fc.boolean(),
-  settled: fc.boolean(),
-  bindings: fc.array(bindingInput, { minLength: 1, maxLength: 4 }),
-})
+const retentionHistory: fc.Arbitrary<RetentionHistory> = fc.record(
+  {
+    ages: fc.array(fc.integer({ min: 0, max: 5 }), { maxLength: 3 }),
+    projected: fc.boolean(),
+    settled: fc.boolean(),
+    unread: fc.boolean(),
+    bindings: fc.array(bindingInput, { minLength: 1, maxLength: 4 }),
+  },
+  { requiredKeys: [`ages`, `projected`, `settled`, `bindings`] },
+)
 
 const sourceRows = (history: RetentionHistory): Array<SourceRow> =>
   history.ages.map((age, index) => ({ id: `r${index}`, age }))
@@ -310,6 +320,7 @@ const states = [
   `unchanged input retained`,
   `several bindings released in one turn`,
   `unmount before the first flush`,
+  `nothing read before unmount`,
   `projected rows`,
 ] as const
 type RetentionState = (typeof states)[number]
@@ -368,6 +379,8 @@ function retentionModel(plan: RetentionPlan): RetentionExpected {
     reached,
   }
   if (!history.settled) reached.add(`unmount before the first flush`)
+  if (!history.settled && history.unread)
+    reached.add(`nothing read before unmount`)
   if (history.projected) reached.add(`projected rows`)
   for (const [binding, input] of history.bindings.entries()) {
     const callerPolicy = callerPolicyOf(input)
@@ -759,7 +772,10 @@ function retentionDriver(driver: LiveQueryDriver) {
           }
 
         const finals = handles.map((handle) => handle.collection())
-        const before = handles.map(resultOf)
+        // A read after unmount must build and subscribe nothing even where
+        // nothing read the binding before (decision 16).
+        const before =
+          history.unread && !history.settled ? undefined : handles.map(resultOf)
         const exposed = handles.map((handle) => handle.collection())
         finals.forEach((collection, binding) =>
           watchSurvival(binding, collection),
@@ -795,7 +811,11 @@ function retentionDriver(driver: LiveQueryDriver) {
         if (driver.synchronousReads)
           for (const [binding, input] of history.bindings.entries()) {
             if (input.form !== `controllable`) continue
-            const next = input.params.at(-1) === 0 ? 1 : 0
+            // An unsettled history unmounts with its first parameter.
+            const installed = history.settled
+              ? input.params.at(-1)
+              : input.params[0]
+            const next = installed === 0 ? 1 : 0
             await (
               handles[binding] as ControllableHandle<number | null>
             ).setParam(next)
@@ -808,7 +828,7 @@ function retentionDriver(driver: LiveQueryDriver) {
         observe(
           `after unmount writes`,
           handles.map((handle, binding) => ({
-            before: before[binding],
+            before: before?.[binding] ?? null,
             after: resultOf(handle),
             // A binding that built a Collection for its later input exposes it.
             sameCollection: handle.collection() === exposed[binding],
@@ -1203,7 +1223,11 @@ function checkNoPublicationAfterUnmount(
   const thrown = productionError(trace, law)
   if (thrown) return thrown
   const seen = observed(trace, `after unmount writes`) as
-    | Array<{ before: ResultSeen; after: ResultSeen; sameCollection: boolean }>
+    | Array<{
+        before: ResultSeen | null
+        after: ResultSeen
+        sameCollection: boolean
+      }>
     | undefined
   if (!seen) return missing(`after unmount writes`, law)
   for (const [binding, { before, after, sameCollection }] of seen.entries()) {
@@ -1213,6 +1237,9 @@ function checkNoPublicationAfterUnmount(
         `binding ${binding} exposes another Collection after unmount`,
         law,
       )
+    // A binding nothing read before unmount has no last result to keep; the
+    // release law judges that the read after it subscribed nothing.
+    if (!before) continue
     // Settled rows are owed by the model; an unsettled binding may show none.
     if (expected.settled) {
       const wrongRows = differs(
@@ -1480,6 +1507,23 @@ const retentionHistories = {
       }),
     },
     {
+      name: `an unmount before anything reads the bindings`,
+      enters: [
+        `unmount before the first flush`,
+        `nothing read before unmount`,
+      ] satisfies Array<RetentionState>,
+      build: (generated: RetentionHistory): RetentionHistory => ({
+        ...generated,
+        settled: false,
+        unread: true,
+        bindings: [
+          { form: `supplied` },
+          { form: `callback` },
+          { form: `controllable`, params: [1] },
+        ],
+      }),
+    },
+    {
       name: `an unmount before the first flush over projected rows`,
       // Such a binding may expose nothing yet, so no multi-binding release is
       // owed here; the settled constructions enter it.
@@ -1491,6 +1535,9 @@ const retentionHistories = {
         ...generated,
         projected: true,
         settled: false,
+        // The bindings' results are read before unmount, so the
+        // no-publication checks have a last result to compare.
+        unread: false,
         bindings: [
           { form: `callback` },
           // At least 2 ms, so the model owes a survival sample.
@@ -1770,6 +1817,7 @@ const calibrationsFor: Record<
           seen.map((entry, index) =>
             index === 0
               ? {
+                  ...entry,
                   before: {
                     ...entry.before,
                     ids: sorted([...entry.before.ids, `x`]),

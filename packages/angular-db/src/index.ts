@@ -200,7 +200,8 @@ export function injectLiveQuery(opts: any) {
   }
   // Once the injector is destroyed, the binding keeps the input it resolved
   // last: a retained signal read after a later input change shows the last
-  // snapshot and builds no Collection or observer.
+  // snapshot and builds no Collection, and a first read after it subscribes
+  // nothing.
   let destroyed = false
   type Resolved = {
     collection: ReturnType<typeof resolveLiveQueryValue>
@@ -230,7 +231,9 @@ export function injectLiveQuery(opts: any) {
       collection(),
       { mode: `wholesale` },
     ))
-    untracked(() => current.subscribe(publish))
+    // A destroyed binding's observer stays detached: it reads its Collection
+    // without subscribing.
+    if (!destroyed) untracked(() => current.subscribe(publish))
     return current
   })
   inject(DestroyRef).onDestroy(() => {

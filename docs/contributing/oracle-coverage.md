@@ -8834,8 +8834,11 @@ non-reactive unpooled live query; reads before a flush are judged only for
 drivers with `synchronousReads`; published turns only after a toggle (at
 least one, and the last one is the settled state: decision 14); a source step
 runs between a parameter write and its flush only right after a toggle; a
-`reload()` only of an eager source whose run stopped; a write after `fail()`
-before readiness only for a supplied source; nothing after a rejected input,
+`reload()` only of an eager source whose run stopped and that has not
+crashed (a crash followed by a reload is not generated, and the controlled
+source keeps throwing on later starts after a crash); a write after `fail()`
+before readiness for every input, which a live query at `error`, pooled or
+not, does not take (decision 18); nothing after a rejected input,
 whose status and flags are judged only for Vue and Solid, the adapters whose
 rule keeps the last snapshot; a pooled binding's public Collection is judged
 only as an object; health is judged at settled

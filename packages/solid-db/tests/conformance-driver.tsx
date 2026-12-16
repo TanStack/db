@@ -166,6 +166,9 @@ function mountDisabled() {
   return makeHandle(getResult, dispose)
 }
 
+// Set by `mountControllableUnread` for the one mount it runs.
+let unrecorded = false
+
 function mountControllable<P>(
   build: (q: any, param: P) => any,
   initial: P,
@@ -173,6 +176,8 @@ function mountControllable<P>(
 ): ControllableHandle<P> {
   const [param, setParam] = createSignal<P>(initial)
   const published = createPublicationLog()
+  const record = !unrecorded
+  unrecorded = false
   const { getResult, dispose } = inRoot(() => {
     const query =
       opts !== undefined && Object.keys(opts).length > 0
@@ -186,9 +191,10 @@ function mountControllable<P>(
     // Solid renders the value each render effect reads. At `error` or
     // `crashed` the read throws for an <ErrorBoundary> (`errorSurface`), which
     // renders no rows.
-    createRenderEffect(() =>
-      published.record(paintedData(query), query.state, query.status),
-    )
+    if (record)
+      createRenderEffect(() =>
+        published.record(paintedData(query), query.state, query.status),
+      )
     return query
   })
   const handle = makeHandle(getResult, dispose)
@@ -199,8 +205,12 @@ function mountControllable<P>(
     statusPublications: published.statusValues,
     async setParam(next: P, observe?: () => void, observeNow?: () => void) {
       const unchanged = Object.is(next, param())
-      setParam(() => next)
-      observeNow?.()
+      // Inside one batch, as an event handler's updates run: a read here
+      // comes before Solid runs the binding's effects.
+      batch(() => {
+        setParam(() => next)
+        observeNow?.()
+      })
       observe?.()
       // Only the render effect records a change's publications. An
       // unchanged input publishes nothing new: the binding keeps showing
@@ -250,6 +260,10 @@ export const solidDriver: LiveQueryDriver = {
   wrapSnapshotValue: <T extends object>(value: T) => createStore(value)[0],
   mount,
   mountControllable,
+  mountControllableUnread(build, initial, opts) {
+    unrecorded = true
+    return mountControllable(build, initial, opts)
+  },
   mountCollection,
   mountConfig,
   mountDisabled,

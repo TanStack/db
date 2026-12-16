@@ -1117,8 +1117,9 @@ type ReadSeen = {
 }
 type ReportSeen = { threw: boolean }
 /** A read after a rejected input. */
-type RejectedSeen =
+type RejectedSeen = { ran: boolean } & (
   Pick<ReadSeen, `status` | `flags` | `hasErrors`> | { threw: string }
+)
 /** A reactive input's parameter: enabled, disabled, or a callback that throws. */
 type Param = `on` | `off` | `reject`
 
@@ -1313,6 +1314,9 @@ function statusDriver(driver: LiveQueryDriver) {
         const failure = new Error(MESSAGES.fail)
         const crash = new Error(MESSAGES.crash)
         const rejection = new Error(`conformance: rejected input`)
+        // Whether the binding ran the callback that throws, so a binding that
+        // ignored the rejected input cannot pass as keeping its snapshot.
+        let rejected = false
         const labels = new Map<unknown, Label>([
           [reports[0], `report 0`],
           [reports[1], `report 1`],
@@ -1464,10 +1468,17 @@ function statusDriver(driver: LiveQueryDriver) {
             break
           case `reactive`: {
             const disabled = bound.disabledAs === `null` ? null : undefined
+            // A rejection before any read mounts with nothing that reads.
+            const mountReactive =
+              (unread && driver.mountControllableUnread) ||
+              driver.mountControllable
             handle = mounted(() =>
-              driver.mountControllable<Param>(
+              mountReactive<Param>(
                 (q, param) => {
-                  if (param === `reject`) throw rejection
+                  if (param === `reject`) {
+                    rejected = true
+                    throw rejection
+                  }
                   return param === `on` ? query(q) : disabled
                 },
                 bound.enabled ? `on` : `off`,
@@ -1543,6 +1554,7 @@ function statusDriver(driver: LiveQueryDriver) {
           try {
             const surface = handle.statusSurface()
             return {
+              ran: rejected,
               status: surface.status,
               flags: Object.fromEntries(
                 FLAGS.map((flag) => [flag, surface[flag]]),
@@ -1552,7 +1564,7 @@ function statusDriver(driver: LiveQueryDriver) {
             }
           } catch (error) {
             rethrowOracleFailure(error)
-            return { threw: messageOf(error) }
+            return { ran: rejected, threw: messageOf(error) }
           }
         }
         const run = async (
@@ -1761,19 +1773,25 @@ function checkLifecycle(driver: LiveQueryDriver) {
           `before a flush, the binding's status is not its Collection's status`,
         ),
       rejected: (seen, owed) =>
-        `threw` in seen
+        !seen.ran
           ? violation(
               owed.checkpoint,
-              `reading the status after a rejected input threw: ${seen.threw}`,
+              `the binding never ran the query callback that rejects the input`,
               law,
             )
-          : differs(
-              owed.checkpoint,
-              law,
-              seen.status,
-              owed.status,
-              `after a rejected input, the status is not the last one shown`,
-            ),
+          : `threw` in seen
+            ? violation(
+                owed.checkpoint,
+                `reading the status after a rejected input threw: ${seen.threw}`,
+                law,
+              )
+            : differs(
+                owed.checkpoint,
+                law,
+                seen.status,
+                owed.status,
+                `after a rejected input, the status is not the last one shown`,
+              ),
     })
   }
 }
@@ -1798,7 +1816,7 @@ function checkFlags(driver: LiveQueryDriver) {
   ): Verdict => {
     const law = `flags`
     const judge = (
-      seen: ReadSeen,
+      seen: Pick<ReadSeen, `status` | `flags` | `hasErrors`>,
       owed: ReadOwed | MirrorOwed | RejectedOwed,
     ) =>
       differs(
@@ -1818,7 +1836,7 @@ function checkFlags(driver: LiveQueryDriver) {
               `reading a flag after a rejected input threw: ${seen.threw}`,
               law,
             )
-          : judge(seen as ReadSeen, owed),
+          : judge(seen, owed),
     })
   }
 }
@@ -3302,7 +3320,7 @@ const rejectedCalibrations: Partial<
       name: `a status read after a rejected input throws`,
       law: `lifecycle`,
       history: { constructed: REJECTED_UNREAD },
-      corrupt: corruptAt(`step 0`, () => ({ threw: `rejected` })),
+      corrupt: corruptAt(`step 0`, () => ({ ran: true, threw: `rejected` })),
     },
     {
       name: `a rejected input reads as loading`,
@@ -3413,8 +3431,13 @@ export function registerStatusOracle(
   const id = driver.name.replace(/\W+/g, `-`).replace(/-$/, ``)
   // Reads before a flush are judged only for a driver whose fields read
   // synchronously, so only that driver declares and credits reaching them.
+  // Ready and crashed in one framework update needs a driver that holds
+  // both steps in one (`batch`); elsewhere the step is a crash after
+  // readiness, which other histories cover.
   const judged = (state: string) =>
-    driver.synchronousReads || state !== READS_BEFORE_FLUSH
+    (driver.synchronousReads || state !== READS_BEFORE_FLUSH) &&
+    (driver.batch !== undefined ||
+      state !== `ready then crash in one framework update`)
   const histories = {
     ...statusHistories,
     states: states.filter(judged),

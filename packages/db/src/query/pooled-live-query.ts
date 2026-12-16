@@ -599,6 +599,13 @@ class PooledLiveQuery {
    * `reload()` of the view's own Collection loads the source again.
    */
   private hold: Map<string | number, Row> | undefined
+  // The failure a hold shows as the root's `error`, as a live-query
+  // Collection keeps its own failure after its source recovers through
+  // another query's reload.
+  private heldError: HealthProblem | null = null
+  // Set while a reload reconciles: changes the group delivers meanwhile wait
+  // behind the reconciliation, so each reaches a subscriber once.
+  private waiting: Array<() => void> | undefined = undefined
   // The changes and status listeners of this view's own subscribers, which a
   // reload that ends the hold brings the view's rows and status to.
   private readonly deliveries = new Set<Listener>()
@@ -614,18 +621,31 @@ class PooledLiveQuery {
     private readonly passes: ((row: Row) => boolean) | undefined,
     private readonly alias: string,
   ) {
-    if (isFailedStatus(source.status)) this.hold = new Map()
+    if (isFailedStatus(source.status)) this.holdRows(new Map())
     partition.retain(gcTime)
     // Before any subscriber's listener, so a failure holds the rows first.
     partition.statusListeners.add(this.holdAtFailure)
     registerPooledSource(this, source)
   }
 
-  // A source failure holds the rows the view shows; a partition that ended
-  // is the cleanup's, not a failure.
+  // A source failure holds the rows the view shows. A partition that ended
+  // is the cleanup's, not a failure: one that ended `cleaned-up` emptied its
+  // groups, and the view shows none of the rows it held either.
   private readonly holdAtFailure: StatusListener = ({ status }) => {
-    if (!this.hold && !this.partition.terminated && isFailedStatus(status))
-      this.hold = new Map(this.entries())
+    const ended = this.partition.terminated
+    if (ended === `cleaned-up`) this.endHold()
+    else if (!this.hold && !ended && isFailedStatus(status))
+      this.holdRows(new Map(this.entries()))
+  }
+
+  private holdRows(rows: Map<string | number, Row>): void {
+    this.hold = rows
+    this.heldError = this.source._lifecycle.statusProblem
+  }
+
+  private endHold(): void {
+    this.hold = undefined
+    this.heldError = null
   }
 
   // Cleanup discards a view's state, as it does any Collection's (law 14).
@@ -650,6 +670,7 @@ class PooledLiveQuery {
     // The view shows its source's status error. A terminated partition also
     // ended this view, for example when its source was cleaned up under it.
     const error =
+      this.heldError ??
       this.source._lifecycle.statusProblem ??
       (this.partition.terminated === `crashed`
         ? (this.endedProblem ??= problemOf([
@@ -711,7 +732,9 @@ class PooledLiveQuery {
     const deliver = this.passes ? this.filterChanges(callback) : callback
     // A held view delivers none of its group's changes.
     const listener: Listener = (changes) => {
-      if (!this.hold) deliver(changes)
+      if (this.hold) return
+      if (this.waiting) this.waiting.push(() => deliver(changes))
+      else deliver(changes)
     }
     const group = this.partition.group(this.groupKey)
     this.partition.addListener(group, listener)
@@ -811,17 +834,8 @@ class PooledLiveQuery {
     await this.materialize().reload()
     const held = this.hold
     if (!held || isFailedStatus(this.source.status)) return
-    this.hold = undefined
-    // The status first, so a listener that reads the health tree with it
-    // sees the view's new status, then the rows as inserts.
-    const change = {
-      type: `status:change` as const,
-      collection: this as unknown as Collection,
-      previousStatus: `error` as const,
-      status: this.status,
-    }
-    for (const listener of [...this.statusListeners]) listener(change)
-    // From the held rows to the group's, as the group's own changes.
+    // One reconciliation, from the held rows to the group's rows now, as the
+    // group's own changes. A write a listener makes meanwhile waits behind it.
     const rows = this.group.rows
     const changes: Array<ChangeMessage<Row, string | number>> = []
     for (const [key, value] of held)
@@ -835,8 +849,30 @@ class PooledLiveQuery {
           : { type: `insert`, key, value },
       )
     }
-    if (changes.length > 0)
-      for (const deliver of [...this.deliveries]) deliver(changes)
+    const waiting: Array<() => void> = (this.waiting = [])
+    this.endHold()
+    // The status first, so a listener that reads the health tree with it
+    // sees the view's new status, then the rows. Each listener gets its own
+    // call, and a throw is reported uncaught, as from a Collection's emitter.
+    const change = {
+      type: `status:change` as const,
+      collection: this as unknown as Collection,
+      previousStatus: `error` as const,
+      status: this.status,
+    }
+    for (const listener of [...this.statusListeners])
+      try {
+        listener(change)
+      } catch (error) {
+        reportUncaught(error)
+      }
+    try {
+      if (changes.length > 0)
+        for (const deliver of [...this.deliveries]) deliver(changes)
+    } finally {
+      this.waiting = undefined
+      for (const run of waiting) run()
+    }
   }
 
   preload(): Promise<void> {

@@ -264,9 +264,11 @@ When a query reaches `error` or `crashed`, the rows it already showed stay;
 they no longer update. A binding that throws to an error boundary shows the
 boundary's fallback instead: Solid's `useLiveQuery` for a query that never
 became ready, and React's `useLiveSuspenseQuery` as described below. A query
-created after its source failed shows that status with no rows: nothing
-reloads the source for it, so call `reload()` (or clean up a crashed
-Collection) to load again.
+created while its source is at `error` or `crashed` shows that status with no
+rows: nothing reloads the source for it, so call `reload()` (or clean up a
+crashed Collection) to load again. A source whose sync adapter calls `fail()`
+after its first ready stays `ready` with its rows, and a query created then
+shows them.
 
 `isError` is removed. Use `isLoadingError` and `isCrashed`, which need
 different handling.
