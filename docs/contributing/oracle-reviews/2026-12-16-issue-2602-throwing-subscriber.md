@@ -20,11 +20,15 @@ error after the publication graph drained.
 The law covers the delivery sites of a Collection's publication: the
 core `publishEvents`/`emitEmptyReadyEvent` loops, a pooled view's
 partition delivery and reload reconciliation (including its queued
-`waiting` drain), the observer's `flushPublications` dispatch, and a
-direct subscription's local snapshot (`requestSnapshot`) and truncate
-replay replacement (`releaseSnapshot`). Ready effects (`onFirstReady`)
-still rethrow through the caller, as before; a `status:change` listener
-throw is reported uncaught, as before.
+`waiting` drain), the observer's `flushPublications` dispatch (outside
+its subscribe setup, whose bootstrap throws still rethrow to the
+subscribing caller), and a direct subscription's truncate replay
+replacement (`releaseSnapshot`). A snapshot request's own publication
+(`requestSnapshot`) still rethrows to the requesting caller: that is
+the demand path's failure signal (the ordered loader marks its request
+failed and releases its lease), not a writer publication. Ready effects
+(`onFirstReady`) still rethrow through the caller, as before; a
+`status:change` listener throw is reported uncaught, as before.
 
 Limit of the whole account: framework schedules are not established;
 the core receiving paths are controlled.
@@ -91,11 +95,16 @@ one with its disposition. The decisive items:
    listener's throw is reported uncaught per listener; the
    observer-history grammar gained a second throwing listener and a
    thrown-`undefined` dimension, RED then GREEN.
-3. **`requestSnapshot` and `releaseSnapshot` rethrew to their callers**
-   (Gemini, probe; Opus confirmed the release path): the local snapshot
-   and the truncate replay replacement published through uncaught
-   reporting now; a differential fixed history covers the replay
-   release against a reference subscription.
+3. **`releaseSnapshot` rethrew to its caller** (Gemini, probe): the
+   truncate replay replacement now reports the subscriber's throw
+   uncaught, and a differential fixed history covers the release against
+   a reference subscription. The same review's `requestSnapshot` claim
+   is refuted: a snapshot request's publication throw is the demand
+   path's own failure signal, owned by the ordered loader's tests (a
+   loader marks its request failed and releases its lease); it is not a
+   writer publication, so it keeps its synchronous rethrow. The history
+   records the differential: one call - the snapshot request - reaches
+   its caller; every other call reports uncaught once.
 4. **The layout fixed history was a unit test in an oracle file** (all
    reviewers): replaced by the generated
    `subscription-lifecycle.throwing-layout` property with a computed
@@ -122,7 +131,20 @@ fixed-now 19; confirmed-open 3 (the cross-adapter witnesses, recorded
 as open limits in the coverage map with owners); design-decision 1
 (Opus's proposal: an internal live-query subscriber's throw now leaves
 that query silently missing its batch — presented to the maintainer,
-out of this change's scope). Refuted 0; stale 0.
+out of this change's scope); refuted 1 (the `requestSnapshot` half of
+the release finding, kept as the demand path's owned failure signal).
+Stale 0.
+
+A follow-up sweep over the reviewed head found two regressions in the
+first review fixes, both closed in the same commit: the observer's
+bootstrap throw must still rethrow to the subscribing caller (the
+setup-ownership law; `flushPublications` now distinguishes setup
+publications through a setup depth, so an ordinary publication reports
+uncaught per listener while a setup one rethrows), and a snapshot
+request's publication must keep its synchronous rethrow (the ordered
+loader's request-failure contract, above). The Arca sweep's failing
+suites (`live-query-observer-history`, `ordered-source-loader`,
+`pooled-live-query-gc-oracle`) all pass after the repair.
 
 ### ORC accounting (for this change's claims)
 

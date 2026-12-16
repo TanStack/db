@@ -1343,13 +1343,13 @@ export class CollectionSubscription
   /** Keep direct snapshot reads private while an authoritative replay is open. */
   private publishSnapshot(changes: Array<ChangeMessage<any, any>>): void {
     if (this.bufferPrivately(changes)) return
-    // A subscriber that only listens cannot fail the caller's snapshot
-    // request: its throw is reported uncaught (issue #2602).
-    try {
-      this.callback(changes)
-    } catch (error) {
-      reportUncaught(error)
-    }
+    // A snapshot request's publication is the request path's own failure
+    // signal: the requesting caller learns the throw (the ordered loader
+    // marks its request failed and releases its lease). This is not a
+    // writer publication; the throwing-subscriber law's uncaught reporting
+    // covers the replay release and publication loops instead (issue
+    // #2602).
+    this.callback(changes)
   }
 
   /**
@@ -1806,6 +1806,7 @@ export class CollectionSubscription
   markAllStateAsSeen() {
     this.skipFiltering = true
   }
+
 
   unsubscribe() {
     if (this.unsubscribed) return

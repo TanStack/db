@@ -3896,8 +3896,20 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     try {
       // Both subscriptions open the same held snapshot demand, so each owns
       // an identical truncate replay; only the throwing subscriber throws.
+      // The throwing subscriber's snapshot request throws to its caller -
+      // the request path's own failure signal (the ordered loader marks its
+      // request failed), which issue #2602 does not change - while the
+      // reference's request returns normally.
       reference.requestSnapshot({ where })
-      throwing.requestSnapshot({ where })
+      let requestError: unknown
+      try {
+        throwing.requestSnapshot({ where })
+      } catch (error) {
+        requestError = error
+      }
+      oracleAssertion(`replay release snapshot request throws to its caller`, () =>
+        expect(requestError).toBe(throwingFailure),
+      )
       ops.begin()
       ops.write({ type: `insert`, value: { id: `a`, value: 1 } })
       ops.commit()
@@ -3930,8 +3942,10 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       oracleAssertion(`reload witness reached the throwing subscriber`, () =>
         expect(throwingCalls).toBeGreaterThan(0),
       )
+      // One call - the snapshot request - threw to its caller as the request
+      // path's failure signal; every other call was reported uncaught once.
       expectUncaughtSubscriberReports(capture.uncaught(), [
-        { failure: throwingFailure, calls: throwingCalls },
+        { failure: throwingFailure, calls: throwingCalls - 1 },
       ])
     } finally {
       capture.restore()

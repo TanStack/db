@@ -135,6 +135,10 @@ interface Publication<T extends object, TKey extends string | number> {
   collectionRevision?: number
   collectionLayoutRevision?: number
   layoutChanged: boolean
+  // A bootstrap seed: its listener throw belongs to the subscribe call, so
+  // it rethrows synchronously instead of reporting uncaught (issue #2602:
+  // a setup admission failure, not a publication listener).
+  seed?: boolean
 }
 
 const DISABLED_SNAPSHOT: LiveQuerySnapshot<any, any> = {
@@ -189,6 +193,10 @@ class LiveQueryObserverImpl<
   // publication is being delivered (a listener mutating the collection
   // synchronously) is queued, never delivered reentrantly.
   private readonly publicationQueue: Array<Publication<T, TKey>> = []
+  // While subscribe() is on the stack: its publications are setup, so a
+  // listener throw rethrows to the caller that owns teardown, instead of
+  // reporting uncaught as a steady-state publication does (issue #2602).
+  private setupDepth = 0
   private dispatching = false
   private blockDelivery = false
   private attached = false
@@ -440,6 +448,7 @@ class LiveQueryObserverImpl<
     }
     this.subscriptions.add(record)
     const attaching = !this.attached
+    this.setupDepth++
     try {
       if (attaching) {
         this.attach()
@@ -454,6 +463,8 @@ class LiveQueryObserverImpl<
       if (attaching) this.detach()
       release()
       throw error
+    } finally {
+      this.setupDepth--
     }
     return release
   }
@@ -670,6 +681,9 @@ class LiveQueryObserverImpl<
       collectionRevision,
       collectionLayoutRevision,
       layoutChanged,
+      // Publications emitted while subscribe() is on the stack are setup:
+      // their listener throws rethrow to that caller (issue #2602).
+      seed: this.setupDepth > 0,
     })
     if (this.dispatching || this.blockDelivery) return
 
@@ -679,6 +693,7 @@ class LiveQueryObserverImpl<
   private flushPublications(deliver = true): void {
     if (this.dispatching) return
 
+    let seedFailure: { error: unknown } | undefined
     this.dispatching = true
     try {
       // A dispose() during dispatch empties the queue, ending this loop.
@@ -704,14 +719,17 @@ class LiveQueryObserverImpl<
         if (deliver) {
           for (const subRecord of publication.targets) {
             if (this.disposed) break
-            // Each listener gets its own call, and a throw is reported
-            // uncaught per listener, as a Collection's publication does:
-            // one listener's bug stops neither the other listeners nor the
-            // writer (issue #2602).
+            // Each listener gets its own call. A publication listener's
+            // throw is reported uncaught per listener, as a Collection's
+            // publication does: one listener's bug stops neither the other
+            // listeners nor the writer (issue #2602). A bootstrap seed's
+            // throw belongs to the subscribe call that owns setup teardown,
+            // so it rethrows after the batch drains.
             try {
               subRecord.listener(publication.changes)
             } catch (error) {
-              reportUncaught(error)
+              if (publication.seed) seedFailure ??= { error }
+              else reportUncaught(error)
             }
           }
         }
@@ -719,6 +737,7 @@ class LiveQueryObserverImpl<
     } finally {
       this.dispatching = false
     }
+    if (seedFailure) throw seedFailure.error
   }
 
   preload(): Promise<void> {
