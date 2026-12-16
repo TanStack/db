@@ -847,6 +847,9 @@ export function webSocketCollectionOptions<TItem extends object>(
 
 ## Usage Example
 
+Call `webSocketCollectionOptions` inside the factory passed to `collectionOptions` so each collection gets its own socket and reconnect timer.
+If two collections share the returned options object, cleaning up one can close the other's connection.
+
 ```typescript
 import { DbClient, collectionOptions } from '@tanstack/react-db'
 import { webSocketCollectionOptions } from './websocket-collection'
