@@ -3281,7 +3281,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     id: throwingSubscriberProperty,
     law: {
       statement: `A change subscriber that throws changes nothing for anyone else: every other subscriber still receives the predicted batches, the writer's calls return normally, and each throw is reported uncaught exactly once.`,
-      authority: `Maintainer decision (issue #2602): a change subscriber only listens; the DOM EventTarget model (report the listener error, continue) is the precedent, and core already reports adapter contract breaches uncaught. The publication model above predicts the other subscriber's batches.`,
+      authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16, issue #2602: a change subscriber only listens; the DOM EventTarget model (report the listener error, continue) is the precedent, and core already reports adapter contract breaches uncaught. The publication model above predicts the other subscriber's batches.`,
       limits: `One throwing direct subscriber of a plain Collection, attached before the recording subscriber, throwing a fixed failure value on every batch it receives, with or without the where filter that selects key a. Pooled views, live-query reload publication, layout-only batches, and nested markReady publications are outside this generated grammar.`,
     },
     owns: [
@@ -3293,7 +3293,10 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       arbitrary: throwingSubscriberHistoryArbitrary,
       runs: 40,
       fixedSeeds: [31426021],
-      states: [`throwing-subscriber-batch`],
+      states: [
+        `throwing-subscriber-batch`,
+        `throwing-subscriber-empty-ready`,
+      ],
       constructed: [
         {
           name: `a source write reaches a throwing subscriber`,
@@ -3315,6 +3318,21 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
               },
               ...generated.insertions.slice(1),
             ],
+          }),
+        },
+        {
+          // The restart's markReady publishes an empty ready batch to the
+          // still-subscribed throwing subscriber: the changed
+          // `emitEmptyReadyEvent` path, not `publishEvents`.
+          name: `a restart's empty ready batch reaches a throwing subscriber`,
+          enters: [`throwing-subscriber-empty-ready`],
+          build: (generated) => ({
+            ...generated,
+            lifecycle: [
+              { type: `cleanup` },
+              { type: `restart` },
+              ...generated.lifecycle,
+            ].slice(0, 20),
           }),
         },
       ],
@@ -3357,6 +3375,14 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
             capture.restore()
           }
           if (calls > 0) observe(`reach`, `throwing-subscriber-batch`)
+          if (
+            history.lifecycle.some(
+              (command) => command.type === `cleanup`,
+            ) &&
+            history.lifecycle.some((command) => command.type === `restart`) &&
+            calls > 0
+          )
+            observe(`reach`, `throwing-subscriber-empty-ready`)
         },
       )
     },
@@ -3373,37 +3399,137 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
    */
   const throwingSubscriberFixedProperty = `subscription-lifecycle.throwing-subscriber-fixed`
   const throwingSubscriberFixedHistories = [
-    `a layout listener throws during a layout-only batch`,
     `a throwing subscriber survives a source reload`,
+    `a throwing subscriber survives a truncate replay's release`,
   ] as const
 
   /**
-   * The layout-batch model: each batch delivers to the listener membership
-   * frozen at its start, in registration order, with layout listeners
-   * before change subscribers. The first batch's `layout:first` listener
-   * unsubscribes `layout:second` and `public:second`, adds `layout:added`
-   * and `public:added`, and throws; `public:first` also throws on the
-   * first batch. The graph job that `layout:second` schedules runs when the
-   * publication flushes it, after every listener of the batch.
+   * # Which listeners may a layout-only batch reach?
+   *
+   * Law: a layout-only publication (a reorder no row value change) delivers
+   * to the listener membership frozen at the batch's start, layout listeners
+   * first in registration order, then change subscribers. A change
+   * subscription unsubscribed during the batch receives nothing: its
+   * subscription ended before its turn; a raw layout listener unsubscribed
+   * during the batch still receives that batch, because the frozen array
+   * holds its function, and leaves the next batch's membership. One added
+   * during the batch joins from the next batch. A throw from any listener
+   * is reported uncaught and stops nothing, the writer's commit returns
+   * normally, and a graph job the batch schedules runs when the publication
+   * flushes it, after every listener of the batch (issue #2602; the
+   * Collection.subscribeChanges delivery contract above).
+   *
+   * Model: `frozenMembershipBatches` computes each batch's calls from the
+   * registered listeners and the batch's mutations alone - an eligibility
+   * ledger, not a copy of production's dispatch - and `rowOrderAfter`
+   * computes the live query's row order from the row ranks, as its `orderBy`
+   * promises.
+   *
+   * History grammar: one ordered live query over two rows, two layout-only
+   * batches (rank-only updates that reorder). The first batch's first layout
+   * listener may unsubscribe the second layout listener, the second change
+   * subscriber, or both; may add one layout listener and one change
+   * subscriber; and may throw. The first change subscriber may also throw.
+   * The second layout listener schedules a graph job on every batch it runs.
+   * The second batch re-delivers to whatever membership the first batch
+   * left.
+   *
+   * Production driver: the ordered live query's `_subscribeLayoutChanges`
+   * and `subscribeChanges`, driven through the source's sync commit.
+   *
+   * Refinement check: the driver compares the exact call list, the computed
+   * row orders, the writer's normal commits, and one uncaught report per
+   * throwing call.
+   *
+   * Limits: one ordered live query of two rows and two batches; the mutation
+   * program is the first layout listener's, on the first batch only; no
+   * nested publications or status listeners.
    */
-  function expectedLayoutMembershipCalls(): Array<string> {
-    return [
-      `layout:first`,
-      `layout:second`,
-      `public:first`,
-      `graph`,
-      `layout:first`,
-      `layout:added`,
-      `public:first`,
-      `public:added`,
+  type LayoutBatchHistory = {
+    unsubLayoutSecond: boolean
+    unsubPublicSecond: boolean
+    addDuring: boolean
+    layoutFirstThrows: boolean
+    publicFirstThrows: boolean
+  }
+  const layoutBatchHistoryArbitrary: fc.Arbitrary<LayoutBatchHistory> =
+    fc.record({
+      unsubLayoutSecond: fc.boolean(),
+      unsubPublicSecond: fc.boolean(),
+      addDuring: fc.boolean(),
+      layoutFirstThrows: fc.boolean(),
+      publicFirstThrows: fc.boolean(),
+    })
+
+  // The frozen-membership ledger: each batch's calls, computed from the
+  // listeners registered before it and the first batch's mutations.
+  function frozenMembershipBatches(
+    history: LayoutBatchHistory,
+    failures: { layout: Error; public: Error },
+  ): Array<Array<{ call: string; throws: Error | undefined }>> {
+    const layoutFailure = failures.layout
+    const publicFailure = failures.public
+    // The first batch delivers to the membership frozen at its start. A
+    // raw layout listener the first listener unsubscribes during the batch
+    // still receives that batch - the frozen array holds its function - and
+    // leaves only the next batch's membership. A change subscription
+    // unsubscribed during the batch is silent from that batch on, because
+    // its subscription ended before its turn. A listener added during the
+    // batch joins the second batch's membership.
+    const firstBatch: Array<{ call: string; throws: Error | undefined }> = [
+      {
+        call: `layout:first`,
+        throws: history.layoutFirstThrows ? layoutFailure : undefined,
+      },
+      { call: `layout:second`, throws: undefined },
+      {
+        call: `public:first`,
+        throws: history.publicFirstThrows ? publicFailure : undefined,
+      },
+      ...(history.unsubPublicSecond
+        ? []
+        : [{ call: `public:second`, throws: undefined }]),
     ]
+    // The graph job the second layout listener schedules runs when the
+    // publication flushes, after every listener of its batch; it received
+    // every batch so far.
+    const secondBatch: Array<{ call: string; throws: Error | undefined }> = [
+      { call: `layout:first`, throws: undefined },
+      ...(history.unsubLayoutSecond
+        ? []
+        : [{ call: `layout:second`, throws: undefined }]),
+      ...(history.addDuring
+        ? [{ call: `layout:added`, throws: undefined }]
+        : []),
+      { call: `public:first`, throws: undefined },
+      ...(history.unsubPublicSecond
+        ? []
+        : [{ call: `public:second`, throws: undefined }]),
+      ...(history.addDuring
+        ? [{ call: `public:added`, throws: undefined }]
+        : []),
+    ]
+    const batches = [firstBatch, secondBatch]
+    batches[0]!.push({ call: `graph`, throws: undefined })
+    if (!history.unsubLayoutSecond)
+      batches[1]!.push({ call: `graph`, throws: undefined })
+    return batches
   }
 
-  async function runThrowingLayoutHistory(): Promise<void> {
+  // The live query's row order from the row ranks, as its orderBy promises.
+  const rowOrderAfter = (rankOfFirst: number) =>
+    rankOfFirst > 2 ? [2, 1] : [1, 2]
+
+  const throwingLayoutProperty = `subscription-lifecycle.throwing-layout`
+  async function runThrowingLayoutHistory(
+    history: LayoutBatchHistory,
+  ): Promise<void> {
     type RankedUser = { id: number; name: string; rank: number }
     const calls: Array<string> = []
-    const firstFailure = new Error(`first layout listener failed`)
-    const laterFailure = new Error(`later public listener failed`)
+    // The model predicts these exact instances; the uncaught comparison
+    // keeps their identity.
+    const layoutFailure = new Error(`first layout listener failed`)
+    const publicFailure = new Error(`later public listener failed`)
     const graphJob = () => calls.push(`graph`)
     const capture = captureUncaughtReports()
     const source = createCollection(
@@ -3428,19 +3554,24 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     let firstPublication = true
     let addedLayout: (() => void) | undefined
     let addedPublic: { unsubscribe: () => void } | undefined
+    // Attach after the preload: the initial rows publish before any listener,
+    // and the model covers the two layout batches that follow.
+    await ordered.preload()
     const unsubscribeFirstLayout = ordered._subscribeLayoutChanges(() => {
       calls.push(`layout:first`)
       if (!firstPublication) return
-      unsubscribeSecondLayout()
-      secondPublic.unsubscribe()
-      addedLayout ??= ordered._subscribeLayoutChanges(() =>
-        calls.push(`layout:added`),
-      )
-      addedPublic ??= ordered.subscribeChanges(
-        () => calls.push(`public:added`),
-        { includeInitialState: false },
-      )
-      throw firstFailure
+      if (history.unsubLayoutSecond) unsubscribeSecondLayout()
+      if (history.unsubPublicSecond) secondPublic.unsubscribe()
+      if (history.addDuring) {
+        addedLayout ??= ordered._subscribeLayoutChanges(() =>
+          calls.push(`layout:added`),
+        )
+        addedPublic ??= ordered.subscribeChanges(
+          () => calls.push(`public:added`),
+          { includeInitialState: false },
+        )
+      }
+      if (history.layoutFirstThrows) throw layoutFailure
     })
     const unsubscribeSecondLayout = ordered._subscribeLayoutChanges(() => {
       calls.push(`layout:second`)
@@ -3455,7 +3586,8 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     const firstPublic = ordered.subscribeChanges(
       () => {
         calls.push(`public:first`)
-        if (firstPublication) throw laterFailure
+        if (firstPublication && history.publicFirstThrows)
+          throw publicFailure
       },
       { includeInitialState: false },
     )
@@ -3464,44 +3596,52 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       { includeInitialState: false },
     )
 
+    const expected = frozenMembershipBatches(history, {
+      layout: layoutFailure,
+      public: publicFailure,
+    })
     try {
-      await ordered.preload()
-      let thrown: unknown
-      try {
-        source.utils.begin()
-        source.utils.write({
-          type: `update`,
-          value: { id: 1, name: `Ada`, rank: 3 },
-        })
-        source.utils.commit()
-      } catch (error) {
-        thrown = error
+      // Two layout-only batches: a rank-only update reorders the rows
+      // without changing any selected value.
+      for (const [batch, batchIndex] of [
+        [3, 0],
+        [0, 1],
+      ] as const) {
+        const expectedCalls = expected[batchIndex]!
+        const expectedFailures = expectedCalls
+          .filter(({ throws }) => throws !== undefined)
+          .map(({ throws }) => ({ failure: throws, calls: 1 }))
+        firstPublication = batchIndex === 0
+        const uncaughtBefore = capture.uncaught().length
+        let thrown: unknown
+        try {
+          source.utils.begin()
+          source.utils.write({
+            type: `update`,
+            value: { id: 1, name: `Ada`, rank: batch },
+          })
+          source.utils.commit()
+        } catch (error) {
+          thrown = error
+        }
+        oracleAssertion(`layout batch commit returns normally`, () =>
+          expect(thrown).toBeUndefined(),
+        )
+        await flushPromises()
+        oracleAssertion(`layout membership calls`, () =>
+          expect(calls).toEqual(expectedCalls.map(({ call }) => call)),
+        )
+        oracleAssertion(`layout batch row order`, () =>
+          expect(ordered.toArray.map(({ id }) => id)).toEqual(
+            rowOrderAfter(batch),
+          ),
+        )
+        expectUncaughtSubscriberReports(
+          capture.uncaught().slice(uncaughtBefore),
+          expectedFailures,
+        )
+        calls.length = 0
       }
-      oracleAssertion(`layout batch commit returns normally`, () =>
-        expect(thrown).toBeUndefined(),
-      )
-      oracleAssertion(`layout batch row order`, () =>
-        expect(ordered.toArray.map(({ id }) => id)).toEqual([2, 1]),
-      )
-
-      firstPublication = false
-      source.utils.begin()
-      source.utils.write({
-        type: `update`,
-        value: { id: 1, name: `Ada`, rank: 0 },
-      })
-      source.utils.commit()
-      oracleAssertion(`layout membership calls`, () =>
-        expect(calls).toEqual(expectedLayoutMembershipCalls()),
-      )
-      oracleAssertion(`second layout batch row order`, () =>
-        expect(ordered.toArray.map(({ id }) => id)).toEqual([1, 2]),
-      )
-      await flushPromises()
-      expectUncaughtSubscriberReports(capture.uncaught(), [
-        { failure: firstFailure, calls: 1 },
-        { failure: laterFailure, calls: 1 },
-      ])
     } finally {
       capture.restore()
       unsubscribeFirstLayout()
@@ -3514,6 +3654,49 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       await source.cleanup()
     }
   }
+
+  oracleProperty({
+    id: throwingLayoutProperty,
+    law: {
+      statement: `A layout-only batch delivers to the listener membership frozen at its start, layout listeners first; a listener unsubscribed during the batch receives nothing, one added during it joins the next batch, a throw is reported uncaught and stops nothing, the writer's commit returns normally, and a scheduled graph job runs after every listener of its batch.`,
+      authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16, issue #2602: a change subscriber or layout listener that only listens cannot change what a batch means for the others or for the writer. The Collection.subscribeChanges delivery contract above fixes the frozen membership and callback order.`,
+      limits: `One ordered live query of two rows, two layout-only batches, and the first layout listener's mutation program on the first batch only; no nested publications, status listeners, or multi-row layout claims.`,
+    },
+    owns: [`src/collection/changes.ts`],
+    histories: {
+      arbitrary: layoutBatchHistoryArbitrary,
+      runs: 30,
+      fixedSeeds: [26021],
+      states: [
+        `layout listener throws during a batch`,
+        `listener added during a batch joins the next`,
+      ],
+      constructed: [
+        {
+          name: `a layout listener throws during a layout-only batch`,
+          enters: [`layout listener throws during a batch`],
+          build: (generated) => ({ ...generated, layoutFirstThrows: true }),
+        },
+        {
+          name: `a listener added during a batch joins the next`,
+          enters: [`listener added during a batch joins the next`],
+          build: (generated) => ({ ...generated, addDuring: true }),
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(throwingLayoutProperty, plan, observe, () =>
+        runThrowingLayoutHistory(plan.history).then(() => {
+          if (plan.history.layoutFirstThrows)
+            observe(`reach`, `layout listener throws during a batch`)
+          if (plan.history.addDuring)
+            observe(`reach`, `listener added during a batch joins the next`)
+        }),
+      ),
+    check: forwardAssertionJudgment,
+  })
 
   /**
    * The reload model: a second live-query Collection for the same query,
@@ -3562,7 +3745,8 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
         },
       },
     })
-    const query = (q: any) => q.from({ user: source })
+    const query = (q: Parameters<Parameters<typeof createLiveQueryCollection>[0][`query`]>[0]) =>
+      q.from({ user: source })
     const throwingFailure = new Error(`throwing change subscriber failed`)
     const recordBatches = (
       collection: ReturnType<typeof createLiveQueryCollection>,
@@ -3641,6 +3825,9 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       oracleAssertion(`reload history reference status`, () =>
         expect(live.status).toBe(reference.status),
       )
+      oracleAssertion(`reload witness reached the throwing subscriber`, () =>
+        expect(throwingCalls).toBeGreaterThan(0),
+      )
       expectUncaughtSubscriberReports(capture.uncaught(), [
         { failure: throwingFailure, calls: throwingCalls },
       ])
@@ -3652,11 +3839,121 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     }
   }
 
+  /**
+   * The truncate-replay release model: a reference subscription with the
+   * same predicate, subscribed before the throwing one and never throwing,
+   * predicts the batches the throwing subscriber receives - one call of the
+   * throwing subscriber per reference batch. The snapshot request and the
+   * replay's release must both return normally, the rows must follow the
+   * source's last snapshot, and each throw is reported uncaught exactly once
+   * (issue #2602).
+   */
+  async function runThrowingReplayReleaseHistory(): Promise<void> {
+    type SourceRow = { id: string; value: number }
+    let ops!: {
+      begin: () => void
+      write: (message: { type: `insert`; value: SourceRow }) => void
+      truncate: () => void
+      commit: () => unknown
+    }
+    // Each held load resolves together, so both subscriptions' replays
+    // settle at the same step.
+    const heldLoads: Array<(value: void) => void> = []
+    const collection = createCollection<SourceRow, string>({
+      id: `throwing-subscriber-replay-release`,
+      getKey: (row) => row.id,
+      syncMode: `on-demand`,
+      startSync: true,
+      sync: {
+        sync: (actions) => {
+          ops = actions as typeof ops
+          actions.markReady()
+          return {
+            loadSubset: () =>
+              new Promise<void>((resolve) => {
+                heldLoads.push(resolve)
+              }),
+          }
+        },
+      },
+    })
+    const where = new Func(`eq`, [new PropRef([`id`]), new Value(`a`)])
+    const throwingFailure = new Error(`throwing change subscriber failed`)
+    // The reference folds the same batches the throwing subscriber receives.
+    const folded = new Map<string, SourceRow>()
+    const referenceBatches: Array<number> = []
+    const reference = collection.subscribeChanges(
+      (changes) => {
+        referenceBatches.push(changes.length)
+        for (const change of changes)
+          if (change.type === `delete`) folded.delete(change.key)
+          else folded.set(change.key, change.value)
+      },
+      { includeInitialState: false },
+    )
+    let throwingCalls = 0
+    const capture = captureUncaughtReports()
+    const throwing = collection.subscribeChanges(
+      () => {
+        throwingCalls++
+        throw throwingFailure
+      },
+      { includeInitialState: false },
+    )
+    try {
+      // Both subscriptions open the same held snapshot demand, so each owns
+      // an identical truncate replay; only the throwing subscriber throws.
+      reference.requestSnapshot({ where })
+      throwing.requestSnapshot({ where })
+      ops.begin()
+      ops.write({ type: `insert`, value: { id: `a`, value: 1 } })
+      ops.commit()
+      ops.begin()
+      ops.truncate()
+      ops.write({ type: `insert`, value: { id: `a`, value: 2 } })
+      ops.commit()
+      for (const release of heldLoads.splice(0)) release()
+      // The release retires each replay and publishes its replacement; the
+      // throwing subscriber's throw must reach no caller.
+      throwing.releaseSnapshot(where)
+      reference.releaseSnapshot(where)
+      await flushPromises()
+      oracleAssertion(`replay release keeps the collection ready`, () =>
+        expect(collection.status).toBe(`ready`),
+      )
+      const plainRows = (rows: Iterable<Record<string, unknown>>) =>
+        [...rows].map((row) => stripVirtualProps(row))
+      oracleAssertion(`replay release rows follow the source`, () =>
+        expect(plainRows(collection.values())).toEqual([{ id: `a`, value: 2 }]),
+      )
+      oracleAssertion(`replay release reference folds the source rows`, () =>
+        expect(plainRows(folded.values())).toEqual([{ id: `a`, value: 2 }]),
+      )
+      // The differential: the throwing subscriber received exactly the
+      // reference's batches, and each call was reported uncaught once.
+      oracleAssertion(`replay release differential batches`, () =>
+        expect(throwingCalls).toBe(referenceBatches.length),
+      )
+      oracleAssertion(`reload witness reached the throwing subscriber`, () =>
+        expect(throwingCalls).toBeGreaterThan(0),
+      )
+      expectUncaughtSubscriberReports(capture.uncaught(), [
+        { failure: throwingFailure, calls: throwingCalls },
+      ])
+    } finally {
+      capture.restore()
+      reference.unsubscribe()
+      throwing.unsubscribe()
+      for (const release of heldLoads.splice(0)) release()
+      await collection.cleanup()
+    }
+  }
+
   oracleProperty({
     id: throwingSubscriberFixedProperty,
     law: {
       statement: `A throwing listener never changes another listener's delivery or the writer's result: a layout-only batch still reaches its frozen membership, a live query's healthy subscribers still receive a source reload's rows with the status unchanged, and each throw is reported uncaught.`,
-      authority: `Maintainer decision (issue #2602), as the generated throwing-subscriber law above states; the frozen listener membership of a publication batch follows the Collection.subscribeChanges delivery contract above.`,
+      authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16, issue #2602, as the generated throwing-subscriber law above states; the frozen listener membership of a publication batch follows the Collection.subscribeChanges delivery contract above.`,
       limits: `The two named histories only: one layout-only publication pair with throwing listeners, and one live query with a throwing change subscriber across one source reload. Arbitrary callback programs, pooled views, and repeated reloads stay outside.`,
     },
     owns: [
@@ -3674,9 +3971,9 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
         plan,
         observe,
         () =>
-          plan.name === `a layout listener throws during a layout-only batch`
-            ? runThrowingLayoutHistory()
-            : runThrowingReloadHistory(),
+          plan.name === `a throwing subscriber survives a source reload`
+            ? runThrowingReloadHistory()
+            : runThrowingReplayReleaseHistory(),
       ),
     check: forwardAssertionJudgment,
   })

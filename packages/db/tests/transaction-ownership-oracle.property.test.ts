@@ -864,7 +864,7 @@ const fixedHistories: Array<{ name: string; history: Array<Step> }> = [
     ],
   },
   {
-    name: `conflicting rollbacks that throw settle every transaction and rethrow one subscriber error`,
+    name: `conflicting rollbacks that throw settle every transaction and report each subscriber throw uncaught`,
     history: [
       { type: `open`, reuse: undefined },
       { type: `edit`, tx: 0, on: `A`, key: 1, value: 5 },

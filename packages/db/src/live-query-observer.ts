@@ -1,6 +1,6 @@
 import { LiveQueryObserverDisposedError } from './errors.js'
 import { codedMessage, devBuild } from './error-message.js'
-import { runAllCallbacks } from './utils/callbacks.js'
+import { reportUncaught, runAllCallbacks } from './utils/callbacks.js'
 import {
   getLiveQueryStatusFlags,
   getPublicCollection,
@@ -679,7 +679,6 @@ class LiveQueryObserverImpl<
   private flushPublications(deliver = true): void {
     if (this.dispatching) return
 
-    let failure: { error: unknown } | undefined
     this.dispatching = true
     try {
       // A dispose() during dispatch empties the queue, ending this loop.
@@ -705,10 +704,14 @@ class LiveQueryObserverImpl<
         if (deliver) {
           for (const subRecord of publication.targets) {
             if (this.disposed) break
+            // Each listener gets its own call, and a throw is reported
+            // uncaught per listener, as a Collection's publication does:
+            // one listener's bug stops neither the other listeners nor the
+            // writer (issue #2602).
             try {
               subRecord.listener(publication.changes)
             } catch (error) {
-              failure ??= { error }
+              reportUncaught(error)
             }
           }
         }
@@ -716,7 +719,6 @@ class LiveQueryObserverImpl<
     } finally {
       this.dispatching = false
     }
-    if (failure) throw failure.error
   }
 
   preload(): Promise<void> {

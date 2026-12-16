@@ -8,7 +8,11 @@ import {
 } from '../collection/lifecycle.js'
 import { buildHealthTree, healthNode } from '../collection/health-tree.js'
 import { makeComparator } from '../utils/comparison.js'
-import { reportUncaught, runAllCallbacks } from '../utils/callbacks.js'
+import {
+  reportUncaught,
+  runAllCallbacks,
+  runAllCallbacksUncaught,
+} from '../utils/callbacks.js'
 import { isVirtualPropName } from '../virtual-props.js'
 import { isFailedStatus } from '../live-query-primitives.js'
 import { getWhereExpression } from './ir.js'
@@ -288,13 +292,7 @@ class Partition {
       (listener) => () => listener(delivered),
     )
     if (rethrow) runAllCallbacks(calls)
-    else
-      for (const call of calls)
-        try {
-          call()
-        } catch (error) {
-          reportUncaught(error)
-        }
+    else runAllCallbacksUncaught(calls)
   }
 
   addListener(group: PartitionGroup, listener: Listener): void {
@@ -867,39 +865,31 @@ class PooledLiveQuery {
     this.endHold()
     // The status first, so a listener that reads the health tree with it
     // sees the view's new status, then the rows. Each listener gets its own
-    // call, and a throw is reported uncaught, as from a Collection's emitter.
+    // call, and a throw is reported uncaught, as from a Collection's emitter:
+    // a view's bug stops neither its other subscribers nor the reload
+    // (issue #2602). A write a listener queued runs too, waiting behind the
+    // reconciliation as its own call.
     const change = {
       type: `status:change` as const,
       collection: this as unknown as Collection,
       previousStatus: `error` as const,
       status: this.status,
     }
-    for (const listener of [...this.statusListeners])
-      try {
-        listener(change)
-      } catch (error) {
-        reportUncaught(error)
-      }
-    // Each subscriber gets its own call, and a throw is reported uncaught,
-    // as the status listeners above: a view's bug stops neither its other
-    // subscribers nor the reload (issue #2602). A write a listener queued
-    // runs too, waiting behind the reconciliation as its own call.
+    runAllCallbacksUncaught(
+      [...this.statusListeners].map((listener) => () => listener(change)),
+    )
     if (changes.length > 0)
-      for (const deliver of [...this.deliveries]) {
-        try {
-          deliver(changes)
-        } catch (error) {
-          reportUncaught(error)
-        }
-      }
-    this.waiting = undefined
-    for (const run of waiting) {
-      try {
-        run()
-      } catch (error) {
-        reportUncaught(error)
-      }
+      runAllCallbacksUncaught(
+        [...this.deliveries].map((deliver) => () => deliver(changes)),
+      )
+    // Drain the queue while it stays open, so a write a listener makes
+    // during the drain joins behind the queued deliveries instead of
+    // overtaking one; then the reload closes the queue.
+    while (waiting.length > 0) {
+      const runs = waiting.splice(0)
+      runAllCallbacksUncaught(runs.map((run) => () => run()))
     }
+    this.waiting = undefined
   }
 
   preload(): Promise<void> {

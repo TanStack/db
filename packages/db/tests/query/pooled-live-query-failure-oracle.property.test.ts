@@ -96,6 +96,12 @@ type Step =
   | { kind: `reload`; peer: number }
   | { kind: `reload-write`; peer: number }
   | { kind: `reload-delete`; peer: number }
+  // The reload's ready listener inserts a row, which queues behind the
+  // reconciliation; the view's first change subscriber deletes that row when
+  // its own queued insert runs, during the drain. The delete must wait
+  // behind every queued insert, or a subscriber that has not seen the insert
+  // receives a delete of a row it does not hold.
+  | { kind: `reload-drain-write`; peer: number }
   | { kind: `cleanup` }
 type FailureHistory = {
   start: `fails` | `loading`
@@ -128,6 +134,7 @@ const failureHistory: fc.Arbitrary<FailureHistory> = fc.record({
       fc.record({ kind: fc.constant(`reload` as const), peer }),
       fc.record({ kind: fc.constant(`reload-write` as const), peer }),
       fc.record({ kind: fc.constant(`reload-delete` as const), peer }),
+      fc.record({ kind: fc.constant(`reload-drain-write` as const), peer }),
       fc.record({ kind: fc.constant(`cleanup` as const) }),
     ),
     { maxLength: 8 },
@@ -161,7 +168,7 @@ type PlanStep =
   | { kind: `fail` }
   | { kind: `mount`; peer: number }
   | { kind: `reload`; peer: number }
-  | { kind: `reload-write` | `reload-delete`; peer: number; row: Row }
+  | { kind: `reload-write` | `reload-delete` | `reload-drain-write`; peer: number; row: Row }
   | { kind: `cleanup` }
 type FailurePlan = {
   history: FailureHistory
@@ -186,7 +193,9 @@ type FailureState =
   | `view created after a reload`
   | `held row deleted, then reloaded`
   | `write in a reload's ready notification`
+  | `write in a reload's drain`
   | `delete in a reload's ready notification`
+  | `reload reconciliation delivers to a throwing subscriber`
   | `cleanup ends a view that holds rows`
 const states: ReadonlyArray<FailureState> = [
   `view created before its source failed`,
@@ -198,7 +207,9 @@ const states: ReadonlyArray<FailureState> = [
   `view created after a reload`,
   `held row deleted, then reloaded`,
   `write in a reload's ready notification`,
+  `write in a reload's drain`,
   `delete in a reload's ready notification`,
+  `reload reconciliation delivers to a throwing subscriber`,
   `cleanup ends a view that holds rows`,
 ]
 type FailureExpected = {
@@ -240,8 +251,15 @@ function replay(history: FailureHistory): {
     )
   }
   const reload = (index: number) => {
-    if (held.get(index) !== undefined)
+    const rowsHeld = held.get(index)
+    if (rowsHeld !== undefined) {
       reached.add(`view reloaded after its source failed`)
+      // The reconciliation delivers the difference between the held rows
+      // and the group's rows now, so the view's throwing subscriber
+      // receives that batch.
+      if (JSON.stringify(rowsHeld) !== JSON.stringify(selection(index)))
+        reached.add(`reload reconciliation delivers to a throwing subscriber`)
+    }
     if (deletedWhileHeld.get(index))
       reached.add(`held row deleted, then reloaded`)
     deletedWhileHeld.delete(index)
@@ -337,6 +355,24 @@ function replay(history: FailureHistory): {
           rows = [...rows, row]
           planned = { kind: `reload-write`, peer: raw.peer, row }
           pooledRead = true
+        } else if (raw.kind === `reload-drain-write`) {
+          // The write fires from a change listener's first reconciled batch,
+          // so it happens only when the reconciliation delivers changes: the
+          // rows the view held differ from its group's rows now.
+          const heldRows = held.get(raw.peer)
+          const reconciles =
+            heldRows !== undefined &&
+            JSON.stringify(heldRows) !== JSON.stringify(selection(raw.peer))
+          if (reconciles) {
+            reload(raw.peer)
+            reached.add(`write in a reload's drain`)
+            const row = { id: `r${next++}`, team: history.peers[raw.peer]! }
+            // The ready listener inserts the row and the change listener
+            // deletes it again; every subscriber must see the insert before
+            // the delete, so the rows end where they began.
+            planned = { kind: `reload-drain-write`, peer: raw.peer, row }
+            pooledRead = true
+          }
         } else if (selected) {
           // The delete reaches the view after the reload's own changes,
           // which insert that row.
@@ -481,6 +517,13 @@ async function runFailure(
     violations: Array<string>
   }
   const peers = new Map<number, Peer>()
+  // Each mounted view's throwing app change subscriber's stop.
+  const throwingChanges = new Map<number, () => void>()
+  // Each mounted view's dormant drain reactor (see mount).
+  const drainReactors = new Map<
+    number,
+    { arm: (row: Row) => void; stop: () => void }
+  >()
   await withOracleCleanup(async () => {
     const query = (literal: Team) => (q: any) =>
       q
@@ -493,16 +536,42 @@ async function runFailure(
         `status:change`,
         throwingStatusListener,
       )
+      // A dormant change subscriber attached before every other listener:
+      // once armed with a row, it deletes that row when the row's own insert
+      // reaches it, which a reload delivers from the queue during its
+      // drain (issue #2602's review: a write during the drain must not
+      // overtake a queued delivery).
+      let armedRow: Row | undefined
+      const offReactor = (
+        view as unknown as {
+          subscribeChanges: (
+            callback: (changes: Array<{ key: string | number }>) => void,
+          ) => { unsubscribe: () => void }
+        }
+      ).subscribeChanges((changes) => {
+        if (!armedRow) return
+        if (!changes.some((change) => change.key === armedRow!.id)) return
+        const row = armedRow
+        armedRow = undefined
+        source.remove(row)
+      }).unsubscribe
+      drainReactors.set(index, {
+        arm: (row) => {
+          armedRow = row
+        },
+        stop: offReactor,
+      })
       // The throwing app change subscriber attaches before the observers,
       // so a delivery that stops at its throw leaves them without the batch.
-      ;(
+      const offThrowingChange = (
         view as unknown as {
           subscribeChanges: (callback: () => void) => { unsubscribe: () => void }
         }
       ).subscribeChanges(() => {
         changeListenerCalls++
         throwingChangeListener()
-      })
+      }).unsubscribe
+      throwingChanges.set(index, offThrowingChange)
       const observer = createLiveQueryObserver(view as any, {
         mode: `wholesale`,
       })
@@ -582,22 +651,45 @@ async function runFailure(
       else if (
         step.kind === `reload` ||
         step.kind === `reload-write` ||
-        step.kind === `reload-delete`
+        step.kind === `reload-delete` ||
+        step.kind === `reload-drain-write`
       ) {
         const entry = peers.get(step.peer)!
         const write = step.kind === `reload` ? undefined : step
         let written = !write
-        const off = (entry.view as unknown as Collection).on(
-          `status:change`,
-          ({ status }) => {
-            if (written || status !== `ready`) return
-            written = true
-            if (write!.kind === `reload-write`) source.insert(write!.row)
-            else source.remove(write!.row)
-          },
-        )
+        // The drain write fires from the view's first reconciled batch, while
+        // the reload drains its queued deliveries; the ready write fires
+        // from the status change that ends the hold.
+        const off: Array<() => void> = []
+        if (write?.kind === `reload-drain-write`) {
+          // The ready listener's insert queues behind the reconciliation;
+          // the first change subscriber deletes the row during the drain of
+          // that queue, so a delete that overtakes a queued insert shows as
+          // a delete of a row the subscriber does not hold.
+          drainReactors.get(step.peer)?.arm(write.row)
+          off.push((entry.view as unknown as Collection).on(
+            `status:change`,
+            ({ status }) => {
+              if (written || status !== `ready`) return
+              written = true
+              source.insert(write.row)
+            },
+          ))
+        } else {
+          off.push(
+            (entry.view as unknown as Collection).on(
+              `status:change`,
+              ({ status }) => {
+                if (written || status !== `ready`) return
+                written = true
+                if (write!.kind === `reload-write`) source.insert(write!.row)
+                else source.remove(write!.row)
+              },
+            ),
+          )
+        }
         await getPublicCollection(entry.view)!.reload()
-        off()
+        for (const stop of off) stop()
         observe(`step ${index} pooled`, [seen(step.peer, entry)])
         await entry.reference.reload()
       } else if (step.kind === `insert`) source.insert(step.row)
@@ -612,9 +704,11 @@ async function runFailure(
     })
   }, [
     () =>
-      peers.forEach(({ observer, granular }) => {
+      peers.forEach(({ observer, granular }, index) => {
         observer.dispose()
         granular.dispose()
+        throwingChanges.get(index)?.()
+        drainReactors.get(index)?.stop()
       }),
     () => source.collection.cleanup({ dependents: true }),
     restore,
@@ -654,7 +748,13 @@ function checkFailure(
   const reports = trace.find(
     (entry) => entry.checkpoint === `app change listener reports`,
   )?.value as { calls: number; reports: number } | undefined
-  if (reports && reports.calls !== reports.reports)
+  if (!reports)
+    return violation(
+      `app change listener reports`,
+      `the driver recorded no report counts`,
+      `throwing change subscriber`,
+    )
+  if (reports.calls !== reports.reports)
     return violation(
       `app change listener reports`,
       `the throwing change subscriber received ${reports.calls} batches and was reported uncaught ${reports.reports} times`,
@@ -732,6 +832,7 @@ const LATE = `a view created after another view's reload`
 const FROZEN = `views created while loading keep their rows through a failure`
 const DELETE_HELD = `a row a view holds is deleted, then the view reloads`
 const WRITE_ON_READY = `a ready listener writes during a reload`
+const DRAIN_WRITE = `a change listener writes during a reload's drain`
 const DELETE_ON_READY = `a ready listener deletes a row the reload brings in`
 const CLEANUP_HELD = `a cleanup ends a view that holds rows`
 
@@ -762,7 +863,10 @@ oracleProperty({
     constructed: [
       {
         name: DELETE_HELD,
-        enters: [`held row deleted, then reloaded`],
+        enters: [
+          `held row deleted, then reloaded`,
+          `reload reconciliation delivers to a throwing subscriber`,
+        ],
         build: (generated): FailureHistory => ({
           start: `loading`,
           peers: [`a`, `a`, ...generated.peers.slice(2)],
@@ -772,6 +876,22 @@ oracleProperty({
             { kind: `fail` } as Step,
             { kind: `delete`, at: 0 } as Step,
             { kind: `reload`, peer: 0 } as Step,
+            ...generated.steps,
+          ].slice(0, 8),
+        }),
+      },
+      {
+        name: DRAIN_WRITE,
+        enters: [`write in a reload's drain`],
+        build: (generated): FailureHistory => ({
+          start: `loading`,
+          peers: [`a`, ...generated.peers.slice(1)],
+          mounted: 1,
+          steps: [
+            { kind: `insert`, team: `a` } as Step,
+            { kind: `fail` } as Step,
+            { kind: `delete`, at: 0 } as Step,
+            { kind: `reload-drain-write`, peer: 0 } as Step,
             ...generated.steps,
           ].slice(0, 8),
         }),
@@ -890,6 +1010,26 @@ oracleProperty({
     ],
   },
   resolve: (history: FailureHistory) => replay(history).plan,
+  calibrations: [
+    {
+      name: `a dropped uncaught report fails the throwing-subscriber count`,
+      law: `throwing change subscriber`,
+      corrupt: (trace) =>
+        trace.some(
+          (entry) => entry.checkpoint === `app change listener reports`,
+        )
+          ? trace.map((entry) => {
+              if (entry.checkpoint !== `app change listener reports`)
+                return entry
+              const value = entry.value as { calls: number; reports: number }
+              return {
+                ...entry,
+                value: { ...value, reports: Math.max(0, value.calls - 1) },
+              }
+            })
+          : undefined,
+    },
+  ],
   model: (plan: FailurePlan) => replay(plan.history).expected,
   reached: (_plan, _trace, expected) => [...expected.reached],
   driver: runFailure,

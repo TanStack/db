@@ -681,6 +681,12 @@ type Command =
       reactor: number
       peer: number
       reaction: Reaction
+      // The peer listener also throws its own failure, after the reactor in
+      // delivery order when it follows it (issue #2602: every throw is
+      // reported uncaught, not just the first).
+      secondThrower: boolean
+      // Both throwing listeners throw undefined instead of an Error.
+      throwUndefined: boolean
     }
   | { type: `dispose` }
 
@@ -710,7 +716,10 @@ type Model = {
 type CommandType = Command[`type`]
 type Reach = {
   commands: Record<CommandType, number>
-  reactions: Record<Reaction, number>
+  reactions: Record<Reaction, number> & {
+    secondThrow: number
+    throwUndefined: number
+  }
 }
 type DeliveryMutant =
   | `dropPeerAfterThrow`
@@ -750,7 +759,7 @@ type RunOptions = {
 | publication eligibility | subscribe, unsubscribe, add/remove peer during dispatch | notify -> emit -> flushPublications | exact target order, multiplicity, raw batch, reconstructed/direct rows after each command | this generated oracle |
 | FIFO reentry | a listener publishes one nested update | emit -> publicationQueue -> flushPublications | outer delivery precedes nested delivery for every eligible listener | this generated oracle; one nested level per command |
 | disposal | top-level or listener-triggered disposal | dispose -> detach/queue clear | in-flight cutoff and absence of later delivery | this generated oracle |
-| listener failures | ordinary/reentrant/dispose, two failures, thrown undefined | flushPublications failure capture | peer rows, one uncaught report per throwing listener, and no surfaced error | this generated oracle and the core publication owner (issue #2602) |
+| listener failures | ordinary/reentrant/dispose, a second throwing listener, thrown undefined | flushPublications failure capture | peer rows, one uncaught report per throwing listener in delivery order, and no surfaced error | this generated oracle and the core publication owner (issue #2602) |
 | logical subscription identity | same callback subscribed twice | SubscriptionRecord lifecycle | independent teardown/call count | focused `live-query-observer.test.ts` test `treats two subscriptions with the same callback as independent` |
 | readiness/stale ready | unsubscribe/resubscribe and dispose before markReady | status listener -> notify(undefined) | exact ready-notify count | focused `live-query-observer.test.ts` tests `fires the ready notify once...`, `emits exactly one post-bootstrap...`; stale-ready calibration below |
 | hydration handoff | server seed followed by live readiness | DbClient hydrate -> syncHydrationState/handoffHydrationSeed | atomic visible rows/batch at handoff | focused `live-query-observer.test.ts` tests `shows a hydrated result...` and `delivers an atomic hydrated-to-live diff...` |
@@ -800,6 +809,8 @@ const command = fc.oneof(
     reactor: listener,
     peer: listener,
     reaction: fc.constantFrom<Reaction>(...reactions),
+    secondThrower: fc.boolean(),
+    throwUndefined: fc.boolean(),
   }),
   fc.record({ type: fc.constant(`dispose` as const) }),
 )
@@ -817,6 +828,8 @@ function emptyReach(): Reach {
       removePeer: 0,
       addPeer: 0,
       dispose: 0,
+      secondThrow: 0,
+      throwUndefined: 0,
     },
   }
 }
@@ -906,22 +919,30 @@ function publishModel(
   model: Model,
   mode: Mode,
   commandValue: Extract<Command, { type: `publish` }>,
-): { reactor?: number; peer?: number; addedPeer?: boolean; failure?: Error } {
+): {
+  reactor?: number
+  peer?: number
+  addedPeer?: boolean
+  failures: Array<{ listener: number; failure: unknown }>
+} {
   const previousVersion = model.sourceVersion
   const changed = previousVersion !== commandValue.version
   model.sourceVersion = commandValue.version
-  if (model.disposed || !changed) return {}
+  if (model.disposed || !changed) return { failures: [] }
   const targets = activeListeners(model)
-  if (targets.length === 0) return {}
+  if (targets.length === 0) return { failures: [] }
   const reactor = targets[commandValue.reactor % targets.length]!
   const peer =
     commandValue.reaction === `addPeer`
       ? commandValue.peer
       : targets[commandValue.peer % targets.length]!
-  const failure =
+  const throwing =
     commandValue.reaction === `throw` || commandValue.reaction === `nestedThrow`
-      ? new Error(`listener ${reactor} failed`)
-      : undefined
+  // Each throwing listener reports its own failure uncaught, once, in
+  // delivery order (issue #2602); a falsy thrown value reports as itself.
+  const failures: Array<{ listener: number; failure: unknown }> = []
+  const failureOf = (id: number) =>
+    commandValue.throwUndefined ? undefined : new Error(`listener ${id} failed`)
   let nestedTargets: Array<number> | undefined
   let lateBootstrap: number | undefined
   let addedPeer = false
@@ -936,6 +957,10 @@ function publishModel(
       false,
       publicationChanges(commandValue.version, previousVersion),
     )
+    if (throwing && id === reactor)
+      failures.push({ listener: id, failure: failureOf(id) })
+    else if (throwing && commandValue.secondThrower && id === peer)
+      failures.push({ listener: id, failure: failureOf(id) })
     if (id !== reactor) continue
     if (
       commandValue.reaction === `nested` ||
@@ -976,7 +1001,7 @@ function publishModel(
       { type: `insert`, key: `row`, version: commandValue.version },
     ])
   }
-  return { reactor, peer, addedPeer, failure }
+  return { reactor, peer, addedPeer, failures }
 }
 
 function disposeModel(model: Model): void {
@@ -1090,7 +1115,14 @@ async function runHistory(
         reaction: Reaction
         nestedVersion: number
         addedPeer?: boolean
-        failure?: Error
+        // The failure each throwing listener throws, keyed by listener id:
+        // the reactor and, when armed, the peer (issue #2602: every throw is
+        // reported uncaught, not only the first).
+        failures: Map<number, unknown>
+        // Listener ids that have thrown for this publication.
+        fired: Set<number>
+        // The failures are undefined rather than Errors.
+        throwUndefined: boolean
       }
     | undefined
 
@@ -1118,31 +1150,47 @@ async function runHistory(
         bootstrap: subscribingListener === id || queuedBootstraps.delete(id),
       })
 
-      if (!armed || armed.reactor !== id) return
+      if (!armed) return
       const reaction = armed
-      armed = undefined
-      if (
-        reaction.reaction === `nested` ||
-        reaction.reaction === `nestedThrow`
-      ) {
-        publish(reaction.nestedVersion)
-        reach.reactions[reaction.reaction]++
-      } else if (reaction.reaction === `removePeer`) {
-        unsubscribers.get(reaction.peer)?.()
-        unsubscribers.delete(reaction.peer)
-        reach.reactions.removePeer++
-      } else if (reaction.reaction === `addPeer` && reaction.addedPeer) {
-        subscribe(reaction.peer, mode === `granular`)
-        reach.reactions.addPeer++
-      } else if (reaction.reaction === `dispose`) {
-        observer.dispose()
-        reach.reactions.dispose++
-      } else if (reaction.reaction === `none`) {
-        reach.reactions.none++
-      } else if (reaction.reaction === `throw`) {
-        reach.reactions.throw++
+      const isReactor = id === reaction.reactor
+      if (!isReactor && !reaction.failures.has(id)) return
+      if (isReactor) {
+        if (
+          reaction.reaction === `nested` ||
+          reaction.reaction === `nestedThrow`
+        ) {
+          publish(reaction.nestedVersion)
+          reach.reactions[reaction.reaction]++
+        } else if (reaction.reaction === `removePeer`) {
+          unsubscribers.get(reaction.peer)?.()
+          unsubscribers.delete(reaction.peer)
+          reach.reactions.removePeer++
+        } else if (reaction.reaction === `addPeer` && reaction.addedPeer) {
+          subscribe(reaction.peer, mode === `granular`)
+          reach.reactions.addPeer++
+        } else if (reaction.reaction === `dispose`) {
+          observer.dispose()
+          reach.reactions.dispose++
+        } else if (reaction.reaction === `none`) {
+          reach.reactions.none++
+        } else if (reaction.reaction === `throw`) {
+          reach.reactions.throw++
+        }
       }
-      if (reaction.failure) throw reaction.failure
+      // The reactor has fired; every thrower the model predicts fires once,
+      // undefined included, and then the publication disarms, so the nested
+      // publication of a `nestedThrow` throws on the outer batch only.
+      reaction.fired.add(id)
+      const throwersDone = [...reaction.failures.keys()].every((key) =>
+        reaction.fired.has(key),
+      )
+      if (reaction.fired.has(reaction.reactor) && throwersDone)
+        armed = undefined
+      if (!reaction.failures.has(id)) return
+      if (!isReactor) reach.reactions.secondThrow++
+      if (reaction.failures.get(id) === undefined)
+        reach.reactions.throwUndefined++
+      throw reaction.failures.get(id)
     })
     subscribingListener = undefined
     unsubscribers.set(id, unsubscribe)
@@ -1196,7 +1244,15 @@ async function runHistory(
                 reaction: nextCommand.reaction,
                 nestedVersion: nextCommand.nestedVersion,
                 addedPeer: expectedOutcome.addedPeer,
-                failure: expectedOutcome.failure,
+                // The model's throwing listeners, each with its own failure,
+                // undefined included (issue #2602).
+                failures: new Map(
+                  expectedOutcome.failures.map(
+                    ({ listener, failure }) => [listener, failure] as const,
+                  ),
+                ),
+                fired: new Set<number>(),
+                throwUndefined: nextCommand.throwUndefined,
               }
         let caught: unknown
         try {
@@ -1210,7 +1266,9 @@ async function runHistory(
         oracleAssertion(`runHistory:1184`, () =>
           expect(caught).toBeUndefined(),
         )
-        if (expectedOutcome.failure) predictedFailures.push(expectedOutcome.failure)
+        predictedFailures.push(
+          ...expectedOutcome.failures.map(({ failure }) => failure),
+        )
         armed = undefined
       }
 
@@ -1248,8 +1306,9 @@ async function runHistory(
     }
   } catch (error) {
     failure = { error }
+  } finally {
+    globalThis.queueMicrotask = queueMicrotask
   }
-  globalThis.queueMicrotask = queueMicrotask
   if (!failure) {
     for (let index = 0; index < 5; index++) await Promise.resolve()
     oracleAssertion(`runHistory:throwing listener reports uncaught`, () =>
@@ -1274,6 +1333,8 @@ function reactionHistory(reaction: Reaction): Array<Command> {
       reactor: 0,
       peer: reaction === `addPeer` ? 2 : 1,
       reaction,
+      secondThrower: false,
+      throwUndefined: false,
     },
   ]
 }
@@ -1287,6 +1348,8 @@ const listenerReachStates = [
   `command:publish`,
   `command:dispose`,
   ...reactions.map((reaction) => `reaction:${reaction}`),
+  `reaction:secondThrow`,
+  `reaction:throwUndefined`,
 ]
 // A calibration runs a production mutant of runHistory and accepts exactly the
 // old rejection: an AssertionError from the eligibility ledger's comparison.
@@ -1314,7 +1377,7 @@ const joiningHistory: Array<Command> = [
     nestedVersion: 0,
     reactor: 0,
     peer: 1,
-    reaction: `addPeer`,
+    reaction: `addPeer`,    secondThrower: false,    throwUndefined: false,
   },
   {
     type: `publish`,
@@ -1322,7 +1385,7 @@ const joiningHistory: Array<Command> = [
     nestedVersion: 0,
     reactor: 0,
     peer: 0,
-    reaction: `none`,
+    reaction: `none`,    secondThrower: false,    throwUndefined: false,
   },
 ]
 
@@ -1333,7 +1396,7 @@ const duplicateBootstrapHistory: Array<Command> = [
     nestedVersion: 0,
     reactor: 0,
     peer: 0,
-    reaction: `none`,
+    reaction: `none`,    secondThrower: false,    throwUndefined: false,
   },
   { type: `subscribe`, listener: 0 },
 ]
@@ -1345,7 +1408,7 @@ const versionMarginHistory: Array<Command> = [
     nestedVersion: -20,
     reactor: 0,
     peer: 0,
-    reaction: `none`,
+    reaction: `none`,    secondThrower: false,    throwUndefined: false,
   },
   { type: `subscribe`, listener: 0 },
   {
@@ -1354,7 +1417,7 @@ const versionMarginHistory: Array<Command> = [
     nestedVersion: 20,
     reactor: 0,
     peer: 0,
-    reaction: `nested`,
+    reaction: `nested`,    secondThrower: false,    throwUndefined: false,
   },
   {
     type: `publish`,
@@ -1362,7 +1425,7 @@ const versionMarginHistory: Array<Command> = [
     nestedVersion: 20,
     reactor: 0,
     peer: 0,
-    reaction: `none`,
+    reaction: `none`,    secondThrower: false,    throwUndefined: false,
   },
 ]
 
@@ -1506,6 +1569,47 @@ for (const [mode, id] of [
             ...generated.slice(0, 27),
           ],
         })),
+        {
+          // Two listeners throw in one publication; every throw is reported
+          // uncaught, not only the first (issue #2602).
+          name: `two throwing listeners publication`,
+          enters: [`command:publish`, `reaction:throw`, `reaction:secondThrow`],
+          build: (generated: Array<Command>) => [
+            { type: `subscribe`, listener: 0 },
+            { type: `subscribe`, listener: 1 },
+            {
+              type: `publish`,
+              version: 1,
+              nestedVersion: 2,
+              reactor: 0,
+              peer: 1,
+              reaction: `throw`,
+              secondThrower: true,
+              throwUndefined: false,
+            },
+            ...generated.slice(0, 26),
+          ],
+        },
+        {
+          // A throwing listener throws undefined; the uncaught report is the
+          // thrown value itself.
+          name: `throwing undefined publication`,
+          enters: [`command:publish`, `reaction:throw`, `reaction:throwUndefined`],
+          build: (generated: Array<Command>) => [
+            { type: `subscribe`, listener: 0 },
+            {
+              type: `publish`,
+              version: 1,
+              nestedVersion: 2,
+              reactor: 0,
+              peer: 0,
+              reaction: `throw`,
+              secondThrower: false,
+              throwUndefined: true,
+            },
+            ...generated.slice(0, 26),
+          ],
+        },
       ],
     },
     model: recordedAssertionJudgment,
@@ -1544,6 +1648,33 @@ async function executeEveryKind() {
     for (const reaction of reactions) {
       await runHistory(mode, reactionHistory(reaction), { reach })
     }
+    await runHistory(mode, [
+      { type: `subscribe`, listener: 0 },
+      { type: `subscribe`, listener: 1 },
+      {
+        type: `publish`,
+        version: 1,
+        nestedVersion: 2,
+        reactor: 0,
+        peer: 1,
+        reaction: `throw`,
+        secondThrower: true,
+        throwUndefined: false,
+      },
+    ], { reach })
+    await runHistory(mode, [
+      { type: `subscribe`, listener: 0 },
+      {
+        type: `publish`,
+        version: 1,
+        nestedVersion: 2,
+        reactor: 0,
+        peer: 0,
+        reaction: `throw`,
+        secondThrower: false,
+        throwUndefined: true,
+      },
+    ], { reach })
   }
 
   expect(Object.values(reach.commands).every((count) => count > 0)).toBe(true)

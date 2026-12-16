@@ -243,9 +243,10 @@ export class CollectionMutationsManager<
     try {
       this.applyOwnedMutations(transaction, mutations)
     } catch (error) {
-      // A subscriber threw before the handler could run. Roll back only this
+      // A graph failure before the handler could run. Roll back only this
       // write, so no Collection keeps a transaction that nothing will settle.
-      // The admission error is the reported cause.
+      // The admission error is the reported cause; a subscriber's throw
+      // never reaches here (issue #2602).
       try {
         transaction.rollback({
           isSecondaryRollback: true,

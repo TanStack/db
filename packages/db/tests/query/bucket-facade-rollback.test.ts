@@ -325,8 +325,6 @@ describe(`bucket facade rollback`, () => {
       () => driver.cleanup(),
     )
   })
-  // A throwing subscriber of one facade must not keep another facade's
-  // deferral open. Each facade publishes, then the first error is rethrown.
   // A failed flush whose restore also throws still discards every deferral,
   // so the facade publishes the next successful flush.
   it(`keeps publishing a facade after its restore throws`, async () => {

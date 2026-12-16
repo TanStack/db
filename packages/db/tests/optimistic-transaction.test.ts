@@ -195,6 +195,14 @@ describe(`failed manual mutation callback`, () => {
     )
   })
 
+  /**
+   * The transaction context belongs to the synchronous mutate callback. A
+   * subscriber responding to restoration runs after that callback has thrown,
+   * so its new write is independent. The reference classifies intent by the
+   * authoring action: the failed callback contributes none, while the later
+   * subscriber contributes its own row. At the throw and commit cuts, the
+   * failed transaction must not contain or persist the subscriber's row.
+   */
   it(`keeps a restoration subscriber write out of the failed callback transaction`, async () => {
     const collection = createCollection<Row>({
       getKey: (row) => row.id,

@@ -1223,12 +1223,24 @@ describe(`pooled live query oracle`, () => {
             }
             return {
               ...generated,
-              rows: [{ f: literal, g }],
+              rows: [{ f: literal, g }, ...generated.rows.slice(1)],
               peers: [peer(0), peer(1), ...generated.peers.slice(2)],
               steps: [
-                // The leading write reaches the first peer's group, so its
-                // throwing change listener also receives a batch.
-                { kind: `sync`, ops: [{ type: `insert`, id: 3, f: literal, g }] },
+                // The leading write updates row 0's `g`, staying in the
+                // first peer's group, so its throwing change listener also
+                // receives a batch; a fresh id would collide with a
+                // generated fourth row.
+                {
+                  kind: `sync`,
+                  ops: [
+                    {
+                      type: `update`,
+                      id: 0,
+                      f: literal,
+                      g: g === `x` ? `y` : `x`,
+                    },
+                  ],
+                },
                 { kind: `cleanup-restart`, unmountFirst: 0 },
                 ...generated.steps.slice(0, 6),
               ],

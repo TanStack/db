@@ -776,6 +776,10 @@ export async function startRun(
   // crash the run, and the cleanup restores the queue.
   let applicationFailures: Array<unknown> = []
   let restoreQueueMicrotask: (() => void) | undefined
+  const restoreApplicationCapture = () => {
+    restoreQueueMicrotask?.()
+    restoreQueueMicrotask = undefined
+  }
   items.subscribeChanges(() => {
     recordOrderedRoster(`source publication`)
     if (!failApplication) return
@@ -1018,7 +1022,7 @@ export async function startRun(
       failApplication = true
     },
     applicationFailures: () => applicationFailures,
-    restoreApplicationCapture: () => restoreQueueMicrotask?.(),
+    restoreApplicationCapture: () => restoreApplicationCapture(),
     holdUpdate: (rowId) => hold(`update`, rowId),
     holding: () => releaseHold !== undefined,
     loadedRows: () =>
@@ -1106,6 +1110,9 @@ export async function startRun(
     recordOrderedRoster,
     cleanup: async () => {
       const failures: Array<unknown> = []
+      // A failed history can leave the uncaught capture installed; the next
+      // test in this worker must not run with a patched queueMicrotask.
+      restoreApplicationCapture()
       // A failed history can stop inside a hold. Release it, so its
       // transaction does not outlive this run.
       try {

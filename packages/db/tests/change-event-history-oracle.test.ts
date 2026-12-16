@@ -288,6 +288,8 @@ async function runHistory(
   let subscription: ReturnType<typeof collection.subscribeChanges> | undefined
   let index: BaseIndex<number> | undefined
   let primaryFailure: unknown
+  // Restores the uncaught capture; a nested block assigns it.
+  let restoreQueue = () => {}
   let hasPrimaryFailure = false
   // A subscriber callback cannot fail the test by throwing, so record each
   // message that is invalid for the mirror and assert at the checkpoint.
@@ -363,7 +365,8 @@ async function runHistory(
     const { created, restore: restoreCreate } =
       captureCreatedTransactions(collection)
     // Each armed operation's throw is reported uncaught exactly once; the
-    // capture keeps the failure from crashing the process.
+    // capture keeps the failure from crashing the process. Declared before
+    // the history's try so a failed history still restores the queue.
     const queueMicrotask = globalThis.queueMicrotask.bind(globalThis)
     const uncaught: Array<unknown> = []
     globalThis.queueMicrotask = (callback) =>
@@ -375,6 +378,9 @@ async function runHistory(
           else throw error
         }
       })
+    restoreQueue = () => {
+      globalThis.queueMicrotask = queueMicrotask
+    }
     const applyAt = (op: Op, operationIndex: number) => {
       if (operationIndex !== throwOn) return applyOp(collection, op)
       armed = true
@@ -464,7 +470,8 @@ async function runHistory(
     }
     throwing?.unsubscribe()
     restoreCreate()
-    globalThis.queueMicrotask = queueMicrotask
+    restoreQueue()
+    restoreQueue = () => {}
     oracleAssertion(`change-message protocol`, () =>
       expect(protocolViolations, `change-message protocol`).toEqual([]),
     )
@@ -479,7 +486,8 @@ async function runHistory(
   } catch (error) {
     primaryFailure = error
     hasPrimaryFailure = true
-    globalThis.queueMicrotask = queueMicrotask
+  } finally {
+    restoreQueue()
   }
 
   const cleanupFailures: Array<unknown> = []
