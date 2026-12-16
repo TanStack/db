@@ -17,7 +17,11 @@ import {
   UnsupportedJoinTypeError,
 } from '../../errors.js'
 import { getParentContextIdentity } from '../equality-value-identity.js'
-import { ensureCollectionIndexForField } from '../../indexes/index-runtime.js'
+import {
+  builtInIndexResolverNames,
+  ensureCollectionIndexForField,
+  readExactBucket,
+} from '../../indexes/index-runtime.js'
 import { validateJoinConditions } from '../join-conditions.js'
 import {
   collectPropRefs,
@@ -54,7 +58,11 @@ import type {
   QueryIR,
   QueryRef,
 } from '../ir.js'
-import type { IStreamBuilder, JoinType } from '@tanstack/db-ivm'
+import type {
+  IStreamBuilder,
+  JoinSideBacking,
+  JoinType,
+} from '@tanstack/db-ivm'
 import type { Collection } from '../../collection/index.js'
 import type {
   InputRow,
@@ -158,6 +166,108 @@ export function registerLazyDemandPlan(
   return plan
 }
 
+const EMPTY_JOIN_MATCHES: Array<[JoinInputValue, number]> = []
+
+function createCollectionIndexBacking(
+  collection: Collection,
+  alias: string,
+  fieldPath: Array<string>,
+  compiledExpr: (row: NamespacedRow) => unknown,
+  valueIdentity: ValueIdentity,
+): JoinSideBacking<string, JoinInputValue> | undefined {
+  if (collection.config.syncMode === `on-demand`) return undefined
+  const indexes = collection.indexes
+  type ExactBucketIndex = {
+    id: number
+    lookup: (operation: `in`, value: Array<unknown>) => Set<string | number>
+    [readExactBucket]: (
+      value: unknown,
+    ) => { keys: () => Iterable<string | number>; size: number } | undefined
+  }
+  let targetIndex: ExactBucketIndex | undefined
+  for (const index of indexes.values()) {
+    const candidate = index as unknown as Partial<ExactBucketIndex>
+    if (
+      builtInIndexResolverNames.has(index.constructor) &&
+      typeof candidate[readExactBucket] === `function` &&
+      index.lookup === Object.getPrototypeOf(index).lookup &&
+      index.equalityLookup === Object.getPrototypeOf(index).equalityLookup &&
+      index.matchesField(fieldPath)
+    ) {
+      targetIndex = candidate as ExactBucketIndex
+      break
+    }
+  }
+  if (!targetIndex) return undefined
+
+  const indexId = targetIndex.id
+  const readBucket = (joinKey: string, sampleValue: unknown) => {
+    if (joinKey === `\0m` || joinKey === `\0j` || sampleValue == null) {
+      return { rawValue: undefined, bucket: undefined, removed: false }
+    }
+    const rawValue = (sampleValue as JoinInputValue)[2]
+    if (rawValue == null) {
+      return { rawValue: undefined, bucket: undefined, removed: false }
+    }
+    if (indexes.get(indexId) !== (targetIndex as unknown)) {
+      return { rawValue, bucket: undefined, removed: true }
+    }
+    if (Object.hasOwn(targetIndex, `lookup`)) {
+      return {
+        rawValue,
+        bucket: targetIndex.lookup(`in`, [rawValue]),
+        removed: false,
+      }
+    }
+    return {
+      rawValue,
+      bucket: targetIndex[readExactBucket](rawValue),
+      removed: false,
+    }
+  }
+
+  return {
+    count(joinKey, sampleValue) {
+      const { bucket, removed } = readBucket(joinKey, sampleValue)
+      if (!removed) return bucket ? bucket.size : 0
+      let total = 0
+      for (const [, row] of collection._state.entries()) {
+        const val = compiledExpr({ [alias]: row })
+        if (val != null && valueIdentity.serializeEquality(val) === joinKey) {
+          total++
+        }
+      }
+      return total
+    },
+    lookup(joinKey, sampleValue) {
+      const { rawValue, bucket, removed } = readBucket(joinKey, sampleValue)
+      if (!removed) {
+        if (!bucket || bucket.size === 0) return EMPTY_JOIN_MATCHES
+        const result: Array<[JoinInputValue, number]> = []
+        for (const pk of bucket.keys()) {
+          const row = collection._state.getWithVirtualProps(pk)
+          if (row !== undefined) {
+            result.push([[pk, { [alias]: row }, rawValue], 1])
+          }
+        }
+        return result
+      }
+      if (rawValue == null) return EMPTY_JOIN_MATCHES
+      const result: Array<[JoinInputValue, number]> = []
+      for (const [pk, row] of collection._state.entries()) {
+        const val = compiledExpr({ [alias]: row })
+        if (val != null && valueIdentity.serializeEquality(val) === joinKey) {
+          const enriched = collection._state.getWithVirtualProps(pk)
+          if (enriched !== undefined) {
+            result.push([[pk, { [alias]: enriched }, rawValue], 1])
+          }
+        }
+      }
+      return result
+    },
+  }
+}
+
 /**
  * Processes all join clauses, applying lazy loading optimizations and maintaining
  * alias tracking for per-alias subscriptions (enables self-joins).
@@ -184,6 +294,7 @@ export function processJoins(
   sourceIncludes: Array<SourceInclude>,
   parentKeyStream?: KeyedStream,
   parentRuntime?: IncludesRuntime,
+  skipInitialSources?: Set<string>,
 ): NamespacedAndKeyedStream {
   const localBindings = new Set(
     getFromSources(localFrom).map((source) => source.bindingId),
@@ -193,6 +304,7 @@ export function processJoins(
   function processJoin(
     inputPipeline: NamespacedAndKeyedStream,
     joinClause: JoinClause,
+    isFirstJoin: boolean,
   ): NamespacedAndKeyedStream {
     const joinedSource = joinClause.from.alias
     const mainAliases = Object.keys(sources)
@@ -328,7 +440,67 @@ export function processJoins(
       throw new UnsupportedJoinTypeError(joinClause.type)
     }
 
-    if (activeSource && !routeJoinedSource) {
+    // When compiling a Collection-backed live query, probe an eager source's
+    // active BTreeIndex directly instead of duplicating rows in JoinOperator.
+    let backingA: JoinSideBacking<string, JoinInputValue> | undefined
+    let backingB: JoinSideBacking<string, JoinInputValue> | undefined
+    const canProbeDirectCollections =
+      skipInitialSources !== undefined &&
+      !routeJoinedSource &&
+      parentKeyStream === undefined &&
+      conditions.length === 1 &&
+      (joinClause.type === `inner` || joinClause.type === `left`)
+
+    if (canProbeDirectCollections) {
+      if (
+        joinClause.from.type === `collectionRef` &&
+        !lazySources.has(joinClause.from.sourceId) &&
+        !sourceWhereClauses.has(joinClause.from.sourceId) &&
+        joinedExpr.type === `ref` &&
+        joinedExpr.path.length >= 2
+      ) {
+        const joinedFieldPath = joinedExpr.path.slice(1)
+        const fieldName = joinedFieldPath[0]
+        if (fieldName && joinedCollection.config.autoIndex === `eager`) {
+          ensureCollectionIndexForField(
+            fieldName,
+            joinedFieldPath,
+            joinedCollection,
+          )
+        }
+        backingB = createCollectionIndexBacking(
+          joinedCollection,
+          joinedSource,
+          joinedFieldPath,
+          compiledJoinedExpressions[0]!,
+          valueIdentity,
+        )
+        if (backingB) {
+          skipInitialSources.add(joinClause.from.sourceId)
+        }
+      }
+
+      const hasOrderedWindow =
+        (rawQuery.orderBy?.length ?? 0) > 0 || !!rawQuery.singleResult
+      if (
+        isFirstJoin &&
+        !hasOrderedWindow &&
+        localFrom.type === `collectionRef` &&
+        !sourceWhereClauses.has(localFrom.sourceId) &&
+        mainExpr.type === `ref` &&
+        mainExpr.path.length >= 2
+      ) {
+        backingA = createCollectionIndexBacking(
+          mainCollection,
+          mainSource,
+          mainExpr.path.slice(1),
+          compiledMainExpressions[0]!,
+          valueIdentity,
+        )
+      }
+    }
+
+    if (!backingB && activeSource && !routeJoinedSource) {
       // If the lazy collection comes from a subquery that has a limit and/or an offset clause
       // then we need to deoptimize the join because we don't know which rows are in the result set
       // since we simply lookup matching keys in the index but the index contains all rows
@@ -449,7 +621,11 @@ export function processJoins(
     }
 
     return mainPipeline.pipe(
-      joinOperator(joinedPipeline, joinClause.type as JoinType),
+      joinOperator(
+        joinedPipeline,
+        joinClause.type as JoinType,
+        backingA || backingB ? { backingA, backingB } : undefined,
+      ),
       processJoinResults(
         joinedSource,
         mainAliases,
@@ -458,8 +634,9 @@ export function processJoins(
     )
   }
 
-  for (const joinClause of joinClauses) {
-    pipeline = processJoin(pipeline, joinClause)
+  for (let i = 0; i < joinClauses.length; i++) {
+    const joinClause = joinClauses[i]!
+    pipeline = processJoin(pipeline, joinClause, i === 0)
     localBindings.add(joinClause.from.bindingId)
   }
 
