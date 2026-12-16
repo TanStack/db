@@ -1265,6 +1265,7 @@ const staticOracleProperties = [
   `opfs.terminal-event`,
   `sqlite-persistence.boolean-arity`,
   `sqlite-persistence.cursor-continuation`,
+  `sqlite-persistence.cursor-wire-admission`,
   `sqlite-persistence.mixed-kind-order`,
 ] as const
 

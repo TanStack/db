@@ -13,7 +13,8 @@
  * loadSubset(target, { orderBy, cursor, limit: 1 }) // → every whereCurrent row and the first whereFrom row, in that order, for a cursor without a boundary
  * loadSubset(target, { orderBy: [v, w] })  // → rows that v ties (2 and 2n, { a: 1 } and { a: 2 }) in the order of w
  * loadSubset(target, { orderBy: v, offset: 1 }) // → rows tied on every clause by storage key: 10 before 2 before 'a'
- * subscription.requestLimitedSnapshot({ orderBy, limit: 1, minValues: [2] }) // → loadSubset: the rows tied with 2 (2n among them), then '1'
+ * subscription.requestLimitedSnapshot({ orderBy, limit: 1, minValues: [2] }) // → loadSubset: the rows tied with 2 (2n among them), then '1', of the rows the WHERE keeps
+ * loadSubset(target, toTransportedLoadSubsetOptions(request)) // → the rows that loadSubset(target, request) returns
  * ```
  *
  * Why is `new Date(5)` after `2` and before `10n`? SQLite persistence stores a
@@ -40,7 +41,10 @@
  * carries its boundary, the value of the last row a live query holds, and
  * owes the boundary's tie and the rows after it in the core order, whatever
  * the predicates select: the continuation law at the end of the file owns
- * that page.
+ * that page. Both laws owe the same rows when the request crosses the
+ * coordinator wire, projected for another tab or validated and frozen: a
+ * projection that gave a boundary-less cursor an own `boundary`, even an
+ * undefined one, would turn it into a continuation from a missing value.
  *
  * The law: for every set of persisted rows of these kinds and keys,
  * `loadSubset` returns the rows of its window or cursor page in the core
@@ -61,9 +65,10 @@
  * few fractional and extreme numbers, `-0`, and short strings, and are
  * written in an order unrelated to their storage-key order, so neither the
  * write order nor SQLite's own `key` order passes for the tie order. The
- * driver writes the rows through `applyCommittedTx` into `node:sqlite` and
- * records the keys that `loadSubset` returns, or the error it rejects with.
- * The check compares that sequence with the owed one.
+ * driver writes the rows through `applyCommittedTx` into `node:sqlite`, hands
+ * the request over as built, projected or validated, and records the keys
+ * that `loadSubset` returns, or the error that the wire or the read rejects
+ * with. The check compares that sequence with the owed one.
  *
  * Limits: one value shape for each kind, from an integer from -3 to 3, with
  * single-digit strings for lexical order and the letters a, B, c, D, e, F, g
@@ -76,8 +81,11 @@
  * lone surrogates are not generated. The WHERE prefilter and the cursor
  * predicates are judged by the boolean-arity and cursor owners; here the
  * cursor predicates of the order law select rows by a boolean field, in a
- * cursor without a boundary. One in-memory `node:sqlite` database, no
- * reopen, no host.
+ * cursor without a boundary, and the continuation's WHERE keeps rows by that
+ * field. The wire's projection and validation run in this process, with no
+ * coordinator and no other tab; the wire's admission of the cursor's own
+ * properties is the remote-subset-wire cursor oracle's. One in-memory
+ * `node:sqlite` database, no reopen, no host.
  */
 import { fc } from '@fast-check/vitest'
 import { Temporal } from 'temporal-polyfill'
@@ -87,6 +95,7 @@ import { differs, oracleProperty, pass } from '../../db/tests/oracle-config'
 import {
   SQLiteCorePersistenceAdapter,
   toTransportedLoadSubsetOptions,
+  validateRemoteSubsetOptions,
 } from '../src'
 import { createSerializedNodeSqliteDriver } from './helpers/node-sqlite-driver'
 import type { LoadSubsetOptions } from '@tanstack/db'
@@ -135,9 +144,14 @@ type History = {
   // continuation's limit is its next page's, at least 1, as
   // `requestLimitedSnapshot` requires.
   first: number
-  // Whether a continuation's request first crosses the coordinator wire, as
-  // `toTransportedLoadSubsetOptions` projects it for another tab.
-  transport: `direct` | `wire`
+  // How the request reaches the adapter: as built, as
+  // `toTransportedLoadSubsetOptions` projects it for another tab, or as a
+  // frozen copy after `validateRemoteSubsetOptions` admits it, as the
+  // persisted wrapper validates a request it then reads in this tab.
+  transport: `direct` | `wire` | `validated`
+  // Whether a continuation's live query has a WHERE, which keeps the rows
+  // whose `held` is false; the other routes have none.
+  filtered: boolean
   // Only a window request carries an offset; a cursor request uses its
   // cursor instead ("The sync layer can use this instead of `cursor`").
   offset: number
@@ -264,15 +278,24 @@ type Owed = { keys: Array<string>; next?: Array<string> }
 const cursorless = (kind: Kind) =>
   kind === `Array` || kind === `Object` || kind === `Temporal`
 
+// Whether the live query's WHERE keeps a row: every row, or the rows whose
+// `held` is false. Both pages hold only kept rows: `where` filters the rows
+// that the cursor and the offset then page ("does NOT include cursor
+// expressions").
+const whereKeeps = (history: History, row: Row) => !history.filtered || !row.held
+
 // The rows a continuation owes, as positions in the owed order: the first
-// page, then the next page. With a cursor the next page is the boundary's tie
-// on the first clause (rows of the first page among them, which core skips as
-// sent) and the first `limit` rows after it, as `CursorExpressions`
-// describes; without one it is the offset window after the first page.
+// page, then the next page, both of the rows the WHERE keeps. With a cursor
+// the next page is the boundary's tie on the first clause (rows of the first
+// page among them, which core skips as sent) and the first `limit` rows after
+// it, as `CursorExpressions` describes; without one it is the offset window
+// after the first page.
 function continuationPages(
   history: History,
 ): [first: Array<number>, next: Array<number>] {
-  const positions = ordered(history, byStorageKey)
+  const positions = ordered(history, byStorageKey).filter((position) =>
+    whereKeeps(history, history.rows[position]!),
+  )
   const first = Math.min(history.first, positions.length)
   const limit = history.limit!
   const boundary = history.rows[positions[first - 1]!]!
@@ -380,13 +403,44 @@ function request(history: History, mode = history.mode): LoadSubsetOptions {
 
 const target = { kind: `eager`, collectionId: `mixed-kind-order` } as const
 
+// The request that the adapter reads, by the history's transport. The wire
+// promises that a projected request keeps its whole meaning, and that
+// validation only reads the caller's request: a caller may freeze request
+// data, which `LoadSubsetOptions` makes immutable from submission onward, and
+// a validated request still reads in this tab. The copy freezes every plain
+// container of the request; the expressions stay core's own.
+function handOver(
+  history: History,
+  sent: LoadSubsetOptions,
+): LoadSubsetOptions {
+  if (history.transport === `wire`)
+    return toTransportedLoadSubsetOptions(sent) as LoadSubsetOptions
+  if (history.transport === `direct`) return sent
+  const copy: LoadSubsetOptions = { ...sent }
+  if (sent.cursor) copy.cursor = Object.freeze({ ...sent.cursor })
+  if (sent.orderBy) {
+    copy.orderBy = sent.orderBy.map((clause) =>
+      Object.freeze({
+        ...clause,
+        compareOptions: Object.freeze({ ...clause.compareOptions }),
+      }),
+    )
+    Object.freeze(copy.orderBy)
+  }
+  Object.freeze(copy)
+  validateRemoteSubsetOptions(copy)
+  return copy
+}
+
 // The real adapter over an in-memory `node:sqlite` database. The checkpoint
-// is the settlement of `loadSubset`: its keys, or its rejection.
+// is the settlement of `loadSubset`: its keys, or its rejection, the wire's
+// own among them. `strip` is a calibration's change to the request that the
+// adapter reads.
 async function driver(
   history: History,
   observe: (checkpoint: string, value: unknown) => void,
   mode = history.mode,
-  strip?: (sent: LoadSubsetOptions) => LoadSubsetOptions,
+  strip: (sent: LoadSubsetOptions) => LoadSubsetOptions = (sent) => sent,
 ): Promise<void> {
   const database = new DatabaseSync(`:memory:`)
   try {
@@ -415,7 +469,10 @@ async function driver(
         await continueFirstPage(adapter, history, observe, strip)
         return
       }
-      const rows = await adapter.loadSubset(target, request(history, mode))
+      const rows = await adapter.loadSubset(
+        target,
+        strip(handOver(history, request(history, mode))),
+      )
       observe(`loaded`, { keys: rows.map(({ key }) => keyLabel(key)) })
     } catch (error) {
       observe(`loaded`, {
@@ -435,19 +492,22 @@ async function driver(
  * from that boundary (`minValues`), with the limit and an offset of the rows
  * already acquired, as the ordered loader asks. The subscription's
  * Collection is on demand and holds no row, so the request is the whole
- * page; its `loadSubset` hands the request to the adapter unchanged, or as
- * the coordinator wire projects it: the wire promises that the request's
- * whole meaning survives the transport, so the projected request owes the
- * same page. `strip` is a calibration's change to that request.
+ * page; its `loadSubset` hands the request over by the history's transport
+ * (`handOver`), so a projected or validated request owes the same page. A
+ * filtered history's live query has its WHERE on both pages: the first
+ * page's request and the subscription's `whereExpression`, which core sends
+ * as the next request's `where`.
  */
 async function continueFirstPage(
   adapter: SQLiteCorePersistenceAdapter,
   history: History,
   observe: (checkpoint: string, value: unknown) => void,
-  strip: (sent: LoadSubsetOptions) => LoadSubsetOptions = (sent) => sent,
+  strip: (sent: LoadSubsetOptions) => LoadSubsetOptions,
 ): Promise<void> {
   const orderBy = orderByOf(history)
+  const where = history.filtered ? heldIs(false) : undefined
   const firstPage = await adapter.loadSubset(target, {
+    where,
     orderBy,
     limit: history.first,
   })
@@ -471,6 +531,7 @@ async function continueFirstPage(
   })
   const subscription = source.subscribeChanges(() => {}, {
     includeInitialState: false,
+    whereExpression: where,
   })
   try {
     await source.preload()
@@ -483,12 +544,9 @@ async function continueFirstPage(
       minValues: [(firstPage.at(-1)!.value as { v?: unknown }).v],
       offset: firstPage.length,
     })
-    const sent = strip(requests[0]!)
     const next = await adapter.loadSubset(
       target,
-      history.transport === `wire`
-        ? (toTransportedLoadSubsetOptions(sent) as LoadSubsetOptions)
-        : sent,
+      strip(handOver(history, requests[0]!)),
     )
     observe(`continued`, { keys: next.map(({ key }) => keyLabel(key)) })
   } catch (error) {
@@ -551,6 +609,7 @@ const states = {
   tiedNumberText: `two tied number keys whose decimal text and value disagree`,
   tiedCodeUnits: `two tied string keys whose UTF-16 and UTF-8 order disagree`,
   localeOrder: `two locale strings whose code-unit order is not their locale order`,
+  wireCursor: `a cursor without a boundary across the wire beside a held row`,
 } as const
 
 // Whether two string rows of a locale history order one way by English
@@ -706,6 +765,12 @@ function reached(history: History): Array<string> {
     ),
     states.localeOrder,
   )
+  add(
+    history.route === `cursor` &&
+      history.transport === `wire` &&
+      rows.some(({ held }) => held),
+    states.wireCursor,
+  )
   return reachedStates
 }
 
@@ -745,10 +810,15 @@ const arbitraryHistory: fc.Arbitrary<History> = fc.record({
   limit: fc.option(fc.integer({ min: 0, max: maxRows }), { nil: undefined }),
   offset: fc.integer({ min: 0, max: maxRows }),
   first: fc.constant(1),
-  transport: fc.constant(`direct` as const),
+  transport: fc.constantFrom(
+    `direct` as const,
+    `wire` as const,
+    `validated` as const,
+  ),
+  filtered: fc.constant(false),
 })
 // A continuation history: a first page of one row up to every row, and a
-// next page of any limit from 1.
+// next page of any limit from 1, with or without a WHERE.
 const arbitraryContinuation: fc.Arbitrary<History> = fc.record({
   direction: fc.constantFrom(`asc` as const, `desc` as const),
   nulls: fc.constantFrom(`first` as const, `last` as const),
@@ -767,7 +837,12 @@ const arbitraryContinuation: fc.Arbitrary<History> = fc.record({
   limit: fc.integer({ min: 1, max: maxRows }),
   offset: fc.constant(0),
   first: fc.integer({ min: 1, max: maxRows }),
-  transport: fc.constantFrom(`direct` as const, `wire` as const),
+  transport: fc.constantFrom(
+    `direct` as const,
+    `wire` as const,
+    `validated` as const,
+  ),
+  filtered: fc.boolean(),
 })
 
 type Added = Omit<Row, `held` | `w` | `key`> & Partial<Row>
@@ -846,11 +921,14 @@ const keyOf = (history: History, position: number) =>
 oracleProperty({
   id: `sqlite-persistence.mixed-kind-order`,
   law: {
-    statement: `For every set of rows stored through SQLite persistence under string or number keys, whose ordered values are numbers, bigints, booleans, Dates, NaN, the infinities, arrays, plain objects, one Temporal type, strings, nulls or missing fields, loadSubset returns the rows of its offset window, or the cursor page of a cursor without a boundary (every whereCurrent row and the first limit whereFrom rows), in the core mixed-kind order: numeric, array, plain object, Temporal, string, with the numeric class by value, a Date as its timestamp and NaN after Infinity, and two plain objects tied; nulls first or last as requested in either direction; descending reverses the other places; a second clause orders the rows that the first ties; and rows tied on every clause come in storage-key order, in either direction: every number key before every string key, a number key by its decimal text with -0 as -0, and text by UTF-16 code units.`,
-    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the SQLite persistence path follows the core mixed-kind order, which comparison.mixed-kind-order in packages/db/tests/comparison-oracle.property.test.ts states. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10: "Stable ordering is good": rows that a subset read ties come back in storage-key order, so offset pages neither repeat nor skip a tied row. CompareOptions.nulls places nulls; an OrderBy compares its clauses in turn; LoadSubsetOptions documents offset and cursor as alternatives, and CursorExpressions the whereCurrent tie and the whereFrom rows.`,
+    statement: `For every set of rows stored through SQLite persistence under string or number keys, whose ordered values are numbers, bigints, booleans, Dates, NaN, the infinities, arrays, plain objects, one Temporal type, strings, nulls or missing fields, loadSubset returns the rows of its offset window, or the cursor page of a cursor without a boundary (every whereCurrent row and the first limit whereFrom rows), in the core mixed-kind order: numeric, array, plain object, Temporal, string, with the numeric class by value, a Date as its timestamp and NaN after Infinity, and two plain objects tied; nulls first or last as requested in either direction; descending reverses the other places; a second clause orders the rows that the first ties; and rows tied on every clause come in storage-key order, in either direction: every number key before every string key, a number key by its decimal text with -0 as -0, and text by UTF-16 code units. It returns the same rows for the request as built, as toTransportedLoadSubsetOptions projects it for the coordinator wire, and as a frozen copy after validateRemoteSubsetOptions admits it.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the SQLite persistence path follows the core mixed-kind order, which comparison.mixed-kind-order in packages/db/tests/comparison-oracle.property.test.ts states. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-10: "Stable ordering is good": rows that a subset read ties come back in storage-key order, so offset pages neither repeat nor skip a tied row. CompareOptions.nulls places nulls; an OrderBy compares its clauses in turn; LoadSubsetOptions documents offset and cursor as alternatives, and CursorExpressions the whereCurrent tie and the whereFrom rows. remote-subset-wire: the projection carries values "whose complete semantics survive a coordinator transport boundary", and validation, which the persisted wrapper runs before it reads a request in this tab, keeps "read-only input behavior" (docs/contributing/oracle-reviews/issue-2034-wire-validation-work.md); LoadSubsetOptions makes request data immutable, so a caller may freeze it.`,
     limits: `One value shape for each kind, built from an integer from -3 to 3; single-digit strings for lexical order, and for locale order the letters a, B, c, D, e, F, g, whose code-unit order differs from their English order; at most one Temporal type in a history; one in-memory node:sqlite database without reopen. Keys are integers from -12 to 12, -0, -2.5, 0.5, 1e21, and strings of at most two characters from a, B, 0, -, é, U+FFFD and an emoji; no lone surrogates. Binary values, invalid Dates, symbols and Temporal types other than Instant and PlainDate are not stored with their kind and are not generated. The WHERE prefilter and the cursor predicates belong to the boolean-arity and cursor owners; a cursor with a boundary belongs to sqlite-persistence.cursor-continuation. A read without an orderBy owes no order and is not generated.`,
   },
-  owns: [`src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`],
+  owns: [
+    `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`,
+    `src/remote-subset-wire.ts#projectCursor`,
+  ],
   histories: {
     arbitrary: arbitraryHistory,
     runs: 50,
@@ -952,6 +1030,22 @@ oracleProperty({
           ]),
           route: `cursor`,
           limit: 1,
+        }),
+      },
+      {
+        // The projected cursor must stay without a boundary: with one, even
+        // an undefined one, the adapter pages from the boundary instead.
+        name: `a one-row cursor page across the wire beside a held row`,
+        enters: [states.wireCursor, states.cursorPage],
+        build: (base): History => ({
+          ...withRows(base, [
+            { kind: `Object`, at: 0, held: true },
+            { kind: `Date`, at: low(base) },
+            { kind: `number`, at: low(base) + 1 },
+          ]),
+          route: `cursor`,
+          limit: 1,
+          transport: `wire`,
         }),
       },
       {
@@ -1132,6 +1226,20 @@ oracleProperty({
       driver: (history, observe) => driver(history, observe, `lexical`),
     },
     {
+      // The wire's projection with an own `boundary: undefined`, which turns
+      // a caller's cursor into a continuation from a missing value.
+      name: `adds an undefined boundary across the wire`,
+      law,
+      history: {
+        constructed: `a one-row cursor page across the wire beside a held row`,
+      },
+      driver: (history, observe) =>
+        driver(history, observe, history.mode, (sent) => ({
+          ...sent,
+          cursor: sent.cursor && { ...sent.cursor, boundary: undefined },
+        })),
+    },
+    {
       name: `orders two plain objects by write order`,
       law,
       history: { constructed: `three plain objects, two of them tied on w` },
@@ -1159,15 +1267,24 @@ oracleProperty({
  * JavaScript coercion (`'1' > 2` is false, `2n == 2` is not WHERE equality),
  * and it throws for a Temporal value beside a number.
  *
+ * A live query's WHERE filters both pages. The boundary path reads `where`
+ * once and cuts it by the comparator, so a read that dropped `where` would
+ * page the rows the WHERE excludes: one that ties the boundary, and ones
+ * after it. The grammar's WHERE keeps the rows whose `held` is false, so its
+ * excluded rows fall on either side of the boundary and in its tie.
+ *
  * The model and grammar are the ones above, with the continuation route and
- * the exact pages of `continuationPages`. The driver runs core's own
- * request, so the cursor is the one a live query sends, and hands it to the
- * adapter as sent or across the coordinator wire's projection. The states say what
- * the next page holds: a row of another class after the boundary, a row of
- * another numeric kind that ties it, a row of its own kind (the nearby case
- * that must keep passing), a row of the first page that ties it, a nullish
- * boundary, a boundary that core sends no cursor for, and a limit that
- * leaves rows after the boundary out.
+ * the exact pages of `continuationPages` over the rows the WHERE keeps. The
+ * driver runs core's own request, so the cursor is the one a live query
+ * sends, and hands it over as sent, projected, or frozen and validated. The
+ * states say what the next page holds: a row of another class after the
+ * boundary, a row of another numeric kind that ties it, a row of its own kind
+ * (the nearby case that must keep passing), a row of the first page that
+ * ties it, a nullish boundary, a boundary that core sends no cursor for, a
+ * limit that leaves rows after the boundary out, and the rows the WHERE
+ * excludes before, at and after the boundary. A validated request with a
+ * boundary must validate frozen: a validation that wrote its result back
+ * would throw there.
  */
 const continuationStates = {
   crossClass: `an owed row of another class after the boundary`,
@@ -1179,6 +1296,10 @@ const continuationStates = {
   noCursor: `a boundary that core sends no cursor for, with rows after it`,
   cutAfter: `a limit that leaves out rows after the boundary`,
   wireTie: `a request across the wire whose next page holds a row of another numeric kind that ties the boundary`,
+  validatedBoundary: `a frozen request whose cursor carries its boundary, validated for the wire`,
+  excludedBefore: `a row the WHERE excludes before the boundary`,
+  excludedTie: `a row the WHERE excludes that ties the boundary`,
+  excludedAfter: `a row the WHERE excludes among the first limit rows after the boundary`,
 } as const
 
 const kindClass = (kind: Kind) =>
@@ -1231,7 +1352,8 @@ function reachedContinuation(history: History): Array<string> {
     continuationStates.tieOnFirstPage,
   )
   add(
-    history.rows.filter((row) => sign(row) > 0).length > after.length,
+    history.rows.filter((row) => whereKeeps(history, row) && sign(row) > 0).length >
+      after.length,
     continuationStates.cutAfter,
   )
   add(
@@ -1239,11 +1361,34 @@ function reachedContinuation(history: History): Array<string> {
       reachedStates.includes(continuationStates.numericTie),
     continuationStates.wireTie,
   )
+  add(history.transport === `validated`, continuationStates.validatedBoundary)
+  // The rows the WHERE excludes, by their side of the boundary. An excluded
+  // row after it counts when a read that dropped the WHERE would page it.
+  const excluded = ordered(history, byStorageKey)
+    .map((position) => history.rows[position]!)
+    .filter((row) => !whereKeeps(history, row))
+  add(
+    excluded.some((row) => sign(row) < 0),
+    continuationStates.excludedBefore,
+  )
+  add(
+    excluded.some((row) => sign(row) === 0),
+    continuationStates.excludedTie,
+  )
+  add(
+    ordered(history, byStorageKey)
+      .map((position) => history.rows[position]!)
+      .filter((row) => sign(row) > 0)
+      .slice(0, history.limit)
+      .some((row) => !whereKeeps(history, row)),
+    continuationStates.excludedAfter,
+  )
   return reachedStates
 }
 
-// The first page ends at the `at`-th of the `added` rows in the owed order;
-// the next page's limit reaches every later row unless the history sets it.
+// The first page ends at the `at`-th of the `added` rows that the WHERE
+// keeps, in the owed order; the next page's limit reaches every later row
+// unless the history sets it.
 function continueAtAdded(
   history: History,
   added: number,
@@ -1252,6 +1397,7 @@ function continueAtAdded(
 ): History {
   const firstAdded = history.rows.length - added
   const position = ordered(history, byStorageKey)
+    .filter((index) => whereKeeps(history, history.rows[index]!))
     .map((index, place) => [index, place] as const)
     .filter(([index]) => index >= firstAdded)[at]![1]
   return {
@@ -1286,9 +1432,9 @@ const nextPage =
 oracleProperty({
   id: `sqlite-persistence.cursor-continuation`,
   law: {
-    statement: `For every set of rows stored through SQLite persistence as in sqlite-persistence.mixed-kind-order, every first page that loadSubset returns for an orderBy and a limit, and the next request that CollectionSubscription.requestLimitedSnapshot sends from the ordered value of that page's last row (the boundary), with a limit from 1 and the offset of the first page, handed to the adapter as sent or as toTransportedLoadSubsetOptions projects it for the coordinator wire, loadSubset returns, in the core mixed-kind order, every row that ties the boundary on the first clause and then the first limit rows that the order puts after it. When the boundary is an array, a plain object or a Temporal value, for which core sends no cursor, it returns the limit rows after the first page.`,
-    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a SQLite cursor continuation returns the rows that follow the boundary in core's order ("we definitely should support that for true cursor pagination"). Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the order across kinds is the core mixed-kind order, as in sqlite-persistence.mixed-kind-order. CursorExpressions: whereCurrent holds the rows equal to the boundary and whereFrom the rows strictly after it; the cursor page of sqlite-persistence.mixed-kind-order is every whereCurrent row and the first limit whereFrom rows. LoadSubsetOptions: a request without a cursor pages by offset. remote-subset-wire: the projection carries values "whose complete semantics survive a coordinator transport boundary", so the projected request owes the same page.`,
-    limits: `The value shapes, keys and database of sqlite-persistence.mixed-kind-order. One first page and one continuation, without a WHERE and without optimistic rows, and the stored rows do not change between the pages. The subscription's Collection holds no row, so core's local page and the rows it has sent do not change the request. A cursor that carries no boundary, as a caller can build one by hand, is the cursor page of sqlite-persistence.mixed-kind-order.`,
+    statement: `For every set of rows stored through SQLite persistence as in sqlite-persistence.mixed-kind-order, every live query with or without a WHERE, every first page that loadSubset returns for its WHERE, an orderBy and a limit, and the next request that CollectionSubscription.requestLimitedSnapshot sends from the ordered value of that page's last row (the boundary), with the WHERE, a limit from 1 and the offset of the first page, handed to the adapter as sent, as toTransportedLoadSubsetOptions projects it for the coordinator wire, or as a frozen copy after validateRemoteSubsetOptions admits it, loadSubset returns, in the core mixed-kind order and of the rows that the WHERE keeps, every row that ties the boundary on the first clause and then the first limit rows that the order puts after it. When the boundary is an array, a plain object or a Temporal value, for which core sends no cursor, it returns the limit rows after the first page.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a SQLite cursor continuation returns the rows that follow the boundary in core's order ("we definitely should support that for true cursor pagination"). Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: the order across kinds is the core mixed-kind order, as in sqlite-persistence.mixed-kind-order. CursorExpressions: whereCurrent holds the rows equal to the boundary and whereFrom the rows strictly after it; the cursor page of sqlite-persistence.mixed-kind-order is every whereCurrent row and the first limit whereFrom rows. LoadSubsetOptions: a request without a cursor pages by offset. LoadSubsetOptions.where: the filter, which does not include the cursor expressions. remote-subset-wire: the projection carries values "whose complete semantics survive a coordinator transport boundary", so the projected request owes the same page, and validation keeps "read-only input behavior" (docs/contributing/oracle-reviews/issue-2034-wire-validation-work.md), so a frozen request validates and owes the same page.`,
+    limits: `The value shapes, keys and database of sqlite-persistence.mixed-kind-order. One first page and one continuation, without optimistic rows, and the stored rows do not change between the pages. The WHERE is one equality on a boolean field of the stored row (held = false); a WHERE over the ordered column, or one that keeps no row, is not generated (an empty first page establishes no boundary, so such a history continues without its WHERE). The subscription's Collection holds no row, so core's local page and the rows it has sent do not change the request. A cursor that carries no boundary, as a caller can build one by hand, is the cursor page of sqlite-persistence.mixed-kind-order.`,
   },
   owns: [
     `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`,
@@ -1319,6 +1465,7 @@ oracleProperty({
           offset: 0,
           first: 1,
           transport: `direct`,
+          filtered: false,
         },
       },
     ],
@@ -1421,6 +1568,50 @@ oracleProperty({
         }),
       },
       {
+        // The frozen request must validate without a write, and still owe
+        // the page across the tie.
+        name: `a validated continuation from a number to a bigint that ties it`,
+        enters: [
+          continuationStates.validatedBoundary,
+          continuationStates.numericTie,
+        ],
+        build: (base): History => ({
+          ...continueAtAdded(
+            withRows(base, [
+              { kind: `number`, at: base.rows[0]!.at },
+              { kind: `bigint`, at: base.rows[0]!.at },
+            ]),
+            2,
+          ),
+          transport: `validated`,
+        }),
+      },
+      {
+        // The boundary is the kept number at `at`. In either direction the
+        // WHERE excludes a number on each side of it and a bigint that ties
+        // it; a kept Date ties the excluded row past `at`.
+        name: `a filtered continuation between excluded rows`,
+        enters: [
+          continuationStates.excludedBefore,
+          continuationStates.excludedTie,
+          continuationStates.excludedAfter,
+        ],
+        build: (base): History => {
+          const at = Math.max(-2, low(base))
+          return continueAtAdded(
+            withRows({ ...base, filtered: true }, [
+              { kind: `number`, at: at - 1, held: true },
+              { kind: `number`, at },
+              { kind: `bigint`, at, held: true },
+              { kind: `number`, at: at + 1, held: true },
+              { kind: `Date`, at: at + 1 },
+            ]),
+            5,
+            base.direction === `asc` ? 0 : 1,
+          )
+        },
+      },
+      {
         // The second clause orders the tied pair, and the first page ends at
         // the second of them, so the first comes again.
         name: `a continuation from the second of two tied rows`,
@@ -1461,6 +1652,13 @@ oracleProperty({
       },
     ],
   },
+  // A WHERE that keeps no row leaves an empty first page, which establishes
+  // no boundary, so a live query has nothing to continue from: such a
+  // history continues without its WHERE.
+  resolve: (history) =>
+    history.rows.some((row) => whereKeeps(history, row))
+      ? history
+      : { ...history, filtered: false },
   model,
   reached: reachedContinuation,
   driver: (history, observe) => driver(history, observe),
@@ -1515,6 +1713,30 @@ oracleProperty({
             whereCurrent: sent.cursor.whereCurrent,
           },
         })),
+    },
+    {
+      // A boundary read of every stored row, as if `where` were not sent.
+      name: `pages from the boundary without the WHERE`,
+      law: continuationLaw,
+      history: { constructed: `a filtered continuation between excluded rows` },
+      driver: (history, observe) =>
+        driver(history, observe, history.mode, (sent) => ({
+          ...sent,
+          where: undefined,
+        })),
+    },
+    {
+      // A validation that writes its result back to the caller's cursor.
+      name: `writes the boundary back to a validated cursor`,
+      law: continuationLaw,
+      history: {
+        constructed: `a validated continuation from a number to a bigint that ties it`,
+      },
+      driver: (history, observe) =>
+        driver(history, observe, history.mode, (sent) => {
+          Object.assign(sent.cursor!, { boundary: sent.cursor!.boundary })
+          return sent
+        }),
     },
   ],
 })

@@ -2268,6 +2268,11 @@ const ownerGroups: ReadonlyArray<
     `sqlite-persistence`,
     `mixed-kind-order cursor-continuation`,
   ],
+  [
+    `db-sqlite-persistence-core/tests/remote-subset-wire-cursor-oracle.test.ts`,
+    `sqlite-persistence`,
+    `cursor-wire-admission`,
+  ],
   [`db/tests/btree-map-oracle.test.ts`, `btree-map`, `history`],
   [
     `db/tests/indexed-db/persistence-oracle.test.ts`,
