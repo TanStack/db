@@ -48,7 +48,7 @@
  *   KyleAMathews), 2026-12-11: such a row is a bug in the sync source, which
  *   this oracle judges; core does nothing for it. The law is not part of law
  *   set v18. The walk (`src/readable-row.ts`) reads each row the Collection
- *   holds at every comparison, each published value, and the rows at
+ *   holds at every comparison, each published value and previous value, and the rows at
  *   `status:ready`, through the driver's observed view, before any other
  *   observation of that checkpoint.
  * - **PUB-7** (capability `complete-snapshot`). A later complete delivery
@@ -3617,9 +3617,17 @@ function foldChanges(collection: ObservedCollection) {
       return
     }
     for (const change of changes) {
-      // Every published value is read, a delete's included.
+      // Every published value is read, a delete's and an update's previous
+      // value included.
       const read = unreadableRead(change.value, `published row ${change.key}`)
-      unreadable ??= read
+      unreadable ??=
+        read ??
+        (change.previousValue === undefined
+          ? undefined
+          : unreadableRead(
+              change.previousValue,
+              `published previous row ${change.key}`,
+            ))
       if (change.type === `delete`) {
         if (!rows.delete(change.key)) inconsistent = true
       } else {

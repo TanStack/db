@@ -128,6 +128,21 @@ describe(`eager live-source oracle campaigns`, () => {
           driver: eagerLiveSourceOracleDriver(referenceDriver(name)),
         })),
         {
+          // The live upsert of `a` drops the `note` of its loaded row, so
+          // core's row comparison stops at the key count and publishes the
+          // replaced row as `previousValue` without reading it. Where the
+          // fields before `meta` agree, that comparison reads the replaced
+          // row first and the commit throws, so this history is bound.
+          name: `unreadable-before-update`,
+          law: `ROW-READ (publication)`,
+          history: {
+            constructed: `whole rows and a complete batch, witness 1`,
+          },
+          driver: eagerLiveSourceOracleDriver(
+            referenceDriver(`unreadable-before-update`),
+          ),
+        },
+        {
           name: `a constructed history with missing reach observations`,
           law: `constructed reach`,
           corrupt: (observations, history) => {

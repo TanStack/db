@@ -124,6 +124,8 @@ export type ReferenceMutant =
   | `unreadable-unprintable`
   /** ROW-READ: a row's nested getter starts to throw just before its delete. */
   | `unreadable-before-delete`
+  /** ROW-READ: a row's nested getter starts to throw once an update replaces it. */
+  | `unreadable-before-update`
   /** PUB-4: a rejected delivery commits the rows written before the failure. */
   | `commits-malformed-prefix`
   /** PUB-4: a duplicate key is skipped and the delivery applies. */
@@ -230,6 +232,8 @@ function storedRow(
   mutant: ReferenceMutant | undefined,
   // The ids whose rows the adapter is about to delete.
   deleting: ReadonlySet<number> = new Set(),
+  // unreadable-before-update: each id's stored generation and field count.
+  generations: Map<number, { generation: number; fields: number }> = new Map(),
 ): ConformanceRow {
   const { value } = row
   // Each unreadable mutant keeps every field the other laws read, so only
@@ -275,6 +279,33 @@ function storedRow(
       meta: {
         get detail(): string {
           if (deleting.has(row.id)) throw new Error(`row ${row.id} is gone`)
+          return `held`
+        },
+      },
+    } as ConformanceRow
+  }
+  if (mutant === `unreadable-before-update`) {
+    // Readable at every checkpoint while held. The row that a live change
+    // of its id replaces throws once the new row is built, so only the
+    // update's published previous value is read after the getter starts to
+    // throw. Only a change that alters the row's number of fields replaces
+    // it this way: core's row comparison then stops at the field count and
+    // does not read the old row, which another change would make the
+    // commit throw. A load keeps its id's generation, so a reload's delete
+    // of the old row stays readable.
+    const fields = Object.keys(row).length
+    const previous = generations.get(row.id)
+    const generation =
+      path === `change` && previous && previous.fields !== fields
+        ? previous.generation + 1
+        : (previous?.generation ?? 0)
+    generations.set(row.id, { generation, fields })
+    return {
+      ...row,
+      meta: {
+        get detail(): string {
+          if (generations.get(row.id)?.generation !== generation)
+            throw new Error(`row ${row.id} was replaced`)
           return `held`
         },
       },
@@ -396,6 +427,12 @@ function referenceCollection(
         let keys = new Set<number>()
         // unreadable-before-delete: the ids whose delete is being written.
         const deleting = new Set<number>()
+        // unreadable-before-update: each id's stored generation and field
+        // count.
+        const generations = new Map<
+          number,
+          { generation: number; fields: number }
+        >()
         const opened: Array<ProviderSubscription> = []
         for (const txid of applied) retired.add(txid)
         applied = new Set()
@@ -439,7 +476,13 @@ function referenceCollection(
             deleting.delete(change.row.id)
             write({
               type: keys.has(change.row.id) ? `update` : `insert`,
-              value: storedRow(change.row, `change`, mutant, deleting),
+              value: storedRow(
+                change.row,
+                `change`,
+                mutant,
+                deleting,
+                generations,
+              ),
             })
             keys.add(change.row.id)
           } else if (mutant !== `drops-deletes` || !ready) {
@@ -516,7 +559,13 @@ function referenceCollection(
                     deleting.delete(row.id)
                     write({
                       type: `insert`,
-                      value: storedRow(row, `load`, mutant, deleting),
+                      value: storedRow(
+                        row,
+                        `load`,
+                        mutant,
+                        deleting,
+                        generations,
+                      ),
                     })
                     written.add(row.id)
                   }
