@@ -241,6 +241,9 @@ export const solidDriver: LiveQueryDriver = {
   synchronousReads: true,
   batch,
   rejectedInputReads: `last snapshot`,
+  // Solid's runtime wraps a thrown value that is not an Error before any
+  // computation or error boundary sees it (decision 19's Solid amendment).
+  rejectionReport: `the value or an Error caused by it`,
   // A root runs its effects before `createRoot` returns, so a read after
   // mount would follow them; a component body reads before them.
   mountWithSetupRead(run, atSetup) {

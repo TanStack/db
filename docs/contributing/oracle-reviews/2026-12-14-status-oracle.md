@@ -116,6 +116,28 @@ Mathews (GitHub KyleAMathews):
     live query at `error` keeps the rows it held and takes no later writes
     (error-handling.md: it "no longer updates"). Decision 17's writes apply
     to the source, not to a live query at `error`.
+19. (2026-12-16) Every adapter that throws or reports a rejected input
+    reports it with the value its query callback threw, `undefined`
+    included.
+    Solid amendment (2026-12-16): only on Solid, the first report may
+    instead be Solid's wrapper, an Error whose `cause` is exactly the thrown
+    value. Solid's runtime (solid-js 1.9 `castError`: `new Error(typeof err
+    === "string" ? err : "Unknown error", { cause: err })`) wraps a thrown
+    value that is not an Error before any computation or error boundary sees
+    it. The Solid driver declares this as `rejectionReport`; an Error with
+    another cause, an Error with no cause, any other value, or no report
+    stays wrong.
+20. (2026-12-16) After unmount every field shows the last result the binding
+    showed; `collection` is frozen with the snapshot it belongs to.
+21. (2026-12-16) A subscriber whose change callback throws does not stop
+    delivery to the others, and the throw is reported as uncaught, in the
+    pooled partition's change delivery and in a reload's catch-up.
+    Revised (2026-12-16): deferred to
+    https://github.com/TanStack/db/issues/2602 ("A throwing change
+    subscriber: deliver to the others, and report the error as uncaught"),
+    with no production change and no throwing-subscriber dimension in this
+    pull request. The pooled partition still stops at the first throwing
+    subscriber: a known open defect tracked there.
 
 The design grammar card ran before the oracle was written (trigger: the work
 replaces an existing model). Its reduced model replaces the scenarios'
@@ -437,6 +459,62 @@ destroy subscribed when nothing had read the binding before (the retention
 oracle gained histories that read nothing before unmount; RED 8, the
 supplied Collection had a subscriber again); the observer of a destroyed
 binding stays detached.
+
+## Decisions 19 to 21 and the CI repair
+
+CI on `2f5a5a56d` failed four neighbouring laws, each from this branch:
+
+- `source-health-oracle`'s pooled-nested histories (and random seed
+  -1937823493, path 0:5:3:3:4:4:4): its model says a pooled view has no
+  reload of its own, and the view had gained a `reload()` method, so its
+  `reload-query` step reloaded the query. The reload is now the public
+  Collection's only (`reloadPublicCollection`). GREEN 551.
+- Vue's `useLiveQuery-publication-oracle`: one source write reached a
+  synchronous watcher twice after the fields became uncached reads
+  (`f24b2c9e9`): a publication set the row ref and then triggered
+  `publications`. The rows are now a plain variable that the single trigger
+  publishes. GREEN 7.
+- Solid's "remounts overlapping row keys when switching collection
+  identity": the rows read from the new snapshot before the effect gave each
+  row a store, then the store, so a row mounted twice. A read before the
+  subscription now brings the stores to the Collection first, which the
+  effect reuses, and `state` reads the snapshot. GREEN 44; status laws 499.
+- The retention oracle's retirement determinism on Angular and Svelte: a
+  survival sample of a Collection that never had a subscriber recorded
+  whether it retired, which races core's startup retention and which the law
+  does not judge; such a sample now records no retirement.
+
+Decision 19: the status grammar's `reject` step throws an Error, `undefined`
+or a plain object, and the lifecycle law requires the first report (a
+rejected change or flush, or a throwing read) to be that value, for every
+adapter. RED: Vue (5, a `TypeError` for a thrown `undefined`) and Solid (8);
+React, Preact, Angular and Svelte pass. Vue now records success and failure
+explicitly. Solid's runtime casts a non-Error thrown inside a computation to
+`new Error(..., { cause })`, so its change rejects with that Error. Under the
+Solid amendment the driver records the report's shape (the thrown value, an
+Error caused by it, by another value or by nothing, another value, or no
+report), and the check accepts an Error caused by the thrown value only for
+a driver that declares `rejectionReport`. Calibrations: an Error caused by
+another value, an Error with no cause, and no report fail every driver; an
+Error caused by the thrown value fails every driver that does not declare
+the wrapper.
+
+Decision 20: the retention grammar changes a controllable binding's input
+and unmounts every binding inside the change's `observeNow`, after reading
+only its Collection or nothing, before the framework flushes (before
+Angular's tick). RED: Vue, Solid, Angular and Svelte, 11 each ("binding 0
+exposes another Collection after unmount"); React and Preact do not run it.
+Each now freezes the last result it showed with its Collection.
+
+Decision 21 is not applied. Its reference, the unpooled live-query
+Collection, delivers a change to every subscriber and then rethrows the
+first throw to the writer (`runAllCallbacks`), not as uncaught; in a reload
+the throw crashes the live query and rejects the reload. The pooled
+partition stops at the first throwing subscriber. "Reported as uncaught" in
+the pooled paths only would make pooled and unpooled differ, so the ruling
+reaches core Collection behavior. The revised decision 21 moves the whole
+question to https://github.com/TanStack/db/issues/2602; this pull request
+changes no delivery code for it and adds no throwing-subscriber dimension.
 
 ## Code weight
 

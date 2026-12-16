@@ -46,9 +46,11 @@
  *   Collection.
  * - No publication after unmount: a settled binding's last result holds the
  *   rows its input selects, and source inserts, updates and deletes after
- *   unmount, or a change to its input then, do not change its rows (their
- *   values too), keyed state entries, or status, nor the Collection it
- *   exposes.
+ *   unmount, or a change to its input then or in the turn it unmounts, do
+ *   not change its rows (their values too), keyed state entries, or status,
+ *   nor the Collection it exposes, which stays the one that result belongs
+ *   to. The change in the unmount's turn runs inside `setParam`'s
+ *   `observeNow`, before the framework flushes (before Angular's tick).
  *
  * The authority is the lifecycle law in suite.ts and PR #2172 (decision by
  * Kyle Mathews, GitHub KyleAMathews, 2026-10-15): "an adapter-created
@@ -166,6 +168,12 @@ type RetentionHistory = {
    * status is the one after unmount.
    */
   unread?: boolean
+  /**
+   * With `settled` true: the first controllable binding's input changes and
+   * every binding unmounts in one turn, before the framework flushes, after
+   * reading only that binding's Collection or nothing.
+   */
+  atUnmount?: `collection read` | `nothing read`
   bindings: Array<BindingInput>
 }
 
@@ -223,6 +231,10 @@ const retentionHistory: fc.Arbitrary<RetentionHistory> = fc.record(
     projected: fc.boolean(),
     settled: fc.boolean(),
     unread: fc.boolean(),
+    atUnmount: fc.constantFrom(
+      `collection read` as const,
+      `nothing read` as const,
+    ),
     bindings: fc.array(bindingInput, { minLength: 1, maxLength: 4 }),
   },
   { requiredKeys: [`ages`, `projected`, `settled`, `bindings`] },
@@ -321,6 +333,7 @@ const states = [
   `several bindings released in one turn`,
   `unmount before the first flush`,
   `nothing read before unmount`,
+  `input change at unmount`,
   `projected rows`,
 ] as const
 type RetentionState = (typeof states)[number]
@@ -381,6 +394,12 @@ function retentionModel(plan: RetentionPlan): RetentionExpected {
   if (!history.settled) reached.add(`unmount before the first flush`)
   if (!history.settled && history.unread)
     reached.add(`nothing read before unmount`)
+  if (
+    history.settled &&
+    history.atUnmount &&
+    history.bindings.some((input) => input.form === `controllable`)
+  )
+    reached.add(`input change at unmount`)
   if (history.projected) reached.add(`projected rows`)
   for (const [binding, input] of history.bindings.entries()) {
     const callerPolicy = callerPolicyOf(input)
@@ -514,7 +533,8 @@ type ReleasedSeen = { label: string; gcTime: unknown; subscribers: number }
  */
 type SurvivalSeen = {
   label: string
-  retired: boolean
+  /** Null for a sample the law does not judge (see the driver). */
+  retired: boolean | null
   subscribed: boolean
   /**
    * Only without a subscriber: whether it was still live 1 ms before its
@@ -659,13 +679,20 @@ function retentionDriver(driver: LiveQueryDriver) {
             new Promise<void>((resolve) => {
               // Core counts a caller delay from the last subscriber's leaving;
               // a Collection that never had one counts from its sync start.
-              const entry = {
+              const entry: SurvivalSeen = {
                 label: seen,
                 retired: false,
                 subscribed: collection.subscriberCount > 0,
               }
               const timer = setTimeout(() => {
-                entry.retired = retiredOrder.includes(seen)
+                // Only a sample the law judges records whether it retired:
+                // one that never had a subscriber before an unsettled
+                // release races core's startup retention, which the
+                // `startupKept` sample judges instead.
+                entry.retired =
+                  entry.subscribed || history.settled
+                    ? retiredOrder.includes(seen)
+                    : null
                 survival.push(entry)
                 resolve()
               }, policy - 1)
@@ -781,9 +808,38 @@ function retentionDriver(driver: LiveQueryDriver) {
           watchSurvival(binding, collection),
         )
         // One synchronous turn: every retention timer starts together.
-        const unmountStart = performance.now()
-        for (const handle of handles) unmount(handle)
-        const unmountEnd = performance.now()
+        let unmountStart = 0
+        let unmountEnd = 0
+        const unmountAll = () => {
+          unmountStart = performance.now()
+          for (const handle of handles) unmount(handle)
+          unmountEnd = performance.now()
+        }
+        // An input change and the unmount in one turn: inside the change's
+        // `observeNow`, before the framework flushes it (for Angular, before
+        // `setParam`'s tick), the binding's Collection may be read, then every
+        // binding unmounts. Its last result is still the one read above, and
+        // every field keeps it, the Collection too (decision 20).
+        const changing = history.bindings.findIndex(
+          (input) => input.form === `controllable`,
+        )
+        const changingInput = history.bindings[changing]
+        if (
+          driver.synchronousReads &&
+          history.settled &&
+          history.atUnmount &&
+          changingInput?.form === `controllable`
+        ) {
+          const handle = handles[changing] as ControllableHandle<number | null>
+          await handle.setParam(
+            changingInput.params.at(-1) === 0 ? 1 : 0,
+            undefined,
+            () => {
+              if (history.atUnmount === `collection read`) handle.collection()
+              unmountAll()
+            },
+          )
+        } else unmountAll()
         finals.forEach((collection, binding) => {
           const seen = label(binding, collection)
           if (seen) releasedAt.set(seen, [unmountStart, unmountEnd])
@@ -1507,6 +1563,19 @@ const retentionHistories = {
       }),
     },
     {
+      name: `an input change and an unmount in one turn`,
+      enters: [`input change at unmount`] satisfies Array<RetentionState>,
+      build: (generated: RetentionHistory): RetentionHistory => ({
+        ...generated,
+        settled: true,
+        atUnmount: `collection read`,
+        bindings: [
+          { form: `controllable`, params: [1] },
+          { form: `controllable`, params: [2], gcTime: 40 },
+        ],
+      }),
+    },
+    {
       name: `an unmount before anything reads the bindings`,
       enters: [
         `unmount before the first flush`,
@@ -1940,8 +2009,8 @@ const laws: Record<
     check: checkRetirement,
   },
   'no publication after unmount': {
-    statement: `A settled binding's last result before unmount holds the source rows its input selects, and source inserts, updates and deletes after it unmounts, or a change to a controllable binding's input after it unmounts, do not change that result: its rows and their values, its keyed state entries, its status, and the Collection it exposes.`,
-    authority: `; decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a read after unmount returns the last snapshot and never builds or subscribes an observer`,
+    statement: `A settled binding's last result before unmount holds the source rows its input selects, and source inserts, updates and deletes after it unmounts, a change to a controllable binding's input after it unmounts, or one in the turn it unmounts, do not change that result: its rows and their values, its keyed state entries, its status, and the Collection it exposes, which stays the one that result belongs to.`,
+    authority: `; decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a read after unmount returns the last snapshot and never builds or subscribes an observer; decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: after unmount every field shows the last result the binding showed, and its Collection is frozen with the snapshot it belongs to`,
     check: checkNoPublicationAfterUnmount,
   },
 }
@@ -1958,7 +2027,7 @@ export function registerBindingRetentionOracle(
       law: {
         statement: laws[law].statement,
         authority: `packages/db/tests/conformance/suite.ts lifecycle law; decision by Kyle Mathews (GitHub KyleAMathews), 2026-10-15, PR #2172 (closes #2164); CollectionConfig.gcTime documentation (packages/db/src/types.ts); docs/guides/live-queries.md gcTime option (5 s default)${laws[law].authority}`,
-        limits: `One source Collection of up to three rows; caller gcTime a whole 1 to 150 ms or 0, -1, Infinity, NaN, and a supplied Collection may use createLiveQueryCollection's 5 s default; controllable bindings filter by a parameter without a window, pooled or not, and are the only form re-rendered with an unchanged input (query identity owns the rest). A disabling policy, or a delay of 300 ms or more, is observed for 300 ms only. Retirement is judged 500 ms after the delay ends, the removed scenarios' bound for core's idle cleanup. No history preloads a Collection or holds a transaction on it: the Collection GC retention oracle owns those holds. Every exposed Collection has started its sync. React and Preact cannot re-render an unmounted hook, so their no-publication result is frozen and release carries the subscription evidence; every other driver changes each controllable binding's input once after unmount, before the writes, and a Collection it might build then is seen only through the result; each result is read once after the writes, so a publish retracted within the write turn is not seen. Before its first flush a binding may or may not expose its Collection, and it owes survival only for a Collection that had a subscriber before release. Query identity, windows, pool sharing, DbClient and Suspense stay with their existing owners.`,
+        limits: `One source Collection of up to three rows; caller gcTime a whole 1 to 150 ms or 0, -1, Infinity, NaN, and a supplied Collection may use createLiveQueryCollection's 5 s default; controllable bindings filter by a parameter without a window, pooled or not, and are the only form re-rendered with an unchanged input (query identity owns the rest). A disabling policy, or a delay of 300 ms or more, is observed for 300 ms only. Retirement is judged 500 ms after the delay ends, the removed scenarios' bound for core's idle cleanup. No history preloads a Collection or holds a transaction on it: the Collection GC retention oracle owns those holds. Every exposed Collection has started its sync. React and Preact cannot re-render an unmounted hook, so their no-publication result is frozen and release carries the subscription evidence; every other driver changes each controllable binding's input once after unmount, before the writes, and a Collection it might build then is seen only through the result; with atUnmount, those drivers also change the first controllable binding's input and unmount every binding inside the change's observeNow, before the framework flushes it (Angular's setParam ticks only after that callback, so its effects also come after the unmount), and React and Preact do not run it; each result is read once after the writes, so a publish retracted within the write turn is not seen. Before its first flush a binding may or may not expose its Collection, and it owes survival only for a Collection that had a subscriber before release. Query identity, windows, pool sharing, DbClient and Suspense stay with their existing owners.`,
       },
       histories: retentionHistories,
       resolve: (history: RetentionHistory): RetentionPlan => ({ history, law }),

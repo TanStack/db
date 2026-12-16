@@ -4,7 +4,6 @@ import {
   getCurrentScope,
   onScopeDispose,
   reactive,
-  ref,
   shallowRef,
   toValue,
   triggerRef,
@@ -325,39 +324,35 @@ export function useLiveQuery(
     return resolveNext(unwrappedParam)
   }
   // Set when the binding's scope ends: an unmounted binding keeps the result
-  // it showed last and builds nothing for a later input.
+  // it showed last, Collection and all, and builds nothing for a later input.
   let unmounted = false
   if (getCurrentScope())
     onScopeDispose(() => {
       unmounted = true
     })
-  type Binding = {
-    collection?: ReturnType<typeof resolveInput>
-    observer?: LiveQueryObserver<any, any>
-    error?: unknown
-  }
-  let bound: Binding | undefined
-  // The input's live-query Collection and one observer over it, or the error
-  // resolving the input threw. Building the observer subscribes to nothing:
-  // the effect below attaches it. A Vue computed that throws serves its
-  // previous value on the next read, so this one never throws; each reader
-  // rethrows the error or shows no rows.
+  // The input's live-query Collection and one observer over it, or the value
+  // resolving the input threw, whatever it is. Building the observer
+  // subscribes to nothing: the effect below attaches it. A Vue computed that
+  // throws serves its previous value on the next read, so this one never
+  // throws; each reader rethrows the error or shows no rows.
+  type Binding =
+    | {
+        ok: true
+        collection: ReturnType<typeof resolveInput>
+        observer: LiveQueryObserver<any, any>
+      }
+    | { ok: false; error: unknown }
   const binding = computed((): Binding => {
-    if (unmounted && bound) return bound
     try {
       const collection = resolveInput()
-      return (bound = {
+      return {
+        ok: true,
         collection,
         observer: createLiveQueryObserver(collection),
-      })
+      }
     } catch (error) {
-      return { error }
+      return { ok: false, error }
     }
-  })
-  const collection = computed(() => {
-    const { collection: current, error } = binding.value
-    if (error !== undefined) throw error
-    return current
   })
 
   // The observer the effect below attached, at setup and then at each Vue
@@ -365,20 +360,30 @@ export function useLiveQuery(
   // map, updated granularly, and the ordered array.
   const attached = shallowRef<LiveQueryObserver<any, any>>()
   const state = reactive(new Map<string | number, any>())
-  const internalData = ref<Array<any>>([])
+  // Readers follow `publications`, which each publication triggers once, so
+  // one source write reaches a synchronous watcher once.
+  let internalData: Array<any> = []
   // Triggered by each publication of the attached observer.
   const publications = shallowRef()
 
   // Every read projects the current observer's snapshot, so status, every
   // flag, health and `isEnabled` show the current input as soon as it
   // changes: before the effect attaches the observer, a detached read catches
-  // up from the Collection itself. A rejected input, which has no observer,
-  // and an unmounted binding keep the last snapshot.
-  let last: LiveQuerySnapshot<any, any> | undefined
+  // up from the Collection itself. `shown` is the last snapshot a read or a
+  // publication gave and the binding it came from: a rejected input, which
+  // has no observer, keeps showing it, and an unmounted binding shows it in
+  // every field, its Collection too.
+  let shown!: {
+    binding: Extract<Binding, { ok: true }>
+    snapshot: LiveQuerySnapshot<any, any>
+  }
+  const showing = () => (unmounted ? shown.binding : binding.value)
   const snapshot = (): LiveQuerySnapshot<any, any> => {
     void publications.value
-    if (!unmounted) last = binding.value.observer?.getSnapshot() ?? last
-    return last!
+    const now = showing()
+    if (!unmounted && now.ok)
+      shown = { binding: now, snapshot: now.observer.getSnapshot() }
+    return shown.snapshot
   }
   // Each read evaluates its value: a computed would serve a read before the
   // effect attaches the observer from its cache after the Collection under it
@@ -398,15 +403,17 @@ export function useLiveQuery(
     attachedRows: (current: LiveQuerySnapshot<any, any>) => T,
   ) =>
     read(() => {
-      const { observer } = binding.value
-      if (observer === attached.value) return attachedRows(snapshot())
-      return observer ? fromSnapshot(snapshot()) : undefined
+      const now = showing()
+      if (!now.ok) return undefined
+      if (now.observer === attached.value) return attachedRows(snapshot())
+      return fromSnapshot(snapshot())
     })
 
   // Resolve at setup, so an input that cannot resolve throws from
   // useLiveQuery in every build: Vue rethrows an effect's error only in
   // development.
-  void collection.value
+  const initial = binding.value
+  if (!initial.ok) throw initial.error
   snapshot()
 
   // Attach the current observer. The shared observer owns subscription, the
@@ -417,16 +424,16 @@ export function useLiveQuery(
     // Clear its rows before rethrowing a compile rejection, so no later read
     // shows them.
     state.clear()
-    internalData.value = []
-    const { observer, error } = binding.value
-    attached.value = observer
-    if (error !== undefined) throw error
-    const current = observer!
+    internalData = []
+    const bound = binding.value
+    attached.value = bound.ok ? bound.observer : undefined
+    if (!bound.ok) throw bound.error
+    const current = bound.observer
     // Write the views and trigger readers without reading a ref: the effect
     // must track only the binding.
     const publish = () => {
-      last = current.getSnapshot()
-      internalData.value = snapshotRows(last.data)
+      shown = { binding: bound, snapshot: current.getSnapshot() }
+      internalData = snapshotRows(shown.snapshot.data)
       triggerRef(publications)
     }
 
@@ -475,13 +482,17 @@ export function useLiveQuery(
     data: rows(
       (current) => current.data,
       (current) =>
-        Array.isArray(current.data)
-          ? internalData.value
-          : internalData.value[0],
+        Array.isArray(current.data) ? internalData : internalData[0],
     ),
-    collection: computed(
-      () => getPublicCollection(collection.value) ?? undefined,
-    ),
+    // A rejected input keeps the Collection the binding showed last.
+    collection: read(() => {
+      const now = showing()
+      return (
+        getPublicCollection(
+          now.ok ? now.collection : shown.binding.collection,
+        ) ?? undefined
+      )
+    }),
     status: field(`status`),
     isEnabled: field(`isEnabled`),
     isLoading: field(`isLoading`),

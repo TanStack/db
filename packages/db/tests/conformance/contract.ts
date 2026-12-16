@@ -470,6 +470,16 @@ export interface LiveQueryDriver {
    */
   rejectedInputReads?: `last snapshot`
   /**
+   * The value the adapter may report a rejected input with besides the value
+   * its query callback threw: `an Error caused by it` when the framework's
+   * runtime wraps a thrown value that is not an Error in an Error whose
+   * `cause` is exactly that value, and the adapter reports that Error (Solid:
+   * solid-js 1.9 `castError` builds `new Error(typeof err === "string" ? err
+   * : "Unknown error", { cause: err })`). Left out when every report is the
+   * thrown value itself.
+   */
+  rejectionReport?: `the value or an Error caused by it`
+  /**
    * `mountControllable` with nothing that reads the binding at mount (no
    * publication recorder), for a history whose first read follows a rejected
    * input. A driver whose rule keeps the last snapshot supplies it.

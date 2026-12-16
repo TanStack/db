@@ -35,8 +35,11 @@
  *   run stopped makes it `ready` again. Right after a synchronous step,
  *   before any flush, including one that runs while an input change is
  *   pending, a binding whose fields read synchronously shows its own
- *   Collection's status; after a rejected input, a binding whose rule keeps
- *   the last snapshot shows the status it showed before.
+ *   Collection's status; every adapter reports a rejected input with the
+ *   value its query callback threw, `undefined` included, except that Solid,
+ *   whose runtime wraps a thrown value that is not an Error, may report that
+ *   wrapper, an Error whose `cause` is exactly the value; and a binding
+ *   whose rule keeps the last snapshot shows the status it showed before.
  * - Flags: at every read, each flag is its row of the Status table for the
  *   `status` read with it, `isReady` is also true while disabled,
  *   `isSyncError` is `ready` with a health tree that has errors, and
@@ -168,8 +171,10 @@ type Step =
   | { kind: `toggle-then` }
   | { kind: `ready-crash` }
   | { kind: `reload` }
-  | { kind: `reject`; unread: boolean }
+  | { kind: `reject`; unread: boolean; value: Thrown }
   | { kind: `cleanup` }
+/** What a rejecting query callback throws: an Error, `undefined`, or another value. */
+type Thrown = `an Error` | `undefined` | `a plain object`
 type StatusHistory = {
   source: { syncMode: `eager` | `on-demand`; start: Start; rows: Array<Team> }
   input: Input
@@ -233,7 +238,11 @@ const step: fc.Arbitrary<Step> = fc.oneof(
   fc.record({ kind: fc.constant(`toggle-then` as const) }),
   fc.record({ kind: fc.constant(`ready-crash` as const) }),
   fc.record({ kind: fc.constant(`reload` as const) }),
-  fc.record({ kind: fc.constant(`reject` as const), unread: fc.boolean() }),
+  fc.record({
+    kind: fc.constant(`reject` as const),
+    unread: fc.boolean(),
+    value: fc.constantFrom<Thrown>(`an Error`, `undefined`, `a plain object`),
+  }),
   fc.record({ kind: fc.constant(`cleanup` as const) }),
 )
 const statusHistory: fc.Arbitrary<StatusHistory> = fc.record({
@@ -448,6 +457,8 @@ const states = [
   `source step during an input change`,
   `rejected input`,
   `rejected input before any read`,
+  `rejection that throws undefined`,
+  `rejection that throws a plain object`,
   `supplied source`,
   `supplied live query not started`,
   `live query built with startSync`,
@@ -864,7 +875,15 @@ function replay(history: StatusHistory): {
             ? `rejected input before any read`
             : `rejected input`,
         )
-        planned = { kind: `reject`, unread: unread && index === 0 }
+        if (raw.value === `undefined`)
+          reached.add(`rejection that throws undefined`)
+        if (raw.value === `a plain object`)
+          reached.add(`rejection that throws a plain object`)
+        planned = {
+          kind: `reject`,
+          unread: unread && index === 0,
+          value: raw.value,
+        }
         break
       case `reportError`:
       case `reportHealthy`: {
@@ -1117,9 +1136,27 @@ type ReadSeen = {
 }
 type ReportSeen = { threw: boolean }
 /** A read after a rejected input. */
-type RejectedSeen = { ran: boolean } & (
-  Pick<ReadSeen, `status` | `flags` | `hasErrors`> | { threw: string }
-)
+type RejectedSeen = {
+  ran: boolean
+  /** The first value the adapter reported the rejection with. */
+  reported: ReportedSeen
+} & (Pick<ReadSeen, `status` | `flags` | `hasErrors`> | { threw: string })
+/**
+ * The first value an adapter reported a rejected input with, against the value
+ * its query callback threw: that value, an Error that is not it (with the
+ * value as its `cause`, another `cause`, or none), any other value, or no
+ * report at all.
+ */
+type ReportedSeen =
+  | `the thrown value`
+  | {
+      error:
+        | `caused by the thrown value`
+        | `caused by another value`
+        | `with no cause`
+    }
+  | `another value`
+  | `nothing`
 /** A reactive input's parameter: enabled, disabled, or a callback that throws. */
 type Param = `on` | `off` | `reject`
 
@@ -1313,7 +1350,20 @@ function statusDriver(driver: LiveQueryDriver) {
         const reports = [0, 1, 2].map((index) => new Error(`report ${index}`))
         const failure = new Error(MESSAGES.fail)
         const crash = new Error(MESSAGES.crash)
-        const rejection = new Error(`conformance: rejected input`)
+        // The value the rejecting callback throws, which the adapter must
+        // report as itself (decision 19).
+        const rejectStep = plan.steps.find(
+          (planned) => planned.kind === `reject`,
+        )
+        const rejection: unknown =
+          rejectStep?.kind !== `reject` || rejectStep.value === `an Error`
+            ? new Error(`conformance: rejected input`)
+            : rejectStep.value === `undefined`
+              ? undefined
+              : { rejected: `conformance` }
+        // The first value the adapter reported the rejection with: a rejected
+        // change or flush, or a read that throws.
+        let reported: { value: unknown } | undefined
         // Whether the binding ran the callback that throws, so a binding that
         // ignored the rejected input cannot pass as keeping its snapshot.
         let rejected = false
@@ -1555,6 +1605,7 @@ function statusDriver(driver: LiveQueryDriver) {
             const surface = handle.statusSurface()
             return {
               ran: rejected,
+              ...reportOf(),
               status: surface.status,
               flags: Object.fromEntries(
                 FLAGS.map((flag) => [flag, surface[flag]]),
@@ -1564,7 +1615,27 @@ function statusDriver(driver: LiveQueryDriver) {
             }
           } catch (error) {
             rethrowOracleFailure(error)
-            return { ran: rejected, threw: messageOf(error) }
+            reported ??= { value: error }
+            return { ran: rejected, ...reportOf(), threw: messageOf(error) }
+          }
+        }
+        // The check, not the driver, decides which of these the adapter's
+        // rule allows, so a wrapper with the wrong cause stays visible.
+        const reportOf = (): { reported: ReportedSeen } => {
+          if (reported === undefined) return { reported: `nothing` }
+          const { value } = reported
+          if (Object.is(value, rejection))
+            return { reported: `the thrown value` }
+          if (Object.prototype.toString.call(value) !== `[object Error]`)
+            return { reported: `another value` }
+          return {
+            reported: {
+              error: !Object.hasOwn(value as object, `cause`)
+                ? `with no cause`
+                : Object.is((value as { cause: unknown }).cause, rejection)
+                  ? `caused by the thrown value`
+                  : `caused by another value`,
+            },
           }
         }
         const run = async (
@@ -1621,8 +1692,12 @@ function statusDriver(driver: LiveQueryDriver) {
               // Each adapter keeps its own rule for the rejection itself, so
               // a throw from the change or the flush is not an observation.
               const controllable = handle as ControllableHandle<Param>
-              await controllable.setParam(`reject`).catch(() => {})
-              await handle.flush().catch(() => {})
+              await controllable.setParam(`reject`).catch((error: unknown) => {
+                reported ??= { value: error }
+              })
+              await handle.flush().catch((error: unknown) => {
+                reported ??= { value: error }
+              })
               observe(`step ${index}`, rejectedRead())
               return `rejected`
             }
@@ -1692,13 +1767,6 @@ function walk(
     { name: string; message: string } | undefined
   for (const owed of expected.checkpoints) {
     if (owed.kind === `mirror` && !driver.synchronousReads) continue
-    // Only a driver whose rule keeps the last snapshot owes a read after a
-    // rejected input; the others keep their own rule (see the limits).
-    if (
-      owed.kind === `rejected` &&
-      driver.rejectedInputReads !== `last snapshot`
-    )
-      continue
     const seen = observed(trace, owed.checkpoint)
     if (seen === undefined)
       return violation(
@@ -1732,6 +1800,17 @@ const mirroredStatus = (seen: ReadSeen) =>
   seen.mirror === undefined || seen.mirror === `no Collection`
     ? `disabled`
     : seen.mirror.status
+
+/**
+ * Whether an adapter's rule allows the first report of a rejected input:
+ * the thrown value itself (decision 19), or, only for a driver that declares
+ * its framework's wrapper, an Error whose cause is exactly that value.
+ */
+const reportAllowed = (driver: LiveQueryDriver, reported: ReportedSeen) =>
+  reported === `the thrown value` ||
+  (driver.rejectionReport === `the value or an Error caused by it` &&
+    typeof reported === `object` &&
+    reported.error === `caused by the thrown value`)
 
 // Lifecycle compares the startup outcome, then the status at every read.
 function checkLifecycle(driver: LiveQueryDriver) {
@@ -1772,6 +1851,12 @@ function checkLifecycle(driver: LiveQueryDriver) {
           mirroredStatus(seen),
           `before a flush, the binding's status is not its Collection's status`,
         ),
+      // Every adapter reports a rejected input with the value its callback
+      // threw (decision 19), or, where its framework wraps a thrown value
+      // that is not an Error, with that wrapper, an Error whose cause is
+      // exactly the value (decision 19's Solid amendment); only an adapter
+      // whose rule keeps the last snapshot owes a status after it (decision
+      // 15).
       rejected: (seen, owed) =>
         !seen.ran
           ? violation(
@@ -1779,19 +1864,27 @@ function checkLifecycle(driver: LiveQueryDriver) {
               `the binding never ran the query callback that rejects the input`,
               law,
             )
-          : `threw` in seen
+          : !reportAllowed(driver, seen.reported)
             ? violation(
                 owed.checkpoint,
-                `reading the status after a rejected input threw: ${seen.threw}`,
+                `the adapter reported the rejected input with ${JSON.stringify(seen.reported)}, not the value its callback threw${driver.rejectionReport === undefined ? `` : ` or an Error caused by it`}`,
                 law,
               )
-            : differs(
-                owed.checkpoint,
-                law,
-                seen.status,
-                owed.status,
-                `after a rejected input, the status is not the last one shown`,
-              ),
+            : driver.rejectedInputReads !== `last snapshot`
+              ? undefined
+              : `threw` in seen
+                ? violation(
+                    owed.checkpoint,
+                    `reading the status after a rejected input threw: ${seen.threw}`,
+                    law,
+                  )
+                : differs(
+                    owed.checkpoint,
+                    law,
+                    seen.status,
+                    owed.status,
+                    `after a rejected input, the status is not the last one shown`,
+                  ),
     })
   }
 }
@@ -1830,13 +1923,15 @@ function checkFlags(driver: LiveQueryDriver) {
       read: judge,
       mirror: judge,
       rejected: (seen, owed) =>
-        `threw` in seen
-          ? violation(
-              owed.checkpoint,
-              `reading a flag after a rejected input threw: ${seen.threw}`,
-              law,
-            )
-          : judge(seen, owed),
+        driver.rejectedInputReads !== `last snapshot`
+          ? undefined
+          : `threw` in seen
+            ? violation(
+                owed.checkpoint,
+                `reading a flag after a rejected input threw: ${seen.threw}`,
+                law,
+              )
+            : judge(seen, owed),
     })
   }
 }
@@ -2627,25 +2722,28 @@ const constructed = [
   // A rejection is the last step: the generated steps after it do not run.
   {
     name: REJECTED,
-    enters: [`rejected input`],
+    enters: [`rejected input`, `rejection that throws undefined`],
     build: (generated: StatusHistory): StatusHistory =>
       splice(generated, {
         source: { syncMode: `eager`, start: `ready`, rows: [`a`] },
         input: reactive(true),
         steps: [
           { kind: `insert`, team: `a` },
-          { kind: `reject`, unread: false },
+          { kind: `reject`, unread: false, value: `undefined` },
         ],
       }),
   },
   {
     name: REJECTED_UNREAD,
-    enters: [`rejected input before any read`],
+    enters: [
+      `rejected input before any read`,
+      `rejection that throws a plain object`,
+    ],
     build: (generated: StatusHistory): StatusHistory =>
       splice(generated, {
         source: { syncMode: `eager`, start: `ready`, rows: [`a`] },
         input: reactive(true),
-        steps: [{ kind: `reject`, unread: true }],
+        steps: [{ kind: `reject`, unread: true, value: `a plain object` }],
       }),
   },
   {
@@ -2803,6 +2901,45 @@ const calibrationsFor: Record<
       law: `lifecycle`,
       history: { constructed: STARTUP_CRASHES },
       corrupt: corruptAt(`startup`, () => ({ returned: true })),
+    },
+    {
+      name: `a rejected input is reported with another value`,
+      law: `lifecycle`,
+      history: { constructed: REJECTED },
+      corrupt: corruptAt<RejectedSeen>(`step 1`, (seen) => ({
+        ...seen,
+        reported: `another value`,
+      })),
+    },
+    // Solid's wrapper shape with the wrong cause, a TypeError with no cause
+    // (what a `undefined` check mistakes for a rejection), and no report at
+    // all are wrong under every adapter's rule.
+    {
+      name: `a rejected input is reported with an Error caused by another value`,
+      law: `lifecycle`,
+      history: { constructed: REJECTED },
+      corrupt: corruptAt<RejectedSeen>(`step 1`, (seen) => ({
+        ...seen,
+        reported: { error: `caused by another value` },
+      })),
+    },
+    {
+      name: `a rejected input is reported with an Error that has no cause`,
+      law: `lifecycle`,
+      history: { constructed: REJECTED_UNREAD },
+      corrupt: corruptAt<RejectedSeen>(`step 0`, (seen) => ({
+        ...seen,
+        reported: { error: `with no cause` },
+      })),
+    },
+    {
+      name: `a rejected input is never reported`,
+      law: `lifecycle`,
+      history: { constructed: REJECTED },
+      corrupt: corruptAt<RejectedSeen>(`step 1`, (seen) => ({
+        ...seen,
+        reported: `nothing`,
+      })),
     },
     {
       name: `a reload leaves a live query created after a failure at error`,
@@ -3320,7 +3457,10 @@ const rejectedCalibrations: Partial<
       name: `a status read after a rejected input throws`,
       law: `lifecycle`,
       history: { constructed: REJECTED_UNREAD },
-      corrupt: corruptAt(`step 0`, () => ({ ran: true, threw: `rejected` })),
+      corrupt: corruptAt<RejectedSeen>(`step 0`, (seen) => ({
+        ...seen,
+        threw: `rejected`,
+      })),
     },
     {
       name: `a rejected input reads as loading`,
@@ -3365,6 +3505,22 @@ function driverCalibrations(
         ),
       },
     ]
+  // An adapter whose framework does not wrap the thrown value owes that
+  // value itself, so the wrapper Solid may report is wrong there.
+  if (law === `lifecycle`)
+    return driver.rejectionReport === undefined
+      ? [
+          {
+            name: `a rejected input is reported with an Error caused by it`,
+            law: `lifecycle`,
+            history: { constructed: REJECTED },
+            corrupt: corruptAt<RejectedSeen>(`step 1`, (seen) => ({
+              ...seen,
+              reported: { error: `caused by the thrown value` },
+            })),
+          },
+        ]
+      : []
   if (law === `health`) {
     const omitNull = treeOmittingNull()
     return [
@@ -3391,7 +3547,7 @@ function driverCalibrations(
 // ---------------------------------------------------------------------------
 
 type StatusLaw = `lifecycle` | `flags` | `rows` | `health`
-const AUTHORITY = `docs/guides/error-handling.md (Status table; "Two rules make status predictable"; the health tree; the sync adapter calls, including "markReady after the run is ready, or after its fail, does nothing"); packages/db/src/query/live/ARCHITECTURE.md laws 10, 16 and 17; error-surface RULES R6; docs/guides/live-queries.md (disabled list, startSync, pooling: "Results are the same with or without pooling."); the removed sync-errors-after-readiness scenario of packages/db/tests/conformance/suite.ts. Decisions by Kyle Mathews (GitHub KyleAMathews): isEnabled is a field of every adapter (2026-12-10); every read shows the true status, not only the settled read; a disabled query's data, state and collection are undefined in every adapter; a source's delivered rows stay at error and crashed for the bindings that held them; a live query created after its source failed, pooled or not, shows its status with no rows, since nothing reloads the source (2026-12-14); a driver whose errorSurface is throw throws from data for its error boundary only while the binding was never ready, that is at error or crashed before its live query or supplied Collection was ever ready, and after it was ready a failure keeps the rows readable (decision 11, 2026-12-15); rows a sync adapter writes after its own fail() after readiness still apply (decision 12, 2026-12-15); reload() recovery is in the grammar, and a pooled view created over a failed source holds no rows only until its source loads again (decision 13, 2026-12-15); an input change publishes at least once, and its last published value is the settled state, recorded only from the framework's own publications (decision 14, 2026-12-15); after a rejected input Vue's reads show the last good snapshot (decision 15, 2026-12-15); a read after unmount returns the last snapshot and builds and subscribes nothing (decision 16, 2026-12-15); a sync run's writes after its own fail() apply before readiness too (decision 17, 2026-12-15); a live query at error, pooled or not, keeps the rows it held and takes no later write (decision 18, 2026-12-15).`
+const AUTHORITY = `docs/guides/error-handling.md (Status table; "Two rules make status predictable"; the health tree; the sync adapter calls, including "markReady after the run is ready, or after its fail, does nothing"); packages/db/src/query/live/ARCHITECTURE.md laws 10, 16 and 17; error-surface RULES R6; docs/guides/live-queries.md (disabled list, startSync, pooling: "Results are the same with or without pooling."); the removed sync-errors-after-readiness scenario of packages/db/tests/conformance/suite.ts. Decisions by Kyle Mathews (GitHub KyleAMathews): isEnabled is a field of every adapter (2026-12-10); every read shows the true status, not only the settled read; a disabled query's data, state and collection are undefined in every adapter; a source's delivered rows stay at error and crashed for the bindings that held them; a live query created after its source failed, pooled or not, shows its status with no rows, since nothing reloads the source (2026-12-14); a driver whose errorSurface is throw throws from data for its error boundary only while the binding was never ready, that is at error or crashed before its live query or supplied Collection was ever ready, and after it was ready a failure keeps the rows readable (decision 11, 2026-12-15); rows a sync adapter writes after its own fail() after readiness still apply (decision 12, 2026-12-15); reload() recovery is in the grammar, and a pooled view created over a failed source holds no rows only until its source loads again (decision 13, 2026-12-15); an input change publishes at least once, and its last published value is the settled state, recorded only from the framework's own publications (decision 14, 2026-12-15); after a rejected input Vue's reads show the last good snapshot (decision 15, 2026-12-15); a rejected input is reported with the value its callback threw, undefined included (decision 19, 2026-12-16); only on Solid, whose runtime (solid-js 1.9 castError) wraps a thrown value that is not an Error as new Error(typeof err === "string" ? err : "Unknown error", { cause: err }) before a computation or error boundary sees it, the report may instead be an Error whose cause is exactly that value (decision 19's Solid amendment, 2026-12-16); a read after unmount returns the last snapshot and builds and subscribes nothing (decision 16, 2026-12-15); a sync run's writes after its own fail() apply before readiness too (decision 17, 2026-12-15); a live query at error, pooled or not, keeps the rows it held and takes no later write (decision 18, 2026-12-15).`
 const laws: Record<
   StatusLaw,
   {
@@ -3406,7 +3562,7 @@ const laws: Record<
   }
 > = {
   lifecycle: {
-    statement: `At every read of a binding, status is disabled for a disabled input; for a supplied source Collection, that Collection's status; and for a live query, pooled or not, crashed once its source crashed, else ready once its eager source was ready or its on-demand request settled, else error when its source failed its first load, else loading; a cleaned-up supplied Collection reads cleaned-up, and a supplied live query not started at creation may read idle before the binding settles; after a reload() of the binding's Collection that follows its source's stopped run, every binding is ready again. At a read right after a synchronous step, before any flush, including a step that runs after an input change and before its flush, a binding whose fields read synchronously shows its Collection's status then, or disabled when it has no Collection. After a rejected input, a binding whose adapter's rule keeps the last snapshot reads the status it showed before the rejection, and the read does not throw. A source that crashes at startup throws from startup.`,
+    statement: `At every read of a binding, status is disabled for a disabled input; for a supplied source Collection, that Collection's status; and for a live query, pooled or not, crashed once its source crashed, else ready once its eager source was ready or its on-demand request settled, else error when its source failed its first load, else loading; a cleaned-up supplied Collection reads cleaned-up, and a supplied live query not started at creation may read idle before the binding settles; after a reload() of the binding's Collection that follows its source's stopped run, every binding is ready again. At a read right after a synchronous step, before any flush, including a step that runs after an input change and before its flush, a binding whose fields read synchronously shows its Collection's status then, or disabled when it has no Collection. After a rejected input, every adapter reports the rejection first with the value its query callback threw, whatever it is, undefined included, or, only for a driver whose framework's runtime wraps a thrown value that is not an Error (Solid), with that wrapper: an Error whose cause is exactly the value; and a binding whose adapter's rule keeps the last snapshot reads the status it showed before the rejection, and the read does not throw. A source that crashes at startup throws from startup.`,
     check: checkLifecycle,
   },
   flags: {
@@ -3422,7 +3578,7 @@ const laws: Record<
     check: checkHealth,
   },
 }
-const LIMITS = `One source of up to four rows on two teams and one binding that selects team a. An on-demand source starts loading and binds a non-reactive unpooled live query, and markReady is not generated while its request is pending, because law 10 does not say whether a source's readiness covers pending demand. A pool serves only an eager list query; a pooled binding's public Collection is judged only as an object, and it has no read before a flush, because reading any field of it materializes a live-query Collection. Reads before a flush are judged only for drivers whose fields read synchronously, and against the binding's Collection, not the model; a published turn is judged only for a reactive input's toggle, and a source step runs between a parameter write and its flush only right after a toggle. The value a throw-surface read throws is not judged, only that it throws. Health is judged at settled reads, not after a cleanup, and the root error only once the query is ready. Nothing follows a cleanup or a rejected input. A reload() is generated only for an eager source whose sync run stopped and has not crashed, and its new run writes the rows the source holds; the crash step is a reload into a run that throws. A write after fail() before readiness is generated for every input; a live query at error keeps the rows it held. Decision 14 holds for an input change only: the Vue, Solid, Svelte and Angular drivers repeat the last value for a step that repeats the input, which the suite's source-id-reuse scenario owes a publication, and every toggle here changes the input. After a rejected input only the status and flags of a driver whose rule keeps the last snapshot (Vue, Solid) are judged; the other adapters throw the rejection from their reads, and Vue's rows and Solid's data are not judged there. A framework update that holds two steps exists only for a driver that supplies one (Solid's batch). Suspense and DbClient preloads stay with their owners; when a replaced Collection retires belongs to the binding retention oracle.`
+const LIMITS = `One source of up to four rows on two teams and one binding that selects team a. An on-demand source starts loading and binds a non-reactive unpooled live query, and markReady is not generated while its request is pending, because law 10 does not say whether a source's readiness covers pending demand. A pool serves only an eager list query; a pooled binding's public Collection is judged only as an object, and it has no read before a flush, because reading any field of it materializes a live-query Collection. Reads before a flush are judged only for drivers whose fields read synchronously, and against the binding's Collection, not the model; a published turn is judged only for a reactive input's toggle, and a source step runs between a parameter write and its flush only right after a toggle. The value a throw-surface read throws is not judged, only that it throws. Health is judged at settled reads, not after a cleanup, and the root error only once the query is ready. Nothing follows a cleanup or a rejected input. A reload() is generated only for an eager source whose sync run stopped and has not crashed, and its new run writes the rows the source holds; the crash step is a reload into a run that throws. A write after fail() before readiness is generated for every input; a live query at error keeps the rows it held. Decision 14 holds for an input change only: the Vue, Solid, Svelte and Angular drivers repeat the last value for a step that repeats the input, which the suite's source-id-reuse scenario owes a publication, and every toggle here changes the input. After a rejected input, the value the adapter reports it with is judged for every driver (the first of a rejected change, a rejected flush and a read that throws), and the status and flags only for a driver whose rule keeps the last snapshot (Vue, Solid); the other adapters throw the rejection from their reads, and Vue's rows and Solid's data are not judged there. Only a driver that declares rejectionReport (Solid) may report an Error whose cause is exactly the thrown value instead of the value, and that Error's message is not judged; the callback throws an Error, undefined or a plain object, never a string or another primitive. A framework update that holds two steps exists only for a driver that supplies one (Solid's batch). Suspense and DbClient preloads stay with their owners; when a replaced Collection retires belongs to the binding retention oracle.`
 
 export function registerStatusOracle(
   driver: LiveQueryDriver,

@@ -311,15 +311,23 @@ export function useLiveQuery(
     return current
   })
   const [published, publish] = createSignal(undefined, { equals: false })
-  let released: LiveQuerySnapshot<any, any> | undefined
-  let last: LiveQuerySnapshot<any, any> | undefined
+  // The last snapshot a read showed, and the Collection it belongs to: an
+  // unmounted binding shows both in every field.
+  type Shown = {
+    snapshot: LiveQuerySnapshot<any, any>
+    collection: ReturnType<typeof collection>
+  }
+  let released: Shown | undefined
+  let shown: Shown | undefined
   const snapshot = () => {
-    if (released) return released
+    if (released) return released.snapshot
     published()
     try {
-      return (last = observer().getSnapshot())
+      const current = observer().getSnapshot()
+      shown = { snapshot: current, collection: collection() }
+      return current
     } catch (error) {
-      if (last) return last
+      if (shown) return shown.snapshot
       throw error
     }
   }
@@ -327,10 +335,14 @@ export function useLiveQuery(
     state.clear()
     for (const [key, value] of entries) state.set(key, value)
   }
-  // Helper to sync data array from collection in correct order
-  const syncDataFromCollection = (
-    currentCollection: Collection<any, any, any>,
-  ) => {
+  // The current Collection's rows, in order, as one store per row: a row
+  // keeps its store while its key stays, and a new Collection starts new
+  // ones.
+  const rowsOf = (currentCollection: Collection<any, any, any>) => {
+    if (rowsCollection !== currentCollection) {
+      rowsByKey.clear()
+      rowsCollection = currentCollection
+    }
     const nextRows: Array<any> = []
     const retainedKeys = new Set<string | number>()
 
@@ -351,18 +363,23 @@ export function useLiveQuery(
     for (const key of rowsByKey.keys()) {
       if (!retainedKeys.has(key)) rowsByKey.delete(key)
     }
-
+    return nextRows
+  }
+  // Helper to sync data array from collection in correct order
+  const syncDataFromCollection = (
+    currentCollection: Collection<any, any, any>,
+  ) => {
+    const nextRows = rowsOf(currentCollection)
     setData((previous) => reconcile(nextRows, { key: null })(previous))
   }
-  // Seed the views from the first Collection, so a read before the effect
-  // below subscribes, such as the component body's, shows the rows its
-  // status describes.
-  const initialCollection = untrack(collection)
-  if (initialCollection) {
-    rowsCollection = initialCollection
-    syncState(initialCollection.entries())
-    syncDataFromCollection(initialCollection)
-  }
+  // The Collection the effect below subscribed to. Until it subscribes to
+  // the current one, as at setup, where the component body reads, or inside
+  // a batch, before Solid runs that effect, a read brings the views to the
+  // Collection's rows first (`data`) or reads them from its snapshot
+  // (`state`), so they match the status read with them.
+  let subscribedCollection: Collection<any, any, any> | undefined
+  const unsubscribed = (currentCollection: Collection<any, any, any>) =>
+    !released && subscribedCollection !== currentCollection
 
   // Generation guard for the resource's async continuations: Solid discards a
   // superseded fetch's *return value*, but the writes below are side effects
@@ -376,7 +393,6 @@ export function useLiveQuery(
         ready: boolean
       }
     | undefined
-  let subscribedCollection: Collection<any, any, any> | undefined
   // The Collections this binding saw ready, from a publication or a read.
   const readyCollections = new WeakSet<Collection<any, any, any>>()
   const releaseLocalWait = () => {
@@ -384,7 +400,8 @@ export function useLiveQuery(
     localWait = undefined
   }
   onCleanup(() => {
-    released = snapshot()
+    if (!shown) snapshot()
+    released = shown
     resourceGeneration++
     releaseLocalWait()
   })
@@ -447,16 +464,13 @@ export function useLiveQuery(
   createEffect(() => {
     const currentCollection = collection()
     const currentObserver = observer()
-    if (rowsCollection !== currentCollection) {
-      rowsByKey.clear()
-      rowsCollection = currentCollection
-    }
     // Clear any keys carried over from a previous collection before the new
     // observer re-seeds via `includeInitialState` (which only inserts current
     // rows, never deletes stale ones). Without this, switching collections
     // leaves the dropped keys in `state` until the async resource reconciles.
     state.clear()
     if (!currentCollection) {
+      rowsCollection = null
       setData([])
       return
     }
@@ -535,23 +549,25 @@ export function useLiveQuery(
       throw toBoundaryError(untrack(snapshot).health?.error?.cause)
     }
     getDataResource()
-    // Inside a batch, the effect above has not moved the views to this
-    // Collection yet; its snapshot holds the rows its status describes.
-    if (rowsCollection !== currentCollection) return snapshot().data
+    if (unsubscribed(currentCollection))
+      untrack(() => syncDataFromCollection(currentCollection))
     return isSingleResultCollection(currentCollection) ? readData[0] : readData
   }
 
   Object.defineProperties(getData, {
     collection: {
       get() {
-        return getPublicCollection(collection()) ?? undefined
+        return (
+          getPublicCollection(released ? released.collection : collection()) ??
+          undefined
+        )
       },
     },
     state: {
       get() {
         const currentCollection = collection()
         if (!currentCollection) return undefined
-        return rowsCollection === currentCollection ? state : snapshot().state
+        return unsubscribed(currentCollection) ? snapshot().state : state
       },
     },
   })

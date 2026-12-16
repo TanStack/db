@@ -1,6 +1,6 @@
-// eslint-disable-next-line import/no-duplicates -- See https://github.com/un-ts/eslint-plugin-import-x/issues/308
+ 
 import { untrack } from 'svelte'
-// eslint-disable-next-line import/no-duplicates -- See https://github.com/un-ts/eslint-plugin-import-x/issues/308
+ 
 import { SvelteMap } from 'svelte/reactivity'
 import {
   UnhashableQueryIRError,
@@ -544,9 +544,17 @@ export function useLiveQuery(
       }
     | undefined
   >(serverSnapshot && { observer: initialObserver, snapshot: serverSnapshot })
+  // The last snapshot a read or a publication showed, and the Collection it
+  // belongs to: an unmounted binding keeps showing both in every field.
+  type Shown = {
+    snapshot: LiveQuerySnapshot<any, any>
+    collection: Collection<any, any, any> | null | undefined
+  }
+  let shown: Shown | undefined
 
   const publish = (
     current: LiveQueryObserver<any, any>,
+    collection: Shown[`collection`],
     changes?: Array<ChangeMessage<any>>,
   ) => {
     const snapshot = current.getSnapshot()
@@ -571,17 +579,19 @@ export function useLiveQuery(
       }
     })
     published = { observer: current, snapshot }
+    shown = { snapshot, collection }
   }
 
   // Subscribe when the Collection or client page identity changes.
   $effect(() => {
     const current = observer
+    const next = untrack(() => resolved)
     current.subscribe((changes: Array<ChangeMessage<any>> | undefined) => {
-      publish(current, changes)
+      publish(current, next.collection, changes)
     })
     try {
-      untrack(() => resolved).onPreload()
-      publish(current)
+      next.onPreload()
+      publish(current, next.collection)
     } catch (error) {
       current.dispose()
       throw error
@@ -597,31 +607,36 @@ export function useLiveQuery(
   // rejected throws on each read instead of serving the previous query's
   // state.
   const unpublished = () => {
-    resolved
+    const { collection } = resolved
     const current = observer
-    return published?.observer === current ? undefined : current.getSnapshot()
+    if (published?.observer === current) return undefined
+    const snapshot = current.getSnapshot()
+    shown = { snapshot, collection }
+    return snapshot
   }
-  // An unmounted binding keeps the result it showed last, so a source write
-  // after it unmounts does not reach a read, even one it never subscribed.
-  let released: LiveQuerySnapshot<any, any> | undefined
+  // An unmounted binding keeps the result it showed last, with its
+  // Collection, so a source write or an input change after it unmounts does
+  // not reach a read, even one it never subscribed.
+  let released: Shown | undefined
   $effect.pre(() => () => {
-    try {
-      released = unpublished()
-    } catch {
-      // A rejected input has no result to keep: each read throws it.
-    }
+    released = shown
   })
+  const view = () => released?.snapshot ?? unpublished()
   // A disabled query has no keyed rows: its `state`, like its `data`, is
   // `undefined`.
   const isEnabled = $derived(published?.snapshot.isEnabled)
   const result = {
     get state() {
-      const snapshot = released ?? unpublished()
+      const snapshot = view()
       if (snapshot) return snapshot.state
       return isEnabled ? state : undefined
     },
     get collection() {
-      return getPublicCollection(resolved.collection) ?? undefined
+      return (
+        getPublicCollection(
+          released ? released.collection : resolved.collection,
+        ) ?? undefined
+      )
     },
   }
   for (const field of [
@@ -642,7 +657,7 @@ export function useLiveQuery(
       enumerable: true,
       configurable: true,
       get() {
-        const snapshot = released ?? unpublished()
+        const snapshot = view()
         return snapshot ? snapshot[field] : value
       },
     })

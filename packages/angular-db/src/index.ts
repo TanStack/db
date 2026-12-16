@@ -198,18 +198,25 @@ export function injectLiveQuery(opts: any) {
 
     throw new Error(`Invalid options provided to injectLiveQuery`)
   }
-  // Once the injector is destroyed, the binding keeps the input it resolved
-  // last: a retained signal read after a later input change shows the last
-  // snapshot and builds no Collection, and a first read after it subscribes
+  // Once the injector is destroyed, every field shows the last snapshot a
+  // read showed, with the input and Collection it belongs to; a later input
+  // change builds no Collection, and a first read after it subscribes
   // nothing.
-  let destroyed = false
+  // Set at destruction. Only the public `collection` reads the signal, which
+  // schedules no effect's work; the rest reads the flag, since an input that
+  // changed has already invalidated what it would recompute.
+  let destroyedFlag = false
+  const destroyed = signal(false)
   type Resolved = {
     collection: ReturnType<typeof resolveLiveQueryValue>
     move: (() => void) | undefined
   }
   let last: Resolved | undefined
+  let shown:
+    | { resolved: Resolved; snapshot: LiveQuerySnapshot<any, string | number> }
+    | undefined
   const resolved = computed<Resolved>(() => {
-    if (destroyed && last) return last
+    if (destroyedFlag && last) return last
     pendingWindow = undefined
     const collection = resolveInput()
     return (last = { collection, move: pendingWindow })
@@ -233,16 +240,20 @@ export function injectLiveQuery(opts: any) {
     ))
     // A destroyed binding's observer stays detached: it reads its Collection
     // without subscribing.
-    if (!destroyed) untracked(() => current.subscribe(publish))
+    if (!destroyedFlag) untracked(() => current.subscribe(publish))
     return current
   })
   inject(DestroyRef).onDestroy(() => {
-    destroyed = true
+    destroyedFlag = true
+    destroyed.set(true)
     attached?.dispose()
   })
   const snapshot = computed(() => {
     publications()
-    return observer().getSnapshot()
+    if (destroyedFlag && shown) return shown.snapshot
+    const current = observer().getSnapshot()
+    shown = { resolved: untracked(resolved), snapshot: current }
+    return current
   })
   const field = (key: keyof LiveQuerySnapshot<any, string | number>) =>
     computed(() => snapshot()[key])
@@ -261,7 +272,10 @@ export function injectLiveQuery(opts: any) {
     // Loosely typed so the impl return stays compatible with every overload
     // (the shared `isCollection` guard narrows the computed to `Collection | null`).
     collection: computed(
-      () => getPublicCollection(collection()) ?? undefined,
+      () =>
+        getPublicCollection(
+          destroyed() && shown ? shown.resolved.collection : collection(),
+        ) ?? undefined,
     ) as Signal<any>,
     status: field(`status`),
     isEnabled: field(`isEnabled`),

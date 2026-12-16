@@ -670,8 +670,8 @@ class PooledLiveQuery {
     // The view shows its source's status error. A terminated partition also
     // ended this view, for example when its source was cleaned up under it.
     const error =
-      this.heldError ??
       this.source._lifecycle.statusProblem ??
+      this.heldError ??
       (this.partition.terminated === `crashed`
         ? (this.endedProblem ??= problemOf([
             describeProblem(
@@ -825,12 +825,13 @@ class PooledLiveQuery {
   }
 
   /**
-   * Reloads this view's live-query Collection, which reloads its source.
-   * Once the source has loaded again, a held view shows its group's rows:
+   * The public Collection's `reload()`: reloads this view's live-query
+   * Collection, which reloads its source. The view itself, which observers
+   * read, has no reload of its own. Once the source has loaded again, a held view shows its group's rows:
    * each status listener gets the change, and each subscriber the changes
    * from the held rows.
    */
-  async reload(): Promise<void> {
+  async reloadPublicCollection(): Promise<void> {
     await this.materialize().reload()
     const held = this.hold
     if (!held || isFailedStatus(this.source.status)) return
@@ -921,7 +922,7 @@ class PooledLiveQuery {
 const forwardToCollection: ProxyHandler<PooledLiveQuery> = {
   get(view, property) {
     // A reload must also end the view's hold over a failed source.
-    if (property === `reload`) return () => view.reload()
+    if (property === `reload`) return () => view.reloadPublicCollection()
     const collection = view.materialize()
     const value = Reflect.get(collection, property, collection)
     return typeof value === `function` ? value.bind(collection) : value

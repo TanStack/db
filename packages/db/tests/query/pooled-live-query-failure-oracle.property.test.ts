@@ -691,7 +691,7 @@ oracleProperty({
   id: `pooled-live-query.failure`,
   owns: [
     `src/query/pooled-live-query.ts#createPooledLiveQuery`,
-    `src/query/pooled-live-query.ts#PooledLiveQuery.reload`,
+    `src/query/pooled-live-query.ts#PooledLiveQuery.reloadPublicCollection`,
     `src/query/pooled-live-query.ts#PooledLiveQuery.subscribeChanges`,
   ],
   law: {
