@@ -9,7 +9,7 @@ title: QueryResult
 type QueryResult<T> = GetResult<ExtractContext<T>>;
 ```
 
-Defined in: [packages/db/src/query/builder/index.ts:1846](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/index.ts#L1846)
+Defined in: [packages/db/src/query/builder/index.ts:1226](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/index.ts#L1226)
 
 ## Type Parameters
 

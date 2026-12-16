@@ -9,7 +9,7 @@ title: compareTemporalValues
 function compareTemporalValues(a, b): number;
 ```
 
-Defined in: [packages/db/src/utils/comparison.ts:312](https://github.com/TanStack/db/blob/main/packages/db/src/utils/comparison.ts#L312)
+Defined in: [packages/db/src/utils/comparison.ts:285](https://github.com/TanStack/db/blob/main/packages/db/src/utils/comparison.ts#L285)
 
 Compare two Temporal values of the same type, returning -1, 0, or 1.
 

@@ -9,7 +9,7 @@ title: FunctionalHavingRow
 type FunctionalHavingRow<TContext> = TContext["schema"] & TContext["hasResult"] extends true ? object : object;
 ```
 
-Defined in: [packages/db/src/query/builder/types.ts:702](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L702)
+Defined in: [packages/db/src/query/builder/types.ts:703](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L703)
 
 FunctionalHavingRow - Type for the row parameter in functional having callbacks
 

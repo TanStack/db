@@ -41,7 +41,7 @@ The type of the key returned by `getKey`
 optional autoIndex?: "eager" | "off";
 ```
 
-Defined in: [packages/db/src/types.ts:937](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L937)
+Defined in: [packages/db/src/types.ts:963](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L963)
 
 Auto-indexing mode for the collection.
 When enabled, indexes will be automatically created for simple where expressions.
@@ -70,7 +70,7 @@ When enabled, indexes will be automatically created for simple where expressions
 optional compare?: (x, y) => number;
 ```
 
-Defined in: [packages/db/src/types.ts:962](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L962)
+Defined in: [packages/db/src/types.ts:988](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L988)
 
 Optional function to compare two items.
 This is used to order the items in the collection.
@@ -116,7 +116,7 @@ Omit.compare
 optional defaultIndexType?: IndexConstructor<TKey>;
 ```
 
-Defined in: [packages/db/src/types.ts:951](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L951)
+Defined in: [packages/db/src/types.ts:977](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L977)
 
 Default index type to use when creating indexes without an explicit type.
 Required for auto-indexing. Import from '@tanstack/db'.
@@ -146,7 +146,7 @@ Omit.defaultIndexType
 optional defaultStringCollation?: StringCollationConfig;
 ```
 
-Defined in: [packages/db/src/types.ts:1137](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1137)
+Defined in: [packages/db/src/types.ts:1163](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1163)
 
 Specifies how to compare data in the collection.
 This should be configured to match data ordering on the backend.
@@ -167,7 +167,7 @@ Omit.defaultStringCollation
 getKey: (item) => TKey;
 ```
 
-Defined in: [packages/db/src/types.ts:898](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L898)
+Defined in: [packages/db/src/types.ts:924](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L924)
 
 Function to extract the ID from an object
 This is required for update/delete operations which now only accept IDs
@@ -207,7 +207,7 @@ Omit.getKey
 optional id?: string;
 ```
 
-Defined in: [packages/db/src/types.ts:887](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L887)
+Defined in: [packages/db/src/types.ts:913](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L913)
 
 #### Inherited from
 
@@ -235,7 +235,7 @@ cleanup. `reload()` keeps the rows, including the user's writes.
 optional onDelete?: DeleteMutationFn<T, TKey, LocalOnlyCollectionUtils>;
 ```
 
-Defined in: [packages/db/src/types.ts:1129](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1129)
+Defined in: [packages/db/src/types.ts:1155](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1155)
 
 Optional asynchronous handler function called before a delete operation
 
@@ -309,7 +309,7 @@ Omit.onDelete
 optional onInsert?: InsertMutationFn<T, TKey, LocalOnlyCollectionUtils>;
 ```
 
-Defined in: [packages/db/src/types.ts:1021](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1021)
+Defined in: [packages/db/src/types.ts:1047](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1047)
 
 Optional asynchronous handler function called before an insert operation
 
@@ -380,7 +380,7 @@ Omit.onInsert
 optional onUpdate?: UpdateMutationFn<T, TKey, LocalOnlyCollectionUtils>;
 ```
 
-Defined in: [packages/db/src/types.ts:1076](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1076)
+Defined in: [packages/db/src/types.ts:1102](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1102)
 
 Optional asynchronous handler function called before an update operation
 
@@ -455,7 +455,7 @@ Omit.onUpdate
 optional schema?: TSchema;
 ```
 
-Defined in: [packages/db/src/types.ts:888](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L888)
+Defined in: [packages/db/src/types.ts:914](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L914)
 
 #### Inherited from
 
@@ -471,7 +471,7 @@ Omit.schema
 optional syncMode?: SyncMode;
 ```
 
-Defined in: [packages/db/src/types.ts:971](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L971)
+Defined in: [packages/db/src/types.ts:997](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L997)
 
 The mode of sync to use for the collection.
 
@@ -497,7 +497,7 @@ The exact implementation of the sync mode is up to the sync implementation.
 optional utils?: LocalOnlyCollectionUtils;
 ```
 
-Defined in: [packages/db/src/types.ts:1139](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1139)
+Defined in: [packages/db/src/types.ts:1165](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1165)
 
 #### Inherited from
 

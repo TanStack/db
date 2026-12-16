@@ -9,7 +9,7 @@ title: caseWhen
 function caseWhen<T>(...args): CaseWhenOutput<T>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:494](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L494)
+Defined in: [packages/db/src/query/builder/functions.ts:498](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L498)
 
 Returns the value for the first matching condition, similar to SQL
 `CASE WHEN`.

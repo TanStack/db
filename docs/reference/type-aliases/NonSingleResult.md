@@ -9,7 +9,7 @@ title: NonSingleResult
 type NonSingleResult = object;
 ```
 
-Defined in: [packages/db/src/types.ts:1155](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1155)
+Defined in: [packages/db/src/types.ts:1181](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1181)
 
 ## Properties
 
@@ -19,4 +19,4 @@ Defined in: [packages/db/src/types.ts:1155](https://github.com/TanStack/db/blob/
 optional singleResult?: never;
 ```
 
-Defined in: [packages/db/src/types.ts:1156](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1156)
+Defined in: [packages/db/src/types.ts:1182](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1182)

@@ -226,7 +226,7 @@ Defined in: [packages/db/src/query/ir.ts:19](https://github.com/TanStack/db/blob
 ### limit?
 
 ```ts
-optional limit?: number;
+optional limit?: Limit;
 ```
 
 Defined in: [packages/db/src/query/ir.ts:26](https://github.com/TanStack/db/blob/main/packages/db/src/query/ir.ts#L26)
@@ -236,7 +236,7 @@ Defined in: [packages/db/src/query/ir.ts:26](https://github.com/TanStack/db/blob
 ### offset?
 
 ```ts
-optional offset?: number;
+optional offset?: Offset;
 ```
 
 Defined in: [packages/db/src/query/ir.ts:27](https://github.com/TanStack/db/blob/main/packages/db/src/query/ir.ts#L27)

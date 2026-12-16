@@ -9,7 +9,7 @@ title: LoadSubsetFn
 type LoadSubsetFn = (options) => true | Promise<void>;
 ```
 
-Defined in: [packages/db/src/types.ts:400](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L400)
+Defined in: [packages/db/src/types.ts:423](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L423)
 
 Loads one subset. A Collection subscription installs its logical owner
 before calling this function. A synchronous throw fails the load but keeps
@@ -19,10 +19,19 @@ implementation must await or return every receipt from the sync
 `commit()` calls that establish the loaded subset. A result describes only
 the exact `options` passed to this call.
 
+Success means the requested subset is complete. For a finite ordered load,
+supply the requested limit or every remaining matching row when that scope
+is exhausted. A provider's smaller physical page does not fulfill a larger
+request: acquire the remaining pages before returning success. Unlimited
+loads must acquire the complete matching scope. Reject a failed load rather
+than fulfill with a partial result.
+
 When a sync adapter refetches loaded subsets without a new `loadSubset`
 call, it either keeps each served ordered prefix whole (see
-`LoadSubsetOptions`), or calls `invalidateLoadedSubsets()` once the
-refetched rows apply. Refetching each ordered page alone keeps neither
+`LoadSubsetOptions`), or calls `invalidateLoadedSubsets()` after the
+establishing sync transaction is accepted. Its rows may still await
+application; the report establishes no visible rows and does not settle
+the load. Refetching each ordered page alone keeps neither
 promise: a row that now sorts between two served pages is in neither
 result, and the loader receives no change that would request it.
 

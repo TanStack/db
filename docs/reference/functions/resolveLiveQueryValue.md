@@ -11,7 +11,7 @@ function resolveLiveQueryValue(value, __namedParameters?):
   | null;
 ```
 
-Defined in: [packages/db/src/live-query-options.ts:417](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L417)
+Defined in: [packages/db/src/live-query-options.ts:419](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L419)
 
 Resolve an adapter's query value to what its observer watches: `null` for a
 disabled query, an existing Collection with sync started, or a live query.

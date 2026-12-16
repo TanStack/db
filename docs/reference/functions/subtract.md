@@ -9,7 +9,7 @@ title: subtract
 function subtract<T1, T2>(left, right): WithAggregate<BinaryNumericReturnType, [T1, T2]>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:538](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L538)
+Defined in: [packages/db/src/query/builder/functions.ts:542](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L542)
 
 ## Type Parameters
 

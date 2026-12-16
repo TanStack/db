@@ -9,7 +9,7 @@ title: IndexConstructor
 type IndexConstructor<TKey> = (id, expression, name?, options?) => BaseIndex<TKey>;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:408](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L408)
+Defined in: [packages/db/src/indexes/base-index.ts:455](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L455)
 
 Type for index constructor
 

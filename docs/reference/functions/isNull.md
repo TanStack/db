@@ -9,7 +9,7 @@ title: isNull
 function isNull<T>(value): WithAggregate<BasicExpression<boolean>, T>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:318](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L318)
+Defined in: [packages/db/src/query/builder/functions.ts:322](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L322)
 
 ## Type Parameters
 

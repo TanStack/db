@@ -9,10 +9,8 @@ title: syncWriteNamesWholeRow
 const syncWriteNamesWholeRow: unique symbol;
 ```
 
-Defined in: [packages/db/src/collection/sync.ts:51](https://github.com/TanStack/db/blob/main/packages/db/src/collection/sync.ts#L51)
+Defined in: [packages/db/src/collection/sync.ts:48](https://github.com/TanStack/db/blob/main/packages/db/src/collection/sync.ts#L48)
 
 **`Internal`**
 
-Internal marker on a sync write: an update that names the whole row, as an
-insert does. The persisted wrapper hands an insert it already judged this
-way. It is not part of the public sync API.
+Internal marker for a whole-row update the wrapping sync has already judged.

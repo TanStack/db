@@ -9,7 +9,7 @@ title: Ref
 type Ref<T, Nullable, IncludeVirtualProps> = T extends unknown ? RefBranch<T, Nullable, IncludeVirtualProps> : never;
 ```
 
-Defined in: [packages/db/src/query/builder/types.ts:937](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L937)
+Defined in: [packages/db/src/query/builder/types.ts:938](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L938)
 
 Ref - The user-facing ref interface for the query builder
 

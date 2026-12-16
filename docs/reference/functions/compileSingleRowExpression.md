@@ -9,7 +9,7 @@ title: compileSingleRowExpression
 function compileSingleRowExpression(expr): CompiledSingleRowExpression;
 ```
 
-Defined in: [packages/db/src/query/compiler/evaluators.ts:114](https://github.com/TanStack/db/blob/main/packages/db/src/query/compiler/evaluators.ts#L114)
+Defined in: [packages/db/src/query/compiler/evaluators.ts:87](https://github.com/TanStack/db/blob/main/packages/db/src/query/compiler/evaluators.ts#L87)
 
 Compiles a single-row expression into an optimized evaluator function.
 

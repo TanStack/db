@@ -9,7 +9,7 @@ title: createEffect
 function createEffect<TRow, TKey>(config): Effect;
 ```
 
-Defined in: [packages/db/src/query/effect.ts:227](https://github.com/TanStack/db/blob/main/packages/db/src/query/effect.ts#L227)
+Defined in: [packages/db/src/query/effect.ts:231](https://github.com/TanStack/db/blob/main/packages/db/src/query/effect.ts#L231)
 
 ## Type Parameters
 

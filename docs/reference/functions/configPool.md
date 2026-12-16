@@ -16,12 +16,14 @@ function configPool(config):
   | undefined;
 ```
 
-Defined in: [packages/db/src/live-query-options.ts:36](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L36)
+Defined in: [packages/db/src/live-query-options.ts:41](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L41)
 
 A hook config's pool: `pooledLiveQueries` or nothing. Any other value, such
-as the removed boolean form, contradicts the hook contract, so every reader
-rejects it the same way, whatever the config's other options. An adapter
-that reads the pool from its own options, as Angular does, checks it here.
+as the removed boolean form or an object that copies its methods,
+contradicts the hook contract, so every reader rejects it the same way,
+whatever the config's other options. The check asks a registry that only
+`pooledLiveQueries` joins, so it does not bundle pooling. An adapter that reads the pool from
+its own options, as Angular does, checks it here.
 
 ## Parameters
 

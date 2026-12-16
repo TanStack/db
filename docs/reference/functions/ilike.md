@@ -9,7 +9,7 @@ title: ilike
 function ilike<L, R>(left, right): WithAggregate<BasicExpression<boolean>, [L, R]>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:348](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L348)
+Defined in: [packages/db/src/query/builder/functions.ts:352](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L352)
 
 ## Type Parameters
 

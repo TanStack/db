@@ -11,7 +11,7 @@ title: max
 function max<T>(arg): Aggregate<T>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:605](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L605)
+Defined in: [packages/db/src/query/builder/functions.ts:609](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L609)
 
 ### Type Parameters
 
@@ -35,7 +35,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:605](https://github.com/
 function max<T>(arg): Aggregate<T>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:606](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L606)
+Defined in: [packages/db/src/query/builder/functions.ts:610](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L610)
 
 ### Type Parameters
 
@@ -59,7 +59,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:606](https://github.com/
 function max<T>(arg): Aggregate<ExtractType<T>>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:607](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L607)
+Defined in: [packages/db/src/query/builder/functions.ts:611](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L611)
 
 ### Type Parameters
 

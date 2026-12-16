@@ -9,7 +9,7 @@ title: ChangesPayload
 type ChangesPayload<T, TKey> = ChangeMessage<WithVirtualProps<T, TKey>, TKey>[];
 ```
 
-Defined in: [packages/db/src/types.ts:1174](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1174)
+Defined in: [packages/db/src/types.ts:1200](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1200)
 
 ## Type Parameters
 

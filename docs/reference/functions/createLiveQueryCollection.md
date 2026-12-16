@@ -12,7 +12,7 @@ function createLiveQueryCollection<TQueryFn, TQuery>(query): CollectionForContex
 }> & object;
 ```
 
-Defined in: [packages/db/src/query/live-query-collection.ts:128](https://github.com/TanStack/db/blob/main/packages/db/src/query/live-query-collection.ts#L128)
+Defined in: [packages/db/src/query/live-query-collection.ts:124](https://github.com/TanStack/db/blob/main/packages/db/src/query/live-query-collection.ts#L124)
 
 Creates a live query collection directly
 
@@ -75,7 +75,7 @@ function createLiveQueryCollection<TQuery, TContext, TUtils>(config): Collection
 }> & object;
 ```
 
-Defined in: [packages/db/src/query/live-query-collection.ts:141](https://github.com/TanStack/db/blob/main/packages/db/src/query/live-query-collection.ts#L141)
+Defined in: [packages/db/src/query/live-query-collection.ts:137](https://github.com/TanStack/db/blob/main/packages/db/src/query/live-query-collection.ts#L137)
 
 Creates a live query collection directly
 

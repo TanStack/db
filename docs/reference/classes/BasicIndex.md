@@ -39,7 +39,7 @@ new BasicIndex<TKey>(
 ): BasicIndex<TKey>;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:158](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L158)
+Defined in: [packages/db/src/indexes/base-index.ts:205](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L205)
 
 #### Parameters
 
@@ -75,7 +75,7 @@ Defined in: [packages/db/src/indexes/base-index.ts:158](https://github.com/TanSt
 protected readonly compareFn: (a, b) => number;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:149](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L149)
+Defined in: [packages/db/src/indexes/base-index.ts:196](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L196)
 
 Orders indexed values. Every result is checked, because a custom
 comparator or custom collation may be supplied by the user.
@@ -106,7 +106,7 @@ comparator or custom collation may be supplied by the user.
 protected readonly compareOptions: CompareOptions;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:144](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L144)
+Defined in: [packages/db/src/indexes/base-index.ts:191](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L191)
 
 #### Inherited from
 
@@ -120,7 +120,7 @@ Defined in: [packages/db/src/indexes/base-index.ts:144](https://github.com/TanSt
 readonly expression: BasicExpression;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:142](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L142)
+Defined in: [packages/db/src/indexes/base-index.ts:189](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L189)
 
 #### Inherited from
 
@@ -134,7 +134,7 @@ Defined in: [packages/db/src/indexes/base-index.ts:142](https://github.com/TanSt
 protected readonly hasCustomComparator: boolean;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:155](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L155)
+Defined in: [packages/db/src/indexes/base-index.ts:202](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L202)
 
 A user-supplied comparator's ordering may not match the WHERE evaluator's
 relational operators.
@@ -151,7 +151,7 @@ relational operators.
 readonly id: number;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:140](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L140)
+Defined in: [packages/db/src/indexes/base-index.ts:187](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L187)
 
 #### Inherited from
 
@@ -165,7 +165,7 @@ Defined in: [packages/db/src/indexes/base-index.ts:140](https://github.com/TanSt
 readonly optional name?: string;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:141](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L141)
+Defined in: [packages/db/src/indexes/base-index.ts:188](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L188)
 
 #### Inherited from
 
@@ -179,13 +179,33 @@ Defined in: [packages/db/src/indexes/base-index.ts:141](https://github.com/TanSt
 readonly supportedOperations: Set<"eq" | "gt" | "gte" | "lt" | "lte" | "in" | "like" | "ilike">;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:143](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L143)
+Defined in: [packages/db/src/indexes/base-index.ts:190](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L190)
 
 #### Inherited from
 
 [`BaseIndex`](BaseIndex.md).[`supportedOperations`](BaseIndex.md#supportedoperations)
 
 ## Accessors
+
+### \[INDEX\_RUNTIME\]
+
+#### Get Signature
+
+```ts
+get [INDEX_RUNTIME](): IndexRuntime;
+```
+
+Defined in: [packages/db/src/indexes/base-index.ts:183](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L183)
+
+##### Returns
+
+`IndexRuntime`
+
+#### Inherited from
+
+[`BaseIndex`](BaseIndex.md).[`[INDEX_RUNTIME]`](BaseIndex.md#index_runtime)
+
+***
 
 ### keyCount
 
@@ -217,7 +237,7 @@ Gets the number of indexed keys
 get supportsOrderOptimization(): boolean;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:259](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L259)
+Defined in: [packages/db/src/indexes/base-index.ts:306](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L306)
 
 Whether a query can use this index for its declared ordered prefix.
 
@@ -241,7 +261,7 @@ Whether a query can use this index for its declared ordered prefix.
 get supportsRangeOptimization(): boolean;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:255](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L255)
+Defined in: [packages/db/src/indexes/base-index.ts:302](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L302)
 
 Whether range lookups (gt/gte/lt/lte) on this index can be trusted to
 return every matching key. Range traversal relies on the index ordering, so
@@ -256,6 +276,26 @@ a full scan when this is `false`.
 #### Inherited from
 
 [`BaseIndex`](BaseIndex.md).[`supportsRangeOptimization`](BaseIndex.md#supportsrangeoptimization)
+
+***
+
+### \[INDEX\_RUNTIME\]
+
+#### Get Signature
+
+```ts
+get static [INDEX_RUNTIME](): IndexRuntime;
+```
+
+Defined in: [packages/db/src/indexes/base-index.ts:179](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L179)
+
+##### Returns
+
+`IndexRuntime`
+
+#### Inherited from
+
+[`BaseIndex`](BaseIndex.md).[`[INDEX_RUNTIME]`](BaseIndex.md#index_runtime-1)
 
 ## Methods
 
@@ -295,7 +335,7 @@ Adds a value to the index
 protected addRangeValue(value): void;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:277](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L277)
+Defined in: [packages/db/src/indexes/base-index.ts:324](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L324)
 
 #### Parameters
 
@@ -345,7 +385,7 @@ Builds the index from a collection of entries
 canOptimizeRangeFor(value): boolean;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:299](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L299)
+Defined in: [packages/db/src/indexes/base-index.ts:346](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L346)
 
 Whether the live values in this index share the predicate operand's
 relational domain. Mixed domains can sort differently in the index and
@@ -393,7 +433,7 @@ Clears all data from the index
 protected clearRangeValues(): void;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:295](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L295)
+Defined in: [packages/db/src/indexes/base-index.ts:342](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L342)
 
 #### Returns
 
@@ -437,7 +477,7 @@ Performs an equality lookup - O(1)
 protected evaluateAddedValue(key, item): any;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:374](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L374)
+Defined in: [packages/db/src/indexes/base-index.ts:421](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L421)
 
 The indexed value of a row being added. A throwing expression fails the write.
 
@@ -467,7 +507,7 @@ The indexed value of a row being added. A throwing expression fails the write.
 protected evaluateIndexExpression(item): any;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:367](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L367)
+Defined in: [packages/db/src/indexes/base-index.ts:414](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L414)
 
 #### Parameters
 
@@ -491,7 +531,7 @@ Defined in: [packages/db/src/indexes/base-index.ts:367](https://github.com/TanSt
 protected exactBucketKeys(value): Iterable<TKey, any, any> | undefined;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:205](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L205)
+Defined in: [packages/db/src/indexes/base-index.ts:252](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L252)
 
 #### Parameters
 
@@ -515,7 +555,7 @@ Defined in: [packages/db/src/indexes/base-index.ts:205](https://github.com/TanSt
 inArrayLookup(values): Set<TKey>;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:228](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L228)
+Defined in: [packages/db/src/indexes/base-index.ts:275](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L275)
 
 Combine exact buckets without copying each bucket first.
 
@@ -541,7 +581,7 @@ Combine exact buckets without copying each bucket first.
 protected initialize(_options?): void;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:365](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L365)
+Defined in: [packages/db/src/indexes/base-index.ts:412](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L412)
 
 #### Parameters
 
@@ -593,7 +633,7 @@ Defined in: [packages/db/src/indexes/basic-index.ts:221](https://github.com/TanS
 protected lookupSupportedOperation(operation, value): Set<TKey> | undefined;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:211](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L211)
+Defined in: [packages/db/src/indexes/base-index.ts:258](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L258)
 
 #### Parameters
 
@@ -621,7 +661,7 @@ Defined in: [packages/db/src/indexes/base-index.ts:211](https://github.com/TanSt
 matchesCompareOptions(compareOptions): boolean;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:321](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L321)
+Defined in: [packages/db/src/indexes/base-index.ts:368](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L368)
 
 Checks if the compare options match the index's compare options.
 The direction is ignored because the index can be reversed if the direction is different.
@@ -648,7 +688,7 @@ The direction is ignored because the index can be reversed if the direction is d
 matchesDirection(direction): boolean;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:361](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L361)
+Defined in: [packages/db/src/indexes/base-index.ts:408](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L408)
 
 Checks if the index matches the provided direction.
 
@@ -674,7 +714,7 @@ Checks if the index matches the provided direction.
 matchesField(fieldPath): boolean;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:309](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L309)
+Defined in: [packages/db/src/indexes/base-index.ts:356](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L356)
 
 #### Parameters
 
@@ -724,7 +764,7 @@ Performs a range query using binary search - O(log n + m)
 rangeQueryReversed(options?): Set<TKey>;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:237](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L237)
+Defined in: [packages/db/src/indexes/base-index.ts:284](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L284)
 
 #### Parameters
 
@@ -778,7 +818,7 @@ Removes a value from the index
 protected removeRangeValue(value): void;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:286](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L286)
+Defined in: [packages/db/src/indexes/base-index.ts:333](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L333)
 
 #### Parameters
 
@@ -802,7 +842,7 @@ Defined in: [packages/db/src/indexes/base-index.ts:286](https://github.com/TanSt
 supports(operation): boolean;
 ```
 
-Defined in: [packages/db/src/indexes/base-index.ts:251](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L251)
+Defined in: [packages/db/src/indexes/base-index.ts:298](https://github.com/TanStack/db/blob/main/packages/db/src/indexes/base-index.ts#L298)
 
 #### Parameters
 

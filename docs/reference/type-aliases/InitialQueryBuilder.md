@@ -9,4 +9,4 @@ title: InitialQueryBuilder
 type InitialQueryBuilder = Pick<BaseQueryBuilder<Context>, "from" | "unionAll">;
 ```
 
-Defined in: [packages/db/src/query/builder/index.ts:1821](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/index.ts#L1821)
+Defined in: [packages/db/src/query/builder/index.ts:1201](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/index.ts#L1201)

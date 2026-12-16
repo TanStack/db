@@ -11,7 +11,7 @@ title: createCollection
 function createCollection<T, TKey, TUtils>(options): Collection<InferSchemaOutput<T>, TKey, TUtils, T, InferSchemaInput<T>> & NonSingleResult;
 ```
 
-Defined in: [packages/db/src/collection/index.ts:247](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L247)
+Defined in: [packages/db/src/collection/index.ts:248](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L248)
 
 ### Type Parameters
 
@@ -43,7 +43,7 @@ Defined in: [packages/db/src/collection/index.ts:247](https://github.com/TanStac
 function createCollection<T, TKey, TUtils>(options): Collection<InferSchemaOutput<T>, TKey, Exclude<TUtils, undefined>, T, InferSchemaInput<T>> & NonSingleResult;
 ```
 
-Defined in: [packages/db/src/collection/index.ts:264](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L264)
+Defined in: [packages/db/src/collection/index.ts:265](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L265)
 
 ### Type Parameters
 
@@ -75,7 +75,7 @@ Defined in: [packages/db/src/collection/index.ts:264](https://github.com/TanStac
 function createCollection<T, TKey, TUtils>(options): Collection<InferSchemaOutput<T>, TKey, TUtils, T, InferSchemaInput<T>> & SingleResult;
 ```
 
-Defined in: [packages/db/src/collection/index.ts:282](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L282)
+Defined in: [packages/db/src/collection/index.ts:283](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L283)
 
 ### Type Parameters
 
@@ -107,7 +107,7 @@ Defined in: [packages/db/src/collection/index.ts:282](https://github.com/TanStac
 function createCollection<T, TKey, TUtils>(options): Collection<InferSchemaOutput<T>, TKey, TUtils, T, InferSchemaInput<T>> & SingleResult;
 ```
 
-Defined in: [packages/db/src/collection/index.ts:298](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L298)
+Defined in: [packages/db/src/collection/index.ts:299](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L299)
 
 ### Type Parameters
 
@@ -139,7 +139,7 @@ Defined in: [packages/db/src/collection/index.ts:298](https://github.com/TanStac
 function createCollection<T, TKey, TUtils>(options): Collection<T, TKey, TUtils, never, T> & NonSingleResult;
 ```
 
-Defined in: [packages/db/src/collection/index.ts:311](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L311)
+Defined in: [packages/db/src/collection/index.ts:312](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L312)
 
 ### Type Parameters
 
@@ -171,7 +171,7 @@ Defined in: [packages/db/src/collection/index.ts:311](https://github.com/TanStac
 function createCollection<T, TKey, TUtils>(options): Collection<T, TKey, TUtils, never, T> & NonSingleResult;
 ```
 
-Defined in: [packages/db/src/collection/index.ts:324](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L324)
+Defined in: [packages/db/src/collection/index.ts:325](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L325)
 
 ### Type Parameters
 
@@ -203,7 +203,7 @@ Defined in: [packages/db/src/collection/index.ts:324](https://github.com/TanStac
 function createCollection<T, TKey, TUtils>(options): Collection<T, TKey, TUtils, never, T> & SingleResult;
 ```
 
-Defined in: [packages/db/src/collection/index.ts:336](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L336)
+Defined in: [packages/db/src/collection/index.ts:337](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L337)
 
 ### Type Parameters
 
@@ -235,7 +235,7 @@ Defined in: [packages/db/src/collection/index.ts:336](https://github.com/TanStac
 function createCollection<T, TKey, TUtils>(options): Collection<T, TKey, TUtils, never, T> & SingleResult;
 ```
 
-Defined in: [packages/db/src/collection/index.ts:349](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L349)
+Defined in: [packages/db/src/collection/index.ts:350](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L350)
 
 ### Type Parameters
 
