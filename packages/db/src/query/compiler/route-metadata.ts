@@ -6,7 +6,7 @@ import type { NamespacedRow } from '../../types.js'
 const ROUTED_SCALAR_VALUE = Symbol(`tanstack_db_routed_scalar_value`)
 const ROUTE_METADATA = Symbol(`tanstack_db_route_metadata`)
 export const INCLUDES_PUBLIC_KEY = Symbol(`includesPublicKey`)
-export const SOURCE_METADATA = Symbol(`sourceMetadata`)
+const SOURCE_METADATA = Symbol(`sourceMetadata`)
 const SOURCE_ROUTING = Symbol(`sourceRouting`)
 export const ROW_METADATA = Symbol(`rowMetadata`)
 export type RowMetadata = Partial<
@@ -14,23 +14,14 @@ export type RowMetadata = Partial<
 >
 
 export const INCLUDES_ROUTING = Symbol(`includesRouting`)
-const INTERNAL_ROUTE_KEYS = new Set<PropertyKey>([
+const INTERNAL_ROUTE_KEYS = [
   ROUTE_METADATA,
   INCLUDES_PUBLIC_KEY,
   SOURCE_METADATA,
   ROW_METADATA,
   SOURCE_ROUTING,
-])
-const INTERNAL_CALLBACK_KEYS = new Set<PropertyKey>([
-  ...INTERNAL_ROUTE_KEYS,
-  INCLUDES_ROUTING,
-])
-
-type RoutedResult = {
-  [ROUTED_SCALAR_VALUE]: unknown
-  [ROUTE_METADATA]: RouteMetadata
-  [INCLUDES_PUBLIC_KEY]: unknown
-}
+]
+const INTERNAL_CALLBACK_KEYS = [...INTERNAL_ROUTE_KEYS, INCLUDES_ROUTING]
 
 type PublicContainer = {
   value: object
@@ -47,44 +38,29 @@ export type RouteMetadata = {
   parentContext: unknown
 }
 
-export type RoutedScalarMetadata = {
-  value: unknown
-  correlationKey: unknown
-  parentContext: unknown
-  publicKey: unknown
-}
-
 export function attachRouteMetadata<T extends object>(
   value: T,
   correlationKey: unknown,
   parentContext: unknown,
 ): T {
-  return Object.assign(value, {
-    [ROUTE_METADATA]: { correlationKey, parentContext } satisfies RouteMetadata,
-  })
+  const target = value as { [ROUTE_METADATA]?: RouteMetadata }
+  target[ROUTE_METADATA] = { correlationKey, parentContext }
+  return value
+}
+
+// Check for a compiler tag before reading it. A source proxy may handle
+// arbitrary property reads, including reads of unknown symbols.
+function hasTag<K extends symbol>(
+  value: unknown,
+  key: K,
+): value is Record<K, unknown> {
+  return value !== null && typeof value === `object` && key in value
 }
 
 export function getRouteMetadata(value: unknown): RouteMetadata | undefined {
-  if (
-    value == null ||
-    typeof value !== `object` ||
-    !(ROUTE_METADATA in value)
-  ) {
-    return undefined
-  }
-  return (value as { [ROUTE_METADATA]: RouteMetadata })[ROUTE_METADATA]
-}
-
-export function getNamespacedRouteMetadata(
-  row: unknown,
-  source: string,
-): RouteMetadata | undefined {
-  return (
-    getRouteMetadata(row) ??
-    (row != null && typeof row === `object`
-      ? getRouteMetadata((row as Record<string, unknown>)[source])
-      : undefined)
-  )
+  return hasTag(value, ROUTE_METADATA)
+    ? (value[ROUTE_METADATA] as RouteMetadata)
+    : undefined
 }
 
 export function attachRouteMetadataToResult(
@@ -93,40 +69,19 @@ export function attachRouteMetadataToResult(
   parentContext: unknown,
   publicKey: unknown,
 ): unknown {
-  if (
-    correlationKey === undefined &&
-    parentContext === undefined &&
-    publicKey === undefined
-  ) {
-    return value
-  }
-
-  return Object.assign(
-    isPlainObject(value) ? { ...value } : { [ROUTED_SCALAR_VALUE]: value },
+  return attachRouteMetadata(
     {
-      [ROUTE_METADATA]: { correlationKey, parentContext },
+      ...(isPlainObject(value) ? value : { [ROUTED_SCALAR_VALUE]: value }),
       [INCLUDES_PUBLIC_KEY]: publicKey,
     },
+    correlationKey,
+    parentContext,
   )
 }
 
-export function getRoutedScalarMetadata(
-  value: unknown,
-): RoutedScalarMetadata | undefined {
-  if (
-    value == null ||
-    typeof value !== `object` ||
-    !(ROUTED_SCALAR_VALUE in value)
-  ) {
-    return undefined
-  }
-
-  const routed = value as RoutedResult
-  return {
-    value: routed[ROUTED_SCALAR_VALUE],
-    ...routed[ROUTE_METADATA],
-    publicKey: routed[INCLUDES_PUBLIC_KEY],
-  }
+/** An envelope's value may itself be nullish. */
+export function unwrapRoutedValue(value: unknown): unknown {
+  return hasTag(value, ROUTED_SCALAR_VALUE) ? value[ROUTED_SCALAR_VALUE] : value
 }
 
 /** Give FROM and JOIN rows the same route and callback namespace. */
@@ -137,29 +92,26 @@ export function wrapInputRow(
   hasInternalState = true,
 ): NamespacedRow {
   if (!hasInternalState) return { [alias]: row } as NamespacedRow
-  const scalar = getRoutedScalarMetadata(row)
-  const route = scalar ?? getRouteMetadata(row)
-  const namespaced = {
+  const route = getRouteMetadata(row)
+  const namespaced: Record<PropertyKey, unknown> = {
     ...getParentContextValue(route?.parentContext),
-    [alias]: scalar ? scalar.value : stripInternalCallbackMetadata(row),
-  } as NamespacedRow
-  if (route)
-    attachRouteMetadata(namespaced, route.correlationKey, route.parentContext)
-  if (route)
-    Object.assign(namespaced, {
-      [INCLUDES_PUBLIC_KEY]:
-        scalar?.publicKey ??
-        (row as Record<PropertyKey, unknown>)[INCLUDES_PUBLIC_KEY],
-    })
+    [alias]: hasTag(row, ROUTED_SCALAR_VALUE)
+      ? row[ROUTED_SCALAR_VALUE]
+      : stripInternalCallbackMetadata(row),
+  }
+  // Routing belongs to the namespace. Expression reads never need to
+  // probe the source value for a second copy of the route.
+  if (route) {
+    namespaced[ROUTE_METADATA] = route
+    namespaced[INCLUDES_PUBLIC_KEY] = (row as Record<PropertyKey, unknown>)[
+      INCLUDES_PUBLIC_KEY
+    ]
+  }
   if (metadata !== undefined)
-    Object.assign(namespaced, { [SOURCE_METADATA]: { [alias]: metadata } })
-  if (row !== null && typeof row === `object` && INCLUDES_ROUTING in row)
-    Object.assign(namespaced, {
-      [SOURCE_ROUTING]: {
-        [alias]: (row as Record<PropertyKey, unknown>)[INCLUDES_ROUTING],
-      },
-    })
-  return namespaced
+    namespaced[SOURCE_METADATA] = { [alias]: metadata }
+  if (hasTag(row, INCLUDES_ROUTING))
+    namespaced[SOURCE_ROUTING] = { [alias]: row[INCLUDES_ROUTING] }
+  return namespaced as NamespacedRow
 }
 
 /** Attribution and include routing belong to the namespace, never source data. */
@@ -185,17 +137,19 @@ export function getSourceRouting(
   return (row[SOURCE_ROUTING] as Record<string, unknown> | undefined)?.[alias]
 }
 
+/** The join already copied the main namespace. The per-alias maps are
+ * immutable, so only two contributing sides require a new map. */
 export function mergeSourceContext(
   target: Record<PropertyKey, unknown>,
-  left: Record<PropertyKey, unknown> | undefined,
-  right: Record<PropertyKey, unknown> | undefined,
+  right: Record<PropertyKey, unknown>,
 ): void {
-  for (const field of [SOURCE_METADATA, SOURCE_ROUTING])
-    if (left?.[field] || right?.[field])
-      target[field] = {
-        ...(left?.[field] as object | undefined),
-        ...(right?.[field] as object | undefined),
-      }
+  for (const field of [SOURCE_METADATA, SOURCE_ROUTING]) {
+    const incoming = right[field]
+    if (incoming)
+      target[field] = target[field]
+        ? { ...(target[field] as object), ...(incoming as object) }
+        : incoming
+  }
 }
 
 /** Restore namespace state after resolving its public include paths. */
@@ -220,7 +174,7 @@ export function stripInternalCallbackMetadata(value: unknown): unknown {
 
 function stripInternalMetadata(
   value: unknown,
-  keys: ReadonlySet<PropertyKey>,
+  keys: ReadonlyArray<symbol>,
 ): unknown {
   if (!isPublicContainer(value)) return value
   for (const key of keys)

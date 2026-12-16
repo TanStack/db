@@ -18,14 +18,23 @@
  * comma-bearing, bracket-bearing, and quoted strings, numbers alongside the
  * strings that print the same, both infinities, and `NaN`. Rows join on a small
  * group value. Each history uses an inner, left, or full join, then applies up
- * to three synced group changes to either side.
+ * to three synced group changes to either side. A nested projection repeats
+ * both keys, including an own undefined field for a missing side.
  *
  * Production driver: two `mockSyncCollectionOptions` Collections and a public
  * `createLiveQueryCollection` join that selects both keys.
  *
  * Refinement check: after preload and after each synced change, the published
  * rows equal the model's pair multiset, and the result key count equals the
- * row count.
+ * row count. Since only group membership changes, each departing pair owes
+ * one delete and each new pair one insert. A continuing pair keeps its key.
+ * One synchronous commit publishes one nonempty batch. Its callback sees
+ * the installed snapshot. Compare messages as a bag because each key
+ * changes at most once per commit. Keys are opaque.
+ *
+ * The primitive-key work bound applies during preload and each effective
+ * write. Collection keys and missing sides need no recursive JSON replacer.
+ * Raw compiler streams may contain structured keys and have no such bound.
  *
  * Calibration: the fixed pair (`a,b`, `c`) versus (`a`, `b,c`) and the pair
  * (1, `c`) versus (`1`, `c`) collided under the comma encoding; restoring it
@@ -41,26 +50,39 @@
  * The mock sync source is a controlled provider; this oracle claims only the
  * compiler's keying of the rows it supplies, not any real adapter's behavior.
  */
+import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { fc } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
+import { afterAll, beforeAll, describe, expect, vi } from 'vitest'
 import {
   Query,
+  add,
+  compileQuery,
   createLiveQueryCollection,
   eq,
   include,
   materialize,
   toArray,
 } from '../../src/query/index.js'
+import { getQueryIR } from '../../src/query/builder/query-ir.js'
 import { createCollection } from '../../src/collection/index.js'
-import { oracleProperty } from '../oracle-config.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
+  rejectAt,
+  rethrowOracleFailure,
 } from '../oracle-assertion-adapter.js'
+import {
+  asProductionError,
+  errorViolation,
+  isErrorObservation,
+} from '../oracle-error-observation.js'
 import { mockSyncCollectionOptions, withOracleCleanup } from '../utils.js'
 import { expectedSourceMetadata } from './virtual-row-fields-source-oracle.js'
+import type { Observation, Verdict } from '../oracle-config.js'
+import type { InputRow } from '../../src/types.js'
 import type { QueryBuilder } from '../../src/query/builder/index.js'
 
 const property = `join-result-key.pairs`
@@ -71,6 +93,7 @@ type JoinType = `inner` | `left` | `full`
 type Change = { side: `left` | `right`; index: number; g: number }
 type History = {
   join: JoinType
+  nested: boolean
   left: Array<Row>
   right: Array<Row>
   changes: Array<Change>
@@ -105,7 +128,7 @@ type Pair = { l: Key | undefined; r: Key | undefined }
 
 // Nested-loop join over the current rows.
 function expectedPairs(
-  join: JoinType,
+  join: JoinType | 'right',
   left: ReadonlyArray<Row>,
   right: ReadonlyArray<Row>,
 ): Array<string> {
@@ -117,11 +140,11 @@ function expectedPairs(
       pairs.push({ l: l.id, r: r.id })
       matchedRight.add(r)
     }
-    if (matches.length === 0 && join !== `inner`) {
+    if (matches.length === 0 && (join === 'left' || join === 'full')) {
       pairs.push({ l: l.id, r: undefined })
     }
   }
-  if (join === `full`) {
+  if (join === `full` || join === 'right') {
     for (const r of right) {
       if (!matchedRight.has(r)) pairs.push({ l: undefined, r: r.id })
     }
@@ -148,6 +171,7 @@ const rowsArbitrary = fc.uniqueArray(
 )
 
 const historyArbitrary: fc.Arbitrary<History> = fc.record({
+  nested: fc.boolean(),
   join: fc.constantFrom<JoinType>(`inner`, `left`, `full`),
   left: rowsArbitrary,
   right: rowsArbitrary,
@@ -167,6 +191,7 @@ const historyArbitrary: fc.Arbitrary<History> = fc.record({
 // once `a` moves away.
 const fixedHistories: ReadonlyArray<History> = [
   {
+    nested: false,
     join: `inner`,
     left: [
       { id: `a,b`, g: 1 },
@@ -179,6 +204,7 @@ const fixedHistories: ReadonlyArray<History> = [
     changes: [{ side: `right`, index: 0, g: 2 }],
   },
   {
+    nested: false,
     join: `left`,
     left: [
       { id: 1, g: 1 },
@@ -188,6 +214,7 @@ const fixedHistories: ReadonlyArray<History> = [
     changes: [{ side: `right`, index: 0, g: 0 }],
   },
   {
+    nested: false,
     join: `full`,
     left: [{ id: `a`, g: 1 }],
     right: [
@@ -198,6 +225,7 @@ const fixedHistories: ReadonlyArray<History> = [
   },
   {
     // The pair leaves and re-forms; the NaN-keyed left row must cancel.
+    nested: false,
     join: `inner`,
     left: [{ id: Number.NaN, g: 0 }],
     right: [{ id: `a`, g: 0 }],
@@ -214,64 +242,323 @@ const fixedHistories: ReadonlyArray<History> = [
 
 let collectionSerial = 0
 
-async function runHistory(history: History): Promise<void> {
+// Put both kinds of missing side beside a numeric match, its string
+// lookalike and an infinite peer. Move one numeric key between groups.
+// Rotate the groups using a generated row, then keep the generated suffix.
+function numericPairs(base: History, nested: boolean): History {
+  const group = base.left[0]?.g ?? 1
+  const next = (group + 1) % 3
+  return {
+    join: `full`,
+    nested,
+    left: [
+      { id: 1, g: group },
+      { id: `1`, g: group },
+      { id: 2, g: (group + 2) % 3 },
+    ],
+    right: [
+      { id: 2, g: group },
+      { id: Infinity, g: group },
+      { id: `2`, g: group },
+      { id: 1, g: next },
+    ],
+    changes: [{ side: `left`, index: 0, g: next }, ...base.changes.slice(0, 2)],
+  }
+}
+
+// Both root and routed queries must publish these valid inputs. Keep a
+// compiler failure at its first checkpoint, separate from teardown errors.
+async function preloadJoinedRows(load: () => Promise<unknown>) {
+  try {
+    await load()
+  } catch (error) {
+    rethrowOracleFailure(error)
+    rejectAt(`joined rows at preload`, asProductionError(error))
+  }
+}
+
+// Resolve only effective writes. The driver and the model consume the same
+// input schedule, but only the model computes the joined relation.
+function pairPlan(history: History) {
+  const groups = {
+    left: history.left.map((r) => r.g),
+    right: history.right.map((r) => r.g),
+  }
+  const writes = history.changes.flatMap(({ side, index, g }, step) => {
+    if (!groups[side].length) return []
+    const position = index % groups[side].length
+    const target = history[side][position]!
+    if (groups[side][position] === g) return []
+    groups[side][position] = g
+    return [
+      {
+        side,
+        position,
+        value: { id: target.id, g },
+        checkpoint: `after change ${step}`,
+      },
+    ]
+  })
+  return { history, writes }
+}
+type PairPlan = ReturnType<typeof pairPlan>
+function pairModel({ history, writes }: PairPlan) {
+  const rows = { left: [...history.left], right: [...history.right] }
+  const cut = (checkpoint: string) => ({
+    checkpoint,
+    pairs: expectedPairs(history.join, rows.left, rows.right),
+  })
+  const cuts = [cut('after preload')]
+  for (const { side, position, value, checkpoint } of writes) {
+    rows[side][position] = value
+    cuts.push(cut(checkpoint))
+  }
+  return cuts
+}
+
+// Capture the selected fields at delivery. Spreading just the authored
+// nested object preserves the distinction between absent and own undefined.
+function capturePair(key: Key, row: Pair & { $key: Key; pair?: Pair }) {
+  return {
+    key,
+    readable: row.$key,
+    l: row.l,
+    r: row.r,
+    own: Object.hasOwn(row, 'l') && Object.hasOwn(row, 'r'),
+    ...(Object.hasOwn(row, 'pair') ? { pair: { ...row.pair } } : {}),
+  }
+}
+type Entry = ReturnType<typeof capturePair>
+type Delivery = { rows: Array<Entry>; changes: Array<Entry & { type: string }> }
+type Snapshot = {
+  replacers: number
+  published: Array<string>
+  rows: Array<Entry>
+  size: number
+  deliveries: Array<Delivery>
+}
+
+async function drivePairs(
+  { history, writes }: PairPlan,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
   const serial = collectionSerial++
-  const leftRows = history.left.map((row) => ({ ...row }))
-  const rightRows = history.right.map((row) => ({ ...row }))
   const left = createCollection(
     mockSyncCollectionOptions<Row>({
       id: `join-key-left-${serial}`,
       getKey: (row) => row.id,
-      initialData: leftRows.map((row) => ({ ...row })),
+      initialData: history.left.map((row) => ({ ...row })),
     }),
   )
   const right = createCollection(
     mockSyncCollectionOptions<Row>({
       id: `join-key-right-${serial}`,
       getKey: (row) => row.id,
-      initialData: rightRows.map((row) => ({ ...row })),
+      initialData: history.right.map((row) => ({ ...row })),
     }),
   )
   const live = createLiveQueryCollection((q) =>
     q
       .from({ l: left })
       .join({ r: right }, ({ l, r }) => eq(l.g, r.g), history.join)
-      .select(({ l, r }) => ({ l: l.id, r: r.id })),
+      .select(({ l, r }) => ({
+        l: l.id,
+        r: r.id,
+        ...(history.nested ? { pair: { l: l.id, r: r.id } } : {}),
+      })),
   )
-  const check = (checkpoint: string) => {
-    const published = live.toArray
-      .map((row) => describePair({ l: row.l, r: row.r }))
-      .sort()
-    oracleAssertion(checkpoint, () =>
-      expect(published, checkpoint).toEqual(
-        expectedPairs(history.join, leftRows, rightRows),
-      ),
+  const read = () =>
+    [...live.entries()].map(([key, row]) => capturePair(key, row))
+  const deliveries: Array<Delivery> = []
+  // Count calls on the actual input pair, without inspecting the serialized
+  // key or naming a compiler function. Restrict observation to this fixture's
+  // keys during production work. No recursive stream inputs occur here.
+  const keys = (rows: Array<Row>) =>
+    new Set<Key | undefined>([undefined, ...rows.map((r) => r.id)])
+  const leftKeys = keys(history.left)
+  const rightKeys = keys(history.right)
+  const stringify = JSON.stringify
+  let replacers = 0
+  const countPairs = function (...args: Parameters<typeof stringify>) {
+    const [pair, replacer] = args
+    if (
+      typeof replacer === 'function' &&
+      Array.isArray(pair) &&
+      pair.length === 2 &&
+      leftKeys.has(pair[0]) &&
+      rightKeys.has(pair[1])
     )
-    oracleAssertion(`${checkpoint} key count`, () =>
-      expect(live.size, `${checkpoint} key count`).toBe(published.length),
-    )
+      replacers++
+    return stringify.apply(JSON, args)
+  } as typeof stringify
+  const snapshot = (checkpoint: string) => {
+    const rows = read()
+    observe(checkpoint, {
+      replacers,
+      rows,
+      published: live.toArray.map(describePair).sort(),
+      size: live.size,
+      deliveries: deliveries.splice(0),
+    })
+    for (const { l, r, pair } of rows) {
+      observe('reach', pair ? 'nested projection' : 'flat projection')
+      if (typeof l === 'string' && typeof r === 'string')
+        observe('reach', 'string pair')
+      if (Number.isFinite(l) && typeof r === 'string')
+        observe('reach', 'mixed pair')
+      if (Number.isFinite(l) && Number.isFinite(r))
+        observe('reach', 'numeric pair')
+      if (Number.isFinite(l) && r === undefined)
+        observe('reach', 'missing right')
+      if (l === undefined && Number.isFinite(r))
+        observe('reach', 'missing left')
+    }
   }
+  let subscription: { unsubscribe: () => void } | undefined
   await withOracleCleanup(async () => {
-    await live.preload()
-    check(`after preload`)
-    for (const [step, change] of history.changes.entries()) {
-      const rows = change.side === `left` ? leftRows : rightRows
-      const collection = change.side === `left` ? left : right
-      const target = rows[change.index % Math.max(rows.length, 1)]
-      if (!target || target.g === change.g) continue
-      collection.utils.begin()
-      collection.utils.write({
-        type: `update`,
-        value: { id: target.id, g: change.g },
-      })
-      collection.utils.commit()
-      target.g = change.g
-      check(`after change ${step}`)
+    try {
+      JSON.stringify = countPairs
+      await live.preload()
+    } catch (error) {
+      rethrowOracleFailure(error)
+      observe('joined rows at preload', asProductionError(error))
+      return
+    } finally {
+      JSON.stringify = stringify
+    }
+    subscription = live.subscribeChanges(
+      (changes) =>
+        deliveries.push({
+          rows: read(),
+          changes: changes.map(({ type, value, key }) => ({
+            type,
+            ...capturePair(key, value),
+          })),
+        }),
+      { includeInitialState: true },
+    )
+    snapshot('after preload')
+    for (const { side, value, checkpoint } of writes) {
+      const collection = side === 'left' ? left : right
+      replacers = 0
+      JSON.stringify = countPairs
+      try {
+        collection.utils.begin()
+        collection.utils.write({ type: 'update', value: { ...value } })
+        collection.utils.commit()
+      } finally {
+        JSON.stringify = stringify
+      }
+      snapshot(checkpoint)
     }
   }, [
+    () => subscription?.unsubscribe(),
     () => live.cleanup(),
     () => Promise.all([left.cleanup(), right.cleanup()]),
   ])
+}
+
+// The model determines membership first. Bind opaque keys to those pairs
+// for the entire history, including reentry. Each callback must already
+// see the committed result (live/ARCHITECTURE.md, coherent publication).
+// Inserts carry the new projection and deletes carry the old projection.
+function checkPairs(
+  { history }: PairPlan,
+  trace: ReadonlyArray<Observation>,
+  expected: ReturnType<typeof pairModel>,
+): Verdict {
+  const cuts = trace.filter((t) => t.checkpoint !== 'reach')
+  const keys = new Map<string, Key>()
+  let previous = new Map<string, Entry>()
+  const order = (a: Entry, b: Entry) => {
+    const left = describePair(a)
+    const right = describePair(b)
+    return left < right ? -1 : left > right ? 1 : 0
+  }
+  for (const [index, { checkpoint, pairs }] of expected.entries()) {
+    const cut = cuts[index]
+    if (cut && isErrorObservation(cut.value))
+      return errorViolation(cut.checkpoint, property, cut.value, 'joined rows')
+    if (cut?.checkpoint !== checkpoint)
+      return violation(
+        checkpoint,
+        `expected a snapshot, got ${cut?.checkpoint}`,
+        property,
+        { actual: cut, expected: pairs },
+      )
+    const { rows, size, deliveries, published, replacers } =
+      cut.value as Snapshot
+    const compare = (actual: unknown, owed: unknown, why: string) =>
+      differs(checkpoint, property, actual, owed, why)
+    const membership =
+      compare(published, pairs, 'published pairs') ??
+      compare(rows.map(describePair).sort(), pairs, 'pair multiset') ??
+      compare(
+        [size, new Set(rows.map((r) => r.key)).size],
+        [pairs.length, pairs.length],
+        'distinct keys',
+      )
+    if (membership) return membership
+    const current = new Map<string, Entry>()
+    for (const row of rows) {
+      const { l, r } = row
+      const pair = describePair(row)
+      if (!keys.has(pair)) keys.set(pair, row.key)
+      const key = keys.get(pair)!
+      const owed = {
+        l,
+        r,
+        key,
+        readable: key,
+        own: true,
+        ...(history.nested ? { pair: { l, r } } : {}),
+      }
+      const wrong = compare(row, owed, 'stable key and own projected fields')
+      if (wrong) return wrong
+      current.set(pair, owed)
+    }
+    const delta = [
+      ...[...current]
+        .filter(([p]) => !previous.has(p))
+        .map(([, row]) => ({ type: 'insert', ...row })),
+      ...[...previous]
+        .filter(([p]) => !current.has(p))
+        .map(([, row]) => ({ type: 'delete', ...row })),
+    ]
+    // includeInitialState can deliver an empty snapshot. Only an actual
+    // pair delta tests whether one commit was split across callbacks.
+    if (delta.length && deliveries.length !== 1)
+      return violation(
+        checkpoint,
+        'expected one publication for the pair delta',
+        property,
+      )
+    for (const delivery of deliveries) {
+      const partial = compare(
+        [...delivery.rows].sort(order),
+        [...current.values()].sort(order),
+        'callback snapshot',
+      )
+      if (partial) return partial
+    }
+    const messages = deliveries.flatMap((d) => d.changes)
+    const wrong = compare(
+      messages.sort(order),
+      delta.sort(order),
+      'change message projections and keys',
+    )
+    if (wrong) return wrong
+    const extra = compare(
+      replacers,
+      0,
+      'primitive key pairs must avoid the JSON replacer',
+    )
+    if (extra) return extra
+    previous = current
+  }
+  return (
+    differs('snapshot count', property, cuts.length, expected.length) ?? pass
+  )
 }
 
 // A fixed history's name lists its left keys, so each regression keeps the
@@ -284,11 +571,24 @@ const fixedHistoryName = (history: History) =>
     .join(` `)}`
 
 describe(`joined result key oracle`, () => {
+  // These sources publish synchronously. Keep Collection garbage collection
+  // off the real clock so the runner can compare work for identical inputs.
+  beforeAll(() => {
+    vi.useFakeTimers()
+  })
+  afterAll(() => {
+    vi.useRealTimers()
+  })
+
   oracleProperty({
     id: property,
+    // On the same input, also reject extra work that leaves the pairs
+    // unchanged, such as computing routed keys for an unrouted join or
+    // copying freshly authored nested objects on the first field write.
+    work: { ratio: 1 },
     law: {
-      statement: `Each joined source pair retains a distinct public row and key after preload and synced group changes.`,
-      authority: `docs/guides/live-queries.md, Joins and getKey, and the established key contract above.`,
+      statement: `Each joined source pair retains a distinct public row and key after preload and synced group changes. Primitive pairs require no JSON replacer.`,
+      authority: `docs/guides/live-queries.md, Joins and getKey, and the established key contract above. Primitive-key work bound in docs/contributing/oracle-reviews/2026-12-12-joined-result-keys.md.`,
       limits: `The unchanged bounded two-source inner, left and full join grammar with up to three synced group changes.`,
     },
     owns: [
@@ -299,21 +599,572 @@ describe(`joined result key oracle`, () => {
       arbitrary: historyArbitrary,
       runs: 80,
       fixedSeeds: [44501962],
-      states: [],
-      constructed: [],
+      states: [
+        `numeric pair`,
+        `string pair`,
+        `mixed pair`,
+        `missing right`,
+        `missing left`,
+        `flat projection`,
+        `nested projection`,
+      ],
+      constructed: [false, true].map((nested) => ({
+        name: nested ? `nested numeric pairs` : `flat numeric pairs`,
+        enters: [
+          `numeric pair`,
+          `string pair`,
+          `mixed pair`,
+          `missing right`,
+          `missing left`,
+          nested ? `nested projection` : `flat projection`,
+        ],
+        build: (base: History) => numericPairs(base, nested),
+      })),
       fixed: fixedHistories.map((history) => ({
         name: fixedHistoryName(history),
         history,
       })),
     },
-    resolve: (history) => ({ history }),
-    model: recordedAssertionJudgment,
-    driver: (plan: { history: History }, observe) =>
-      recordAssertionJudgment(property, plan, observe, () =>
-        runHistory(plan.history),
-      ),
-    check: forwardAssertionJudgment,
+    resolve: pairPlan,
+    model: pairModel,
+    driver: drivePairs,
+    check: checkPairs,
+    calibrations: [
+      'extra replacer',
+      'missing nested field',
+      'wrong message key',
+      'partial callback read',
+      'split publication',
+    ].map((name) => ({
+      name,
+      law: property,
+      history: { constructed: 'nested numeric pairs' },
+      corrupt(trace: ReadonlyArray<Observation>) {
+        const copy = structuredClone(trace)
+        const missing = name === 'missing nested field'
+        const checkpoint = missing ? 'after preload' : 'after change 0'
+        const cut = copy.find((t) => t.checkpoint === checkpoint)!
+          .value as Snapshot
+        const delivery = cut.deliveries[0]!
+        const message = delivery.changes[0]!
+        if (name === 'extra replacer') cut.replacers++
+        else if (name === 'split publication')
+          cut.deliveries.push({
+            rows: delivery.rows,
+            changes: delivery.changes.splice(1),
+          })
+        else if (name === 'partial callback read') delivery.rows.pop()
+        else if (name === 'wrong message key') message.readable = 'wrong'
+        else {
+          // Reading r still gives undefined after deleting the own field.
+          const unmatched = delivery.changes.find(
+            ({ l, r }) => l === 2 && r === undefined,
+          )!
+          delete unmatched.pair!.r
+        }
+        return copy
+      },
+    })),
   })
+})
+
+// The exported compiler also accepts raw streams. Preserve distinctions
+// that the previous encoding made inside structured keys (maintainer,
+// 2026-12-12). Each distinct leaf joins every peer.
+// Labels identify the resulting pairs independently of their key spelling.
+// This does not promise collision freedom for arbitrary JavaScript values.
+const streamProperty = 'join-result-key.stream'
+type StreamHistory = {
+  side: 'left' | 'right'
+  shape: 'array' | 'record' | 'toJSON' | 'callable'
+  prefix: string
+  peer: number
+  fanout: boolean
+}
+const streamHistory: fc.Arbitrary<StreamHistory> = fc.record({
+  side: fc.constantFrom('left', 'right'),
+  shape: fc.constantFrom('array', 'record', 'toJSON', 'callable'),
+  prefix: fc.string({ maxLength: 8 }),
+  peer: fc.integer({ min: 1, max: 99 }),
+  fanout: fc.boolean(),
+})
+type Contribution = { key: unknown; pair: string; weight: number }
+oracleProperty({
+  id: streamProperty,
+  law: {
+    statement:
+      'Distinct nested non-finite numbers, finite numbers and null retain their own joined contributions and keys.',
+    authority:
+      'Maintainer decision 2026-12-12 to preserve structured compileQuery stream keys.',
+    limits:
+      'One inner join over raw streams at graph completion. No general object serialization or key format guarantee.',
+  },
+  owns: [
+    'src/query/compiler/joins.ts#joinKeyPair',
+    'src/query/compiler/joins.ts#processJoinResults',
+  ],
+  histories: {
+    arbitrary: streamHistory,
+    runs: 24,
+    fixedSeeds: [2491],
+    states: ['structured left', 'structured right', 'two peers'],
+    constructed: (['left', 'right'] as const).map((side) => ({
+      name: `structured ${side}`,
+      enters: [`structured ${side}`, 'two peers'],
+      build: (base: StreamHistory) => ({ ...base, side, fanout: true }),
+    })),
+    fixed: [
+      {
+        name: 'infinities and null in parent keys',
+        history: {
+          side: 'left',
+          shape: 'array',
+          prefix: 'parent',
+          peer: 3,
+          fanout: false,
+        } as StreamHistory,
+      },
+    ],
+  },
+  resolve: (h) => ({
+    ...h,
+    leaves: [Infinity, -Infinity, NaN, null, h.peer],
+    peers: h.fanout ? [h.peer, h.peer + 1] : [h.peer],
+  }),
+  // Every combination joins. Omitting either operand must lose a key.
+  model: ({ side, leaves, peers }) =>
+    leaves.flatMap((_, id) =>
+      peers.map((peer) => ({
+        pair: describePair(
+          side === 'left' ? { l: id, r: peer } : { l: peer, r: id },
+        ),
+        weight: 1,
+      })),
+    ),
+  async driver({ side, shape, prefix, peers, leaves }, observe) {
+    const source = (id: string) =>
+      createCollection<Row>({
+        id,
+        getKey: (r) => r.id,
+        sync: { sync: () => {} },
+      })
+    const left = source('raw-left')
+    const right = source('raw-right')
+    await withOracleCleanup(() => {
+      const query = getQueryIR(
+        new Query()
+          .from({ l: left })
+          .innerJoin({ r: right }, ({ l, r }) => eq(l.g, r.g))
+          .select(({ l, r }) => ({ l: l.id, r: r.id })),
+      )
+      const graph = new D2()
+      const l = graph.newInput<InputRow>()
+      const r = graph.newInput<InputRow>()
+      const { pipeline } = compileQuery(
+        query,
+        { l, r },
+        { [left.id]: left, [right.id]: right },
+        {},
+        {},
+        new Set(),
+        {},
+        () => {},
+      )
+      const rows: Array<Contribution> = []
+      pipeline.pipe(
+        output((batch) => {
+          for (const [[key, [row]], weight] of batch.getInner())
+            rows.push({ key, pair: describePair(row as Pair), weight })
+        }),
+      )
+      graph.finalize()
+      const structured = side === 'left' ? l : r
+      const opposite = side === 'left' ? r : l
+      const inputs = leaves.map((leaf, id): [InputRow, number] => {
+        const array = [prefix, leaf]
+        const key =
+          shape === 'array'
+            ? array
+            : shape === 'record'
+              ? { nested: array }
+              : shape === 'toJSON'
+                ? { toJSON: () => array }
+                : Object.assign(() => {}, { toJSON: () => array })
+        return [[key, { id, g: 0 }], 1]
+      })
+      structured.sendData(new MultiSet(inputs))
+      opposite.sendData(
+        new MultiSet(
+          peers.map((id): [InputRow, number] => [[id, { id, g: 0 }], 1]),
+        ),
+      )
+      graph.run()
+      observe('graph output', rows)
+      if (rows.length === leaves.length * peers.length) {
+        observe('reach', `structured ${side}`)
+        if (peers.length === 2) observe('reach', 'two peers')
+      }
+    }, [() => Promise.all([left.cleanup(), right.cleanup()])])
+  },
+  check(_plan, trace, expected) {
+    const rows = trace.find((t) => t.checkpoint === 'graph output')?.value as
+      Array<Contribution> | undefined
+    if (!rows)
+      return violation('graph output', 'missing contributions', streamProperty)
+    const order = (a: { pair: string }, b: { pair: string }) =>
+      a.pair.localeCompare(b.pair)
+    return (
+      differs(
+        'graph output',
+        streamProperty,
+        rows.map(({ pair, weight }) => ({ pair, weight })).sort(order),
+        [...expected].sort(order),
+      ) ??
+      differs(
+        'graph output',
+        streamProperty,
+        new Set(rows.map((row) => row.key)).size,
+        expected.length,
+        'distinct structured keys collapsed',
+      ) ??
+      pass
+    )
+  },
+  calibrations: [
+    {
+      name: 'nested Infinity and null collide',
+      law: streamProperty,
+      difference: 'distinct structured keys collapsed',
+      history: { fixed: 'infinities and null in parent keys' },
+      corrupt(trace, { leaves, peer }) {
+        const rows = trace.find((t) => t.checkpoint === 'graph output')!
+          .value as Array<Contribution>
+        const forLeaf = (leaf: number | null) =>
+          rows.find(
+            (row) =>
+              row.pair === describePair({ l: leaves.indexOf(leaf), r: peer }),
+          )!
+        forLeaf(null).key = forLeaf(Infinity).key
+        return trace
+      },
+    },
+  ],
+})
+
+// A containing bucket separates child occurrences. It does not supply either
+// member of their public pair key (live/ARCHITECTURE.md, “Weighted relations
+// and public keys” and “Collection-valued includes”). Adding the same small
+// integer to both operands preserves equality. Varying it across two parents
+// changes the route context while holding the child pairs constant.
+const routedProperty = 'join-result-key.routed'
+const routedHistory = fc.record({
+  shift: fc.integer({ min: 0, max: 10 }),
+  left: fc.integer({ min: 1, max: 20 }),
+  right: fc.integer({ min: 1, max: 20 }),
+  fanout: fc.boolean(),
+  ordered: fc.boolean(),
+})
+type RoutedHistory = {
+  shift: number
+  left: number
+  right: number
+  fanout: boolean
+  ordered: boolean
+}
+type Facade = {
+  parent: number
+  shift: number
+  rows: Array<Pair & { key: Key; readable: Key }>
+}
+
+oracleProperty({
+  id: routedProperty,
+  law: {
+    statement:
+      'Each parent receives every matching or retained pair, with the same public key across contexts.',
+    authority:
+      'Live-query guide, Joins and getKey, and live/ARCHITECTURE.md, Collection-valued includes and route-context transport.',
+    limits:
+      'Eager direct inner and ordered QueryRef right joins with a parent shift followed by a child move.',
+  },
+  owns: [
+    'src/query/compiler/includes-compiler.ts#parameterizeJoinInputByParentRoutes',
+    'src/query/compiler/joins.ts#processJoinResults',
+    'src/query/live-query-collection.ts#createLiveQueryCollection',
+  ],
+  histories: {
+    arbitrary: routedHistory,
+    runs: 24,
+    fixedSeeds: [2491],
+    states: [
+      'different parent shifts',
+      'same parent shift',
+      'ordered unmatched right',
+      'parent shift with continuing pair',
+    ],
+    constructed: [false, true].map((distinct) => ({
+      name: distinct ? 'split contexts' : 'shared context',
+      enters: distinct
+        ? [
+            'different parent shifts',
+            'ordered unmatched right',
+            'parent shift with continuing pair',
+          ]
+        : ['same parent shift', 'parent shift with continuing pair'],
+      build: (base: RoutedHistory) => ({
+        ...base,
+        shift: distinct ? base.shift || 1 : 0,
+        ordered: distinct,
+      }),
+    })),
+    fixed: [
+      {
+        name: 'equal child pair under shifts zero and seven',
+        history: {
+          shift: 7,
+          left: 10,
+          right: 20,
+          fanout: false,
+          ordered: false,
+        },
+      },
+    ],
+  },
+  resolve: (h) => ({
+    shift: h.shift,
+    ordered: h.ordered,
+    left: { id: h.left, g: 1, parent: 1 },
+    right: [
+      { id: h.right as Key, g: 1, parent: 1 },
+      { id: h.right + 1, g: 2, parent: 1 },
+      ...(h.ordered ? [{ id: h.right + 2, g: 2, parent: 2 }] : []),
+      ...(h.fanout ? [{ id: String(h.right), g: 1, parent: 1 }] : []),
+    ],
+  }),
+  // The parent-only commit adds one to both operands. Only the later
+  // child move can change membership. Recompute each cut in source space.
+  model: ({ left, right, ordered }) =>
+    [1, 1, 2].map((g) =>
+      (ordered ? [1, 1, 2] : [1, 1]).map((anchor) =>
+        expectedPairs(
+          ordered ? 'right' : 'inner',
+          [{ ...left, g }],
+          right.filter((r) => r.parent === anchor),
+        ),
+      ),
+    ),
+  async driver(plan, observe) {
+    const parentRows = [
+      { id: 1, anchor: 1, shift: 0 },
+      { id: 2, anchor: 1, shift: plan.shift },
+      ...(plan.ordered ? [{ id: 3, anchor: 2, shift: 0 }] : []),
+    ]
+    const parents = createCollection(
+      mockSyncCollectionOptions({
+        id: 'shift-parents',
+        getKey: (p: (typeof parentRows)[number]) => p.id,
+        initialData: parentRows.map((row) => ({ ...row })),
+      }),
+    )
+    const left = createCollection(
+      mockSyncCollectionOptions({
+        id: 'shift-left',
+        getKey: (r: typeof plan.left) => r.id,
+        initialData: [{ ...plan.left }],
+      }),
+    )
+    const right = createCollection(
+      mockSyncCollectionOptions<Row & { parent: number }>({
+        id: 'shift-right',
+        getKey: (r) => r.id,
+        initialData: plan.right.map((r) => ({ ...r })),
+      }),
+    )
+    const createRoot = () =>
+      createLiveQueryCollection((q) =>
+        q.from({ p: parents }).select(({ p }) => {
+          const base = new Query().from({ l: left })
+          // An ordered subquery sees every route before the outer correlation
+          // filters it. When the main side is absent, only the right row can
+          // distinguish its contributions to that ordering.
+          if (plan.ordered) {
+            const ordered = base
+              .rightJoin({ r: right }, ({ l, r }) =>
+                eq(add(l.g, p.shift), add(r.g, p.shift)),
+              )
+              .orderBy(({ r }) => r.id)
+              .select(({ l, r }) => ({ l: l.id, r: r.id, parent: r.parent }))
+            return {
+              id: p.id,
+              shift: p.shift,
+              facade: include(
+                new Query()
+                  .from({ pair: ordered })
+                  .where(({ pair }) => eq(pair.parent, p.anchor))
+                  .select(({ pair }) => ({ l: pair.l, r: pair.r })),
+              ),
+            }
+          }
+          return {
+            id: p.id,
+            shift: p.shift,
+            facade: include(
+              base
+                .innerJoin({ r: right }, ({ l, r }) =>
+                  eq(add(l.g, p.shift), add(r.g, p.shift)),
+                )
+                .where(({ l }) => eq(l.parent, p.anchor))
+                .select(({ l, r }) => ({ l: l.id, r: r.id })),
+            ),
+          }
+        }),
+      )
+    let root: ReturnType<typeof createRoot> | undefined
+    const read = (collection: ReturnType<typeof createRoot>) =>
+      collection.toArray.map(({ id, shift, facade }) => ({
+        parent: id,
+        shift,
+        rows: [...facade.entries()].map(([key, row]) => ({
+          key,
+          readable: row.$key,
+          l: row.l,
+          r: row.r,
+        })),
+      }))
+    await withOracleCleanup(async () => {
+      try {
+        root = createRoot()
+        await root.preload()
+      } catch (error) {
+        rethrowOracleFailure(error)
+        observe('facade preload failure', asProductionError(error))
+        return
+      }
+      const initial = read(root)
+      observe('preload', initial)
+      if (
+        plan.ordered &&
+        initial.length === 3 &&
+        initial.every((f) => f.rows.some((row) => row.l === undefined))
+      )
+        observe('reach', 'ordered unmatched right')
+      if (initial.length >= 2 && initial.every((f) => f.rows.length))
+        observe(
+          'reach',
+          plan.shift ? 'different parent shifts' : 'same parent shift',
+        )
+      parents.utils.begin()
+      for (const row of parentRows)
+        parents.utils.write({
+          type: 'update',
+          value: { ...row, shift: row.shift + 1 },
+        })
+      parents.utils.commit()
+      const shifted = read(root)
+      observe('parent shift', shifted)
+      if (
+        parentRows.every(({ id, shift }) =>
+          shifted.some((f) => f.parent === id && f.shift === shift + 1),
+        ) &&
+        shifted.some((f) =>
+          f.rows.some(
+            (row) => row.l === plan.left.id && row.r === plan.right[0]!.id,
+          ),
+        )
+      )
+        observe('reach', 'parent shift with continuing pair')
+      left.utils.begin()
+      left.utils.write({ type: 'update', value: { ...plan.left, g: 2 } })
+      left.utils.commit()
+      observe('move', read(root))
+    }, [
+      () => root?.cleanup(),
+      () => Promise.all([parents.cleanup(), left.cleanup(), right.cleanup()]),
+    ])
+  },
+  check(plan, trace, expected) {
+    const cuts = trace.filter((t) => t.checkpoint !== 'reach')
+    const first = cuts[0]
+    if (first && isErrorObservation(first.value))
+      return errorViolation(
+        first.checkpoint,
+        routedProperty,
+        first.value,
+        'joined facade rows',
+      )
+    const missing = differs(
+      'facade cuts',
+      routedProperty,
+      cuts.map((t) => t.checkpoint),
+      ['preload', 'parent shift', 'move'],
+    )
+    if (missing) return missing
+    // Per-cut agreement alone misses a coordinated rename in all facades.
+    const keys = new Map<string, Key>()
+    for (const [index, { checkpoint, value }] of cuts.entries()) {
+      const facades = value as Array<Facade>
+      const parents = differs(
+        checkpoint,
+        routedProperty,
+        facades.map(({ parent, shift }) => [parent, shift]).sort(),
+        expected[index]!.map((_, i) => [
+          i + 1,
+          (i === 1 ? plan.shift : 0) + (index === 0 ? 0 : 1),
+        ]),
+      )
+      if (parents) return parents
+      for (const { parent, rows } of facades) {
+        const wrong = differs(
+          checkpoint,
+          routedProperty,
+          rows.map(describePair).sort(),
+          expected[index]![parent - 1],
+        )
+        if (wrong) return wrong
+        for (const row of rows) {
+          const pair = describePair(row)
+          if (!keys.has(pair)) keys.set(pair, row.key)
+          const mismatch = differs(
+            checkpoint,
+            routedProperty,
+            [row.key, row.readable],
+            [keys.get(pair), keys.get(pair)],
+            'pair key changed across parent contexts',
+          )
+          if (mismatch) return mismatch
+        }
+      }
+      if (new Set(keys.values()).size !== keys.size)
+        return violation(
+          checkpoint,
+          'distinct pairs share a key',
+          routedProperty,
+        )
+    }
+    return pass
+  },
+  calibrations: ['preload', 'parent shift'].map((checkpoint) => ({
+    name:
+      checkpoint === 'preload'
+        ? 'one facade disagrees'
+        : 'both facades rename a continuing pair',
+    law: routedProperty,
+    history: { constructed: 'split contexts' },
+    difference: 'pair key changed across parent contexts',
+    corrupt(trace: ReadonlyArray<Observation>) {
+      const facades = trace.find((t) => t.checkpoint === checkpoint)!
+        .value as Array<Facade>
+      for (const { parent, rows } of facades) {
+        if (parent === 3 || (checkpoint === 'preload' && parent === 1)) continue
+        // Each of the first two parents has one matched numeric pair.
+        const pair = rows.find(
+          (row) => row.l !== undefined && typeof row.r === 'number',
+        )!
+        pair.key = pair.readable = 'renamed'
+      }
+      return trace
+    },
+  })),
 })
 
 /**
@@ -425,12 +1276,31 @@ const selectionHistoryArbitrary: fc.Arbitrary<SelectionHistory> = fc
     selectionKeysArbitrary,
     fc.string({ maxLength: 8 }),
   )
-  .map(([form, leftKeys, rightKeys, label]) => ({
-    ...form,
-    leftKeys,
-    rightKeys,
-    label,
-  }))
+  .map(
+    ([form, leftKeys, rightKeys, label]) => ({
+      ...form,
+      leftKeys,
+      rightKeys,
+      label,
+    }),
+    (value) => {
+      const { leftKeys, rightKeys, label, ...form } = value as SelectionHistory
+      return [
+        selectionForms.find(
+          (f) =>
+            f.join === form.join &&
+            f.shape === form.shape &&
+            f.selected === form.selected &&
+            f.composition === form.composition &&
+            f.customKey === form.customKey &&
+            f.collision === form.collision,
+        )!,
+        leftKeys,
+        rightKeys,
+        label,
+      ]
+    },
+  )
 const selectionState = (
   history: SelectionHistory,
   receiver: string,
@@ -519,6 +1389,7 @@ function checkSelections(
   actual: ReadonlyArray<readonly [Key, object]> | ReadonlyArray<object>,
   expected: ReadonlyArray<object>,
   inline: boolean,
+  customKey: boolean,
 ): void {
   const failures: Array<unknown> = []
   const check = (assertion: () => void) => {
@@ -538,6 +1409,10 @@ function checkSelections(
                 true,
               ),
             )
+            if (customKey)
+              oracleAssertion('explicit root getKey', () =>
+                expect(key).toBe(selectionCustomKey(row)),
+              )
             oracleAssertion(`published key equals Collection entry key`, () =>
               expect(
                 row.$key,
@@ -582,6 +1457,7 @@ function checkSelections(
 async function runSelectionHistory(
   history: SelectionHistory,
   observeCheckpoint: (state: string) => void = () => {},
+  rootKey = selectionCustomKey,
 ): Promise<void> {
   const makeRows = (keys: ReadonlyArray<Key>, unmatched: number) =>
     keys.map((id, index) => ({
@@ -649,7 +1525,7 @@ async function runSelectionHistory(
   }
   const root = createLiveQueryCollection({
     query: () => select(joined()),
-    ...(history.customKey ? { getKey: selectionCustomKey } : {}),
+    ...(history.customKey ? { getKey: rootKey } : {}),
   })
   const nested = createLiveQueryCollection((q) =>
     q.from({ parent: parents }).select(({ parent }) => {
@@ -709,6 +1585,7 @@ async function runSelectionHistory(
             receiver !== `root`,
           ),
           inline,
+          receiver === 'root' && history.customKey,
         )
       } catch (error) {
         failures.push(new Error(`${receiver}/${cut}`, { cause: error }))
@@ -717,7 +1594,9 @@ async function runSelectionHistory(
   }
   let finishMutation = async () => {}
   await withOracleCleanup(async () => {
-    await Promise.all([root.preload(), nested.preload()])
+    await preloadJoinedRows(() =>
+      Promise.all([root.preload(), nested.preload()]),
+    )
     check(`initial`)
     const source = history.selected === `left` ? left : right
     const sourceRows = () =>
@@ -819,7 +1698,9 @@ const driveSelectionHistory = (
   observe: Parameters<typeof recordAssertionJudgment>[2],
 ) =>
   recordAssertionJudgment(selectionProperty, plan, observe, () =>
-    judgeSelectionHistory(plan.history),
+    judgeSelectionHistory(plan.history).then(() => {
+      if (plan.history.customKey) observe('reach', 'explicit root getKey')
+    }),
   )
 
 oracleProperty({
@@ -847,11 +1728,41 @@ oracleProperty({
     arbitrary: selectionHistoryArbitrary,
     runs: 80,
     fixedSeeds: [15811743],
-    states: [],
-    constructed: [],
+    states: ['explicit root getKey'],
+    constructed: [
+      {
+        name: 'custom result keys',
+        enters: ['explicit root getKey'],
+        build: (base: SelectionHistory) => ({ ...base, customKey: true }),
+      },
+    ],
   },
   resolve: (history) => ({ history }),
   model: recordedAssertionJudgment,
   driver: driveSelectionHistory,
-  check: forwardAssertionJudgment,
+  check(_plan, _trace, judgment) {
+    // The adapter keeps the inner assertion name in the checkpoint.
+    return judgment.kind === 'pass'
+      ? judgment
+      : {
+          ...judgment,
+          difference: `${judgment.checkpoint}: ${judgment.difference}`,
+        }
+  },
+  calibrations: [
+    {
+      name: 'entry and readable key agree on the wrong root key',
+      law: selectionProperty,
+      difference: 'explicit root getKey',
+      history: { constructed: 'custom result keys' },
+      driver: (plan, observe) =>
+        recordAssertionJudgment(selectionProperty, plan, observe, () =>
+          runSelectionHistory(
+            plan.history,
+            undefined,
+            (row) => `wrong:${selectionCustomKey(row)}`,
+          ),
+        ),
+    },
+  ],
 })

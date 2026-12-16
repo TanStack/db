@@ -224,7 +224,6 @@
   "hasPendingJoinedWork": "c8",
   "builderDependencies": "c9",
   "getInstance": "da",
-  "literalKey": "dc",
   "localOnlyDirectWrite": "dd",
   "scheduleHandoff": "de",
   "SubsetDemandController": "df",
@@ -655,5 +654,6 @@
   "endPair": "ho",
   "getPairOrNext": "hK",
   "rawKeys": "h5",
-  "readonlyKeys": "h6"
+  "readonlyKeys": "h6",
+  "pendingMutation": "jS"
 }

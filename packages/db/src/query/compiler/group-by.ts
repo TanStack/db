@@ -35,7 +35,7 @@ import {
 import {
   INCLUDES_PUBLIC_KEY,
   attachRouteMetadata,
-  getNamespacedRouteMetadata,
+  getRouteMetadata,
   stripInternalCallbackMetadata,
 } from './route-metadata.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
@@ -187,11 +187,10 @@ function unwrapRepresentative<T>(
 function addCorrelationRouteIdentityToGroupKey(
   key: Record<string, unknown>,
   row: NamespacedRow,
-  mainSource: string,
   fields: InternalGroupFields,
   valueIdentity: ValueIdentity,
 ): void {
-  const route = getNamespacedRouteMetadata(row, mainSource)
+  const route = getRouteMetadata(row)
   key[fields.correlationIdentity] = valueIdentity.equality(
     route?.correlationKey,
   )
@@ -205,13 +204,12 @@ function addCorrelationRouteIdentityToGroupKey(
 /** One representative carries the whole route so both parts come from one row. */
 function addCorrelationRouteAggregate(
   aggregates: Record<string, any>,
-  mainSource: string,
   fields: InternalGroupFields,
   valueIdentity: ValueIdentity,
 ): void {
   aggregates[fields.route] = {
     preMap: ([, row]: [string, NamespacedRow]) => {
-      const route = getNamespacedRouteMetadata(row, mainSource)
+      const route = getRouteMetadata(row)
       // Members of one route share its correlation key and parent context
       // instances, so they consolidate into one contribution. A changed
       // parent builds a new context, which stays separate.
@@ -275,7 +273,7 @@ export function processGroupBy(
   const aggregates: Record<string, any> = {}
 
   if (mainSource) {
-    addCorrelationRouteAggregate(aggregates, mainSource, fields, valueIdentity)
+    addCorrelationRouteAggregate(aggregates, fields, valueIdentity)
   }
 
   const singleGroup = groupByClause.length === 0
@@ -320,13 +318,7 @@ export function processGroupBy(
     }
 
     if (mainSource) {
-      addCorrelationRouteIdentityToGroupKey(
-        key,
-        row,
-        mainSource,
-        fields,
-        valueIdentity,
-      )
+      addCorrelationRouteIdentityToGroupKey(key, row, fields, valueIdentity)
     }
 
     return key

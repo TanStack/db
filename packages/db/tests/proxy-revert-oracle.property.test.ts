@@ -1,6 +1,8 @@
+import fc from 'fast-check'
 import { describe, expect } from 'vitest'
 import { createChangeProxy } from '../src/proxy'
-import { oracleProperty, pass } from './oracle-property'
+import { asProductionError } from './oracle-error-observation'
+import { differs, oracleProperty, pass } from './oracle-property'
 import {
   FIELDS,
   FIXED_SEED,
@@ -17,6 +19,7 @@ import {
   nestedRoundTripArb,
   partialRevertArb,
   prim,
+  primArb,
   realize,
   realizeRoot,
   resolve,
@@ -100,9 +103,9 @@ import type {
  *   retained handle, and checks when that permission ends. Map and Set
  *   mutators are not mixed with assignments. Each mutator's own result
  *   belongs to `proxy-native-methods-oracle.property.test.ts`.
- * - An assignment of a value draft-equal to the current one is a no-op, so a
- *   handle retained before it stays attached. Native JavaScript would detach
- *   it; no law here decides that case.
+ * - A fresh replacement detaches an earlier handle even when the values
+ *   are draft-equal (maintainer decision, 2026-12-12). Draft equality
+ *   still determines whether the final value needs a patch.
  * - Top-level symbol keys are not written. `getChanges()` does not report
  *   them; the coverage map lists symbol writes as unsupported. Symbol keys
  *   inside nested objects are written.
@@ -453,6 +456,51 @@ describe(`draft revert oracle`, () => {
     check: checkHistory,
   })
 
+  // Restore either the stored reference or an equal object, then edit it.
+  // The revert must keep the following nested write off the stored row.
+  oracleProperty({
+    id: `proxy.replacement-revert`,
+    law: revertLaw,
+    owns: [`src/proxy.ts`],
+    histories: {
+      arbitrary: fc.record({
+        field: fc.constantFrom(...FIELDS),
+        value: primArb,
+        same: fc.boolean(),
+      }),
+      runs: 100,
+      fixedSeeds: [FIXED_SEED],
+      states: [`stored reference`, `fresh value`],
+      constructed: [true, false].map((same) => {
+        const name = same ? `stored reference` : `fresh value`
+        return {
+          name,
+          enters: [name],
+          build: (base: { field: Field; value: Primitive; same: boolean }) => ({
+            ...base,
+            same,
+          }),
+        }
+      }),
+    },
+    resolve: ({ field, value, same }): History => ({
+      original: { [field]: { k: `obj`, a: value } },
+      ops: [
+        { op: `set`, field, value: { k: `obj` } },
+        { op: `revert`, field, same },
+        { op: `nested`, field, key: `b`, value },
+      ],
+    }),
+    reached: ({ ops }) => [
+      ops[1]?.op === `revert` && ops[1].same
+        ? `stored reference`
+        : `fresh value`,
+    ],
+    model: historyExpectation,
+    driver: historyDriver,
+    check: checkHistory,
+  })
+
   oracleProperty({
     id: NESTED_ROUND_TRIPS,
     law: revertLaw,
@@ -786,10 +834,9 @@ describe(`draft revert oracle`, () => {
 //
 // Model: plain JavaScript values. A row is `{ x, f: { arr, g: { a } } }`. Each
 // step runs on a native copy. A retained handle is the array object it was
-// taken from; once `f.arr` holds another array, the handle is detached. An assignment of a value equal to the current one changes
-// nothing, as the set trap documents: the draft keeps its array, so the handle
-// and any native write stay attached. Native JavaScript would detach the
-// handle there; that difference is an open question, not a law of this block.
+// taken from. Both assignment actions supply a new array. A later push
+// through the old handle distinguishes the arrays even when their contents
+// match at assignment time (maintainer decision, 2026-12-12).
 //
 // Law, checked after the last step:
 // - `x` is reported exactly when it differs from the original.
@@ -830,9 +877,6 @@ function nativeModel(history: NativeHistory): {
       case `restoreArr`: {
         const next =
           action.op === `assignArr` ? action.items : history.original.f.arr
-        // An assignment of an equal value is a no-op: the draft keeps its
-        // array, so a retained handle stays attached.
-        if (sameRowPart(next, row.f.arr)) break
         wroteF = true
         row.f.arr = [...next]
         break
@@ -963,7 +1007,7 @@ function checkNativeHistory(
 
 const nativeRevertLaw = {
   ...revertLaw,
-  statement: `Array mutators, assignments, and detached handles preserve the existing final row and permitted change-report law.`,
+  statement: `A fresh array detaches the old handle even when equal. Array mutators and assignments preserve the native final row and permitted change report.`,
   limits: `The existing bounded numeric native-history grammar; Map and Set mutators are not mixed with assignments.`,
 }
 
@@ -994,9 +1038,31 @@ describe(`draft revert oracle: native mutators mixed with assignments`, () => {
     owns: [`src/proxy.ts`],
     histories: {
       arbitrary: nativeHistoryArb,
+      states: ['equal replacement'],
+      constructed: [
+        {
+          name: 'equal replacement',
+          enters: ['equal replacement'],
+          build: ({ original }: NativeHistory): NativeHistory => ({
+            original,
+            ops: [
+              { op: 'retain' },
+              { op: 'assignArr', items: [...original.f.arr] },
+              { op: 'pushHandle', v: original.x },
+            ],
+          }),
+        },
+      ],
       runs: 400,
       fixedSeeds: [FIXED_SEED],
     },
+    reached: ({ original, ops }) =>
+      ops[0]?.op === 'retain' &&
+      ops[1]?.op === 'assignArr' &&
+      sameRowPart(original.f.arr, ops[1].items) &&
+      ops[2]?.op === 'pushHandle'
+        ? ['equal replacement']
+        : [],
     model: nativeModel,
     driver: (history, observe) => observe(`final`, driveNative(history)),
     check: checkNativeHistory,
@@ -1084,4 +1150,217 @@ describe(`draft revert oracle: native mutators mixed with assignments`, () => {
             }),
     })),
   })
+})
+
+// A backedge denotes the live root. Own key presence distinguishes an
+// insertion of undefined from no write. A copied buffer is never written,
+// even if a nested edit forces the draft to inspect its siblings.
+type LinkedRow = {
+  x?: number
+  added?: number | undefined
+  item: { x: number }
+  buffer?: unknown
+  self: LinkedRow
+}
+const rootEdits = {
+  restoreSelf(row, x, source) {
+    void row.item
+    Reflect.deleteProperty(row, 'self')
+    row.self = source
+    row.x = x + 1
+  },
+  nullDelete: (row) => {
+    row.item.x++
+    delete row.x
+  },
+  nestedDelete: (row) => {
+    row.item.x++
+    delete row.x
+  },
+  frozenRead: (row) => {
+    Object.freeze(row)
+    void row.item.x
+  },
+  mapBuffer: (row) => {
+    row.item.x++
+  },
+  setBuffer: (row) => {
+    row.item.x++
+  },
+  nestedBuffer: (row) => {
+    row.item.x++
+  },
+  sharedBuffer: (row) => {
+    row.item.x++
+  },
+  view: (row) => {
+    row.item.x++
+  },
+  remove: (row) => {
+    delete row.self.x
+  },
+  insert: (row) => {
+    row.self.added = undefined
+  },
+  restore: (row, x) => {
+    delete row.x
+    row.self.x = x + 1
+  },
+  direct: (row, x) => {
+    delete row.self.x
+    row.x = x + 1
+  },
+  nested: (row) => {
+    row.item.x++
+  },
+  revert: (row) => {
+    row.item.x++
+    row.item.x--
+  },
+  scalar: (row, x) => {
+    row.item.x++
+    row.item.x--
+    row.x = x + 1
+  },
+} satisfies Record<
+  string,
+  (row: LinkedRow, x: number, source: LinkedRow) => void
+>
+type RootEdit = keyof typeof rootEdits
+const rootPaths = Object.keys(rootEdits) as Array<RootEdit>
+function linkedRow(x: number, opaque = true, path?: RootEdit) {
+  const row = {
+    x,
+    item: { x },
+    ...(opaque && { buffer: new ArrayBuffer(4) }),
+  } as LinkedRow
+  if (path === 'mapBuffer') row.buffer = new Map([[1, new ArrayBuffer(1)]])
+  if (path === 'setBuffer') row.buffer = new Set([new ArrayBuffer(1)])
+  if (path === `nestedBuffer`) row.buffer = { data: new ArrayBuffer(1) }
+  if (path === `sharedBuffer`) row.buffer = new SharedArrayBuffer(1)
+  if (path === `view`) row.buffer = new DataView(new ArrayBuffer(1))
+  if (path === 'nullDelete') Object.setPrototypeOf(row, null)
+  row.self = row
+  return row
+}
+
+function linkedFields(row: LinkedRow) {
+  return [
+    Object.hasOwn(row, `x`),
+    row.x,
+    Object.hasOwn(row, `added`),
+    row.added,
+    row.item.x,
+  ]
+}
+
+oracleProperty({
+  id: `proxy.root-edits`,
+  owns: [`src/proxy.ts`],
+  work: { ratio: 1 },
+  law: {
+    statement: `For every read or write through the root or its backedge the draft has native own keys, the patch reports every changed key including deletions, and it omits unwritten members.`,
+    authority: `The draft revert law above and the cycle law in proxy-oracle.test.ts.`,
+    limits: `A direct self link, two scalar keys, a nested member and one opaque sibling. A written but reverted item may repeat its original value.`,
+  },
+  histories: {
+    arbitrary: fc.record({
+      path: fc.constantFrom(...rootPaths),
+      opaque: fc.boolean(),
+      x: fc.integer(),
+    }),
+    states: rootPaths,
+    constructed: rootPaths.map((path) => ({
+      name: path,
+      enters: [path],
+      build: (base: { path: RootEdit; x: number; opaque: boolean }) => ({
+        ...base,
+        path,
+      }),
+    })),
+    fixed: rootPaths.map((path) => ({
+      name: path,
+      history: {
+        path,
+        x: 1,
+        opaque: [`nested`, `revert`, `scalar`].includes(path),
+      },
+    })),
+    fixedSeeds: [2491],
+    runs: 100,
+  },
+  model: ({ path, x }) => {
+    const row = linkedRow(x)
+    rootEdits[path](row, x, row)
+    return {
+      live: linkedFields(row),
+      back: linkedFields(row),
+      sameRoot: true,
+      reportedLink: linkedFields(row),
+      stored: linkedFields(linkedRow(x)),
+      x: [row.x !== x, row.x !== x ? row.x : undefined],
+      added: [Object.hasOwn(row, `added`), row.added],
+      item: row.item.x,
+      spuriousSelf: false,
+      unwrittenItem: false,
+      buffer: false,
+    }
+  },
+  driver: ({ path, x, opaque }, observe) => {
+    try {
+      const row = linkedRow(x, opaque, path)
+      const { proxy, getChanges } = createChangeProxy(row)
+      rootEdits[path](proxy, x, row)
+      const patch = getChanges()
+      observe(`reach`, path)
+      observe(`report`, {
+        live: linkedFields(proxy),
+        back: linkedFields(proxy.self),
+        sameRoot: proxy.self === proxy,
+        // Omission may preserve a link. An included link must describe
+        // the same root as the one visible at the end of the callback.
+        reportedLink: Object.hasOwn(patch, 'self')
+          ? patch.self && linkedFields(patch.self)
+          : linkedFields(proxy.self),
+        stored: linkedFields(row),
+        x: [Object.hasOwn(patch, `x`), patch.x],
+        added: [Object.hasOwn(patch, `added`), patch.added],
+        item: Object.hasOwn(patch, `item`) ? patch.item.x : row.item.x,
+        unwrittenItem: path === `frozenRead` && Object.hasOwn(patch, `item`),
+        spuriousSelf:
+          [
+            `revert`,
+            `direct`,
+            `restore`,
+            `insert`,
+            `remove`,
+            `frozenRead`,
+          ].includes(path) && Object.hasOwn(patch, `self`),
+        buffer: Object.hasOwn(patch, `buffer`),
+      })
+    } catch (error) {
+      observe(`report`, asProductionError(error))
+    }
+  },
+  check: (_, trace, expected) =>
+    differs(`report`, `root edits`, trace.at(-1)?.value, expected) ?? pass,
+  calibrations: [
+    {
+      name: `missing insertion`,
+      law: `root edits`,
+      history: { constructed: `insert` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  added: [false, undefined],
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })
