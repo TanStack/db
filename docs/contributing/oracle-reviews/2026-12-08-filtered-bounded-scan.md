@@ -1571,6 +1571,78 @@ CR-30 "we definitely should support that for true cursor pagination", CR-27
   WHERE equality, which leaves `2n` beside `2` to the cursor page that
   follows it; no oracle judges that request on SQLite.
 
+### CR-30 gap closure: the filtered continuation and the cursor wire
+
+Gap run `504ee10778a0` (`--diff-base 46e73f0b7`, seed 25500001) killed 36
+of 41 mutants on changed lines and left five gaps. Each is closed below.
+Run `bd4ea50d0690` judged the five with the extended oracles and unchanged
+production; run `8065935bf469` judged the two wire mutants after the new
+property was registered; run `11db906cff46` is the final changed-lines run.
+
+- **Law:** `sqlite-persistence.cursor-continuation` (strengthened: the live
+  query may have a WHERE, and the request may also reach the adapter frozen
+  after `validateRemoteSubsetOptions`; "without a WHERE" left its limits).
+  `sqlite-persistence.mixed-kind-order` (domain widened: its window and
+  cursor requests may also be projected or validated, citing the wire's
+  "complete semantics" and the issue-2034 "read-only input behavior").
+  `sqlite-persistence.cursor-wire-admission` (new property in
+  `remote-subset-wire-cursor-oracle.test.ts`): both wire calls return for a
+  cursor of `whereFrom`, `whereCurrent`, `lastKey` and `boundary`, frozen or
+  not, and throw `RemoteSubsetWireValueError` at `options.cursor.<name>` for
+  one stray own property; authority `RemoteSubsetWireCursor` and the
+  issue-2034 validation law ("the existing accepted domain, exact rejection
+  paths, and read-only input behavior"). The two law-domain changes are for
+  the maintainer to confirm.
+- **Reach** (fixed seed, 50 generated continuations, 100 generated wire
+  histories): a WHERE-excluded row before the boundary 11, in its tie 6,
+  among the first `limit` rows after it 9; a validated frozen request with a
+  boundary 14; a boundary-less cursor across the wire beside a held row 7
+  (of 50 order histories); a stray holding undefined 45, a stray named like
+  a request field 46, a stray before `whereFrom` 42, a frozen request with a
+  boundary 8, an admitted cursor with `lastKey` and `boundary` 9. Each state
+  also has a constructed history, entered in both campaigns.
+- **Before → after**, per gap:
+  1. `sqlite-core-adapter.ts:M1536` (the boundary read without `where`),
+     not-distinguished in `504ee10778a0` → killed in `bd4ea50d0690` by
+     `cursor-continuation`. Calibration `pages from the boundary without the
+     WHERE` fails on `a filtered continuation between excluded rows`.
+  2. `sqlite-core-adapter.ts:M1545` (`sign > 0` → `sign >= 0` after
+     `sign === 0` returned), not-infected in both earlier runs. Production
+     now reads `return sign >= 0 && (sign === 0 || after-- > 0)`, the same
+     rows. In `11db906cff46` all six mutants of the line are killed by
+     `cursor-continuation`: `&&`↔`||` both ways, `>=` → `>`, `===` → `!==`,
+     `after-- > 0` → `>= 0`, and the undefined return. Shipped bytes of the
+     esbuild-minified adapter: +3 raw, +2 gzip, −1 Brotli.
+  3. `remote-subset-wire.ts:M286` (no `assertAllowedProperties` for the
+     cursor), not-distinguished in `504ee10778a0` and `bd4ea50d0690` (the new
+     file had not loaded: its property id was not registered) → killed in
+     `8065935bf469` by `cursor-wire-admission` on `a stray Boundary holding
+     undefined`. Calibration `drops a stray` fails the same law.
+  4. `remote-subset-wire.ts:M312` (`boundary.present` → `true`, an own
+     `boundary: undefined` on a boundary-less projected cursor),
+     not-observed → killed in `bd4ea50d0690` by `mixed-kind-order`, whose
+     cursor route now crosses the wire. Calibration `adds an undefined
+     boundary across the wire` fails it.
+  5. `remote-subset-wire.ts:M315` (`!state.validateOnly` → `true`),
+     branch-never-taken → killed in `bd4ea50d0690` by `cursor-continuation`
+     and in `8065935bf469` by `cursor-wire-admission`. In validation the
+     projected cursor is the caller's, and `projectWireValue` returns the
+     caller's value, so the mutant's write is the same value: only a frozen
+     cursor shows it, as a TypeError. Calibrations `writes the boundary back
+     to a validated cursor` and `writes the boundary back to a frozen cursor`
+     fail.
+- **Final:** `11db906cff46`, 41 of 41 mutants on changed lines killed, 0
+  gaps; the baseline passed in all 23 oracle files (the four
+  `sync-metadata-*` oracles left out by a scratch config, as before).
+  M1527, M1529, M1547 and M1561 each ran about 20 minutes before the
+  runner's backstop.
+- **Limits:** the WHERE is one equality on a stored boolean field; a WHERE
+  that keeps no row resolves to a continuation without it. Wire calls run
+  in this process, without a coordinator. Stray names are identifiers; no
+  symbol keys, accessors, several strays or invalid `lastKey` and
+  `boundary` values. The ordered loader's tie acquisition is still not
+  judged on SQLite.
+
 ### CR-27: a collation that deletes a row during a snapshot
 
 - **Law:** `cursor.deleting-order-callback` (new). See the coverage map
