@@ -91,7 +91,7 @@ function TodoList() {
 }
 ```
 
-**Never read `loaded()` in a component body.** The body runs once, so under `<Loading>` the boundary re-runs the component to retry the read, and in Solid 2.0.4 that retry never lets the load finish: the component spins until the page runs out of memory. Read the gate in JSX, a memo, an effect or an event handler, where the boundary re-derives it:
+**Never read `loaded()` in a component body.** The body runs once, so under `<Loading>` the boundary re-runs the component to retry the read: in Solid 2.0.4 that retry never lets the load finish, and in 2.0.5, in a development build, a direct body read fails the mount at once (`PENDING_ASYNC_UNTRACKED_READ`) while one through `isPending` in the body still loops. Read the gate in JSX, a memo, an effect or an event handler, where the boundary re-derives it. Until the first load has settled, that read belongs under a `<Loading>`: outside every boundary it defers the mount of the whole root until the load settles (`ASYNC_OUTSIDE_LOADING_BOUNDARY`), so nothing else on the page renders either.
 
 ```tsx
 function TodoList() {
@@ -101,7 +101,11 @@ function TodoList() {
   const rows = query.loaded()
 
   // Good: the boundary retries the read in JSX
-  return <For each={query.loaded()}>{(todo) => <li>{todo.text}</li>}</For>
+  return (
+    <Loading fallback={<p>Loading…</p>}>
+      <For each={query.loaded()}>{(todo) => <li>{todo.text}</li>}</For>
+    </Loading>
+  )
 }
 ```
 
@@ -109,7 +113,7 @@ Once content has rendered, revalidation keeps it visible — no fallback flash w
 
 ### isPending for revalidation progress
 
-Solid v2's `isPending` reads the `loaded` accessor to report an in-flight change without a boundary. The same rule as for the gate holds: keep the read in JSX or a memo, never in a component body.
+Solid v2's `isPending` reads the `loaded` accessor to report an in-flight change without a boundary. The same rule as for the gate holds: keep the read in JSX or a memo, never in a component body. That is for a change after the first load; until the first load has settled, the read belongs under a `<Loading>`, because outside every boundary it defers the mount of the whole root.
 
 ```tsx
 import { isPending } from 'solid-js'

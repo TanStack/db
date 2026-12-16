@@ -60,10 +60,12 @@ type Result<TRows, TRow, TCollection, TEnabled extends boolean = true> =
   isEnabled: TEnabled
   /**
    * The rows once the first load has settled. Reading it before that throws
-   * `NotReadyError`, so call it under `<Loading>`, in JSX, a memo, an effect
-   * or an event handler, never in a component body: the boundary re-runs a
-   * component whose body threw, and in Solid 2.0.4 that loop never lets the
-   * load finish.
+   * `NotReadyError`, so until then call it under `<Loading>`, in JSX, a memo,
+   * an effect or an event handler, never in a component body: the boundary
+   * re-runs a component whose body threw, and in Solid 2.0.4 that loop never
+   * lets the load finish (in a development build of 2.0.5 a direct body
+   * read fails the mount at once instead). Outside every boundary, a read during the first load
+   * defers the mount of the whole root until the load settles.
    *
    * ```tsx
    * <Loading fallback={<Spinner />}>

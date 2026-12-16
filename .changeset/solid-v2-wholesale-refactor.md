@@ -42,7 +42,7 @@ Wrapping that read in a boundary no longer shows a fallback.
 
 To wait for the first load, read `query.loaded()` inside a `<Loading>`
 boundary. It throws `NotReadyError` until the query's first load has settled,
-then returns the rows exactly like `query()`, so it feeds `<For>` directly. Read it in JSX, a memo, an effect or an event handler, never in a component body: a body read makes the boundary re-run the component in a loop that never lets the load finish.
+then returns the rows exactly like `query()`, so it feeds `<For>` directly. Read it in JSX, a memo, an effect or an event handler, never in a component body: a body read makes the boundary re-run the component in a loop that never lets the load finish (in a development build of Solid 2.0.5 a direct body read fails the mount at once instead). Until the first load has settled, the read belongs under `<Loading>`: outside every boundary it defers the mount of the whole root.
 
 ```tsx
 <Loading fallback={<div>Loading…</div>}>
