@@ -159,11 +159,6 @@ export class Scheduler {
 export const transactionScopedScheduler = new Scheduler()
 
 let activePublicationContext: SchedulerContextId | undefined
-let activePublicationFailure: { error: unknown } | undefined
-
-function getActivePublicationFailure(): { error: unknown } | undefined {
-  return activePublicationFailure
-}
 
 /**
  * Returns the Collection publication that currently owns synchronous change
@@ -174,45 +169,25 @@ export function getActivePublicationContext(): SchedulerContextId | undefined {
   return activePublicationContext
 }
 
-/** Report a listener failure after the whole publication graph has drained. */
-export function recordPublicationError(error: unknown): void {
-  if (activePublicationContext === undefined) throw error
-  activePublicationFailure ??= { error }
-}
-
 /**
  * Runs one synchronous Collection publication inside a scheduler context.
  * Nested publications share the outer context, so downstream live queries run
  * only after every subscriber to the original committed batch has observed it.
+ * A subscriber's throw never reaches this boundary: the delivery itself
+ * reports it uncaught (issue #2602).
  */
 export function withPublicationContext<T>(publish: () => T): T {
   if (activePublicationContext !== undefined) return publish()
 
   const contextId = Symbol(`collection-publication`)
   activePublicationContext = contextId
-  activePublicationFailure = undefined
-  let result!: T
-  let listenerFailure: { error: unknown } | undefined
   try {
-    result = publish()
+    const result = publish()
     transactionScopedScheduler.flush(contextId)
-    listenerFailure = getActivePublicationFailure()
-  } catch (error) {
-    try {
-      transactionScopedScheduler.clear(contextId)
-    } catch {
-      // Keep the earlier publication or graph failure.
-    }
-    // Keep the first reported failure, including one from an earlier listener.
-    const publicationFailure = getActivePublicationFailure()
-    if (publicationFailure) {
-      throw publicationFailure.error
-    }
-    throw error
+    return result
   } finally {
+    // A failed publication or graph leaves no queued work behind.
+    transactionScopedScheduler.clear(contextId)
     activePublicationContext = undefined
-    activePublicationFailure = undefined
   }
-  if (listenerFailure) throw listenerFailure.error
-  return result
 }

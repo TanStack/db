@@ -394,7 +394,16 @@ class Partition {
     }
     for (const [group, groupChanges] of touched) {
       group.revision = ++this.clock
-      for (const listener of [...group.listeners]) listener(groupChanges)
+      // Each listener gets its own call, and a throw is reported uncaught,
+      // as the status listeners above: a view's bug stops neither its other
+      // subscribers nor the writer (issue #2602).
+      for (const listener of [...group.listeners]) {
+        try {
+          listener(groupChanges)
+        } catch (error) {
+          reportUncaught(error)
+        }
+      }
       this.dropIfUnused(group)
     }
   }

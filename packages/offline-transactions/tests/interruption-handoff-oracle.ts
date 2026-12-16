@@ -44,10 +44,10 @@ import type {
  * Replacing the affected Collection while retaining an unused ancillary
  * Collection does not authorize completion of old callers or snapshots.
  * An unrelated Collection waiting for the same ID must not receive the result.
- * A subscriber exception must leave the processing promise after every owner
- * receives its outcome. Authority: public Transaction.touchCollection() promises
- * that every Collection recomputes before the first error is thrown. The
- * executor's existing Collection refresh barrier receives that exception.
+ * A subscriber exception changes nothing for anyone else (issue #2602, the
+ * DOM EventTarget model): the processing promise settles normally after every
+ * owner receives its outcome, and the exception is reported uncaught. The
+ * driver captures that report beside its other observations.
  *
  * Limits: one runtime/package copy, surviving Collection objects,
  * and one issued executor at a time. This is not cross-tab Promise transport or
@@ -168,6 +168,19 @@ async function driveHandoff(
   let subscriberCalls = 0
   const subscriberError = new Error(`subscriber failed`)
   let subscriberErrorReported = false
+  // A change subscriber's throw never reaches the processing promise; core
+  // reports it uncaught (issue #2602). Count that report, rethrowing any
+  // other uncaught failure so it stays observable.
+  const queueMicrotask = globalThis.queueMicrotask.bind(globalThis)
+  globalThis.queueMicrotask = (callback) =>
+    queueMicrotask(() => {
+      try {
+        callback()
+      } catch (error) {
+        if (error === subscriberError) subscriberErrorReported = true
+        else throw error
+      }
+    })
   let reconciled = false
   let issuedProcessing: Promise<unknown> | null | undefined
   const deletionFault = { happened: false }
@@ -481,12 +494,16 @@ async function driveHandoff(
       detector.online = true
       detector.notifyOnline()
     }
-    // The public refresh barrier is the actual execution batch. Observe its
-    // rejection without changing the caller's independently owed outcome or
-    // requiring a particular diagnostic message or console sink.
+    // The public refresh barrier is the actual execution batch. A subscriber
+    // exception no longer rejects it (issue #2602): the promise settles
+    // normally, and the driver observes the uncaught report above.
     void (issuedProcessing ?? collection.deferDataRefresh)?.catch(
       (error: unknown) => {
-        if (error === subscriberError) subscriberErrorReported = true
+        if (error === subscriberError)
+          throw new Error(
+            `the refresh barrier rejected with the subscriber error`,
+            { cause: error },
+          )
       },
     )
     for (const index of ids.keys()) {
@@ -496,10 +513,9 @@ async function driveHandoff(
       await reachHandoff(() => deletions.includes(index), `deletion ${index}`)
       capture(`deletion held`, index)
       // Target restored-snapshot cleanup. The review campaign also throws
-      // before a queued peer, to check eventual peer progress after the batch
-      // error. Core's
-      // live manual commit may itself throw a subscriber error while its receipt
-      // fulfils; that separate publication contract belongs to core's oracle.
+      // before a queued peer, to check eventual peer progress past the
+      // throwing subscriber. Core reports the throw uncaught; the offline
+      // settlement contract belongs to this oracle.
       if (
         plan.subscriberThrows &&
         plan.origin === `restored` &&
@@ -618,6 +634,7 @@ async function driveHandoff(
     transactions.length = 0
     warn.mockRestore()
     unhandled.cleanup()
+    globalThis.queueMicrotask = queueMicrotask
     if (!resources || primaryFailure)
       await cleanupOfflineOracle(
         [

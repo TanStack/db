@@ -1,6 +1,6 @@
 import { NegativeActiveSubscribersError } from '../errors'
-import { recordPublicationError, withPublicationContext } from '../scheduler.js'
-import { runAllCallbacks } from '../utils/callbacks.js'
+import { withPublicationContext } from '../scheduler.js'
+import { runAllCallbacksUncaught } from '../utils/callbacks.js'
 import {
   createSingleRowRefProxy,
   toExpression,
@@ -101,15 +101,13 @@ export class CollectionChangesManager<
    */
   public emitEmptyReadyEvent(): void {
     withPublicationContext(() => {
-      try {
-        runAllCallbacks(
-          [...this.changeSubscriptions].map(
-            (subscription) => () => subscription.emitEvents([]),
-          ),
-        )
-      } catch (error) {
-        recordPublicationError(error)
-      }
+      // A subscriber that only listens cannot change what ready means for
+      // the others: each throw is reported uncaught (issue #2602).
+      runAllCallbacksUncaught(
+        [...this.changeSubscriptions].map(
+          (subscription) => () => subscription.emitEvents([]),
+        ),
+      )
     })
   }
 
@@ -279,11 +277,10 @@ export class CollectionChangesManager<
       if (rawEvents.length === 0) {
         callbacks.unshift(...layoutListeners)
       }
-      try {
-        runAllCallbacks(callbacks)
-      } catch (error) {
-        recordPublicationError(error)
-      }
+      // A subscriber that only listens cannot change what this batch means
+      // for the others or for the writer: each throw is reported uncaught
+      // (issue #2602).
+      runAllCallbacksUncaught(callbacks)
     })
   }
 

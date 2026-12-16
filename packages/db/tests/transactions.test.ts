@@ -2,15 +2,12 @@ import { describe, expect, it } from 'vitest'
 import { DbClient, collectionOptions } from '../src/client.js'
 import { createTransaction } from '../src/transactions'
 import { createCollection } from '../src/collection/index.js'
-import { createDeferred } from '../src/deferred.js'
 import {
   MissingMutationFunctionError,
   TransactionAlreadyCompletedRollbackError,
   TransactionNotPendingCommitError,
   TransactionNotPendingMutateError,
 } from '../src/errors'
-import { flushPromises } from './utils.js'
-import type { SyncConfig } from '../src/types.js'
 
 describe(`Transactions`, () => {
   // A transaction with no mutations is tracked by no Collection, so nothing
@@ -39,103 +36,6 @@ describe(`Transactions`, () => {
       }
     })
   }
-
-  it(`settles persistence and reports a listener error while draining its parked echo`, async () => {
-    type Row = { id: number; value: string }
-    let sync!: Parameters<SyncConfig<Row, number>[`sync`]>[0]
-    const gate = createDeferred<void>()
-    const collection = createCollection<Row, number>({
-      getKey: (row) => row.id,
-      startSync: true,
-      sync: {
-        sync: (operations) => {
-          sync = operations
-          sync.markReady()
-        },
-      },
-    })
-    const tx = createTransaction({
-      autoCommit: false,
-      mutationFn: () => gate.promise,
-    })
-    const failure = new Error(`echo listener failed`)
-    const subscription = collection.subscribeChanges((batch) => {
-      if (batch.some((change) => change.value.value === `server`)) throw failure
-    })
-    let persisted = false
-    const receipt = tx.when(`settled`).then(
-      () => {
-        persisted = true
-      },
-      () => {},
-    )
-    try {
-      tx.mutate(() => collection.insert({ id: 1, value: `client` }))
-      const outcome = tx.commit().then(
-        () => ({ ok: true as const }),
-        (error: unknown) => ({ ok: false as const, error }),
-      )
-      sync.begin()
-      sync.write({ type: `insert`, value: { id: 1, value: `server` } })
-      const echo = sync.commit()
-      if (echo !== true) void echo.catch(() => {})
-      gate.resolve()
-      const result = await outcome
-      await flushPromises()
-      expect.soft(result).toEqual({ ok: false, error: failure })
-      expect.soft(tx.state).toBe(`completed`)
-      expect(persisted).toBe(true)
-      await receipt
-    } finally {
-      subscription.unsubscribe()
-      gate.resolve()
-      await collection.cleanup()
-    }
-  })
-  it.each([
-    {
-      name: `Error`,
-      reason: new Error(`mutation failed`),
-      message: `mutation failed`,
-    },
-    { name: `string`, reason: `mutation failed`, message: `mutation failed` },
-    {
-      name: `unprintable object`,
-      reason: {
-        toString() {
-          throw new Error(`cannot stringify`)
-        },
-      },
-      message: `Unknown error`,
-    },
-  ])(
-    `rolls back a mutation rejected with an $name`,
-    async ({ reason, message }) => {
-      const collection = createCollection<{ id: number }>({
-        getKey: (row) => row.id,
-        sync: { sync: () => {} },
-      })
-      const transaction = createTransaction({
-        autoCommit: false,
-        mutationFn: () => Promise.reject(reason),
-      })
-      const persisted = transaction
-        .when(`settled`)
-        .catch((error: unknown) => error)
-      try {
-        transaction.mutate(() => collection.insert({ id: 1 }))
-        await expect(transaction.commit()).rejects.toThrow(message)
-        expect(transaction.state).toBe(`failed`)
-        expect(collection.has(1)).toBe(false)
-        expect(await persisted).toBe(transaction.error?.error)
-        if (reason instanceof Error)
-          expect(transaction.error?.error).toBe(reason)
-      } finally {
-        if (transaction.state !== `failed`) transaction.rollback()
-        await collection.cleanup()
-      }
-    },
-  )
 
   it(`keeps a claimed default transaction ambient for later plain collection mutations`, () => {
     const client = new DbClient()

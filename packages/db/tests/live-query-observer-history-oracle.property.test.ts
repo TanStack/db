@@ -733,9 +733,10 @@ type RunOptions = {
  *
  * Generated subscribe, unsubscribe, publish, and dispose histories drive both
  * granular and wholesale observers. The driver compares exact listener order,
- * multiplicity, raw batches, reconstructed rows, bootstrap flags, and the first
- * surfaced error after every command. Fixed histories prove every command and
- * reaction is reachable; observation mutants calibrate the comparisons.
+ * multiplicity, raw batches, reconstructed rows, bootstrap flags, and, for a
+ * throwing reaction, a normally returning publish with the throw reported
+ * uncaught (issue #2602). Fixed histories prove every command and reaction is
+ * reachable; observation mutants calibrate the comparisons.
  *
  * Hydration, status scheduling, resource ownership, and multi-row layout have
  * separate focused owners. This model stays one-row on purpose: listener
@@ -749,7 +750,7 @@ type RunOptions = {
 | publication eligibility | subscribe, unsubscribe, add/remove peer during dispatch | notify -> emit -> flushPublications | exact target order, multiplicity, raw batch, reconstructed/direct rows after each command | this generated oracle |
 | FIFO reentry | a listener publishes one nested update | emit -> publicationQueue -> flushPublications | outer delivery precedes nested delivery for every eligible listener | this generated oracle; one nested level per command |
 | disposal | top-level or listener-triggered disposal | dispose -> detach/queue clear | in-flight cutoff and absence of later delivery | this generated oracle |
-| listener failures | ordinary/reentrant/dispose, two failures, thrown undefined | flushPublications failure capture | peer rows and first rethrown error | focused `live-query-observer.test.ts` test `delivers peer publications before reporting a listener failure`; not duplicated here beyond one throwing reactor |
+| listener failures | ordinary/reentrant/dispose, two failures, thrown undefined | flushPublications failure capture | peer rows, one uncaught report per throwing listener, and no surfaced error | this generated oracle and the core publication owner (issue #2602) |
 | logical subscription identity | same callback subscribed twice | SubscriptionRecord lifecycle | independent teardown/call count | focused `live-query-observer.test.ts` test `treats two subscriptions with the same callback as independent` |
 | readiness/stale ready | unsubscribe/resubscribe and dispose before markReady | status listener -> notify(undefined) | exact ready-notify count | focused `live-query-observer.test.ts` tests `fires the ready notify once...`, `emits exactly one post-bootstrap...`; stale-ready calibration below |
 | hydration handoff | server seed followed by live readiness | DbClient hydrate -> syncHydrationState/handoffHydrationSeed | atomic visible rows/batch at handoff | focused `live-query-observer.test.ts` tests `shows a hydrated result...` and `delivers an atomic hydrated-to-live diff...` |
@@ -1148,6 +1149,20 @@ async function runHistory(
   }
 
   let failure: { error: unknown } | undefined
+  // The throwing listener's failure reaches no caller; core reports it
+  // uncaught (issue #2602). Collect each report, and every other uncaught
+  // failure stays collected too so the comparison rejects it.
+  const queueMicrotask = globalThis.queueMicrotask.bind(globalThis)
+  const uncaught: Array<unknown> = []
+  const predictedFailures: Array<unknown> = []
+  globalThis.queueMicrotask = (callback) =>
+    queueMicrotask(() => {
+      try {
+        callback()
+      } catch (error) {
+        uncaught.push(error)
+      }
+    })
   try {
     for (const [checkpoint, nextCommand] of history.entries()) {
       if (nextCommand.type === `subscribe`) {
@@ -1189,9 +1204,13 @@ async function runHistory(
         } catch (error) {
           caught = error
         }
+        // The throwing listener's failure never reaches the writer (issue
+        // #2602): the publish returns normally and the failure is reported
+        // uncaught, compared once the history ends.
         oracleAssertion(`runHistory:1184`, () =>
-          expect(caught).toBe(expectedOutcome.failure),
+          expect(caught).toBeUndefined(),
         )
+        if (expectedOutcome.failure) predictedFailures.push(expectedOutcome.failure)
         armed = undefined
       }
 
@@ -1229,6 +1248,13 @@ async function runHistory(
     }
   } catch (error) {
     failure = { error }
+  }
+  globalThis.queueMicrotask = queueMicrotask
+  if (!failure) {
+    for (let index = 0; index < 5; index++) await Promise.resolve()
+    oracleAssertion(`runHistory:throwing listener reports uncaught`, () =>
+      expect(uncaught).toEqual(predictedFailures),
+    )
   }
   await finishHistory(
     [() => observer.dispose(), () => source.cleanup()],

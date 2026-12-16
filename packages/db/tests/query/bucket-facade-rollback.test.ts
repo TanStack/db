@@ -327,41 +327,6 @@ describe(`bucket facade rollback`, () => {
   })
   // A throwing subscriber of one facade must not keep another facade's
   // deferral open. Each facade publishes, then the first error is rethrown.
-  it(`publishes every facade when one facade's subscriber throws`, async () => {
-    const driver = new Driver()
-    await withCleanup(
-      () => {
-        driver.send([
-          { type: `activate`, bucket: `b0` },
-          { type: `activate`, bucket: `b1` },
-          { type: `insert`, bucket: `b0`, id: 1, v: 1, rank: 1 },
-          { type: `insert`, bucket: `b1`, id: 1, v: 1, rank: 1 },
-        ])
-        driver.adapter.flush().publish()
-        const subscriberError = new Error(`subscriber failure`)
-        const throwing = driver.entry(`b0`)!.collection.subscribeChanges(() => {
-          throw subscriberError
-        })
-        const keys: Array<number> = []
-        driver
-          .entry(`b1`)!
-          .collection.subscribeChanges((changes) =>
-            keys.push(...changes.map((change) => change.key)),
-          )
-        driver.send([
-          { type: `insert`, bucket: `b0`, id: 2, v: 1, rank: 2 },
-          { type: `insert`, bucket: `b1`, id: 2, v: 1, rank: 2 },
-        ])
-        expect(() => driver.adapter.flush().publish()).toThrow(subscriberError)
-        expect(keys).toEqual([2])
-        throwing.unsubscribe()
-        driver.send([{ type: `insert`, bucket: `b1`, id: 3, v: 1, rank: 3 }])
-        driver.adapter.flush().publish()
-        expect(keys).toEqual([2, 3])
-      },
-      () => driver.cleanup(),
-    )
-  })
   // A failed flush whose restore also throws still discards every deferral,
   // so the facade publishes the next successful flush.
   it(`keeps publishing a facade after its restore throws`, async () => {

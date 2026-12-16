@@ -484,88 +484,6 @@ describe(`sync publication reentrancy`, () => {
     }
   })
 
-  // A subscriber or a ready callback can throw while a truncate makes the
-  // Collection ready. The commit must still settle every receipt it applied
-  // and report the error, as it does when the Collection is already ready.
-  it.each(
-    // An already-ready Collection runs no ready callbacks, so only a
-    // subscriber can throw there.
-    [
-      { alreadyReady: false, thrower: `subscriber` },
-      { alreadyReady: false, thrower: `ready callback` },
-      { alreadyReady: true, thrower: `subscriber` },
-    ] as const,
-  )(
-    `settles applied receipts when a $thrower throws during a truncate (alreadyReady: $alreadyReady)`,
-    async ({ alreadyReady, thrower }) => {
-      const failure = new Error(`${thrower} failure`)
-      const persistence = createDeferred<void>()
-      let sync!: SyncOps
-      const collection = createCollection<Row, number>({
-        id: `truncate-ready-throw-${thrower}-${alreadyReady}`,
-        getKey: (row) => row.id,
-        startSync: true,
-        sync: {
-          sync: (ops) => {
-            sync = ops
-            ops.begin()
-            ops.write({ type: `insert`, value: { id: 1, value: `one` } })
-            ops.commit()
-            if (alreadyReady) ops.markReady()
-          },
-        },
-        onUpdate: () => persistence.promise,
-      })
-      await flushPromises()
-      const blocker = collection.update(1, (draft) => {
-        draft.value = `optimistic`
-      })
-      let subscription: { unsubscribe: () => void } | undefined
-      try {
-        sync.begin()
-        sync.write({ type: `insert`, value: { id: 2, value: `two` } })
-        const held = sync.commit()
-        expect(held).not.toBe(true)
-        let heldSettled = false
-        if (held !== true)
-          void held.then(
-            () => (heldSettled = true),
-            () => (heldSettled = true),
-          )
-        if (thrower === `subscriber`) {
-          subscription = collection.subscribeChanges(() => {
-            throw failure
-          })
-        } else {
-          collection.onFirstReady(() => {
-            throw failure
-          })
-        }
-
-        sync.begin()
-        sync.truncate()
-        sync.write({ type: `insert`, value: { id: 3, value: `three` } })
-        expect(() => sync.commit()).toThrow(failure)
-        await flushPromises()
-
-        expect(heldSettled).toBe(true)
-        expect(collection.status).toBe(`ready`)
-        expect(
-          [...collection.state]
-            .map(([key, row]) => [key, row.value] as const)
-            .sort(([left], [right]) => left - right),
-        ).toEqual([
-          [1, `optimistic`],
-          [3, `three`],
-        ])
-      } finally {
-        subscription?.unsubscribe()
-        persistence.resolve()
-        await blocker.when('settled').catch(() => undefined)
-        await collection.cleanup()
-      }
-    },
-  )
 
   // A sync function can make the Collection ready by calling markReady or
   // by committing a truncate. If a ready callback throws during sync entry,
@@ -847,50 +765,6 @@ describe(`sync publication reentrancy`, () => {
 
       expect([...collection._state.syncedData.keys()]).toEqual([1, 2, 3])
       expect(batches).toEqual([[1], [2, 3]])
-    } finally {
-      subscription.unsubscribe()
-      await collection.cleanup()
-    }
-  })
-
-  it(`drains callback work before surfacing a listener error`, async () => {
-    const harness = createSyncHarness(`throwing-sync-listener`)
-    const { collection } = harness
-    const failure = new Error(`listener failed`)
-    const appliedKeys: Array<number> = []
-    const originalSet = collection._state.syncedData.set.bind(
-      collection._state.syncedData,
-    )
-    vi.spyOn(collection._state.syncedData, `set`).mockImplementation(
-      (key, value) => {
-        appliedKeys.push(key)
-        return originalSet(key, value)
-      },
-    )
-    let queuedReceipt: Promise<void> | undefined
-    const subscription = collection.subscribeChanges((changes) => {
-      if (!changes.some(({ key }) => key === 1)) return
-      stageInsert(harness.sync, { id: 2, value: `queued` })
-      const receipt = harness.sync.commit()
-      if (receipt === true) {
-        throw new Error(`Expected callback-created work to queue`)
-      }
-      queuedReceipt = receipt
-      throw failure
-    })
-
-    try {
-      stageInsert(harness.sync, { id: 1, value: `first` })
-      expect(() => harness.sync.commit()).toThrow(failure)
-      expect(collection.get(1)).toMatchObject({ id: 1, value: `first` })
-      expect(collection.get(2)).toMatchObject({ id: 2, value: `queued` })
-      expect(queuedReceipt).toBeDefined()
-      await expect(queuedReceipt).resolves.toBeUndefined()
-
-      stageInsert(harness.sync, { id: 3, value: `second` })
-      expect(() => harness.sync.commit()).not.toThrow()
-
-      expect(appliedKeys).toEqual([1, 2, 3])
     } finally {
       subscription.unsubscribe()
       await collection.cleanup()

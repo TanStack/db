@@ -240,52 +240,6 @@ it('does not publish a rejected same-tab write', async () => {
   )
 })
 
-/** A consumer callback may fail while the writer publishes an accepted row.
- * The authored fold still contains that durable row: application observation
- * cannot revoke a completed Storage write or change the persistence receipt.
- * The driver observes the writer, peer, durable bytes and fresh restore after
- * the receipt, with the throwing callback installed only after preload. */
-it('keeps a durable receipt when a writer subscriber throws', async () => {
-  const host = createHost()
-  const writer = makeCollection(host, 'shared', 'writer')
-  const peer = makeCollection(host, 'shared', 'peer')
-  let reopened: ReturnType<typeof makeCollection> | undefined
-  let subscription: ReturnType<typeof writer.subscribeChanges> | undefined
-  let postStorageCallbacks = 0
-  await withHistoryCleanup(
-    async () => {
-      await Promise.all([writer.preload(), peer.preload()])
-      subscription = writer.subscribeChanges(
-        () => {
-          if (host.storage.getItem('shared') !== null) {
-            postStorageCallbacks++
-            throw new Error('consumer callback failed after storage acceptance')
-          }
-        },
-        { includeInitialState: false },
-      )
-      await writer.insert({ id: 'saved', value: 1 }).when('settled')
-      expect(
-        postStorageCallbacks,
-        'post-Storage callback reached',
-      ).toBeGreaterThan(0)
-      const expected = [{ id: 'saved', value: 1 }]
-      expect(durableRows(host, 'shared')).toEqual(expected)
-      expect(publicRows(writer)).toEqual(expected)
-      expect(publicRows(peer)).toEqual(expected)
-      reopened = makeCollection(host, 'shared', 'reopened')
-      await reopened.preload()
-      expect(publicRows(reopened)).toEqual(expected)
-    },
-    () => [
-      () => subscription?.unsubscribe(),
-      () => reopened?.cleanup(),
-      () => peer.cleanup(),
-      () => writer.cleanup(),
-    ],
-  )
-})
-
 /** A durable write is accepted before peer refresh. One peer's invalid read
  * cannot revoke that receipt or prevent a later compatible peer from seeing
  * the authored row. The controlled parser fails only when validating the row

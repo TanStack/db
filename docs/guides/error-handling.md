@@ -785,9 +785,12 @@ mutation function is ignored: the outstanding `commit()` call resolves and
 when you need the transaction's outcome, including explicit cancellation.
 
 After the mutation function succeeds, a publication listener can still throw
-while the completed transaction updates its collections. In that case
-`commit()` rejects with the listener error, but `tx.when('settled')` resolves
-and the transaction remains completed. This is not a persistence failure.
+while the completed transaction updates its collections. A listener only
+listens: like a DOM event listener, its throw never changes the writer's
+result. `commit()` resolves, `tx.when('settled')` resolves, and the
+transaction remains completed; every other subscriber still receives the
+change. The listener's error is reported as an uncaught error instead. This
+is not a persistence failure.
 
 ## Collection Operation Errors
 
