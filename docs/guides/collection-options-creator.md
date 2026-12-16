@@ -648,6 +648,7 @@ export function webSocketCollectionOptions<TItem extends object>(
 ): CollectionConfig<TItem> & { utils: WebSocketUtils } {
   let ws: WebSocket | null = null
   let reconnectTimer: NodeJS.Timeout | null = null
+  let reconnect: (() => void) | undefined
   let connectionState: 'connected' | 'disconnected' | 'connecting' = 'disconnected'
   
   // Track pending transactions awaiting acknowledgment
@@ -743,19 +744,32 @@ export function webSocketCollectionOptions<TItem extends object>(
       }
     }
     
-    // Start connection
-    connect()
-    
-    // Return cleanup function
-    return () => {
+    function disconnect() {
       if (reconnectTimer) {
         clearTimeout(reconnectTimer)
         reconnectTimer = null
       }
       if (ws) {
+        // Only an unexpected close should schedule a retry.
+        ws.onclose = null
+        ws.onopen = null
+        ws.onmessage = null
+        ws.onerror = null
         ws.close()
         ws = null
       }
+      connectionState = 'disconnected'
+    }
+
+    reconnect = () => {
+      disconnect()
+      connect()
+    }
+    connect()
+
+    return () => {
+      reconnect = undefined
+      disconnect()
     }
   }
   
@@ -824,10 +838,7 @@ export function webSocketCollectionOptions<TItem extends object>(
     onUpdate,
     onDelete,
     utils: {
-      reconnect: () => {
-        if (ws) ws.close()
-        connect()
-      },
+      reconnect: () => reconnect?.(),
       getConnectionState: () => connectionState
     }
   }
