@@ -4474,7 +4474,10 @@ function registerNumericWindowReceivers(options: {
             ? controllerPageSizeConstructions.map((entry) => entry.name)
             : []),
           ...(registeredReceiver === `scan` || registeredReceiver === `indexed`
-            ? [`optimistic departure past bigint`]
+            ? [
+                `optimistic departure past bigint`,
+                `optimistic departure from the window`,
+              ]
             : []),
           ...(registeredReceiver === `ready`
             ? [
@@ -4518,6 +4521,21 @@ function registerNumericWindowReceivers(options: {
                         base.initialOffset === 1 ? 2 ** 62 : 2 ** 63 - 1024,
                       limit: base.ranks[0]! > 0 ? 2 ** 62 : 2 ** 63 - 1024,
                     },
+                  }),
+                },
+                {
+                  // The window's one row is the row that the delete
+                  // departs, so it leaves the live query while pending.
+                  name: `an optimistic delete of the window's first row`,
+                  enters: [`optimistic departure from the window`],
+                  build: (
+                    base: NumericWindowHistory,
+                  ): NumericWindowHistory => ({
+                    ...base,
+                    imperativeReceiver: undefined,
+                    readyDemandReset: undefined,
+                    controllerOptions: undefined,
+                    bounds: { offset: 0, limit: 1 },
                   }),
                 },
               ]
@@ -5114,6 +5132,9 @@ function registerNumericWindowReceivers(options: {
             mismatch(`optimistic departure`, value(`optimistic departure`), {
               threw: false,
             }) ??
+            mismatch(`departure pending`, value(`departure pending`), {
+              present: false,
+            }) ??
             mismatch(`departure restored`, value(`departure restored`), {
               window,
               rows: rows(),
@@ -5262,6 +5283,23 @@ function registerNumericWindowReceivers(options: {
                   trace.map((entry) =>
                     entry.checkpoint === `ready reset requests`
                       ? { ...entry, value: [] }
+                      : entry,
+                  ),
+              },
+            ]
+          : []),
+        ...(registeredReceiver === `scan` || registeredReceiver === `indexed`
+          ? [
+              {
+                name: `rejects an optimistic delete that leaves its row in view`,
+                history: {
+                  constructed: `an optimistic delete of the window's first row`,
+                },
+                law: `PostgreSQL window bounds`,
+                corrupt: (trace: ReadonlyArray<Observation>) =>
+                  trace.map((entry) =>
+                    entry.checkpoint === `departure pending`
+                      ? { ...entry, value: { present: true } }
                       : entry,
                   ),
               },

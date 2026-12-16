@@ -559,6 +559,7 @@ export async function runNumericWindowHistory(
         // The rollback runs even when an observation fails, and an
         // observation's failure is never recorded as the delete's outcome.
         try {
+          const shown = snapshot().rows.some((row) => row.id === departed.id)
           let departure: unknown = { threw: false }
           try {
             transaction.mutate(() => source.delete(departed.id))
@@ -567,6 +568,13 @@ export async function runNumericWindowHistory(
             departure = outcome(error)
           }
           observe(`optimistic departure`, departure)
+          // While the delete is pending, the live query no longer shows
+          // the departed row; the snapshot after rollback alone cannot
+          // tell a delete that took effect from one that did nothing.
+          observe(`departure pending`, {
+            present: snapshot().rows.some((row) => row.id === departed.id),
+          })
+          if (shown) observe(`reach`, `optimistic departure from the window`)
         } finally {
           Reflect.deleteProperty(source, `currentStateAsChanges`)
           transaction.rollback()
