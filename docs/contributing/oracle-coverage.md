@@ -4371,6 +4371,20 @@ bound JSON arrays, and use of both named expression indexes. It includes
 lone-surrogate, NUL, and paired-surrogate string members. Mixed-type lists,
 other SQLite hosts, and elapsed-time gains remain outside this witness.
 
+`packages/db-sqlite-persistence-core/tests/sqlite-unbindable-literal-oracle.test.ts`
+owns the binding admission of the same read (`sqlite-persistence.unbindable-literal`,
+the #1997 rule "invalid bindings must reject before the in-memory fallback
+reads rows"). A WHERE that holds a BigInt outside the signed 64-bit range or an
+invalid Date rejects with no Collection SELECT, wherever the literal sits: a
+scalar comparison, a comparison under more than three numeric path segments, an
+IN list, a bare operand of `and` or `or`, the whole WHERE, or any of these under
+`not`. A WHERE whose literals all bind, the 64-bit edges and the extreme valid
+Dates among them, returns. The prefilter never compiles a bare operand or a
+deep-path comparison, so only the whole-predicate compile in
+`loadSubsetInternal` rejects those: dropping it reads the rows and returns.
+Ordinary loads only; literals inside other functions and Temporal, binary and
+structured literals are not generated, and the error class is not judged.
+
 The Node expression-index oracle checks the receiving SQLite query, raw
 candidate keys, public keys, and named-index plan. Its generated indexed
 grammar uses string equality, BigInt membership, numeric range, and string
