@@ -84,8 +84,9 @@ import type { Collection } from '../../src/collection/index.js'
 // `resolve` drops a failure of a source that is not loading, a mount of a
 // mounted peer, a reload of an unmounted peer or while the source still
 // loads, a `reload-write` of a peer that is not held, a drain step of a
-// peer whose reload reconciles no changes or selects no row, and a second
-// direct dance of a peer that already danced one.
+// peer whose reload reconciles no changes or selects no row, a cleanup
+// step whose reload reconciles no changes, and a second direct dance of a
+// peer that already danced one.
 
 const TEAMS = [`a`, `b`] as const
 type Team = (typeof TEAMS)[number]
@@ -121,6 +122,12 @@ type Step =
   // delete must not reach its replacement, and the surviving registration
   // must keep every delivery its own subscription queued.
   | { kind: `reload-drain-shared`; peer: number; resubscribe: boolean }
+  // The reload's ready listener inserts a row, which queues behind the
+  // reconciliation; during the drain of that insert a direct subscriber
+  // writes another row and requests the source's cleanup with dependents,
+  // ending the view before the drain reaches its write. A queued delivery
+  // does not follow its view's end: the write's delta reaches no consumer.
+  | { kind: `reload-drain-cleanup`; peer: number }
   | { kind: `cleanup` }
 type FailureHistory = {
   start: `fails` | `loading`
@@ -160,6 +167,7 @@ const failureHistory: fc.Arbitrary<FailureHistory> = fc.record({
         peer,
         resubscribe: fc.boolean(),
       }),
+      fc.record({ kind: fc.constant(`reload-drain-cleanup` as const), peer }),
       fc.record({ kind: fc.constant(`cleanup` as const) }),
     ),
     { maxLength: 8 },
@@ -197,6 +205,11 @@ const failureHistory: fc.Arbitrary<FailureHistory> = fc.record({
 //   for that registration alone - the retired one's delete reaches no
 //   replacement, and the survivor's deliveries are never dropped for a
 //   retirement that is not its own.
+// - A queued delivery does not follow its view's end: the end arrives
+//   during the drain's first queued run, so every delivery the drain
+//   still holds - the ready listener's insert and the dance's write -
+//   reaches no consumer of that view, which folds to the rows its reload
+//   showed; other peers keep what the source shows at the end.
 
 type Row = { id: string; team: Team }
 type PlanStep =
@@ -221,6 +234,12 @@ type PlanStep =
       row: Row
       target: Row
       resubscribe: boolean
+    }
+  | {
+      kind: `reload-drain-cleanup`
+      peer: number
+      row: Row
+      target: Row
     }
   | { kind: `cleanup` }
 type FailurePlan = {
@@ -249,6 +268,7 @@ type FailureState =
   | `write in a reload's drain`
   | `an observer reattaches during a reload's drain`
   | `two registrations of one callback share a reload's drain`
+  | `a queued write does not follow its view's end`
   | `delete in a reload's ready notification`
   | `reload reconciliation delivers to a throwing subscriber`
   | `cleanup ends a view that holds rows`
@@ -265,6 +285,7 @@ const states: ReadonlyArray<FailureState> = [
   `write in a reload's drain`,
   `an observer reattaches during a reload's drain`,
   `two registrations of one callback share a reload's drain`,
+  `a queued write does not follow its view's end`,
   `delete in a reload's ready notification`,
   `reload reconciliation delivers to a throwing subscriber`,
   `cleanup ends a view that holds rows`,
@@ -496,6 +517,44 @@ function replay(history: FailureHistory): {
             }
             pooledRead = true
           }
+        } else if (raw.kind === `reload-drain-cleanup`) {
+          // The dance needs a reconciliation that delivers changes: during
+          // the drain of the ready listener's insert, a direct subscriber
+          // writes another row and requests the source's cleanup with
+          // dependents, ending the view before the drain reaches the
+          // write. A queued delivery does not follow its view's end.
+          const heldRows = held.get(raw.peer)
+          const reconciles =
+            heldRows !== undefined &&
+            JSON.stringify(heldRows) !== JSON.stringify(selection(raw.peer))
+          if (reconciles) {
+            reload(raw.peer)
+            // The danced peer's subscribers fold to the rows its reload
+            // showed: the end arrives during the drain's first queued run,
+            // so every delivery the drain still holds - the ready
+            // listener's insert and the dance's write - reaches no
+            // consumer of that view. Other peers keep what the source
+            // shows at the end, which their own views delivered.
+            const foldedAtReload = selection(raw.peer)
+            const row = { id: `r${next++}`, team: history.peers[raw.peer]! }
+            rows = [...rows, row]
+            const target = { id: `r${next++}`, team: history.peers[raw.peer]! }
+            rows = [...rows, target]
+            for (const index of held.keys())
+              folded.set(
+                index,
+                index === raw.peer ? foldedAtReload : shown(index),
+              )
+            phase = `cleaned-up`
+            reached.add(`a queued write does not follow its view's end`)
+            planned = {
+              kind: `reload-drain-cleanup`,
+              peer: raw.peer,
+              row,
+              target,
+            }
+            pooledRead = true
+          }
         } else if (selected) {
           // The delete reaches the view after the reload's own changes,
           // which insert that row.
@@ -634,6 +693,10 @@ async function runFailure(
   // around a delete and restore, observed so a history that skips one cannot
   // credit its declared state.
   let drainDances = 0
+  // Closings a reload's drain ran: a write followed by the source's
+  // cleanup with dependents, observed so a history that skips one cannot
+  // credit its declared state.
+  let drainClosings = 0
   // The marker deliveries each peer's direct dance counted, by peer id.
   const directDeliveries: Record<string, Record<string, number>> = {}
   // Batches a reload reconciliation delivered to a throwing subscriber.
@@ -668,6 +731,12 @@ async function runFailure(
   const drainDancers = new Map<
     number,
     { arm: (row: Row, target: Row) => void }
+  >()
+  // Each mounted view's dormant drain closer (see mount): it arms the
+  // direct subscriber with the rows a cleanup step uses.
+  const drainClosers = new Map<
+    number,
+    { arm: (row: Row, target: Row) => void; stop: () => void }
   >()
   await withOracleCleanup(async () => {
     const query = (literal: Team) => (q: any) =>
@@ -706,6 +775,34 @@ async function runFailure(
           armedRow = row
         },
         stop: offReactor,
+      })
+      // A dormant drain closer: once armed with the ready listener's row
+      // and a row of its own, when the insert reaches it during the
+      // drain it writes its row and requests the source's cleanup with
+      // dependents - the view ends before the drain reaches the write (a
+      // queued delivery does not follow its view's end).
+      let closing: { row: Row; target: Row } | undefined
+      const offCloser = (
+        view as unknown as {
+          subscribeChanges: (
+            callback: (changes: Array<{ key: string | number }>) => void,
+          ) => { unsubscribe: () => void }
+        }
+      ).subscribeChanges((changes) => {
+        const dance = closing
+        if (!dance) return
+        if (!changes.some((change) => change.key === dance.row.id)) return
+        const { target } = dance
+        closing = undefined
+        drainClosings++
+        source.insert(target)
+        void source.collection.cleanup({ dependents: true })
+      }).unsubscribe
+      drainClosers.set(index, {
+        arm: (row: Row, target: Row) => {
+          closing = { row, target }
+        },
+        stop: offCloser,
       })
       // The throwing app change subscriber attaches before the observers,
       // so a delivery that stops at its throw leaves them without the batch.
@@ -839,7 +936,8 @@ async function runFailure(
         step.kind === `reload-delete` ||
         step.kind === `reload-drain-write` ||
         step.kind === `reload-drain-detach` ||
-        step.kind === `reload-drain-shared`
+        step.kind === `reload-drain-shared` ||
+        step.kind === `reload-drain-cleanup`
       ) {
         const entry = peers.get(step.peer)!
         const write = step.kind === `reload` ? undefined : step
@@ -961,6 +1059,24 @@ async function runFailure(
               },
             ),
           )
+        } else if (write?.kind === `reload-drain-cleanup`) {
+          // The ready listener's insert queues behind the reconciliation;
+          // the direct closer (see mount) fires on that insert's own
+          // batch during the drain, writes its row, and requests the
+          // source's cleanup with dependents - so a queued write that
+          // follows its view's end shows as an extra row in the granular
+          // subscriber's fold.
+          drainClosers.get(step.peer)?.arm(write.row, write.target)
+          off.push(
+            (entry.view as unknown as Collection).on(
+              `status:change`,
+              ({ status }) => {
+                if (written || status !== `ready`) return
+                written = true
+                source.insert(write.row)
+              },
+            ),
+          )
         } else {
           off.push(
             (entry.view as unknown as Collection).on(
@@ -986,7 +1102,9 @@ async function runFailure(
         }
         for (const stop of off) stop()
         observe(`step ${index} pooled`, [seen(step.peer, entry)])
-        await entry.reference.reload()
+        // The cleanup dance ends the source mid-reload: the reference
+        // Collection must not restart it.
+        if (step.kind !== `reload-drain-cleanup`) await entry.reference.reload()
       } else if (step.kind === `insert`) source.insert(step.row)
       else if (step.kind === `update`) source.update(step.row)
       else source.remove(step.row)
@@ -999,6 +1117,7 @@ async function runFailure(
       drainInserts,
       drainDeletes,
       drainDances,
+      drainClosings,
       reconcileBatches,
     })
     observe(`direct drain deliveries`, directDeliveries)
@@ -1009,6 +1128,7 @@ async function runFailure(
         granular.dispose()
         throwingChanges.get(index)?.()
         drainReactors.get(index)?.stop()
+        drainClosers.get(index)?.stop()
       }),
     () => source.collection.cleanup({ dependents: true }),
     restore,
@@ -1054,6 +1174,7 @@ function checkFailure(
         drainInserts: number
         drainDeletes: number
         drainDances: number
+        drainClosings: number
         reconcileBatches: number
       }
     | undefined
@@ -1101,6 +1222,14 @@ function checkFailure(
       expected.direct,
     )
     if (wrong) return wrong
+  }
+  if (expected.reached.has(`a queued write does not follow its view's end`)) {
+    if (reports.drainClosings < 1)
+      return violation(
+        `a queued write does not follow its view's end`,
+        `the cleanup dance was not observed: ${reports.drainClosings} closings`,
+        `pooled view over a failed source`,
+      )
   }
   if (
     expected.reached.has(
@@ -1194,6 +1323,7 @@ const WRITE_ON_READY = `a ready listener writes during a reload`
 const DRAIN_WRITE = `a change listener writes during a reload's drain`
 const DRAIN_DETACH = `a subscriber reattaches during a reload's drain`
 const DRAIN_SHARED = `two registrations of one callback share a reload's drain`
+const DRAIN_CLEANUP = `a queued write does not follow its view's end`
 const DELETE_ON_READY = `a ready listener deletes a row the reload brings in`
 const CLEANUP_HELD = `a cleanup ends a view that holds rows`
 
@@ -1314,6 +1444,22 @@ oracleProperty({
             } as Step,
             ...generated.steps,
           ].slice(0, 8),
+        }),
+      },
+      {
+        name: DRAIN_CLEANUP,
+        enters: [
+          `a queued write does not follow its view's end`,
+          `reload reconciliation delivers to a throwing subscriber`,
+        ],
+        build: (generated): FailureHistory => ({
+          start: `fails`,
+          peers: [`a`, ...generated.peers.slice(1)],
+          mounted: 1,
+          steps: [
+            { kind: `insert`, team: `a` } as Step,
+            { kind: `reload-drain-cleanup`, peer: 0 } as Step,
+          ],
         }),
       },
       {

@@ -879,6 +879,9 @@ type Command =
       secondThrower: boolean
       // Both throwing listeners throw undefined instead of an Error.
       throwUndefined: boolean
+      // The peer an addPeer reaction subscribes throws on its deferred
+      // seed: the baseline failure retires the record.
+      throwingSeed?: boolean
     }
   | { type: `dispose` }
 
@@ -911,6 +914,7 @@ type Reach = {
   reactions: Record<Reaction, number> & {
     secondThrow: number
     throwUndefined: number
+    seedThrow: number
   }
 }
 type DeliveryMutant =
@@ -1003,6 +1007,7 @@ const command = fc.oneof(
     reaction: fc.constantFrom<Reaction>(...reactions),
     secondThrower: fc.boolean(),
     throwUndefined: fc.boolean(),
+    throwingSeed: fc.option(fc.boolean(), { nil: undefined }),
   }),
   fc.record({ type: fc.constant(`dispose` as const) }),
 )
@@ -1022,6 +1027,7 @@ function emptyReach(): Reach {
       dispose: 0,
       secondThrow: 0,
       throwUndefined: 0,
+      seedThrow: 0,
     },
   }
 }
@@ -1115,6 +1121,7 @@ function publishModel(
   reactor?: number
   peer?: number
   addedPeer?: boolean
+  seedThrow?: number
   failures: Array<{ listener: number; failure: unknown }>
 } {
   const previousVersion = model.sourceVersion
@@ -1137,6 +1144,7 @@ function publishModel(
     commandValue.throwUndefined ? undefined : new Error(`listener ${id} failed`)
   let nestedTargets: Array<number> | undefined
   let lateBootstrap: number | undefined
+  let seedThrow: number | undefined
   let addedPeer = false
   let disposedDuringDelivery = false
 
@@ -1172,7 +1180,10 @@ function publishModel(
           peer,
         ]
         addedPeer = true
-        if (mode === `granular`) lateBootstrap = peer
+        if (mode === `granular`) {
+          lateBootstrap = peer
+          if (commandValue.throwingSeed) seedThrow = peer
+        }
       }
     } else if (commandValue.reaction === `dispose`) {
       disposeModel(model)
@@ -1192,8 +1203,16 @@ function publishModel(
     deliver(model, [lateBootstrap], commandValue.version, true, [
       { type: `insert`, key: `row`, version: commandValue.version },
     ])
+    if (seedThrow !== undefined) {
+      // The added peer's deferred baseline fails after its subscribe
+      // returned: the throw reports uncaught and the record retires - it
+      // receives no later publication (decision by Kyle Mathews, GitHub
+      // KyleAMathews, 2026-12-17, #2607).
+      failures.push({ listener: seedThrow, failure: failureOf(seedThrow) })
+      model.listeners.get(seedThrow)!.active = false
+    }
   }
-  return { reactor, peer, addedPeer, failures }
+  return { reactor, peer, addedPeer, seedThrow, failures }
 }
 
 function disposeModel(model: Model): void {
@@ -1315,6 +1334,8 @@ async function runHistory(
         fired: Set<number>
         // The failures are undefined rather than Errors.
         throwUndefined: boolean
+        // The added peer whose deferred seed throws.
+        seedThrow?: number
       }
     | undefined
 
@@ -1379,7 +1400,9 @@ async function runHistory(
       if (reaction.fired.has(reaction.reactor) && throwersDone)
         armed = undefined
       if (!reaction.failures.has(id)) return
-      if (!isReactor) reach.reactions.secondThrow++
+      if (!isReactor && reaction.seedThrow !== id)
+        reach.reactions.secondThrow++
+      if (reaction.seedThrow === id) reach.reactions.seedThrow++
       if (reaction.failures.get(id) === undefined)
         reach.reactions.throwUndefined++
       throw reaction.failures.get(id)
@@ -1436,6 +1459,7 @@ async function runHistory(
                 reaction: nextCommand.reaction,
                 nestedVersion: nextCommand.nestedVersion,
                 addedPeer: expectedOutcome.addedPeer,
+                seedThrow: expectedOutcome.seedThrow,
                 // The model's throwing listeners, each with its own failure,
                 // undefined included (issue #2602).
                 failures: new Map(
@@ -1528,13 +1552,52 @@ function reactionHistory(reaction: Reaction): Array<Command> {
       reaction,
       secondThrower: false,
       throwUndefined: false,
-    },
+        throwingSeed: false,    },
   ]
 }
 
 // Registration delegates to runHistory's existing independent eligibility
 // model and comparisons. The adapter preserves its assertion object and never
 // converts setup, production, or cleanup failures into comparison verdicts.
+const throwingSeedRetiresHistory = {
+          // The peer an addPeer reaction subscribes throws on its deferred
+          // seed: the throw reports uncaught and the record retires, so a
+          // later publication reaches every surviving listener but not it
+          // (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-17,
+          // #2607).
+          name: `a throwing deferred seed retires its record`,
+          enters: [
+            `command:publish`,
+            `reaction:addPeer`,
+            `reaction:seedThrow`,
+          ],
+          build: (generated: Array<Command>) => [
+            { type: `subscribe`, listener: 0 },
+            {
+              type: `publish`,
+              version: 1,
+              nestedVersion: 2,
+              reactor: 0,
+              peer: 1,
+              reaction: `addPeer`,
+              secondThrower: false,
+              throwUndefined: false,
+                throwingSeed: true,
+            },
+            {
+              type: `publish`,
+              version: 3,
+              nestedVersion: 3,
+              reactor: 0,
+              peer: 1,
+              reaction: `none`,
+              secondThrower: false,
+              throwUndefined: false,
+                throwingSeed: false,            },
+            ...generated.slice(0, 25),
+          ],
+        }
+
 const listenerReachStates = [
   `command:subscribe`,
   `command:unsubscribe`,
@@ -1543,6 +1606,7 @@ const listenerReachStates = [
   ...reactions.map((reaction) => `reaction:${reaction}`),
   `reaction:secondThrow`,
   `reaction:throwUndefined`,
+  `reaction:seedThrow`,
 ]
 // A calibration runs a production mutant of runHistory and accepts exactly the
 // old rejection: an AssertionError from the eligibility ledger's comparison.
@@ -1573,7 +1637,7 @@ const joiningHistory: Array<Command> = [
     reaction: `addPeer`,
     secondThrower: false,
     throwUndefined: false,
-  },
+      throwingSeed: false,  },
   {
     type: `publish`,
     version: 2,
@@ -1583,7 +1647,7 @@ const joiningHistory: Array<Command> = [
     reaction: `none`,
     secondThrower: false,
     throwUndefined: false,
-  },
+      throwingSeed: false,  },
 ]
 
 const duplicateBootstrapHistory: Array<Command> = [
@@ -1596,7 +1660,7 @@ const duplicateBootstrapHistory: Array<Command> = [
     reaction: `none`,
     secondThrower: false,
     throwUndefined: false,
-  },
+      throwingSeed: false,  },
   { type: `subscribe`, listener: 0 },
 ]
 
@@ -1610,7 +1674,7 @@ const versionMarginHistory: Array<Command> = [
     reaction: `none`,
     secondThrower: false,
     throwUndefined: false,
-  },
+      throwingSeed: false,  },
   { type: `subscribe`, listener: 0 },
   {
     type: `publish`,
@@ -1621,7 +1685,7 @@ const versionMarginHistory: Array<Command> = [
     reaction: `nested`,
     secondThrower: false,
     throwUndefined: false,
-  },
+      throwingSeed: false,  },
   {
     type: `publish`,
     version: 20,
@@ -1631,7 +1695,7 @@ const versionMarginHistory: Array<Command> = [
     reaction: `none`,
     secondThrower: false,
     throwUndefined: false,
-  },
+      throwingSeed: false,  },
 ]
 
 type CalibrationPlan = Array<Command>
@@ -1744,7 +1808,15 @@ for (const [mode, id] of [
       arbitrary: fc.array(command, { minLength: 1, maxLength: 30 }),
       runs: 75,
       fixedSeeds: [1813, -1359260562],
-      states: listenerReachStates,
+      // The deferred seed is a granular path: a wholesale setup
+      // suppresses listener delivery until it returns, so its history
+      // only counts the state.
+      states:
+        mode === `granular`
+          ? listenerReachStates
+          : listenerReachStates.filter(
+              (state) => state !== `reaction:seedThrow`,
+            ),
       fixed: [
         {
           name: `${mode} one-row version margins retain the no-change boundary`,
@@ -1791,10 +1863,12 @@ for (const [mode, id] of [
               reaction: `throw`,
               secondThrower: true,
               throwUndefined: false,
-            },
+                throwingSeed: false,            },
             ...generated.slice(0, 26),
           ],
         },
+        
+        ...(mode === `granular` ? [throwingSeedRetiresHistory] : []),
         {
           // A throwing listener throws undefined; the uncaught report is the
           // thrown value itself.
@@ -1815,7 +1889,7 @@ for (const [mode, id] of [
               reaction: `throw`,
               secondThrower: false,
               throwUndefined: true,
-            },
+                throwingSeed: false,            },
             ...generated.slice(0, 26),
           ],
         },
@@ -1871,7 +1945,7 @@ async function executeEveryKind() {
           reaction: `throw`,
           secondThrower: true,
           throwUndefined: false,
-        },
+            throwingSeed: false,        },
       ],
       { reach },
     )
@@ -1888,7 +1962,35 @@ async function executeEveryKind() {
           reaction: `throw`,
           secondThrower: false,
           throwUndefined: true,
+            throwingSeed: false,        },
+      ],
+      { reach },
+    )
+    await runHistory(
+      mode,
+      [
+        { type: `subscribe`, listener: 0 },
+        {
+          type: `publish`,
+          version: 1,
+          nestedVersion: 2,
+          reactor: 0,
+          peer: 1,
+          reaction: `addPeer`,
+          secondThrower: false,
+          throwUndefined: false,
+            throwingSeed: true,
         },
+        {
+          type: `publish`,
+          version: 3,
+          nestedVersion: 3,
+          reactor: 0,
+          peer: 1,
+          reaction: `none`,
+          secondThrower: false,
+          throwUndefined: false,
+            throwingSeed: false,        },
       ],
       { reach },
     )

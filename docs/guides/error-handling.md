@@ -803,6 +803,13 @@ transaction remains completed; every other subscriber still receives the
 change. The listener's error is reported as an uncaught error instead. This
 is not a persistence failure.
 
+One timing is different. A subscription's first delivery - its initial rows -
+is its setup: if the listener throws on it while `subscribe()` is still
+running, that call throws and the subscription is released. The same throw on
+a first delivery that another dispatch delayed past `subscribe()`'s return is
+reported as an uncaught error, and that subscription is released too: it never
+receives a later change.
+
 ## Collection Operation Errors
 
 ### Invalid Collection State

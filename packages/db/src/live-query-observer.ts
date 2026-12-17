@@ -131,6 +131,13 @@ interface SubscriptionRecord<T extends object, TKey extends string | number> {
   // ordinary publication, whose throws are reported uncaught per
   // listener (issue #2602).
   seeded?: boolean
+  // Set when setup returned while the bootstrap was still queued behind
+  // another dispatch: its failure reports uncaught and retires the
+  // record, whose caller can no longer receive it (decision by Kyle
+  // Mathews, GitHub KyleAMathews, 2026-12-17, #2607).
+  deferredSeed?: boolean
+  // Retires this record; the same release the subscriber holds.
+  retire?: () => void
 }
 
 interface Publication<T extends object, TKey extends string | number> {
@@ -444,6 +451,8 @@ class LiveQueryObserverImpl<
       this.subscriptions.delete(record)
       if (this.subscriptions.size === 0) this.detach()
     }
+    // The flush retires a record whose deferred baseline fails (below).
+    record.retire = release
     this.subscriptions.add(record)
     const attaching = !this.attached
     try {
@@ -462,8 +471,16 @@ class LiveQueryObserverImpl<
       throw error
     }
     // Setup complete: an empty bootstrap delivered nothing, so the first
-    // ordinary publication must not rethrow (issue #2602).
-    record.seeded = true
+    // ordinary publication must not rethrow (issue #2602). A bootstrap
+    // still queued behind another dispatch stays armed: its failure reports
+    // uncaught and retires the record, whose caller can no longer receive
+    // it - a subscription whose baseline never landed receives no later
+    // deltas (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-17,
+    // #2607).
+    record.deferredSeed = this.publicationQueue.some((publication) =>
+      publication.targets.includes(record),
+    )
+    if (!record.deferredSeed) record.seeded = true
     return release
   }
 
@@ -733,7 +750,15 @@ class LiveQueryObserverImpl<
               subRecord.listener(publication.changes)
             } catch (error) {
               if (!bootstrap) reportUncaught(error)
-              else if (seedFailure) reportUncaught(error)
+              else if (subRecord.deferredSeed) {
+                // The baseline failed after its setup returned: the throw
+                // reports uncaught and the record retires - a subscription
+                // whose baseline never landed receives no later deltas
+                // (decision by Kyle Mathews, GitHub KyleAMathews,
+                // 2026-12-17, #2607).
+                reportUncaught(error)
+                subRecord.retire?.()
+              } else if (seedFailure) reportUncaught(error)
               else seedFailure = { error }
             }
           }

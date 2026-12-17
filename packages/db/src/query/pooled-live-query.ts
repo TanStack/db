@@ -751,9 +751,13 @@ class PooledLiveQuery {
         // the drain runs it must not publish to the registration that
         // replaced it, which seeds from the rows the queue's writes left,
         // and a registration that survives a peer's retirement still
-        // receives its own.
+        // receives its own. It also does not follow its view's end: a
+        // write the drain holds while the view is cleaned up reaches no
+        // consumer (decision by Kyle Mathews, GitHub KyleAMathews,
+        // 2026-12-17, #2607).
         this.waiting.push(() => {
-          if (subscribed) deliver(changes)
+          if (subscribed && !this.released && !this.partition.terminated)
+            deliver(changes)
         })
       else deliver(changes)
     }
