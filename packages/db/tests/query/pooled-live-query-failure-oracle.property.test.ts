@@ -914,7 +914,9 @@ async function runFailure(
               return
             fired = true
             source.remove(write.target)
-            directStops[0]()
+            // The first registration's handle; the array holds it by the
+            // time any queued batch can reach this dance.
+            directStops[0]?.()
             if (write.resubscribe) {
               directStops[0] = (
                 entry.view as unknown as {
