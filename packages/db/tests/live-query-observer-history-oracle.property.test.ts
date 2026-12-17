@@ -1567,26 +1567,26 @@ const throwingSeedRetiresHistory = {
   // #2607).
   name: `a throwing deferred seed retires its record`,
   enters: [`command:publish`, `reaction:addPeer`, `reaction:seedThrow`],
-  build: (generated: Array<Command>) => [
-    { type: `subscribe`, listener: 0 },
+  build: (generated: Array<Command>): Array<Command> => [
+    { type: `subscribe` as const, listener: 0 },
     {
-      type: `publish`,
+      type: `publish` as const,
       version: 1,
       nestedVersion: 2,
       reactor: 0,
       peer: 1,
-      reaction: `addPeer`,
+      reaction: `addPeer` as const,
       secondThrower: false,
       throwUndefined: false,
       throwingSeed: true,
     },
     {
-      type: `publish`,
+      type: `publish` as const,
       version: 3,
       nestedVersion: 3,
       reactor: 0,
       peer: 1,
-      reaction: `none`,
+      reaction: `none` as const,
       secondThrower: false,
       throwUndefined: false,
       throwingSeed: false,
