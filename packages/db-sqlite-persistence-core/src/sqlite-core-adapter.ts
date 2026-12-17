@@ -10,6 +10,7 @@ import {
   InvalidPersistedStorageKeyEncodingError,
 } from './errors'
 import { isValidCommittedTxAnchor } from './committed-tx-anchor'
+import { projectNumber } from './remote-subset-wire'
 import {
   SQLITE_DRIVER_SHARED_LOGICAL_SCHEDULING_KEY,
   createPersistedTableName,
@@ -2150,6 +2151,9 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
       metadata?: unknown
     }>
   > {
+    const { cursor, limit } = options
+    // A direct read admits the limits that the coordinator wire admits.
+    if (limit !== undefined) projectNumber(limit, `options.limit`)
     const access = resolvePersistedStorageTarget(
       target,
       ctx?.cacheGenerationClaimId,
@@ -2184,18 +2188,25 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
         transactionDriver,
       )
 
-      const { cursor } = options
+      const boundary = cursor?.boundary
       let rows: Array<InMemoryRow<string | number, Record<string, unknown>>>
-      if (cursor && `boundary` in cursor) {
+      if (
+        cursor &&
+        `boundary` in cursor &&
+        (typeof boundary !== `object` || boundary instanceof Date)
+      ) {
         // Core's cursor names its boundary, so the page is the boundary's tie
         // on the first clause and the first `limit` rows after it, by the
         // order's own comparator. The cursor predicates compare values of
         // different kinds as WHERE does (`'1' > 2` is false), not in order.
+        // Core sends no cursor for an object other than a Date, which the
+        // comparator may order by identity; a caller that sends one built
+        // the predicates from it, so they select its page below. So do the
+        // predicates of a null boundary: the nullish rows, then the others.
         const { expression, compareOptions } = options.orderBy![0]!
         const read = compileRowExpressionEvaluator(expression)
         const compare = makeComparator(compareOptions)
-        const boundary = tieValue(cursor.boundary)
-        let after = options.limit ?? Infinity
+        let after = limit ?? Infinity
         rows = (
           await this.loadSubsetInternal(
             tableMapping,
@@ -2203,12 +2214,12 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
             transactionDriver,
           )
         ).filter((row) => {
-          const sign = compare(tieValue(read(row.value)), boundary)
+          const sign = compare(read(row.value), boundary)
           return sign >= 0 && (sign === 0 || after-- > 0)
         })
       } else if (cursor) {
-        // A cursor without a boundary, as a caller can build one: every
-        // whereCurrent row and the first `limit` whereFrom rows.
+        // A cursor without a boundary that core sends, as a caller can build
+        // one: every whereCurrent row and the first `limit` whereFrom rows.
         const [whereCurrentRows, whereFromRows] = await Promise.all([
           this.loadSubsetInternal(
             tableMapping,
@@ -2226,7 +2237,7 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
                 ? new IR.Func(`and`, [options.where, cursor.whereFrom])
                 : cursor.whereFrom,
               orderBy: options.orderBy,
-              limit: options.limit,
+              limit,
             },
             transactionDriver,
           ),

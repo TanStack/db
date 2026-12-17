@@ -818,7 +818,8 @@ function projectWireRecord(
   return projected
 }
 
-function projectNumber(value: unknown, path: string): number {
+/** @internal The wire's count and offset rule, which a direct read shares. */
+export function projectNumber(value: unknown, path: string): number {
   if (typeof value !== `number` || !Number.isSafeInteger(value) || value < 0) {
     throw new RemoteSubsetWireValueError(path, `non-negative safe integer`)
   }

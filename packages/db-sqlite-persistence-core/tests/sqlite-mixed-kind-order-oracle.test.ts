@@ -15,6 +15,8 @@
  * loadSubset(target, { orderBy: v, offset: 1 }) // → rows tied on every clause by storage key: 10 before 2 before 'a'
  * subscription.requestLimitedSnapshot({ orderBy, limit: 1, minValues: [2] }) // → loadSubset: the rows tied with 2 (2n among them), then '1', of the rows the WHERE keeps
  * loadSubset(target, toTransportedLoadSubsetOptions(request)) // → the rows that loadSubset(target, request) returns
+ * loadSubset(target, { orderBy, cursor: { whereCurrent, whereFrom, boundary: [{ a: 1 }] }, limit: 1 }) // → the page of a cursor without a boundary
+ * loadSubset(target, { orderBy, limit: 1.25 }) // → rejects as the wire does, as for -1, NaN, Infinity or 2 ** 60
  * ```
  *
  * Why is `new Date(5)` after `2` and before `10n`? SQLite persistence stores a
@@ -45,6 +47,10 @@
  * coordinator wire, projected for another tab or validated and frozen: a
  * projection that gave a boundary-less cursor an own `boundary`, even an
  * undefined one, would turn it into a continuation from a missing value.
+ * Core never sends a boundary that is an object other than a Date, and a
+ * caller that sends one owes the page of its predicates: the object-boundary
+ * law. A direct call admits the limits that the wire admits, and rejects the
+ * others: the limit-admission law.
  *
  * The law: for every set of persisted rows of these kinds and keys,
  * `loadSubset` returns the rows of its window or cursor page in the core
@@ -156,7 +162,13 @@ type History = {
   // Only a window request carries an offset; a cursor request uses its
   // cursor instead ("The sync layer can use this instead of `cursor`").
   offset: number
+  // The boundary that a direct caller sets on a cursor request, of a kind
+  // that core sends no cursor for; without one the cursor has no boundary.
+  boundary?: ObjectBoundary
 }
+// An object other than a Date: core builds no `whereCurrent` for one, so it
+// never sends a cursor with such a boundary.
+type ObjectBoundary = `object` | `nested` | `array` | `nullProto` | `Temporal`
 
 // The class list of the core mixed-kind law, for the kinds above. Each
 // class's place is its index; the numeric class orders its members by value.
@@ -404,8 +416,32 @@ function request(history: History, mode = history.mode): LoadSubsetOptions {
     : {
         orderBy,
         limit: history.limit,
-        cursor: { whereCurrent: heldIs(true), whereFrom: heldIs(false) },
+        cursor: {
+          whereCurrent: heldIs(true),
+          whereFrom: heldIs(false),
+          ...(history.boundary && {
+            boundary: boundaryValue(history.boundary, history.rows[0]!.at),
+          }),
+        },
       }
+}
+
+// A boundary value of its shape, built from a generated integer so that it
+// can equal a stored row's value: `{ a: at }` and `[at]` are the shapes of an
+// Object row and an Array row.
+function boundaryValue(shape: ObjectBoundary, at: number): unknown {
+  switch (shape) {
+    case `object`:
+      return { a: at }
+    case `nested`:
+      return [{ a: at }]
+    case `array`:
+      return [at]
+    case `nullProto`:
+      return Object.assign(Object.create(null) as object, { a: at })
+    case `Temporal`:
+      return Temporal.Instant.fromEpochMilliseconds(at)
+  }
 }
 
 const target = { kind: `eager`, collectionId: `mixed-kind-order` } as const
@@ -568,17 +604,21 @@ async function continueFirstPage(
 
 const law = `mixed-kind order`
 const continuationLaw = `cursor continuation`
+const objectBoundaryLaw = `object boundary`
 
 // The returned keys must be the owed keys in the owed order. A key twice, a
 // key left out, or two tied rows swapped each break the law.
-function check(
-  _history: History,
-  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
-  owed: Owed,
-) {
-  const seen = trace.find(({ checkpoint }) => checkpoint === `loaded`)?.value
-  return differs(`loaded`, law, seen, { keys: owed.keys }) ?? pass
-}
+const checkKeys =
+  (name: string) =>
+  (
+    _history: History,
+    trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+    owed: Owed,
+  ) => {
+    const seen = trace.find(({ checkpoint }) => checkpoint === `loaded`)?.value
+    return differs(`loaded`, name, seen, { keys: owed.keys }) ?? pass
+  }
+const check = checkKeys(law)
 
 // Both pages must be the owed pages, key for key in the owed order: a skipped
 // row, a row out of order, a row twice, a page that stops early or runs past
@@ -929,18 +969,28 @@ function intoRun(history: History, run: number): History {
 }
 const wholeRead = { route: `window`, offset: 0, limit: undefined } as const
 
-// A wrong tie rule's answer in place of the returned keys.
-const answerWith =
-  (tie: TieRule) =>
+// A wrong page, as positions, in place of the returned keys.
+const answerFrom =
+  (positions: (history: History) => Array<number>) =>
   (
     trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
     history: History,
   ) =>
     trace.map((entry) =>
       entry.checkpoint === `loaded`
-        ? { ...entry, value: { keys: owedKeys(history, tie) } }
+        ? {
+            ...entry,
+            value: {
+              keys: positions(history).map((position) =>
+                keyLabel(history.rows[position]!.key),
+              ),
+            },
+          }
         : entry,
     )
+// A wrong tie rule's answer in place of the returned keys.
+const answerWith = (tie: TieRule) =>
+  answerFrom((history) => returned(history, tie))
 const keyOf = (history: History, position: number) =>
   history.rows[position]!.key
 
@@ -1783,6 +1833,484 @@ oracleProperty({
           Object.assign(sent.cursor!, { boundary: sent.cursor!.boundary })
           return sent
         }),
+    },
+  ],
+})
+
+/**
+ * The object-boundary law. A direct caller may set a cursor's `boundary` to
+ * a value that core never sends: an object other than a Date, for which
+ * core builds no `whereCurrent`, so a live query pages past such a value by
+ * offset alone. `CursorExpressions` says that a caller that sets `boundary`
+ * builds both expressions from it, so the page is the one those expressions
+ * select: every whereCurrent row and the first `limit` whereFrom rows, in
+ * the core order, as for a cursor without a boundary. The comparator cannot
+ * stand in for them here. It orders two plain objects by runtime identity,
+ * which each read assigns anew, so a boundary `[{ a: 1 }]` ties no stored
+ * `[{ a: 1 }]`: a page from it skips that row, or repeats it.
+ *
+ * The model is the cursor page of `returned` above, and the grammar is its
+ * cursor route with a boundary of each shape, built from the first row's
+ * integer, so that it can equal an Object or Array row's value. The wire
+ * projects a plain object and an array, and refuses a null-prototype object
+ * and a Temporal value (an admission that the remote-subset-wire cursor
+ * oracle owns), so those boundaries reach the adapter only directly.
+ */
+const objectBoundaryStates = {
+  object: `a plain-object boundary beside a stored plain object`,
+  nested: `an array boundary that holds a plain object, beside a stored array`,
+  array: `an array boundary beside a stored array`,
+  nullProto: `a null-prototype boundary`,
+  temporal: `a Temporal boundary`,
+  wire: `an object boundary across the wire`,
+  validated: `a frozen object boundary validated for the wire`,
+  cut: `an object-boundary page cut by its limit beside a whereCurrent row`,
+} as const
+
+function reachedObjectBoundary(history: History): Array<string> {
+  const has = (kind: Kind) => history.rows.some((row) => row.kind === kind)
+  const fromRows = history.rows.filter(({ held }) => !held).length
+  return [
+    [
+      history.boundary === `object` && has(`Object`),
+      objectBoundaryStates.object,
+    ],
+    [
+      history.boundary === `nested` && has(`Array`),
+      objectBoundaryStates.nested,
+    ],
+    [history.boundary === `array` && has(`Array`), objectBoundaryStates.array],
+    [history.boundary === `nullProto`, objectBoundaryStates.nullProto],
+    [history.boundary === `Temporal`, objectBoundaryStates.temporal],
+    [history.transport === `wire`, objectBoundaryStates.wire],
+    [history.transport === `validated`, objectBoundaryStates.validated],
+    [
+      history.rows.some(({ held }) => held) &&
+        history.limit !== undefined &&
+        history.limit < fromRows,
+      objectBoundaryStates.cut,
+    ],
+  ].flatMap(([condition, state]) => (condition ? [state as string] : []))
+}
+
+const arbitraryObjectBoundary: fc.Arbitrary<History> = fc.record({
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  nulls: fc.constantFrom(`first` as const, `last` as const),
+  mode: fc.constantFrom(`lexical` as const, `locale` as const),
+  temporal: fc.constantFrom(
+    `Temporal.Instant` as const,
+    `Temporal.PlainDate` as const,
+  ),
+  rows: fc.uniqueArray(arbitraryRow, {
+    minLength: 1,
+    maxLength: maxRows,
+    selector: (row) => keyIdentity(row.key),
+  }),
+  second: fc.boolean(),
+  route: fc.constant(`cursor` as const),
+  limit: fc.option(fc.integer({ min: 0, max: maxRows }), { nil: undefined }),
+  offset: fc.integer({ min: 0, max: maxRows }),
+  first: fc.constant(1),
+  transport: fc.constantFrom(
+    `direct` as const,
+    `wire` as const,
+    `validated` as const,
+  ),
+  filtered: fc.constant(false),
+  boundary: fc.constantFrom(
+    `object` as const,
+    `nested` as const,
+    `array` as const,
+    `nullProto` as const,
+    `Temporal` as const,
+  ),
+})
+
+// A whereFrom number below every stored plain object and array, a held
+// plain object and a whereFrom array whose values equal the boundary's
+// integer, and a whereFrom string after them, with a page of one whereFrom
+// row: the comparator's page from the boundary holds neither the number
+// (ascending) nor the string (descending), and the predicates' page holds
+// the first of them in the order.
+const besideObjectRows = (
+  base: History,
+  boundary: ObjectBoundary,
+  transport: History[`transport`] = `direct`,
+): History => ({
+  ...withRows(base, [
+    { kind: `number`, at: low(base) },
+    { kind: `Object`, at: base.rows[0]!.at, held: true },
+    { kind: `Array`, at: base.rows[0]!.at },
+    { kind: `string`, at: 0 },
+  ]),
+  route: `cursor`,
+  limit: 1,
+  transport,
+  boundary,
+})
+
+oracleProperty({
+  id: `sqlite-persistence.cursor-object-boundary`,
+  law: {
+    statement: `For every set of rows stored through SQLite persistence and every loadSubset cursor request whose boundary is an object other than a Date (a plain object, an array, an array that holds a plain object, a null-prototype object or a Temporal value), loadSubset returns the page of the cursor's predicates, as for a cursor without a boundary: every whereCurrent row and the first limit whereFrom rows, in the core mixed-kind order with rows tied on every clause in storage-key order. It returns the same rows for the request as built and, for a plain object or an array, as projected for the coordinator wire or frozen and validated.`,
+    authority: `CursorExpressions.boundary: "A caller that sets it builds both expressions from it." Core builds no whereCurrent for an object other than a Date (buildCursorCurrent), so it never sends such a boundary. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a direct caller's boundary outside core's cursor kinds pages by the caller's whereFrom and whereCurrent. The order of the page is sqlite-persistence.mixed-kind-order's.`,
+    limits: `The predicates select by a boolean field, standing for predicates that the caller builds from the boundary. One value of each shape, built from the first row's integer, so it equals at most the stored Object or Array rows of that integer. The wire refuses a null-prototype or Temporal boundary, which the remote-subset-wire cursor oracle owns, so those are sent only directly. A boundary of a kind that core sends belongs to sqlite-persistence.cursor-continuation. The rows, keys and collations are the mixed-kind order law's.`,
+  },
+  owns: [`src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`],
+  histories: {
+    arbitrary: arbitraryObjectBoundary,
+    runs: 30,
+    fixedSeeds: [25500001],
+    states: Object.values(objectBoundaryStates),
+    constructed: [
+      {
+        name: `a plain-object boundary beside a held plain object`,
+        enters: [objectBoundaryStates.object, objectBoundaryStates.cut],
+        build: (base): History => besideObjectRows(base, `object`),
+      },
+      {
+        name: `an array boundary that holds a plain object`,
+        enters: [objectBoundaryStates.nested, objectBoundaryStates.cut],
+        build: (base): History => besideObjectRows(base, `nested`),
+      },
+      {
+        name: `an array boundary beside a stored array`,
+        enters: [objectBoundaryStates.array, objectBoundaryStates.cut],
+        build: (base): History => besideObjectRows(base, `array`),
+      },
+      {
+        name: `a null-prototype boundary`,
+        enters: [objectBoundaryStates.nullProto, objectBoundaryStates.cut],
+        build: (base): History => besideObjectRows(base, `nullProto`),
+      },
+      {
+        name: `a Temporal boundary`,
+        enters: [objectBoundaryStates.temporal, objectBoundaryStates.cut],
+        build: (base): History => besideObjectRows(base, `Temporal`),
+      },
+      {
+        name: `a plain-object boundary across the wire`,
+        enters: [objectBoundaryStates.wire, objectBoundaryStates.object],
+        build: (base): History => besideObjectRows(base, `object`, `wire`),
+      },
+      {
+        name: `a frozen nested boundary validated for the wire`,
+        enters: [objectBoundaryStates.validated, objectBoundaryStates.nested],
+        build: (base): History => besideObjectRows(base, `nested`, `validated`),
+      },
+    ],
+  },
+  // The wire refuses a null-prototype or Temporal boundary, so a request
+  // that carries one is sent directly.
+  resolve: (history): History =>
+    history.boundary === `nullProto` || history.boundary === `Temporal`
+      ? { ...history, transport: `direct` }
+      : history,
+  model,
+  reached: reachedObjectBoundary,
+  driver: (history, observe) => driver(history, observe),
+  check: checkKeys(objectBoundaryLaw),
+  calibrations: [
+    {
+      name: `leaves out the whereCurrent rows`,
+      law: objectBoundaryLaw,
+      history: {
+        constructed: `a plain-object boundary beside a held plain object`,
+      },
+      corrupt: answerFrom((history) =>
+        returned(history, byStorageKey).filter(
+          (position) => !history.rows[position]!.held,
+        ),
+      ),
+    },
+    {
+      name: `returns every whereFrom row`,
+      law: objectBoundaryLaw,
+      history: { constructed: `an array boundary that holds a plain object` },
+      corrupt: answerFrom((history) =>
+        returned({ ...history, limit: undefined }, byStorageKey),
+      ),
+    },
+  ],
+})
+
+/**
+ * The limit-admission law. A request's limit is a window count, and core
+ * sends one only as a non-negative integer: `normalizeWindowCount` rounds a
+ * live query's limit. A direct caller can still send `limit: 1.25`, and the
+ * adapter's two cursor paths would count it differently: `slice` keeps two
+ * whereFrom rows of `[1, 2, 3]`, and a countdown past the boundary keeps
+ * three. A direct call admits the limits that the coordinator wire admits,
+ * the non-negative safe integers, -0 among them, and owes that limit's page.
+ * Any other limit (a fraction, a negative number, NaN, an infinity, or an
+ * integer past 2^53) rejects the call with the wire's own
+ * `RemoteSubsetWireValueError` before any row is returned.
+ *
+ * The model is the page law above for an admitted limit, and the rejection
+ * for any other. The grammar draws a request of every route, offset window,
+ * cursor without a boundary, and the continuation that core sends with its
+ * boundary, and a limit from fractions, negative numbers, the non-finite
+ * numbers, the non-negative safe integers and two integers past 2^53; the
+ * driver sends the request as a
+ * direct caller does, with that limit in place of the one it was built with,
+ * so a continuation's first page and core's own cursor stay as a live query
+ * sends them.
+ */
+type LimitHistory = { history: History; sent: number }
+const limitLaw = `limit admission`
+const admitted = (limit: number) => Number.isSafeInteger(limit) && limit >= 0
+const rejection = { rejected: `RemoteSubsetWireValueError` }
+type LimitOwed = { loaded: unknown; continued?: unknown }
+
+function limitModel({ history, sent }: LimitHistory): LimitOwed {
+  const owed = admitted(sent) ? model({ ...history, limit: sent }) : undefined
+  if (history.route !== `continuation`)
+    return { loaded: owed ? { keys: owed.keys } : rejection }
+  return {
+    loaded: { keys: model(history).keys },
+    continued: owed ? { keys: owed.next } : rejection,
+  }
+}
+
+// Every owed checkpoint must hold its owed value: the page of an admitted
+// limit, key for key, or the wire's rejection for any other.
+function checkLimit(
+  _history: LimitHistory,
+  trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  owed: LimitOwed,
+) {
+  const seen = (checkpoint: string) =>
+    trace.find((entry) => entry.checkpoint === checkpoint)?.value
+  return (
+    differs(`loaded`, limitLaw, seen(`loaded`), owed.loaded) ??
+    (owed.continued === undefined
+      ? undefined
+      : differs(`continued`, limitLaw, seen(`continued`), owed.continued)) ??
+    pass
+  )
+}
+
+const limitStates = {
+  fractionalWindow: `a fractional limit on an offset window`,
+  fractionalCursor: `a fractional limit on a cursor without a boundary`,
+  fractionalContinuation: `a fractional limit on a cursor that core sent with its boundary`,
+  negative: `a negative limit`,
+  nonFinite: `NaN or an infinity as the limit`,
+  pastSafe: `an integer limit past 2^53`,
+  negativeZero: `-0 as the limit`,
+} as const
+
+function reachedLimit({ history, sent }: LimitHistory): Array<string> {
+  const fraction = Number.isFinite(sent) && !Number.isInteger(sent) && sent > 0
+  return [
+    [fraction && history.route === `window`, limitStates.fractionalWindow],
+    [fraction && history.route === `cursor`, limitStates.fractionalCursor],
+    [
+      fraction && history.route === `continuation`,
+      limitStates.fractionalContinuation,
+    ],
+    [sent < 0, limitStates.negative],
+    [!Number.isFinite(sent), limitStates.nonFinite],
+    [
+      Number.isInteger(sent) && sent > Number.MAX_SAFE_INTEGER,
+      limitStates.pastSafe,
+    ],
+    [Object.is(sent, -0), limitStates.negativeZero],
+  ].flatMap(([condition, state]) => (condition ? [state as string] : []))
+}
+
+const arbitraryLimit: fc.Arbitrary<LimitHistory> = fc.record({
+  history: fc.oneof(arbitraryHistory, arbitraryContinuation),
+  sent: fc.oneof(
+    fc.constantFrom(0.5, 1.25, 2.5, -0.25, -1, -3, Number.NaN),
+    fc.constantFrom(Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY),
+    fc.double({ min: -9, max: 9, noNaN: true }),
+    fc.integer({ min: 0, max: maxRows }),
+    fc.constantFrom(-0, Number.MAX_SAFE_INTEGER, 2 ** 53 + 2, 2 ** 60),
+  ),
+})
+
+// A window or cursor request of the generated rows, sent directly.
+const asRoute = (base: History, route: `window` | `cursor`): History => ({
+  ...base,
+  route,
+  offset: 0,
+  first: 1,
+  filtered: false,
+  limit: 1,
+  transport: `direct`,
+})
+// Three numbers after the generated rows' first page of one: the boundary
+// path counts a fractional limit past the boundary, and `slice` cuts the
+// whereFrom rows by it.
+const throughThree = (base: History): History =>
+  continueAtAdded(
+    withRows({ ...base, rows: base.rows.slice(0, 1), transport: `direct` }, [
+      { kind: `number`, at: -1 },
+      { kind: `number`, at: 0 },
+      { kind: `number`, at: 1 },
+    ]),
+    3,
+    0,
+    1,
+  )
+
+oracleProperty({
+  id: `sqlite-persistence.limit-admission`,
+  law: {
+    statement: `For every loadSubset request sent directly to the SQLite adapter (an offset window, a cursor without a boundary, or the cursor that core sends with its boundary), a limit that the coordinator wire refuses, anything but a non-negative safe integer (a fraction, a negative number, NaN, an infinity or an integer past 2^53), rejects the call with RemoteSubsetWireValueError, and no row is returned; every non-negative safe integer limit, -0 among them, returns the page that the mixed-kind order and cursor continuation laws owe for it.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a direct adapter call rejects a non-integer limit as the remote-subset wire does, one admission rule, reusing the wire's check. The wire admits a limit only as a non-negative safe integer and otherwise throws RemoteSubsetWireValueError at options.limit (remote-subset-wire.ts, projectNumber).`,
+    limits: `Core's window counts (normalizeWindowCount) reach 2^63, and the wire and a direct call both refuse a count past 2^53; no history sends one through a live query. The wire's own refusal is the remote-subset-wire oracles'. The offset is not judged. The rejection is observed by its error name, not its message or path. The rows, keys and pages are those of the mixed-kind order and cursor continuation laws.`,
+  },
+  owns: [`src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`],
+  histories: {
+    arbitrary: arbitraryLimit,
+    runs: 40,
+    fixedSeeds: [25500001],
+    states: Object.values(limitStates),
+    constructed: [
+      {
+        name: `a fractional limit on a window`,
+        enters: [limitStates.fractionalWindow],
+        build: (base): LimitHistory => ({
+          history: asRoute(base.history, `window`),
+          sent: 1.25,
+        }),
+      },
+      {
+        name: `a fractional limit on a cursor without a boundary`,
+        enters: [limitStates.fractionalCursor],
+        build: (base): LimitHistory => ({
+          history: {
+            ...asRoute(
+              withRows(base.history, [
+                { kind: `number`, at: -1, held: true },
+                { kind: `number`, at: 0 },
+                { kind: `number`, at: 1 },
+              ]),
+              `cursor`,
+            ),
+          },
+          sent: 1.25,
+        }),
+      },
+      {
+        name: `a fractional limit on core's cursor`,
+        enters: [limitStates.fractionalContinuation],
+        build: (base): LimitHistory => ({
+          history: throughThree(base.history),
+          sent: 1.25,
+        }),
+      },
+      {
+        name: `a negative limit on a window`,
+        enters: [limitStates.negative],
+        build: (base): LimitHistory => ({
+          history: asRoute(base.history, `window`),
+          sent: -1,
+        }),
+      },
+      {
+        name: `NaN as the limit of core's cursor`,
+        enters: [limitStates.nonFinite],
+        build: (base): LimitHistory => ({
+          history: throughThree(base.history),
+          sent: Number.NaN,
+        }),
+      },
+      {
+        name: `an infinite limit on a window`,
+        enters: [limitStates.nonFinite],
+        build: (base): LimitHistory => ({
+          history: asRoute(base.history, `window`),
+          sent: Number.POSITIVE_INFINITY,
+        }),
+      },
+      {
+        name: `a limit of 2^60 on core's cursor`,
+        enters: [limitStates.pastSafe],
+        build: (base): LimitHistory => ({
+          history: throughThree(base.history),
+          sent: 2 ** 60,
+        }),
+      },
+      {
+        name: `-0 as the limit of a cursor`,
+        enters: [limitStates.negativeZero],
+        build: (base): LimitHistory => ({
+          history: asRoute(
+            withRows(base.history, [{ kind: `number`, at: 0, held: true }]),
+            `cursor`,
+          ),
+          sent: -0,
+        }),
+      },
+    ],
+  },
+  // A direct call, so the request crosses no wire; a WHERE that keeps no row
+  // leaves a continuation nothing to continue from, as above.
+  resolve: ({ history, sent }): LimitHistory => ({
+    sent,
+    history: {
+      ...history,
+      transport: `direct`,
+      filtered:
+        history.filtered &&
+        history.rows.some((row) => whereKeeps(history, row)),
+    },
+  }),
+  model: limitModel,
+  reached: reachedLimit,
+  driver: ({ history, sent }, observe) =>
+    driver(history, observe, history.mode, (request) => ({
+      ...request,
+      limit: sent,
+    })),
+  check: checkLimit,
+  calibrations: [
+    {
+      // The boundary path's countdown, which keeps a row for each started
+      // unit of the limit.
+      name: `counts a fractional limit past the boundary`,
+      law: limitLaw,
+      history: { constructed: `a fractional limit on core's cursor` },
+      corrupt: (trace, { history, sent }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `continued`
+            ? {
+                ...entry,
+                value: {
+                  keys: model({ ...history, limit: Math.ceil(sent) }).next,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      // Every integer limit, as core's window counts are, past 2^53 too.
+      name: `admits a limit past 2^53`,
+      law: limitLaw,
+      history: { constructed: `a limit of 2^60 on core's cursor` },
+      corrupt: (trace, { history }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `continued`
+            ? {
+                ...entry,
+                value: { keys: model({ ...history, limit: 2 ** 60 }).next },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects with a RangeError`,
+      law: limitLaw,
+      history: { constructed: `a fractional limit on a window` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `loaded`
+            ? { ...entry, value: { rejected: `RangeError` } }
+            : entry,
+        ),
     },
   ],
 })
