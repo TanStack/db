@@ -59,18 +59,21 @@
  * The model reads only the history: three source objects (A and C under
  * their own IDs, B another object under A's ID), each step's kind, filter and
  * key, and the driver's declared policy. Histories mount a controllable
- * binding and change its input up to three times, or mount one callback or
- * config input; afterwards a fresh binding reads one source. The driver
- * records each step's outcome (a rejection's name and message and two later
- * reads, or the selected rows, the keyed state and the disabled fields) and,
- * for a reactive binding, the values it published. The check compares them
- * with the model at each step.
+ * binding (for a comparing driver, also its keyed form) and change its input
+ * up to three times, or mount one callback or config input; afterwards a
+ * fresh binding reads one source. The driver records each step's outcome (a
+ * rejection's name and message and two raw reads after it, or the selected
+ * rows with any enumerable symbol keys, the keyed state, the disabled fields
+ * and the input the query callback last built) and, for a reactive
+ * controllable binding, the `data` values and keyed states it published. The
+ * check compares them with the model at each step.
  *
  * A hook that takes a dependency list (Vue, Svelte) also registers through a
  * driver whose query callback reads its parameter untracked, so only the
  * list carries each change. There the rows law reads: a change to a listed
  * dependency recompiles the query (decision by Kyle Mathews, GitHub
- * KyleAMathews, 2026-12-17).
+ * KyleAMathews, 2026-12-17), so the callback must also have built the new
+ * input; the rejection laws run on that path too.
  *
  * Limits: one binding per history, three source objects with fixed rows and
  * no source writes. A rejected binding takes no further input: recovery
@@ -125,7 +128,7 @@ type Step =
     }
   | { kind: `mixed`; source: Pick; minAge: number; key: Key }
   | { kind: `disabled` }
-type Mount = `controllable` | `callback` | `config`
+type Mount = `controllable` | `keyed` | `callback` | `config`
 type IdentityHistory = { mount: Mount; steps: Array<Step>; fresh: Pick }
 
 type Row = { id: string; name: string; age: number; team: string }
@@ -183,34 +186,41 @@ function enabledStep(keys: ReadonlyArray<Key>): fc.Arbitrary<Step> {
 }
 
 /**
- * A comparing driver mounts keyed controllable inputs and keyed configs; a
+ * A comparing driver also mounts the keyed controllable form (`keyed`), whose
+ * steps carry no key, an empty key or their own key, and keyed configs. A
  * reactive binding has no keys, though its config form accepts an empty one.
+ * The plain controllable form passes the query callback with no key.
  */
+const controllableSteps = (keys: ReadonlyArray<Key>) =>
+  fc.array(
+    fc.oneof(
+      { weight: 4, arbitrary: enabledStep(keys) },
+      {
+        weight: 1,
+        arbitrary: fc.record({ kind: fc.constant(`disabled` as const) }),
+      },
+    ),
+    { minLength: 1, maxLength: 4 },
+  )
+
 function identityHistory(comparing: boolean): fc.Arbitrary<IdentityHistory> {
-  const controllableKeys: ReadonlyArray<Key> = comparing
-    ? [`none`, `empty`, `own`]
-    : [`none`]
   const configKeys: ReadonlyArray<Key> = comparing
     ? [`none`, `empty`, `own`]
     : [`none`, `empty`]
+  const controllable = (mount: `controllable` | `keyed`, weight: number) => ({
+    weight,
+    arbitrary: fc.record({
+      mount: fc.constant(mount),
+      steps: controllableSteps(
+        mount === `keyed` ? [`none`, `empty`, `own`] : [`none`],
+      ),
+      fresh: pick,
+    }),
+  })
   return fc.oneof(
-    {
-      weight: 6,
-      arbitrary: fc.record({
-        mount: fc.constant(`controllable` as const),
-        steps: fc.array(
-          fc.oneof(
-            { weight: 4, arbitrary: enabledStep(controllableKeys) },
-            {
-              weight: 1,
-              arbitrary: fc.record({ kind: fc.constant(`disabled` as const) }),
-            },
-          ),
-          { minLength: 1, maxLength: 4 },
-        ),
-        fresh: pick,
-      }),
-    },
+    ...(comparing
+      ? [controllable(`controllable`, 3), controllable(`keyed`, 3)]
+      : [controllable(`controllable`, 6)]),
     fc.record({
       mount: fc.constant(`callback` as const),
       steps: fc.tuple(enabledStep([`none`])).map(
@@ -380,6 +390,7 @@ const STATES = {
   compileAtMount: `compile error at mount`,
   narrower: `narrower recompile drops keys`,
   fresh: `fresh binding after a claim`,
+  freshRead: `fresh binding after another object under its ID`,
   config: `config input`,
   callback: `callback input`,
   readsAfterRejection: `reads after a rejection`,
@@ -388,14 +399,19 @@ type IdentityState = (typeof STATES)[keyof typeof STATES]
 
 /** States whose law speaks only to one identity policy. */
 const COMPARING_ONLY: ReadonlyArray<IdentityState> = [
+  STATES.fresh,
   STATES.claimCrossesKeyed,
   STATES.keyedAfterClaim,
   STATES.unhashableOwnKey,
 ]
 const REACTIVE_ONLY: ReadonlyArray<IdentityState> = [
+  STATES.freshRead,
   STATES.initialRows,
   STATES.swappedRows,
 ]
+
+const controllableMount = (history: IdentityHistory) =>
+  history.mount === `controllable` || history.mount === `keyed`
 
 const lastOf = <T>(items: ReadonlyArray<T>, match: (item: T) => boolean) => {
   for (let index = items.length - 1; index >= 0; index--)
@@ -417,8 +433,8 @@ function identityModel(comparing: boolean) {
     // Every object a step of the binding read under each ID, for reach and
     // for the reactive publication law.
     const read: Array<{ step: Step; index: number }> = []
-    reached.add(history.mount === `config` ? STATES.config : STATES.callback)
-    if (history.mount === `controllable`) reached.delete(STATES.callback)
+    if (history.mount === `config`) reached.add(STATES.config)
+    if (history.mount === `callback`) reached.add(STATES.callback)
     for (const [index, step] of history.steps.entries()) {
       const expectation = stepExpectation(step, claims, comparing)
       const previous = history.steps[index - 1]
@@ -427,12 +443,17 @@ function identityModel(comparing: boolean) {
       // Reach is a predicate over the history alone.
       for (const object of objects) {
         const id = collectionIdOf(object)
-        const conflict = lastOf(read, ({ step: prior }) =>
-          objectsOf(prior).some(
-            (seen) => seen !== object && collectionIdOf(seen) === id,
-          ),
+        // A keyed step records no claim, so the claim a step tests is the
+        // last unkeyed read of another object under its ID.
+        const conflict = lastOf(
+          read,
+          ({ step: prior }) =>
+            keyOf(prior) !== `own` &&
+            objectsOf(prior).some(
+              (seen) => seen !== object && collectionIdOf(seen) === id,
+            ),
         )
-        if (conflict && !keyed && keyOf(conflict.step) !== `own`) {
+        if (conflict && !keyed) {
           const between = history.steps.slice(conflict.index + 1, index)
           if (between.some((other) => other.kind !== `disabled`))
             reached.add(STATES.swapAfterQuery)
@@ -440,8 +461,7 @@ function identityModel(comparing: boolean) {
           if (between.some((other) => keyOf(other) === `own`))
             reached.add(STATES.claimCrossesKeyed)
         }
-        if (conflict && keyed && keyOf(conflict.step) !== `own`)
-          reached.add(STATES.keyedAfterClaim)
+        if (conflict && keyed) reached.add(STATES.keyedAfterClaim)
         const revisit = lastOf(read, ({ step: prior }) =>
           objectsOf(prior).includes(object),
         )
@@ -494,7 +514,7 @@ function identityModel(comparing: boolean) {
       // already read.
       if (
         !comparing &&
-        history.mount === `controllable` &&
+        controllableMount(history) &&
         expectation.owed.kind === `rows` &&
         (index === 0 ||
           objects.some((object) =>
@@ -513,23 +533,28 @@ function identityModel(comparing: boolean) {
       steps.push(expectation)
       read.push({ step, index })
       if (expectation.owed.kind === `rejected`) {
-        if (history.mount === `controllable` && index > 0)
+        if (controllableMount(history) && index > 0)
           reached.add(STATES.readsAfterRejection)
         break
       }
       if (comparing && !(keyOf(step) === `own`))
         for (const object of objects) claims.set(collectionIdOf(object), object)
     }
-    if (
+    // A comparing binding claimed another object under the fresh source's ID;
+    // a reactive one, which claims nothing, read one.
+    const freshId = collectionIdOf(history.fresh)
+    if (comparing) {
+      const claimed = claims.get(freshId)
+      if (claimed !== undefined && claimed !== history.fresh)
+        reached.add(STATES.fresh)
+    } else if (
       read.some(({ step }) =>
         objectsOf(step).some(
-          (seen) =>
-            seen !== history.fresh &&
-            collectionIdOf(seen) === collectionIdOf(history.fresh),
+          (seen) => seen !== history.fresh && collectionIdOf(seen) === freshId,
         ),
       )
     )
-      reached.add(STATES.fresh)
+      reached.add(STATES.freshRead)
     const freshStep: Step = {
       kind: `rows`,
       source: history.fresh,
@@ -538,7 +563,8 @@ function identityModel(comparing: boolean) {
       key: `none`,
     }
     const fresh = stepExpectation(freshStep, new Map(), comparing)
-    if (reached.has(STATES.fresh)) fresh.identity = `accept`
+    if (reached.has(STATES.fresh) || reached.has(STATES.freshRead))
+      fresh.identity = `accept`
     return { steps, fresh, reached }
   }
 }
@@ -560,6 +586,8 @@ type Rows = Array<SelectedRow> | `absent` | `other`
 type Seen =
   | {
       outcome: `result`
+      /** The input the query callback last built, as JSON. */
+      built: string | null
       status: unknown
       isEnabled: unknown
       isReady: unknown
@@ -572,15 +600,20 @@ type Seen =
       outcome: `rejected`
       name: string
       message: string
-      reads: Array<`threw` | { rows: number; state: number }> | `no handle`
+      reads:
+        | Array<`threw` | { rows: number; state: number | `not a Map` }>
+        | `no handle`
     }
 
+// Every selected key, an enumerable symbol included: a symbol is recorded by
+// its description, so an extra one on a row fails the comparison.
 const plainRow = (row: unknown): SelectedRow =>
   row !== null && typeof row === `object`
     ? Object.fromEntries(
-        selectedRowKeys(row)
-          .filter((key): key is string => typeof key === `string`)
-          .map((key) => [key, (row as Record<string, unknown>)[key]]),
+        selectedRowKeys(row).map((key) => [
+          typeof key === `symbol` ? `@@${String(key)}` : key,
+          (row as Record<PropertyKey, unknown>)[key],
+        ]),
       )
     : { value: row }
 const byContent = (a: unknown, b: unknown) =>
@@ -600,11 +633,12 @@ const errorOf = (error: unknown) => ({
   message: error instanceof Error ? error.message : String(error),
 })
 
-function readResult(handle: LiveQueryHandle): Seen {
+function readResult(handle: LiveQueryHandle, built: string | null): Seen {
   const result = handle.current()
   const state = result.state as unknown
   return {
     outcome: `result`,
+    built,
     status: result.status,
     isEnabled: result.isEnabled,
     isReady: result.isReady,
@@ -622,15 +656,26 @@ function readResult(handle: LiveQueryHandle): Seen {
   }
 }
 
-/** Two reads after a rejection: each throws, or shows how many rows it holds. */
+/**
+ * Two reads after a rejection, of the raw rows the hook gives (`rows()`, not
+ * `current()`, whose surface checks would count a test assertion as a throw):
+ * each throws, or shows how many rows `data` and the keyed state hold. A
+ * state that is neither absent nor a Map is recorded as such.
+ */
 function laterReads(handle: LiveQueryHandle | undefined) {
   if (!handle) return `no handle` as const
   return [0, 1].map(() => {
     try {
-      const { data, state } = handle.current()
+      const { data, state, dataError } = handle.rows()
+      if (dataError !== undefined) return `threw` as const
       return {
         rows: Array.isArray(data) ? data.length : data === undefined ? 0 : 1,
-        state: (state as Map<unknown, unknown> | undefined)?.size ?? 0,
+        state:
+          state === undefined
+            ? 0
+            : state instanceof Map
+              ? state.size
+              : (`not a Map` as const),
       }
     } catch {
       return `threw` as const
@@ -733,7 +778,14 @@ function identityDriver(driver: LiveQueryDriver) {
           B: owned.track(driver.makeSource([...ROWS.B], a.collection.id)),
           C: owned.track(driver.makeSource([...ROWS.C])),
         }
-        const build = buildStep(driver, sources)
+        // The input the query callback last built, so a law can tell a
+        // recompiled input from rows that happen to stay the same.
+        const buildQuery = buildStep(driver, sources)
+        let built: string | null = null
+        const build = (q: any, step: Step): any => {
+          built = JSON.stringify(step)
+          return buildQuery(q, step)
+        }
         // A message names a Collection ID, which each run generates anew, so
         // the driver records the ID's stable name instead.
         const rejection = (error: unknown) => {
@@ -761,7 +813,7 @@ function identityDriver(driver: LiveQueryDriver) {
             handle = mount()
             unmount = lifetime.defer(handle.unmount.bind(handle))
             await handle.flush()
-            observe(checkpoint, readResult(handle))
+            observe(checkpoint, readResult(handle, built))
             return { handle, unmount }
           } catch (error) {
             observe(checkpoint, {
@@ -774,9 +826,8 @@ function identityDriver(driver: LiveQueryDriver) {
           }
         }
         const [first, ...rest] = history.steps
-        const keyed = history.steps.some((step) => keyOf(step) !== `none`)
         const reactiveControllable =
-          !driver.comparesQueryIdentity && history.mount === `controllable`
+          !driver.comparesQueryIdentity && controllableMount(history)
         let controllable: ControllableHandle<Step> | undefined
         const mounted = await run(`step 0`, () => {
           if (history.mount === `callback`)
@@ -788,9 +839,10 @@ function identityDriver(driver: LiveQueryDriver) {
               queryKey ? { queryKey } : undefined,
             )
           }
-          const handle = keyed
-            ? driver.mountKeyedControllable!<Step>(build, queryKeyOf, first!)
-            : driver.mountControllable<Step>(build, first!)
+          const handle =
+            history.mount === `keyed`
+              ? driver.mountKeyedControllable!<Step>(build, queryKeyOf, first!)
+              : driver.mountControllable<Step>(build, first!)
           controllable = handle
           return handle
         })
@@ -803,7 +855,7 @@ function identityDriver(driver: LiveQueryDriver) {
             const publishedStates = controllable.statePublications().length
             try {
               await controllable.setParam(step)
-              observe(checkpoint, readResult(controllable))
+              observe(checkpoint, readResult(controllable, built))
             } catch (error) {
               observe(checkpoint, {
                 outcome: `rejected`,
@@ -860,7 +912,7 @@ function owedCheckpoints(
     owed.set(`step ${index}`, step)
     if (
       !comparing &&
-      history.mount === `controllable` &&
+      controllableMount(history) &&
       step.owed.kind !== `rejected`
     )
       owed.set(`step ${index} publications`, `publications`)
@@ -1006,24 +1058,26 @@ const checks: Record<
           rows,
           `the selected rows differ from the current input's rows`,
         ) ??
-        differs(
-          checkpoint,
-          law,
-          Array.isArray(seen.state)
-            ? sorted(seen.state.map(({ value }) => value))
-            : seen.state,
-          rows,
-          `the keyed state's rows differ from the current input's rows`,
-        ) ??
-        (owed.keyedById && Array.isArray(seen.state)
+        // A single-source projection keys each row by its source id, so its
+        // entries compare as key-row pairs; a join's or a group's synthetic
+        // keys are outside this law, so only their rows compare.
+        (owed.keyedById
           ? differs(
               checkpoint,
               law,
-              seen.state.map(({ key }) => key).sort(),
-              rows.map(({ id }) => id).sort(),
-              `the keyed state's keys differ from the current input's ids`,
+              seen.state,
+              rows.map((row) => ({ key: row.id, value: row })).sort(byContent),
+              `the keyed state's entries differ from the current input's rows by id`,
             )
-          : undefined)
+          : differs(
+              checkpoint,
+              law,
+              Array.isArray(seen.state)
+                ? sorted(seen.state.map(({ value }) => value))
+                : seen.state,
+              rows,
+              `the keyed state's rows differ from the current input's rows`,
+            ))
       if (wrong) return wrong
     }
     return pass
@@ -1098,7 +1152,7 @@ const checks: Record<
     for (const { checkpoint, seen } of eachStep(expected, trace)) {
       if (seen.outcome !== `rejected` || seen.reads === `no handle`) continue
       const shown = seen.reads.find(
-        (read) => read !== `threw` && (read.rows > 0 || read.state > 0),
+        (read) => read !== `threw` && (read.rows > 0 || read.state !== 0),
       )
       if (shown)
         return violation(
@@ -1160,13 +1214,21 @@ const checks: Record<
           law,
           { actual: staleState, expected: rows },
         )
-      const wrong = differs(
-        checkpoint,
-        law,
-        values.at(-1),
-        rows,
-        `the last published value does not hold the current rows`,
-      )
+      const wrong =
+        differs(
+          checkpoint,
+          law,
+          values.at(-1),
+          rows,
+          `the last published value does not hold the current rows`,
+        ) ??
+        differs(
+          checkpoint,
+          law,
+          states.at(-1),
+          rows,
+          `the last published keyed state does not hold the current rows`,
+        )
       if (wrong) return wrong
     }
     return pass
@@ -1201,6 +1263,13 @@ const controllable =
     steps,
     fresh: generated.fresh,
   })
+const keyedControllable =
+  (...steps: Array<Step>) =>
+  (generated: IdentityHistory): IdentityHistory => ({
+    mount: `keyed`,
+    steps,
+    fresh: generated.fresh,
+  })
 const single =
   (mount: `callback` | `config`, step: Step) =>
   (generated: IdentityHistory): IdentityHistory => ({
@@ -1220,7 +1289,7 @@ const CONSTRUCTED: ReadonlyArray<Constructed> = [
       ],
       reactive: [
         STATES.swapAfterQuery,
-        STATES.fresh,
+        STATES.freshRead,
         STATES.initialRows,
         STATES.swappedRows,
       ],
@@ -1374,13 +1443,20 @@ const CONSTRUCTED: ReadonlyArray<Constructed> = [
         STATES.readsAfterRejection,
       ],
     },
-    build: controllable(rowsStep(`A`), rowsStep(`B`, 0, `own`), rowsStep(`B`)),
+    build: keyedControllable(
+      rowsStep(`A`),
+      rowsStep(`B`, 0, `own`),
+      rowsStep(`B`),
+    ),
   },
 ]
 
-// The claim grammar the shared suite enumerated: a binding on A or C, then
-// two of A, B, C and disabled; a comparing binding also mounts on a keyed A
-// and takes keyed A and B. Kept as fixed histories of the identity law.
+// The claim grammar the shared suite enumerated: a plain controllable binding
+// on A or C, then two of A, B, C and disabled (32 histories). A comparing
+// binding also replays, through its keyed controllable form, a binding on A, C
+// or a keyed A that takes two of A, B, C, disabled, keyed A and keyed B (108
+// histories, keyless ones included, as the suite ran them). Every law judges
+// them as fixed histories.
 function claimGrammar(
   comparing: boolean,
 ): Array<{ name: string; history: IdentityHistory }> {
@@ -1393,22 +1469,29 @@ function claimGrammar(
         : token === `BK`
           ? rowsStep(`B`, 0, `own`)
           : rowsStep(token)
-  const firsts: Array<Token> = comparing ? [`A`, `C`, `AK`] : [`A`, `C`]
-  const nexts: Array<Token> = comparing
-    ? [`A`, `B`, `C`, `D`, `AK`, `BK`]
-    : [`A`, `B`, `C`, `D`]
-  return firsts.flatMap((first) =>
-    nexts.flatMap((second) =>
-      nexts.map((third) => ({
-        name: `claims ${first} ${second} ${third}`,
-        history: {
-          mount: `controllable` as const,
-          steps: [first, second, third].map(stepOf),
-          fresh: `B` as const,
-        },
-      })),
-    ),
-  )
+  const grammar = (
+    mount: `controllable` | `keyed`,
+    firsts: Array<Token>,
+    nexts: Array<Token>,
+  ) =>
+    firsts.flatMap((first) =>
+      nexts.flatMap((second) =>
+        nexts.map((third) => ({
+          name: `claims ${mount} ${first} ${second} ${third}`,
+          history: {
+            mount,
+            steps: [first, second, third].map(stepOf),
+            fresh: `B` as const,
+          },
+        })),
+      ),
+    )
+  return [
+    ...grammar(`controllable`, [`A`, `C`], [`A`, `B`, `C`, `D`]),
+    ...(comparing
+      ? grammar(`keyed`, [`A`, `C`, `AK`], [`A`, `B`, `C`, `D`, `AK`, `BK`])
+      : []),
+  ]
 }
 
 const LAWS: Record<IdentityLaw, string> = {
@@ -1434,8 +1517,17 @@ const at =
         )
       : undefined
 const STALE_ROW = { id: `1`, name: `John Doe` }
+type IdentityCalibration = {
+  name: string
+  law: string
+  history: { constructed: string }
+  corrupt: (
+    trace: ReadonlyArray<Observation>,
+  ) => ReadonlyArray<Observation> | undefined
+}
 const accepted = (rows: Array<SelectedRow>): Seen => ({
   outcome: `result`,
+  built: null,
   status: `ready`,
   isEnabled: true,
   isReady: true,
@@ -1565,6 +1657,60 @@ export function throughClient(driver: LiveQueryDriver): LiveQueryDriver {
   }
 }
 
+/**
+ * The dependency law: the rows law, and for every accepted step the query
+ * callback built that step's input. Rows alone cannot tell a recompile from
+ * a skipped one when the new input has the same rows.
+ */
+function dependencyRecompile(driver: LiveQueryDriver) {
+  const rows = checks[`current input rows`](driver)
+  return (
+    history: IdentityHistory,
+    trace: ReadonlyArray<Observation>,
+    expected: IdentityExpected,
+  ): Verdict => {
+    const wrong = rows(history, trace, expected)
+    if (wrong.kind !== `pass`) return wrong
+    const inputs = [
+      ...history.steps.slice(0, expected.steps.length),
+      FRESH(history.fresh),
+    ]
+    const checkpoints = [
+      ...expected.steps.map((_, index) => `step ${index}`),
+      `fresh`,
+    ]
+    const seenAt = new Map(
+      trace.map((entry) => [entry.checkpoint, entry.value]),
+    )
+    for (const [index, checkpoint] of checkpoints.entries()) {
+      const seen = seenAt.get(checkpoint) as Seen | undefined
+      if (seen?.outcome !== `result`) continue
+      const wanted = JSON.stringify(inputs[index])
+      if (seen.built !== wanted)
+        return violation(
+          checkpoint,
+          `the query callback did not build the current input`,
+          `current input rows`,
+          { actual: seen.built, expected: wanted },
+        )
+    }
+    return pass
+  }
+}
+const dependencyCalibrations = [
+  ...calibrationsFor(`current input rows`, false),
+  {
+    name: `a dependency change leaves the previous input built`,
+    law: `current input rows`,
+    history: { constructed: `a narrower recompile, then an unhashable one` },
+    corrupt: at(`step 1`, (seen: Seen) =>
+      seen.outcome === `result`
+        ? { ...seen, built: JSON.stringify(rowsStep(`A`, 10)) }
+        : seen,
+    ),
+  },
+]
+
 // A driver whose parameter changes reach the hook only through its
 // dependency list registers one law: the rows law, stated for that list.
 const DEPENDENCY_LAW = `For every binding given a dependency list, a change to a listed dependency recompiles the query: after it settles, the binding's data and keyed state hold exactly the rows of the query its callback builds now.`
@@ -1605,49 +1751,54 @@ export function registerQueryIdentityOracle(
     fixedSeeds: [2541],
     constructed,
   }
-  if (changes === `dependency list`) {
+  const register = (
+    slug: string,
+    law: { statement: string; authority: string },
+    check: ReturnType<(typeof checks)[IdentityLaw]>,
+    calibrations: ReadonlyArray<IdentityCalibration>,
+  ) =>
     oracleProperty({
-      id: `framework.${id}.query-identity.dependency-recompile`,
+      id: `framework.${id}.query-identity.${slug}`,
       owns,
-      law: {
-        statement: DEPENDENCY_LAW,
-        authority: DEPENDENCY_AUTHORITY,
-        limits: LIMITS,
-      },
-      histories,
+      law: { ...law, limits: LIMITS },
+      // Every law also judges the suite's enumerated claim grammar.
+      histories: { ...histories, fixed: claimGrammar(comparing) },
       model: identityModel(comparing),
       reached: (_history, _trace, expected) =>
         [...expected.reached].filter((state) => states.includes(state)),
       driver: identityDriver(driver),
-      check: checks[`current input rows`](driver),
-      calibrations: calibrationsFor(`current input rows`, comparing),
+      check,
+      calibrations,
       timeout: oracleRuns(120_000),
     })
+  const slugOf = (law: IdentityLaw) => law.replace(/\W+/g, `-`)
+  if (changes === `dependency list`) {
+    // Here the rows law is the dependency law; the rejection laws still
+    // apply to an input that only the list brought.
+    register(
+      `dependency-recompile`,
+      { statement: DEPENDENCY_LAW, authority: DEPENDENCY_AUTHORITY },
+      dependencyRecompile(driver),
+      dependencyCalibrations,
+    )
+    for (const law of [`compile rejection`, `no rows after rejection`] as const)
+      register(
+        slugOf(law),
+        { statement: LAWS[law], authority: AUTHORITY },
+        checks[law](driver),
+        calibrationsFor(law, comparing),
+      )
     return
   }
-  const laws = (Object.keys(LAWS) as Array<IdentityLaw>).filter(
+  for (const law of Object.keys(LAWS) as Array<IdentityLaw>)
     // A comparing binding owes no publication law: it rejects the swap.
-    (law) => !comparing || law !== `swap publications`,
-  )
-  for (const law of laws)
-    oracleProperty({
-      id: `framework.${id}.query-identity.${law.replace(/\W+/g, `-`)}`,
-      owns,
-      law: { statement: LAWS[law], authority: AUTHORITY, limits: LIMITS },
-      // The suite's enumerated claim grammar judges the claims and the rows
-      // of every step it accepts.
-      histories:
-        law === `identity rejection` || law === `current input rows`
-          ? { ...histories, fixed: claimGrammar(comparing) }
-          : histories,
-      model: identityModel(comparing),
-      reached: (_history, _trace, expected) =>
-        [...expected.reached].filter((state) => states.includes(state)),
-      driver: identityDriver(driver),
-      check: checks[law](driver),
-      calibrations: calibrationsFor(law, comparing),
-      timeout: oracleRuns(120_000),
-    })
+    if (!comparing || law !== `swap publications`)
+      register(
+        slugOf(law),
+        { statement: LAWS[law], authority: AUTHORITY },
+        checks[law](driver),
+        calibrationsFor(law, comparing),
+      )
 }
 
 // Owns no production entry in packages/db: this module checks the public

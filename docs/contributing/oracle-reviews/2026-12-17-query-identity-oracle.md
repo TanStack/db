@@ -32,14 +32,13 @@ a witness.
 
 ## Reach
 
-`STATES` has 21 entries. A comparing registration declares the 19 that
+`STATES` has 22 entries. A comparing registration declares the 19 that
 apply to it, and a reactive registration the 18 that apply to it: the keyed
 states are comparing-only, and the publication states are reactive-only.
 Thirteen constructed histories enter them for a comparing registration, and
 eleven for a reactive one, because the two keyed builders (an own-key config
 and a claim that crosses a keyed step) are comparing-only. The suite's
-enumerated claim grammar stays as fixed histories of the identity and rows
-laws: 32 histories, plus 108 for a comparing binding. The rows law judges
+enumerated claim grammar stays as fixed histories of every law: 32 histories, plus 108 for a comparing binding. The rows law judges
 the rows of every step they accept, `A → D → A` included. Under the
 reweighted grammar, one random campaign of Vue's rows law (20 generated
 histories) reached 13 of the 17 states it then declared without the
@@ -72,12 +71,12 @@ included:
 
 | Registrations | Units |
 | --- | --- |
-| React: `react`, `react (DbClient)` | 1224 |
-| Preact | 612 |
-| Vue: `vue`, `vue (dependency list)` | 363 |
-| Solid | 324 |
-| Angular | 324 |
-| Svelte: `svelte`, `svelte (DbClient)`, `svelte (dependency list)` | 975 |
+| React: `react`, `react (DbClient)` | 2600 |
+| Preact | 1300 |
+| Vue: `vue`, `vue (dependency list)` | 826 |
+| Solid | 516 |
+| Angular | 516 |
+| Svelte: `svelte`, `svelte (DbClient)`, `svelte (dependency list)` | 2126 |
 
 `react (dependency list)` calls the same derived-identity API as `react`
 and has no historical ids for this oracle, so the identity oracle does not
@@ -128,10 +127,14 @@ kept the array. Every framework's new read throws or shows no rows.
 
 Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: a value a
 caller kept from an earlier read is not part of the contract; the no-rows
-law speaks about reads. Vue's watch effect therefore clears its map and
-array only after an input compiles: the clear that ran before rethrowing a
-rejection is removed. Vue's conformance oracle file (1260 units) and its
-suite pass after the change.
+law speaks about reads. Vue's hook stays as it is on `main`: its watch
+effect clears the map and array before it attaches each binding, rejected or
+not, which the decision allows. Round 1 of this branch moved the clear after
+the rejection throw. Round 2 showed that the move let a synchronous watcher,
+woken by the attachment of an accepted recompile, read the previous query's
+rows. A clear only for a compiled input, before the attachment, keeps both
+laws but costs 4 gzip bytes (esbuild of `src/useLiveQuery.ts`: 1268 to 1272),
+so the hook is reverted to `main`.
 
 ## Dependency lists
 
@@ -166,11 +169,40 @@ Three reviews (Claude Sonnet 5.5, GPT-6-Luna, Kimi K3) of `1617d1458`, with
   rows no longer describe the removed scenarios or Vue's old clear.
 - The status record's code-weight update is appended, not edited in place.
 
-Not changed: the Vue clear needs no RED, because it changes nothing the
-adopted contract promises (decision above); its evidence is the same-seed
-gap comparison. A weaker dependency mutant that recompiles only when the
+Not changed: the Vue clear (round 2 reverts it; see the decision above). A
+weaker dependency mutant that recompiles only when the
 list's length changes behaves like M-E in these drivers, whose list has a
 fixed length, so M-E's result covers it.
+
+## Review round 2 (2026-12-17)
+
+CodeRabbit reviewed `aacaef6c0`: one architecture finding and 12 inline
+comments. Changes in this round:
+
+- Vue's hook is reverted to `main` (the architecture finding; see the
+  decision above).
+- A comparing driver also mounts the keyed controllable form, and the
+  claim grammar replays the suite's 108 keyed histories through it, keyless
+  ones included, as the suite did.
+- Claim-reach lookups skip keyed steps, which record no claim. The fresh
+  binding reaches "after a claim" only after a real claim; a reactive
+  binding has its own state for a fresh binding after another object under
+  its ID.
+- The two reads after a rejection use the hook's raw rows, so a surface
+  assertion no longer counts as a throw, and a keyed state that is not a Map
+  fails.
+- A single-source keyed state compares as key-row pairs.
+- The last keyed-state publication after a swap must hold the current rows.
+- Every law judges the enumerated claim grammar.
+- Row observations keep enumerable symbol keys.
+- The dependency law also requires that the query callback built the new
+  input, and the rejection laws run on the dependency path.
+- The coverage map limits the publication law to controllable mounts and no
+  longer says client-backed bindings lack generated coverage.
+
+Open question for the maintainer: no oracle judges what a synchronous Vue
+watcher reads during a recompile. The Vue publication oracle owns that cut
+for source changes and lists query recompilation as not covered.
 
 ## Limits
 
