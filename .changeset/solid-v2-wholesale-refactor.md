@@ -57,19 +57,22 @@ query.loaded())` reports the wait.
 
 ### Errors reach `<Errored>` as an `Error`
 
-Reading the accessor throws when the query cannot serve data: its first load
-failed, or its collection crashed. The cause is thrown as is when it is an
-`Error`, and otherwise wrapped in an `Error` whose `cause` is the reported
-value. A failure that reports no cause at all is thrown as an `Error` that
-names the Collection: `Collection "<id>" failed to load`. A sync problem after
-the first load does not throw: the rows stay and the problem shows in
-`query.health` and `query.isSyncError`.
+Reading the accessor throws only while the query never showed data: its
+first load failed, or its collection crashed before it was ever ready. The
+cause is thrown as is when it is an `Error`, and otherwise wrapped in an
+`Error` whose `cause` is the reported value. A failure that reports no cause
+at all is thrown as an `Error` that names the Collection: `Collection "<id>"
+failed to load`. After the query was ready, a failure or a crash does not
+throw: the rows stay readable, and `status`, `isLoadingError`, `isCrashed`,
+`isSyncError` and `query.health` report it. A collection that becomes ready
+and crashes in one update counts as ready.
 
 ## Unchanged API
 
-`status`, `state`, `collection`, `isLoading`, `isReady`, `isIdle`,
-`isLoadingError`, `isCrashed`, `isCleanedUp`, `isSyncError`, and `health`
-remain on the accessor, as on Solid v1. Each flag is its own reactive value.
+`status`, `state`, `collection`, `isEnabled`, `isLoading`, `isReady`,
+`isIdle`, `isLoadingError`, `isCrashed`, `isCleanedUp`, `isSyncError`, and
+`health` remain on the accessor, as on Solid v1. Each flag is its own reactive
+value. A disabled query's rows, `state` and `collection` are `undefined`.
 
 ## Behavior notes
 

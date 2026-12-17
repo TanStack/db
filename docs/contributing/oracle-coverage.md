@@ -5646,13 +5646,14 @@ window settled keeps it loading, a swap keeps it covered, and with an index a
 page move settles offline only when session 1 loaded that page with a cursor.
 The Electric witness adds on-demand must-refetch and checks that Electric
 writes nothing from a snapshot that answers after release. React
-(`useLiveSuspenseQuery-persisted-on-demand.test.tsx`) and Solid
-(`useLiveQuery-persisted-on-demand.test.tsx`) Suspense render a covered demand
-from a real persisted on-demand Collection on `node:sqlite`. Vue
+(`useLiveSuspenseQuery-persisted-on-demand.test.tsx`) Suspense renders a covered demand
+from a real persisted on-demand Collection on `node:sqlite`. Solid's witness
+was removed with the Solid 2 unit tests (see "Solid 2 unit tests removed")
+and is an open receiving witness. Vue
 (`useLiveQuery-persisted-on-demand.test.ts`), Svelte
 (`useLiveQuery-persisted-on-demand.svelte.test.ts`), and Angular
 (`injectLiveQuery-persisted-on-demand.test.ts`) witnesses observe `isReady`,
-`isLoading`, and rows. All five run the shared receiving contract described below. Mutants that drop
+`isLoading`, and rows. All four run the shared receiving contract described below. Mutants that drop
 the early rejection handler, keep collection metadata across a schema reset,
 key coverage without cursor and offset, ignore coverage, or let a coverage
 read under an expired claim fail the load each fail these cases.
@@ -8891,6 +8892,51 @@ Mathews (GitHub KyleAMathews), 2026-12-15: Solid's `data` throws to its
 boundary only while its live query was never ready, and a sync adapter's
 writes after its own `fail()` still apply.
 
+Solid 2 (PR #1728, decision by Kyle Mathews, GitHub KyleAMathews,
+2026-12-17): Solid 2 holds every signal write until it flushes, so no read
+within a tick sees a change before then. Its reads are judged after its
+flush, where its state changes, as a render-based hook's are after its
+render: the Solid driver declares no `synchronousReads`, and its
+`observeNow` reads after the `flush()` that applies an input change. Its
+`batch` is the synchronous run before that flush. A rejected input's report
+is also taken from a data read that throws, as Solid's `<Errored>` boundary
+sees it; the rows of that read are not judged. Evidence (2026-12-17, on
+`@tanstack/oracles` 0.0.7): on the Solid 2 hook as merged, the status laws
+failed 169 tests (no `isEnabled`; disabled `[]`, a Map and `null`; a throw
+after readiness; a cleaned-up supplied Collection read `ready`, because the
+eager `loaded()` gate preloaded it again; a rejected input read `disabled`
+and an `undefined` rejection went unreported). After the fixes Solid passes
+502, and React, Preact, Vue, Svelte and Angular still pass with the data-read
+report. Six mutants each fail it: a crash that throws after readiness (22),
+readiness counted only at the flush (4), a gate that preloads a cleaned-up
+Collection (34), a rejected input that drops its Collection (16), an
+`undefined` rejection left unreported (8), and disabled rows as `[]` (32).
+
+Solid 2 unit tests removed (PR #1728, decision by Kyle Mathews, GitHub
+KyleAMathews, 2026-12-17). The 55 Solid unit tests that the PR added or
+changed are removed rather than ported; they are in the history at commit
+`0a2e93bfa`. A port analysis that compared each test with the registered
+oracles, three hostile reviews of it, and a gap run of 355 mutants (209 killed
+by a law, 146 not) found this coverage that no oracle holds. Each item is
+open, with the oracle that owns it:
+
+- `solid.row-materialization`: the result array's readers (index, `length`,
+  keys) follow rows that join, leave and move, and not value changes, with
+  and without a window; `key in row` at each stage; a getter that publishes
+  to another row during a read (the re-entrant update bug class); `state`
+  equals the rows after any history; a row's own accessor refused before
+  publication; the result array refuses writes; publishing reads nothing
+  from an untouched row; the keyed view's identity, and its drop when the
+  source changes.
+- The status oracle: the value that `<Errored>` receives, for an Error, a
+  non-Error and an `undefined` cause.
+- A Solid gate owner, which does not exist yet: `loaded()` pending until the
+  first settle; `isPending(() => loaded())` while a changed input loads, with
+  the previous rows kept; a Loading owner that is disposed, a ready sibling,
+  and a superseded preload rejection. Such an owner needs the Solid driver to
+  fail on a reactive error that it now swallows.
+- The persisted on-demand receiving contract: the Solid witness.
+
 Evidence (2026-12-14, local runs on `@tanstack/oracles` 0.0.6): React and
 Preact pass on unchanged production; Vue, Solid, Svelte and Angular fail it
 (no `isEnabled`; disabled `[]` and an empty Map; Angular reads `idle` with no
@@ -9018,6 +9064,11 @@ carries each change. The law: a change to a listed dependency recompiles the
 query (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-17). Dropping
 `deps.forEach(toValue)` in Vue, or Svelte's dependency reads, fails it
 (15 units each); that closes #2590's dependency-list row.
+
+Solid 2 (PR #1728, 2026-12-17): the Solid 2 hook passes the query identity
+laws on the merged branch (531 tests) with no change to its driver. A mutant
+whose rejected input stops throwing and serves the previous query's rows
+fails 34 tests across all five laws.
 
 Histories mount a controllable binding and change its input up to three
 times, or mount one callback or config input, over A and C under their own

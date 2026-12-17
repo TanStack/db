@@ -37,26 +37,27 @@ const FLAG_KEYS = [
   `isLoadingError`,
   `isCrashed`,
   `isCleanedUp`,
+  `isEnabled`,
   `isSyncError`,
   `health`,
 ] as const
 type FlagKey = (typeof FLAG_KEYS)[number]
 
-type InferConditionalResultType<TContext extends Context> =
-  TContext extends SingleResult
-    ? InferResultType<TContext> | []
-    : InferResultType<TContext>
-
 /**
  * What every `useLiveQuery` accessor carries beside the rows: `query()`
  * returns the rows, and the properties below describe them.
  */
-type Result<TRows, TRow, TCollection> = Accessor<TRows> & {
-  /** Keyed rows, by the live query's result key. */
-  state: ReactiveMap<string | number, TRow>
+type Result<TRows, TRow, TCollection, TEnabled extends boolean = true> =
+  Accessor<TRows> & {
+  /** Keyed rows, by the live query's result key; `undefined` while disabled. */
+  state: [TEnabled] extends [true]
+    ? ReactiveMap<string | number, TRow>
+    : ReactiveMap<string | number, TRow> | undefined
   /** The live query backing this result (its pooled public view, if pooled). */
   collection: TCollection
   status: LiveQuerySnapshot<any, any>[`status`]
+  /** `false` only while the query is disabled. */
+  isEnabled: TEnabled
   /**
    * The rows once the first load has settled. Reading it before that throws
    * `NotReadyError`, so call it under `<Loading>`, in JSX, a memo, an effect
@@ -144,10 +145,11 @@ export function useLiveQuery<TContext extends Context>(
 
 /**
  * Create a live query using a query function that can return `null` or
- * `undefined` to disable the query. The accessor returns no rows, `status` is
- * `disabled`, `isReady` is `true`, and `collection` is `null`.
+ * `undefined` to disable the query. While disabled, the accessor, `state` and
+ * `collection` are `undefined`, `status` is `disabled`, `isEnabled` is
+ * `false`, and `isReady` is `true`.
  * @param queryFn - Query function that defines what data to fetch
- * @returns Accessor that returns the current rows synchronously, with the status flags, `state`, `collection` (`null` while disabled), and the `loaded` first-data gate
+ * @returns Accessor that returns the current rows synchronously (`undefined` while disabled), with the status flags, `state` and `collection` (`undefined` while disabled), and the `loaded` first-data gate
  * @example
  * const todosQuery = useLiveQuery((q) =>
  *   enabled() ? q.from({ todos: todosCollection }) : null,
@@ -159,9 +161,10 @@ export function useLiveQuery<TContext extends Context>(
     q: InitialQueryBuilder,
   ) => QueryBuilder<TContext> | undefined | null,
 ): Result<
-  InferConditionalResultType<TContext>,
+  InferResultType<TContext> | undefined,
   GetResult<TContext>,
-  Collection<GetResult<TContext>, string | number, {}> | null
+  Collection<GetResult<TContext>, string | number, {}> | undefined,
+  boolean
 >
 
 /**
@@ -259,7 +262,8 @@ export function useLiveQuery<
 export function useLiveQuery(
   configOrQueryOrCollection: (queryFn?: any) => any,
 ) {
-  let inputError: unknown
+  // The error an invalid input threw, boxed: a callback can throw `undefined`.
+  let inputError: { error: unknown } | undefined
   let previousCollection: ReturnType<typeof resolveLiveQueryValue> = null
   const resolveNext = (value: unknown) =>
     (previousCollection = resolveLiveQueryValue(value, {
@@ -268,7 +272,7 @@ export function useLiveQuery(
       windowOwner: resolveNext,
     }))
   const collection = createMemo(
-    () => {
+    (previous: Collection | null | undefined) => {
       const value =
         configOrQueryOrCollection.length === 1
           ? configOrQueryOrCollection
@@ -277,7 +281,8 @@ export function useLiveQuery(
       // source rows synchronously; those reads belong to the result instead.
       // An invalid input is the caller's error: a computation must not throw
       // it (the runtime wraps it and later updates are lost), so keep it and
-      // throw it from the accessor.
+      // throw it from the accessor. The binding keeps its last Collection, so
+      // the status and flags keep showing the last result.
       inputError = undefined
       try {
         const prepared = prepareLiveQueryValue(value, undefined)
@@ -289,8 +294,8 @@ export function useLiveQuery(
           return resolveNext(prepared)
         })
       } catch (error) {
-        inputError = error
-        return null
+        inputError = { error }
+        return previous ?? null
       }
     },
     { name: `TanstackDBCollection`, sync: true },
@@ -300,6 +305,8 @@ export function useLiveQuery(
   // A result row's view, beside the key it is in the result by.
   type RowEntry = { key: string | number; row: RowView<object> }
   let observer: ReturnType<typeof createLiveQueryObserver> | undefined
+  // The Collections this binding saw ready.
+  const readyOnce = new WeakSet<object>()
 
   // `from` turns the observer into a memo: every value below is then derived,
   // never relayed through an effect, so rows and status are consistent at
@@ -314,7 +321,13 @@ export function useLiveQuery(
           mode: `wholesale`,
         })
         observer = attached
-        const publish = () => next(attached.getSnapshot())
+        const publish = () => {
+          const published = attached.getSnapshot()
+          // Readiness counts when the observer publishes it, even when the
+          // Collection crashes before the flush, in the same update.
+          if (current && published.isReady) readyOnce.add(current)
+          next(published)
+        }
         // A source that throws while it starts crashes its Collection, and
         // core rethrows that from `subscribe`. The crash is the query's to
         // report: the snapshot shows it and the accessor throws it as an
@@ -354,6 +367,7 @@ export function useLiveQuery(
     isLoadingError: flag(`isLoadingError`),
     isCrashed: flag(`isCrashed`),
     isCleanedUp: flag(`isCleanedUp`),
+    isEnabled: flag(`isEnabled`),
     isSyncError: flag(`isSyncError`),
     health: flag(`health`),
   }
@@ -468,21 +482,21 @@ export function useLiveQuery(
     { name: `TanstackDBRows`, defer: true },
   )
 
-  const readyOnce = new WeakSet<object>()
-
-  // The gate is the React suspense adapter's rule: a failed first load throws
-  // only before the first ready, and later sync problems surface in `health`
-  // with the data kept. A crash throws at any time: the Collection can no
-  // longer serve reads. `query()` tracks only this scalar memo besides the
-  // rows, so a publication that changes neither leaves its readers asleep.
+  // Reading the rows throws for an <Errored> boundary only while the query
+  // never showed data: at a failed first load, or a crash before the first
+  // ready. After it was ready, a failure or a crash keeps the rows readable,
+  // and the status, the flags and `health` report it. `query()` tracks only
+  // this scalar memo besides the rows, so a publication that changes neither
+  // leaves its readers asleep.
   const failed = createMemo(
     () => {
       const current = snapshot()
       const live = collection()
       if (live && current.isReady) readyOnce.add(live)
       return (
-        current.isCrashed ||
-        (current.isLoadingError && !!live && !readyOnce.has(live))
+        (current.isCrashed || current.isLoadingError) &&
+        !!live &&
+        !readyOnce.has(live)
       )
     },
     { name: `TanstackDB.failed`, sync: true },
@@ -506,7 +520,10 @@ export function useLiveQuery(
   // which would hide revalidation from isPending() readers.
   const readiness = createMemo(async () => {
     const current = collection()
-    if (!current || snapshot().isReady) return
+    const now = snapshot()
+    // A cleaned-up Collection loads nothing more, and a preload would
+    // start it again.
+    if (!current || now.isReady || now.isCleanedUp) return
     const preload = createLiveQueryObserver(current)
     try {
       await preload.preload()
@@ -524,9 +541,10 @@ export function useLiveQuery(
 
   function getData() {
     const current = collection()
-    if (inputError !== undefined) throw inputError
-    if (current && failed()) throwFailure(current)
-    return current && isSingleResultCollection(current) ? data[0] : data
+    if (inputError) throw inputError.error
+    if (!current) return undefined
+    if (failed()) throwFailure(current)
+    return isSingleResultCollection(current) ? data[0] : data
   }
 
   function gatedData() {
@@ -537,12 +555,13 @@ export function useLiveQuery(
   return Object.defineProperties(getData, {
     collection: {
       get() {
-        return getPublicCollection(collection())
+        const current = collection()
+        return current ? getPublicCollection(current) : undefined
       },
     },
     state: {
       get() {
-        return keyedRows()
+        return collection() ? keyedRows() : undefined
       },
     },
     loaded: {

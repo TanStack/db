@@ -218,13 +218,12 @@ function mountControllable<P>(
     async setParam(next: P, observe?: () => void, observeNow?: () => void) {
       const unchanged = Object.is(next, param())
       setParam(() => next)
-      // Solid 2 holds every write until it flushes, as an event handler's
-      // updates run: a read here comes before Solid runs the binding's
-      // effects.
-      observeNow?.()
-      // Apply the change now, so the first paint after it has run the
-      // framework's reactive work, but no later task.
+      // Solid 2 holds every write until it flushes, and no read sees the
+      // change before then. Its flush is the commit point: the first read
+      // after the change follows it, as a render-based hook's reads follow
+      // its committed rerender.
       flush()
+      observeNow?.()
       observe?.()
       // Only the effect records a change's publications. An unchanged input
       // publishes nothing new: the binding keeps showing its last value,
@@ -251,8 +250,12 @@ function paintedData(query: () => unknown): unknown {
 
 export const solidDriver: LiveQueryDriver = {
   name: `solid`,
-  parameterObservationCut: `synchronous reactive propagation`,
-  synchronousReads: true,
+  parameterObservationCut: `the flush after the input change`,
+  // Solid 2 holds a signal write until it flushes, so every read within one
+  // tick shows the state the last flush committed; the flush is where the
+  // binding's state changes. Reads are judged there, not right after a
+  // synchronous step (decision by Kyle Mathews, 2026-12-17).
+  synchronousReads: false,
   // Solid 2 holds every write of a synchronous run until it flushes, so the
   // run is one framework update.
   batch: (update) => update(),
