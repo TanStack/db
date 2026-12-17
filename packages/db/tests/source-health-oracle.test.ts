@@ -9449,16 +9449,96 @@ describe(`lazy join demand grammar`, () => {
           ),
         }),
       })),
-      fixed: recoveryPreparations.map((preparation) => ({
-        name: preparation,
-        history: {
-          key: 2,
-          failure: `reject`,
-          updateFailedParent: false,
-          base: lazyExample(null, []),
-          preparations: [preparation],
-        } satisfies RecoveryHistory,
-      })),
+      fixed: [
+        ...recoveryPreparations.map((preparation) => ({
+          name: preparation,
+          history: {
+            key: 2,
+            failure: `reject`,
+            updateFailedParent: false,
+            base: lazyExample(null, []),
+            preparations: [preparation],
+          } satisfies RecoveryHistory,
+        })),
+        // CI regression (run 49726229676, issue #2593): while the source
+        // shows a failed first load and an open replay has not judged key
+        // 2's open error, the contraction parks the churn replacement law
+        // 10 asks for, so the verdict and the error wait for it.
+        {
+          name: `failed first load holds the verdict at contraction`,
+          history: {
+            key: 2,
+            failure: `reject`,
+            updateFailedParent: false,
+            base: lazyExample(
+              null,
+              [
+                { kind: `settle-ok` },
+                { kind: `parent`, key: 2 },
+                { kind: `settle-fail` },
+                { kind: `parent-update`, key: 1 },
+                { kind: `truncate` },
+                { kind: `fail` },
+                { kind: `settle-last-ok` },
+                { kind: `unparent`, key: 1 },
+              ],
+              { generatedHoldChildReady: true, directSubscriber: false },
+            ),
+            preparations: [],
+          } satisfies RecoveryHistory,
+        },
+        // The same corner on a same-keys update: law 10's growth
+        // acquisition parks and joins the replay, so the verdict waits for
+        // it instead of clearing the key's open error.
+        {
+          name: `failed first load holds the verdict at a same-keys update`,
+          history: {
+            key: 2,
+            failure: `reject`,
+            updateFailedParent: false,
+            base: lazyExample(
+              null,
+              [
+                { kind: `settle-ok` },
+                { kind: `parent`, key: 2 },
+                { kind: `settle-fail` },
+                { kind: `parent-update`, key: 1 },
+                { kind: `truncate` },
+                { kind: `fail` },
+                { kind: `settle-last-ok` },
+                { kind: `parent-update`, key: 2 },
+                { kind: `settle-ok` },
+              ],
+              { generatedHoldChildReady: true, directSubscriber: false },
+            ),
+            preparations: [],
+          } satisfies RecoveryHistory,
+        },
+        // Without the failed first load the corner does not fire: the
+        // replay's success clears the key's open error at the contraction.
+        {
+          name: `a healthy replay's verdict clears the open error at contraction`,
+          history: {
+            key: 2,
+            failure: `reject`,
+            updateFailedParent: false,
+            base: lazyExample(
+              null,
+              [
+                { kind: `settle-ok` },
+                { kind: `parent`, key: 2 },
+                { kind: `settle-fail` },
+                { kind: `parent-update`, key: 1 },
+                { kind: `truncate` },
+                { kind: `settle-last-ok` },
+                { kind: `unparent`, key: 1 },
+              ],
+              { generatedHoldChildReady: true, directSubscriber: false },
+            ),
+            preparations: [],
+          } satisfies RecoveryHistory,
+        },
+      ],
     },
     model: recordedAssertionJudgment,
     driver: (history, observe) =>
