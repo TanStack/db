@@ -58,3 +58,17 @@ registerWindowHistoryOracle(clientDriver, {
 registerQueryIdentityOracle(throughClient(clientDriver), {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
+
+// The query callback reads its parameter untracked, so only the hook's
+// dependency list carries each change.
+registerQueryIdentityOracle(
+  {
+    ...svelteDriver,
+    name: `svelte (dependency list)`,
+    mountControllable: mountControllableWith(false, `dependency list`),
+  },
+  {
+    owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+    changes: `dependency list`,
+  },
+)

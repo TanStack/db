@@ -145,7 +145,22 @@ function mountDisabled() {
 // Set by `mountControllableUnread` for the one mount it runs.
 let unrecorded = false
 
+// How a parameter change reaches the hook. `tracked`: the query callback
+// reads the parameter's ref, so Vue's own tracking sees the change.
+// `dependency list`: the callback reads a plain copy that Vue cannot track,
+// so only the dependency list tells the hook that the parameter changed.
+type ParameterPath = `tracked` | `dependency list`
+
 function mountControllable<P>(
+  build: (q: any, param: P) => any,
+  initial: P,
+  opts?: { pool?: PooledLiveQueries; gcTime?: number },
+): ControllableHandle<P> {
+  return mountControllableOn(`tracked`, build, initial, opts)
+}
+
+function mountControllableOn<P>(
+  path: ParameterPath,
   build: (q: any, param: P) => any,
   initial: P,
   opts?: { pool?: PooledLiveQueries; gcTime?: number },
@@ -153,6 +168,8 @@ function mountControllable<P>(
   const record = !unrecorded
   unrecorded = false
   const param = ref(initial) as { value: P }
+  const untracked = { value: initial }
+  const current = () => (path === `tracked` ? param.value : untracked.value)
   const published = createPublicationLog()
   const { result, scope } = runInScope(() => {
     const query =
@@ -160,11 +177,11 @@ function mountControllable<P>(
         ? useLiveQuery(
             {
               ...opts,
-              query: (q: any) => build(q, param.value),
+              query: (q: any) => build(q, current()),
             } as any,
             [() => param.value],
           )
-        : useLiveQuery((q: any) => build(q, param.value), [() => param.value])
+        : useLiveQuery((q: any) => build(q, current()), [() => param.value])
     // Vue renders the value present at each pre-flush.
     if (record)
       watch(
@@ -191,6 +208,7 @@ function mountControllable<P>(
     statusPublications: published.statusValues,
     async setParam(next: P, observe?: () => void, observeNow?: () => void) {
       const unchanged = Object.is(next, param.value)
+      untracked.value = next
       param.value = next
       // Refs and computed values read synchronously, before Vue flushes.
       observeNow?.()
@@ -210,6 +228,15 @@ function mountControllable<P>(
       await settle()
     },
   }
+}
+
+/** The Vue driver whose parameter changes reach the hook only through its dependency list. */
+export function mountDependencyListControllable<P>(
+  build: (q: any, param: P) => any,
+  initial: P,
+  opts?: { pool?: PooledLiveQueries; gcTime?: number },
+): ControllableHandle<P> {
+  return mountControllableOn(`dependency list`, build, initial, opts)
 }
 
 export const vueDriver: LiveQueryDriver = {

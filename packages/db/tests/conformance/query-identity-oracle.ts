@@ -66,12 +66,17 @@
  * for a reactive binding, the values it published. The check compares them
  * with the model at each step.
  *
+ * A hook that takes a dependency list (Vue, Svelte) also registers through a
+ * driver whose query callback reads its parameter untracked, so only the
+ * list carries each change. There the rows law reads: a change to a listed
+ * dependency recompiles the query (decision by Kyle Mathews, GitHub
+ * KyleAMathews, 2026-12-17).
+ *
  * Limits: one binding per history, three source objects with fixed rows and
  * no source writes. A rejected binding takes no further input: recovery
  * after a rejection belongs to the status oracle. Window moves, explicit key
  * retention of an unchanged key, Suspense and the `DbClient` preload paths
- * stay with their own owners, and a reactive binding's dependency list is
- * not generated.
+ * stay with their own owners.
  */
 import fc from 'fast-check'
 import { oracleRuns } from '../oracle-config'
@@ -1354,7 +1359,7 @@ const LAWS: Record<IdentityLaw, string> = {
   'swap publications': `After a reactive binding mounts an input, or reads a new object under a Collection ID it already read, every value it publishes holds only the current input's rows or none, and the last holds them.`,
 }
 const AUTHORITY = `packages/db/tests/conformance/contract.ts: the query-identity law (1.0, maintainer decisions 2026-10-22 and 2026-10-23) and its rejection paragraph`
-const LIMITS = `One binding per history over three source objects with fixed rows and no source writes; a rejected binding takes no further input. Window moves, retention of an unchanged explicit key, Suspense, DbClient preloads and a reactive binding's dependency list stay with other owners or are not generated.`
+const LIMITS = `One binding per history over three source objects with fixed rows and no source writes; a rejected binding takes no further input. Window moves, retention of an unchanged explicit key, Suspense and DbClient preloads stay with other owners.`
 
 // Wrong answers each law must reject, each bound to the constructed history
 // whose checkpoint it corrupts.
@@ -1491,10 +1496,23 @@ export function throughClient(driver: LiveQueryDriver): LiveQueryDriver {
   }
 }
 
+// A driver whose parameter changes reach the hook only through its
+// dependency list registers one law: the rows law, stated for that list.
+const DEPENDENCY_LAW = `For every binding given a dependency list, a change to a listed dependency recompiles the query: after it settles, the binding's data and keyed state hold exactly the rows of the query its callback builds now.`
+const DEPENDENCY_AUTHORITY = `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: a changing dependency recompiles the query; the deps parameter's documentation ("reactive dependencies that trigger query re-execution when changed")`
+
 export function registerQueryIdentityOracle(
   driver: LiveQueryDriver,
-  // The framework hook this driver mounts.
-  { owns }: { owns: ReadonlyArray<string> },
+  {
+    owns,
+    changes = `tracked`,
+  }: {
+    // The framework hook this driver mounts.
+    owns: ReadonlyArray<string>
+    // `dependency list`: the driver's query callback reads its parameter
+    // untracked, and only the hook's dependency list carries a change.
+    changes?: `tracked` | `dependency list`
+  },
 ): void {
   const comparing = driver.comparesQueryIdentity
   const id = driver.name.replace(/\W+/g, `-`).replace(/-$/, ``)
@@ -1517,6 +1535,26 @@ export function registerQueryIdentityOracle(
     runs: 20,
     fixedSeeds: [2541],
     constructed,
+  }
+  if (changes === `dependency list`) {
+    oracleProperty({
+      id: `framework.${id}.query-identity.dependency-recompile`,
+      owns,
+      law: {
+        statement: DEPENDENCY_LAW,
+        authority: DEPENDENCY_AUTHORITY,
+        limits: LIMITS,
+      },
+      histories,
+      model: identityModel(comparing),
+      reached: (_history, _trace, expected) =>
+        [...expected.reached].filter((state) => states.includes(state)),
+      driver: identityDriver(driver),
+      check: checks[`current input rows`](driver),
+      calibrations: calibrationsFor(`current input rows`, comparing),
+      timeout: oracleRuns(120_000),
+    })
+    return
   }
   const laws = (Object.keys(LAWS) as Array<IdentityLaw>).filter(
     // A comparing binding owes no publication law: it rejects the swap.

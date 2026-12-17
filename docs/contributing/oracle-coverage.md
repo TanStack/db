@@ -8975,6 +8975,14 @@ and `config-object-input`). Its laws are:
   a new object under an ID the binding already read, every published value
   holds only the current rows or none, and the last holds them.
 
+A hook that takes a dependency list (Vue, Svelte) also registers
+`framework.<driver> (dependency list).query-identity.dependency-recompile`.
+Its driver's query callback reads the parameter untracked, so only the list
+carries each change. The law: a change to a listed dependency recompiles the
+query (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-17). Dropping
+`deps.forEach(toValue)` in Vue, or Svelte's dependency reads, fails it
+(15 units each); that closes #2590's dependency-list row.
+
 Histories mount a controllable binding and change its input up to three
 times, or mount one callback or config input, over A and C under their own
 IDs and B under A's ID; steps filter structurally or with `fn.where`, join A
@@ -8992,8 +9000,8 @@ writes; a rejected binding takes no further input. A caller that keeps the
 keyed-state Map object it read before a rejection is not observed: Vue's
 rows accessor returns nothing for a rejected input, so whether that Map
 still holds the old rows is not judged. Window moves, retention of an
-unchanged explicit key, Suspense, `DbClient` preloads and a reactive
-binding's dependency list stay with other owners or are not generated.
+unchanged explicit key, Suspense and `DbClient` preloads stay with other
+owners.
 
 ### Projection and negative-window gaps from removal review (2026-11-02)
 

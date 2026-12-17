@@ -76,6 +76,7 @@ records it as `<x>` or `<y>`, so two runs record the same trace.
 | M-B: core's `claimLiveQuerySourceIds` checks a query's sources only against each other (`prior` dropped) | 68 units fail across React's three registrations: `identity rejection` (66), `current input rows`, `no rows after rejection` |
 | M-C: core replaces the claim map on each query instead of merging it (a check against only the previous query) | 21 units fail `identity rejection` on React's three registrations |
 | M-D: Vue clears its rows only when the new binding compiled | survives |
+| M-E: Vue drops `deps.forEach(toValue)`; Svelte drops its dependency reads | 15 units fail `dependency recompile` in each |
 
 M-D survives because Vue's `rows` accessor returns nothing for a rejected
 input, whatever the map holds. Only a caller that kept the keyed-state Map
@@ -92,12 +93,26 @@ runs finish.
 
 ## Open questions
 
-- Dependency lists. #2590 lists Vue's and Svelte's `deps.forEach(toValue)`
-  as a gap. No contract text says what a dependency list promises when the
-  callback does not read the value, so this oracle does not generate one.
-  A law needs a maintainer decision.
 - A held keyed-state Map after a rejection (M-D). Should the Map object a
-  binding returned earlier empty when a later input is rejected?
+  binding returned earlier empty when a later input is rejected? A probe
+  through each conformance driver keeps the Map, rejects the next input,
+  and reads it: only Vue empties it, and every framework, Vue included,
+  keeps the old `data` array.
+
+## Dependency lists
+
+Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: a changing
+dependency recompiles the query. Vue and Svelte register a driver whose
+query callback reads its parameter untracked, so only the dependency list
+carries each change, and the rows law is stated for that list
+(`dependency-recompile`). Both pass on production, and M-E fails it. Before,
+the drivers read the parameter reactively as well as listing it, so the list
+decided nothing; that is why `deps.forEach(toValue)` survived in #2590.
+
+A probe on Vue shows that a ref the callback reads is tracked with or
+without the list, even with `[]`. The Vue guide's "Bad - missing
+dependencies" example (a ref read in the callback with `[]` as deps) works
+as well as its "Good" one.
 
 ## Limits
 

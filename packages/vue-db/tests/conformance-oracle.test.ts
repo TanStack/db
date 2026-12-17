@@ -10,7 +10,10 @@ import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
 import { registerStatusOracle } from '../../db/tests/conformance/status-oracle'
 import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
-import { vueDriver } from './conformance-driver'
+import {
+  mountDependencyListControllable,
+  vueDriver,
+} from './conformance-driver'
 
 registerBindingRetentionOracle(vueDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
@@ -30,3 +33,14 @@ registerResultShapeOracle(vueDriver, {
 registerWindowHistoryOracle(vueDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
+
+// The query callback reads its parameter untracked, so only the hook's
+// dependency list carries each change.
+registerQueryIdentityOracle(
+  {
+    ...vueDriver,
+    name: `vue (dependency list)`,
+    mountControllable: mountDependencyListControllable,
+  },
+  { owns: [`src/useLiveQuery.ts#useLiveQuery`], changes: `dependency list` },
+)
