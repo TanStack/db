@@ -472,7 +472,9 @@ function replay(history: FailureHistory): {
             direct[String(raw.peer)] === undefined
           ) {
             reload(raw.peer)
-            reached.add(`two registrations of one callback share a reload's drain`)
+            reached.add(
+              `two registrations of one callback share a reload's drain`,
+            )
             const row = { id: `r${next++}`, team: history.peers[raw.peer]! }
             rows = [...rows, row]
             // The dance's delete and restore cancel, so the rows end where
@@ -921,22 +923,27 @@ async function runFailure(
                     options: { includeInitialState?: boolean },
                   ) => { unsubscribe: () => void }
                 }
-              ).subscribeChanges(shared, { includeInitialState: true })
-                .unsubscribe
+              ).subscribeChanges(shared, {
+                includeInitialState: true,
+              }).unsubscribe
             }
             source.insert(write.target)
           }
           const directStops: Array<() => void> = [
-            (entry.view as unknown as {
-              subscribeChanges: (callback: (changes: unknown) => void) => {
-                unsubscribe: () => void
+            (
+              entry.view as unknown as {
+                subscribeChanges: (callback: (changes: unknown) => void) => {
+                  unsubscribe: () => void
+                }
               }
-            }).subscribeChanges(shared).unsubscribe,
-            (entry.view as unknown as {
-              subscribeChanges: (callback: (changes: unknown) => void) => {
-                unsubscribe: () => void
+            ).subscribeChanges(shared).unsubscribe,
+            (
+              entry.view as unknown as {
+                subscribeChanges: (callback: (changes: unknown) => void) => {
+                  unsubscribe: () => void
+                }
               }
-            }).subscribeChanges(shared).unsubscribe,
+            ).subscribeChanges(shared).unsubscribe,
           ]
           off.push(() => {
             for (const stop of directStops) stop()
@@ -1077,7 +1084,11 @@ function checkFailure(
   // its markers - every live registration's insert of the ready listener's
   // row (and the replacement's seed), and one delete, the surviving
   // registration's alone.
-  if (expected.reached.has(`two registrations of one callback share a reload's drain`)) {
+  if (
+    expected.reached.has(
+      `two registrations of one callback share a reload's drain`,
+    )
+  ) {
     const direct = trace.find(
       (entry) => entry.checkpoint === `direct drain deliveries`,
     )?.value as Record<string, Record<string, number>> | undefined
