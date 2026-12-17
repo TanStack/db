@@ -43,6 +43,20 @@ missing group that gets coalesce's default, and a dropped unmatched row.
 Pending. Before is #2611's head; after is this branch, for each hook and for
 core's `processJoins` and `processGroupBy`.
 
+## Review round 1 (2026-12-17)
+
+CodeRabbit reviewed `629029b55` and reported five items, all fixed:
+
+- Reach is recorded only when the named change occurs: an order-only move
+  must change the rows' order by age, and an issue moved to its own owner
+  enters no child or joined-side state.
+- A cut fails when the binding has no live-query Collection to read.
+- Teardown of an optimistic write releases the server and waits for
+  settlement before the sources clean up, even when `apply()` rejects.
+- The grouped-subquery driver builds its query inside the cleanup scope.
+- The law names the optimistic read point the driver uses: after the update
+  scope returns and before the server confirms.
+
 ## Limits
 
 - Query results themselves are judged by core's query oracles.

@@ -9012,8 +9012,9 @@ owns the rows a binding shows, from contract.ts's shared live-query binding
 law ("an enabled array query exposes row data from its live-query
 Collection; findOne exposes one row or undefined"). Each framework's
 conformance oracle file registers it with that framework's driver and hook,
-as `framework.<driver>.binding-rows`. At every settled cut, and inside an
-optimistic write's update scope, the binding's `data` equals its own
+as `framework.<driver>.binding-rows`. At every settled cut, and after an
+optimistic write's update scope returns and before the server confirms it,
+the binding's `data` equals its own
 live-query Collection's rows (in order for an ordered query, as a bag
 otherwise), its keyed state equals the Collection's entries as key-row
 pairs, include children hold the same rows, and findOne shows the

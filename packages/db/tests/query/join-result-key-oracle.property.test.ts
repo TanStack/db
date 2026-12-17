@@ -1969,20 +1969,24 @@ async function driveGrouped(
         : history.aggregate === `coalesce count`
           ? coalesce(count(r.id as never), 0)
           : coalesce(sum(r.v as never), 0)
-  const live = createLiveQueryCollection((q) => {
-    const groups = q
-      .from({ r: right })
-      .groupBy(({ r }) => r.g)
-      .select(({ r }) => ({ g: r.g, n: aggregate(r) }))
-    return q
-      .from({ l: left })
-      .join({ s: groups }, ({ l, s }) => eq(l.g, s.g), history.join)
-      .select(({ l, s }) => ({ l: l.id, g: s.g, n: s.n }))
-  })
-  const snapshot = (checkpoint: string) =>
+  const build = () =>
+    createLiveQueryCollection((q) => {
+      const groups = q
+        .from({ r: right })
+        .groupBy(({ r }) => r.g)
+        .select(({ r }) => ({ g: r.g, n: aggregate(r) }))
+      return q
+        .from({ l: left })
+        .join({ s: groups }, ({ l, s }) => eq(l.g, s.g), history.join)
+        .select(({ l, s }) => ({ l: l.id, g: s.g, n: s.n }))
+    })
+  // The query is built inside the cleanup scope, so both sources clean up
+  // even when building it throws.
+  let live: ReturnType<typeof build> | undefined
+  const snapshot = (current: ReturnType<typeof build>, checkpoint: string) =>
     observe(
       checkpoint,
-      live.toArray
+      current.toArray
         .map((row) => {
           const record = row as unknown as Record<string, unknown>
           return describeGrouped({
@@ -1997,23 +2001,26 @@ async function driveGrouped(
         .sort(),
     )
   await withOracleCleanup(async () => {
+    let current: ReturnType<typeof build>
     try {
-      await live.preload()
+      current = build()
+      live = current
+      await current.preload()
     } catch (error) {
       rethrowOracleFailure(error)
       observe(`after preload`, asProductionError(error))
       return
     }
-    snapshot(`after preload`)
+    snapshot(current, `after preload`)
     for (const { side, value, checkpoint } of writes) {
       const collection = (side === `left` ? left : right) as typeof right
       collection.utils.begin()
       collection.utils.write({ type: `update`, value: { ...value } as never })
       collection.utils.commit()
-      snapshot(checkpoint)
+      snapshot(current, checkpoint)
     }
   }, [
-    () => live.cleanup(),
+    () => live?.cleanup(),
     () => Promise.all([left.cleanup(), right.cleanup()]),
   ])
 }

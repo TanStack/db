@@ -36,8 +36,8 @@
  *   otherwise), its keyed `state` equals the Collection's entries, an
  *   include row's child Collection holds the same rows as the Collection
  *   row's child, and findOne's `data` is the Collection's first row or
- *   `undefined`. An optimistic write is also judged before the server
- *   confirms it, inside the framework's update scope.
+ *   `undefined`. An optimistic write is also judged after the framework's
+ *   update scope returns and before the server confirms it.
  *
  * The model is the binding's own live-query Collection, read at the same
  * cut: the check compares two public views of one result. Histories pick a
@@ -151,6 +151,12 @@ type Applied =
   | { kind: `issue delete`; issue: Issue }
   | { kind: `optimistic`; temp: Person; permanent: Person }
 
+// The ids in order of age, ties by id: a move changes this order.
+const ageOrder = (people: ReadonlyArray<Person>) =>
+  [...people]
+    .sort((a, b) => a.age - b.age || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map(({ id }) => id)
+
 function rowsPlan(history: RowsHistory) {
   const people: Array<Person> = history.ages.map((age, at) => ({
     id: `p${at}`,
@@ -199,8 +205,11 @@ function rowsPlan(history: RowsHistory) {
           ...issues[at]!,
           userId: people[write.person % people.length]!.id,
         }
+        const moved = issue.userId !== issues[at]!.userId
         issues[at] = issue
         applied.push({ kind: `issue update`, issue })
+        // A move to the issue's own owner changes no child or joined row.
+        if (!moved) continue
       }
       if (history.shape === `include`) reached.add(`include child change`)
       if (history.shape === `join` || history.shape === `grouped join`)
@@ -220,12 +229,14 @@ function rowsPlan(history: RowsHistory) {
         write.kind === `rename person`
           ? { ...previous, name: `${previous.name}+` }
           : { ...previous, age: write.age, team: write.team }
+      const orderBefore = ageOrder(people)
       people[at] = person
       applied.push({ kind: `update`, person, previous })
+      // An order-only move changes the rows' order by age, not only an age.
       if (
         history.shape === `orderBy` &&
         write.kind === `update person` &&
-        person.age !== previous.age
+        ageOrder(people).join() !== orderBefore.join()
       )
         reached.add(`order-only move`)
       if (history.shape === `groupBy` && person.team !== previous.team)
@@ -267,8 +278,8 @@ const STATES = [
 // `state`, and its own live-query Collection's `toArray` and entries. Rows
 // are plain selected values, enumerable symbol keys included; an include's
 // child Collection is recorded as its sorted rows. An optimistic insert also
-// records a cut inside the framework's update scope, before the server
-// confirms; the confirmation removes the temporary row and inserts the
+// records a cut after the framework's update scope returns and before the
+// server confirms; the confirmation removes the temporary row and inserts the
 // permanent one through sync.
 
 type Plain = Record<string, unknown>
@@ -308,7 +319,13 @@ type View = {
   data: Array<unknown> | { row: unknown } | `undefined`
   state: Array<{ key: unknown; row: unknown }> | `absent`
 }
-type Cut = { binding: View; collection: View; readError?: string }
+type Cut = {
+  binding: View
+  collection: View
+  /** Whether the binding had a live-query Collection to read at this cut. */
+  backed: boolean
+  readError?: string
+}
 
 const viewOf = (data: unknown, state: unknown): View => ({
   data: Array.isArray(data)
@@ -422,11 +439,13 @@ function rowsDriver(driver: LiveQueryDriver) {
                   : collection?.toArray,
                 collection ? new Map(collection.entries()) : undefined,
               ),
+              backed: Boolean(collection),
             } satisfies Cut)
           } catch (error) {
             observe(checkpoint, {
               binding: { data: `undefined`, state: `absent` },
               collection: { data: `undefined`, state: `absent` },
+              backed: false,
               readError: String(error),
             } satisfies Cut)
           }
@@ -440,7 +459,6 @@ function rowsDriver(driver: LiveQueryDriver) {
             const confirmed = new Promise<void>((resolve) => {
               confirm = resolve
             })
-            lifetime.defer(() => confirm())
             const add = driver.ops.createOptimisticAction({
               onMutate: () => people.collection.insert({ ...step.temp }),
               mutationFn: async () => {
@@ -453,6 +471,12 @@ function rowsDriver(driver: LiveQueryDriver) {
             await handle.apply(() => {
               tx = add()
               void tx.when(`settled`).catch(() => undefined)
+              // Teardown releases the server and waits for settlement before
+              // the sources clean up, even when apply rejects.
+              lifetime.defer(async () => {
+                confirm()
+                await tx.when(`settled`).catch(() => undefined)
+              })
             })
             cut(`${checkpoint} optimistic`)
             confirm()
@@ -509,11 +533,18 @@ function checkRows(plan: RowsPlan, trace: ReadonlyArray<Observation>): Verdict {
   const asBag = (data: View[`data`]) =>
     Array.isArray(data) && !ordered ? [...data].sort(byContent) : data
   for (const { checkpoint, value } of cuts) {
-    const { binding, collection, readError } = value as Cut
+    const { binding, collection, backed, readError } = value as Cut
     if (readError)
       return violation(
         checkpoint,
         `the binding's read threw: ${readError}`,
+        LAW,
+      )
+    // Every history's query is enabled, so it has a Collection to read.
+    if (!backed)
+      return violation(
+        checkpoint,
+        `the binding has no live-query Collection`,
         LAW,
       )
     const wrong =
@@ -628,7 +659,7 @@ export function registerBindingRowsOracle(
     id: `framework.${id}.binding-rows`,
     owns,
     law: {
-      statement: `For every enabled query shape and every history of source writes, at each settled cut, and inside the update scope of an optimistic write, a binding's data equals its own live-query Collection's rows (in order for an ordered query), its keyed state equals the Collection's entries, include children hold the same rows, and findOne exposes the Collection's first row or undefined.`,
+      statement: `For every enabled query shape and every history of source writes, at each settled cut, and after an optimistic write's update scope returns and before the server confirms it, a binding's data equals its own live-query Collection's rows (in order for an ordered query), its keyed state equals the Collection's entries, include children hold the same rows, and findOne exposes the Collection's first row or undefined.`,
       authority: `packages/db/tests/conformance/contract.ts: the shared live-query binding law ("an enabled array query exposes row data from its live-query Collection; findOne exposes one row or undefined")`,
       limits: `Query results themselves are judged by core's query oracles. One binding per history over people and issues with up to four writes; status, recompilation and publications between settled cuts belong to their own owners.`,
     },
