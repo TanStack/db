@@ -8943,6 +8943,58 @@ Kyle Mathews, GitHub KyleAMathews, 2026-12-09), with their stable keys in the
   snapshot, so their lines no longer exist, and the status oracle judges the
   behaviors they changed (see "Framework status").
 
+### Framework query identity
+
+[query-identity-oracle.ts](../../packages/db/tests/conformance/query-identity-oracle.ts)
+owns the promise about the query input a binding compiles, from
+contract.ts's query-identity law (1.0, maintainer decisions 2026-10-22 and
+2026-10-23) and its rejection paragraph. Each framework's conformance oracle
+file registers it with that framework's driver and hook (`owns`), as
+`framework.<driver>.query-identity.<law>`: React (both registrations and a
+`DbClient`), Preact, Vue, Solid, Angular, and Svelte with and without a
+`DbClient`. A client registration routes its callback and config mounts
+through the client too (`throughClient`). It replaces ten suite scenarios
+(`basic-select`, `grouping-operator-switch`, `compile-error-after-rerender`,
+`param-recompile`, `recompile-drops-stale-keys`, `unhashable-query`,
+`unhashable-recompile`, `source-id-reuse`, `source-id-reuse-in-one-query`
+and `config-object-input`). Its laws are:
+
+- current input rows: after each accepted step settles, data and keyed state
+  hold exactly the current input's rows over the source objects it names,
+  and a disabled step shows the adapter's disabled result;
+- identity rejection: a comparing binding rejects a query without a stable
+  IR identity unless a nonempty `queryKey` names it, and a different object
+  under a Collection ID it claimed in an earlier step or in the same query;
+  revisits, keyed steps and a new binding are accepted, and a reactive
+  binding rejects neither;
+- compile rejection: every binding rejects `groupBy()` without an aggregate
+  or `groupKeys()`, and a select that mixes a field with an aggregate, with
+  the compiler's error;
+- no rows after rejection: each of two later reads throws or holds no rows;
+- swap publications (reactive bindings): after a mount, or a step that reads
+  a new object under an ID the binding already read, every published value
+  holds only the current rows or none, and the last holds them.
+
+Histories mount a controllable binding and change its input up to three
+times, or mount one callback or config input, over A and C under their own
+IDs and B under A's ID; steps filter structurally or with `fn.where`, join A
+with B, group with or without `groupKeys()`, mix an aggregate, or disable,
+with no key, an empty key or an own key (keys only where the driver mounts
+them). A fresh binding reads one source afterwards. Twelve constructed
+histories enter its twenty declared states; the source-ID scenario's
+enumerated claim grammar (32 histories, 108 more for a comparing binding)
+stays as fixed histories of the identity law. Hand mutants in the
+[review record](oracle-reviews/2026-12-17-query-identity-oracle.md) fail
+the rows and identity laws.
+
+Limits: one binding per history over three fixed sources and no source
+writes; a rejected binding takes no further input. A caller that keeps the
+keyed-state Map object it read before a rejection is not observed: Vue's
+rows accessor returns nothing for a rejected input, so whether that Map
+still holds the old rows is not judged. Window moves, retention of an
+unchanged explicit key, Suspense, `DbClient` preloads and a reactive
+binding's dependency list stay with other owners or are not generated.
+
 ### Projection and negative-window gaps from removal review (2026-11-02)
 
 The shared framework owner now includes
