@@ -744,7 +744,13 @@ class PooledLiveQuery {
     // A held view delivers none of its group's changes.
     const listener: Listener = (changes) => {
       if (this.hold) return
-      if (this.waiting) this.waiting.push(() => deliver(changes))
+      if (this.waiting)
+        // A queued delivery belongs to this subscription: one that retires
+        // before the drain runs it must not publish to the listener that
+        // replaced it, which seeds from the rows the queue's writes left.
+        this.waiting.push(() => {
+          if (this.deliveries.has(deliver)) deliver(changes)
+        })
       else deliver(changes)
     }
     const group = this.partition.group(this.groupKey)

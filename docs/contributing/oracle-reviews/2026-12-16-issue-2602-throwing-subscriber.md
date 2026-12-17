@@ -203,9 +203,49 @@ first throwing-listener batch inside a reload window - the
 reconciliation's row diff - not the queued insert and delete that
 follow it.
 
-### Ledger totals (23 findings)
+### Fifth CodeRabbit round (PR #2607, 2026-12-17)
 
-fixed-now 19; confirmed-open 3 (the cross-adapter witnesses, recorded
+Two findings on the autofix head (`08559aeff`).
+
+1. **A queued reload delivery outlived its attachment** (architecture,
+   minor; confirmed by probe on the real pooled path): the round-1 drain
+   keeps the queue open, so a write a listener makes during the drain
+   queues a closure that captures its attachment's deliver. A probe had a
+   granular subscriber, on its own queued batch, delete a row, release its
+   subscription (detaching the observer), restore the row, and subscribe
+   again: the reattachment seeded the restored rows, and the drain then ran
+   the retired attachment's closure, whose publish selected the current
+   records and delivered a phantom delete of the restored row - the
+   successor's fold ended one row short of the source, while the merge
+   base, which closed the queue before draining, had delivered the delete
+   before the detachment. Closed: a queued run now checks that the view
+   still holds the deliver that queued it, so a retired attachment's
+   delivery is dropped. The failure oracle gained a `reload-drain-detach`
+   dimension (a granular subscriber's detach-and-reattach dance during the
+   drain of the ready listener's insert), RED on the defect at the granular
+   fold comparison, GREEN after, and the unbound-delivery mutant fails it.
+   A calibration drops a row from the reattached subscriber's fold and
+   must fail. The same dance made during the reconciliation batch instead
+   of a queued run also phantoms on the merge base (the queue was open
+   there too during reconciliation); that placement is pre-existing, not
+   this change's regression, and the same repair closes it - noted as a
+   limit.
+2. **The status-first bootstrap had no oracle** (inline, minor): no
+   history covered a status-only publication that precedes a subscription's
+   seed rows, so the mutant "seed on any delivery" survived every owner.
+   Closed: the observer-history oracle gained
+   `live-query-observer.status-first-bootstrap`, whose driver activates a
+   never-started source inside `subscribeChanges`, so the setup delivers
+   the loading and ready transitions before the seed rows. A throwing seed
+   rethrows to `subscribe()` and the released record seeds a later
+   subscription; the mutant (which makes subscribe return a live handle
+   instead) fails the property at the subscribe comparison, and a
+   corruption calibration must fail the same law. Wholesale mode suppresses
+   setup delivery and stays outside this property.
+
+### Ledger totals (25 findings)
+
+fixed-now 21; confirmed-open 3 (the cross-adapter witnesses, recorded
 as open limits in the coverage map with owners); design-decision 1
 (Opus's proposal: an internal live-query subscriber's throw now leaves
 that query silently missing its batch — presented to the maintainer,
@@ -253,13 +293,15 @@ suites (`live-query-observer-history`, `ordered-source-loader`,
 
 `oracle-gaps --env-prefix TANSTACK_DB_ORACLE --package packages/db
 --source src/collection/changes.ts,src/collection/subscription.ts,src/live-query-observer.ts,src/scheduler.ts,src/query/pooled-live-query.ts,src/utils/callbacks.ts`
-runs against the reviewed head on the Arca host `arca.ssh`, report
-`db2602-gap7`; its summary is bound to this head and covers every changed
+runs against the pushed head on the Arca host `arca.ssh`, report
+`db2602-gap9`; its summary is bound to that head and covers every changed
 delivery function, including `publishSnapshot`, `publishReplayRows`, and
-`flushPublications`. Earlier partial runs on intermediate heads
-(`db2602-gap` through `-gap6`) were discarded when the tree moved under
-them; the first four also omitted `subscription.ts` and
-`live-query-observer.ts` from `--source`.
+`flushPublications`. Earlier runs were discarded: the partial runs on
+intermediate heads (`db2602-gap` through `-gap6`) moved under the tree
+(the first four also omitted `subscription.ts` and
+`live-query-observer.ts` from `--source`), `db2602-gap7` exhausted its
+8 GiB Node heap mid-baseline (the runner now gets 24 GiB), and
+`db2602-gap8` was stopped when the fifth round moved the head again.
 
 ## Removed tests
 

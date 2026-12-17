@@ -229,6 +229,205 @@ oracleProperty({
 })
 
 /**
+ * A granular subscription's bootstrap completes only on its first row
+ * delivery. A source whose sync starts inside subscribeChanges announces its
+ * loading and ready transitions as status-only publications before its rows,
+ * so the setup's first deliveries carry no rows: they must not complete the
+ * bootstrap. A listener throw on the seed rows still rethrows to the
+ * subscribe() call that owns the setup and releases its record (issue
+ * #2602), and a later subscription seeds from the source's rows. A wholesale
+ * setup suppresses listener delivery until it returns, so it has no
+ * bootstrap throw to rethrow; that mode belongs to the history property
+ * below.
+ */
+type StatusFirstHistory = {
+  activation: `during-subscribe` | `started`
+  throwOn: `seed` | `nothing`
+}
+type StatusFirstExpected = {
+  subscribe: { threw: boolean; error?: string }
+  deliveries: Array<`status` | `rows`>
+  retry: { rows: Array<{ key: string; version: number }>; status: string }
+}
+const statusFirstHistory: fc.Arbitrary<StatusFirstHistory> = fc.record({
+  activation: fc.constantFrom(
+    `during-subscribe` as const,
+    `started` as const,
+  ),
+  throwOn: fc.constantFrom(`seed` as const, `nothing` as const),
+})
+let statusFirstId = 0
+function statusFirstModel(history: StatusFirstHistory): StatusFirstExpected {
+  const throwing = history.throwOn === `seed`
+  return {
+    subscribe: throwing
+      ? { threw: true, error: `bootstrap throw` }
+      : { threw: false },
+    // A source that starts inside subscribeChanges announces its loading and
+    // ready transitions before its rows - every status change publishes a
+    // synthetic notify - while a started one has nothing left to announce.
+    deliveries:
+      history.activation === `during-subscribe`
+        ? [`status`, `status`, `rows`]
+        : [`rows`],
+    retry: { rows: [{ key: `row`, version: 1 }], status: `ready` },
+  }
+}
+
+oracleProperty<StatusFirstHistory, StatusFirstExpected, StatusFirstHistory>({
+  id: `live-query-observer.status-first-bootstrap`,
+  law: {
+    statement: `For every granular subscription whose setup delivers status-only publications before its first row delivery, a listener throw on that row delivery rethrows to the subscribe() call that owns the setup and releases its record; a status-only publication never completes the bootstrap.`,
+    authority: `Issue #2602, decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a change listener's throw is reported uncaught outside its setup, which still rethrows to its caller. The bootstrap completes only on the first row delivery (docs/contributing/oracle-reviews/2026-12-16-issue-2602-throwing-subscriber.md, round 4).`,
+    limits: `One controlled source that writes one row and marks ready, in granular mode only (a wholesale setup suppresses listener delivery until it returns); the status transitions are that source's loading and ready, and no publication follows the seed.`,
+  },
+  owns: [`src/live-query-observer.ts`],
+  histories: {
+    arbitrary: statusFirstHistory,
+    runs: 32,
+    fixedSeeds: [2229],
+    states: [`status-first`, `throwing-seed`],
+    constructed: [
+      {
+        name: `a status notification precedes a throwing seed`,
+        enters: [`status-first`, `throwing-seed`],
+        build: (generated) => ({
+          ...generated,
+          activation: `during-subscribe` as const,
+          throwOn: `seed` as const,
+        }),
+      },
+      {
+        name: `a throwing seed with no earlier notification`,
+        enters: [`throwing-seed`],
+        build: (generated) => ({
+          ...generated,
+          activation: `started` as const,
+          throwOn: `seed` as const,
+        }),
+      },
+      {
+        name: `a status notification precedes a healthy seed`,
+        enters: [`status-first`],
+        build: (generated) => ({
+          ...generated,
+          activation: `during-subscribe` as const,
+          throwOn: `nothing` as const,
+        }),
+      },
+    ],
+  },
+  model: statusFirstModel,
+  driver: async (history, observe) => {
+    const source = createCollection<Row, string>({
+      id: `status-first-${statusFirstId++}`,
+      getKey: ({ id }) => id,
+      startSync: false,
+      sync: {
+        sync: ({ begin, write, commit, markReady }) => {
+          begin()
+          write({ type: `insert`, value: { id: `row`, version: 1 } })
+          commit()
+          markReady()
+        },
+      },
+    })
+    const observer = createLiveQueryObserver(source)
+    // The first listener's deliveries, as status-only or row batches.
+    const deliveries: Array<`status` | `rows`> = []
+    let thrown: { error: string } | undefined
+    let retryStop: (() => void) | undefined
+    await withOracleCleanup(async () => {
+      if (history.activation === `started`) source.startSyncImmediate()
+      try {
+        observer.subscribe((changes) => {
+          deliveries.push(changes === undefined ? `status` : `rows`)
+          if (history.throwOn === `seed` && changes !== undefined)
+            throw new Error(`bootstrap throw`)
+        })
+      } catch (error) {
+        thrown = { error: (error as Error).message }
+      }
+      observe(
+        `subscribe`,
+        thrown ? { threw: true, error: thrown.error } : { threw: false },
+      )
+      observe(`deliveries`, deliveries)
+      const retryRows = new Map<string, Row>()
+      retryStop = observer.subscribe((changes) => {
+        for (const change of changes ?? []) {
+          if (change.type === `delete`) retryRows.delete(change.key)
+          else retryRows.set(change.key, change.value)
+        }
+      })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      observe(`retry`, {
+        rows: Array.from(retryRows, ([key, value]) => ({
+          key,
+          version: value.version,
+        })),
+        status: observer.getSnapshot().status,
+      })
+      const statusFirst =
+        deliveries.indexOf(`status`) !== -1 &&
+        deliveries.indexOf(`rows`) > deliveries.indexOf(`status`)
+      if (statusFirst) observe(`reach`, `status-first`)
+      if (history.throwOn === `seed`) observe(`reach`, `throwing-seed`)
+    }, [
+      () => retryStop?.(),
+      () => observer.dispose(),
+      () => source.cleanup(),
+    ])
+  },
+  // The premise first - the status publications and the seed reach the record
+  // in that order - then the law's cut at subscribe, then the released
+  // record's replacement.
+  check: (history, trace, expected) => {
+    const premise = differs(
+      `deliveries`,
+      `a setup delivers each status-only publication before its seed rows`,
+      trace.find((entry) => entry.checkpoint === `deliveries`)?.value,
+      expected.deliveries,
+    )
+    if (premise) return premise
+    const subscribe = differs(
+      `subscribe`,
+      `a granular bootstrap throw reaches its subscribe call`,
+      trace.find((entry) => entry.checkpoint === `subscribe`)?.value,
+      expected.subscribe,
+    )
+    if (subscribe) return subscribe
+    return (
+      differs(
+        `retry`,
+        `a released record seeds the next subscription from the source's rows`,
+        trace.find((entry) => entry.checkpoint === `retry`)?.value,
+        expected.retry,
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      // A setup that a status-only publication completes swallows the seed
+      // throw: subscribe returns a live handle for an incomplete start.
+      name: `a status-first throwing seed still rethrows to subscribe`,
+      law: `a granular bootstrap throw reaches its subscribe call`,
+      history: {
+        constructed: `a status notification precedes a throwing seed`,
+      },
+      corrupt: (trace) =>
+        trace.some((entry) => entry.checkpoint === `subscribe`)
+          ? trace.map((entry) =>
+              entry.checkpoint === `subscribe`
+                ? { ...entry, value: { threw: false } }
+                : entry,
+            )
+          : undefined,
+    },
+  ],
+})
+
+/**
  * A release retires its logical owner even when application notification throws.
  * Reporting that failure cannot leave the observer attached to zero channels.
  * This is the existing ownership law at teardown rather than construction.

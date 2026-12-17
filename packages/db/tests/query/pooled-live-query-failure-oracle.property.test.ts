@@ -83,7 +83,8 @@ import type { Collection } from '../../src/collection/index.js'
 // or a cleanup of the source with its dependents, which ends the history.
 // `resolve` drops a failure of a source that is not loading, a mount of a
 // mounted peer, a reload of an unmounted peer or while the source still
-// loads, and a `reload-write` of a peer that is not held.
+// loads, a `reload-write` of a peer that is not held, and a drain step of a
+// peer whose reload reconciles no changes or selects no row.
 
 const TEAMS = [`a`, `b`] as const
 type Team = (typeof TEAMS)[number]
@@ -102,6 +103,14 @@ type Step =
   // behind every queued insert, or a subscriber that has not seen the insert
   // receives a delete of a row it does not hold.
   | { kind: `reload-drain-write`; peer: number }
+  // The reload's ready listener inserts a row, which queues behind the
+  // reconciliation; during the drain of that insert the peer's granular
+  // subscriber deletes a row it holds, releases its subscription (detaching
+  // the observer), restores the row while it is detached, and subscribes
+  // again. The queued delete belongs to the attachment that made it: the
+  // reattached subscriber seeds from the restored rows and must receive no
+  // delete from the retired attachment.
+  | { kind: `reload-drain-detach`; peer: number }
   | { kind: `cleanup` }
 type FailureHistory = {
   start: `fails` | `loading`
@@ -135,6 +144,7 @@ const failureHistory: fc.Arbitrary<FailureHistory> = fc.record({
       fc.record({ kind: fc.constant(`reload-write` as const), peer }),
       fc.record({ kind: fc.constant(`reload-delete` as const), peer }),
       fc.record({ kind: fc.constant(`reload-drain-write` as const), peer }),
+      fc.record({ kind: fc.constant(`reload-drain-detach` as const), peer }),
       fc.record({ kind: fc.constant(`cleanup` as const) }),
     ),
     { maxLength: 8 },
@@ -161,6 +171,10 @@ const failureHistory: fc.Arbitrary<FailureHistory> = fc.record({
 //   rows, as it ends its live query. A granular subscriber receives each
 //   change once and folds to the rows the peer shows; a cleanup sends it no
 //   deletes, so it still folds to the rows the peer showed before.
+// - A queued delivery belongs to the attachment that queued it: the drain's
+//   delete and restore cancel in the source, and a granular subscriber that
+//   releases its subscription between them seeds from the restored rows when
+//   it subscribes again, receiving no delete from its retired attachment.
 
 type Row = { id: string; team: Team }
 type PlanStep =
@@ -172,6 +186,12 @@ type PlanStep =
       kind: `reload-write` | `reload-delete` | `reload-drain-write`
       peer: number
       row: Row
+    }
+  | {
+      kind: `reload-drain-detach`
+      peer: number
+      row: Row
+      target: Row
     }
   | { kind: `cleanup` }
 type FailurePlan = {
@@ -198,6 +218,7 @@ type FailureState =
   | `held row deleted, then reloaded`
   | `write in a reload's ready notification`
   | `write in a reload's drain`
+  | `an observer reattaches during a reload's drain`
   | `delete in a reload's ready notification`
   | `reload reconciliation delivers to a throwing subscriber`
   | `cleanup ends a view that holds rows`
@@ -212,6 +233,7 @@ const states: ReadonlyArray<FailureState> = [
   `held row deleted, then reloaded`,
   `write in a reload's ready notification`,
   `write in a reload's drain`,
+  `an observer reattaches during a reload's drain`,
   `delete in a reload's ready notification`,
   `reload reconciliation delivers to a throwing subscriber`,
   `cleanup ends a view that holds rows`,
@@ -377,6 +399,30 @@ function replay(history: FailureHistory): {
             planned = { kind: `reload-drain-write`, peer: raw.peer, row }
             pooledRead = true
           }
+        } else if (raw.kind === `reload-drain-detach`) {
+          // The dance needs a reconciliation that delivers changes and a row
+          // the view selects: the ready listener's insert runs in the drain,
+          // and the granular subscriber can detach and reattach around a
+          // delete and restore of that row while the queue stays open.
+          const heldRows = held.get(raw.peer)
+          const reconciles =
+            heldRows !== undefined &&
+            JSON.stringify(heldRows) !== JSON.stringify(selection(raw.peer))
+          if (reconciles && selected) {
+            reload(raw.peer)
+            reached.add(`an observer reattaches during a reload's drain`)
+            const row = { id: `r${next++}`, team: history.peers[raw.peer]! }
+            rows = [...rows, row]
+            // The dance's delete and restore cancel, so the rows end where
+            // they began; the reattached subscriber seeds from them.
+            planned = {
+              kind: `reload-drain-detach`,
+              peer: raw.peer,
+              row,
+              target: selected,
+            }
+            pooledRead = true
+          }
         } else if (selected) {
           // The delete reaches the view after the reload's own changes,
           // which insert that row.
@@ -511,6 +557,10 @@ async function runFailure(
   // so a history that skips them cannot credit its declared state.
   let drainInserts = 0
   let drainDeletes = 0
+  // Dances a reload's drain ran: a granular subscriber's detach and reattach
+  // around a delete and restore, observed so a history that skips one cannot
+  // credit its declared state.
+  let drainDances = 0
   // Batches a reload reconciliation delivered to a throwing subscriber.
   let reconcileBatches = 0
   // Whether a view's own reload is reconciling its held rows right now.
@@ -537,6 +587,12 @@ async function runFailure(
   const drainReactors = new Map<
     number,
     { arm: (row: Row) => void; stop: () => void }
+  >()
+  // Each mounted view's dormant drain dancer (see mount): it arms the
+  // granular subscriber with the rows a detach step uses.
+  const drainDancers = new Map<
+    number,
+    { arm: (row: Row, target: Row) => void }
   >()
   await withOracleCleanup(async () => {
     const query = (literal: Team) => (q: any) =>
@@ -612,18 +668,48 @@ async function runFailure(
         folded: new Map(),
         violations: [],
       }
-      granular.subscribe((changes) => {
-        for (const change of (changes ?? []) as Array<{
+      // A dormant drain dancer on the granular subscriber: once armed with
+      // the ready listener's row and a row the view selects, when the batch
+      // that carries that row's insert reaches the subscriber during a
+      // reload's drain, it deletes the selected row (queueing behind the
+      // drain), releases its subscription - detaching the observer from the
+      // view - restores the row while the observer is detached, and
+      // subscribes again. The queued delete belongs to the attachment that
+      // queued it: the reattached subscriber seeds from the restored rows
+      // and must receive no delete from the retired attachment.
+      let dance: { row: Row; target: Row } | undefined
+      let granularRelease = () => {}
+      const granularListener = (changes: unknown) => {
+        const batch = (changes ?? []) as Array<{
           type: string
           key: string | number
           value: unknown
-        }>) {
+        }>
+        for (const change of batch) {
           const has = entry.folded.has(change.key)
           if (change.type === `insert` ? has : !has)
             entry.violations.push(`${change.type} ${String(change.key)}`)
           if (change.type === `delete`) entry.folded.delete(change.key)
           else entry.folded.set(change.key, change.value)
         }
+        if (!dance || !batch.some((change) => change.key === dance!.row.id))
+          return
+        const { target } = dance
+        dance = undefined
+        drainDances++
+        source.remove(target)
+        granularRelease()
+        // The reattached subscription seeds from the view's rows, so its
+        // fold starts over with them.
+        entry.folded.clear()
+        source.insert(target)
+        granularRelease = granular.subscribe(granularListener)
+      }
+      granularRelease = granular.subscribe(granularListener)
+      drainDancers.set(index, {
+        arm: (row, target) => {
+          dance = { row, target }
+        },
       })
       entry.reference.on(`status:change`, throwingStatusListener)
       entry.reference.subscribeChanges(() => {})
@@ -676,7 +762,8 @@ async function runFailure(
         step.kind === `reload` ||
         step.kind === `reload-write` ||
         step.kind === `reload-delete` ||
-        step.kind === `reload-drain-write`
+        step.kind === `reload-drain-write` ||
+        step.kind === `reload-drain-detach`
       ) {
         const entry = peers.get(step.peer)!
         const write = step.kind === `reload` ? undefined : step
@@ -698,6 +785,23 @@ async function runFailure(
                 if (written || status !== `ready`) return
                 written = true
                 drainInserts++
+                source.insert(write.row)
+              },
+            ),
+          )
+        } else if (write?.kind === `reload-drain-detach`) {
+          // The ready listener's insert queues behind the reconciliation;
+          // the granular subscriber's dance (see mount) fires on that
+          // insert's own batch during the drain of that queue, so a queued
+          // delete that reaches the retired attachment's successor shows as
+          // a delete of a row the reattached subscriber holds.
+          drainDancers.get(step.peer)?.arm(write.row, write.target)
+          off.push(
+            (entry.view as unknown as Collection).on(
+              `status:change`,
+              ({ status }) => {
+                if (written || status !== `ready`) return
+                written = true
                 source.insert(write.row)
               },
             ),
@@ -739,6 +843,7 @@ async function runFailure(
       reports: capture.reports(appChangeListenerError),
       drainInserts,
       drainDeletes,
+      drainDances,
       reconcileBatches,
     })
   }, [
@@ -792,6 +897,7 @@ function checkFailure(
         reports: number
         drainInserts: number
         drainDeletes: number
+        drainDances: number
         reconcileBatches: number
       }
     | undefined
@@ -810,6 +916,14 @@ function checkFailure(
         `write in a reload's drain`,
         `the drain write was not observed: ${reports.drainInserts} inserts, ${reports.drainDeletes} deletes`,
         `throwing change subscriber`,
+      )
+  }
+  if (expected.reached.has(`an observer reattaches during a reload's drain`)) {
+    if (reports.drainDances < 1)
+      return violation(
+        `an observer reattaches during a reload's drain`,
+        `the detach dance was not observed: ${reports.drainDances} dances`,
+        `pooled view over a failed source`,
       )
   }
   if (
@@ -902,6 +1016,7 @@ const FROZEN = `views created while loading keep their rows through a failure`
 const DELETE_HELD = `a row a view holds is deleted, then the view reloads`
 const WRITE_ON_READY = `a ready listener writes during a reload`
 const DRAIN_WRITE = `a change listener writes during a reload's drain`
+const DRAIN_DETACH = `a subscriber reattaches during a reload's drain`
 const DELETE_ON_READY = `a ready listener deletes a row the reload brings in`
 const CLEANUP_HELD = `a cleanup ends a view that holds rows`
 
@@ -961,6 +1076,23 @@ oracleProperty({
             { kind: `fail` } as Step,
             { kind: `delete`, at: 0 } as Step,
             { kind: `reload-drain-write`, peer: 0 } as Step,
+            ...generated.steps,
+          ].slice(0, 8),
+        }),
+      },
+      {
+        name: DRAIN_DETACH,
+        enters: [
+          `an observer reattaches during a reload's drain`,
+          `reload reconciliation delivers to a throwing subscriber`,
+        ],
+        build: (generated): FailureHistory => ({
+          start: `fails`,
+          peers: [`a`, ...generated.peers.slice(1)],
+          mounted: 1,
+          steps: [
+            { kind: `insert`, team: `a` } as Step,
+            { kind: `reload-drain-detach`, peer: 0 } as Step,
             ...generated.steps,
           ].slice(0, 8),
         }),
@@ -1129,6 +1261,28 @@ oracleProperty({
           ...pooled,
           rows: [JSON.stringify({ id: `r0`, team: `a` })],
         })),
+      ),
+    },
+    {
+      // A reattached subscriber that lost a row to its retired attachment's
+      // queued delete folds to fewer rows than the view shows.
+      name: `a reattached subscriber keeps every row the view shows`,
+      law: `pooled view over a failed source`,
+      history: { constructed: DRAIN_DETACH },
+      corrupt: corruptAt<Array<Seen>>(
+        `step 1 pooled`,
+        (value) =>
+          value.map((entry) =>
+            entry.peer === 0
+              ? {
+                  ...entry,
+                  granular: {
+                    ...entry.granular,
+                    rows: entry.granular.rows.slice(1),
+                  },
+                }
+              : entry,
+          ),
       ),
     },
     {
