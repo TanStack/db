@@ -421,13 +421,14 @@ export function useLiveQuery(
   // (granular) + ordered array.
   watchEffect((onInvalidate) => {
     // watchEffect runs the previous observer's cleanup before this callback.
-    // Clear its rows before rethrowing a compile rejection, so no later read
-    // shows them.
-    state.clear()
-    internalData = []
+    // A rejected input attaches no observer, so the readers show no rows; the
+    // map and array keep their last rows until an input compiles, as a value
+    // a caller kept does in every adapter.
     const bound = binding.value
     attached.value = bound.ok ? bound.observer : undefined
     if (!bound.ok) throw bound.error
+    state.clear()
+    internalData = []
     const current = bound.observer
     // Write the views and trigger readers without reading a ref: the effect
     // must track only the binding.

@@ -8996,10 +8996,10 @@ stays as fixed histories of the identity law. Hand mutants in the
 the rows and identity laws.
 
 Limits: one binding per history over three fixed sources and no source
-writes; a rejected binding takes no further input. A caller that keeps the
-keyed-state Map object it read before a rejection is not observed: Vue's
-rows accessor returns nothing for a rejected input, so whether that Map
-still holds the old rows is not judged. Window moves, retention of an
+writes; a rejected binding takes no further input. A value a caller kept from an
+earlier read is not part of the contract (decision by Kyle Mathews, GitHub
+KyleAMathews, 2026-12-17): the no-rows law speaks about reads, and every
+adapter keeps its last rows in a kept value. Window moves, retention of an
 unchanged explicit key, Suspense and `DbClient` preloads stay with other
 owners.
 

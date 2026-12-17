@@ -81,8 +81,7 @@ records it as `<x>` or `<y>`, so two runs record the same trace.
 M-D survives because Vue's `rows` accessor returns nothing for a rejected
 input, whatever the map holds. Only a caller that kept the keyed-state Map
 object from an earlier read could see the rows left in it. The rejection
-law speaks only about reads, so this is recorded as a limit and an open
-question below.
+law speaks only about reads; see the decision below.
 
 ## Gap reports
 
@@ -91,13 +90,19 @@ commit. "Before" is `main` at `3d1dc8f19`; "after" is this branch. Each
 hook's owned file. The results are pending and get added here when the
 runs finish.
 
-## Open questions
+## A kept keyed-state Map after a rejection
 
-- A held keyed-state Map after a rejection (M-D). Should the Map object a
-  binding returned earlier empty when a later input is rejected? A probe
-  through each conformance driver keeps the Map, rejects the next input,
-  and reads it: only Vue empties it, and every framework, Vue included,
-  keeps the old `data` array.
+M-D survived. A probe through each conformance driver kept the `state` Map
+and `data` array a binding returned, rejected the next input, and read them.
+React, Preact, Solid, Angular and Svelte keep both. Vue emptied the Map but
+kept the array. Every framework's new read throws or shows no rows.
+
+Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: a value a
+caller kept from an earlier read is not part of the contract; the no-rows
+law speaks about reads. Vue's watch effect therefore clears its map and
+array only after an input compiles: the clear that ran before rethrowing a
+rejection is removed. Vue's conformance oracle file (1260 units) and its
+suite pass after the change.
 
 ## Dependency lists
 
