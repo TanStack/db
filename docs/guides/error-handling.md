@@ -246,7 +246,7 @@ function TaskList() {
 | `idle` | `isIdle` | Sync has not started. | Nothing yet. |
 | `loading` | `isLoading` | The first data is on its way. | Show a placeholder. |
 | `ready` | `isReady` | The data can be shown. | Show it. Check `isSyncError` for a banner. |
-| `error` | `isLoadingError` | The first load failed. There is nothing to show. | Show a failure screen and offer `reload()`. |
+| `error` | `isLoadingError` | The first load failed. It never became ready, so its data is not complete. | Show a failure screen and offer `reload()`. |
 | `crashed` | `isCrashed` | Local storage broke. Nothing recovers it in place. | Clean it up with its dependents and start it again (see [When a Collection crashes](#when-a-collection-crashes)). |
 | `cleaned-up` | `isCleanedUp` | The Collection was cleaned up. | Nothing. |
 
@@ -254,10 +254,21 @@ Two rules make `status` predictable:
 
 - **After a query has shown data, only a crash changes its status.** A dropped
   connection, a failed refetch, or a backend that stops answering appears in
-  `health`. `isLoadingError` therefore always means "nothing to show yet".
+  `health`. `isLoadingError` therefore always means the query never became
+  ready.
 - **A query takes the worst status of its sources until it is ready.** If any
   source fails its first load, the query's status is `error`, and `preload()`
   rejects with the cause.
+
+When a query reaches `error` or `crashed`, the rows it already showed stay;
+they no longer update. A binding that throws to an error boundary shows the
+boundary's fallback instead: Solid's `useLiveQuery` for a query that never
+became ready, and React's `useLiveSuspenseQuery` as described below. A query
+created while its source is at `error` or `crashed` shows that status with no
+rows: nothing reloads the source for it, so call `reload()` (or clean up a
+crashed Collection) to load again. A source whose sync adapter calls `fail()`
+after its first ready stays `ready` with its rows, and a query created then
+shows them.
 
 `isError` is removed. Use `isLoadingError` and `isCrashed`, which need
 different handling.
@@ -290,7 +301,7 @@ A node can show one of two problems. They follow TanStack Query's
 | Field | Meaning | What the app does |
 | --- | --- | --- |
 | `failureReason` | Something went wrong, and the sync adapter is still trying. It clears by itself when sync works again. | Show "Reconnecting…" or nothing. Wait. |
-| `error` | The sync adapter stopped, or the first load failed. The rows from this source stay but no longer update. | Show "Updates stopped" and offer `reload()`. |
+| `error` | The sync adapter stopped, or the first load failed. The rows from this source stay. The sync adapter sends no more updates, but a write it still makes applies. | Show "Updates stopped" and offer `reload()`. |
 
 `isSyncError` is `true` when the query is `ready` and any node has a
 `failureReason` or an `error`. `hasErrors` on a node says whether that node or
@@ -595,7 +606,7 @@ A sync adapter reports failures with three calls:
 | Call | Meaning | Effect |
 | --- | --- | --- |
 | `reportError(error)` | Something went wrong; I am still trying. | Sets `failureReason` and adds the failure to its `errors`. An `error` value that is already listed changes nothing. Only after the first ready. |
-| `fail(error)` | I stopped. | Before the first ready: `status: 'error'`. After: the node's `error`; the rows stay. |
+| `fail(error)` | I stopped. | Before the first ready: `status: 'error'`. After: the node's `error`; the rows stay. A write the sync adapter still makes applies, before the first ready too. |
 | `reportHealthy()` | Sync works again. | Clears `failureReason`. Only after the first ready. |
 | `reportHealthy(error)` | This part works again. | Removes the failure whose cause is `error` from `errors`. `failureReason` clears when no failure is left. Only after the first ready. |
 

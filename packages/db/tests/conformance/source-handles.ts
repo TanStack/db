@@ -1,16 +1,8 @@
-import {
-  mockSyncCollectionOptions,
-  mockSyncCollectionOptionsNoInitialState,
-} from '../utils'
-import { makeErrorSource } from './error-source'
+import { mockSyncCollectionOptions } from '../utils'
+import { makeControlledSource } from './controlled-source'
 import { makeLaggingSource } from './lagging-source'
-import { makeSyncSource } from './sync-source'
 import type { Collection } from '@tanstack/db'
-import type {
-  DeferredSourceHandle,
-  LiveQueryDriver,
-  SourceHandle,
-} from './contract'
+import type { LiveQueryDriver, SourceHandle } from './contract'
 
 /**
  * The source Collections every conformance driver hands to the shared laws,
@@ -25,12 +17,7 @@ export function conformanceSources(
   createLiveQueryCollection: (options: any) => Collection<any, any, any>,
 ): Pick<
   LiveQueryDriver,
-  | `makeSource`
-  | `makeDeferredSource`
-  | `makeLaggingSource`
-  | `makeSyncSource`
-  | `makePrecreated`
-  | `makeErrorSource`
+  `makeSource` | `makeLaggingSource` | `makePrecreated` | `makeControlledSource`
 > {
   let sequence = 0
   const writer =
@@ -64,39 +51,8 @@ export function conformanceSources(
       )
       return { collection, ...mutators<T>(collection) }
     },
-    makeDeferredSource: <
-      T extends { id: string },
-    >(): DeferredSourceHandle<T> => {
-      const collection = createCollection(
-        mockSyncCollectionOptionsNoInitialState<T>({
-          id: `${prefix}-${sequence++}`,
-          getKey: (r) => r.id,
-        }),
-      )
-      // Start sync so the sync fn binds utils and the collection sits in
-      // `loading` (NoInitialState never calls markReady on its own).
-      collection.startSyncImmediate()
-      return {
-        collection,
-        ...mutators<T>(collection),
-        emit: (rows) => {
-          collection.utils.begin()
-          rows.forEach((value) =>
-            collection.utils.write({ type: `insert`, value }),
-          )
-          collection.utils.commit()
-        },
-        markReady: () => collection.utils.markReady(),
-      }
-    },
     makeLaggingSource: <T extends { id: string }>() =>
       makeLaggingSource<T>(createCollection, `${prefix}-lagging-${sequence++}`),
-    makeSyncSource: <T extends { id: string }>(data: ReadonlyArray<T>) =>
-      makeSyncSource<T>(
-        createCollection,
-        `${prefix}-health-${sequence++}`,
-        data,
-      ),
     makePrecreated: (build, opts) => ({
       collection: createLiveQueryCollection({
         query: build as any,
@@ -104,7 +60,11 @@ export function conformanceSources(
         gcTime: opts?.gcTime,
       }),
     }),
-    makeErrorSource: (kind) =>
-      makeErrorSource(createCollection, `${prefix}-err-${sequence++}`, kind),
+    makeControlledSource: (options) =>
+      makeControlledSource(
+        createCollection,
+        `${prefix}-controlled-${sequence++}`,
+        options,
+      ),
   }
 }

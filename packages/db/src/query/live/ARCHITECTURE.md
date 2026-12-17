@@ -2039,7 +2039,10 @@ every row before the top-K (a recorded limit).
     leaves it. A live query takes its sources'
     worst status until its initial-query readiness (`crashed` over `error`
     over `loading`). After it, only `crashed` propagates: a query cannot keep
-    serving rows from a Collection that cannot serve reads. Every other
+    serving rows from a Collection that cannot serve reads, so the rows it
+    holds stay without updating. A live query created over a source that is
+    already at `error` or `crashed` takes that status with no rows; nothing
+    reloads the source for it. Every other
     problem after initial-query readiness, including an on-demand source
     whose own first load fails then, leaves the query's status and rows
     alone and shows on the node that owns it. A source's `reportError()` is

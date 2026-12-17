@@ -59,10 +59,32 @@ export function makeHandle(result: any, scope: ReturnType<typeof effectScope>) {
         isLoadingError: result.isLoadingError?.value,
         isCrashed: result.isCrashed?.value,
         isSyncError: result.isSyncError?.value,
-        // vue-db exposes no `isEnabled`; derive it from status (status-derived).
-        isEnabled: result.status?.value !== `disabled`,
+        // Read the hook's real `isEnabled` field so the suite catches a broken
+        // one instead of deriving it from status.
+        isEnabled: result.isEnabled?.value,
         health: result.health?.value,
       })
+    },
+    rows() {
+      return {
+        data: result.data?.value,
+        state: result.state?.value,
+        collection: result.collection?.value,
+      }
+    },
+    statusSurface() {
+      return {
+        status: result.status?.value,
+        isEnabled: result.isEnabled?.value,
+        isLoading: result.isLoading?.value,
+        isReady: result.isReady?.value,
+        isIdle: result.isIdle?.value,
+        isLoadingError: result.isLoadingError?.value,
+        isCrashed: result.isCrashed?.value,
+        isCleanedUp: result.isCleanedUp?.value,
+        isSyncError: result.isSyncError?.value,
+        health: result.health?.value,
+      }
     },
     flush: settle,
     async apply(fn: () => void) {
@@ -120,12 +142,34 @@ function mountDisabled() {
   return makeHandle(result, scope)
 }
 
+// Set by `mountControllableUnread` for the one mount it runs.
+let unrecorded = false
+
+// How a parameter change reaches the hook. `tracked`: the query callback
+// reads the parameter's ref, so Vue's own tracking sees the change.
+// `dependency list`: the callback reads a plain copy that Vue cannot track,
+// so only the dependency list tells the hook that the parameter changed.
+type ParameterPath = `tracked` | `dependency list`
+
 function mountControllable<P>(
   build: (q: any, param: P) => any,
   initial: P,
   opts?: { pool?: PooledLiveQueries; gcTime?: number },
 ): ControllableHandle<P> {
+  return mountControllableOn(`tracked`, build, initial, opts)
+}
+
+function mountControllableOn<P>(
+  path: ParameterPath,
+  build: (q: any, param: P) => any,
+  initial: P,
+  opts?: { pool?: PooledLiveQueries; gcTime?: number },
+): ControllableHandle<P> {
+  const record = !unrecorded
+  unrecorded = false
   const param = ref(initial) as { value: P }
+  const untracked = { value: initial }
+  const current = () => (path === `tracked` ? param.value : untracked.value)
   const published = createPublicationLog()
   const { result, scope } = runInScope(() => {
     const query =
@@ -133,17 +177,27 @@ function mountControllable<P>(
         ? useLiveQuery(
             {
               ...opts,
-              query: (q: any) => build(q, param.value),
+              query: (q: any) => build(q, current()),
             } as any,
             [() => param.value],
           )
-        : useLiveQuery((q: any) => build(q, param.value), [() => param.value])
+        : useLiveQuery((q: any) => build(q, current()), [() => param.value])
     // Vue renders the value present at each pre-flush.
-    watch(
-      () => [query.data.value, [...query.state.value.values()]],
-      ([data]) => published.record(data, query.state.value),
-      { flush: `pre`, immediate: true },
-    )
+    if (record)
+      watch(
+        // A disabled input has no state map, whatever the overload's type says.
+        () => [
+          query.data.value,
+          query.status.value,
+          [
+            ...((
+              query.state.value as Map<unknown, unknown> | undefined
+            )?.values() ?? []),
+          ],
+        ],
+        ([data, status]) => published.record(data, query.state.value, status),
+        { flush: `pre`, immediate: true },
+      )
     return query
   })
   const handle = makeHandle(result, scope)
@@ -151,29 +205,57 @@ function mountControllable<P>(
     ...handle,
     publications: published.values,
     statePublications: published.stateValues,
-    async setParam(next: P, observe?: () => void) {
+    statusPublications: published.statusValues,
+    async setParam(next: P, observe?: () => void, observeNow?: () => void) {
+      const unchanged = Object.is(next, param.value)
+      untracked.value = next
       param.value = next
+      // Refs and computed values read synchronously, before Vue flushes.
+      observeNow?.()
       // The first paint after the change: the framework has flushed its
       // reactive work, but no later task has run.
       await nextTick()
       observe?.()
-      published.record(result.data.value, result.state.value)
+      // Only the pre-flush watcher records a change's publications. An
+      // unchanged input publishes nothing new: the binding keeps showing
+      // its last value, which the log repeats for that step.
+      if (unchanged)
+        published.record(
+          result.data.value,
+          result.state.value,
+          result.status.value,
+        )
       await settle()
     },
   }
 }
 
+/** The Vue driver whose parameter changes reach the hook only through its dependency list. */
+export function mountDependencyListControllable<P>(
+  build: (q: any, param: P) => any,
+  initial: P,
+  opts?: { pool?: PooledLiveQueries; gcTime?: number },
+): ControllableHandle<P> {
+  return mountControllableOn(`dependency list`, build, initial, opts)
+}
+
 export const vueDriver: LiveQueryDriver = {
   name: `vue`,
   parameterObservationCut: `nextTick before a later task`,
+  synchronousReads: true,
+  rejectedInputReads: `last snapshot`,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
-  disabledRepresentation: `empty-reactive`,
+  disabledRepresentation: `absent`,
   ops: { eq, gt, count, sum, coalesce, groupKeys, createOptimisticAction },
   indexTypes: { basic: BasicIndex, btree: BTreeIndex },
   ...sources,
   mount,
   mountControllable,
+  mountControllableUnread(build, initial, opts) {
+    unrecorded = true
+    return mountControllable(build, initial, opts)
+  },
   mountCollection,
   mountConfig,
   mountDisabled,

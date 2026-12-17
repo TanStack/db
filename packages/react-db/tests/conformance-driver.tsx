@@ -104,16 +104,25 @@ export const mountControllableWith = (
             ? usePage({ ...opts, query, client })
             : client
               ? usePage(
-                  input instanceof Query
-                    ? { query: input, client }
-                    : { ...input, client },
+                  // A disabled input takes the conditional config form, whose
+                  // query callback returns nothing.
+                  input === null || input === undefined
+                    ? { query, client }
+                    : input instanceof Query
+                      ? { query: input, client }
+                      : { ...input, client },
                 )
               : // The callback captures param, so its IR identity changes with it.
                 usePage(query)
         // A layout effect records each committed value.
         useLayoutEffect(() => {
           suspended = false
-          published.record(result.data, result.state)
+          // A Suspense hook has no status field; it records undefined.
+          published.record(
+            result.data,
+            result.state,
+            (result as { status?: unknown }).status,
+          )
         })
         return result
       },
@@ -134,9 +143,11 @@ export const mountControllableWith = (
       isSuspended: () => suspended,
       publications: published.values,
       statePublications: published.stateValues,
-      async setParam(param: P, observe?: () => void) {
+      statusPublications: published.statusValues,
+      async setParam(param: P, observe?: () => void, observeNow?: () => void) {
         // renderHook's rerender commits inside its own synchronous act.
         guard(() => hook.rerender({ param }))
+        observeNow?.()
         observe?.()
         await handle.flush()
       },
@@ -176,6 +187,27 @@ export function makeHandle(hook: RenderHookResult<any, any>, suspense = false) {
         isEnabled: r?.isEnabled,
         health: r?.health,
       })
+    },
+    rows() {
+      return {
+        data: hook.result.current?.data,
+        state: hook.result.current?.state,
+        collection: hook.result.current?.collection,
+      }
+    },
+    statusSurface() {
+      return {
+        status: hook.result.current?.status,
+        isEnabled: hook.result.current?.isEnabled,
+        isLoading: hook.result.current?.isLoading,
+        isReady: hook.result.current?.isReady,
+        isIdle: hook.result.current?.isIdle,
+        isLoadingError: hook.result.current?.isLoadingError,
+        isCrashed: hook.result.current?.isCrashed,
+        isCleanedUp: hook.result.current?.isCleanedUp,
+        isSyncError: hook.result.current?.isSyncError,
+        health: hook.result.current?.health,
+      }
     },
     async flush() {
       await act(async () => {
@@ -228,7 +260,12 @@ export const mountKeyedControllableWith = (
         const result = usePage(config)
         useLayoutEffect(() => {
           suspended = false
-          published.record(result.data, result.state)
+          // A Suspense hook has no status field; it records undefined.
+          published.record(
+            result.data,
+            result.state,
+            (result as { status?: unknown }).status,
+          )
         })
         return result
       },
@@ -249,9 +286,11 @@ export const mountKeyedControllableWith = (
       isSuspended: () => suspended,
       publications: published.values,
       statePublications: published.stateValues,
-      async setParam(param: P, observe?: () => void) {
+      statusPublications: published.statusValues,
+      async setParam(param: P, observe?: () => void, observeNow?: () => void) {
         // renderHook's rerender commits inside its own synchronous act.
         guard(() => hook.rerender({ param }))
+        observeNow?.()
         observe?.()
         await handle.flush()
       },
@@ -261,6 +300,7 @@ export const mountKeyedControllableWith = (
 export const reactDriver: LiveQueryDriver = {
   name: `react`,
   parameterObservationCut: `committed synchronous rerender`,
+  synchronousReads: false,
   // Each render re-runs the query input and compares its identity.
   comparesQueryIdentity: true,
   disabledRepresentation: `absent`,

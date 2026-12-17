@@ -9,8 +9,13 @@
 import { DbClient } from '@tanstack/db'
 import { afterAll } from 'vitest'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
+import {
+  registerQueryIdentityOracle,
+  throughClient,
+} from '../../db/tests/conformance/query-identity-oracle'
 import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
+import { registerStatusOracle } from '../../db/tests/conformance/status-oracle'
 import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
 import {
   mountControllableWith,
@@ -27,19 +32,43 @@ registerBindingRetentionOracle(svelteDriver, {
 registerPoolingOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
+registerStatusOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerQueryIdentityOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
 registerResultShapeOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
 registerWindowHistoryOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
-registerWindowHistoryOracle(
+// Over a DbClient, Svelte compares query identity (contract.ts).
+const clientDriver = {
+  ...svelteDriver,
+  name: `svelte (DbClient)`,
+  comparesQueryIdentity: true,
+  mountControllable: mountControllableWith(pageClient),
+  mountKeyedControllable: mountKeyedControllableWith(pageClient),
+}
+registerWindowHistoryOracle(clientDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerQueryIdentityOracle(throughClient(clientDriver), {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+
+// The query callback reads its parameter untracked, so only the hook's
+// dependency list carries each change.
+registerQueryIdentityOracle(
   {
     ...svelteDriver,
-    name: `svelte (DbClient)`,
-    comparesQueryIdentity: true,
-    mountControllable: mountControllableWith(pageClient),
-    mountKeyedControllable: mountKeyedControllableWith(pageClient),
+    name: `svelte (dependency list)`,
+    mountControllable: mountControllableWith(false, `dependency list`),
   },
-  { owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`] },
+  {
+    owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+    changes: `dependency list`,
+  },
 )
