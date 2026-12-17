@@ -165,6 +165,20 @@ A live query on an on-demand collection is ready once the streams it requested h
 
 When wrapped with [SQLite persistence](../guides/sqlite-persistence.md#on-demand-collections-offline), an on-demand Collection keeps restored rows while its streams are pending or fail. The first successful load of a nonempty stream list replaces that cache with the PowerSync client's current table. This can evict rows from earlier demands and ends their saved coverage; those demands must load online again. An empty stream list does not authorize cache eviction. Later checkpoints apply their ordinary row changes.
 
+## Server-side rendering
+
+You can render a page before the browser connects to PowerSync. For example, a route loader can read tasks from Postgres and preload a live query for the selected list.
+
+1. Create a `DbClient` for each request. Load the rows the user can access into local-only collections. Apply the same access rules as your Sync Streams.
+2. Call `preloadLiveQuery` with the query used by the page. To send only query results, call `dbClient.dehydrate({ shouldDehydrateCollection: () => false })`.
+3. Hydrate the browser's `DbClient` before the first render. Use the same collection IDs, query key and query definition with `powerSyncCollectionOptions`. Include the list ID in the query key.
+
+The page keeps showing the server result while the eager stream or on-demand subset loads. The first live result replaces it, even when the result is empty. If replication is behind the server read, the page can briefly show older data.
+
+A hydrated query result doesn't populate the underlying collection. Wait for a row to sync before calling `collection.update` on it. If the user opens another list before sync finishes, preload that query separately or show a loading state.
+
+See the [SSR guide](../guides/ssr.md) for TanStack Start and Next.js examples.
+
 ## Writing Data
 
 PowerSync syncs data from your backend database to clients. Writes are your responsibility: TanStack DB applies them optimistically and calls your mutation handlers to upload them to your backend. After your backend has committed a write to the source database, call `confirmWrites()`. It waits until PowerSync has synced the change back, so the optimistic state is replaced with confirmed data without flickering:
