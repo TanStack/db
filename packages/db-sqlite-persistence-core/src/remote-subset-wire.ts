@@ -818,12 +818,18 @@ function projectWireRecord(
   return projected
 }
 
-/** @internal The wire's count and offset rule, which a direct read shares. */
+/**
+ * @internal The wire's count and offset rule, which a direct read shares: any
+ * finite non-negative integer. A live query's count can pass 2^53, and its
+ * limit plus the pending optimistic rows can reach 2^63; a count past the
+ * rows reads every row. `Number.isInteger` refuses every other value, NaN
+ * and the infinities among them.
+ */
 export function projectNumber(value: unknown, path: string): number {
-  if (typeof value !== `number` || !Number.isSafeInteger(value) || value < 0) {
-    throw new RemoteSubsetWireValueError(path, `non-negative safe integer`)
+  if (!Number.isInteger(value) || (value as number) < 0) {
+    throw new RemoteSubsetWireValueError(path, `non-negative integer`)
   }
-  return value
+  return value as number
 }
 
 function readRequiredDataProperty(

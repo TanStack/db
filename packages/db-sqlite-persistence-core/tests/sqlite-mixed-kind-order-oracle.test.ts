@@ -475,6 +475,16 @@ function handOver(
   return copy
 }
 
+// A rejection as data: the error's name, and the request field that the wire
+// names when it refuses a value (`RemoteSubsetWireValueError.path`).
+function rejectionOf(error: unknown): { rejected: string; path?: string } {
+  if (!(error instanceof Error)) return { rejected: typeof error }
+  const path: unknown = (error as { path?: unknown }).path
+  return typeof path === `string`
+    ? { rejected: error.name, path }
+    : { rejected: error.name }
+}
+
 // The real adapter over an in-memory `node:sqlite` database. The checkpoint
 // is the settlement of `loadSubset`: its keys, or its rejection, the wire's
 // own among them. `strip` is a calibration's change to the request that the
@@ -518,9 +528,7 @@ async function driver(
       )
       observe(`loaded`, { keys: rows.map(({ key }) => keyLabel(key)) })
     } catch (error) {
-      observe(`loaded`, {
-        rejected: error instanceof Error ? error.name : typeof error,
-      })
+      observe(`loaded`, rejectionOf(error))
     }
   } finally {
     database.close()
@@ -593,9 +601,7 @@ async function continueFirstPage(
     )
     observe(`continued`, { keys: next.map(({ key }) => keyLabel(key)) })
   } catch (error) {
-    observe(`continued`, {
-      rejected: error instanceof Error ? error.name : typeof error,
-    })
+    observe(`continued`, rejectionOf(error))
   } finally {
     subscription.unsubscribe()
     await source.cleanup()
@@ -2035,45 +2041,61 @@ oracleProperty({
 })
 
 /**
- * The limit-admission law. A request's limit is a window count, and core
- * sends one only as a non-negative integer: `normalizeWindowCount` rounds a
- * live query's limit. A direct caller can still send `limit: 1.25`, and the
- * adapter's two cursor paths would count it differently: `slice` keeps two
- * whereFrom rows of `[1, 2, 3]`, and a countdown past the boundary keeps
- * three. A direct call admits the limits that the coordinator wire admits,
- * the non-negative safe integers, -0 among them, and owes that limit's page.
- * Any other limit (a fraction, a negative number, NaN, an infinity, or an
- * integer past 2^53) rejects the call with the wire's own
- * `RemoteSubsetWireValueError` before any row is returned.
+ * The limit-admission law. A request's limit, and a window's offset, are
+ * window counts, and the adapter admits them by one rule on a direct call
+ * and across the coordinator wire. Core sends a live query's limit as the
+ * integer that `normalizeWindowCount` admits, below 2^63 and often past
+ * 2^53, and adds the Collection's pending optimistic rows to it, so the sum
+ * can reach 2^63: `.limit(2 ** 63 - 1024)` with 600 pending inserts sends
+ * `limit: 2 ** 63`. Every such count is an exact double, and one past the
+ * rows is the whole read, as core's own ordered snapshot reads every row for
+ * a prefix of 2^63 or more (`readOrderedSnapshot`). A direct caller can also
+ * send `limit: 1.25`, and the adapter's two cursor paths would count it
+ * differently: `slice` keeps two whereFrom rows of `[1, 2, 3]`, and a
+ * countdown past the boundary keeps three. So a finite non-negative integer,
+ * -0 among them, owes that count's page, and any other count (a fraction, a
+ * negative number, NaN or an infinity) rejects the call with the wire's
+ * `RemoteSubsetWireValueError` at the refused field before any row is
+ * returned.
  *
- * The model is the page law above for an admitted limit, and the rejection
- * for any other. The grammar draws a request of every route, offset window,
- * cursor without a boundary, and the continuation that core sends with its
- * boundary, and a limit from fractions, negative numbers, the non-finite
- * numbers, the non-negative safe integers and two integers past 2^53; the
- * driver sends the request as a
- * direct caller does, with that limit in place of the one it was built with,
- * so a continuation's first page and core's own cursor stay as a live query
+ * The model is the page law above for an admitted count, and the rejection
+ * at `options.limit` or `options.offset` for any other. The grammar draws a
+ * request of every route, offset window, cursor without a boundary, and the
+ * continuation that core sends with its boundary, handed over directly,
+ * across the wire or validated, and a count from fractions, negative
+ * numbers, the non-finite numbers, small integers, and integers past 2^53,
+ * at 2^63 and past it, up to `Number.MAX_VALUE`. The count is the limit, or
+ * the offset of a window that crosses the wire or is validated; a direct
+ * call reads its offset unjudged. The driver puts the count in place of the
+ * one the request was built with and then hands the request over, so a
+ * continuation's first page and core's own cursor stay as a live query
  * sends them.
  */
-type LimitHistory = { history: History; sent: number }
+type LimitHistory = {
+  history: History
+  field: `limit` | `offset`
+  sent: number
+}
 const limitLaw = `limit admission`
-const admitted = (limit: number) => Number.isSafeInteger(limit) && limit >= 0
-const rejection = { rejected: `RemoteSubsetWireValueError` }
+const admitted = (count: number) => Number.isInteger(count) && count >= 0
+const refusal = (field: LimitHistory[`field`]) => ({
+  rejected: `RemoteSubsetWireValueError`,
+  path: `options.${field}`,
+})
 type LimitOwed = { loaded: unknown; continued?: unknown }
 
-function limitModel({ history, sent }: LimitHistory): LimitOwed {
-  const owed = admitted(sent) ? model({ ...history, limit: sent }) : undefined
+function limitModel({ history, field, sent }: LimitHistory): LimitOwed {
+  const owed = admitted(sent) ? model({ ...history, [field]: sent }) : undefined
   if (history.route !== `continuation`)
-    return { loaded: owed ? { keys: owed.keys } : rejection }
+    return { loaded: owed ? { keys: owed.keys } : refusal(field) }
   return {
     loaded: { keys: model(history).keys },
-    continued: owed ? { keys: owed.next } : rejection,
+    continued: owed ? { keys: owed.next } : refusal(field),
   }
 }
 
 // Every owed checkpoint must hold its owed value: the page of an admitted
-// limit, key for key, or the wire's rejection for any other.
+// count, key for key, or the wire's rejection at the refused field.
 function checkLimit(
   _history: LimitHistory,
   trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
@@ -2096,49 +2118,78 @@ const limitStates = {
   fractionalContinuation: `a fractional limit on a cursor that core sent with its boundary`,
   negative: `a negative limit`,
   nonFinite: `NaN or an infinity as the limit`,
-  pastSafe: `an integer limit past 2^53`,
+  pastSafe: `an integer limit past 2^53 and below 2^63`,
+  pastInt8: `an integer limit of 2^63 or more`,
   negativeZero: `-0 as the limit`,
+  largeOnWire: `an integer limit past 2^53 across the wire or validated`,
+  refusedOnWire: `a refused limit across the wire or validated`,
+  refusedOffset: `a refused offset`,
+  largeOffset: `an integer offset past 2^53`,
 } as const
 
-function reachedLimit({ history, sent }: LimitHistory): Array<string> {
+function reachedLimit({ history, field, sent }: LimitHistory): Array<string> {
+  const limit = field === `limit`
   const fraction = Number.isFinite(sent) && !Number.isInteger(sent) && sent > 0
+  const large = Number.isInteger(sent) && sent > Number.MAX_SAFE_INTEGER
+  const crosses = history.transport !== `direct`
   return [
-    [fraction && history.route === `window`, limitStates.fractionalWindow],
-    [fraction && history.route === `cursor`, limitStates.fractionalCursor],
     [
-      fraction && history.route === `continuation`,
+      limit && fraction && history.route === `window`,
+      limitStates.fractionalWindow,
+    ],
+    [
+      limit && fraction && history.route === `cursor`,
+      limitStates.fractionalCursor,
+    ],
+    [
+      limit && fraction && history.route === `continuation`,
       limitStates.fractionalContinuation,
     ],
-    [sent < 0, limitStates.negative],
-    [!Number.isFinite(sent), limitStates.nonFinite],
-    [
-      Number.isInteger(sent) && sent > Number.MAX_SAFE_INTEGER,
-      limitStates.pastSafe,
-    ],
-    [Object.is(sent, -0), limitStates.negativeZero],
+    [limit && sent < 0, limitStates.negative],
+    [limit && !Number.isFinite(sent), limitStates.nonFinite],
+    [limit && large && sent < 2 ** 63, limitStates.pastSafe],
+    [limit && large && sent >= 2 ** 63, limitStates.pastInt8],
+    [limit && Object.is(sent, -0), limitStates.negativeZero],
+    [limit && large && crosses, limitStates.largeOnWire],
+    [limit && !admitted(sent) && crosses, limitStates.refusedOnWire],
+    [!limit && !admitted(sent), limitStates.refusedOffset],
+    [!limit && large, limitStates.largeOffset],
   ].flatMap(([condition, state]) => (condition ? [state as string] : []))
 }
 
 const arbitraryLimit: fc.Arbitrary<LimitHistory> = fc.record({
   history: fc.oneof(arbitraryHistory, arbitraryContinuation),
+  field: fc.constantFrom(`limit` as const, `offset` as const),
   sent: fc.oneof(
     fc.constantFrom(0.5, 1.25, 2.5, -0.25, -1, -3, Number.NaN),
     fc.constantFrom(Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY),
     fc.double({ min: -9, max: 9, noNaN: true }),
     fc.integer({ min: 0, max: maxRows }),
-    fc.constantFrom(-0, Number.MAX_SAFE_INTEGER, 2 ** 53 + 2, 2 ** 60),
+    fc.constantFrom(
+      -0,
+      Number.MAX_SAFE_INTEGER,
+      2 ** 53 + 2,
+      2 ** 60,
+      2 ** 63,
+      2 ** 64,
+      Number.MAX_VALUE,
+    ),
   ),
 })
 
-// A window or cursor request of the generated rows, sent directly.
-const asRoute = (base: History, route: `window` | `cursor`): History => ({
+// A window or cursor request of the generated rows, handed over as `transport`.
+const asRoute = (
+  base: History,
+  route: `window` | `cursor`,
+  transport: History[`transport`] = `direct`,
+): History => ({
   ...base,
   route,
   offset: 0,
   first: 1,
   filtered: false,
   limit: 1,
-  transport: `direct`,
+  transport,
 })
 // Three numbers after the generated rows' first page of one: the boundary
 // path counts a fractional limit past the boundary, and `slice` cuts the
@@ -2158,9 +2209,9 @@ const throughThree = (base: History): History =>
 oracleProperty({
   id: `sqlite-persistence.limit-admission`,
   law: {
-    statement: `For every loadSubset request sent directly to the SQLite adapter (an offset window, a cursor without a boundary, or the cursor that core sends with its boundary), a limit that the coordinator wire refuses, anything but a non-negative safe integer (a fraction, a negative number, NaN, an infinity or an integer past 2^53), rejects the call with RemoteSubsetWireValueError, and no row is returned; every non-negative safe integer limit, -0 among them, returns the page that the mixed-kind order and cursor continuation laws owe for it.`,
-    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a direct adapter call rejects a non-integer limit as the remote-subset wire does, one admission rule, reusing the wire's check. The wire admits a limit only as a non-negative safe integer and otherwise throws RemoteSubsetWireValueError at options.limit (remote-subset-wire.ts, projectNumber).`,
-    limits: `Core's window counts (normalizeWindowCount) reach 2^63, and the wire and a direct call both refuse a count past 2^53; no history sends one through a live query. The wire's own refusal is the remote-subset-wire oracles'. The offset is not judged. The rejection is observed by its error name, not its message or path. The rows, keys and pages are those of the mixed-kind order and cursor continuation laws.`,
+    statement: `For every loadSubset request to the SQLite adapter (an offset window, a cursor without a boundary, or the cursor that core sends with its boundary), sent directly, across the coordinator wire or validated, a limit, and the offset of a window that crosses the wire or is validated, is admitted when it is a finite non-negative integer, -0 and integers past 2^53 and past 2^63 among them, and the call returns the page that the mixed-kind order and cursor continuation laws owe for that count; any other count (a fraction, a negative number, NaN or an infinity) rejects the call with RemoteSubsetWireValueError at options.limit or options.offset, and no row is returned.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: a direct adapter call and the remote-subset wire admit a limit or an offset by one rule, any finite non-negative integer, and a count past the rows reads every row. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a direct adapter call rejects a non-integer limit as the wire does, reusing the wire's check (remote-subset-wire.ts, projectNumber). Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-01 (packages/db/src/query/live/ARCHITECTURE.md, "Physical planning and work"): "Representable nonnegative JavaScript counts below 2 ** 63 remain valid, including counts above Number.MAX_SAFE_INTEGER"; CollectionSubscription.requestSnapshot adds the pending optimistic rows to that limit, and readOrderedSnapshot reads every row for a prefix of 2^63 or more.`,
+    limits: `A direct call's offset is not judged. The driver sends the windows and cursors that a live query builds, and core's own continuation, with the count in place; it does not run a live query. The wire's other refusals are the remote-subset-wire oracles'. The rows, keys and pages are those of the mixed-kind order and cursor continuation laws.`,
   },
   owns: [`src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`],
   histories: {
@@ -2174,6 +2225,7 @@ oracleProperty({
         enters: [limitStates.fractionalWindow],
         build: (base): LimitHistory => ({
           history: asRoute(base.history, `window`),
+          field: `limit`,
           sent: 1.25,
         }),
       },
@@ -2181,16 +2233,15 @@ oracleProperty({
         name: `a fractional limit on a cursor without a boundary`,
         enters: [limitStates.fractionalCursor],
         build: (base): LimitHistory => ({
-          history: {
-            ...asRoute(
-              withRows(base.history, [
-                { kind: `number`, at: -1, held: true },
-                { kind: `number`, at: 0 },
-                { kind: `number`, at: 1 },
-              ]),
-              `cursor`,
-            ),
-          },
+          history: asRoute(
+            withRows(base.history, [
+              { kind: `number`, at: -1, held: true },
+              { kind: `number`, at: 0 },
+              { kind: `number`, at: 1 },
+            ]),
+            `cursor`,
+          ),
+          field: `limit`,
           sent: 1.25,
         }),
       },
@@ -2199,6 +2250,7 @@ oracleProperty({
         enters: [limitStates.fractionalContinuation],
         build: (base): LimitHistory => ({
           history: throughThree(base.history),
+          field: `limit`,
           sent: 1.25,
         }),
       },
@@ -2207,6 +2259,7 @@ oracleProperty({
         enters: [limitStates.negative],
         build: (base): LimitHistory => ({
           history: asRoute(base.history, `window`),
+          field: `limit`,
           sent: -1,
         }),
       },
@@ -2215,6 +2268,7 @@ oracleProperty({
         enters: [limitStates.nonFinite],
         build: (base): LimitHistory => ({
           history: throughThree(base.history),
+          field: `limit`,
           sent: Number.NaN,
         }),
       },
@@ -2223,6 +2277,7 @@ oracleProperty({
         enters: [limitStates.nonFinite],
         build: (base): LimitHistory => ({
           history: asRoute(base.history, `window`),
+          field: `limit`,
           sent: Number.POSITIVE_INFINITY,
         }),
       },
@@ -2231,7 +2286,17 @@ oracleProperty({
         enters: [limitStates.pastSafe],
         build: (base): LimitHistory => ({
           history: throughThree(base.history),
+          field: `limit`,
           sent: 2 ** 60,
+        }),
+      },
+      {
+        name: `a limit of 2^63 on core's cursor`,
+        enters: [limitStates.pastInt8],
+        build: (base): LimitHistory => ({
+          history: throughThree(base.history),
+          field: `limit`,
+          sent: 2 ** 63,
         }),
       },
       {
@@ -2242,18 +2307,61 @@ oracleProperty({
             withRows(base.history, [{ kind: `number`, at: 0, held: true }]),
             `cursor`,
           ),
+          field: `limit`,
           sent: -0,
+        }),
+      },
+      {
+        name: `a limit past 2^53 on a window across the wire`,
+        enters: [limitStates.pastSafe, limitStates.largeOnWire],
+        build: (base): LimitHistory => ({
+          history: asRoute(base.history, `window`, `wire`),
+          field: `limit`,
+          sent: 2 ** 53 + 2,
+        }),
+      },
+      {
+        name: `a negative limit on a validated cursor`,
+        enters: [limitStates.negative, limitStates.refusedOnWire],
+        build: (base): LimitHistory => ({
+          history: asRoute(base.history, `cursor`, `validated`),
+          field: `limit`,
+          sent: -1,
+        }),
+      },
+      {
+        name: `a fractional offset across the wire`,
+        enters: [limitStates.refusedOffset],
+        build: (base): LimitHistory => ({
+          history: asRoute(base.history, `window`, `wire`),
+          field: `offset`,
+          sent: 0.5,
+        }),
+      },
+      {
+        name: `an offset of 2^60, validated`,
+        enters: [limitStates.largeOffset],
+        build: (base): LimitHistory => ({
+          history: asRoute(base.history, `window`, `validated`),
+          field: `offset`,
+          sent: 2 ** 60,
         }),
       },
     ],
   },
-  // A direct call, so the request crosses no wire; a WHERE that keeps no row
+  // A window's offset is judged only when the request crosses the wire or is
+  // validated; any other count is the limit. A WHERE that keeps no row
   // leaves a continuation nothing to continue from, as above.
-  resolve: ({ history, sent }): LimitHistory => ({
+  resolve: ({ history, field, sent }): LimitHistory => ({
     sent,
+    field:
+      field === `offset` &&
+      history.route === `window` &&
+      history.transport !== `direct`
+        ? `offset`
+        : `limit`,
     history: {
       ...history,
-      transport: `direct`,
       filtered:
         history.filtered &&
         history.rows.some((row) => whereKeeps(history, row)),
@@ -2261,11 +2369,15 @@ oracleProperty({
   }),
   model: limitModel,
   reached: reachedLimit,
-  driver: ({ history, sent }, observe) =>
-    driver(history, observe, history.mode, (request) => ({
-      ...request,
-      limit: sent,
-    })),
+  // The driver reads the request as built; the count goes in place, and the
+  // request is then handed over by the history's transport.
+  driver: ({ history, field, sent }, observe) =>
+    driver(
+      { ...history, transport: `direct` },
+      observe,
+      history.mode,
+      (built) => handOver(history, { ...built, [field]: sent }),
+    ),
   check: checkLimit,
   calibrations: [
     {
@@ -2287,17 +2399,27 @@ oracleProperty({
         ),
     },
     {
-      // Every integer limit, as core's window counts are, past 2^53 too.
-      name: `admits a limit past 2^53`,
+      // The wire's former rule, the non-negative safe integers.
+      name: `refuses a limit past 2^53`,
       law: limitLaw,
       history: { constructed: `a limit of 2^60 on core's cursor` },
-      corrupt: (trace, { history }) =>
+      corrupt: (trace) =>
         trace.map((entry) =>
           entry.checkpoint === `continued`
-            ? {
-                ...entry,
-                value: { keys: model({ ...history, limit: 2 ** 60 }).next },
-              }
+            ? { ...entry, value: refusal(`limit`) }
+            : entry,
+        ),
+    },
+    {
+      // Core's authored rule, counts below 2^63, which refuses the sum of a
+      // valid limit and the pending optimistic rows.
+      name: `refuses a limit of 2^63`,
+      law: limitLaw,
+      history: { constructed: `a limit of 2^63 on core's cursor` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `continued`
+            ? { ...entry, value: refusal(`limit`) }
             : entry,
         ),
     },
@@ -2309,6 +2431,17 @@ oracleProperty({
         trace.map((entry) =>
           entry.checkpoint === `loaded`
             ? { ...entry, value: { rejected: `RangeError` } }
+            : entry,
+        ),
+    },
+    {
+      name: `names the limit for a refused offset`,
+      law: limitLaw,
+      history: { constructed: `a fractional offset across the wire` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `loaded`
+            ? { ...entry, value: refusal(`limit`) }
             : entry,
         ),
     },

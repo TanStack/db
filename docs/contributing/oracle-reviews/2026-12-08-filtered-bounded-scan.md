@@ -1772,3 +1772,34 @@ widened SQLite request domains stand as written.
   literal sits (authority: the #1997 commit "validate SQLite predicate
   bindings before fallback"). Gap run `68f6d0b0cded` killed 65 of 65
   mutants on the branch's changed lines.
+
+## Fifth review fixes (2026-12-17)
+
+Maintainer decisions, 2026-12-17, after a search for prior decisions on the
+three open questions of the fourth round.
+
+- **Limit admission.** The 2026-12-01 window-count decision
+  (`packages/db/src/query/live/ARCHITECTURE.md`, "Physical planning and
+  work") keeps counts above `Number.MAX_SAFE_INTEGER` valid, and the D5 fix
+  broke it. A SQLite-persisted live query with `.orderBy(...).limit(2 ** 53 + 2)`
+  or `.limit(2 ** 60)` failed its first load with
+  `RemoteSubsetWireValueError` at `818f0f70d`, and read its rows on `main`
+  (`3d1dc8f19`). Core also adds the pending optimistic rows to the limit, so
+  `.limit(2 ** 63 - 1024)` with 600 pending inserts sends `limit: 2 ** 63`.
+  Decision: one rule for a direct call and the wire, for a limit and an
+  offset, any finite non-negative integer; a count past the rows reads every
+  row. `sqlite-persistence.limit-admission` now draws counts at and past
+  2^63, up to `Number.MAX_VALUE`, sends them directly, across the wire and
+  validated, judges a window's offset across the wire, and records the
+  refused field. On the unchanged code 12 of 197 units of the file failed,
+  all in this property (gap run stopped after its baseline). After the
+  change, gap run `9e0f3592f18b` killed 80 of 80 mutants on the branch's
+  changed lines, 7 of them in `projectNumber`. The unit test that pinned the
+  safe-integer cap on the wire (`persisted-subset.test.ts`, "rejects an
+  invalid transported subset") is removed; the property judges each of its
+  ten cases.
+- **`sqlite-persistence.unbindable-literal`:** confirmed as the rule, with
+  the fail-fast rule of AGENTS.md as its authority.
+- **M26:** an allowance. No law makes a demand key's text stable across
+  releases; a changed key misses its persisted coverage and reads from the
+  network.
