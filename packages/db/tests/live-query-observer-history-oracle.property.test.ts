@@ -1400,8 +1400,7 @@ async function runHistory(
       if (reaction.fired.has(reaction.reactor) && throwersDone)
         armed = undefined
       if (!reaction.failures.has(id)) return
-      if (!isReactor && reaction.seedThrow !== id)
-        reach.reactions.secondThrow++
+      if (!isReactor && reaction.seedThrow !== id) reach.reactions.secondThrow++
       if (reaction.seedThrow === id) reach.reactions.seedThrow++
       if (reaction.failures.get(id) === undefined)
         reach.reactions.throwUndefined++
@@ -1552,7 +1551,8 @@ function reactionHistory(reaction: Reaction): Array<Command> {
       reaction,
       secondThrower: false,
       throwUndefined: false,
-        throwingSeed: false,    },
+      throwingSeed: false,
+    },
   ]
 }
 
@@ -1560,43 +1560,40 @@ function reactionHistory(reaction: Reaction): Array<Command> {
 // model and comparisons. The adapter preserves its assertion object and never
 // converts setup, production, or cleanup failures into comparison verdicts.
 const throwingSeedRetiresHistory = {
-          // The peer an addPeer reaction subscribes throws on its deferred
-          // seed: the throw reports uncaught and the record retires, so a
-          // later publication reaches every surviving listener but not it
-          // (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-17,
-          // #2607).
-          name: `a throwing deferred seed retires its record`,
-          enters: [
-            `command:publish`,
-            `reaction:addPeer`,
-            `reaction:seedThrow`,
-          ],
-          build: (generated: Array<Command>) => [
-            { type: `subscribe`, listener: 0 },
-            {
-              type: `publish`,
-              version: 1,
-              nestedVersion: 2,
-              reactor: 0,
-              peer: 1,
-              reaction: `addPeer`,
-              secondThrower: false,
-              throwUndefined: false,
-                throwingSeed: true,
-            },
-            {
-              type: `publish`,
-              version: 3,
-              nestedVersion: 3,
-              reactor: 0,
-              peer: 1,
-              reaction: `none`,
-              secondThrower: false,
-              throwUndefined: false,
-                throwingSeed: false,            },
-            ...generated.slice(0, 25),
-          ],
-        }
+  // The peer an addPeer reaction subscribes throws on its deferred
+  // seed: the throw reports uncaught and the record retires, so a
+  // later publication reaches every surviving listener but not it
+  // (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-17,
+  // #2607).
+  name: `a throwing deferred seed retires its record`,
+  enters: [`command:publish`, `reaction:addPeer`, `reaction:seedThrow`],
+  build: (generated: Array<Command>) => [
+    { type: `subscribe`, listener: 0 },
+    {
+      type: `publish`,
+      version: 1,
+      nestedVersion: 2,
+      reactor: 0,
+      peer: 1,
+      reaction: `addPeer`,
+      secondThrower: false,
+      throwUndefined: false,
+      throwingSeed: true,
+    },
+    {
+      type: `publish`,
+      version: 3,
+      nestedVersion: 3,
+      reactor: 0,
+      peer: 1,
+      reaction: `none`,
+      secondThrower: false,
+      throwUndefined: false,
+      throwingSeed: false,
+    },
+    ...generated.slice(0, 25),
+  ],
+}
 
 const listenerReachStates = [
   `command:subscribe`,
@@ -1637,7 +1634,8 @@ const joiningHistory: Array<Command> = [
     reaction: `addPeer`,
     secondThrower: false,
     throwUndefined: false,
-      throwingSeed: false,  },
+    throwingSeed: false,
+  },
   {
     type: `publish`,
     version: 2,
@@ -1647,7 +1645,8 @@ const joiningHistory: Array<Command> = [
     reaction: `none`,
     secondThrower: false,
     throwUndefined: false,
-      throwingSeed: false,  },
+    throwingSeed: false,
+  },
 ]
 
 const duplicateBootstrapHistory: Array<Command> = [
@@ -1660,7 +1659,8 @@ const duplicateBootstrapHistory: Array<Command> = [
     reaction: `none`,
     secondThrower: false,
     throwUndefined: false,
-      throwingSeed: false,  },
+    throwingSeed: false,
+  },
   { type: `subscribe`, listener: 0 },
 ]
 
@@ -1674,7 +1674,8 @@ const versionMarginHistory: Array<Command> = [
     reaction: `none`,
     secondThrower: false,
     throwUndefined: false,
-      throwingSeed: false,  },
+    throwingSeed: false,
+  },
   { type: `subscribe`, listener: 0 },
   {
     type: `publish`,
@@ -1685,7 +1686,8 @@ const versionMarginHistory: Array<Command> = [
     reaction: `nested`,
     secondThrower: false,
     throwUndefined: false,
-      throwingSeed: false,  },
+    throwingSeed: false,
+  },
   {
     type: `publish`,
     version: 20,
@@ -1695,7 +1697,8 @@ const versionMarginHistory: Array<Command> = [
     reaction: `none`,
     secondThrower: false,
     throwUndefined: false,
-      throwingSeed: false,  },
+    throwingSeed: false,
+  },
 ]
 
 type CalibrationPlan = Array<Command>
@@ -1863,11 +1866,12 @@ for (const [mode, id] of [
               reaction: `throw`,
               secondThrower: true,
               throwUndefined: false,
-                throwingSeed: false,            },
+              throwingSeed: false,
+            },
             ...generated.slice(0, 26),
           ],
         },
-        
+
         ...(mode === `granular` ? [throwingSeedRetiresHistory] : []),
         {
           // A throwing listener throws undefined; the uncaught report is the
@@ -1889,7 +1893,8 @@ for (const [mode, id] of [
               reaction: `throw`,
               secondThrower: false,
               throwUndefined: true,
-                throwingSeed: false,            },
+              throwingSeed: false,
+            },
             ...generated.slice(0, 26),
           ],
         },
@@ -1945,7 +1950,8 @@ async function executeEveryKind() {
           reaction: `throw`,
           secondThrower: true,
           throwUndefined: false,
-            throwingSeed: false,        },
+          throwingSeed: false,
+        },
       ],
       { reach },
     )
@@ -1962,7 +1968,8 @@ async function executeEveryKind() {
           reaction: `throw`,
           secondThrower: false,
           throwUndefined: true,
-            throwingSeed: false,        },
+          throwingSeed: false,
+        },
       ],
       { reach },
     )
@@ -1979,7 +1986,7 @@ async function executeEveryKind() {
           reaction: `addPeer`,
           secondThrower: false,
           throwUndefined: false,
-            throwingSeed: true,
+          throwingSeed: true,
         },
         {
           type: `publish`,
@@ -1990,7 +1997,8 @@ async function executeEveryKind() {
           reaction: `none`,
           secondThrower: false,
           throwUndefined: false,
-            throwingSeed: false,        },
+          throwingSeed: false,
+        },
       ],
       { reach },
     )
