@@ -478,12 +478,18 @@ type ReplayRetentionTrace = {
   retiredReplayLoadAbortedAtContraction: boolean
   // The superseded segment's replay acquisition at each later cut. The churn
   // law holds it until the retried union applies, wherever the replay's
-  // verdict lands between those cuts.
+  // verdict lands between those cuts. The retry's own start is a cut too:
+  // a replacement retires the superseded coverage only at its applied
+  // settlement, never when the retry is issued.
   supersededReplayLoadAborted: {
     afterRejection: boolean
     afterVerdict: boolean
+    atRetryStart: boolean
     afterRetryApplies: boolean
   }
+  // Every unload through the retry's start: the failed replacement's own
+  // dead lease leaves with the demand change; the superseded lease stays.
+  unloadsAtRetryStart: Array<Array<number>>
 }
 
 // Drives the demand controller against a real subscription's public truncate
@@ -605,8 +611,11 @@ async function driveReplayReplacementRetention(churn: {
     const afterVerdict = replayedSuperseded.signal?.aborted === true
 
     // A later demand retries the same union; the retried union's applied
-    // settlement retires the superseded coverage.
+    // settlement retires the superseded coverage. At the retry's start the
+    // superseded lease must still be live and installed.
     const retry = controller.setDemand(subscription, plan, new Set(union))
+    const atRetryStart = replayedSuperseded.signal?.aborted === true
+    const unloadsAtRetryStart = [...unloads]
     await settle(requests.length - 1, retry.ready)
     const afterRetryApplies = replayedSuperseded.signal?.aborted === true
 
@@ -617,8 +626,10 @@ async function driveReplayReplacementRetention(churn: {
       supersededReplayLoadAborted: {
         afterRejection,
         afterVerdict,
+        atRetryStart,
         afterRetryApplies,
       },
+      unloadsAtRetryStart,
     }
   }, [
     () => {
@@ -2546,8 +2557,14 @@ describe(`includes temporal oracle`, () => {
         supersededReplayLoadAborted: {
           afterRejection: false,
           afterVerdict: false,
+          atRetryStart: false,
           afterRetryApplies: true,
         },
+        unloadsAtRetryStart: [
+          ...established.map((key) => [key]),
+          [retire],
+          union,
+        ],
       }
     },
     driver: async (plan, observe) => {
@@ -2580,6 +2597,7 @@ describe(`includes temporal oracle`, () => {
                     supersededReplayLoadAborted: {
                       afterRejection: true,
                       afterVerdict: true,
+                      atRetryStart: true,
                       afterRetryApplies: true,
                     },
                   },
@@ -2620,6 +2638,49 @@ describe(`includes temporal oracle`, () => {
                   value: {
                     ...(entry.value as ReplayRetentionTrace),
                     requests: [[1], [2], [1], [2], [2, 3], [3]],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `a retry retires the superseded acquisition at its start`,
+        history: {
+          enumerated: `rejected union during an open truncate replay retains coverage`,
+        },
+        law: `replay replacement retention`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retention trace`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReplayRetentionTrace),
+                    supersededReplayLoadAborted: {
+                      afterRejection: false,
+                      afterVerdict: false,
+                      atRetryStart: true,
+                      afterRetryApplies: true,
+                    },
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `a retry unloads the superseded lease at its start`,
+        history: {
+          enumerated: `rejected union during an open truncate replay retains coverage`,
+        },
+        law: `replay replacement retention`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retention trace`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReplayRetentionTrace),
+                    unloadsAtRetryStart: [[1], [2], [1], [2], [2, 3]],
                   },
                 }
               : entry,
