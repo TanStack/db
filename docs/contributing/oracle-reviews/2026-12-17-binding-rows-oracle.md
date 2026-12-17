@@ -40,8 +40,14 @@ missing group that gets coalesce's default, and a dropped unmatched row.
 
 ## Gap reports
 
-Pending. Before is #2611's head; after is this branch, for each hook and for
-core's `processJoins` and `processGroupBy`.
+Not run, by decision of Kyle Mathews (GitHub KyleAMathews), 2026-12-17. The
+argument stands in their place: this branch changes no production code and
+no existing oracle owner. It adds two owners (`framework.<driver>.binding-rows`
+and `join-result-key.grouped-subquery`) and removes twelve ordinary suite
+scenarios, which the gap runner never credited as owners. With the same seed,
+every mutant an existing owner killed on `main` is still killed, so no kill
+can be lost; only the new owners can add kills. Which kills they add is not
+measured.
 
 ## Review round 1 (2026-12-17)
 
