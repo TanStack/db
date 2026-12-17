@@ -204,6 +204,29 @@ Open question for the maintainer: no oracle judges what a synchronous Vue
 watcher reads during a recompile. The Vue publication oracle owns that cut
 for source changes and lists query recompilation as not covered.
 
+## Review round 3 (2026-12-17)
+
+CodeRabbit reviewed `a904536bc`: one architecture finding and four inline
+comments, all fixed:
+
+- The Vue guide says each dependency entry must itself be reactive; a getter
+  that reads only a plain variable never signals a change.
+- The coverage map names Svelte over a `DbClient` among the comparing
+  bindings.
+- Swap publications compare rows in a canonical form that keeps own
+  undefined fields, and a single-source state publication as key-row pairs.
+- The dependency law counts query callback runs: a step that passes another
+  object must run the callback again, even when its content equals the last
+  input's. The same object again is no change; the claim grammar's repeated
+  disabled step is one.
+- A reactive-only state and a constructed history change an unhashable
+  filter's threshold (26 to 32), as the removed `unhashable-recompile`
+  scenario did.
+
+These changes only add checks and histories, so a gap report on
+`a904536bc` gives a lower bound for the final head: every mutant it shows
+killed stays killed.
+
 ## Limits
 
 - One binding per history, over three source objects with fixed rows, and
