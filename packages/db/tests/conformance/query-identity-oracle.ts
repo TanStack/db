@@ -381,6 +381,7 @@ const STATES = {
   swappedRows: `swapped data rows`,
   unhashableAtMount: `unhashable input at mount`,
   unhashableCallback: `unhashable callback input`,
+  functionalThreshold: `unhashable filter changes its threshold`,
   unhashableAtRecompile: `unhashable input at recompile`,
   unhashableOwnKey: `unhashable input with its own key`,
   emptyKey: `unhashable input with an empty key`,
@@ -405,6 +406,7 @@ const COMPARING_ONLY: ReadonlyArray<IdentityState> = [
   STATES.unhashableOwnKey,
 ]
 const REACTIVE_ONLY: ReadonlyArray<IdentityState> = [
+  STATES.functionalThreshold,
   STATES.freshRead,
   STATES.initialRows,
   STATES.swappedRows,
@@ -482,6 +484,14 @@ function identityModel(comparing: boolean) {
           index === 0 ? STATES.unhashableAtMount : STATES.unhashableAtRecompile,
         )
         if (history.mount === `callback`) reached.add(STATES.unhashableCallback)
+        if (
+          previous?.kind === `rows` &&
+          previous.filter === `functional` &&
+          previous.source === step.source &&
+          previous.minAge !== step.minAge &&
+          expectation.owed.kind === `rows`
+        )
+          reached.add(STATES.functionalThreshold)
         if (step.key === `own`) reached.add(STATES.unhashableOwnKey)
         if (step.key === `empty`) reached.add(STATES.emptyKey)
       }
@@ -588,6 +598,8 @@ type Seen =
       outcome: `result`
       /** The input the query callback last built, as JSON. */
       built: string | null
+      /** How many times the query callback has run, across the history. */
+      builds: number
       status: unknown
       isEnabled: unknown
       isReady: unknown
@@ -616,12 +628,14 @@ const plainRow = (row: unknown): SelectedRow =>
         ]),
       )
     : { value: row }
+// A canonical text for a row that keeps own undefined fields, which plain
+// JSON drops, so an extra field whose value is undefined still differs.
+const canon = (value: unknown) =>
+  JSON.stringify(value, (_key, field: unknown) =>
+    field === undefined ? `\u0000undefined` : field,
+  )
 const byContent = (a: unknown, b: unknown) =>
-  JSON.stringify(a) < JSON.stringify(b)
-    ? -1
-    : JSON.stringify(a) > JSON.stringify(b)
-      ? 1
-      : 0
+  canon(a) < canon(b) ? -1 : canon(a) > canon(b) ? 1 : 0
 const rowsSeen = (data: unknown): Rows =>
   data === undefined
     ? `absent`
@@ -633,12 +647,17 @@ const errorOf = (error: unknown) => ({
   message: error instanceof Error ? error.message : String(error),
 })
 
-function readResult(handle: LiveQueryHandle, built: string | null): Seen {
+function readResult(
+  handle: LiveQueryHandle,
+  built: string | null,
+  builds: number,
+): Seen {
   const result = handle.current()
   const state = result.state as unknown
   return {
     outcome: `result`,
     built,
+    builds,
     status: result.status,
     isEnabled: result.isEnabled,
     isReady: result.isReady,
@@ -687,10 +706,13 @@ type Sources = Record<Pick, { collection: any }>
 
 /**
  * What a reactive binding published since a change: each turn's data value,
- * and each turn's keyed-state rows (`null` for a turn with no map). A map
+ * and each turn's keyed-state entries (`null` for a turn with no map). A map
  * can show rows that `data` never holds, so both are recorded.
  */
-type Published = { data: Array<Rows>; state: Array<Array<SelectedRow> | null> }
+type Published = {
+  data: Array<Rows>
+  state: Array<Array<{ key: unknown; value: SelectedRow }> | null>
+}
 const publishedSince = (
   handle: ControllableHandle<Step>,
   data: number,
@@ -703,7 +725,7 @@ const publishedSince = (
     .map((entries) =>
       Array.isArray(entries)
         ? (entries as Array<[unknown, unknown]>)
-            .map(([, row]) => plainRow(row))
+            .map(([key, row]) => ({ key, value: plainRow(row) }))
             .sort(byContent)
         : null,
     ),
@@ -782,8 +804,10 @@ function identityDriver(driver: LiveQueryDriver) {
         // recompiled input from rows that happen to stay the same.
         const buildQuery = buildStep(driver, sources)
         let built: string | null = null
+        let builds = 0
         const build = (q: any, step: Step): any => {
           built = JSON.stringify(step)
+          builds++
           return buildQuery(q, step)
         }
         // A message names a Collection ID, which each run generates anew, so
@@ -813,7 +837,7 @@ function identityDriver(driver: LiveQueryDriver) {
             handle = mount()
             unmount = lifetime.defer(handle.unmount.bind(handle))
             await handle.flush()
-            observe(checkpoint, readResult(handle, built))
+            observe(checkpoint, readResult(handle, built, builds))
             return { handle, unmount }
           } catch (error) {
             observe(checkpoint, {
@@ -855,7 +879,7 @@ function identityDriver(driver: LiveQueryDriver) {
             const publishedStates = controllable.statePublications().length
             try {
               await controllable.setParam(step)
-              observe(checkpoint, readResult(controllable, built))
+              observe(checkpoint, readResult(controllable, built, builds))
             } catch (error) {
               observe(checkpoint, {
                 outcome: `rejected`,
@@ -1186,14 +1210,25 @@ const checks: Record<
         checkpoint,
       ) as Published
       const rows = sorted(expectation.owed.rows)
-      const allowed = new Set(rows.map((row) => JSON.stringify(row)))
+      const allowed = new Set(rows.map(canon))
+      // A single-source map keys each row by its source id, so its entries
+      // compare as key-row pairs; synthetic keys compare by row only.
+      const { keyedById } = expectation.owed
+      const entries = rows
+        .map((row) => ({ key: row.id, value: row }))
+        .sort(byContent)
+      const allowedEntries = new Set(entries.map(canon))
+      const admits = (entry: { key: unknown; value: SelectedRow }) =>
+        keyedById
+          ? allowedEntries.has(canon(entry))
+          : allowed.has(canon(entry.value))
       if (values.length === 0)
         return violation(checkpoint, `the binding published nothing`, law)
       for (const value of values) {
         if (value === `absent`) continue
         if (value === `other`)
           return violation(checkpoint, `a published value is not a list`, law)
-        const foreign = value.filter((row) => !allowed.has(JSON.stringify(row)))
+        const foreign = value.filter((row) => !allowed.has(canon(row)))
         if (foreign.length > 0)
           return violation(
             checkpoint,
@@ -1203,9 +1238,7 @@ const checks: Record<
           )
       }
       const staleState = states.find(
-        (state) =>
-          state !== null &&
-          state.some((row) => !allowed.has(JSON.stringify(row))),
+        (state) => state !== null && !state.every(admits),
       )
       if (staleState)
         return violation(
@@ -1225,8 +1258,13 @@ const checks: Record<
         differs(
           checkpoint,
           law,
-          states.at(-1),
-          rows,
+          keyedById
+            ? states.at(-1)
+            : states
+                .at(-1)
+                ?.map(({ value }) => value)
+                .sort(byContent),
+          keyedById ? entries : rows,
           `the last published keyed state does not hold the current rows`,
         )
       if (wrong) return wrong
@@ -1329,6 +1367,20 @@ const CONSTRUCTED: ReadonlyArray<Constructed> = [
       rowsStep(`A`, 10),
       rowsStep(`A`, 32),
       rowsStep(`A`, 26, `none`, `functional`),
+    ),
+  },
+  {
+    name: `an unhashable filter changes its threshold`,
+    enters: {
+      reactive: [
+        STATES.unhashableAtMount,
+        STATES.unhashableAtRecompile,
+        STATES.functionalThreshold,
+      ],
+    },
+    build: controllable(
+      rowsStep(`A`, 26, `none`, `functional`),
+      rowsStep(`A`, 32, `none`, `functional`),
     ),
   },
   {
@@ -1528,6 +1580,7 @@ type IdentityCalibration = {
 const accepted = (rows: Array<SelectedRow>): Seen => ({
   outcome: `result`,
   built: null,
+  builds: 0,
   status: `ready`,
   isEnabled: true,
   isReady: true,
@@ -1626,7 +1679,12 @@ function calibrationsFor(law: IdentityLaw, comparing: boolean) {
           history: { constructed: `a swap after an intervening query` },
           corrupt: at(`step 2 publications`, (seen: Published) => ({
             ...seen,
-            state: [[STALE_ROW, ...rowsOf(rowsStep(`B`))], ...seen.state],
+            state: [
+              [STALE_ROW, ...rowsOf(rowsStep(`B`))]
+                .map((row) => ({ key: row.id, value: row }))
+                .sort(byContent),
+              ...seen.state,
+            ],
           })),
         },
       ]
@@ -1693,6 +1751,22 @@ function dependencyRecompile(driver: LiveQueryDriver) {
           `current input rows`,
           { actual: seen.built, expected: wanted },
         )
+      // A step that passes another object changes the list, so the callback
+      // must run again, even when the new input's content equals the old.
+      // The same object again is no change.
+      const before =
+        index > 0 &&
+        checkpoint !== `fresh` &&
+        history.steps[index] !== history.steps[index - 1]
+          ? (seenAt.get(checkpoints[index - 1]!) as Seen | undefined)
+          : undefined
+      if (before?.outcome === `result` && seen.builds <= before.builds)
+        return violation(
+          checkpoint,
+          `the query callback did not run after the dependency changed`,
+          `current input rows`,
+          { actual: seen.builds, expected: `more than ${before.builds}` },
+        )
     }
     return pass
   }
@@ -1708,6 +1782,19 @@ const dependencyCalibrations = [
         ? { ...seen, built: JSON.stringify(rowsStep(`A`, 10)) }
         : seen,
     ),
+  },
+  {
+    name: `a dependency change does not run the callback again`,
+    law: `current input rows`,
+    history: { constructed: `a narrower recompile, then an unhashable one` },
+    corrupt: (trace: ReadonlyArray<Observation>) => {
+      const first = trace.find((entry) => entry.checkpoint === `step 0`)
+      return at(`step 1`, (seen: Seen) =>
+        seen.outcome === `result` && first
+          ? { ...seen, builds: (first.value as { builds: number }).builds }
+          : seen,
+      )(trace)
+    },
   },
 ]
 

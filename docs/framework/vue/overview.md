@@ -116,10 +116,13 @@ const { data } = useLiveQuery((q) =>
 </template>
 ```
 
-The optional dependency array, the last parameter, is for a value that Vue
-cannot track, such as a plain variable or a value outside Vue's reactivity.
-A change to any listed dependency compiles the query again, whether or not the
-query function reads it. Pass refs directly, or getters for other values:
+The optional dependency array, the last parameter, is for a query function
+that reads a value Vue cannot track, such as a plain variable. A change to any
+listed dependency compiles the query again, whether or not the query function
+reads it. Each entry must itself be reactive: a ref, or a getter that reads a
+ref, a prop, or reactive state. A getter that reads only a plain variable
+never signals a change. So pair the plain value with a ref that changes with
+it:
 
 ```vue
 <script setup lang="ts">
