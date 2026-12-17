@@ -370,6 +370,7 @@ const STATES = {
   initialRows: `initial data rows`,
   swappedRows: `swapped data rows`,
   unhashableAtMount: `unhashable input at mount`,
+  unhashableCallback: `unhashable callback input`,
   unhashableAtRecompile: `unhashable input at recompile`,
   unhashableOwnKey: `unhashable input with its own key`,
   emptyKey: `unhashable input with an empty key`,
@@ -460,6 +461,7 @@ function identityModel(comparing: boolean) {
         reached.add(
           index === 0 ? STATES.unhashableAtMount : STATES.unhashableAtRecompile,
         )
+        if (history.mount === `callback`) reached.add(STATES.unhashableCallback)
         if (step.key === `own`) reached.add(STATES.unhashableOwnKey)
         if (step.key === `empty`) reached.add(STATES.emptyKey)
       }
@@ -638,6 +640,30 @@ function laterReads(handle: LiveQueryHandle | undefined) {
 
 type Sources = Record<Pick, { collection: any }>
 
+/**
+ * What a reactive binding published since a change: each turn's data value,
+ * and each turn's keyed-state rows (`null` for a turn with no map). A map
+ * can show rows that `data` never holds, so both are recorded.
+ */
+type Published = { data: Array<Rows>; state: Array<Array<SelectedRow> | null> }
+const publishedSince = (
+  handle: ControllableHandle<Step>,
+  data: number,
+  state = data,
+): Published => ({
+  data: handle.publications().slice(data).map(rowsSeen),
+  state: handle
+    .statePublications()
+    .slice(state)
+    .map((entries) =>
+      Array.isArray(entries)
+        ? (entries as Array<[unknown, unknown]>)
+            .map(([, row]) => plainRow(row))
+            .sort(byContent)
+        : null,
+    ),
+})
+
 function buildStep(driver: LiveQueryDriver, sources: Sources) {
   const { ops } = driver
   return (q: any, step: Step): any => {
@@ -770,13 +796,11 @@ function identityDriver(driver: LiveQueryDriver) {
         })
         if (mounted && controllable) {
           if (reactiveControllable)
-            observe(
-              `step 0 publications`,
-              controllable.publications().map(rowsSeen),
-            )
+            observe(`step 0 publications`, publishedSince(controllable, 0))
           for (const [offset, step] of rest.entries()) {
             const checkpoint = `step ${offset + 1}`
             const published = controllable.publications().length
+            const publishedStates = controllable.statePublications().length
             try {
               await controllable.setParam(step)
               observe(checkpoint, readResult(controllable))
@@ -791,7 +815,7 @@ function identityDriver(driver: LiveQueryDriver) {
             if (reactiveControllable)
               observe(
                 `${checkpoint} publications`,
-                controllable.publications().slice(published).map(rowsSeen),
+                publishedSince(controllable, published, publishedStates),
               )
           }
         }
@@ -848,6 +872,7 @@ function owedCheckpoints(
 const sorted = (rows: ReadonlyArray<SelectedRow>) => [...rows].sort(byContent)
 
 function traceVerdict(
+  law: string,
   history: IdentityHistory,
   trace: ReadonlyArray<Observation>,
   expected: IdentityExpected,
@@ -859,14 +884,14 @@ function traceVerdict(
       return violation(
         checkpoint,
         `the driver recorded a checkpoint the model does not owe`,
-        `trace`,
+        law,
       )
   for (const checkpoint of owed.keys())
     if (!trace.some((entry) => entry.checkpoint === checkpoint))
       return violation(
         checkpoint,
         `the driver recorded no "${checkpoint}"`,
-        `trace`,
+        law,
       )
   return undefined
 }
@@ -928,6 +953,7 @@ const checks: Record<
   'current input rows': (driver) => (history, trace, expected) => {
     const law = `current input rows`
     const wrongTrace = traceVerdict(
+      law,
       history,
       trace,
       expected,
@@ -1006,6 +1032,7 @@ const checks: Record<
   'identity rejection': (driver) => (history, trace, expected) => {
     const law = `identity rejection`
     const wrongTrace = traceVerdict(
+      law,
       history,
       trace,
       expected,
@@ -1038,6 +1065,7 @@ const checks: Record<
   'compile rejection': (driver) => (history, trace, expected) => {
     const law = `compile rejection`
     const wrongTrace = traceVerdict(
+      law,
       history,
       trace,
       expected,
@@ -1060,6 +1088,7 @@ const checks: Record<
   'no rows after rejection': (driver) => (history, trace, expected) => {
     const law = `no rows after rejection`
     const wrongTrace = traceVerdict(
+      law,
       history,
       trace,
       expected,
@@ -1085,6 +1114,7 @@ const checks: Record<
   'swap publications': (driver) => (history, trace, expected) => {
     const law = `swap publications`
     const wrongTrace = traceVerdict(
+      law,
       history,
       trace,
       expected,
@@ -1098,7 +1128,9 @@ const checks: Record<
       if (!expectation.publications || expectation.owed.kind !== `rows`)
         continue
       const checkpoint = `step ${index} publications`
-      const values = seenAt.get(checkpoint) as Array<Rows>
+      const { data: values, state: states } = seenAt.get(
+        checkpoint,
+      ) as Published
       const rows = sorted(expectation.owed.rows)
       const allowed = new Set(rows.map((row) => JSON.stringify(row)))
       if (values.length === 0)
@@ -1116,6 +1148,18 @@ const checks: Record<
             { actual: value, expected: rows },
           )
       }
+      const staleState = states.find(
+        (state) =>
+          state !== null &&
+          state.some((row) => !allowed.has(JSON.stringify(row))),
+      )
+      if (staleState)
+        return violation(
+          checkpoint,
+          `a published keyed state holds rows the current input does not`,
+          law,
+          { actual: staleState, expected: rows },
+        )
       const wrong = differs(
         checkpoint,
         law,
@@ -1225,6 +1269,22 @@ const CONSTRUCTED: ReadonlyArray<Constructed> = [
       reactive: [STATES.config, STATES.unhashableAtMount],
     },
     build: single(`config`, rowsStep(`A`, 26, `none`, `functional`)),
+  },
+  {
+    name: `an unhashable callback`,
+    enters: {
+      comparing: [
+        STATES.callback,
+        STATES.unhashableAtMount,
+        STATES.unhashableCallback,
+      ],
+      reactive: [
+        STATES.callback,
+        STATES.unhashableAtMount,
+        STATES.unhashableCallback,
+      ],
+    },
+    build: single(`callback`, rowsStep(`A`, 26, `none`, `functional`)),
   },
   {
     name: `an unhashable config with an empty key`,
@@ -1359,7 +1419,7 @@ const LAWS: Record<IdentityLaw, string> = {
   'swap publications': `After a reactive binding mounts an input, or reads a new object under a Collection ID it already read, every value it publishes holds only the current input's rows or none, and the last holds them.`,
 }
 const AUTHORITY = `packages/db/tests/conformance/contract.ts: the query-identity law (1.0, maintainer decisions 2026-10-22 and 2026-10-23) and its rejection paragraph`
-const LIMITS = `One binding per history over three source objects with fixed rows and no source writes; a rejected binding takes no further input. Window moves, retention of an unchanged explicit key, Suspense and DbClient preloads stay with other owners.`
+const LIMITS = `One binding per history over three source objects with fixed rows and no source writes; a rejected binding takes no further input. A step that breaks two rejection rules at once may reject with either error, since the contract does not order the checks. Window moves, retention of an unchanged explicit key, Suspense and DbClient preloads stay with other owners.`
 
 // Wrong answers each law must reject, each bound to the constructed history
 // whose checkpoint it corrupts.
@@ -1463,10 +1523,19 @@ function calibrationsFor(law: IdentityLaw, comparing: boolean) {
           name: `a swap publishes the old source's rows first`,
           law,
           history: { constructed: `a swap after an intervening query` },
-          corrupt: at(`step 2 publications`, (values: Array<Rows>) => [
-            rowsOf(rowsStep(`A`)),
-            ...values,
-          ]),
+          corrupt: at(`step 2 publications`, (seen: Published) => ({
+            ...seen,
+            data: [rowsOf(rowsStep(`A`)), ...seen.data],
+          })),
+        },
+        {
+          name: `a swap's keyed state keeps an old source row for a turn`,
+          law,
+          history: { constructed: `a swap after an intervening query` },
+          corrupt: at(`step 2 publications`, (seen: Published) => ({
+            ...seen,
+            state: [[STALE_ROW, ...rowsOf(rowsStep(`B`))], ...seen.state],
+          })),
         },
       ]
   }
@@ -1565,8 +1634,10 @@ export function registerQueryIdentityOracle(
       id: `framework.${id}.query-identity.${law.replace(/\W+/g, `-`)}`,
       owns,
       law: { statement: LAWS[law], authority: AUTHORITY, limits: LIMITS },
+      // The suite's enumerated claim grammar judges the claims and the rows
+      // of every step it accepts.
       histories:
-        law === `identity rejection`
+        law === `identity rejection` || law === `current input rows`
           ? { ...histories, fixed: claimGrammar(comparing) }
           : histories,
       model: identityModel(comparing),

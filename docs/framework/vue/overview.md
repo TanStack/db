@@ -93,7 +93,7 @@ refs, props, and reactive objects. When one of them changes, the composable
 compiles the query again. Most queries need no dependency array:
 
 ```vue
-<script setup>
+<script setup lang="ts">
 import { ref } from 'vue'
 import { useLiveQuery } from '@tanstack/vue-db'
 import { and, eq, gt } from '@tanstack/db'
@@ -122,7 +122,7 @@ A change to any listed dependency compiles the query again, whether or not the
 query function reads it. Pass refs directly, or getters for other values:
 
 ```vue
-<script setup>
+<script setup lang="ts">
 import { ref } from 'vue'
 import { useLiveQuery } from '@tanstack/vue-db'
 import { gt } from '@tanstack/db'

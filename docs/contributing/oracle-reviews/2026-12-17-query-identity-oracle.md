@@ -32,27 +32,56 @@ a witness.
 
 ## Reach
 
-There are twenty declared states. Twelve constructed histories enter them
-under each identity policy, and a reactive driver declares only its own
-states. The suite's enumerated claim grammar stays as fixed histories of
-the identity law: 32 histories, plus 108 for a comparing binding. Under the
+`STATES` has 21 entries. A comparing registration declares the 19 that
+apply to it, and a reactive registration the 18 that apply to it: the keyed
+states are comparing-only, and the publication states are reactive-only.
+Thirteen constructed histories enter them for a comparing registration, and
+eleven for a reactive one, because the two keyed builders (an own-key config
+and a claim that crosses a keyed step) are comparing-only. The suite's
+enumerated claim grammar stays as fixed histories of the identity and rows
+laws: 32 histories, plus 108 for a comparing binding. The rows law judges
+the rows of every step they accept, `A → D → A` included. Under the
 reweighted grammar, one random campaign of Vue's rows law (20 generated
-histories) reached 13 of its 17 states without the constructed histories.
-It missed the grouping switch, a narrower recompile, a swap after a
-disabled step and an empty key; constructed histories enter those.
+histories) reached 13 of the 17 states it then declared without the
+constructed histories. It missed the grouping switch, a narrower recompile,
+a swap after a disabled step and an empty key; constructed histories enter
+those.
+
+ORC-004 controls:
+
+- Reconstruction: each of the ten removed scenarios is a constructed or
+  fixed history (table above), and the source-ID scenario's enumeration is
+  kept whole.
+- Ablation: each dimension enters a state no other does: the filter
+  (unhashable states), the source pick (swap, revisit and same-query
+  states), the key (empty-key and keyed states), the step kind (grouping
+  switch and compile states), the mount form (config and callback states)
+  and the fresh source (fresh binding after a claim).
+- Range: `minAge` runs 0 to 50, so a step holds every row of its source, some,
+  or none; a controllable binding takes one to four steps.
+- Exclusion: a controllable history with no step has no input to mount, so
+  the grammar's `minLength: 1` rejects it. A reactive driver gets no keyed
+  controllable step, because a reactive binding has no keys (contract.ts);
+  its config form takes only an empty key. A callback or config mount takes
+  no disabled step, because those mounts take one fixed input.
 
 ## Results on unchanged production
 
-All units pass on `3d1dc8f19`'s production code, calibrations included:
+All units pass with the reviewed head's oracle on production, calibrations
+included:
 
-| Registration | Units |
+| Registrations | Units |
 | --- | --- |
-| React (`react`, `react (dependency list)`, `react (DbClient)`) | 1152 |
-| Preact | 384 |
-| Vue | 244 |
-| Solid | 244 |
-| Angular | 244 |
-| Svelte and `svelte (DbClient)` | 628 |
+| React: `react`, `react (DbClient)` | 1224 |
+| Preact | 612 |
+| Vue: `vue`, `vue (dependency list)` | 363 |
+| Solid | 324 |
+| Angular | 324 |
+| Svelte: `svelte`, `svelte (DbClient)`, `svelte (dependency list)` | 975 |
+
+`react (dependency list)` calls the same derived-identity API as `react`
+and has no historical ids for this oracle, so the identity oracle does not
+register it.
 
 Two driver defects surfaced on the first runs, and both are fixed in the
 drivers:
@@ -86,9 +115,9 @@ law speaks only about reads; see the decision below.
 ## Gap reports
 
 Seed 2541, `--contexts 2`, `@tanstack/oracles` 0.0.7 from its release
-commit. "Before" is `main` at `3d1dc8f19`; "after" is this branch. Each
-hook's owned file. The results are pending and get added here when the
-runs finish.
+commit. "Before" is `main` at `3d1dc8f19`. "After" is the reviewed head for
+every package. Each hook's owned file.
+The results are pending and get added here when the runs finish.
 
 ## A kept keyed-state Map after a rejection
 
@@ -118,6 +147,30 @@ A probe on Vue shows that a ref the callback reads is tracked with or
 without the list, even with `[]`. The Vue guide's "Bad - missing
 dependencies" example (a ref read in the callback with `[]` as deps) works
 as well as its "Good" one.
+
+## Review round 1 (2026-12-17)
+
+Three reviews (Claude Sonnet 5.5, GPT-6-Luna, Kimi K3) of `1617d1458`, with
+19 items. Changes in this round:
+
+- Swap publications now record and judge the keyed-state publications too,
+  since a map can show rows `data` never holds; a calibration publishes an
+  old source row in the map for one turn, and the law rejects it.
+- A constructed history and a declared state reach an unhashable callback
+  mount, which before only a generated history could reach.
+- The rows law also takes the enumerated claim grammar as fixed histories.
+- A violation for a missing or extra checkpoint names the law that found it.
+- LIMITS states that a step breaking two rejection rules may reject with
+  either error.
+- contract.ts's rejection paragraph and the coverage map's older framework
+  rows no longer describe the removed scenarios or Vue's old clear.
+- The status record's code-weight update is appended, not edited in place.
+
+Not changed: the Vue clear needs no RED, because it changes nothing the
+adopted contract promises (decision above); its evidence is the same-seed
+gap comparison. A weaker dependency mutant that recompiles only when the
+list's length changes behaves like M-E in these drivers, whose list has a
+fixed length, so M-E's result covers it.
 
 ## Limits
 
