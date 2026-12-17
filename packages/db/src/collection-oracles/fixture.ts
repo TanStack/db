@@ -1,13 +1,31 @@
-import { reportFixtureCapture } from './fixture-artifact'
-import type { FixtureDiagnostics } from './fixture-artifact'
-import type { Comment, Post, SeedDataResult, User } from '../types'
+import { reportFixtureCapture } from './fixture-artifact.js'
+import type { FixtureDiagnostics } from './fixture-artifact.js'
+import type {
+  OracleComment as Comment,
+  OraclePost as Post,
+  CollectionOracleFixture as SeedDataResult,
+  OracleUser as User,
+} from './types.js'
 
-/** Capture once before driver delivery; each reader owns a detached copy. */
+/**
+ * Capture the rows before the backend receives them. The returned function
+ * is `CollectionOracleConfig.fixture`: every call returns a detached copy, so
+ * no test or adapter can change the authority that the oracles predict from.
+ * `diagnostics` writes one `[db-e2e-fixture]` line that records the rows, so a
+ * failed run can be replayed with the same data.
+ */
 export function captureSeedData(
   seedData: SeedDataResult,
   diagnostics?: FixtureDiagnostics,
 ): () => SeedDataResult {
   const authority = structuredClone(seedData)
+  // Every judgment matches rows by id, so a repeated id would make it pair
+  // a public row with either fixture row.
+  for (const table of [`users`, `posts`, `comments`] as const) {
+    const ids = authority[table].map((row) => row.id)
+    if (new Set(ids).size !== ids.length)
+      throw new Error(`The fixture's ${table} repeat an id`)
+  }
   if (diagnostics) reportFixtureCapture(authority, diagnostics)
   return () => structuredClone(authority)
 }
@@ -33,7 +51,11 @@ function generateId(prefix: string, index: number): string {
 }
 
 /**
- * Generate seed data with proper distributions for testing
+ * Generate the rows that the backend holds when the oracles start. Load
+ * them into the backend unchanged, then pass the result of
+ * `captureSeedData` as `CollectionOracleConfig.fixture`. Dates are relative to
+ * the current time, so the rows differ between runs; the captured copy is the
+ * authority for each run.
  *
  * Data characteristics:
  * - ~100 users with varied attributes
@@ -218,32 +240,5 @@ export function generateSeedData(): SeedDataResult {
     userIds: users.map((u) => u.id),
     postIds: posts.map((p) => p.id),
     commentIds: comments.map((c) => c.id),
-  }
-}
-
-/**
- * Get expected counts for different predicate scenarios
- */
-export function getExpectedCounts(seedData: SeedDataResult) {
-  return {
-    // Users
-    totalUsers: seedData.users.length,
-    activeUsers: seedData.users.filter((u) => u.isActive).length,
-    deletedUsers: seedData.users.filter((u) => u.deletedAt !== null).length,
-    usersWithEmail: seedData.users.filter((u) => u.email !== null).length,
-    usersWithoutEmail: seedData.users.filter((u) => u.email === null).length,
-    usersWithMetadata: seedData.users.filter((u) => u.metadata !== null).length,
-
-    // Posts
-    totalPosts: seedData.posts.length,
-    publishedPosts: seedData.posts.filter((p) => p.publishedAt !== null).length,
-    draftPosts: seedData.posts.filter((p) => p.publishedAt === null).length,
-    deletedPosts: seedData.posts.filter((p) => p.deletedAt !== null).length,
-    postsWithContent: seedData.posts.filter((p) => p.content !== null).length,
-
-    // Comments
-    totalComments: seedData.comments.length,
-    deletedComments: seedData.comments.filter((c) => c.deletedAt !== null)
-      .length,
   }
 }

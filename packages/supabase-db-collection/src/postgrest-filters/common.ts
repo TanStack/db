@@ -97,12 +97,10 @@ function renderComparison(
     if (left.type === 'func' && left.name === 'not' && left.args[0]) {
       return renderComparison(left.args[0], quoteScalars, options)
     }
+    // An empty IN is FALSE for every row, null included, as in SQL, so
+    // PostgREST's NOT IN () selects every row, as TanStack's does.
     const inner = renderComparison(left, quoteScalars, options)
     if (!inner) return null
-    // TanStack's NOT IN [] excludes nulls; PostgREST's NOT IN () includes them.
-    if (inner.operator === 'in' && inner.value === '()') {
-      return { ...inner, operator: 'not.is', value: 'null' }
-    }
     return {
       ...inner,
       operator: `not.${inner.operator}`,
@@ -116,7 +114,9 @@ function renderComparison(
 
   if (expr.name === 'in') {
     if (!Array.isArray(right.value)) return null
-    // TanStack's membership test ignores null list members for non-null rows.
+    // A null list member makes a non-match UNKNOWN, which a filter excludes
+    // as it excludes FALSE, so the server list leaves it out. Under NOT the
+    // server then sends a superset, which the Collection filters again.
     const values = Array.from(
       new Set(right.value.filter((value) => value != null)),
     )
@@ -152,6 +152,26 @@ function renderComparison(
   }
 }
 
+/**
+ * The value an expression has on every row PostgREST returns, if it has one.
+ * A table column is never undefined, so `isUndefined(column)` is FALSE there,
+ * as the core's cursor for a nulls-last order writes it (`or(isNull(c),
+ * isUndefined(c))`). A nested JSON path can be missing, so it has no constant.
+ */
+function constantOf(
+  expr: Expression,
+  options: FilterOptions,
+  negated: boolean,
+): boolean | undefined {
+  if (expr.type !== 'func') return undefined
+  if (expr.name === 'not' && expr.args[0])
+    return constantOf(expr.args[0], options, !negated)
+  const [ref] = expr.args
+  if (expr.name !== 'isUndefined' || ref?.type !== 'ref') return undefined
+  const path = options.stripAlias ? ref.path.slice(1) : ref.path
+  return path.length === 1 ? negated : undefined
+}
+
 // Embedded expressions are all-or-nothing. Dropping a child of OR or NOT
 // could narrow the response and permanently lose matching rows.
 function toFilterString(
@@ -168,8 +188,16 @@ function toFilterString(
     // Move NOT down to comparisons with De Morgan's laws. In particular, an
     // empty IN list needs its null guard even under a negated logical group.
     const operator = negated ? (expr.name === 'and' ? 'or' : 'and') : expr.name
-    const parts = expr.args.map((arg) => toFilterString(arg, options, negated))
-    return parts.includes(null) ? null : `${operator}(${parts.join(',')})`
+    // A FALSE disjunct leaves an OR unchanged, and a TRUE conjunct an AND.
+    const neutral = operator === 'or' ? false : true
+    const args = expr.args.filter(
+      (arg) => constantOf(arg, options, negated) !== neutral,
+    )
+    if (args.some((arg) => constantOf(arg, options, negated) === !neutral))
+      return null
+    const parts = args.map((arg) => toFilterString(arg, options, negated))
+    if (parts.length === 0 || parts.includes(null)) return null
+    return parts.length === 1 ? parts[0]! : `${operator}(${parts.join(',')})`
   }
   const comparison = renderComparison(
     negated ? { type: 'func', name: 'not', args: [expr] } : expr,

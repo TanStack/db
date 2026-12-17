@@ -65,6 +65,10 @@
         {
           "label": "Creating Collection Options Creators",
           "to": "guides/collection-options-creator"
+        },
+        {
+          "label": "Testing Collection Adapters",
+          "to": "guides/testing-collection-adapters"
         }
       ]
     },

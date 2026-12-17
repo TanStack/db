@@ -8,9 +8,13 @@
 -- number, which JavaScript's JSON.parse rounds to the nearest double (it cannot
 -- tell 9007199254740993 from 9007199254740992), so a bigint column cannot
 -- round-trip such values through PostgREST or Realtime. The column is `text`
--- instead, which keeps every digit; the fixture values all have the same
--- number of digits, so PostgREST's text comparisons order them like numbers.
--- The collections convert it to a bigint with `parse` and back with `serialize`.
+-- instead, which keeps every digit. The collections convert it to a bigint
+-- with `parse` and back with `serialize`; a filter or order on a parsed column
+-- runs in the collection, so the text form's order does not matter.
+--
+-- Text columns use the "C" collation, the code-unit order of a query's
+-- `stringSort: 'lexical'`: an adapter pushes a query's string order to the
+-- database and assumes the database collates the same way.
 --
 -- Timestamps are timestamptz, not timestamp: PostgREST and Realtime render
 -- timestamptz values with a UTC offset, so `new Date(value)` and the ISO
@@ -19,8 +23,8 @@
 
 create table public.e2e_users (
   id uuid primary key,
-  name text not null,
-  email text,
+  name text collate "C" not null,
+  email text collate "C",
   age integer not null,
   "isActive" boolean not null default true,
   "createdAt" timestamptz not null default now(),
@@ -31,8 +35,8 @@ create table public.e2e_users (
 create table public.e2e_posts (
   id uuid primary key,
   "userId" uuid not null,
-  title text not null,
-  content text,
+  title text collate "C" not null,
+  content text collate "C",
   "viewCount" integer not null default 0,
   "largeViewCount" text not null,
   "publishedAt" timestamptz,
@@ -43,7 +47,7 @@ create table public.e2e_comments (
   id uuid primary key,
   "postId" uuid not null,
   "userId" uuid not null,
-  text text not null,
+  text text collate "C" not null,
   "createdAt" timestamptz not null default now(),
   "deletedAt" timestamptz
 );

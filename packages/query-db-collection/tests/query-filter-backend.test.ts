@@ -132,24 +132,6 @@ describe(`Query scalar test backend`, () => {
     ).toEqual([{ count: 9007199254740992n }])
   })
 
-  it(`uses the source scalar IN contract, including null list entries`, () => {
-    expect(
-      applyPredicates(rows, {
-        where: call(`in`, ref(`score`), value([null, 2])),
-      }),
-    ).toEqual([{ id: `two`, score: 2 }])
-    expect(
-      applyPredicates(rows, {
-        where: call(`not`, call(`in`, ref(`score`), value([null, 2]))),
-      }),
-    ).toEqual([{ id: `zero`, score: 0 }])
-    expect(
-      applyPredicates(rows, {
-        where: call(`inArray`, ref(`score`), value([])),
-      }),
-    ).toEqual([])
-  })
-
   it(`compares valid Dates by epoch and follows the entire source-local path`, () => {
     const dated = [
       { id: `first`, at: new Date(100), nested: { score: 1 } },

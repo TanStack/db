@@ -137,16 +137,20 @@ export function compileIn(
   compiledArgs: Array<FuncArgEvaluator>,
   func: Func,
 ): FuncArgEvaluator {
+  // SQL's `value = ANY(list)`: an empty list is FALSE, a null value is
+  // UNKNOWN, and a null item turns a non-match into UNKNOWN.
   const valueEvaluator = compiledArgs[0]!
   const arrayEvaluator = compiledArgs[1]!
   const list = func.args[1]!
   if (list.type === `val` && Array.isArray(list.value)) {
+    if (list.value.length === 0) return () => false
     // A constant list, such as join demand's key list, becomes a Set of
     // normalized keys. Set membership uses SameValueZero, which matches
     // `valuesEqual` on normalized operands: NaN equals NaN and -0 equals
     // 0. Byte arrays stay out of the Set and compare by content, so no
     // byte array is encoded as a string.
     const items = list.value.filter((item) => !isUnknown(item))
+    const miss = items.length === list.value.length ? false : null
     const bytes = items.filter(isUint8Array)
     const keys = new Set(
       items.filter((item) => !isUint8Array(item)).map(normalizeValue),
@@ -154,24 +158,24 @@ export function compileIn(
     return (data) => {
       const value = valueEvaluator(data)
       if (isUnknown(value)) return null
-      return isUint8Array(value)
+      const found = isUint8Array(value)
         ? bytes.some((item) => areValuesEqual(item, value))
         : keys.has(normalizeValue(value))
+      return found || miss
     }
   }
   return (data) => {
-    const value = normalizeEqualityOperand(valueEvaluator(data))
     const array = arrayEvaluator(data)
-    // In 3-valued logic, if the value is null/undefined, return UNKNOWN
-    if (isUnknown(value)) {
-      return null
+    if (Array.isArray(array) && array.length === 0) return false
+    const value = normalizeEqualityOperand(valueEvaluator(data))
+    if (isUnknown(value)) return null
+    if (!Array.isArray(array)) return false
+    let miss: false | null = false
+    for (const item of array) {
+      if (isUnknown(item)) miss = null
+      else if (valuesEqual(normalizeEqualityOperand(item), value)) return true
     }
-    if (!Array.isArray(array)) {
-      return false
-    }
-    return array.some((item) =>
-      valuesEqual(normalizeEqualityOperand(item), value),
-    )
+    return miss
   }
 }
 

@@ -1309,9 +1309,15 @@ importers:
       '@tanstack/pacer-lite':
         specifier: ^0.3.0
         version: 0.3.0
+      fast-check:
+        specifier: ^4.0.0
+        version: 4.11.0
       typescript:
         specifier: '>=4.7'
         version: 5.9.3
+      vitest:
+        specifier: ^4.1.0 || ^5.0.0
+        version: 5.1.2(@types/node@25.9.13)(@vitest/coverage-istanbul@5.1.2)(@vitest/ui@5.1.2)(jsdom@27.4.0(@noble/hashes@2.5.0)(supports-color@10.2.2))(vite@8.4.2(@types/node@25.9.13)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.4)(tsx@4.23.15)(yaml@2.9.1))
     devDependencies:
       '@playwright/test':
         specifier: ^1.65.2

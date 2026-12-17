@@ -16,6 +16,7 @@
       "@tanstack/store": ["../store/src"],
       "@tanstack/db-ivm": ["../db-ivm/src"],
       "@tanstack/db": ["../db/src"],
+      "@tanstack/db/collection-oracles": ["../db/src/collection-oracles"],
       "@tanstack/query-db-collection": ["../query-db-collection/src"],
       "@tanstack/db-collection-e2e": ["../db-collection-e2e/src"],
       "@tanstack/electric-db-collection": ["../electric-db-collection/src"]

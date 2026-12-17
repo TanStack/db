@@ -19,12 +19,23 @@ import type {
 /**
  * # Which values does `in` find in a list?
  *
- * Contract: `in(value, list)` is SQL `IN` under three-valued logic. A null or
- * undefined value is UNKNOWN (`null`). A list that is not an array is FALSE.
- * Otherwise the result is TRUE when some list item equals the value under the
- * evaluator's equality, and FALSE when none does. A null or undefined item
- * never equals a value. The equality is the one `eq` documents in
- * `src/query/compiler/evaluators.ts`:
+ * Contract: `in(value, list)` is SQL's `value = ANY(list)` under
+ * three-valued logic, with null and undefined both standing for SQL NULL:
+ *
+ * - An empty list is FALSE, whatever the value, as `NULL = ANY('{}')` is
+ *   FALSE in PostgreSQL. So `not(inArray(field, []))` selects every row,
+ *   null fields included.
+ * - Otherwise a null or undefined value is UNKNOWN (`null`).
+ * - TRUE when some list item equals the value under the evaluator's
+ *   equality. A null or undefined item equals nothing.
+ * - When no item equals the value, UNKNOWN if the list holds a null or
+ *   undefined item, as `1 = ANY('{2,NULL}')` is NULL, and FALSE otherwise.
+ * - A list that is not an array is FALSE.
+ *
+ * The live-query guide states that comparisons follow SQL and PostgreSQL
+ * (Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: `in` follows
+ * SQL's `= ANY`, including its empty-list and null-item rules). The
+ * equality is the one `eq` documents in `src/query/compiler/evaluators.ts`:
  *
  * - `NaN` and an invalid Date equal each other and nothing else.
  * - A valid Date equals its millisecond timestamp, and another Date with the
@@ -57,7 +68,9 @@ import type {
  * without normalization and requires the checker to reject it.
  *
  * Limits: this owner checks the boolean result of `in` only. WHERE
- * publication, indexes, and subset loading have other owners.
+ * publication, indexes, and subset loading have other owners. Every list is
+ * an array, so a row field that holds no list, which SQL would read as NULL,
+ * is not judged.
  */
 
 const PREFIX = `\u0000tanstack-db:binary:`
@@ -169,13 +182,14 @@ function referenceEqual(left: unknown, right: unknown): boolean {
   return asComparable(left) === asComparable(right)
 }
 
+const isSqlNull = (value: unknown) => value === null || value === undefined
 function referenceIn(value: unknown, list: unknown): boolean | null {
-  if (value === null || value === undefined) return null
+  if (Array.isArray(list) && list.length === 0) return false
+  if (isSqlNull(value)) return null
   if (!Array.isArray(list)) return false
-  return list.some(
-    (item) =>
-      item !== null && item !== undefined && referenceEqual(item, value),
-  )
+  if (list.some((item) => !isSqlNull(item) && referenceEqual(item, value)))
+    return true
+  return list.some(isSqlNull) ? null : false
 }
 
 type InCase = { value: unknown; list: Array<unknown>; listFromRow: boolean }
@@ -318,6 +332,16 @@ function recordInReach(
 ): void {
   observe(`reach`, plan.listFromRow ? `row list` : `constant list`)
   if (plan.value == null) observe(`reach`, `unknown operand`)
+  if (plan.value == null && plan.list.length === 0)
+    observe(`reach`, `unknown operand with an empty list`)
+  if (
+    plan.value != null &&
+    plan.list.some(isSqlNull) &&
+    !plan.list.some(
+      (entry) => !isSqlNull(entry) && referenceEqual(entry, plan.value),
+    )
+  )
+    observe(`reach`, `no match with an unknown item`)
   if (plan.listFromRow && (plan.list.length !== 1 || plan.list[0] !== `a`))
     observe(`reach`, `changed row list`)
   for (const witness of fixedInInputs) {
@@ -396,7 +420,7 @@ oracleProperty({
   id: `evaluators.in`,
   law: {
     statement: `IN returns the independent three-valued membership result for each constant or changing row list, with normalized value equality and exact reference leaves.`,
-    authority: `The IN and equality contracts in evaluators.ts, stated at the start of this owner.`,
+    authority: `The IN and equality contracts in evaluators.ts, stated at the start of this owner; the live-query guide, "Comparison semantics": comparisons follow SQL/PostgreSQL. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: in follows SQL's = ANY, so an empty list is FALSE and a non-match beside a null item is UNKNOWN.`,
     limits: `The original finite value pool and retained fixed values, arrays of zero to six items, constant or row-field lists. No non-array-list, WHERE publication, index, or subset-loading claim.`,
   },
   owns: [
@@ -412,6 +436,8 @@ oracleProperty({
       `constant list`,
       `row list`,
       `unknown operand`,
+      `unknown operand with an empty list`,
+      `no match with an unknown item`,
       `changed row list`,
       ...fixedInInputs.map(({ name }) => name),
     ],
@@ -428,6 +454,39 @@ oracleProperty({
           ...history,
           value: indexOf(history.listFromRow ? null : undefined),
         }),
+      },
+      {
+        // SQL: NULL = ANY('{}') is FALSE.
+        name: `unknown operand with an empty list`,
+        enters: [`unknown operand`, `unknown operand with an empty list`],
+        build: (history) => ({
+          ...history,
+          value: indexOf(history.listFromRow ? null : undefined),
+          list: [],
+        }),
+      },
+      {
+        // SQL: 1 = ANY('{2,NULL}') is NULL.
+        name: `no match with an unknown item`,
+        enters: [`no match with an unknown item`],
+        build: (history) => {
+          const value = isSqlNull(pool[history.value])
+            ? indexOf(`a`)
+            : history.value
+          const tail = history.list.filter(
+            (index) =>
+              isSqlNull(pool[index]) ||
+              !referenceEqual(pool[index], pool[value]),
+          )
+          return {
+            ...history,
+            value,
+            list: [
+              indexOf(history.listFromRow ? undefined : null),
+              ...tail,
+            ].slice(0, 6),
+          }
+        },
       },
       {
         name: `row list differs from warmup`,
@@ -541,7 +600,7 @@ oracleProperty({
   id: `evaluators.in-original-calibration`,
   law: {
     statement: `IN returns the independent three-valued membership result for each constant or changing row list, with normalized value equality and exact reference leaves.`,
-    authority: `The IN and equality contracts in evaluators.ts, stated at the start of this owner.`,
+    authority: `The IN and equality contracts in evaluators.ts, stated at the start of this owner; the live-query guide, "Comparison semantics": comparisons follow SQL/PostgreSQL. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: in follows SQL's = ANY, so an empty list is FALSE and a non-match beside a null item is UNKNOWN.`,
     limits: `The original calibration search: 500 candidates sampled at seed 0x2029 from the original 28-value pool, replayed through the shared model, driver, and check. No non-array-list, WHERE publication, index, or subset-loading claim.`,
   },
   owns: [

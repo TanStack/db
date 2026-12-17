@@ -1,6 +1,9 @@
 import { resolve } from 'node:path'
 import { defineConfig } from 'vitest/config'
+import { chooseTimeZone } from '../db-collection-e2e/support/time-zone'
 import packageJson from './package.json' with { type: 'json' }
+
+chooseTimeZone()
 
 const packagesDir = resolve(import.meta.dirname, '..')
 
@@ -27,16 +30,13 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      '@tanstack/db': resolve(packagesDir, 'db/src/index.ts'),
+      // The directory, so subpaths such as `@tanstack/db/collection-oracles`
+      // resolve to source too.
+      '@tanstack/db': resolve(packagesDir, 'db/src'),
       '@tanstack/db-ivm': resolve(packagesDir, 'db-ivm/src/index.ts'),
       '@tanstack/db-collection-e2e': resolve(
         packagesDir,
         'db-collection-e2e/src/index.ts',
-      ),
-      // The shared suites package re-exports Electric-only suites that import it.
-      '@tanstack/electric-db-collection': resolve(
-        packagesDir,
-        'electric-db-collection/src/index.ts',
       ),
       '@tanstack/query-db-collection': resolve(
         packagesDir,

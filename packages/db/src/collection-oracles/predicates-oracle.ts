@@ -1,0 +1,859 @@
+/**
+ * This oracle owns a collection adapter's promise that a filtered live query
+ * over its on-demand collection shows exactly the backend rows that the
+ * filter selects, checked on the query's public rows when `preload()`
+ * resolves. It owns the adapter entries that its caller names in `owns`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ user: onDemandUsers }).where(({ user }) => gte(user.age, 50)))
+ *   // → every fixture User with age >= 50, and no other row
+ * createLiveQueryCollection((q) => q.from({ post: onDemandPosts }).where(({ post }) => eq(post.largeViewCount, 9007199254740993n)))
+ *   // → that Post, with largeViewCount still a bigint
+ * createLiveQueryCollection((q) => q.from({ user: onDemandUsers }).where(({ user }) => not(eq(user.email, 'user3@example.com'))))
+ *   // → every User with another email; a User whose email is null is not selected
+ * ```
+ *
+ * Why can a backend that answers `gte` as `gt` pass most tests? An on-demand
+ * adapter loads the subset that a query's filter asks for, and the live query
+ * filters what arrives once more. A backend that sends too many rows is
+ * hidden by that second filter; one that sends too few is not. So the
+ * failures this oracle sees are a missing row, a row that arrives after
+ * `preload()` resolves, and a row whose key or value changed on the way: a
+ * Date turned into a string, a bigint into a number, JSON into text, a null
+ * that a negated filter should have left out.
+ *
+ * The law: for every generated filter history, when `preload()` of its live
+ * query resolves, the query's public rows are exactly the captured fixture
+ * rows that the history's filters select under SQL's three-valued logic,
+ * each under its own key with every schema field unchanged and no other
+ * field but the live-query virtual properties (`$key`, `$origin`,
+ * `$hasPendingWrites`, `$collectionId`), in the query's order when the
+ * history orders it. The live-query guide's "Where Clauses" and
+ * "Comparison semantics" sections state the filter semantics. The adapter
+ * guide states the checkpoint: a successful `loadSubset` awaits every commit
+ * that establishes its result, so `preload()` resolves with the rows present.
+ *
+ * The histories are generated: each picks a fixture table, up to three
+ * `where` filters (two times in five, one focused filter: a negated
+ * comparison over a nullable field, or a `like` on the names) built from
+ * comparisons, `like`/`ilike` (with or without
+ * `lower()`), `inArray`, `isNull`, `not`, `and`, and `or`, and an optional
+ * order and limit. Their values are written against the fixture (a string
+ * template and index, a date offset from a fixture row), so they select some
+ * rows, all, or none. Constructed histories enter the states the law turns
+ * on: no row selected, a negated comparison over a null field, a bigint
+ * beyond 2^53, a bigint range across digit lengths, a pattern across a
+ * newline, an empty `inArray`, nested boolean
+ * logic, an empty `inArray` over a field that holds null, and an ordered
+ * window. The 43 persisted-host regressions are fixed
+ * histories of the same grammar. The model (predicates-model-oracle.ts)
+ * evaluates each history over the fixture rows that the driver recorded; the
+ * driver (predicates-driver.ts) observes the public rows; the check compares
+ * them at `PUBLIC_ROWS`.
+ *
+ * Limits: one fixture's value distribution; ASCII strings only; string
+ * equality and patterns, not string ranges; ordering only by fields whose
+ * fixture values are distinct, with explicit lexical string order, so a
+ * collection's configured collation and ties are the pagination oracle's.
+ * The adapter's requests are not observed, so rows that the live query
+ * filters out again are not judged.
+ * A cache-backed adapter may resolve `preload()` of a reacquired subset with
+ * the rows it cached when the subset was released, until its refetch lands
+ * (Query's documented stale-while-revalidate), so the consumer drops
+ * released subsets before each history.
+ */
+import fc from 'fast-check'
+import { differs, oracleProperty, pass, violation } from '@tanstack/oracles'
+import { PUBLIC_ROWS } from './options.js'
+import { EXTRA_FIELDS, observePredicateQuery } from './predicates-driver.js'
+import {
+  comparablePredicateRows,
+  evaluate,
+  expectedPredicateRows,
+  nullableFields,
+  predicateRegressions,
+  stringTemplates,
+} from './predicates-model-oracle.js'
+import type { Observation } from '@tanstack/oracles'
+import type { CollectionOracleOptions } from './options.js'
+import type {
+  CompareOp,
+  EncodedRow,
+  FixtureTable,
+  Predicate,
+  PredicateHistory,
+  StringValue,
+} from './predicates-model-oracle.js'
+import type { GetCollectionOracleConfig } from './types.js'
+
+const predicatesLaw = {
+  statement: `For every generated filter history, when preload() of its live query over the adapter's on-demand collection resolves, the query's public rows are exactly the captured fixture rows that the history's filters select under SQL three-valued logic, each under its own key with every schema field unchanged and no other field but the live-query virtual properties, in the query's order when the history orders it.`,
+  authority: `TanStack DB live-query guide, "Where Clauses" and "Comparison semantics"; Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: inArray follows SQL's = ANY, so an empty list is FALSE even for a null value; live-query guide, "Virtual properties"; Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a public row carries no field outside its schema but the live-query virtual properties; collection options creator guide, "Sync Implementation": a successful loadSubset awaits every commit receipt that establishes its result.`,
+  limits: `One fixture's value distribution; ASCII strings; string equality and patterns, not string ranges; ordering only by fields with distinct fixture values, in explicit lexical order. The adapter's requests are not observed, so rows that the live query filters out again are not judged. A cache-backed adapter may resolve preload() of a reacquired subset with the rows it cached when the subset was released, until its refetch lands, so the consumer drops released subsets before each history.`,
+}
+
+// The history grammar. Values span the fixture's ranges and a little beyond,
+// so a generated filter can select some rows, all of them, or none.
+const ops = fc.constantFrom<CompareOp>(`eq`, `gt`, `gte`, `lt`, `lte`)
+const index = fc.integer({ min: 0, max: 109 })
+const stringValue = (templates: ReadonlyArray<string>) =>
+  fc.record({ template: fc.constantFrom(...templates), index })
+const dateValue = fc.record({
+  ref: fc.integer({ min: 0, max: 99 }),
+  offsetMs: fc.integer({ min: -86_400_000, max: 86_400_000 }),
+})
+const ages = fc.oneof(
+  { arbitrary: fc.integer({ min: -10, max: 160 }), weight: 9 },
+  { arbitrary: fc.integer({ min: -10, max: 1000 }), weight: 1 },
+)
+const viewCounts = fc.integer({ min: -20, max: 4200 })
+const largeViewCounts = fc.oneof(
+  fc.bigInt({ min: 9007199254740985n, max: 9007199254741005n }),
+  fc.bigInt({ min: 0n, max: 100_000n }),
+)
+const patternTokens = fc.array(
+  fc.constantFrom(
+    `%`,
+    `_`,
+    `Alice`,
+    `alice`,
+    `ALICE`,
+    `bob`,
+    `Ursula`,
+    `ursula`,
+    `Newline`,
+    `NEWLINE`,
+    `\n`,
+    ` `,
+    `0`,
+    `1`,
+    `user`,
+    `@example.com`,
+    `Topic`,
+    `introduction`,
+    `ANNOUNCEMENT:`,
+    `Lorem`,
+    `NonExistent`,
+  ),
+  { maxLength: 4 },
+)
+
+interface TableShape {
+  numbers: Record<string, fc.Arbitrary<number | bigint>>
+  booleans: ReadonlyArray<string>
+  dates: ReadonlyArray<string>
+  orders: ReadonlyArray<string>
+}
+
+const shapes: Record<FixtureTable, TableShape> = {
+  users: {
+    numbers: { age: ages },
+    booleans: [`isActive`],
+    dates: [`createdAt`, `deletedAt`],
+    orders: [`name`],
+  },
+  posts: {
+    numbers: { viewCount: viewCounts, largeViewCount: largeViewCounts },
+    booleans: [],
+    dates: [`publishedAt`, `deletedAt`],
+    orders: [`viewCount`, `title`],
+  },
+}
+
+function leafArbitrary(table: FixtureTable): fc.Arbitrary<Predicate> {
+  const shape = shapes[table]
+  const strings = stringTemplates[table]
+  const leaves: Array<fc.Arbitrary<Predicate>> = []
+  for (const [field, values] of Object.entries(shape.numbers)) {
+    leaves.push(
+      fc.record({
+        kind: fc.constant(`compare` as const),
+        op: ops,
+        field: fc.constant(field),
+        value: values,
+      }),
+      fc.record({
+        kind: fc.constant(`in` as const),
+        field: fc.constant(field),
+        values: fc.array(values, { maxLength: 3 }),
+      }),
+    )
+  }
+  for (const field of shape.booleans)
+    leaves.push(
+      fc.record({
+        kind: fc.constant(`compare` as const),
+        op: fc.constant(`eq` as const),
+        field: fc.constant(field),
+        value: fc.boolean(),
+      }),
+    )
+  for (const field of shape.dates)
+    leaves.push(
+      fc.record({
+        kind: fc.constant(`compare` as const),
+        op: ops,
+        field: fc.constant(field),
+        value: dateValue,
+      }),
+    )
+  for (const [field, templates] of Object.entries(strings)) {
+    leaves.push(
+      fc.record({
+        kind: fc.constant(`compare` as const),
+        op: fc.constant(`eq` as const),
+        field: fc.constant(field),
+        value: stringValue(templates),
+      }),
+      fc.record({
+        kind: fc.constant(`in` as const),
+        field: fc.constant(field),
+        values: fc.array(stringValue(templates), { maxLength: 3 }),
+      }),
+    )
+    if (field !== `id` && field !== `userId`)
+      leaves.push(
+        fc.record({
+          kind: fc.constant(`like` as const),
+          op: fc.constantFrom(`like` as const, `ilike` as const),
+          field: fc.constant(field),
+          lower: fc.boolean(),
+          pattern: patternTokens,
+        }),
+      )
+  }
+  leaves.push(
+    fc.record({
+      kind: fc.constant(`isNull` as const),
+      field: fc.constantFrom(...nullableFields[table], `id`),
+    }),
+  )
+  return fc.oneof(...leaves)
+}
+
+export function predicateArbitrary(
+  table: FixtureTable,
+): fc.Arbitrary<Predicate> {
+  const leaf = leafArbitrary(table)
+  return fc.letrec<{ predicate: Predicate }>((tie) => ({
+    predicate: fc.oneof(
+      { maxDepth: 2, depthIdentifier: `predicate-${table}` },
+      { arbitrary: leaf, weight: 4 },
+      fc.record({ kind: fc.constant(`not` as const), arg: tie(`predicate`) }),
+      fc.record({
+        kind: fc.constantFrom(`and` as const, `or` as const),
+        args: fc.array(tie(`predicate`), { minLength: 2, maxLength: 3 }),
+      }),
+    ),
+  })).predicate
+}
+
+// Two focused filter shapes that the general grammar rarely composes: a
+// negated comparison over a field that holds null in some rows (the null
+// rows then turn on NOT(UNKNOWN)), and a `like` on the User names, one of
+// which spans a newline.
+function negatedNullable(table: FixtureTable): fc.Arbitrary<Predicate> {
+  const strings = Object.entries(stringTemplates[table]).filter(([field]) =>
+    nullableFields[table].includes(field),
+  )
+  const dates = shapes[table].dates.filter((field) =>
+    nullableFields[table].includes(field),
+  )
+  return fc.record({
+    kind: fc.constant(`not` as const),
+    arg: fc.oneof(
+      ...strings.map(([field, templates]) =>
+        fc.record({
+          kind: fc.constant(`compare` as const),
+          op: fc.constant(`eq` as const),
+          field: fc.constant(field),
+          value: stringValue(templates),
+        }),
+      ),
+      ...dates.map((field) =>
+        fc.record({
+          kind: fc.constant(`compare` as const),
+          op: ops,
+          field: fc.constant(field),
+          value: dateValue,
+        }),
+      ),
+    ),
+  })
+}
+const namePattern: fc.Arbitrary<Predicate> = fc.record({
+  kind: fc.constant(`like` as const),
+  op: fc.constantFrom(`like` as const, `ilike` as const),
+  field: fc.constant(`name`),
+  lower: fc.boolean(),
+  // A start, any run, a middle that may cross the newline, and an end.
+  pattern: fc.tuple(
+    fc.constantFrom(`Ursula`, `%`, `ursula`),
+    fc.constant(`%`),
+    fc.constantFrom(`%`, `_`, `\n`, ` `),
+    fc.constantFrom(`Newline`, `%`, `NEWLINE`),
+  ),
+})
+
+function historyArbitrary(table: FixtureTable): fc.Arbitrary<PredicateHistory> {
+  const focused =
+    table === `users`
+      ? fc.oneof(fc.tuple(negatedNullable(table)), fc.tuple(namePattern))
+      : fc.tuple(negatedNullable(table))
+  return fc.record({
+    table: fc.constant(table),
+    wheres: fc.oneof(
+      {
+        arbitrary: fc.array(predicateArbitrary(table), { maxLength: 3 }),
+        weight: 3,
+      },
+      { arbitrary: focused, weight: 2 },
+    ),
+    order: fc.option(
+      fc.record({
+        field: fc.constantFrom(...shapes[table].orders),
+        direction: fc.constantFrom(`asc` as const, `desc` as const),
+        limit: fc.option(fc.integer({ min: 0, max: 7 }), { nil: null }),
+      }),
+      { nil: null },
+    ),
+  })
+}
+
+export const predicateHistories = fc.oneof(
+  historyArbitrary(`users`),
+  historyArbitrary(`posts`),
+)
+
+// The states the law turns on, read from the plan and the model's answer.
+const states = [
+  `no row selected`,
+  `negated null comparison`,
+  `bigint beyond 2^53`,
+  `bigint range across digit lengths`,
+  `pattern across a newline`,
+  `empty inArray`,
+  `empty inArray over a null field`,
+  `nested boolean logic`,
+  `ordered window`,
+] as const
+
+function predicates(history: PredicateHistory): Array<Predicate> {
+  const all: Array<Predicate> = []
+  const visit = (predicate: Predicate) => {
+    all.push(predicate)
+    if (predicate.kind === `not`) visit(predicate.arg)
+    if (predicate.kind === `and` || predicate.kind === `or`)
+      predicate.args.forEach(visit)
+  }
+  history.wheres.forEach(visit)
+  return all
+}
+
+function depth(predicate: Predicate): number {
+  if (predicate.kind === `not`) return 1 + depth(predicate.arg)
+  if (predicate.kind === `and` || predicate.kind === `or`)
+    return 1 + Math.max(...predicate.args.map(depth))
+  return 0
+}
+
+// A negation decides a row through UNKNOWN when the row's field under the
+// negated comparison is null and every other filter of the history selects
+// the row: that row is selected only if NOT(UNKNOWN) is read as TRUE.
+function negatesANullRow(
+  history: PredicateHistory,
+  fixture: ReadonlyArray<EncodedRow>,
+): boolean {
+  const nullable = new Set(nullableFields[history.table])
+  return history.wheres.some((where, at) => {
+    const fields = predicates({ ...history, wheres: [where] }).flatMap((p) =>
+      p.kind === `not`
+        ? predicates({ ...history, wheres: [p.arg] }).flatMap((inner) =>
+            (inner.kind === `compare` || inner.kind === `like`) &&
+            nullable.has(inner.field)
+              ? [inner.field]
+              : [],
+          )
+        : [],
+    )
+    return fixture.some(
+      (row) =>
+        fields.some((field) => row[field] === null) &&
+        history.wheres.every(
+          (other, position) =>
+            position === at || evaluate(other, row, fixture) === true,
+        ),
+    )
+  })
+}
+
+function reachedStates(
+  history: PredicateHistory,
+  fixture: ReadonlyArray<EncodedRow> | undefined,
+  expected: Expected,
+): Array<string> {
+  const all = predicates(history)
+  const reached: Array<string> = []
+  if (expected.rows?.length === 0) reached.push(`no row selected`)
+  if (fixture !== undefined && negatesANullRow(history, fixture))
+    reached.push(`negated null comparison`)
+  if (
+    all.some(
+      (p) =>
+        p.kind === `compare` &&
+        typeof p.value === `bigint` &&
+        p.value >= 9007199254740992n,
+    )
+  )
+    reached.push(`bigint beyond 2^53`)
+  if (
+    all.some(
+      (p) =>
+        p.kind === `compare` &&
+        p.op !== `eq` &&
+        typeof p.value === `bigint` &&
+        String(p.value).length < 16,
+    )
+  )
+    reached.push(`bigint range across digit lengths`)
+  if (
+    expected.rows?.some(([, row]) => String(row.name).includes(`\n`)) &&
+    all.some((p) => p.kind === `like` && p.field === `name`)
+  )
+    reached.push(`pattern across a newline`)
+  if (all.some((p) => p.kind === `in` && p.values.length === 0))
+    reached.push(`empty inArray`)
+  if (
+    all.some(
+      (p) =>
+        p.kind === `in` &&
+        p.values.length === 0 &&
+        fixture?.some((row) => row[p.field] === null),
+    )
+  )
+    reached.push(`empty inArray over a null field`)
+  if (history.wheres.some((p) => depth(p) >= 2))
+    reached.push(`nested boolean logic`)
+  if (history.order?.limit != null && (expected.rows?.length ?? 0) > 0)
+    reached.push(`ordered window`)
+  return reached
+}
+
+// Constructed histories: each keeps what the state does not constrain.
+const counterpart = (table: FixtureTable) =>
+  table === `users`
+    ? ({ field: `age`, absent: 999 } as const)
+    : ({ field: `viewCount`, absent: -15 } as const)
+const nullableEquality = (table: FixtureTable): Predicate =>
+  table === `users`
+    ? {
+        kind: `compare`,
+        op: `eq`,
+        field: `email`,
+        value: { template: `user{i}@example.com`, index: 3 },
+      }
+    : {
+        kind: `compare`,
+        op: `eq`,
+        field: `content`,
+        value: {
+          template: `This is the content for post {i}. Lorem ipsum dolor sit amet.`,
+          index: 3,
+        },
+      }
+const ursula = (base: PredicateHistory): StringValue => ({
+  template: `Ursula {i}\nNewline`,
+  index: 20 + 21 * ((base.wheres.length + 1) % 4),
+})
+
+const constructed = [
+  {
+    name: `no row selected`,
+    enters: [`no row selected`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      ...base,
+      wheres: [
+        ...base.wheres.slice(0, 2),
+        {
+          kind: `compare`,
+          op: `eq`,
+          field: counterpart(base.table).field,
+          value: counterpart(base.table).absent,
+        },
+      ],
+    }),
+  },
+  {
+    name: `negated null comparison`,
+    enters: [`negated null comparison`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      ...base,
+      wheres: [{ kind: `not`, arg: nullableEquality(base.table) }],
+    }),
+  },
+  {
+    name: `bigint beyond 2^53`,
+    enters: [`bigint beyond 2^53`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      table: `posts`,
+      wheres: [
+        {
+          kind: `compare`,
+          op: base.wheres.length % 2 === 0 ? `gt` : `eq`,
+          field: `largeViewCount`,
+          value: 9007199254740992n,
+        },
+      ],
+      order: base.table === `posts` ? base.order : null,
+    }),
+  },
+  {
+    // The fixture's bigints have 5 and 16 digits, so a backend that compares
+    // them as text puts `20000` above `100000`.
+    name: `bigint range across digit lengths`,
+    enters: [`bigint range across digit lengths`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      table: `posts`,
+      wheres: [
+        {
+          kind: `compare`,
+          op: base.wheres.length % 2 === 0 ? `lt` : `gte`,
+          field: `largeViewCount`,
+          value: 100_000n,
+        },
+      ],
+      order: null,
+    }),
+  },
+  {
+    name: `pattern across a newline`,
+    enters: [`pattern across a newline`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      table: `users`,
+      wheres: [
+        {
+          kind: `like`,
+          op: base.wheres.length % 2 === 0 ? `like` : `ilike`,
+          field: `name`,
+          lower: false,
+          pattern: [`Ursula`, `%`, base.order === null ? `_` : `%`, `Newline`],
+        },
+        { kind: `compare`, op: `eq`, field: `name`, value: ursula(base) },
+      ],
+      // The base's direction stays; a limit could cut the selected row.
+      order:
+        base.table === `users` && base.order !== null
+          ? { ...base.order, limit: null }
+          : null,
+    }),
+  },
+  {
+    name: `empty inArray`,
+    enters: [`empty inArray`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      ...base,
+      wheres: [
+        { kind: `not`, arg: { kind: `in`, field: `id`, values: [] } },
+        ...base.wheres.slice(0, 2),
+      ],
+    }),
+  },
+  {
+    // SQL: NULL = ANY('{}') is FALSE, so the negation selects null rows.
+    name: `empty inArray over a null field`,
+    enters: [`empty inArray`, `empty inArray over a null field`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      ...base,
+      wheres: [
+        {
+          kind: `not`,
+          arg: {
+            kind: `in`,
+            field: base.table === `users` ? `email` : `content`,
+            values: [],
+          },
+        },
+      ],
+    }),
+  },
+  {
+    name: `nested boolean logic`,
+    enters: [`nested boolean logic`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      ...base,
+      wheres: [
+        {
+          kind: `or`,
+          args: [
+            {
+              kind: `and`,
+              args: [
+                nullableEquality(base.table),
+                { kind: `isNull`, field: `deletedAt` },
+              ],
+            },
+            {
+              kind: `not`,
+              arg: {
+                kind: `compare`,
+                op: `gt`,
+                field: counterpart(base.table).field,
+                value: base.table === `users` ? 40 : 1000,
+              },
+            },
+          ],
+        },
+      ],
+    }),
+  },
+  {
+    name: `ordered window`,
+    enters: [`ordered window`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      ...base,
+      wheres: [],
+      order: {
+        field: shapes[base.table].orders[0]!,
+        direction: base.order?.direction ?? `desc`,
+        limit: 3,
+      },
+    }),
+  },
+]
+
+interface Expected {
+  rows: Array<[string, EncodedRow]> | undefined
+}
+
+const entriesAt = (trace: ReadonlyArray<Observation>, checkpoint: string) =>
+  trace.find((observation) => observation.checkpoint === checkpoint)?.value
+
+function model(
+  history: PredicateHistory,
+  trace: ReadonlyArray<Observation>,
+): Expected {
+  const fixture = entriesAt(trace, `fixture`) as
+    ReadonlyArray<EncodedRow> | undefined
+  return {
+    rows:
+      fixture === undefined
+        ? undefined
+        : comparablePredicateRows(
+            history,
+            expectedPredicateRows(history, fixture),
+          ),
+  }
+}
+
+function check(
+  history: PredicateHistory,
+  trace: ReadonlyArray<Observation>,
+  expected: Expected,
+) {
+  for (const failure of [`error`, `cleanup error`]) {
+    const message = entriesAt(trace, failure)
+    if (message !== undefined)
+      return violation(
+        PUBLIC_ROWS,
+        `${failure}: ${String(message)}`,
+        predicatesLaw.statement,
+      )
+  }
+  const observed = entriesAt(trace, PUBLIC_ROWS) as
+    Array<[string, EncodedRow]> | undefined
+  if (observed === undefined || expected.rows === undefined)
+    return violation(
+      PUBLIC_ROWS,
+      `the driver recorded no public rows`,
+      predicatesLaw.statement,
+    )
+  return (
+    differs(
+      PUBLIC_ROWS,
+      predicatesLaw.statement,
+      comparablePredicateRows(history, observed),
+      expected.rows,
+      `the public rows differ from the fixture rows that the filters select`,
+    ) ?? pass
+  )
+}
+
+// Wrong answers that the check must reject, each on a history it fits.
+const corruptRows =
+  (
+    change: (
+      rows: Array<[string, EncodedRow]>,
+      fixture: ReadonlyArray<EncodedRow>,
+    ) => Array<[string, EncodedRow]> | undefined,
+  ) =>
+  (trace: ReadonlyArray<Observation>) => {
+    const at = trace.findIndex((o) => o.checkpoint === PUBLIC_ROWS)
+    if (at === -1) return undefined
+    const rows = change(
+      structuredClone(trace[at]!.value as Array<[string, EncodedRow]>),
+      entriesAt(trace, `fixture`) as ReadonlyArray<EncodedRow>,
+    )
+    if (rows === undefined) return undefined
+    return trace.map((o, i) => (i === at ? { ...o, value: rows } : o))
+  }
+
+const calibrations = [
+  {
+    name: `a missing row`,
+    law: predicatesLaw.statement,
+    history: { constructed: `ordered window` },
+    corrupt: corruptRows((rows) => rows.slice(1)),
+  },
+  {
+    name: `a renamed key`,
+    law: predicatesLaw.statement,
+    history: { constructed: `ordered window` },
+    corrupt: corruptRows((rows) => {
+      rows[0]![0] += `-wrong`
+      return rows
+    }),
+  },
+  {
+    // An adapter that leaves a backend column outside the schema on the row.
+    name: `a field outside the schema`,
+    law: predicatesLaw.statement,
+    history: { constructed: `ordered window` },
+    corrupt: corruptRows((rows) => {
+      if (rows.length === 0) return undefined
+      rows[0]![1][EXTRA_FIELDS] = [`internalVersion`]
+      return rows
+    }),
+  },
+  {
+    // The right key with a same-type value changed.
+    name: `a changed value under the right key`,
+    law: predicatesLaw.statement,
+    history: { constructed: `ordered window` },
+    corrupt: corruptRows((rows) => {
+      if (rows.length === 0) return undefined
+      const row = rows[0]![1]
+      const field = `name` in row ? `name` : `title`
+      row[field] = `${String(row[field])}-wrong`
+      return rows
+    }),
+  },
+  {
+    // One row twice in place of another: the count stays the same.
+    name: `a row repeated in place of another`,
+    law: predicatesLaw.statement,
+    history: { constructed: `ordered window` },
+    corrupt: corruptRows((rows) => {
+      if (rows.length < 2) return undefined
+      rows[1] = structuredClone(rows[0]!)
+      return rows
+    }),
+  },
+  {
+    name: `a date delivered as a string`,
+    law: predicatesLaw.statement,
+    history: { constructed: `ordered window` },
+    corrupt: corruptRows((rows) => {
+      for (const [, row] of rows)
+        for (const [field, value] of Object.entries(row))
+          if (typeof value === `object` && value !== null && `date` in value) {
+            row[field] = new Date(
+              (value as { date: number }).date,
+            ).toISOString()
+            return rows
+          }
+      return undefined
+    }),
+  },
+  {
+    name: `a bigint delivered as a number`,
+    law: predicatesLaw.statement,
+    history: { constructed: `bigint beyond 2^53` },
+    corrupt: corruptRows((rows) => {
+      if (rows.length === 0) return undefined
+      rows[0]![1].largeViewCount = Number(rows[0]![1].largeViewCount)
+      return rows
+    }),
+  },
+  {
+    name: `the order reversed`,
+    law: predicatesLaw.statement,
+    history: { constructed: `ordered window` },
+    corrupt: corruptRows((rows) => [...rows].reverse()),
+  },
+  {
+    // A LIKE translated to a pattern whose `%` and `_` stop at a newline.
+    name: `a pattern that stops at a newline`,
+    law: predicatesLaw.statement,
+    history: { constructed: `pattern across a newline` },
+    corrupt: corruptRows((rows) => {
+      const kept = rows.filter(([, row]) => !String(row.name).includes(`\n`))
+      return kept.length === rows.length ? undefined : kept
+    }),
+  },
+  {
+    // The non-SQL rule: a null value is UNKNOWN even against an empty list,
+    // so the negation leaves the null rows out.
+    name: `an empty inArray that is UNKNOWN for null`,
+    law: predicatesLaw.statement,
+    history: { constructed: `empty inArray over a null field` },
+    corrupt: corruptRows((rows) => {
+      const kept = rows.filter(
+        ([, row]) => row.email !== null && row.content !== null,
+      )
+      return kept.length === rows.length ? undefined : kept
+    }),
+  },
+  {
+    // Two-valued logic: NOT (null = x) read as true selects the null rows.
+    name: `a null row that the negation selects`,
+    law: predicatesLaw.statement,
+    history: { constructed: `negated null comparison` },
+    corrupt: corruptRows((rows, fixture) => {
+      const nullRow = fixture.find(
+        (row) => row.email === null || row.content === null,
+      )
+      return nullRow === undefined
+        ? undefined
+        : [...rows, [nullRow.id as string, nullRow]]
+    }),
+  },
+]
+
+/**
+ * Register the predicate oracle against the collections that `getConfig`
+ * returns. `owns` names the adapter code that the oracle judges, as the gap
+ * report reads it: write it inline as a literal list.
+ */
+export function predicatesOracle(
+  getConfig: GetCollectionOracleConfig,
+  { owns }: CollectionOracleOptions,
+): void {
+  oracleProperty({
+    id: `collection-oracles.predicates`,
+    owns,
+    law: predicatesLaw,
+    histories: {
+      arbitrary: predicateHistories,
+      states,
+      runs: 25,
+      fixedSeeds: [20261214],
+      bases: 2,
+      constructed,
+      fixed: predicateRegressions.map(({ group, name, history }) => ({
+        name: `${group} > ${name}`,
+        history,
+      })),
+    },
+    model,
+    reached: (history, trace, expected) =>
+      reachedStates(
+        history,
+        entriesAt(trace, `fixture`) as ReadonlyArray<EncodedRow> | undefined,
+        expected,
+      ),
+    driver: (history, observe) =>
+      observePredicateQuery(getConfig, history, observe),
+    check,
+    calibrations,
+  })
+}

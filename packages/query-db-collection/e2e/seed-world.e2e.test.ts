@@ -2,9 +2,9 @@ import { expect, it } from 'vitest'
 import {
   captureSeedData,
   generateSeedData,
-} from '../../db-collection-e2e/src/fixtures/seed-data'
+} from '@tanstack/db/collection-oracles'
 import type { SeedDataResult } from '../../db-collection-e2e/src/types'
-import type { FixtureValue } from '../../db-collection-e2e/src/fixtures/fixture-artifact'
+import type { FixtureValue } from '@tanstack/db/collection-oracles'
 
 function literalFixture(): SeedDataResult {
   return {

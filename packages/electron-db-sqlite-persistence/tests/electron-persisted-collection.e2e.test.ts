@@ -5,15 +5,15 @@ import { afterAll, afterEach, beforeAll, describe } from 'vitest'
 import { BTreeIndex, createCollection } from '@tanstack/db'
 import { persistedCollectionOptions } from '@tanstack/db-sqlite-persistence-core'
 import { createNodeSQLitePersistence } from '@tanstack/node-db-sqlite-persistence'
+import {
+  captureSeedData,
+  generateSeedData,
+} from '@tanstack/db/collection-oracles'
 import { BetterSqlite3SQLiteDriver } from '../../node-db-sqlite-persistence/src/node-driver'
 import {
   createElectronSQLitePersistence,
   exposeElectronSQLitePersistence,
 } from '../src'
-import {
-  captureSeedData,
-  generateSeedData,
-} from '../../db-collection-e2e/src/fixtures/seed-data'
 import { runPersistedCollectionConformanceSuite } from '../../db-sqlite-persistence-core/tests/contracts/persisted-collection-conformance-contract'
 import {
   createElectronRuntimeBridgeInvoke,

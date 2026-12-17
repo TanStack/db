@@ -48,6 +48,16 @@
         "default": "./dist/cjs/index.cjs"
       }
     },
+    "./collection-oracles": {
+      "import": {
+        "types": "./dist/esm/collection-oracles/index.d.ts",
+        "default": "./dist/esm/collection-oracles/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/collection-oracles/index.d.cts",
+        "default": "./dist/cjs/collection-oracles/index.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "sideEffects": false,
@@ -62,10 +72,22 @@
     "@tanstack/pacer-lite": "^0.3.0"
   },
   "peerDependencies": {
-    "typescript": ">=4.7"
+    "typescript": ">=4.7",
+    "@tanstack/oracles": "0.0.7",
+    "vitest": "^4.1.0 || ^5.0.0",
+    "fast-check": "^4.0.0"
   },
   "peerDependenciesMeta": {
     "typescript": {
+      "optional": true
+    },
+    "@tanstack/oracles": {
+      "optional": true
+    },
+    "vitest": {
+      "optional": true
+    },
+    "fast-check": {
       "optional": true
     }
   },

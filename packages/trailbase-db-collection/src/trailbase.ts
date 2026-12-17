@@ -276,24 +276,27 @@ export function trailBaseCollectionOptions<
           if (failure) throw failure.error
         }
 
-        const lastKey = opts.cursor?.lastKey
+        const order = buildOrder(opts, config)
+        const filters = buildFilters(opts, config)
+        // A page boundary on the backend holds only when the backend filters
+        // and orders exactly as the query does. Otherwise it would cut the
+        // wrong rows, so read every row the sent filter selects instead.
+        const paged = order.exact && filters.exact
+
+        const lastKey = paged ? opts.cursor?.lastKey : undefined
         let cursor: string | undefined =
           lastKey !== undefined ? cursors.get(lastKey) : undefined
         let offset: number | undefined =
-          cursor === undefined && (opts.offset ?? 0) > 0
+          paged && cursor === undefined && (opts.offset ?? 0) > 0
             ? opts.offset
             : undefined
 
-        const order: Array<string> | undefined = buildOrder(opts)
-        const filters: Array<FilterOrComposite> | undefined = buildFilters(
-          opts,
-          config,
-        )
-
-        let remaining: number = opts.limit ?? Number.MAX_VALUE
-        if (remaining <= 0) {
+        if (opts.limit !== undefined && opts.limit <= 0) {
           return
         }
+        let remaining: number = paged
+          ? (opts.limit ?? Number.MAX_VALUE)
+          : Number.MAX_VALUE
         const appliedPages: Array<Promise<void>> = []
         const listed = new Set<TKey>()
 
@@ -311,8 +314,8 @@ export function trailBaseCollectionOptions<
                   offset,
                   cursor,
                 },
-                order,
-                filters,
+                order: order.order,
+                filters: filters.filters,
               })
             } catch (error) {
               if (cancelled) return
@@ -597,18 +600,42 @@ export function trailBaseCollectionOptions<
   )
 }
 
-function buildOrder(opts: LoadSubsetOptions): undefined | Array<string> {
-  return opts.orderBy
+/**
+ * The backend order for a load, and whether it is the query's order. SQLite
+ * puts nulls first ascending and last descending, compares text by code
+ * point, and compares a serialized column by its stored form, so only a
+ * plain column term with that null placement and lexical strings is exact.
+ */
+function buildOrder<
+  TItem extends ShapeOf<TRecord>,
+  TRecord extends ShapeOf<TItem> = TItem,
+  TKey extends string | number = string | number,
+>(
+  opts: LoadSubsetOptions,
+  config: TrailBaseCollectionConfig<TItem, TRecord, TKey>,
+): { order: undefined | Array<string>; exact: boolean } {
+  let exact = true
+  const order = opts.orderBy
     ?.map((o: OrderByClause) => {
       switch (o.expression.type) {
         case 'ref': {
           const field = o.expression.path[0]
-          if (o.compareOptions.direction == 'asc') {
+          const { direction, nulls, stringSort } = o.compareOptions
+          if (
+            o.expression.path.length !== 1 ||
+            field === undefined ||
+            field in config.serialize ||
+            stringSort === `locale` ||
+            nulls !== (direction === `asc` ? `first` : `last`)
+          )
+            exact = false
+          if (direction == 'asc') {
             return `+${field}`
           }
           return `-${field}`
         }
         default: {
+          exact = false
           console.warn(
             'Skipping unsupported order clause:',
             JSON.stringify(o.expression),
@@ -618,6 +645,7 @@ function buildOrder(opts: LoadSubsetOptions): undefined | Array<string> {
       }
     })
     .filter((f: string | undefined) => f !== undefined)
+  return { order, exact }
 }
 
 function buildCompareOp(name: string): CompareOp | undefined {
@@ -646,10 +674,10 @@ function buildFilters<
 >(
   opts: LoadSubsetOptions,
   config: TrailBaseCollectionConfig<TItem, TRecord, TKey>,
-): undefined | Array<FilterOrComposite> {
+): { filters: undefined | Array<FilterOrComposite>; exact: boolean } {
   const where = opts.where
   if (where === undefined) {
-    return undefined
+    return { filters: undefined, exact: true }
   }
 
   function serializeValue<T = any>(column: string, value: T): string {
@@ -677,16 +705,21 @@ function buildFilters<
 
       if (field?.type === 'ref' && val?.type === 'val') {
         const column = field.path.at(0)
-        if (column) {
+        // A serialized column compares by its stored form, which keeps
+        // equality but not order, so only equality on it is exact.
+        if (
+          column &&
+          (op === `equal` || op === `notEqual` || !(column in config.serialize))
+        ) {
           const f = [
             {
-              column: field.path.at(0) ?? '',
+              column,
               op,
               value: serializeValue(column, val.value),
             },
           ]
 
-          return f
+          return { filters: f, exact: true }
         }
       }
       break
@@ -698,5 +731,5 @@ function buildFilters<
 
   console.warn('where clause which is not (yet) supported', opts.where)
 
-  return undefined
+  return { filters: undefined, exact: false }
 }

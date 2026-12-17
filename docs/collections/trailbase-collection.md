@@ -89,6 +89,17 @@ const todosCollection = createCollection(
 )
 ```
 
+### On-demand loads and paging
+
+In `on-demand` mode, a load sends TrailBase its filter and order, and pages on
+the server only when both are exactly the query's: a single comparison, a
+plain column order with SQLite's null placement (first ascending, last
+descending), and lexical strings. A column with a `serialize` conversion
+compares by its stored form, which keeps equality but not order, so a range
+comparison or an order on it is not exact. When a load is not exact, it reads
+every row the sent filter selects, and the live query applies the limit
+itself, which is correct but reads more rows.
+
 ## Real-time Subscriptions
 
 TrailBase supports real-time subscriptions when enabled on the server. The collection automatically subscribes to changes and updates in real-time:

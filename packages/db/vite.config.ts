@@ -65,7 +65,7 @@ const config = defineConfig({
 export default mergeConfig(
   config,
   tanstackViteConfig({
-    entry: [`./src/index.ts`],
+    entry: [`./src/index.ts`, `./src/collection-oracles/index.ts`],
     srcDir: `./src`,
     // Keep the advertised CommonJS entrypoint independent of require(ESM).
     bundledDeps: [/^@tanstack\/pacer-lite(?:\/|$)/],
