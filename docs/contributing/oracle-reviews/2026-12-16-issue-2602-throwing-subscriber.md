@@ -275,12 +275,47 @@ subscription by its callback, which two registrations share.
    liveness flag instead of set membership): a duplicate of the first,
    kept as the concrete fix the first round's wording asked for.
 
-### Ledger totals (28 findings)
+### Seventh CodeRabbit round (PR #2607, 2026-12-17)
+
+Two findings on the CI-green head (`fbfe0eafd`), both probe-confirmed and
+both presented as design decisions rather than fixed: they name corners
+of the drain and seed timing whose repair is a contract choice, not an
+enforcement gap under an adopted law.
+
+1. **A queued drain delta can deliver after its partition ends**
+   (architecture, minor): a listener that writes a row and then requests
+   the source's cleanup with dependents, during a reload's drain, has its
+   write queued; the cleanup ends the partition and notifies its views,
+   and the drain then delivers the write's delta to still-registered
+   consumers. A probe confirmed the order: the delta arrives after the
+   cleanup request, with the view terminal and empty; the merge base
+   closed the queue first, so the write reached consumers before the
+   end. The choice is between flushing the pending queue before the
+   terminal notification (the merge base's delivery), dropping queued
+   deliveries once the view ended ("its views announce no later
+   change"), and keeping the current order; each is a different promise
+   to consumers. Presented with the probe; not fixed here.
+2. **A deferred seed failure reports uncaught and the record stays**
+   (architecture, minor): a granular subscription whose seed queues
+   behind an ongoing dispatch returns its handle before the seed runs,
+   so a listener throw on that seed is an ordinary uncaught report - the
+   adopted law for a later failure whose caller cannot receive it (round
+   2) - and the registration keeps receiving deltas on a baseline its
+   listener never held. A probe confirmed the behavior, including the
+   later deltas. The merge base propagated the seed exception through
+   the enclosing dispatch, which is the rethrow contract this change
+   retired. Whether a failed baseline should retire the registration -
+   new recovery machinery and an explicit deferred-setup contract - or
+   stay with the DOM model is a maintainer's choice. Presented with the
+   probe; not fixed here.
+
+### Ledger totals (30 findings)
 
 fixed-now 22; confirmed-open 3 (the cross-adapter witnesses, recorded
-as open limits in the coverage map with owners); design-decision 1
+as open limits in the coverage map with owners); design-decision 3
 (Opus's proposal: an internal live-query subscriber's throw now leaves
-that query silently missing its batch — presented to the maintainer,
+that query silently missing its batch, and the seventh round's two
+drain-and-seed timing corners above, each presented with its probe,
 out of this change's scope); refuted 1 (the `requestSnapshot` half of
 the release finding, kept as the demand path's owned failure signal);
 duplicate 1 (the sixth round's inline finding, the same repair as its
