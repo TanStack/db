@@ -83,8 +83,9 @@ import type { Collection } from '../../src/collection/index.js'
 // or a cleanup of the source with its dependents, which ends the history.
 // `resolve` drops a failure of a source that is not loading, a mount of a
 // mounted peer, a reload of an unmounted peer or while the source still
-// loads, a `reload-write` of a peer that is not held, and a drain step of a
-// peer whose reload reconciles no changes or selects no row.
+// loads, a `reload-write` of a peer that is not held, a drain step of a
+// peer whose reload reconciles no changes or selects no row, and a second
+// direct dance of a peer that already danced one.
 
 const TEAMS = [`a`, `b`] as const
 type Team = (typeof TEAMS)[number]
@@ -111,6 +112,15 @@ type Step =
   // reattached subscriber seeds from the restored rows and must receive no
   // delete from the retired attachment.
   | { kind: `reload-drain-detach`; peer: number }
+  // The reload's ready listener inserts a row, which queues behind the
+  // reconciliation; during the drain of that insert, one of two
+  // registrations of the same direct subscriber function deletes a row,
+  // retires, and - along the resubscribe axis - registers that same
+  // function again. A queued delivery belongs to the registration that
+  // queued it, not to the function it shares: the retired registration's
+  // delete must not reach its replacement, and the surviving registration
+  // must keep every delivery its own subscription queued.
+  | { kind: `reload-drain-shared`; peer: number; resubscribe: boolean }
   | { kind: `cleanup` }
 type FailureHistory = {
   start: `fails` | `loading`
@@ -145,6 +155,11 @@ const failureHistory: fc.Arbitrary<FailureHistory> = fc.record({
       fc.record({ kind: fc.constant(`reload-delete` as const), peer }),
       fc.record({ kind: fc.constant(`reload-drain-write` as const), peer }),
       fc.record({ kind: fc.constant(`reload-drain-detach` as const), peer }),
+      fc.record({
+        kind: fc.constant(`reload-drain-shared` as const),
+        peer,
+        resubscribe: fc.boolean(),
+      }),
       fc.record({ kind: fc.constant(`cleanup` as const) }),
     ),
     { maxLength: 8 },
@@ -175,6 +190,13 @@ const failureHistory: fc.Arbitrary<FailureHistory> = fc.record({
 //   delete and restore cancel in the source, and a granular subscriber that
 //   releases its subscription between them seeds from the restored rows when
 //   it subscribes again, receiving no delete from its retired attachment.
+// - A queued delivery belongs to the registration that queued it, not to the
+//   function two registrations share: a direct subscriber's two
+//   registrations of one function receive the reconciliation once (the
+//   delivery set collapses them), and each of their queued deliveries runs
+//   for that registration alone - the retired one's delete reaches no
+//   replacement, and the survivor's deliveries are never dropped for a
+//   retirement that is not its own.
 
 type Row = { id: string; team: Team }
 type PlanStep =
@@ -192,6 +214,13 @@ type PlanStep =
       peer: number
       row: Row
       target: Row
+    }
+  | {
+      kind: `reload-drain-shared`
+      peer: number
+      row: Row
+      target: Row
+      resubscribe: boolean
     }
   | { kind: `cleanup` }
 type FailurePlan = {
@@ -219,6 +248,7 @@ type FailureState =
   | `write in a reload's ready notification`
   | `write in a reload's drain`
   | `an observer reattaches during a reload's drain`
+  | `two registrations of one callback share a reload's drain`
   | `delete in a reload's ready notification`
   | `reload reconciliation delivers to a throwing subscriber`
   | `cleanup ends a view that holds rows`
@@ -234,6 +264,7 @@ const states: ReadonlyArray<FailureState> = [
   `write in a reload's ready notification`,
   `write in a reload's drain`,
   `an observer reattaches during a reload's drain`,
+  `two registrations of one callback share a reload's drain`,
   `delete in a reload's ready notification`,
   `reload reconciliation delivers to a throwing subscriber`,
   `cleanup ends a view that holds rows`,
@@ -241,6 +272,8 @@ const states: ReadonlyArray<FailureState> = [
 type FailureExpected = {
   checkpoints: Array<{ checkpoint: string; peers: Array<PeerOwed> }>
   reached: Set<FailureState>
+  /** Marker deliveries the direct dance counted, by peer. */
+  direct: Record<string, Record<string, number>>
 }
 
 const rowValue = (row: Row) => JSON.stringify({ id: row.id, team: row.team })
@@ -260,6 +293,8 @@ function replay(history: FailureHistory): {
   const deletedWhileHeld = new Map<number, boolean>()
   // The rows each peer's granular subscriber folds to after a cleanup.
   const folded = new Map<number, Array<string>>()
+  // Marker deliveries each peer's direct dance counted, by peer id.
+  const direct: Record<string, Record<string, number>> = {}
   const selection = (index: number) =>
     rows
       .filter((row) => row.team === history.peers[index])
@@ -423,6 +458,42 @@ function replay(history: FailureHistory): {
             }
             pooledRead = true
           }
+        } else if (raw.kind === `reload-drain-shared`) {
+          // The dance needs what the detach dance needs, and a peer that has
+          // not danced yet: two registrations of one direct function retire
+          // and re-register around a delete and restore during the drain.
+          const heldRows = held.get(raw.peer)
+          const reconciles =
+            heldRows !== undefined &&
+            JSON.stringify(heldRows) !== JSON.stringify(selection(raw.peer))
+          if (
+            reconciles &&
+            selected &&
+            direct[String(raw.peer)] === undefined
+          ) {
+            reload(raw.peer)
+            reached.add(`two registrations of one callback share a reload's drain`)
+            const row = { id: `r${next++}`, team: history.peers[raw.peer]! }
+            rows = [...rows, row]
+            // The dance's delete and restore cancel, so the rows end where
+            // they began. The registrations count only their dance's markers:
+            // the ready insert reaches both live registrations (and the
+            // replacement's seed, when it re-registers with the initial
+            // state), while the delete reaches only the surviving
+            // registration - the retired one's queued delete is dropped.
+            direct[String(raw.peer)] = {
+              [`insert:${row.id}`]: raw.resubscribe ? 3 : 2,
+              [`delete:${selected.id}`]: 1,
+            }
+            planned = {
+              kind: `reload-drain-shared`,
+              peer: raw.peer,
+              row,
+              target: selected,
+              resubscribe: raw.resubscribe,
+            }
+            pooledRead = true
+          }
         } else if (selected) {
           // The delete reaches the view after the reload's own changes,
           // which insert that row.
@@ -462,7 +533,7 @@ function replay(history: FailureHistory): {
   }
   return {
     plan: { history, mounted, steps },
-    expected: { checkpoints, reached },
+    expected: { checkpoints, reached, direct },
   }
 }
 
@@ -561,6 +632,8 @@ async function runFailure(
   // around a delete and restore, observed so a history that skips one cannot
   // credit its declared state.
   let drainDances = 0
+  // The marker deliveries each peer's direct dance counted, by peer id.
+  const directDeliveries: Record<string, Record<string, number>> = {}
   // Batches a reload reconciliation delivered to a throwing subscriber.
   let reconcileBatches = 0
   // Whether a view's own reload is reconciling its held rows right now.
@@ -763,7 +836,8 @@ async function runFailure(
         step.kind === `reload-write` ||
         step.kind === `reload-delete` ||
         step.kind === `reload-drain-write` ||
-        step.kind === `reload-drain-detach`
+        step.kind === `reload-drain-detach` ||
+        step.kind === `reload-drain-shared`
       ) {
         const entry = peers.get(step.peer)!
         const write = step.kind === `reload` ? undefined : step
@@ -796,6 +870,78 @@ async function runFailure(
           // delete that reaches the retired attachment's successor shows as
           // a delete of a row the reattached subscriber holds.
           drainDancers.get(step.peer)?.arm(write.row, write.target)
+          off.push(
+            (entry.view as unknown as Collection).on(
+              `status:change`,
+              ({ status }) => {
+                if (written || status !== `ready`) return
+                written = true
+                source.insert(write.row)
+              },
+            ),
+          )
+        } else if (write?.kind === `reload-drain-shared`) {
+          // Two registrations of one direct subscriber function, subscribed
+          // for this step alone. They count only the dance's markers: the
+          // ready listener's insert and the dance's delete of its target.
+          // The dance fires on the first registration's own queued insert
+          // batch, during the drain - it deletes the target, retires that
+          // registration, and along the plan's axis registers the same
+          // function again, which seeds from the rows the dance's writes
+          // left - then restores the target. The retired registration's
+          // queued delete must reach no replacement, and the surviving
+          // registration must keep every delivery its own subscription
+          // queued.
+          const counts: Record<string, number> = {}
+          let fired = false
+          const shared = (changes: unknown) => {
+            const batch = (changes ?? []) as Array<{
+              type: string
+              key: string | number
+            }>
+            for (const change of batch) {
+              if (
+                change.key !== write.row.id &&
+                !(change.key === write.target.id && change.type === `delete`)
+              )
+                continue
+              const key = `${change.type}:${String(change.key)}`
+              counts[key] = (counts[key] ?? 0) + 1
+            }
+            if (fired || !batch.some((change) => change.key === write.row.id))
+              return
+            fired = true
+            source.remove(write.target)
+            directStops[0]()
+            if (write.resubscribe) {
+              directStops[0] = (
+                entry.view as unknown as {
+                  subscribeChanges: (
+                    callback: (changes: unknown) => void,
+                    options: { includeInitialState?: boolean },
+                  ) => { unsubscribe: () => void }
+                }
+              ).subscribeChanges(shared, { includeInitialState: true })
+                .unsubscribe
+            }
+            source.insert(write.target)
+          }
+          const directStops: Array<() => void> = [
+            (entry.view as unknown as {
+              subscribeChanges: (callback: (changes: unknown) => void) => {
+                unsubscribe: () => void
+              }
+            }).subscribeChanges(shared).unsubscribe,
+            (entry.view as unknown as {
+              subscribeChanges: (callback: (changes: unknown) => void) => {
+                unsubscribe: () => void
+              }
+            }).subscribeChanges(shared).unsubscribe,
+          ]
+          off.push(() => {
+            for (const stop of directStops) stop()
+            directDeliveries[String(step.peer)] = counts
+          })
           off.push(
             (entry.view as unknown as Collection).on(
               `status:change`,
@@ -846,6 +992,7 @@ async function runFailure(
       drainDances,
       reconcileBatches,
     })
+    observe(`direct drain deliveries`, directDeliveries)
   }, [
     () =>
       peers.forEach(({ observer, granular }, index) => {
@@ -925,6 +1072,22 @@ function checkFailure(
         `the detach dance was not observed: ${reports.drainDances} dances`,
         `pooled view over a failed source`,
       )
+  }
+  // The declared state's events, observed: a direct dance must have counted
+  // its markers - every live registration's insert of the ready listener's
+  // row (and the replacement's seed), and one delete, the surviving
+  // registration's alone.
+  if (expected.reached.has(`two registrations of one callback share a reload's drain`)) {
+    const direct = trace.find(
+      (entry) => entry.checkpoint === `direct drain deliveries`,
+    )?.value as Record<string, Record<string, number>> | undefined
+    const wrong = differs(
+      `direct drain deliveries`,
+      `a queued delivery belongs to the registration that queued it`,
+      direct,
+      expected.direct,
+    )
+    if (wrong) return wrong
   }
   if (
     expected.reached.has(
@@ -1017,6 +1180,7 @@ const DELETE_HELD = `a row a view holds is deleted, then the view reloads`
 const WRITE_ON_READY = `a ready listener writes during a reload`
 const DRAIN_WRITE = `a change listener writes during a reload's drain`
 const DRAIN_DETACH = `a subscriber reattaches during a reload's drain`
+const DRAIN_SHARED = `two registrations of one callback share a reload's drain`
 const DELETE_ON_READY = `a ready listener deletes a row the reload brings in`
 const CLEANUP_HELD = `a cleanup ends a view that holds rows`
 
@@ -1093,6 +1257,48 @@ oracleProperty({
           steps: [
             { kind: `insert`, team: `a` } as Step,
             { kind: `reload-drain-detach`, peer: 0 } as Step,
+            ...generated.steps,
+          ].slice(0, 8),
+        }),
+      },
+      {
+        name: `${DRAIN_SHARED}: the retired registration re-registers`,
+        enters: [
+          `two registrations of one callback share a reload's drain`,
+          `reload reconciliation delivers to a throwing subscriber`,
+        ],
+        build: (generated): FailureHistory => ({
+          start: `fails`,
+          peers: [`a`, ...generated.peers.slice(1)],
+          mounted: 1,
+          steps: [
+            { kind: `insert`, team: `a` } as Step,
+            {
+              kind: `reload-drain-shared`,
+              peer: 0,
+              resubscribe: true,
+            } as Step,
+            ...generated.steps,
+          ].slice(0, 8),
+        }),
+      },
+      {
+        name: `${DRAIN_SHARED}: the survivor keeps its delivery`,
+        enters: [
+          `two registrations of one callback share a reload's drain`,
+          `reload reconciliation delivers to a throwing subscriber`,
+        ],
+        build: (generated): FailureHistory => ({
+          start: `fails`,
+          peers: [`a`, ...generated.peers.slice(1)],
+          mounted: 1,
+          steps: [
+            { kind: `insert`, team: `a` } as Step,
+            {
+              kind: `reload-drain-shared`,
+              peer: 0,
+              resubscribe: false,
+            } as Step,
             ...generated.steps,
           ].slice(0, 8),
         }),
@@ -1282,6 +1488,41 @@ oracleProperty({
             : entry,
         ),
       ),
+    },
+    {
+      // A guard keyed on the callback's identity delivers the retired
+      // registration's queued delete to its replacement (two marker deletes)
+      // or drops the survivor's (none); the count comparison must reject
+      // both.
+      name: `a retired registration's queued delete reaches no replacement`,
+      law: `a queued delivery belongs to the registration that queued it`,
+      history: {
+        constructed: `${DRAIN_SHARED}: the retired registration re-registers`,
+      },
+      corrupt: (trace) =>
+        trace.some((entry) => entry.checkpoint === `direct drain deliveries`)
+          ? trace.map((entry) => {
+              if (entry.checkpoint !== `direct drain deliveries`) return entry
+              const value = entry.value as Record<
+                string,
+                Record<string, number>
+              >
+              return {
+                ...entry,
+                value: Object.fromEntries(
+                  Object.entries(value).map(([peer, counts]) => [
+                    peer,
+                    Object.fromEntries(
+                      Object.entries(counts).map(([key, count]) => [
+                        key,
+                        key.startsWith(`delete:`) ? count + 1 : count,
+                      ]),
+                    ),
+                  ]),
+                ),
+              }
+            })
+          : undefined,
     },
     {
       name: `a reloaded view stays empty`,

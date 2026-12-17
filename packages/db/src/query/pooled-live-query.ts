@@ -741,15 +741,19 @@ class PooledLiveQuery {
     // A released partition refills its group here, so seed the filter after.
     this.partition.subscribe()
     const deliver = this.passes ? this.filterChanges(callback) : callback
+    let subscribed = true
     // A held view delivers none of its group's changes.
     const listener: Listener = (changes) => {
       if (this.hold) return
       if (this.waiting)
-        // A queued delivery belongs to this subscription: one that retires
-        // before the drain runs it must not publish to the listener that
-        // replaced it, which seeds from the rows the queue's writes left.
+        // A queued delivery belongs to this registration, not to the
+        // callback two registrations can share: one that retires before
+        // the drain runs it must not publish to the registration that
+        // replaced it, which seeds from the rows the queue's writes left,
+        // and a registration that survives a peer's retirement still
+        // receives its own.
         this.waiting.push(() => {
-          if (this.deliveries.has(deliver)) deliver(changes)
+          if (subscribed) deliver(changes)
         })
       else deliver(changes)
     }
@@ -757,7 +761,6 @@ class PooledLiveQuery {
     this.partition.addListener(group, listener)
     this.deliveries.add(deliver)
     this.listenerCount++
-    let subscribed = true
     const unsubscribe = () => {
       if (!subscribed) return
       subscribed = false

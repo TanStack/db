@@ -243,14 +243,48 @@ Two findings on the autofix head (`08559aeff`).
    corruption calibration must fail the same law. Wholesale mode suppresses
    setup delivery and stays outside this property.
 
-### Ledger totals (25 findings)
+### Sixth CodeRabbit round (PR #2607, 2026-12-17)
 
-fixed-now 21; confirmed-open 3 (the cross-adapter witnesses, recorded
+Three findings on the CI-green head (`4a88d3154`), all against the fifth
+round's queued-delivery guard: it asked the delivery set whether the
+callback was still registered, and the set identifies a direct
+subscription by its callback, which two registrations share.
+
+1. **The guard keyed on callback identity** (architecture, minor, with an
+   inline twin; confirmed by probe on the real pooled path): a direct
+   subscriber that unsubscribes and resubscribes the same function re-adds
+   the shared set entry, so the retired registration's queued delete
+   passed the guard and phantomed into the replacement (its seed had the
+   restored row; the probe showed two marker deletes where one was owed);
+   and of two registrations of one function, the first's unsubscribe
+   removed the shared entry, so the survivor's queued deliveries - the
+   ready insert, the delete, the restore - were all dropped. The merge
+   base ran every surviving registration's queued delivery; the head
+   could end a reload having delivered a source change to no direct
+   subscriber. Closed: a queued run now checks its own registration's
+   liveness flag, so a retired registration's delivery is dropped and a
+   survivor's runs. The failure oracle gained a `reload-drain-shared`
+   dimension (two registrations of one direct function, one retiring
+   during the drain, crossed with re-registering that function with
+   initial-state delivery): RED on the defect at a marker-delivery count
+   comparison, GREEN after, the membership-guard mutant fails it (nine
+   units), and the guardless mutant fails both it and the round-5
+   granular fold. A calibration that counts the retired registration's
+   phantom delete must fail.
+2. **The inline finding** proposes the same repair (check the attachment's
+   liveness flag instead of set membership): a duplicate of the first,
+   kept as the concrete fix the first round's wording asked for.
+
+### Ledger totals (28 findings)
+
+fixed-now 22; confirmed-open 3 (the cross-adapter witnesses, recorded
 as open limits in the coverage map with owners); design-decision 1
 (Opus's proposal: an internal live-query subscriber's throw now leaves
 that query silently missing its batch — presented to the maintainer,
 out of this change's scope); refuted 1 (the `requestSnapshot` half of
-the release finding, kept as the demand path's owned failure signal).
+the release finding, kept as the demand path's owned failure signal);
+duplicate 1 (the sixth round's inline finding, the same repair as its
+architecture finding, with the concrete liveness-flag fix kept).
 Stale 0.
 
 A follow-up sweep over the reviewed head found two regressions in the
@@ -294,14 +328,15 @@ suites (`live-query-observer-history`, `ordered-source-loader`,
 `oracle-gaps --env-prefix TANSTACK_DB_ORACLE --package packages/db
 --source src/collection/changes.ts,src/collection/subscription.ts,src/live-query-observer.ts,src/scheduler.ts,src/query/pooled-live-query.ts,src/utils/callbacks.ts`
 runs against the pushed head on the Arca host `arca.ssh`, report
-`db2602-gap9`; its summary is bound to that head and covers every changed
+`db2602-gap10`; its summary is bound to that head and covers every changed
 delivery function, including `publishSnapshot`, `publishReplayRows`, and
 `flushPublications`. Earlier runs were discarded: the partial runs on
 intermediate heads (`db2602-gap` through `-gap6`) moved under the tree
 (the first four also omitted `subscription.ts` and
 `live-query-observer.ts` from `--source`), `db2602-gap7` exhausted its
 8 GiB Node heap mid-baseline (the runner now gets 24 GiB), and
-`db2602-gap8` was stopped when the fifth round moved the head again.
+`db2602-gap8` and `-gap9` were stopped when the fifth and sixth rounds
+moved the head again.
 
 ## Removed tests
 
