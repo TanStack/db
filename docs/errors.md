@@ -218,7 +218,7 @@ getKey returned an invalid key type. Expected string or number, but got object: 
 Development builds show the full message. For example:
 
 ```text
-A row was deleted while a snapshot of the Collection read it. A comparator must not change the Collection it orders.
+The Collection changed while a snapshot read it: a row the snapshot chose was deleted, or a sync write removed a key from the order it was reading. A comparator must not change the Collection it orders. A truncate listener runs while its commit is applied, so a read there can see the commit half done.
 ```
 
 <a id="error-16"></a>

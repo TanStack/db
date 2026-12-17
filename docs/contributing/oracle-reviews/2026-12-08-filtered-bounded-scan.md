@@ -1733,3 +1733,42 @@ remains. The same counting collation makes 999 / 9,999 / 39,999 calls.
   `sqlite-persistence.mixed-kind-order`, the boolean-arity owner and the
   binding-capacity test (two SELECTs) require; the boundary path is one
   extra branch.
+
+## Fourth review fixes (2026-12-16)
+
+Maintainer decisions on the CodeRabbit reviews of `62a0abb1d`, `46e73f0b7`,
+`456a6592c` and `0e8fe85e0`, 2026-12-16 (the ledger's D1 to D8, "go" on the
+recommendations): D1 detect and throw, D2 keep the law, D3, D4 and D6 stated
+limits, D5 reject a non-integer limit, D7 the predicate path, D8 the
+boundary in the demand key. The two tightened law statements (the scan's
+Temporal throw, R2-06/07, and the pending optimistic delete, R2-08) and the
+widened SQLite request domains stand as written.
+
+- **D1** (`c2d866596`): `SortedMap` counts the keys that leave its order,
+  and the stored-row scan and the index build throw
+  `CollectionChangedDuringSnapshotError` when the count moved during the
+  read. `cursor.deleting-order-callback` gained a sync writer and a sync
+  batch; on the parent commit 6 of 399 units failed, and gap run
+  `f27b69364246` killed 8 of 8 mutants on changed lines. Iteration over
+  `collection.keys()` is unchanged ([#2608](https://github.com/TanStack/db/issues/2608)).
+- **D2:** a delete outside the returned prefix may still throw; the law
+  allows the error after any delete, which D1 needs.
+- **D3, D4:** stated limits in the coverage map entry of
+  `cursor.deleting-order-callback`. Error 266 now names a sync write and a
+  `truncate` listener as well as a comparator.
+- **D5, D7** (`0cc67e01f`): `sqlite-persistence.limit-admission` and
+  `sqlite-persistence.cursor-object-boundary`; on the parent commit 37 of 180
+  units failed, all in these two properties.
+- **D6:** a stated limit of `sqlite-persistence.cursor-continuation`; the SQL
+  prefilter is [#2609](https://github.com/TanStack/db/issues/2609).
+- **D8** (`5c9decec9`): `ir-identity.cursor-boundary`; on the parent commit
+  12 of 125 units of the identity oracle failed. M26, the key's
+  `loadSubsetDemand` tag, is open: only the key's exact text shows it.
+- **Branch gaps in the SQLite adapter** (`bb602557c`, `9efc6d5e6`): the
+  `rows.length <= 1` fast path is gone, ties order by a storage-key rank in
+  the one CR-22 sort (999 / 9,999 / 39,999 collation calls at 1k / 10k / 40k
+  rows), and `sqlite-persistence.unbindable-literal` judges that a WHERE
+  with a literal SQLite cannot bind rejects before any read, wherever the
+  literal sits (authority: the #1997 commit "validate SQLite predicate
+  bindings before fallback"). Gap run `68f6d0b0cded` killed 65 of 65
+  mutants on the branch's changed lines.
