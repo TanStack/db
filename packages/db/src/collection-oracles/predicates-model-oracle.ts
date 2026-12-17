@@ -13,8 +13,10 @@
  * guide's "Comparison semantics" states: a comparison with `null` is
  * UNKNOWN, `not` keeps UNKNOWN, and a row is selected only when every filter
  * is TRUE. `inArray` is SQL's `= ANY`: an empty list is FALSE even for a null
- * value, so `not(inArray(email, []))` selects the null rows too (Decision by
- * Kyle Mathews (GitHub KyleAMathews), 2026-12-17). `like` and `ilike` follow PostgreSQL: `%` matches any run of
+ * value, so `not(inArray(email, []))` selects the null rows too, and a null
+ * item turns a non-match into UNKNOWN, so `not(inArray(age, [30, null]))`
+ * selects no row (Decision by Kyle Mathews (GitHub KyleAMathews),
+ * 2026-12-17). `like` and `ilike` follow PostgreSQL: `%` matches any run of
  * characters and `_` any one, newlines included; `ilike` and `lower()` fold
  * case. An ordered history sorts by a field whose fixture values are
  * distinct, with strings in lexical order (`stringSort: 'lexical'`, UTF-16
@@ -51,7 +53,11 @@ export type Predicate =
       lower: boolean
       pattern: Array<string>
     }
-  | { kind: `in`; field: string; values: Array<number | bigint | StringValue> }
+  | {
+      kind: `in`
+      field: string
+      values: Array<number | bigint | StringValue | null>
+    }
   | { kind: `isNull`; field: string }
   | { kind: `not`; arg: Predicate }
   | { kind: `and` | `or`; args: Array<Predicate> }
@@ -204,9 +210,15 @@ export function evaluate(
       if (predicate.values.length === 0) return false
       const value = fieldOf(row, predicate.field)
       if (value === null || value === undefined) return null
-      return predicate.values.some(
-        (candidate) => comparableOf(candidate, rows) === value,
+      if (
+        predicate.values.some(
+          (candidate) =>
+            candidate !== null && comparableOf(candidate, rows) === value,
+        )
       )
+        return true
+      // A null item turns a non-match into UNKNOWN, as `1 = ANY('{2,NULL}')`.
+      return predicate.values.includes(null) ? null : false
     }
     case `isNull`:
       return fieldOf(row, predicate.field) === null

@@ -5,6 +5,9 @@
  * it: rerun with that `TZ` to reproduce. The zones include half-hour and
  * quarter-hour offsets and both sides of the date line. Call it in the e2e
  * Vitest config, before the workers start, so they inherit it.
+ *
+ * The zone is outside the oracle seed: to compare two gap reports or replays
+ * with a fixed seed, also set the same `TZ` for both.
  */
 const zones = [
   `UTC`,

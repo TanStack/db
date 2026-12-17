@@ -8,7 +8,7 @@ import { createNodeSQLitePersistence } from '@tanstack/node-db-sqlite-persistenc
 import {
   captureSeedData,
   generateSeedData,
-} from '@tanstack/db/collection-oracles'
+} from '@tanstack/db/collection-oracles/fixture'
 import { BetterSqlite3SQLiteDriver } from '../../node-db-sqlite-persistence/src/node-driver'
 import {
   createElectronSQLitePersistence,

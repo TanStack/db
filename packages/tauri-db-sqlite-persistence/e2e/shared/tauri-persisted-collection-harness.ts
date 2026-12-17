@@ -2,7 +2,7 @@ import { BTreeIndex, createCollection } from '@tanstack/db'
 import {
   captureSeedData,
   generateSeedData,
-} from '@tanstack/db/collection-oracles'
+} from '@tanstack/db/collection-oracles/fixture'
 import { persistedCollectionOptions } from '../../src'
 import type { Collection } from '@tanstack/db'
 import type {

@@ -44,7 +44,8 @@
  * on: no row selected, a negated comparison over a null field, a bigint
  * beyond 2^53, a bigint range across digit lengths, a pattern across a
  * newline, an empty `inArray`, nested boolean
- * logic, an empty `inArray` over a field that holds null, and an ordered
+ * logic, an empty `inArray` over a field that holds null, a negated
+ * membership whose list holds null, and an ordered
  * window. The 43 persisted-host regressions are fixed
  * histories of the same grammar. The model (predicates-model-oracle.ts)
  * evaluates each history over the fixture rows that the driver recorded; the
@@ -160,6 +161,13 @@ const shapes: Record<FixtureTable, TableShape> = {
   },
 }
 
+/** A membership list item, now and then null (SQL's `= ANY` with a NULL). */
+const withNull = <T>(item: fc.Arbitrary<T>): fc.Arbitrary<T | null> =>
+  fc.oneof(
+    { weight: 5, arbitrary: item },
+    { weight: 1, arbitrary: fc.constant(null) },
+  )
+
 function leafArbitrary(table: FixtureTable): fc.Arbitrary<Predicate> {
   const shape = shapes[table]
   const strings = stringTemplates[table]
@@ -175,7 +183,7 @@ function leafArbitrary(table: FixtureTable): fc.Arbitrary<Predicate> {
       fc.record({
         kind: fc.constant(`in` as const),
         field: fc.constant(field),
-        values: fc.array(values, { maxLength: 3 }),
+        values: fc.array(withNull(values), { maxLength: 3 }),
       }),
     )
   }
@@ -208,7 +216,7 @@ function leafArbitrary(table: FixtureTable): fc.Arbitrary<Predicate> {
       fc.record({
         kind: fc.constant(`in` as const),
         field: fc.constant(field),
-        values: fc.array(stringValue(templates), { maxLength: 3 }),
+        values: fc.array(withNull(stringValue(templates)), { maxLength: 3 }),
       }),
     )
     if (field !== `id` && field !== `userId`)
@@ -334,9 +342,25 @@ const states = [
   `pattern across a newline`,
   `empty inArray`,
   `empty inArray over a null field`,
+  `negated membership with a null item`,
   `nested boolean logic`,
   `ordered window`,
 ] as const
+
+/** The memberships under an odd number of negations, where SQL's rules matter. */
+function negatedMemberships(
+  filters: ReadonlyArray<Predicate>,
+  negated = false,
+): Array<Extract<Predicate, { kind: `in` }>> {
+  return filters.flatMap((predicate) => {
+    if (predicate.kind === `in`) return negated ? [predicate] : []
+    if (predicate.kind === `not`)
+      return negatedMemberships([predicate.arg], !negated)
+    if (predicate.kind === `and` || predicate.kind === `or`)
+      return negatedMemberships(predicate.args, negated)
+    return []
+  })
+}
 
 function predicates(history: PredicateHistory): Array<Predicate> {
   const all: Array<Predicate> = []
@@ -423,15 +447,16 @@ function reachedStates(
     reached.push(`pattern across a newline`)
   if (all.some((p) => p.kind === `in` && p.values.length === 0))
     reached.push(`empty inArray`)
+  const negated = negatedMemberships(history.wheres)
   if (
-    all.some(
+    negated.some(
       (p) =>
-        p.kind === `in` &&
-        p.values.length === 0 &&
-        fixture?.some((row) => row[p.field] === null),
+        p.values.length === 0 && fixture?.some((row) => row[p.field] === null),
     )
   )
     reached.push(`empty inArray over a null field`)
+  if (negated.some((p) => p.values.includes(null)))
+    reached.push(`negated membership with a null item`)
   if (history.wheres.some((p) => depth(p) >= 2))
     reached.push(`nested boolean logic`)
   if (history.order?.limit != null && (expected.rows?.length ?? 0) > 0)
@@ -574,6 +599,21 @@ const constructed = [
           },
         },
       ],
+    }),
+  },
+  {
+    // SQL: 30 = ANY('{31,NULL}') is NULL, so NOT selects no row at all.
+    name: `negated membership with a null item`,
+    enters: [`negated membership with a null item`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      table: `users`,
+      wheres: [
+        {
+          kind: `not`,
+          arg: { kind: `in`, field: `age`, values: [31, null] },
+        },
+      ],
+      order: base.table === `users` ? base.order : null,
     }),
   },
   {
@@ -801,6 +841,20 @@ const calibrations = [
         ([, row]) => row.email !== null && row.content !== null,
       )
       return kept.length === rows.length ? undefined : kept
+    }),
+  },
+  {
+    // A list that drops its null item, as a PostgREST NOT IN would: the
+    // negation then selects every row the list does not name.
+    name: `a negated membership that ignores its null item`,
+    law: predicatesLaw.statement,
+    history: { constructed: `negated membership with a null item` },
+    corrupt: corruptRows((rows, fixture) => {
+      if (rows.length > 0) return undefined
+      return fixture
+        .filter((row) => row.age !== 31)
+        .slice(0, 3)
+        .map((row): [string, EncodedRow] => [row.id as string, row])
     }),
   },
   {

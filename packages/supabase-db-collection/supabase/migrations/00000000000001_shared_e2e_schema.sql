@@ -12,9 +12,12 @@
 -- with `parse` and back with `serialize`; a filter or order on a parsed column
 -- runs in the collection, so the text form's order does not matter.
 --
--- Text columns use the "C" collation, the code-unit order of a query's
--- `stringSort: 'lexical'`: an adapter pushes a query's string order to the
--- database and assumes the database collates the same way.
+-- Text columns use the "C" collation, the byte order of UTF-8, which is
+-- code-point order. A query's `stringSort: 'lexical'` compares UTF-16 code
+-- units; the two orders agree except between a character above U+FFFF and
+-- one from U+E000 to U+FFFF, which the generated fixtures do not hold. An
+-- adapter pushes a query's string order to the database and assumes the
+-- database collates the same way.
 --
 -- Timestamps are timestamptz, not timestamp: PostgREST and Realtime render
 -- timestamptz values with a UTC offset, so `new Date(value)` and the ISO

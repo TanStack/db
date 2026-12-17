@@ -384,17 +384,24 @@ export function truthOf(expression: EncodedExpression, row: EncodedRow): Truth {
         ? likeMatches(value, pattern)
         : likeMatches(value.toLowerCase(), pattern.toLowerCase())
     }
+    // SQL's `value = ANY(list)`: an empty list is FALSE, a null value is
+    // UNKNOWN, and a null item turns a non-match into UNKNOWN (Decision by
+    // Kyle Mathews (GitHub KyleAMathews), 2026-12-17).
     case `in`: {
       const [value, list] = args.map((arg) => valueOf(arg, row))
-      if (value === null || value === undefined) return null
-      return (list as Array<unknown>).some(
-        (candidate) =>
-          (typeof candidate === `object` &&
-          candidate !== null &&
-          `date` in candidate
-            ? (candidate as { date: number }).date
-            : candidate) === value,
+      const items = (list as Array<unknown>).map((candidate) =>
+        typeof candidate === `object` &&
+        candidate !== null &&
+        `date` in candidate
+          ? (candidate as { date: number }).date
+          : candidate,
       )
+      if (items.length === 0) return false
+      if (value === null || value === undefined) return null
+      if (items.includes(value)) return true
+      return items.some((item) => item === null || item === undefined)
+        ? null
+        : false
     }
     default:
       throw new Error(`the model has no rule for the request operator ${fn}`)

@@ -56,49 +56,6 @@ export async function waitForQueryData<T extends object>(
   })
 }
 
-export function assertCollectionSize<T extends object>(
-  collection: Collection<T>,
-  expectedSize: number,
-  message?: string,
-) {
-  expect(collection.size, message).toBe(expectedSize)
-}
-
-export function assertAllItemsMatch<T extends object>(
-  collection: Collection<T>,
-  predicate: (item: T) => boolean,
-  message?: string,
-) {
-  const items = Array.from(collection.state.values())
-  const failingItems = items.filter((item) => !predicate(item))
-
-  if (failingItems.length > 0) {
-    throw new Error(
-      message ??
-        `${failingItems.length} item(s) did not match predicate: ${JSON.stringify(failingItems[0], (_key, value: unknown) => (typeof value === `bigint` ? `${value}n` : value))}`,
-    )
-  }
-}
-
-export function assertSorted<T, K extends keyof T>(
-  items: Array<T>,
-  field: K,
-  direction: `asc` | `desc` = `asc`,
-  message?: string,
-) {
-  for (let i = 1; i < items.length; i++) {
-    const prev = items[i - 1]![field]
-    const curr = items[i]![field]
-
-    if (direction === `asc` ? prev > curr : prev < curr) {
-      throw new Error(
-        message ??
-          `Items not sorted ${direction === `asc` ? `ascending` : `descending`} by ${String(field)}: ${String(prev)} then ${String(curr)} at index ${i}`,
-      )
-    }
-  }
-}
-
 /**
  * Run `run`, then clean up every query that it registered with `own`, even
  * when it throws. A single failure is rethrown as is; several are combined.

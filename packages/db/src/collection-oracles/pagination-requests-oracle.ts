@@ -119,13 +119,23 @@ function reachedStates(
   )
     reached.push(severalTerms)
   if (history.wheres.length > 0 && requests.length > 0) reached.push(filtered)
+  // A limited request whose first term orders a field that holds null in
+  // some fixture row: there the null placement chooses the window's rows.
+  const nullable = new Set(
+    (fixtureOf(trace) ?? []).flatMap((row) =>
+      Object.keys(row).filter((field) => row[field] === null),
+    ),
+  )
   if (
-    requests.some((request) => request.limit !== null) &&
-    history.terms.some((term) =>
-      [`email`, `content`, `deletedAt`, `publishedAt`].includes(
-        term.fields[0]!,
-      ),
-    )
+    requests.some((request) => {
+      const first = request.orderBy?.[0]?.expr
+      return (
+        request.limit !== null &&
+        first !== undefined &&
+        `ref` in first &&
+        nullable.has(first.ref.at(-1)!)
+      )
+    })
   )
     reached.push(nullableOrder)
   return reached
@@ -186,7 +196,16 @@ const constructed = [
     enters: [filtered, severalTerms],
     build: (base: PaginationHistory): PaginationHistory => ({
       table: `users`,
-      wheres: [{ kind: `compare`, op: `eq`, field: `isActive`, value: true }],
+      // Rejects exactly the Users whose email is null.
+      wheres: [
+        {
+          kind: `like`,
+          op: `like`,
+          field: `email`,
+          lower: false,
+          pattern: [`%`],
+        },
+      ],
       terms: [
         { ...optionsOf(base), fields: [`age`] },
         { ...optionsOf(base), fields: [`id`] },
@@ -294,6 +313,23 @@ const calibrations = [
             }
           : undefined,
       true,
+    ),
+  },
+  {
+    // NOT of an empty membership selects every row, null emails included,
+    // which the history's filter rejects.
+    name: `a request whose empty inArray selects the null rows`,
+    law: requestsLaw.statement,
+    history: { constructed: filtered },
+    corrupt: corruptFirstRequest(
+      (request) => ({
+        ...request,
+        where: {
+          fn: `not`,
+          args: [{ fn: `in`, args: [{ ref: [`email`] }, { val: [] }] }],
+        },
+      }),
+      false,
     ),
   },
   {

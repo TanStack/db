@@ -135,7 +135,8 @@ type Filter =
   | { kind: `label-gt`; value: string }
   | { kind: `upper`; value: string }
   | { kind: `isNull`; column: Column }
-  | { kind: `in`; ids: Array<number> }
+  /** A null item makes a non-match UNKNOWN, as SQL's `= ANY` does */
+  | { kind: `in`; ids: Array<number | null> }
   | { kind: `not`; inner: Filter }
   | { kind: `and` | `or`; left: Filter; right: Filter }
 
@@ -249,7 +250,13 @@ const filter: fc.Arbitrary<Filter> = fc.letrec<{ filter: Filter }>((tie) => ({
       weight: 3,
       arbitrary: fc.record({
         kind: fc.constant(`in` as const),
-        ids: fc.uniqueArray(fc.integer({ min: 1, max: 12 }), { maxLength: 3 }),
+        ids: fc.uniqueArray(
+          fc.oneof(
+            { weight: 4, arbitrary: fc.integer({ min: 1, max: 12 }) },
+            { weight: 1, arbitrary: fc.constant(null) },
+          ),
+          { maxLength: 3 },
+        ),
       }),
     },
     {
@@ -368,6 +375,7 @@ const REACH_STATES = [
   `null-bounds`,
   `zero-limit-null-offset`,
   `unpushable-filter`,
+  `negated-null-membership`,
   `empty-select`,
   `plain-select-field`,
   `windowed-source`,
@@ -665,7 +673,10 @@ interface QueryObservation {
   route: Route
 }
 
-const isPushableFilter = (spec: Filter | undefined): boolean => {
+const isPushableFilter = (
+  spec: Filter | undefined,
+  negated = false,
+): boolean => {
   // A text range compares by the database collation on the server and by
   // JavaScript order in TanStack DB, so the Collection's reads keep it local
   // and the aggregate route must too.
@@ -679,11 +690,20 @@ const isPushableFilter = (spec: Filter | undefined): boolean => {
     // through parse").
     case `isNull`:
       return !CONVERTED_COLUMNS.includes(spec.column)
+    // PostgREST's list cannot hold null. Without negation, dropping the null
+    // item excludes the same rows (UNKNOWN and FALSE both exclude); under
+    // negation the non-matches are UNKNOWN, which PostgREST's NOT IN would
+    // select, so that membership stays in TanStack DB.
+    case `in`:
+      return !(negated && spec.ids.includes(null))
     case `not`:
-      return isPushableFilter(spec.inner)
+      return isPushableFilter(spec.inner, !negated)
     case `and`:
     case `or`:
-      return isPushableFilter(spec.left) && isPushableFilter(spec.right)
+      return (
+        isPushableFilter(spec.left, negated) &&
+        isPushableFilter(spec.right, negated)
+      )
     default:
       return true
   }
@@ -733,7 +753,9 @@ export function expectedRoute(spec: AggregateQuery): Route {
 // - `client-route`: production sent no aggregate select;
 // - `converted-column`: an aggregate reads a parsed column with values;
 // - `limit-or-offset`: the query set `limit` or `offset`;
-// - `unpushable-filter`: a filter used `upper`, which PostgREST cannot apply.
+// - `unpushable-filter`: a filter used `upper`, which PostgREST cannot apply;
+// - `negated-null-membership`: a negated membership whose list holds null,
+//   which PostgREST's NOT IN cannot express.
 
 const usesUpper = (spec: Filter | undefined): boolean => {
   switch (spec?.kind) {
@@ -744,6 +766,26 @@ const usesUpper = (spec: Filter | undefined): boolean => {
     case `and`:
     case `or`:
       return usesUpper(spec.left) || usesUpper(spec.right)
+    default:
+      return false
+  }
+}
+
+const negatesNullMembership = (
+  spec: Filter | undefined,
+  negated = false,
+): boolean => {
+  switch (spec?.kind) {
+    case `in`:
+      return negated && spec.ids.includes(null)
+    case `not`:
+      return negatesNullMembership(spec.inner, !negated)
+    case `and`:
+    case `or`:
+      return (
+        negatesNullMembership(spec.left, negated) ||
+        negatesNullMembership(spec.right, negated)
+      )
     default:
       return false
   }
@@ -882,6 +924,10 @@ async function runHistory(
         }
         if ([spec.where, spec.sourceWhere].some(usesUpper))
           observe(`reach`, `unpushable-filter` satisfies ReachState)
+        if (
+          [spec.where, spec.sourceWhere].some((f) => negatesNullMembership(f))
+        )
+          observe(`reach`, `negated-null-membership` satisfies ReachState)
         if (spec.aggregates.length === 0)
           observe(`reach`, `empty-select` satisfies ReachState)
         if (spec.plainField !== undefined)
@@ -954,6 +1000,11 @@ function buildQueries(generated: History): {
     case `client-route`:
     case `unpushable-filter`:
       query.where = { kind: `upper`, value: `A` }
+      break
+    case `negated-null-membership`:
+      // SQL: 1 = ANY('{2,NULL}') is NULL, so NOT selects no row.
+      query.where = { kind: `not`, inner: { kind: `in`, ids: [2, null] } }
+      query.aggregates = [{ fn: `count`, column: `id` }]
       break
     case `limit-or-offset`:
       query.limit = 1

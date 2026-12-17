@@ -124,7 +124,9 @@ export function expressionOf(
     case `in`:
       return inArray(
         row[predicate.field]!,
-        predicate.values.map((value) => valueOf(value, rows)) as never,
+        predicate.values.map((value) =>
+          value === null ? null : valueOf(value, rows),
+        ) as never,
       )
     case `isNull`:
       return isNull(row[predicate.field]!)

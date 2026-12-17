@@ -7,7 +7,7 @@ import BetterSqlite3 from 'better-sqlite3'
 import {
   captureSeedData,
   generateSeedData,
-} from '@tanstack/db/collection-oracles'
+} from '@tanstack/db/collection-oracles/fixture'
 import { createNodeSQLitePersistence, persistedCollectionOptions } from '../src'
 import { runPersistedCollectionConformanceSuite } from '../../db-sqlite-persistence-core/tests/contracts/persisted-collection-conformance-contract'
 import type { Collection } from '@tanstack/db'

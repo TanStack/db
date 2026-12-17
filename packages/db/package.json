@@ -52,10 +52,16 @@
       "import": {
         "types": "./dist/esm/collection-oracles/index.d.ts",
         "default": "./dist/esm/collection-oracles/index.js"
+      }
+    },
+    "./collection-oracles/fixture": {
+      "import": {
+        "types": "./dist/esm/collection-oracles/fixture.d.ts",
+        "default": "./dist/esm/collection-oracles/fixture.js"
       },
       "require": {
-        "types": "./dist/cjs/collection-oracles/index.d.cts",
-        "default": "./dist/cjs/collection-oracles/index.cjs"
+        "types": "./dist/cjs/collection-oracles/fixture.d.cts",
+        "default": "./dist/cjs/collection-oracles/fixture.cjs"
       }
     },
     "./package.json": "./package.json"

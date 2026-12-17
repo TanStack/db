@@ -44,6 +44,11 @@ and its limits. Read them in `node_modules/@tanstack/db/src/collection-oracles/`
   - `@tanstack/oracles` 0.0.7
   - `fast-check` 4
   - `vitest` 4.1 or later. The oracles register their tests with Vitest.
+- An ES module test runtime in Node. `@tanstack/db/collection-oracles` has
+  no CommonJS entry. A harness that runs in a browser, a WebView, or a mobile
+  app can import `captureSeedData` and `generateSeedData` from
+  `@tanstack/db/collection-oracles/fixture`, which needs none of these
+  packages.
 - A backend that can store the fixture tables `users`, `posts`, and
   `comments`, with the field names and value types of the exported
   `OracleUser`, `OraclePost`, and `OracleComment` types. Your adapter must
@@ -267,7 +272,7 @@ the exact rows that a run used:
 import {
   captureSeedData,
   generateSeedData,
-} from '@tanstack/db/collection-oracles'
+} from '@tanstack/db/collection-oracles/fixture'
 
 const fixture = captureSeedData(generateSeedData(), {
   registration: `packages/acme-db-collection/e2e/oracles.e2e.test.ts`,
@@ -277,6 +282,11 @@ const fixture = captureSeedData(generateSeedData(), {
 
 The function writes one `[db-e2e-fixture]` JSON line to the console, or to
 `diagnostics.emit`. The line contains the encoded rows.
+
+Dates that cross the adapter can go wrong only outside UTC. If your e2e
+config picks a time zone for each run, the seed does not include it: set the
+same `TZ` again when you replay a failure or compare two runs with a fixed
+seed.
 
 ## Limits
 

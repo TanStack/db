@@ -97,6 +97,17 @@ function renderComparison(
     if (left.type === 'func' && left.name === 'not' && left.args[0]) {
       return renderComparison(left.args[0], quoteScalars, options)
     }
+    // A null list member turns a non-match into UNKNOWN, which NOT keeps, so
+    // the negation is never TRUE; PostgREST's NOT IN, whose list drops the
+    // null, would select the non-matches. It cannot be pushed.
+    if (
+      left.type === 'func' &&
+      left.name === 'in' &&
+      left.args[1]?.type === 'val' &&
+      Array.isArray(left.args[1].value) &&
+      left.args[1].value.some((value) => value == null)
+    )
+      return null
     // An empty IN is FALSE for every row, null included, as in SQL, so
     // PostgREST's NOT IN () selects every row, as TanStack's does.
     const inner = renderComparison(left, quoteScalars, options)
@@ -115,8 +126,8 @@ function renderComparison(
   if (expr.name === 'in') {
     if (!Array.isArray(right.value)) return null
     // A null list member makes a non-match UNKNOWN, which a filter excludes
-    // as it excludes FALSE, so the server list leaves it out. Under NOT the
-    // server then sends a superset, which the Collection filters again.
+    // as it excludes FALSE, so the server list leaves it out. Under NOT it
+    // is not pushed at all (above).
     const values = Array.from(
       new Set(right.value.filter((value) => value != null)),
     )
@@ -185,8 +196,8 @@ function toFilterString(
   }
   if (expr.name === 'and' || expr.name === 'or') {
     if (expr.args.length === 0) return null
-    // Move NOT down to comparisons with De Morgan's laws. In particular, an
-    // empty IN list needs its null guard even under a negated logical group.
+    // Move NOT down to comparisons with De Morgan's laws, so a comparison
+    // under a negated logical group is judged as negated (see the IN rules).
     const operator = negated ? (expr.name === 'and' ? 'or' : 'and') : expr.name
     // A FALSE disjunct leaves an OR unchanged, and a TRUE conjunct an AND.
     const neutral = operator === 'or' ? false : true

@@ -6,8 +6,8 @@
  * filters (`col=op.value`, `col=not.op.value`) and logic groups (`or=(...)`,
  * `and(...)`, `not.or(...)`), and types each value by the e2e table's column.
  * PostgREST names no collation, so an order term carries none: the backend
- * collates as the query asks (the e2e tables use "C", the code-unit order of
- * `stringSort: 'lexical'`).
+ * collates as the query asks (the e2e tables use "C", code-point order, which
+ * agrees with `stringSort: 'lexical'` on the generated fixtures).
  *
  * The adapter writes every term of a query's order with its null placement
  * (`col.asc.nullsfirst`), and pages a read past PostgREST's row cap with the

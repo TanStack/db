@@ -175,7 +175,10 @@ export async function observeLiveUpdates(
         const row = live.get(write.owned) as ReturnType<typeof ownedUser>
         const changes = updatedUser(row, write.values)
         live.set(write.owned, { ...row, ...changes })
-        await config.mutations.updateUser(row.id, structuredClone(changes))
+        // An update that names no field changes nothing, so no backend write
+        // stands for it (a SQL backend has no UPDATE with an empty SET).
+        if (Object.keys(changes).length > 0)
+          await config.mutations.updateUser(row.id, structuredClone(changes))
       } else if (write.kind === `delete`) {
         const row = live.get(write.owned)!
         await config.mutations.deleteUser(row.id)

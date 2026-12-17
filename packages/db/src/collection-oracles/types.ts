@@ -63,7 +63,8 @@ export interface CollectionOracleTables {
  */
 export interface CollectionOracleMutations {
   insertUser: (user: OracleUser) => Promise<void>
-  /** Change the named fields of an existing User; the others stay. */
+  /** Change the named fields of an existing User; the others stay. The
+   * oracles always name at least one field. */
   updateUser: (id: string, updates: Partial<OracleUser>) => Promise<void>
   deleteUser: (id: string) => Promise<void>
   insertPost: (post: OraclePost) => Promise<void>

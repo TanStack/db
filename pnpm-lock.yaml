@@ -1374,16 +1374,13 @@ importers:
       '@tanstack/db':
         specifier: workspace:*
         version: link:../db
-      '@tanstack/electric-db-collection':
-        specifier: workspace:*
-        version: link:../electric-db-collection
-      '@tanstack/query-db-collection':
-        specifier: workspace:*
-        version: link:../query-db-collection
       pg:
         specifier: ^8.23.1
         version: 8.23.1
     devDependencies:
+      '@tanstack/oracles':
+        specifier: 0.0.7
+        version: 0.0.7(fast-check@4.11.0)(vitest@5.1.2)
       '@types/pg':
         specifier: ^8.23.1
         version: 8.23.1
