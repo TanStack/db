@@ -161,6 +161,8 @@ export const mountControllableWith = (withClient: boolean | DbClient = false) =>
       query = client
         ? useLiveQuery(() => {
             const input = build(new Query(), param)
+            // A disabled input returns nothing; the hook keeps its claims.
+            if (input === null || input === undefined) return input
             return input instanceof Query
               ? { query: input, client }
               : { ...input, client }

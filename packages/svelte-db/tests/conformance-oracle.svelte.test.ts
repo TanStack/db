@@ -9,6 +9,10 @@
 import { DbClient } from '@tanstack/db'
 import { afterAll } from 'vitest'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
+import {
+  registerQueryIdentityOracle,
+  throughClient,
+} from '../../db/tests/conformance/query-identity-oracle'
 import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
 import { registerStatusOracle } from '../../db/tests/conformance/status-oracle'
@@ -31,19 +35,26 @@ registerPoolingOracle(svelteDriver, {
 registerStatusOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
+registerQueryIdentityOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
 registerResultShapeOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
 registerWindowHistoryOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
-registerWindowHistoryOracle(
-  {
-    ...svelteDriver,
-    name: `svelte (DbClient)`,
-    comparesQueryIdentity: true,
-    mountControllable: mountControllableWith(pageClient),
-    mountKeyedControllable: mountKeyedControllableWith(pageClient),
-  },
-  { owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`] },
-)
+// Over a DbClient, Svelte compares query identity (contract.ts).
+const clientDriver = {
+  ...svelteDriver,
+  name: `svelte (DbClient)`,
+  comparesQueryIdentity: true,
+  mountControllable: mountControllableWith(pageClient),
+  mountKeyedControllable: mountKeyedControllableWith(pageClient),
+}
+registerWindowHistoryOracle(clientDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerQueryIdentityOracle(throughClient(clientDriver), {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
