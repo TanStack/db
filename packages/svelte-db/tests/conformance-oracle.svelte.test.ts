@@ -8,6 +8,7 @@
  */
 import { DbClient } from '@tanstack/db'
 import { afterAll } from 'vitest'
+import { registerBindingRowsOracle } from '../../db/tests/conformance/binding-rows-oracle'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
 import {
   registerQueryIdentityOracle,
@@ -33,6 +34,9 @@ registerPoolingOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
 registerStatusOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerBindingRowsOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
 registerQueryIdentityOracle(svelteDriver, {

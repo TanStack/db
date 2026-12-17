@@ -10,6 +10,7 @@
  */
 import { DbClient } from '@tanstack/db'
 import { afterAll } from 'vitest'
+import { registerBindingRowsOracle } from '../../db/tests/conformance/binding-rows-oracle'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
 import {
   registerQueryIdentityOracle,
@@ -35,6 +36,9 @@ registerPoolingOracle(reactDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 registerStatusOracle(reactDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerBindingRowsOracle(reactDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 // The query identity oracle has no historical dependency-list ids to keep,
