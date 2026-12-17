@@ -1269,20 +1269,18 @@ oracleProperty({
       name: `a reattached subscriber keeps every row the view shows`,
       law: `pooled view over a failed source`,
       history: { constructed: DRAIN_DETACH },
-      corrupt: corruptAt<Array<Seen>>(
-        `step 1 pooled`,
-        (value) =>
-          value.map((entry) =>
-            entry.peer === 0
-              ? {
-                  ...entry,
-                  granular: {
-                    ...entry.granular,
-                    rows: entry.granular.rows.slice(1),
-                  },
-                }
-              : entry,
-          ),
+      corrupt: corruptAt<Array<Seen>>(`step 1 pooled`, (value) =>
+        value.map((entry) =>
+          entry.peer === 0
+            ? {
+                ...entry,
+                granular: {
+                  ...entry.granular,
+                  rows: entry.granular.rows.slice(1),
+                },
+              }
+            : entry,
+        ),
       ),
     },
     {

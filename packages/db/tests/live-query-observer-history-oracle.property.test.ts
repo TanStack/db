@@ -250,10 +250,7 @@ type StatusFirstExpected = {
   retry: { rows: Array<{ key: string; version: number }>; status: string }
 }
 const statusFirstHistory: fc.Arbitrary<StatusFirstHistory> = fc.record({
-  activation: fc.constantFrom(
-    `during-subscribe` as const,
-    `started` as const,
-  ),
+  activation: fc.constantFrom(`during-subscribe` as const, `started` as const),
   throwOn: fc.constantFrom(`seed` as const, `nothing` as const),
 })
 let statusFirstId = 0
@@ -373,11 +370,7 @@ oracleProperty<StatusFirstHistory, StatusFirstExpected, StatusFirstHistory>({
         deliveries.indexOf(`rows`) > deliveries.indexOf(`status`)
       if (statusFirst) observe(`reach`, `status-first`)
       if (history.throwOn === `seed`) observe(`reach`, `throwing-seed`)
-    }, [
-      () => retryStop?.(),
-      () => observer.dispose(),
-      () => source.cleanup(),
-    ])
+    }, [() => retryStop?.(), () => observer.dispose(), () => source.cleanup()])
   },
   // The premise first - the status publications and the seed reach the record
   // in that order - then the law's cut at subscribe, then the released
