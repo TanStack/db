@@ -1695,6 +1695,15 @@ sorts has its own storage key, so no history reaches two equal keys. No
 gap run judged `46e73f0b7` itself. No oracle observes the number of
 comparisons; that is a limit, not a law.
 
+The survivor's tiebreak, and its `>` twin, compared two storage keys that
+are never equal. `bb602557c` removed that dead branch with a storage-key
+sort before the clause sort, which brought back the two sorts and their
+collation calls (8,595 / 119,911 / 561,327). The adapter now ranks the
+distinct storage keys with the default code-unit sort, which makes no
+comparator call, and sorts the rows once in their read order with that
+rank as the last term (`a[1] - b[1]`): no relational operator on keys
+remains. The same counting collation makes 999 / 9,999 / 39,999 calls.
+
 ### Gap runs and code weight
 
 - Core, changed lines of `ordered-snapshots.ts`, `change-events.ts` and

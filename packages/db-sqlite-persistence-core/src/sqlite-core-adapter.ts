@@ -3681,32 +3681,31 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
       compare: makeComparator(clause.compareOptions),
     }))
 
-    // Rows that every clause ties come back in storage-key order, so offset
-    // pages neither repeat nor skip a tied row: the default sort puts the
-    // distinct storage keys in UTF-16 code-unit order, and the stable clause
-    // sort keeps that order among rows it ties.
-    const byStorageKey = new Map(
-      rows.map((row) => [encodePersistedStorageKey(row.key), row]),
-    )
-    return [...byStorageKey.keys()]
-      .sort()
-      .map((storageKey) => {
-        const row = byStorageKey.get(storageKey)!
-        return [
-          row,
-          compiledClauses.map((clause) =>
-            tieValue(clause.evaluator(row.value)),
-          ),
-        ] as const
-      })
+    // Rows that every clause ties come back in storage-key order (UTF-16 code
+    // units), so offset pages neither repeat nor skip a tied row. The default
+    // sort ranks the distinct storage keys without a comparator call, and one
+    // sort over the rows in their read order takes that rank as its last
+    // term: rows that SQL already returned in clause order cost about one
+    // collation call each.
+    const storageKeys = rows.map((row) => encodePersistedStorageKey(row.key))
+    const rank = new Map([...storageKeys].sort().map((key, i) => [key, i]))
+    return rows
+      .map(
+        (row, i) =>
+          [
+            row,
+            rank.get(storageKeys[i]!)!,
+            compiledClauses.map((clause) =>
+              tieValue(clause.evaluator(row.value)),
+            ),
+          ] as const,
+      )
       .sort((a, b) => {
-        // The first clause that orders the pair decides. Where every clause
-        // ties, the last one's 0 keeps the pair in storage-key order.
-        let order!: number
-        compiledClauses.some(
-          (clause, i) => (order = clause.compare(a[1][i], b[1][i])),
-        )
-        return order
+        for (let i = 0; i < compiledClauses.length; i++) {
+          const cmp = compiledClauses[i]!.compare(a[2][i], b[2][i])
+          if (cmp) return cmp
+        }
+        return a[1] - b[1]
       })
       .map((entry) => entry[0])
   }
