@@ -5647,13 +5647,13 @@ page move settles offline only when session 1 loaded that page with a cursor.
 The Electric witness adds on-demand must-refetch and checks that Electric
 writes nothing from a snapshot that answers after release. React
 (`useLiveSuspenseQuery-persisted-on-demand.test.tsx`) Suspense renders a covered demand
-from a real persisted on-demand Collection on `node:sqlite`. Solid's witness
-was removed with the Solid 2 unit tests (see "Solid 2 unit tests removed")
-and is an open receiving witness. Vue
+from a real persisted on-demand Collection on `node:sqlite`, and Solid's
+`<Loading>` does in the registered
+[`framework.solid.persisted-demand-coverage`](../../packages/solid-db/tests/persisted-demand-coverage-oracle.test.tsx). Vue
 (`useLiveQuery-persisted-on-demand.test.ts`), Svelte
 (`useLiveQuery-persisted-on-demand.svelte.test.ts`), and Angular
 (`injectLiveQuery-persisted-on-demand.test.ts`) witnesses observe `isReady`,
-`isLoading`, and rows. All four run the shared receiving contract described below. Mutants that drop
+`isLoading`, and rows. All five run the shared receiving contract described below. Mutants that drop
 the early rejection handler, keep collection metadata across a schema reset,
 key coverage without cursor and offset, ignore coverage, or let a coverage
 read under an expired claim fail the load each fail these cases.
@@ -8247,8 +8247,9 @@ wrapper's settlement feeds, not the wrapper's own timing; a wait that ends
 between the two checkpoints is not told from one that had ended before the
 first; an uncovered demand is judged while its upstream load is pending; a
 window history would need `recordData` to copy a cursor whole. Nothing here
-is skipped, narrowed or relaxed, so no decision is asked. Eight examples were removed from `useLiveQuery.test.tsx` that day, each observed by a named scenario or law at the same cut, and a ninth restored because nothing else observes its form of the switch (the record's ratchet section names them);
-the ratchet's 51 remaining registrations wait for laws or an allowance.
+is skipped, narrowed or relaxed, so no decision is asked. Eight examples were removed from `useLiveQuery.test.tsx` that day, each observed by a named scenario or law at the same cut, and a ninth restored because nothing else observes its form of the switch (the record's ratchet section names them).
+On 2026-12-17 the ninth and the ratchet's remaining registrations were removed
+(see "Solid 2 unit tests removed").
 
 **Core source-field and destination preservation:** the maintainer authorized
 fixing the sibling Core boundary in this PR. The existing context-transport
@@ -8959,7 +8960,11 @@ open, with the oracle that owns it:
   the previous rows kept; a Loading owner that is disposed, a ready sibling,
   and a superseded preload rejection. Such an owner needs the Solid driver to
   fail on a reactive error that it now swallows.
-- The persisted on-demand receiving contract: the Solid witness.
+- No owner yet: a supplied Collection switched in the same turn to an
+  already-ready empty one shows no rows and an empty keyed state after the
+  flush. The PR's author restored this example on 2026-12-16 because no
+  shared scenario observes that form at that cut; it is removed with the
+  rest.
 
 Evidence (2026-12-14, local runs on `@tanstack/oracles` 0.0.6): React and
 Preact pass on unchanged production; Vue, Solid, Svelte and Angular fail it
