@@ -4,6 +4,7 @@ import { describe } from 'vitest'
 import { createStartupHost } from '../../db-adapter-conformance/tests/persisted-startup-host'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import { oracleCellId } from '../../db/tests/oracle-config'
 import {
   arbitrary,
   constructed,
@@ -19,7 +20,8 @@ for (const host of ['controlled', 'node-sqlite'] as const)
   describe(host, () => {
     let sequence = 0
     oracleProperty({
-      id: 'query.persisted-rejected-write-cutoff',
+      // One law per storage host, each with its own cell id.
+      id: oracleCellId('query.persisted-rejected-write-cutoff', host),
       law: {
         statement:
           'A rejected direct write and stale observer callback leave a fetched cache authoritative for an Infinity-stale peer acquisition.',

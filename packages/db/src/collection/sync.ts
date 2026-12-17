@@ -38,7 +38,7 @@ import type { CollectionImpl } from './index.js'
 import type { CollectionStateManager, PendingMetadataWrite } from './state'
 import type { CollectionLifecycleManager } from './lifecycle'
 import type { CollectionEventsManager } from './events.js'
-import type { LiveQueryCollectionUtils } from '../query/live/collection-config-builder.js'
+import type { LiveQueryInternalUtils } from '../query/live/internal.js'
 import type { Deferred } from '../deferred'
 
 /**
@@ -177,9 +177,9 @@ export class CollectionSyncManager<
   }
 
   private createDuplicateKeyError(key: TKey): DuplicateKeySyncError {
-    const utils = this.config.utils as
-      Partial<LiveQueryCollectionUtils> | undefined
-    const internal = utils?.[LIVE_QUERY_INTERNAL]
+    const internal = (
+      this.config.sync as { [LIVE_QUERY_INTERNAL]?: LiveQueryInternalUtils }
+    )[LIVE_QUERY_INTERNAL]
     return new DuplicateKeySyncError(key, this.id, {
       hasCustomGetKey: internal?.hasCustomGetKey ?? false,
       hasJoins: internal?.hasJoins ?? false,

@@ -7,6 +7,24 @@
  * remains primary, while cleanup failures stay visible as warnings; without a
  * primary error, the first cleanup failure rejects after later releases run.
  */
+type Warn = (...details: Array<unknown>) => void
+
+/** Suppress the expected preload warning without hiding cleanup diagnostics. */
+export function ignorePreloadWarning(warn: Warn): Warn {
+  return (...details) => {
+    const [message] = details
+    if (
+      typeof message === `string` &&
+      message.includes(
+        `Calling .preload() on a collection with syncMode "on-demand" is a no-op.`,
+      )
+    ) {
+      return
+    }
+    warn(...details)
+  }
+}
+
 /**
  * Starts an `awaitTxId` and an `awaitMatch` that no evidence satisfies, and
  * returns how they have settled: both `pending` or both `rejected`. A split

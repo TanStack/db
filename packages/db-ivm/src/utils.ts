@@ -42,22 +42,11 @@ export function binarySearch<T, TValue = T>(
  * Handles mixed types by ordering strings before numbers.
  */
 export function compareKeys(a: string | number, b: string | number): number {
-  // Same type: compare directly
-  if (typeof a === typeof b) {
-    if (typeof a === `number`) {
-      const aIsNaN = Number.isNaN(a)
-      const bIsNaN = Number.isNaN(b)
-      if (aIsNaN || bIsNaN) {
-        if (aIsNaN && bIsNaN) return 0
-        return aIsNaN ? 1 : -1
-      }
-    }
-    if (a < b) return -1
-    if (a > b) return 1
-    return 0
-  }
-  // Different types: strings come before numbers
-  return typeof a === `string` ? -1 : 1
+  if (typeof a !== typeof b) return typeof a === `string` ? -1 : 1
+  if (a === b) return 0
+  // NaN follows every other numeric key and equals itself for key identity.
+  if (Number.isNaN(a)) return Number.isNaN(b) ? 0 : 1
+  return a < b || Number.isNaN(b) ? -1 : 1
 }
 
 type CanonicalValue =
@@ -86,6 +75,8 @@ type CanonicalValue =
  * plus a structural, type-tagged encoding.
  */
 export function serializeValue(value: unknown): string {
+  if (Number.isFinite(value)) return String(value)
+  if (typeof value === `string`) return JSON.stringify(value)
   if (isJsonSafeStructuralValue(value, new Set())) {
     return JSON.stringify(toStableJsonValue(value))
   }
@@ -105,20 +96,10 @@ function isJsonSafeStructuralValue(
   value: unknown,
   ancestors: Set<object>,
 ): boolean {
-  if (value === null) return true
-
-  switch (typeof value) {
-    case `boolean`:
-    case `string`:
-      return true
-    case `number`:
-      return Number.isFinite(value)
-    case `undefined`:
-    case `bigint`:
-    case `symbol`:
-    case `function`:
-      return false
-  }
+  if (value === null || typeof value === `boolean` || typeof value === `string`)
+    return true
+  if (typeof value === `number`) return Number.isFinite(value)
+  if (typeof value !== `object`) return false
 
   return withAcyclicValue(value, ancestors, () => {
     if (
@@ -144,21 +125,14 @@ function isJsonSafeStructuralValue(
 }
 
 function toStableJsonValue(value: unknown): JsonValue {
-  if (
-    value === null ||
-    typeof value === `boolean` ||
-    typeof value === `number` ||
-    typeof value === `string`
-  ) {
-    return value
-  }
+  if (value === null || typeof value !== `object`) return value as JsonValue
 
   if (Array.isArray(value)) {
     return value.map(toStableJsonValue)
   }
 
   return Object.fromEntries(
-    Object.keys(value as object)
+    Object.keys(value)
       .sort()
       .map((key) => [
         key,
@@ -178,10 +152,12 @@ function toCanonicalValue(
     case `boolean`:
       return [`boolean`, value]
     case `number`:
-      if (Number.isNaN(value)) return [`number`, `NaN`]
-      if (value === Infinity) return [`number`, `Infinity`]
-      if (value === -Infinity) return [`number`, `-Infinity`]
-      return [`number`, value === 0 ? 0 : value]
+      return [
+        `number`,
+        Number.isFinite(value)
+          ? value || 0
+          : (String(value) as `NaN` | `Infinity` | `-Infinity`),
+      ]
     case `bigint`:
       return [`bigint`, value.toString()]
     case `string`:
@@ -196,9 +172,7 @@ function toCanonicalValue(
   return withAcyclicValue(value, ancestors, () => {
     if (value instanceof Date) {
       const timestamp = value.getTime()
-      return Number.isNaN(timestamp)
-        ? ([`date`, `Invalid`] as const)
-        : ([`date`, timestamp] as const)
+      return [`date`, Number.isNaN(timestamp) ? `Invalid` : timestamp]
     }
 
     if (value instanceof RegExp) {
@@ -225,9 +199,7 @@ function toCanonicalValue(
             toCanonicalValue(entryValue, ancestors),
           ] as const,
       )
-      entries.sort((left, right) =>
-        compareSerializedValues(JSON.stringify(left), JSON.stringify(right)),
-      )
+      entries.sort(compareSerializedValues)
       return [`map`, entries]
     }
 
@@ -235,9 +207,7 @@ function toCanonicalValue(
       const entries = [...value].map((entry) =>
         toCanonicalValue(entry, ancestors),
       )
-      entries.sort((left, right) =>
-        compareSerializedValues(JSON.stringify(left), JSON.stringify(right)),
-      )
+      entries.sort(compareSerializedValues)
       return [`set`, entries]
     }
 
@@ -257,8 +227,10 @@ function toCanonicalValue(
   })
 }
 
-function compareSerializedValues(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0
+function compareSerializedValues(left: unknown, right: unknown): number {
+  const a = JSON.stringify(left)
+  const b = JSON.stringify(right)
+  return a < b ? -1 : a > b ? 1 : 0
 }
 
 function withAcyclicValue<T>(

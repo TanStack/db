@@ -4,7 +4,10 @@
  * numRuns of a fixed-seed campaign, or the run count of a registered property,
  * whether the property passes it to `oraclePropertyOptions` or declares it as
  * `oracleProperty({ id, histories: { runs } })`; a fixed seed in that
- * definition's `fixedSeeds` runs `runs` histories. A fixed seed is written as
+ * definition's `fixedSeeds` runs `runs` histories. A definition registered
+ * once per cell of a table writes its id as `oracleCellId(id, ...cells)`:
+ * that call site's one budget is the budget of property `id`, so an edit
+ * that turns a literal id into a cell id keeps the budget it had. A fixed seed is written as
  * an object, `{ seed, numRuns }`, or declared, `oracleFixedSeed(seed, {
  * numRuns })`, and an edit may change one form into the other.
  * When the branch lowers a budget, or removes it from every tracked oracle
@@ -31,10 +34,12 @@
  * key is unique to its budget, except that a fixed seed can be shared with an
  * unrelated campaign in the second oracle file. Then the removal law treats
  * the seed as still present, and the model follows it. Star re-exports are not
- * generated. A count may be wrapped in oracleRuns, except in `oracleProperty`,
- * whose framework scales `runs` itself. An `oracleProperty` call is generated
- * with inline `histories`; a `histories` object held in a constant, and an id
- * built by a template with expressions, are not. The model judges the
+ * generated. A JavaScript module may hold JSX, and then each TypeScript
+ * module holds an angle-bracket cast. A count may be wrapped in oracleRuns,
+ * except in `oracleProperty`, whose framework scales `runs` itself. An
+ * `oracleProperty` call is generated with inline `histories`; a `histories` object held in a constant, and an id
+ * built by a template with expressions, are not. A cell id has one cell, a
+ * loop variable, and is not generated for a definition keyed by a fixed seed. The model judges the
  * reported budget, its base value, and its head value or removal; it does not
  * predict the wording of a line.
  *
@@ -129,6 +134,10 @@ const budgetSkeleton = fc.record({
   // Whether a fixed seed is declared with oracleFixedSeed at base and at head.
   declaredAtBase: fc.boolean(),
   declaredAtHead: fc.boolean(),
+  // Whether a framework definition registers once per cell, its id written
+  // `oracleCellId(id, cell)`, at base and at head.
+  cellAtBase: fc.boolean(),
+  cellAtHead: fc.boolean(),
 })
 
 const fileForms = fc.record({
@@ -141,6 +150,8 @@ const fileForms = fc.record({
     { weight: 1, arbitrary: fc.constant(`js`) },
   ),
   jsSpecifier: fc.boolean(),
+  // Whether each JavaScript module holds JSX, which a JavaScript file may.
+  jsx: fc.boolean(),
   large: fc.oneof(
     { weight: 2, arbitrary: fc.constant(false) },
     { weight: 1, arbitrary: fc.constant(true) },
@@ -219,6 +230,14 @@ function resolveBudget(skeleton, index, sources, files) {
     wrapped: skeleton.form !== `framework` && skeleton.wrapped,
     declaredAtBase: skeleton.form === `seed` && skeleton.declaredAtBase,
     declaredAtHead: skeleton.form === `seed` && skeleton.declaredAtHead,
+    // A cell id is written only where the budget is a framework definition
+    // keyed by its id: always for that form, and at head for a property
+    // budget that migrates onto the framework.
+    cellAtBase: skeleton.form === `framework` && skeleton.cellAtBase,
+    cellAtHead:
+      (skeleton.form === `framework` ||
+        (skeleton.form === `property` && skeleton.migrates)) &&
+      skeleton.cellAtHead,
     before: skeleton.base,
     after: headValue,
     changed: headValue !== skeleton.base,
@@ -405,11 +424,15 @@ function renderFiles(program, revision) {
         : budget.form !== `seed`
           ? `'budget.p${i}'`
           : `${seed}`
+    // A cell id registers the one call site once per cell of its table.
+    const cell = isHead ? budget.cellAtHead : budget.cellAtBase
     const call =
       form === `property`
         ? `export const opts${i} = oraclePropertyOptions(${runs}, ${keyText})`
         : form === `framework`
-          ? `export const opts${i} = oracleProperty({ id: ${keyText}, law: {}, histories: { arbitrary: fc.integer(), runs: ${runs} } })`
+          ? cell
+            ? `export const opts${i} = [\`a\`, \`b\`].map((cell) => oracleProperty({ id: oracleCellId(${keyText}, cell), law: {}, histories: { arbitrary: fc.integer(), runs: ${runs} } }))`
+            : `export const opts${i} = oracleProperty({ id: ${keyText}, law: {}, histories: { arbitrary: fc.integer(), runs: ${runs} } })`
           : form === `framework-seed`
             ? `export const opts${i} = oracleProperty({ id: 'seeded.${i}', law: {}, histories: { arbitrary: fc.integer(), runs: ${runs}, fixedSeeds: [${keyText}] } })`
             : (isHead ? budget.declaredAtHead : budget.declaredAtBase)
@@ -435,6 +458,14 @@ function renderFiles(program, revision) {
   }
   const rendered = new Map()
   for (const [file, text] of modules) {
+    // JSX in a JavaScript module, and beside it a TypeScript cast, which a
+    // JSX parser rejects.
+    if (files.jsx)
+      text.line(
+        file.endsWith(`.js`)
+          ? `export const view = <b />`
+          : `export const typed = <number>1`,
+      )
     rendered.set(
       file,
       text.render(file === files.oracle && files.large ? LARGE_PADDING : 0),
@@ -595,11 +626,34 @@ const STATES = [
   `shared-seed-kept`,
   `declared-seed`,
   `seed-declared-at-head`,
+  `cell-id`,
+  `id-became-cell`,
   `large-base-file`,
   `js-oracle`,
   `js-support`,
+  `jsx-in-javascript`,
 ]
 const counts = new Map(STATES.map((state) => [state, 0]))
+
+/**
+ * Whether the script reads support module A at either revision: an oracle
+ * file imports it, or imports support module B, which re-exports it. Only a
+ * module that the script reads has its JSX parsed.
+ */
+function supportIsRead(program) {
+  const { files } = program
+  return [`base`, `head`].some((revision) => {
+    const texts = renderFiles(program, revision)
+    const oracles = [files.oracle, OTHER_ORACLE].map(
+      (file) => texts.get(file) ?? ``,
+    )
+    return (
+      oracles.some((text) => text.includes(`support-a`)) ||
+      (oracles.some((text) => text.includes(`support-b`)) &&
+        (texts.get(files.reexport) ?? ``).includes(`support-a`))
+    )
+  })
+}
 
 /** Marks the states that the program enters. */
 function recordStates(program, observe) {
@@ -623,6 +677,13 @@ function recordStates(program, observe) {
       if (!budget.declaredAtBase && budget.declaredAtHead)
         states.add(`seed-declared-at-head`)
     }
+    // A head cell id counts only where the checker reads it: a campaign that
+    // is deleted or moved into the ordinary file writes no tracked cell id.
+    const cellAtTrackedHead =
+      budget.cellAtHead &&
+      [`stay`, `swap`, `other-oracle`].includes(budget.fate)
+    if (budget.cellAtBase || cellAtTrackedHead) states.add(`cell-id`)
+    if (!budget.cellAtBase && cellAtTrackedHead) states.add(`id-became-cell`)
     if (budget.callAt === `support`) states.add(`campaign-in-support`)
     if (budget.callAt === `oracle` && budget.fate === `swap`) {
       states.add(`moved-into-support`)
@@ -652,6 +713,12 @@ function recordStates(program, observe) {
   if (files.large) states.add(`large-base-file`)
   if (files.oracleExtension === `js`) states.add(`js-oracle`)
   if (files.supportExtension === `js`) states.add(`js-support`)
+  if (
+    files.jsx &&
+    (files.oracleExtension === `js` ||
+      (files.supportExtension === `js` && supportIsRead(program)))
+  )
+    states.add(`jsx-in-javascript`)
   for (const state of states) {
     observe(`reach`, state)
     if (!isOracleDeterminismUnit(expect.getState().currentTestName))

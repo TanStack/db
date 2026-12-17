@@ -77,6 +77,12 @@ export interface SerializedQueryIR {
 
 // ── Serialization functions ─────────────────────────────────────────
 
+/**
+ * Serializes the clauses that `experimental_queryOnce` reads: the source, the
+ * select, the filters, and whether the result is a single row. A query that
+ * joins, groups, orders, pages, or is distinct never reaches the server path,
+ * so those clauses are not serialized.
+ */
 export function serializeQueryIR(query: IR.QueryIR): SerializedQueryIR {
   const result: SerializedQueryIR = {
     from: serializeFrom(query.from),
@@ -86,36 +92,8 @@ export function serializeQueryIR(query: IR.QueryIR): SerializedQueryIR {
     result.select = serializeSelect(query.select)
   }
 
-  if (query.join?.length) {
-    result.join = query.join.map(serializeJoinClause)
-  }
-
   if (query.where?.length) {
     result.where = query.where.map(serializeWhere)
-  }
-
-  if (query.groupBy?.length) {
-    result.groupBy = query.groupBy.map(serializeExpression)
-  }
-
-  if (query.having?.length) {
-    result.having = query.having.map(serializeWhere)
-  }
-
-  if (query.orderBy?.length) {
-    result.orderBy = query.orderBy.map(serializeOrderByClause)
-  }
-
-  if (query.limit !== undefined) {
-    result.limit = query.limit
-  }
-
-  if (query.offset !== undefined) {
-    result.offset = query.offset
-  }
-
-  if (query.distinct) {
-    result.distinct = true
   }
 
   if (query.singleResult) {
@@ -279,38 +257,6 @@ function serializeSelectValue(
   }
   // Nested Select object
   return serializeSelect(value)
-}
-
-function serializeJoinClause(clause: IR.JoinClause): SerializedJoinClause {
-  return {
-    from: serializeFrom(clause.from),
-    type: clause.type,
-    on: serializeExpression(clause.on),
-  }
-}
-
-function serializeOrderByClause(
-  clause: IR.OrderByClause,
-): SerializedOrderByClause {
-  const result: SerializedOrderByClause = {
-    expression: serializeExpression(clause.expression),
-    direction: clause.compareOptions.direction,
-    nulls: clause.compareOptions.nulls,
-  }
-
-  if (clause.compareOptions.stringSort) {
-    result.stringSort = clause.compareOptions.stringSort
-  }
-
-  if (
-    clause.compareOptions.stringSort === `locale` &&
-    `locale` in clause.compareOptions
-  ) {
-    result.locale = clause.compareOptions.locale
-    result.localeOptions = clause.compareOptions.localeOptions
-  }
-
-  return result
 }
 
 function serializeValue(value: unknown): unknown {

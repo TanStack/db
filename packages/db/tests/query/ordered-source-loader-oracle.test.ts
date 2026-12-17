@@ -15,13 +15,14 @@ import {
 import {
   createDeferred,
   createOrderByInfo,
+  fakeOrderedLoaderSubscription,
+  withFakeOrderedCursor,
 } from './ordered-source-loader-support.js'
 import {
   expectedStagedWindowTrace,
   stagedWindowCases,
 } from './ordered-source-loader-model-oracle.js'
 import type { RequestOptions } from './ordered-source-loader-support.js'
-import type { CollectionSubscription } from '../../src/collection/subscription.js'
 
 // The production driver: one staged-boundary explicit-window cell through a
 // real OrderedSourceLoader, compared with `expectedStagedWindowTrace`.
@@ -38,6 +39,7 @@ async function runStagedWindowCell({
   let graphInputRevision = 0
   let dataNeeded = 1
   const request = (kind: ObservedRequest[`kind`], options: RequestOptions) => {
+    options = withFakeOrderedCursor(options, options)
     if (requests.length === 0) {
       requests.push({ kind, options })
       graphInputRevision++
@@ -48,18 +50,18 @@ async function runStagedWindowCell({
     requests.push({ kind, options, settlement })
     options.onLoadSubsetResult?.(settlement.promise, options, () => {})
   }
-  const subscription = {
+  const subscription = fakeOrderedLoaderSubscription({
     setOrderByIndex: () => {},
     readOrderedSnapshot: () =>
       boundary === `present` ? [{ value: { rank: 1 } }] : [],
     requestLimitedSnapshot: (options: RequestOptions) =>
       request(`page`, options),
     requestSnapshot: (options: RequestOptions) => request(`boundary`, options),
-  }
+  })
   const info = createOrderByInfo({ dataNeeded: () => dataNeeded })
   const loader = new OrderedSourceLoader(
     info,
-    subscription as unknown as CollectionSubscription,
+    subscription,
     `row`,
     undefined,
     undefined,

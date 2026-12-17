@@ -27,6 +27,7 @@ export default defineConfig({
         `tests/reload-housekeeping-oracle.test.ts`,
         `tests/failing-queries-oracle.test.ts`,
         `tests/optimistic-ordered-refetch-oracle.test.ts`,
+        `tests/refetch-ordered-prefix-oracle.test.ts`,
       ],
     },
   },

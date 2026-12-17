@@ -10,7 +10,7 @@ import { isFailedStatus } from '../live-query-primitives.js'
 import { getIndexRuntimeFromReader } from '../indexes/index-runtime.js'
 import { compileQuery } from './compiler/index.js'
 import { normalizeExpressionPaths } from './compiler/expressions.js'
-import { getCollectionBuilder } from './live/collection-registry.js'
+import { getBuilderFromConfig } from './live/collection-registry.js'
 import { scheduleQueryGraphRun } from './live/graph-scheduler.js'
 import {
   getLoadedOnDemandRuntime,
@@ -641,7 +641,7 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
 
       // Discover dependencies: if source collection is itself a live query
       // collection, its builder must run first during transaction flushes.
-      const dependencyBuilder = getCollectionBuilder(collection)
+      const dependencyBuilder = getBuilderFromConfig(collection.config)
       if (dependencyBuilder) {
         this.builderDependencies.add(dependencyBuilder)
       }
@@ -735,8 +735,11 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
 
       const lazyCallbacks = this.lazySourcesCallbacks[sourceId]
       if (lazyCallbacks) {
-        lazyCallbacks.setDemand = (plan: LazyDemandPlan, keys: Set<unknown>) =>
-          this.setDemand(subscription, plan, keys)
+        lazyCallbacks.setDemand = (
+          plan: LazyDemandPlan,
+          keys: ReadonlySet<unknown>,
+        ) => this.setDemand(subscription, plan, keys)
+        lazyCallbacks.readonlyKeys = true
         for (const plan of lazyCallbacks.plans ?? []) {
           if (plan.initialKeys.size > 0) {
             lazyCallbacks.setDemand(plan, plan.initialKeys)
@@ -945,7 +948,7 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
   private setDemand(
     subscription: CollectionSubscription,
     plan: LazyDemandPlan,
-    keys: Set<unknown>,
+    keys: ReadonlySet<unknown>,
   ): void {
     const demand = (this.demand ??= new plan.SubsetDemandController())
     const update = demand.setDemand(subscription, plan, keys)

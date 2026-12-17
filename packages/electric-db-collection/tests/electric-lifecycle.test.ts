@@ -1,5 +1,9 @@
 import { expect, it, vi } from 'vitest'
-import { atCheckpoint, withElectricCleanup } from './electric-oracle-lifecycle'
+import {
+  atCheckpoint,
+  ignorePreloadWarning,
+  withElectricCleanup,
+} from './electric-oracle-lifecycle'
 
 /**
  * Calibration for Electric oracle ownership. The cases prove that a timeout is
@@ -7,6 +11,37 @@ import { atCheckpoint, withElectricCleanup } from './electric-oracle-lifecycle'
  * cleanup cannot replace a primary semantic failure. Provider properties rely
  * on these rules when a held stream or local HTTP server misbehaves.
  */
+
+it(`retains cleanup diagnostics while suppressing the expected preload warning`, async () => {
+  const primary = new Error(`snapshot mismatch`)
+  const secondary = new Error(`cleanup failed`)
+  const forwarded = vi.fn()
+  const released = vi.fn()
+  const warning = vi
+    .spyOn(console, `warn`)
+    .mockImplementation(ignorePreloadWarning(forwarded))
+  try {
+    await expect(
+      withElectricCleanup(() => {
+        console.warn(
+          `[retry] Calling .preload() on a collection with syncMode "on-demand" is a no-op.`,
+        )
+        throw primary
+      }, [
+        () => {
+          throw secondary
+        },
+        released,
+      ]),
+    ).rejects.toBe(primary)
+    expect(released).toHaveBeenCalledOnce()
+    expect(forwarded.mock.calls).toEqual([
+      [`Electric oracle cleanup failed after a primary error`, secondary],
+    ])
+  } finally {
+    warning.mockRestore()
+  }
+})
 
 it(`tries every Electric oracle resource and retains primary and secondary failures`, async () => {
   const primary = new Error(`primary`)

@@ -12,6 +12,7 @@ import {
   oracleProperty,
   pass,
 } from '../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../db/tests/oracle-config.js'
 import { createLiveQueryWindowController } from '../../db/src/live-query-window-controller.js'
 import { createCursorPager, queryCollectionOptions } from '../src/index.js'
 import {
@@ -39,7 +40,8 @@ import type { Row } from './cursor-pagination/model-oracle.js'
  *
  * The fixture endpoint supports prefix and rank-equality tie requests. Other
  * predicates reject rather than silently dropping IR. The fixture validates
- * cursor expressions, then chooses the explicit offset for its local reader.
+ * cursor expressions by their numeric meaning, including nested Boolean IR,
+ * then chooses the explicit offset for its local reader.
  * Each tie filter has its own opaque backend sequence, just like the prefix.
  */
 const matrix = [0, 1, 9, 20].flatMap((count) =>
@@ -275,8 +277,9 @@ describe(`cursor adapter through production pagination`, () => {
   // and row-cache data with the fold, then checks that the page Query retains
   // its prior state and the pager retains its original rows. Fixed seed
   // 20261012 and random campaigns use the same property and 50-run budget.
-  // Replay one shrink directly with TANSTACK_DB_ORACLE_SEED, _PATH, and
-  // _PROPERTY=cursor-pagination.manual-write.
+  // Each cache shape is its own law, with the cell id
+  // `cursor-pagination.manual-write.<wrapped|unwrapped>.<nested|flat>`; a
+  // failure prints the Replay: line that replays its shrink.
   describe.each([
     { wrapped: false, nested: false },
     { wrapped: false, nested: true },
@@ -285,7 +288,12 @@ describe(`cursor adapter through production pagination`, () => {
     `manual cache shape wrapped=$wrapped nested=$nested`,
     ({ wrapped, nested }) => {
       oracleProperty({
-        id: manualWriteProperty,
+        // One law per cache shape, each with its own cell id.
+        id: oracleCellId(
+          manualWriteProperty,
+          wrapped ? `wrapped` : `unwrapped`,
+          nested ? `nested` : `flat`,
+        ),
         law: {
           statement: `Direct writes update eager Collection rows and compatible row caches surgically while preserving page state and pager rows.`,
           authority: `queryCollectionOptions direct-write contract; cursor-pagination/README.md`,

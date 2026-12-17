@@ -231,7 +231,10 @@ describe(`demand created while its Collection is cleaned up`, () => {
       authority: `Collection lifecycle and the live-query architecture, as the contract above and the lifecycle grammar's cleanedRestartDemandCases model state them.`,
       limits: `The finite cleaned-restart matrix; public preload failure and demands first admitted after restart remain outside it.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: cleanedRestartDemandCases,
     label: ({ syncMode, loader, replacement, interruption }) =>
       `${syncMode} source with ${loader} loader, ${replacement} replacement, and ${interruption}`,
@@ -338,7 +341,10 @@ describe(`demand parked behind a failed first load across a reload`, () => {
       authority: `Collection lifecycle and the lifecycle grammar's parkedReloadDemandCases model.`,
       limits: `The four bounded new-run shapes after one failed first load.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: parkedReloadDemandCases,
     label: ({ newRun }) => `new run: ${newRun}`,
     ...subscriptionComparison<(typeof parkedReloadDemandCases)[number]>(
@@ -1925,7 +1931,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `The shared lifecycle grammar and this file's contract prose; Collection lifecycle and ARCHITECTURE laws 9 and 10.`,
       limits: `Named regressions that the generated command grammars cannot take back; each is replayed through the same driver and comparison.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: lifecycleFixedHistories,
     label: ({ name }) => name,
     ...subscriptionComparison<NamedLifecycleHistory>(
@@ -1942,7 +1951,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `The shared lifecycle grammar and this file's contract prose; Collection lifecycle and ARCHITECTURE laws 9 and 10.`,
       limits: `The bounded peer-failure, aborted-load, cancellation, aborted-replay, and synchronous-replay case tables; each is replayed through the same driver and comparison.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: lifecycleCaseHistories,
     label: ({ name }) => name,
     ...subscriptionComparison<NamedLifecycleHistory>(
@@ -1959,7 +1971,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `The shared lifecycle grammar and this file's caller-outcome contract.`,
       limits: `Initial and cleanup-detached requests whose acquisition resolves or rejects; the calibrations corrupt the caller outcome and the cleanup path.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: callerOutcomeHistories,
     label: ({ name }) => name,
     ...subscriptionComparison<NamedLifecycleHistory>(
@@ -1980,7 +1995,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `The shared lifecycle grammar and this file's caller-outcome contract.`,
       limits: `The six ways the peer's replay finishes after one detached caller resolves.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: [
       `resolve`,
       `reject`,
@@ -2003,7 +2021,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `The shared lifecycle grammar and this file's returned-promise contract.`,
       limits: `The retired delivery cases that the generated grammar cannot select after unsubscribe.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: [`resolve`, `reject`] as const,
     label: (outcome) =>
       `keeps terminal observations unchanged when a retired acquisition attempt ${outcome}s`,
@@ -2021,7 +2042,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `The shared lifecycle grammar and this file's returned-promise contract.`,
       limits: `Two concurrent demands whose first acquisition resolves or rejects.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: [`resolve`, `reject`] as const,
     label: (firstOutcome) =>
       `settles only the corresponding returned result when the first acquisition ${firstOutcome}s`,
@@ -2039,7 +2063,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `The shared lifecycle grammar and this file's contract prose.`,
       limits: `The canonical green and compound coverage histories, each replayed through the shared driver; a required label is a declared state of the enumerated source.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: {
       enumerated: requiredCoverageHistories,
       states: [...requiredCoverage],
@@ -2122,7 +2149,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `ARCHITECTURE law 9 and the shared lifecycle grammar.`,
       limits: `The one named change that retires a held replacement and a pending owner.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: [
       `judges a replay once after a change that retires a replacement and a pending owner`,
     ] as const,
@@ -2177,7 +2207,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `ARCHITECTURE law 10, the maintainer decision that an abort ends the load, and the shared lifecycle grammar.`,
       limits: `The two named aborted-replacement histories; they also feed the demand-change and lifecycle-row reach census above.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: replayFailedHistories,
     label: ({ name }) => `keeps a replay failed when ${name}`,
     ...subscriptionComparison<(typeof replayFailedHistories)[number]>(
@@ -2273,7 +2306,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
     // demand and physical acquisition bookkeeping in subscription.ts, as the
     // histories below drive it, by this file's tests. The lifecycle model lives in
     // the grammar companion, which declares it.
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: {
       arbitrary: fc.tuple(constructedPrefixArbitrary, cancellationArbitrary),
       runs: 80,
@@ -2295,7 +2331,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `The shared lifecycle grammar and this file's contract prose; Collection lifecycle and ARCHITECTURE laws 9 and 10.`,
       limits: `The unchanged controlled adapter command grammar and post-command observations; row contents and real provider behavior remain separately owned.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: {
       arbitrary: fc.tuple(
         greenLifecycleHistoryArbitrary,
@@ -2320,7 +2359,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `The shared lifecycle grammar and this file's contract prose; Collection lifecycle and ARCHITECTURE laws 9 and 10.`,
       limits: `The unchanged controlled adapter command grammar and post-command observations; row contents and real provider behavior remain separately owned.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: {
       arbitrary: fc.tuple(
         demandChangeLifecycleHistoryArbitrary,
@@ -2346,7 +2388,10 @@ describe(`CollectionSubscription async lifecycle history oracle`, () => {
       authority: `The shared lifecycle grammar and this file's synchronous acquisition contract.`,
       limits: `The unchanged synchronous success grammar; asynchronous outcomes use the adjacent owners.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: {
       arbitrary: syncLifecycleHistoryArbitrary,
       runs: 80,

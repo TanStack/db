@@ -14,7 +14,7 @@ import type { CompareOptions } from '../query/builder/types'
  */
 export function isUnorderable(value: any): boolean {
   return (
-    (typeof value === `number` && Number.isNaN(value)) ||
+    Number.isNaN(value) ||
     (value instanceof Date && Number.isNaN(value.getTime()))
   )
 }
@@ -22,25 +22,21 @@ export function isUnorderable(value: any): boolean {
 /**
  * Universal comparison function for all data types
  * Handles null/undefined, strings, arrays, dates, objects, and primitives
- * Always sorts null/undefined values first
+ * Null and undefined tie at the end selected by opts.nulls.
+ * See docs/guides/sorting.md for the comparison law and its scope.
  */
 export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
-  const { nulls } = opts
+  if (Number.isFinite(a) && Number.isFinite(b)) return a - b
 
   // Handle null/undefined
-  if (a == null && b == null) return 0
-  if (a == null) return nulls === `first` ? -1 : 1
-  if (b == null) return nulls === `first` ? 1 : -1
+  if (a == null) return b == null ? 0 : opts.nulls === `first` ? -1 : 1
+  if (b == null) return opts.nulls === `first` ? 1 : -1
 
-  // Handle NaN / invalid Dates. Following PostgreSQL float semantics, they are
-  // all equal and sort greater than every other non-null value. This keeps the
-  // order total (NaN would otherwise compare equal to everything), so such
-  // values can be sorted and stored in tree-based indexes.
-  const aUnordered = isUnorderable(a)
-  const bUnordered = isUnorderable(b)
-  if (aUnordered && bUnordered) return 0
-  if (aUnordered) return 1
-  if (bUnordered) return -1
+  // Fast path for numbers (including NaN per PostgreSQL float semantics:
+  // NaN equals NaN and sorts greater than every other non-null value).
+  if (typeof a === `number` && typeof b === `number`) {
+    return a < b ? -1 : a > b ? 1 : a === b ? 0 : +(a !== a) - +(b !== b)
+  }
 
   // If both values are strings, apply the configured string collation.
   if (typeof a === `string` && typeof b === `string`) {
@@ -50,8 +46,16 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
     if (opts.stringSort === `locale`) {
       return a.localeCompare(b, opts.locale, opts.localeOptions)
     }
-    // For lexical sort we rely on direct comparison for primitive values
+    return a < b ? -1 : a > b ? 1 : 0
   }
+
+  // Handle NaN / invalid Dates. Following PostgreSQL float semantics, they are
+  // all equal and sort greater than every other non-null value. This keeps the
+  // order total (NaN would otherwise compare equal to everything), so such
+  // values can be sorted and stored in tree-based indexes.
+  const aUnordered = isUnorderable(a)
+  const bUnordered = isUnorderable(b)
+  if (aUnordered || bUnordered) return +aUnordered - +bUnordered
 
   // if a and b are both arrays, compare them element by element
   if (Array.isArray(a) && Array.isArray(b)) {
@@ -75,44 +79,26 @@ export const ascComparator = (a: any, b: any, opts: CompareOptions): number => {
     return compareTemporalValues(a, b)
   }
 
-  // Symbols have identity but no built-in order: relational comparison throws.
-  // A stable runtime ID gives tree indexes a total order while preserving
-  // equality only for the same symbol.
-  const aIsSymbol = typeof a === `symbol`
-  const bIsSymbol = typeof b === `symbol`
-  if (aIsSymbol && bIsSymbol) {
-    if (a === b) return 0
+  // Primitives precede objects, which precede symbols. Same-kind references
+  // share the runtime identity sequence; only an identical symbol skips it.
+  const aReferenceKind =
+    typeof a === `symbol` ? 2 : typeof a === `object` ? 1 : 0
+  const bReferenceKind =
+    typeof b === `symbol` ? 2 : typeof b === `object` ? 1 : 0
+  if (aReferenceKind || bReferenceKind) {
+    if (aReferenceKind !== bReferenceKind)
+      return aReferenceKind > bReferenceKind ? 1 : -1
+    if (aReferenceKind === 2 && a === b) return 0
     return getRuntimeReferenceIdentity(a)[2] - getRuntimeReferenceIdentity(b)[2]
-  }
-  if (aIsSymbol) return 1
-  if (bIsSymbol) return -1
-
-  // If at least one of the values is an object, use stable IDs for comparison
-  const aIsObject = typeof a === `object`
-  const bIsObject = typeof b === `object`
-
-  if (aIsObject || bIsObject) {
-    // Symbols and objects share the runtime's reference-identity sequence.
-    if (aIsObject && bIsObject) {
-      const aId = getRuntimeReferenceIdentity(a)[2]
-      const bId = getRuntimeReferenceIdentity(b)[2]
-      return aId - bId
-    }
-
-    // If only one is an object, objects come after primitives
-    if (aIsObject) return 1
-    if (bIsObject) return -1
   }
 
   // For primitive values, use direct comparison
-  if (a < b) return -1
-  if (a > b) return 1
-  return 0
+  return a < b ? -1 : a > b ? 1 : 0
 }
 
 /**
  * Descending comparator function for ordering values
- * Handles null/undefined as largest values (opposite of ascending)
+ * Reverse the non-null order and keep the configured null placement.
  */
 export const descComparator = (
   a: unknown,
@@ -208,19 +194,6 @@ export function isUint8Array(value: unknown): value is Uint8Array {
     value instanceof Uint8Array ||
     (typeof Buffer !== `undefined` && value instanceof Buffer)
   )
-}
-
-/** Compare two Uint8Arrays for content equality. */
-function areUint8ArraysEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) {
-    return false
-  }
-  for (let i = 0; i < a.byteLength; i++) {
-    if (a[i] !== b[i]) {
-      return false
-    }
-  }
-  return true
 }
 
 const NORMALIZED_KEY_PREFIX = `\u0000tanstack-db:`
@@ -354,17 +327,14 @@ export function compareValues(a: unknown, b: unknown): number {
  * Compare two values for equality, with special handling for Uint8Arrays and Buffers
  */
 export function areValuesEqual(a: any, b: any): boolean {
-  // Fast path for reference equality
-  if (a === b) {
-    return true
-  }
+  // Fast path for reference equality.
+  if (a === b) return true
 
-  // Check for Uint8Array/Buffer comparison
-  // If both are Uint8Arrays, compare by content
-  if (isUint8Array(a) && isUint8Array(b)) {
-    return areUint8ArraysEqual(a, b)
+  // Unlike non-binary values are unequal; binary values compare their content.
+  if (!isUint8Array(a) || !isUint8Array(b) || a.byteLength !== b.byteLength)
+    return false
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false
   }
-
-  // Different types or not Uint8Arrays
-  return false
+  return true
 }

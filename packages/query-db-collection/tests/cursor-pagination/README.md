@@ -241,8 +241,12 @@ From the repository root:
 ## Integration limits
 
 The integration fixture handles its specific rank/id ordering and rank-equality
-tie requests, with an independent cursor sequence for each filter. It rejects
-unsupported predicates and cursor hints; it is not a generic IR interpreter.
+tie requests, with an independent cursor sequence for each filter. It interprets
+nested Boolean cursor hints and checks their numeric equality/successor meaning
+against backend rows and probes on both sides of the boundary. It then uses
+the allowed offset transport. Unsupported predicates and cursor hints reject;
+this is not a generic IR interpreter. Separate fixture checks reject changed
+nested predicates, malformed arity and omitted or reordered sort terms.
 Transport-count assertions there cover the primary prefix sequence, not the
 separate tie-group sequences. The pager-level oracle checks total backend calls
 within its single scope.

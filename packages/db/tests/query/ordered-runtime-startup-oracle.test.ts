@@ -377,7 +377,7 @@ oracleProperty({
   },
   owns: [
     'src/query/live/collection-subscriber.ts',
-    'src/query/live/collection-config-builder.ts#setWindow',
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
   ],
   histories: {
     enumerated: startupWindowHistories,

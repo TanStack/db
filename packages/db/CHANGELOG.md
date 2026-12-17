@@ -1,5 +1,80 @@
 # @tanstack/db
 
+## 1.0.0-rc.1.10
+
+### Patch Changes
+
+- Speed up bulk sync hydration and join batch updates by skipping unchanged lazy join-demand recomputation, performing single-pass BTree index insertions, and avoiding unnecessary allocations and scans during initial sync commits and primitive comparisons. ([#2582](https://github.com/TanStack/db/pull/2582))
+
+  Avoid duplicate lazy join requests after successful truncate or reload replay.
+
+- Reduce the time for optimistic updates that replace a whole field on a plain row. Preserve edits through shared references in replacement arrays, objects, Maps, and Sets without changing the original row. A new object replaces the old one even when their contents match. Later edits through a saved reference to the old object no longer affect that field. ([#2574](https://github.com/TanStack/db/pull/2574))
+
+- Reduce per-row work for projections, joins, expression evaluation, comparisons, and key serialization. Keep the same public key for a joined row when different parent contexts include it. ([#2573](https://github.com/TanStack/db/pull/2573))
+
+- Updated dependencies [[`afa53c0`](https://github.com/TanStack/db/commit/afa53c04a56479900040b12606a0466f19483e21)]:
+  - @tanstack/db-ivm@1.0.0-rc.1.7
+
+## 1.0.0-rc.1.9
+
+### Patch Changes
+
+- A live query built with `DbClient.collection()`, with `createCollection(liveQueryCollectionOptions(...))`, or with those options spread and their `utils` replaced now lists its sources in `collection.health`, as one built with `createLiveQueryCollection` does. Before, its health tree had no sources, so a source's sync error after readiness never reached the query's health tree or `isSyncError`. ([#2531](https://github.com/TanStack/db/pull/2531))
+
+  A live query or Effect that reads such a query now also waits for it in a transaction that writes several of its sources. Before, it could publish two change batches for one transaction, the first with a joined row missing one side, then retract that row.
+
+- Fix ordered on-demand pagination when the first sort column has ties. ([#2557](https://github.com/TanStack/db/pull/2557))
+
+  - Ordered live queries now acquire the complete leading-value tie before they continue. The next request's offset counts every source row through the settled boundary, also when a joined filter or a tie makes that prefix longer than the window.
+  - A successful prefix retires the settled prefixes it covers: those with a smaller or equal limit from the same ordered source.
+  - A change to a later sort column no longer starts a broader acquisition when the settled tie already proves the window.
+  - Index range optimization requires the index to support each bound operation of a compound range and reads only the tightest bounds. A range comparison with a `null` or `undefined` operand selects no index candidates, which matches query evaluation.
+  - Reverse-direction index reads with nulls last no longer gather the whole nullish group when the page ends before it.
+  - Query collections report `invalidateLoadedSubsets()` once the refetch writes are accepted, compare page ends on every sort column, and repair when an empty page gains rows.
+  - On-demand Convex collections apply a change to a loaded range at once, also while a request still waits for a later page. A successful mutation handler no longer settles before its own delete or update is visible.
+
+- A hook config's `pool` now accepts only the `pooledLiveQueries` value itself. Before, any object with a `createPooledLiveQuery` function, such as `{ ...pooledLiveQueries }`, was accepted and pooled. Now such a value throws `InvalidPoolOptionError`, as every other invalid `pool` does. Apps that do not pool still bundle no pooling code. ([#2569](https://github.com/TanStack/db/pull/2569))
+
+## 1.0.0-rc.1.8
+
+### Patch Changes
+
+- Reduce cold-load work for ordered queries by batching TopK updates and reusing sort keys. Preserve fractional indices for surviving rows and keep small window moves proportional to the ranks that change. ([#2501](https://github.com/TanStack/db/pull/2501))
+
+  Keep keyed ordered rows intact across mixed-value deletions and later batches, and break equal-time Date ties by row key.
+
+  Convert `limit` and `offset` counts as PostgreSQL converts numeric values to bigint, in queries and in `setWindow`: decimal halves round away from zero, a `null` limit is unlimited and a `null` offset is zero. A count that rounds below zero, `NaN`, an infinity or a count of `2 ** 63` or more now throws a `RangeError`, so `.limit(Infinity)` throws. Use `.limit(null)` for no limit. Keep the Supabase adapter compatible with nullable core window counts.
+
+  A `setWindow` call that rejects because a source's truncate replay failed no longer changes the window state: a later partial `setWindow` keeps inheriting omitted bounds from the last settled window.
+
+- Updated dependencies [[`191f411`](https://github.com/TanStack/db/commit/191f411cd194150fccaf32779989a2281fd02fe6)]:
+  - @tanstack/db-ivm@1.0.0-rc.1.6
+
+## 1.0.0-rc.1.7
+
+### Patch Changes
+
+- Avoid structural hashing on small `Index` buckets. A bucket of up to two values compares them with `equalHashValues` and promotes to a hashed map at the third value, which removes redundant hashing of large rows during incremental join updates. `equalHashValues` lists an object's keys natively and skips type tests for plain arrays and plain objects, and `join` reads each key's rows as an array instead of through nested generators. ([#2488](https://github.com/TanStack/db/pull/2488))
+
+  `Index`, and so `join` and `reduce`, no longer merges two distinct values whose 32-bit hashes collide. An `Index.addValue` that throws leaves the entries and presence of its key unchanged. A cyclic or very deep value is rejected when a bucket first hashes it, at its third distinct value, where it was rejected at the second before. `equalHashValues` compares deeply nested values without overflowing the call stack.
+
+  Two separate `RegExp` values with a `NaN` `lastIndex` now stay distinct in an `Index`, as `equalHashValues` already defined them. They merged before because their hashes are equal.
+
+  Operators no longer take or store an `id`: the `Operator`, `UnaryOperator`, and `BinaryOperator` constructors lose their first parameter, and `D2.getNextOperatorId` is removed. Nothing read the id.
+
+  `structuralIdentity` gives a RegExp whose `lastIndex` is not a primitive no identity, and `hash` refuses a RegExp whose `lastIndex` is a plain object with a TypeError, so `groupBy` no longer merges two such RegExps that D2 compares as different. The hash stream no longer writes a marker for `null`, so digest values differ from earlier versions; D2 value identity is unchanged. `MultiSet.consolidate` keeps two records of different structure apart when their digests collide.
+
+  An Effect whose query graph step throws now reports the error once through `onSourceError` (or `console.error` without a handler) and disposes, as a live query does, instead of rerunning the graph over partly applied state.
+
+- Preserve SQLite Collection metadata during peer reloads and recovery from failed reads. Validate rows accepted during a sync hold even after their on-demand subscription retires. ([#2493](https://github.com/TanStack/db/pull/2493))
+
+- Reduce the initial JavaScript download for eager React and Query DB apps. Load on-demand and persisted Query sync as needed. Preserve refetch settlement during startup and support built-in functions in manually constructed query expressions. ([#2500](https://github.com/TanStack/db/pull/2500))
+
+- Speed up indexed query filters and ordered collection snapshots. Reuse B-tree equality buckets during intersections and cache ordering values during a scan. ([#2502](https://github.com/TanStack/db/pull/2502))
+
+- Updated dependencies [[`caa134a`](https://github.com/TanStack/db/commit/caa134ab43aa9d0f39180654af4522bc1ee1233e), [`bc9de77`](https://github.com/TanStack/db/commit/bc9de77d60d3602f02dc5c1ace0520ab7784cd26)]:
+  - @tanstack/db-ivm@1.0.0-rc.1.5
+
 ## 1.0.0-rc.1.6
 
 ### Patch Changes

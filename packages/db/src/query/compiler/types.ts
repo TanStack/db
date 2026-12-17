@@ -23,6 +23,8 @@ export type QueryCache = WeakMap<
 export type QueryMapping = WeakMap<QueryIR, QueryIR>
 
 export type WindowOptions = {
-  offset?: number
-  limit?: number
+  /** Omitted fields inherit; SQL NULL resets offset to zero. */
+  offset?: number | null
+  /** SQL NULL restores an unlimited window. */
+  limit?: number | null
 }

@@ -606,14 +606,17 @@ export const nativeOpArb: fc.Arbitrary<NativeOp> = fc.oneof(
   smallInt.map((v): NativeOp => ({ op: `push`, v })),
   fc.constant<NativeOp>({ op: `pop` }),
   fc.constant<NativeOp>({ op: `reverse` }),
-  fc
-    .array(smallInt, { maxLength: 3 })
-    .map((items): NativeOp => ({ op: `assignArr`, items })),
+  // These records also accept constructed histories for an equal
+  // replacement followed by a write through the previous handle.
+  fc.record({
+    op: fc.constant('assignArr' as const),
+    items: fc.array(smallInt, { maxLength: 3 }),
+  }),
   { weight: 2, arbitrary: fc.constant<NativeOp>({ op: `restoreArr` }) },
   fc.constant<NativeOp>({ op: `replaceG` }),
   { weight: 2, arbitrary: smallInt.map((v): NativeOp => ({ op: `setGa`, v })) },
-  fc.constant<NativeOp>({ op: `retain` }),
-  smallInt.map((v): NativeOp => ({ op: `pushHandle`, v })),
+  fc.record({ op: fc.constant('retain' as const) }),
+  fc.record({ op: fc.constant('pushHandle' as const), v: smallInt }),
   smallInt.map((v): NativeOp => ({ op: `setX`, v })),
 )
 export type NativeHistory = { original: NativeRow; ops: Array<NativeOp> }

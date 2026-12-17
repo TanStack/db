@@ -18,10 +18,17 @@ import {
   toArray,
 } from '../../src/query/index.js'
 import { runTrace } from '../trace-runner.js'
+import { PropRef, Value } from '../../src/query/ir.js'
+import { and, gte, lte } from '../../src/query/builder/functions.js'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
 import { oracleProperty } from '../oracle-config.js'
+import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
 import { flushPromises, withExpectedRejection } from '../utils.js'
 import { registerIncludesProperty } from './includes-registration-oracle.js'
+import {
+  boundedRepairCostViolations,
+  numericRepairScope,
+} from './ordered-work-model-oracle.js'
 import {
   assertDeleteIdentityEvents,
   assertFacadeRootSnapshots,
@@ -48,7 +55,8 @@ import type {
 } from './includes-collection-driver-oracle.js'
 import type { Collection } from '../../src/collection/index.js'
 import type { TraceDriver, TraceProjection } from '../trace-runner.js'
-import type { SyncConfig } from '../../src/types.js'
+import type { Observation } from '../oracle-property.js'
+import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
 import type {
   ChildRow,
   DeleteIdentityObservation,
@@ -428,7 +436,7 @@ const heldTruncateReorderLaw = `A held child truncate replay publishes the final
 const fixedRelationshipLaw = `Collection, toArray, and materialize results match the recomputed relationship model after every source change.`
 const exhaustiveLaw = `Every two-step history in the smallest relationship domain keeps Collection, toArray, and materialize equivalent to the recomputed model.`
 const checkpointFailureLaw = `An optimistic insert or delete that fails at a checkpoint rolls back once, leaves no pending work, cleans up every Collection, and keeps a rollback failure as a suppressed error.`
-const heldOrderedRepairLaw = `A held ordered child repair publishes the final child row through the facade once, against the last public snapshot.`
+const heldOrderedRepairLaw = `A held ordered child repair publishes the final child row through the facade once, against the last public snapshot. After applied initial finite coverage, an expressible direct-root plan uses bounded repair instead of acquiring the full source.`
 const rootEventObservationLaw = `Root event observations match the recomputed changed-row events exactly: a missing, repeated, or corrupt event is a comparison failure.`
 const rollbackRetainedChildLaw = `After an optimistic child insert rolls back, the published child rows match the recomputation without it.`
 
@@ -1108,10 +1116,51 @@ async function judgeCheckpointFailureSettlement(
   expect(primary.suppressed).toEqual(failRollback ? [cleanupError] : undefined)
 }
 
-// The former case body, unchanged, for one intermediate and final value.
+type HeldOrderedRepairGeometry = {
+  hiddenCandidates: 0 | 1 | 2
+  farSuffixCount?: number
+  rankOffset: number
+  rankStep: number
+  delivery: `before-provider-response` | `after-provider-response`
+}
+type HeldOrderedRepairObservation = {
+  observe?: (checkpoint: string, value: unknown) => void
+  reached?: (state: string) => void
+  fault?:
+    | `missing facade callback`
+    | `wrong facade rows`
+    | `early facade publication`
+    | `wrong inserted value`
+    | `wrong deleted value`
+    | `full-source Work observation`
+    | `filtered broad Work observation`
+    | `repeated full-source Work observation`
+    | `unresolved recovery Work observation`
+    | `alternate tie Work observation`
+    | `zero-offset full-source Work observation`
+    | `positive-offset Work observation`
+}
+
+// A source Map predicts the facade's ordered window. A separate provider write
+// ledger decides insert versus update, including accepted writes that have not
+// applied. It never predicts the window or supplies installed-state reach.
+// The three original value histories use no hidden
+// candidates; generated neighbors require a winner absent from the source
+// Collection before the ordering write. Every actual request is answered in
+// full, including a tie or a legal full-source route. The additive Work grammar
+// puts a separately generated far suffix beyond every candidate. The same Map
+// still predicts values; only actual request options and selected transfers
+// enter the shared Cost check. It never counts local replay as provider work.
 async function judgeHeldOrderedChildRepair(
   intermediate: string,
   final: string,
+  geometry: HeldOrderedRepairGeometry = {
+    hiddenCandidates: 0,
+    rankOffset: 0,
+    rankStep: 1,
+    delivery: `before-provider-response`,
+  },
+  { observe, reached, fault }: HeldOrderedRepairObservation = {},
 ): Promise<void> {
   type OrderedChild = {
     id: number
@@ -1119,20 +1168,66 @@ async function judgeHeldOrderedChildRepair(
     rank: number
     value: string
   }
+  const rank = (value: number) =>
+    geometry.rankOffset + geometry.rankStep * value
+  const farSuffixIds = Array.from(
+    { length: geometry.farSuffixCount ?? 0 },
+    (_, index) => 1_000 + index,
+  )
   const sourceRows = new Map<number, OrderedChild>([
-    [10, { id: 10, parentGroup: 1, rank: 1, value: `A` }],
-    [20, { id: 20, parentGroup: 1, rank: 2, value: `X` }],
+    [10, { id: 10, parentGroup: 1, rank: rank(1), value: `A` }],
+    [20, { id: 20, parentGroup: 1, rank: rank(2), value: `X` }],
+    ...Array.from({ length: geometry.hiddenCandidates }, (_, index) => {
+      const id = 30 + index * 10
+      return [
+        id,
+        {
+          id,
+          parentGroup: 1,
+          rank: rank(2.25 + index * 0.125),
+          value: `Y${index}`,
+        },
+      ] as const
+    }),
+    ...farSuffixIds.map(
+      (id, index) =>
+        [
+          id,
+          {
+            id,
+            parentGroup: 1,
+            rank: rank(100 + index),
+            value: `far-${index}`,
+          },
+        ] as const,
+    ),
   ])
-  // This source Map is the reference model. The selected facade rows
-  // omit rank, so final row equality alone cannot prove layout delivery.
-  const expectedRows = () => expectedOrderedRows(sourceRows)
-
+  const expectedRows = () => expectedOrderedRows(sourceRows).slice(0, 2)
+  const writtenRows = new Map<number, OrderedChild>()
   let sync!: Parameters<SyncConfig<OrderedChild, number>[`sync`]>[0]
   let holdRepair = false
   const held: Array<() => void> = []
-  const requests: Array<{ limit?: number; refetch?: boolean }> = []
+  const requests: Array<{
+    options: LoadSubsetOptions
+    abortedAtIssue: boolean
+    cancelledBeforeSettlement: boolean
+    costQualification: `bounded` | `unresolved-after-failure-or-cancellation`
+    selected: Array<OrderedChild>
+    application: `unanswered` | `pending` | `applied` | `aborted` | `rejected`
+    receipt: `unneeded` | `literal-true` | `promise`
+    result?: true | Promise<void>
+    outcome: `pending` | `fulfilled` | `rejected`
+    gated: boolean
+    gateReleased: boolean
+    threw: boolean
+    error?: unknown
+  }> = []
+  const releaseAnswers = () => {
+    holdRepair = false
+    for (const release of held.splice(0)) release()
+  }
   const children = createCollection<OrderedChild, number>({
-    id: `held-child-facade-repair-${intermediate}-${final}`,
+    id: `held-child-facade-repair-${intermediate}-${final}-${geometry.hiddenCandidates}-${geometry.rankOffset}-${geometry.rankStep}-${geometry.delivery}`,
     getKey: ({ id }) => id,
     syncMode: `on-demand`,
     autoIndex: `eager`,
@@ -1143,20 +1238,176 @@ async function judgeHeldOrderedChildRepair(
         operations.markReady()
         return {
           loadSubset: (options) => {
-            requests.push({
-              limit: options.limit,
-              refetch: options.refetch,
-            })
-            if (requests.length === 1) {
-              sync.begin()
-              for (const row of sourceRows.values()) {
-                sync.write({ type: `insert`, value: { ...row } })
-              }
-              expect(sync.commit()).toBe(true)
+            if (requests.length === 32)
+              throw new Error(
+                `Facade source observation exceeded its work bound`,
+              )
+            const request: (typeof requests)[number] = {
+              options,
+              abortedAtIssue: options.signal?.aborted ?? false,
+              cancelledBeforeSettlement: options.signal?.aborted ?? false,
+              costQualification: requests.some(
+                (prior) =>
+                  prior.outcome === `rejected` ||
+                  prior.cancelledBeforeSettlement,
+              )
+                ? `unresolved-after-failure-or-cancellation`
+                : `bounded`,
+              selected: [],
+              application: `unanswered`,
+              receipt: `unneeded`,
+              outcome: `pending`,
+              gated: holdRepair,
+              gateReleased: !holdRepair,
+              threw: false,
             }
-            return holdRepair
-              ? new Promise<void>((resolve) => held.push(resolve))
-              : true
+            requests.push(request)
+            options.signal?.addEventListener(
+              `abort`,
+              () => {
+                // Releasing a fulfilled acquisition aborts its signal too. That
+                // later lease release is not a canceled in-flight request and
+                // cannot manufacture permission for full-source recovery.
+                if (request.outcome === `pending`)
+                  request.cancelledBeforeSettlement = true
+              },
+              { once: true },
+            )
+            const abortError = () =>
+              Object.assign(new Error(`Facade acquisition aborted`), {
+                name: `AbortError`,
+              })
+            const applyAnswer = (): true | Promise<void> => {
+              if (options.signal?.aborted) {
+                request.application = `aborted`
+                throw abortError()
+              }
+              let rows = [...sourceRows.values()].filter(
+                (row) =>
+                  (!options.where ||
+                    evaluateReferenceExpression(options.where, row) === true) &&
+                  (!options.cursor ||
+                    evaluateReferenceExpression(
+                      options.cursor.whereFrom,
+                      row,
+                    ) === true),
+              )
+              if (options.orderBy)
+                rows.sort((left, right) => {
+                  for (const term of options.orderBy!) {
+                    const a = evaluateReferenceExpression(term.expression, left)
+                    const b = evaluateReferenceExpression(
+                      term.expression,
+                      right,
+                    )
+                    if (typeof a !== `number` || typeof b !== `number`)
+                      throw new Error(
+                        `Facade provider expects numeric order terms`,
+                      )
+                    const compared = a < b ? -1 : a > b ? 1 : 0
+                    if (compared)
+                      return term.compareOptions.direction === `desc`
+                        ? -compared
+                        : compared
+                  }
+                  return left.id - right.id
+                })
+              const offset = options.cursor ? 0 : (options.offset ?? 0)
+              rows = rows.slice(
+                offset,
+                options.limit === undefined
+                  ? undefined
+                  : offset + options.limit,
+              )
+              request.selected = rows.map((row) => ({ ...row }))
+              const changed = rows.filter((row) => {
+                const prior = writtenRows.get(row.id)
+                return (
+                  !prior ||
+                  prior.parentGroup !== row.parentGroup ||
+                  prior.rank !== row.rank ||
+                  prior.value !== row.value
+                )
+              })
+              if (changed.length === 0) {
+                request.application = `applied`
+                return true
+              }
+              sync.begin()
+              for (const row of changed) {
+                const type = writtenRows.has(row.id) ? `update` : `insert`
+                sync.write({ type, value: { ...row } })
+                writtenRows.set(row.id, { ...row })
+              }
+              const receipt = sync.commit()
+              request.receipt = receipt === true ? `literal-true` : `promise`
+              if (receipt === true) {
+                request.application = `applied`
+                return true
+              }
+              request.application = `pending`
+              return receipt.then(
+                () => {
+                  request.application = `applied`
+                },
+                (error: unknown) => {
+                  request.application = `rejected`
+                  throw error
+                },
+              )
+            }
+            let result: true | Promise<void>
+            try {
+              if (request.gated) {
+                const gate = new Promise<void>((resolve) => {
+                  held.push(() => {
+                    request.gateReleased = true
+                    resolve()
+                  })
+                })
+                if (geometry.delivery === `before-provider-response`) {
+                  const application = applyAnswer()
+                  result = Promise.all([
+                    application === true ? undefined : application,
+                    gate,
+                  ]).then(() => {
+                    if (options.signal?.aborted) throw abortError()
+                  })
+                } else
+                  result = gate.then(() => {
+                    const receipt = applyAnswer()
+                    return Promise.resolve(receipt).then(() => {
+                      if (options.signal?.aborted) throw abortError()
+                    })
+                  })
+              } else {
+                const application = applyAnswer()
+                result =
+                  application === true
+                    ? true
+                    : application.then(() => {
+                        if (options.signal?.aborted) throw abortError()
+                      })
+              }
+            } catch (error) {
+              request.threw = true
+              request.outcome = `rejected`
+              request.error = error
+              throw error
+            }
+            request.result = result
+            if (result === true) request.outcome = `fulfilled`
+            else
+              void result.then(
+                () => {
+                  request.outcome = `fulfilled`
+                },
+                (error: unknown) => {
+                  request.outcome = `rejected`
+                  request.error = error
+                },
+              )
+            return result
           },
           unloadSubset: () => {},
         }
@@ -1166,8 +1417,6 @@ async function judgeHeldOrderedChildRepair(
   const parents = createControlledCollection(`held-child-repair-parent`, [
     { id: 1, group: 1 },
   ])
-  // The finite ordered source is itself a live-query Collection. The
-  // parent materializes it through a Collection-valued child include.
   const orderedChildren = createLiveQueryCollection((q) =>
     q
       .from({ child: children })
@@ -1195,46 +1444,166 @@ async function judgeHeldOrderedChildRepair(
       ),
     })),
   )
+  type FacadeRow = { id: number; value: string }
+  type FacadeChange = {
+    type: `insert` | `update` | `delete`
+    key: string | number
+    value: FacadeRow
+    previousValue?: FacadeRow
+  }
   const callbacks: Array<{
-    rows: Array<{ id: number; value: string }>
-    changes: Array<{
-      type: string
-      key: string | number
-      value?: { id: number; value: string }
-      previousValue?: { id: number; value: string }
-    }>
+    rows: Array<FacadeRow>
+    changes: Array<FacadeChange>
   }> = []
   const rootCallbacks: Array<unknown> = []
   let unsubscribeFacade: (() => void) | undefined
   let unsubscribeRoot: (() => void) | undefined
-
+  const requestFacts = () =>
+    requests.map((request) => ({
+      ordered: request.options.orderBy !== undefined,
+      filtered: request.options.where !== undefined,
+      cursor: request.options.cursor !== undefined,
+      hasOffset: Object.hasOwn(request.options, `offset`),
+      offset: request.options.offset,
+      limit: request.options.limit,
+      refetch: request.options.refetch,
+      selected: request.selected.map((row) => ({ ...row })),
+      application: request.application,
+      receipt: request.receipt,
+      result: request.threw
+        ? `synchronous-throw`
+        : request.result === true
+          ? `literal-true`
+          : request.result === undefined
+            ? `unreturned`
+            : `promise`,
+      outcome: request.outcome,
+      abortedAtIssue: request.abortedAtIssue,
+      cancelledBeforeSettlement: request.cancelledBeforeSettlement,
+      costQualification: request.costQualification,
+      aborted: request.options.signal?.aborted ?? false,
+      gated: request.gated,
+      gateReleased: request.gateReleased,
+      error: request.error,
+    }))
+  // All work in this source is a controlled answer, its applied receipt, and
+  // native Promise reactions. Join that actual work and its continuations;
+  // never infer a held acquisition from the configured response alone. The
+  // finite diagnostic bound is a driver error, not a product progress law.
+  const joinSourceWork = async () => {
+    for (let round = 0; ; round++) {
+      if (round === 32)
+        throw new Error(`Facade source work did not reach its diagnostic bound`)
+      const batch = [...requests]
+      const results = batch.map((request) => request.result)
+      if (
+        batch.some((request) => request.result === undefined && !request.threw)
+      )
+        throw new Error(`Facade observer missed an actual adapter result`)
+      await Promise.allSettled(results)
+      await flushPromises()
+      if (requests.length === batch.length) return
+    }
+  }
+  const normalizedChanges = (changes: ReadonlyArray<FacadeChange>) =>
+    [...changes].sort((left, right) => Number(left.key) - Number(right.key))
+  // Net public events follow the difference between the two model windows.
+  // Independent keys have no event-order promise; callback rows retain order.
+  const modelChanges = (
+    before: ReadonlyArray<FacadeRow>,
+    after: ReadonlyArray<FacadeRow>,
+  ): Array<FacadeChange> => {
+    const prior = new Map(before.map((row) => [row.id, row]))
+    const next = new Map(after.map((row) => [row.id, row]))
+    const changes: Array<FacadeChange> = []
+    for (const [key, value] of prior)
+      if (!next.has(key))
+        changes.push({ type: `delete`, key, value: { ...value } })
+    for (const [key, value] of next) {
+      const previousValue = prior.get(key)
+      if (!previousValue)
+        changes.push({ type: `insert`, key, value: { ...value } })
+      else if (previousValue.value !== value.value)
+        changes.push({ type: `update`, key, value, previousValue })
+    }
+    return normalizedChanges(changes)
+  }
   await withHistoryCleanup(
     async () => {
       await live.preload()
       const facade = live.get(1)!.children
+      const readFacade = () =>
+        facade.toArray.map(({ id, value }) => ({ id, value }))
       const before = expectedRows()
-      expect(facade.toArray.map(({ id, value }) => ({ id, value }))).toEqual(
-        before,
+      oracleAssertion(
+        `includes-collection.held-ordered-repair: initial facade rows`,
+        () => expect(readFacade()).toEqual(before),
       )
+      const initiallyInstalledIds = new Set(
+        children.toArray.map(({ id }) => id),
+      )
+      const initialUnknownIds = [...sourceRows.keys()].filter(
+        (id) => !initiallyInstalledIds.has(id),
+      )
+      if (initialUnknownIds.length <= 2)
+        reached?.(
+          `initially-uninstalled-candidates:${initialUnknownIds.length}`,
+        )
+      observe?.(`held repair initial source facts`, {
+        providerIds: [...sourceRows.keys()],
+        installedIds: [...initiallyInstalledIds],
+        unknownIds: [...initialUnknownIds],
+        requests: requestFacts(),
+      })
+      // These are observed initial acquisition facts, not the loader's private
+      // completion latch. Preserve the cut before later lease releases.
+      const initialFiniteApplied =
+        requests.some(
+          (request) =>
+            request.options.orderBy !== undefined &&
+            request.options.limit !== undefined &&
+            Number.isFinite(request.options.limit) &&
+            request.outcome === `fulfilled` &&
+            request.application === `applied`,
+        ) &&
+        requests.every(
+          (request) =>
+            request.outcome === `fulfilled` &&
+            request.application === `applied` &&
+            !request.abortedAtIssue &&
+            !request.cancelledBeforeSettlement,
+        )
+      const repairStartsAt = requests.length
+      if (geometry.farSuffixCount !== undefined) {
+        if (initialFiniteApplied)
+          reached?.(`initial-finite-acquisition-applied`)
+        if (farSuffixIds.length === 0) reached?.(`far-suffix-absent`)
+        else if (farSuffixIds.every((id) => !initiallyInstalledIds.has(id)))
+          reached?.(`far-suffix-uninstalled`)
+      }
       const facadeSubscription = facade.subscribeChanges(
         (changes) => {
           callbacks.push({
-            rows: facade.toArray.map(({ id, value }) => ({ id, value })),
+            rows: readFacade(),
             changes: changes.map((change) =>
               change.type === `update`
                 ? {
                     type: change.type,
                     key: change.key,
-                    value: {
-                      id: change.value.id,
-                      value: change.value.value,
-                    },
+                    value: { id: change.value.id, value: change.value.value },
                     previousValue: change.previousValue && {
                       id: change.previousValue.id,
                       value: change.previousValue.value,
                     },
                   }
-                : { type: change.type, key: change.key },
+                : {
+                    type: change.type,
+                    key: change.key,
+                    // The facade selects id/value. Apply that same authored
+                    // projection to every event payload and snapshot; virtual
+                    // Collection metadata keeps its separate oracle ownership.
+                    value: { id: change.value.id, value: change.value.value },
+                  },
             ),
           })
         },
@@ -1246,67 +1615,258 @@ async function judgeHeldOrderedChildRepair(
         { includeInitialState: false },
       )
       unsubscribeRoot = () => rootSubscription.unsubscribe()
-
       holdRepair = true
       const write = (value: string) => {
-        const row = { id: 10, parentGroup: 1, rank: 2.5, value }
-        sourceRows.set(row.id, row)
+        const row = { id: 10, parentGroup: 1, rank: rank(2.5), value }
+        sourceRows.set(row.id, { ...row })
         sync.begin()
         sync.write({ type: `update`, value: { ...row } })
-        expect(sync.commit()).toBe(true)
+        writtenRows.set(row.id, { ...row })
+        return sync.commit()
       }
-      write(`A`)
-      write(intermediate)
-      write(final)
+      // Preserve all three old value-roundtrip operations. Their receipts are
+      // actual mutation returns, not evidence that a repair answer applied.
+      const mutationReceipts = [write(`A`), write(intermediate), write(final)]
+      observe?.(`held repair mutation returns`, {
+        receipts: mutationReceipts.map((receipt) =>
+          receipt === true ? `literal-true` : `promise`,
+        ),
+        rows: readFacade(),
+        callbacks: callbacks.map((callback) => ({
+          rows: callback.rows.map((row) => ({ ...row })),
+          changes: callback.changes.map((change) => ({ ...change })),
+        })),
+        requests: requestFacts(),
+      })
+      await Promise.all(mutationReceipts)
       await flushPromises()
-      expect(held.length, JSON.stringify(requests)).toBeGreaterThan(0)
-      expect(requests[0]?.limit).toBe(2)
+      const neededUnknownIds = expectedRows()
+        .map(({ id }) => id)
+        .filter((id) => initialUnknownIds.includes(id))
+      if (neededUnknownIds.length > 0)
+        reached?.(`initially-uninstalled-winner-needed`)
+      const actualHeld = requests.filter(
+        ({ gated, gateReleased, outcome, options }) =>
+          gated &&
+          !gateReleased &&
+          outcome === `pending` &&
+          !options.signal?.aborted,
+      )
+      observe?.(`held repair before provider response`, {
+        rows: readFacade(),
+        expected: expectedRows(),
+        callbacks: callbacks.map((callback) => ({
+          rows: callback.rows.map((row) => ({ ...row })),
+          changes: callback.changes.map((change) => ({ ...change })),
+        })),
+        neededUnknownIds,
+        actualHeld: actualHeld.length,
+        requests: requestFacts(),
+      })
+      if (actualHeld.length > 0) {
+        reached?.(`actual-held-answer`)
+        if (actualHeld.every(({ application }) => application === `applied`))
+          reached?.(`held-answer-applied`)
+        if (actualHeld.every(({ application }) => application === `unanswered`))
+          reached?.(`held-answer-unapplied`)
+        oracleAssertion(
+          `includes-collection.held-ordered-repair: held facade rows`,
+          () =>
+            expect(
+              fault === `early facade publication`
+                ? expectedRows()
+                : readFacade(),
+              `held facade rows`,
+            ).toEqual(before),
+        )
+        oracleAssertion(
+          `includes-collection.held-ordered-repair: held facade events`,
+          () => expect(callbacks).toEqual([]),
+        )
+      }
+      releaseAnswers()
+      await joinSourceWork()
+      const after = expectedRows()
+      const expectedCallbacks = [
+        { rows: after, changes: modelChanges(before, after) },
+      ]
+      const callbackInput =
+        fault === `missing facade callback` ? callbacks.slice(1) : callbacks
+      const observedCallbacks = callbackInput.map((callback) => ({
+        rows: callback.rows.map((row) => ({ ...row })),
+        changes: normalizedChanges(
+          callback.changes.map((change) => {
+            const corrupt =
+              (fault === `wrong inserted value` && change.type === `insert`) ||
+              (fault === `wrong deleted value` && change.type === `delete`)
+            return corrupt
+              ? {
+                  ...change,
+                  value: { ...change.value, value: `${change.value.value}!` },
+                }
+              : change
+          }),
+        ),
+      }))
+      observe?.(`held repair after actual source work`, {
+        rows: readFacade(),
+        callbacks: observedCallbacks,
+        rootCallbackCount: rootCallbacks.length,
+        orderedRows: orderedChildren.toArray.map(
+          ({ id, rank: order, value }) => ({ id, rank: order, value }),
+        ),
+        window: orderedChildren.utils.getWindow(),
+        status: orderedChildren.status,
+        neededUnknownIds,
+        actualHeldBeforeRelease: actualHeld.length,
+        requests: requestFacts(),
+      })
+      oracleAssertion(
+        `includes-collection.held-ordered-repair: published facade identity`,
+        () => expect(live.get(1)!.children).toBe(facade),
+      )
+      oracleAssertion(
+        `includes-collection.held-ordered-repair: published facade rows`,
+        () =>
+          expect(
+            fault === `wrong facade rows` ? [] : readFacade(),
+            `published facade rows`,
+          ).toEqual(after),
+      )
+      oracleAssertion(
+        `includes-collection.held-ordered-repair: published facade events`,
+        () =>
+          expect(observedCallbacks, `published facade events`).toEqual(
+            expectedCallbacks,
+          ),
+      )
+      oracleAssertion(
+        `includes-collection.held-ordered-repair: root facade identity events`,
+        () => expect(rootCallbacks).toEqual([]),
+      )
+      reached?.(`settled-facade-compared`)
+      // The existing Cost law applies to this direct numeric root plan after
+      // its actual initial finite acquisition fulfilled and applied. An
+      // unexpected failure or pending cancellation makes this instrument's
+      // later Cost qualification unresolved. It supplies no lifetime product
+      // exemption: a recovery-capable history needs its own model. This grammar
+      // injects neither; a fulfilled lease's later abort is not cancellation.
+      if (!initialFiniteApplied)
+        throw new Error(
+          `Facade Work receiving premise lacked applied initial finite coverage`,
+        )
+      const transfers = requests.slice(repairStartsAt).map((request) => ({
+        scope: numericRepairScope(request.options, [`rank`]),
+        costQualification: request.costQualification,
+        selected: request.selected.map((row) => ({ ...row })),
+      }))
+      // Calibration changes only the observation sent to this same Cost
+      // check. A predicate on parentGroup admits every source rank and must
+      // not acquire tie permission merely because `where` is present. Nor does
+      // failing to prove a tie establish a Work violation: equivalent numeric
+      // bounds may describe that same tie and remain unresolved here.
+      const wrongTransfer = () => ({
+        scope: numericRepairScope(
+          fault === `filtered broad Work observation`
+            ? { where: eq(new PropRef([`parentGroup`]), new Value(1)) }
+            : fault === `alternate tie Work observation`
+              ? {
+                  where: and(
+                    gte(new PropRef([`rank`]), new Value(rank(2))),
+                    lte(new PropRef([`rank`]), new Value(rank(2))),
+                  ),
+                }
+              : fault === `zero-offset full-source Work observation`
+                ? { offset: 0 }
+                : fault === `positive-offset Work observation`
+                  ? { offset: 1 }
+                  : {},
+          [`rank`],
+        ),
+        costQualification:
+          fault === `unresolved recovery Work observation`
+            ? (`unresolved-after-failure-or-cancellation` as const)
+            : (`bounded` as const),
+        selected: [...sourceRows.values()]
+          .filter(
+            (row) =>
+              fault !== `alternate tie Work observation` ||
+              row.rank === rank(2),
+          )
+          .slice(fault === `positive-offset Work observation` ? 1 : 0)
+          .map((row) => ({ ...row })),
+      })
+      if (
+        fault === `full-source Work observation` ||
+        fault === `filtered broad Work observation` ||
+        fault === `repeated full-source Work observation` ||
+        fault === `unresolved recovery Work observation` ||
+        fault === `alternate tie Work observation` ||
+        fault === `zero-offset full-source Work observation` ||
+        fault === `positive-offset Work observation`
+      ) {
+        transfers.push(wrongTransfer())
+        if (fault === `repeated full-source Work observation`)
+          transfers.push(wrongTransfer())
+      }
+      const unresolvedScopes = transfers.filter(
+        ({ scope }) => scope === `unresolved-unlimited`,
+      ).length
+      const unresolvedQualifications = transfers.filter(
+        ({ costQualification }) => costQualification !== `bounded`,
+      ).length
+      const fullSource = transfers.filter(
+        ({ scope, costQualification }) =>
+          costQualification === `bounded` && scope === `full-source`,
+      )
+      observe?.(`held repair Work transfers`, {
+        initialFiniteApplied,
+        farSuffixIds,
+        unresolvedScopes,
+        unresolvedQualifications,
+        // Every acquisition remains a separate transfer, including repeats
+        // and rows whose unchanged sync writes the adapter suppressed.
+        transfers,
+        selectedRowCount: transfers.reduce(
+          (sum, { selected }) => sum + selected.length,
+          0,
+        ),
+      })
+      if (geometry.farSuffixCount !== undefined) {
+        if (unresolvedScopes === 0) reached?.(`repair-transfer-scopes-judged`)
+        if (unresolvedQualifications === 0)
+          reached?.(`repair-transfer-cost-qualified`)
+      }
+      oracleAssertion(
+        `includes-collection.held-ordered-repair: bounded repair Work`,
+        () =>
+          expect(
+            boundedRepairCostViolations(fullSource.length),
+            `bounded repair Work`,
+          ).toEqual([]),
+      )
+      if (geometry.farSuffixCount !== undefined)
+        reached?.(`bounded-repair-work-compared`)
+      // Preserve the original receiving obligations after all public judgments.
+      // Their absence is a route/reach gap, never a public-law rejection.
+      expect(actualHeld.length, JSON.stringify(requestFacts())).toBeGreaterThan(
+        0,
+      )
+      expect(requests[0]?.options.limit).toBe(2)
+      expect(requests[0]?.receipt).toBe(`literal-true`)
+      expect(mutationReceipts).toEqual([true, true, true])
       expect(
         requests
           .slice(1)
-          .some(({ limit, refetch }) => limit === 2 && refetch === true),
+          .some(
+            ({ options }) => options.limit === 2 && options.refetch === true,
+          ),
       ).toBe(true)
-      expect(facade.toArray.map(({ id, value }) => ({ id, value }))).toEqual(
-        before,
-      )
-      expect(callbacks).toEqual([])
-
-      holdRepair = false
-      for (const release of held.splice(0)) release()
-      await flushPromises()
-      const after = expectedRows()
-      expect(live.get(1)!.children).toBe(facade)
-      expect(facade.toArray.map(({ id, value }) => ({ id, value }))).toEqual(
-        after,
-      )
-      const expectedCallbacks = [
-        {
-          rows: after,
-          changes:
-            final === `A`
-              ? []
-              : [
-                  {
-                    type: `update`,
-                    key: 10,
-                    value: { id: 10, value: final },
-                    previousValue: { id: 10, value: `A` },
-                  },
-                ],
-        },
-      ]
-      expect(callbacks).toEqual(expectedCallbacks)
-      // A stale facade can have correct final rows yet omit this
-      // callback; the public subscription must reject that rule.
-      expect(() =>
-        expect(callbacks.slice(1)).toEqual(expectedCallbacks),
-      ).toThrow()
-      expect(rootCallbacks).toEqual([])
     },
     () => [
-      () => {
-        holdRepair = false
-        for (const release of held.splice(0)) release()
+      async () => {
+        releaseAnswers()
+        await joinSourceWork()
       },
       () => unsubscribeFacade?.(),
       () => unsubscribeRoot?.(),
@@ -1869,10 +2429,11 @@ describe(`Collection-valued includes oracle`, () => {
     id: `includes-collection.held-ordered-repair`,
     law: {
       statement: heldOrderedRepairLaw,
-      authority: `Collection facades, event coherence, and route activation in packages/db/src/query/live/ARCHITECTURE.md (Nested materialization, Coherent publication), stated at the start of this owner.`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md: Nested materialization; Coherent publication; Ordered requests, continuation, and recovery; Cost law forbidding full-source repair when bounded repair is available.`,
       limits: `The three enumerated intermediate and final child values.`,
     },
     owns: [
+      `src/query/live/ordered-source-loader.ts`,
       `src/collection/index.ts#createCollection`,
       `src/indexes/btree-index.ts`,
       `src/query/live-query-collection.ts#createLiveQueryCollection`,
@@ -1888,9 +2449,359 @@ describe(`Collection-valued includes oracle`, () => {
     model: recordedAssertionJudgment,
     driver: (plan, observe) =>
       recordAssertionJudgment(heldOrderedRepairLaw, plan, observe, () =>
-        judgeHeldOrderedChildRepair(plan.intermediate, plan.final),
+        judgeHeldOrderedChildRepair(plan.intermediate, plan.final, undefined, {
+          observe,
+        }),
       ),
     check: forwardAssertionJudgment,
+  })
+
+  // The original three value-roundtrip histories remain above. This additive
+  // grammar changes only the source geometry and the actual answer boundary.
+  // A positive affine rank transform preserves the order; 0/1/2 unsent source
+  // candidates distinguish a layout-only replacement from a missing winner.
+  // Removing hidden candidates loses the latter distinction. A zero rank step
+  // or a third hidden candidate is outside this bounded grammar.
+  const heldRepairArbitrary = fc.record({
+    intermediate: fc.constantFrom(`A`, `B`),
+    final: fc.constantFrom(`A`, `C`),
+    hiddenCandidates: fc.constantFrom(0 as const, 1 as const, 2 as const),
+    rankOffset: fc.integer({ min: -8, max: 8 }),
+    rankStep: fc.integer({ min: 1, max: 4 }),
+    delivery: fc.constantFrom(
+      `before-provider-response` as const,
+      `after-provider-response` as const,
+    ),
+  })
+  type HeldRepairHistory = SampleOf<typeof heldRepairArbitrary>
+  const heldRepairStates = [
+    `initially-uninstalled-candidates:0`,
+    `initially-uninstalled-candidates:1`,
+    `initially-uninstalled-candidates:2`,
+    `initially-uninstalled-winner-needed`,
+    `actual-held-answer`,
+    `held-answer-applied`,
+    `held-answer-unapplied`,
+    `settled-facade-compared`,
+  ]
+  const requiredHeldRepairStates = ({
+    hiddenCandidates,
+    delivery,
+  }: Pick<HeldRepairHistory, `hiddenCandidates` | `delivery`>) => [
+    `initially-uninstalled-candidates:${hiddenCandidates}`,
+    ...(hiddenCandidates > 0 ? [`initially-uninstalled-winner-needed`] : []),
+    `actual-held-answer`,
+    delivery === `before-provider-response`
+      ? `held-answer-applied`
+      : `held-answer-unapplied`,
+    `settled-facade-compared`,
+  ]
+  const heldRepairConstructions = ([0, 1, 2] as const).flatMap(
+    (hiddenCandidates) =>
+      ([`before-provider-response`, `after-provider-response`] as const).map(
+        (delivery) => ({
+          name: `${hiddenCandidates} hidden candidates, ${delivery}`,
+          enters: requiredHeldRepairStates({ hiddenCandidates, delivery }),
+          build: (base: HeldRepairHistory): HeldRepairHistory => ({
+            ...base,
+            hiddenCandidates,
+            delivery,
+          }),
+        }),
+      ),
+  )
+  const driveHeldRepair = (
+    plan: HeldRepairHistory & { farSuffixCount?: number },
+    observe: (checkpoint: string, value: unknown) => void,
+    fault?: HeldOrderedRepairObservation[`fault`],
+  ) =>
+    recordAssertionJudgment(heldOrderedRepairLaw, plan, observe, () =>
+      judgeHeldOrderedChildRepair(plan.intermediate, plan.final, plan, {
+        observe,
+        reached: (state) => observe(`reach`, state),
+        fault,
+      }),
+    )
+  oracleProperty({
+    id: `includes-collection.held-ordered-repair-hidden-winner`,
+    law: {
+      statement: heldOrderedRepairLaw,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication; Nested materialization; Coherent publication; normative laws7 and9; existing bounded-repair Cost law.`,
+      limits: `One finite numeric child window of width2, one parent facade, ranks transformed by offset-8..8 and positive step1..4, 0/1/2 initially unknown source candidates, and two controlled answer-delivery cuts. Actual requests receive their complete scope. Real providers, optimistic writes, repeated invalidation, provider errors, and framework schedules remain outside this controlled boundary.`,
+    },
+    owns: [
+      `src/query/live/ordered-source-loader.ts`,
+      `src/collection/index.ts#createCollection`,
+      `src/indexes/btree-index.ts`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+    ],
+    histories: {
+      arbitrary: heldRepairArbitrary,
+      runs: 8,
+      fixedSeeds: [20261203],
+      bases: 5,
+      states: heldRepairStates,
+      constructed: heldRepairConstructions,
+    },
+    resolve: (history) => ({ ...history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) => driveHeldRepair(plan, observe),
+    // Public failures keep priority. Reach is a separate harness judgment
+    // over the same driver's actual state observations, never product credit.
+    check: (plan, observations, verdict) => {
+      if (verdict.kind === `violation`) return verdict
+      const missing = requiredHeldRepairStates(plan).find(
+        (state) =>
+          !observations.some(
+            ({ checkpoint, value }) =>
+              checkpoint === `reach` && value === state,
+          ),
+      )
+      return missing
+        ? {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: `held repair actual source facts`,
+            difference: `Missing ${missing}`,
+          }
+        : verdict
+    },
+    calibrations: [
+      // Each bound clean run must enter its construction's actual states.
+      // Remove exactly one recorded state, then send that trace through the
+      // same model/check. This covers every enters obligation of all builders.
+      ...heldRepairConstructions.flatMap(({ name, enters }) =>
+        enters.map((state) => ({
+          name: `rejects missing ${state} in ${name}`,
+          history: { constructed: name },
+          law: `constructed reach`,
+          difference: `Missing ${state}`,
+          corrupt: (observations: ReadonlyArray<Observation>) =>
+            observations.filter(
+              ({ checkpoint, value }) =>
+                checkpoint !== `reach` || value !== state,
+            ),
+        })),
+      ),
+      {
+        name: `rejects a completed winner before its answer settles`,
+        history: {
+          constructed: `1 hidden candidates, after-provider-response`,
+        },
+        law: heldOrderedRepairLaw,
+        difference: `held facade rows`,
+        driver: (plan, observe) =>
+          driveHeldRepair(plan, observe, `early facade publication`),
+      },
+      {
+        name: `rejects an inserted event with the wrong row value`,
+        history: {
+          constructed: `1 hidden candidates, before-provider-response`,
+        },
+        law: heldOrderedRepairLaw,
+        difference: `published facade events`,
+        driver: (plan, observe) =>
+          driveHeldRepair(plan, observe, `wrong inserted value`),
+      },
+      {
+        name: `rejects a deleted event with the wrong previous public row value`,
+        history: {
+          constructed: `1 hidden candidates, after-provider-response`,
+        },
+        law: heldOrderedRepairLaw,
+        difference: `published facade events`,
+        driver: (plan, observe) =>
+          driveHeldRepair(plan, observe, `wrong deleted value`),
+      },
+      {
+        name: `rejects an omitted completed facade callback`,
+        history: {
+          constructed: `1 hidden candidates, before-provider-response`,
+        },
+        law: heldOrderedRepairLaw,
+        difference: `published facade events`,
+        driver: (plan, observe) =>
+          driveHeldRepair(plan, observe, `missing facade callback`),
+      },
+      {
+        name: `rejects missing completed facade rows`,
+        history: {
+          constructed: `2 hidden candidates, after-provider-response`,
+        },
+        law: heldOrderedRepairLaw,
+        difference: `published facade rows`,
+        driver: (plan, observe) =>
+          driveHeldRepair(plan, observe, `wrong facade rows`),
+      },
+    ],
+  })
+
+  // Preserve both existing properties and their random streams. This additive
+  // property varies only independent source extent outside every possible
+  // window, while reusing their value/event model and real facade driver.
+  const heldRepairWorkAxes = fc.tuple(
+    heldRepairArbitrary,
+    fc.integer({ min: 0, max: 16 }),
+  )
+  const heldRepairWorkArbitrary = heldRepairWorkAxes.map(
+    ([history, farSuffixCount]) => ({ ...history, farSuffixCount }),
+    (value): [HeldRepairHistory, number] => {
+      // fast-check also asks the inverse about unknown constructed candidates.
+      // The original tuple owns membership in both axes; validate through that
+      // same grammar before returning its independently typed history/count.
+      if (
+        (typeof value !== `object` && typeof value !== `function`) ||
+        value === null
+      )
+        throw new Error(`not a held ordered repair Work history`)
+      const { farSuffixCount, ...history } = value as Record<string, unknown>
+      const axes = [history, farSuffixCount]
+      if (!heldRepairWorkAxes.canShrinkWithoutContext(axes))
+        throw new Error(`not a held ordered repair Work history`)
+      return axes
+    },
+  )
+  type HeldRepairWorkHistory = SampleOf<typeof heldRepairWorkArbitrary>
+  const requiredHeldWorkStates = (plan: HeldRepairWorkHistory) => [
+    ...requiredHeldRepairStates(plan).filter(
+      (state) =>
+        plan.farSuffixCount === 0 ||
+        !state.startsWith(`initially-uninstalled-candidates:`),
+    ),
+    `initial-finite-acquisition-applied`,
+    plan.farSuffixCount === 0 ? `far-suffix-absent` : `far-suffix-uninstalled`,
+    `bounded-repair-work-compared`,
+    `repair-transfer-scopes-judged`,
+    `repair-transfer-cost-qualified`,
+  ]
+  const heldWorkConstructions = heldRepairConstructions.flatMap(
+    (construction) =>
+      [false, true].map((farSuffix) => ({
+        name: `${construction.name}, ${farSuffix ? `positive` : `no`} far suffix`,
+        enters: [
+          ...construction.enters.filter(
+            (state) =>
+              !farSuffix ||
+              !state.startsWith(`initially-uninstalled-candidates:`),
+          ),
+          `initial-finite-acquisition-applied`,
+          farSuffix ? `far-suffix-uninstalled` : `far-suffix-absent`,
+          `bounded-repair-work-compared`,
+          `repair-transfer-scopes-judged`,
+          `repair-transfer-cost-qualified`,
+        ],
+        build: (base: HeldRepairWorkHistory): HeldRepairWorkHistory => ({
+          ...construction.build(base),
+          farSuffixCount: farSuffix ? Math.max(1, base.farSuffixCount) : 0,
+        }),
+      })),
+  )
+  oracleProperty({
+    id: `includes-collection.held-ordered-repair-work`,
+    law: {
+      statement: heldOrderedRepairLaw,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; bounded-repair Cost; Atomic window publication; Nested materialization; Coherent publication. The primary ordered-work oracle owns the shared Cost judgment.`,
+      limits: `The existing finite numeric width2 Collection/facade receiver, with 0/1/2 winner candidates and an independent 0..16 far suffix. Successful applied initial finite acquisitions establish bounded-repair eligibility. The production driver answers every actual scope truthfully and records repeat transfers even when sync writes are suppressed. No scalar total-transfer bound is imposed on these held histories. Unrecognized unlimited predicate representations or a preceding actual failure/pending cancellation leave the instrument qualification unresolved and supply no Work or mutation credit. No real provider, optimistic transaction, failure injection, truncate, explicit window move, or framework scheduling claim. Other plans retain their full-source fallback contracts.`,
+    },
+    owns: [
+      `src/query/live/ordered-source-loader.ts`,
+      `src/collection/index.ts#createCollection`,
+      `src/indexes/btree-index.ts`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+    ],
+    histories: {
+      arbitrary: heldRepairWorkArbitrary,
+      runs: 8,
+      fixedSeeds: [20261203],
+      bases: 5,
+      states: [
+        ...heldRepairStates,
+        `initial-finite-acquisition-applied`,
+        `far-suffix-absent`,
+        `far-suffix-uninstalled`,
+        `bounded-repair-work-compared`,
+        `repair-transfer-scopes-judged`,
+        `repair-transfer-cost-qualified`,
+      ],
+      constructed: heldWorkConstructions,
+    },
+    resolve: (history) => ({ ...history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) => driveHeldRepair(plan, observe),
+    check: (plan, observations, verdict) => {
+      if (verdict.kind === `violation`) return verdict
+      const missing = requiredHeldWorkStates(plan).find(
+        (state) =>
+          !observations.some(
+            ({ checkpoint, value }) =>
+              checkpoint === `reach` && value === state,
+          ),
+      )
+      return missing
+        ? {
+            kind: `violation`,
+            law: `constructed reach`,
+            checkpoint: `held repair Work source facts`,
+            difference: `Missing ${missing}`,
+          }
+        : verdict
+    },
+    calibrations: [
+      ...heldWorkConstructions.flatMap(({ name, enters }) =>
+        enters.map((state) => ({
+          name: `rejects missing ${state} in ${name}`,
+          history: { constructed: name },
+          law: `constructed reach`,
+          difference: `Missing ${state}`,
+          corrupt: (observations: ReadonlyArray<Observation>) =>
+            observations.filter(
+              ({ checkpoint, value }) =>
+                checkpoint !== `reach` || value !== state,
+            ),
+        })),
+      ),
+      ...(
+        [
+          `full-source Work observation`,
+          `zero-offset full-source Work observation`,
+          `repeated full-source Work observation`,
+        ] as const
+      ).map((fault) => ({
+        name: `rejects ${fault}`,
+        history: {
+          constructed: `1 hidden candidates, before-provider-response, positive far suffix`,
+        },
+        law: heldOrderedRepairLaw,
+        difference: `bounded repair Work`,
+        driver: (
+          plan: HeldRepairWorkHistory,
+          observe: (checkpoint: string, value: unknown) => void,
+        ) => driveHeldRepair(plan, observe, fault),
+      })),
+      // Missing proof/qualification is an instrument result, not a Work kill.
+      ...(
+        [
+          [`filtered broad Work observation`, `repair-transfer-scopes-judged`],
+          [`alternate tie Work observation`, `repair-transfer-scopes-judged`],
+          [`positive-offset Work observation`, `repair-transfer-scopes-judged`],
+          [
+            `unresolved recovery Work observation`,
+            `repair-transfer-cost-qualified`,
+          ],
+        ] as const
+      ).map(([fault, state]) => ({
+        name: `reports unresolved ${fault} without a Work violation`,
+        history: {
+          constructed: `1 hidden candidates, before-provider-response, positive far suffix`,
+        },
+        law: `constructed reach`,
+        difference: `Missing ${state}`,
+        driver: (
+          plan: HeldRepairWorkHistory,
+          observe: (checkpoint: string, value: unknown) => void,
+        ) => driveHeldRepair(plan, observe, fault),
+      })),
+    ],
   })
 
   oracleProperty({

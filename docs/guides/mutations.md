@@ -406,11 +406,33 @@ todoCollection.update(todoId, (draft) => {
 tag.label = 'later' // does not change the stored row
 ```
 
+Assigning a new object or array replaces the previous one even if their
+contents match. For example, if `draft.blocks` is an empty array and you assign
+`draft.blocks = next` with another empty array, `next.push(block)` updates the
+draft. Pushing through a reference saved from `draft.blocks` before the
+assignment no longer changes that field.
+
 The completed changes are copied when the callback returns. This applies to
 new Map values, Set members, and objects assigned to draft properties. If you
 need to keep a new caller-owned object unchanged during the callback, insert
 your own copy. A thrown callback does not roll back edits to that caller-owned
 object; it leaves existing collection data unchanged.
+
+If a getter throws while the draft copies nested data or an object you
+insert, let the error leave the callback. Further draft reads, writes and
+completion throw the original error even if you catch it.
+
+Use the draft's own member when you define a non-writable, non-configurable
+property. JavaScript requires that property to return the exact object you
+give it. The draft throws a `TypeError` before installing a raw stored
+member there. It also rejects a stored member that it detects on a later
+property read, Map lookup or iteration after you change a shared object
+outside the draft.
+
+A fixed property that holds a fresh object returns that exact object.
+Reads inside it bypass the draft. If you later put a stored member into
+that object, editing the member can change the original row even when the
+callback throws. Use a draft handle for the member, or copy it first.
 
 Arbitrary class instances are an exception: newly assigned instances stay by
 reference so their methods, prototypes, and private fields remain intact.

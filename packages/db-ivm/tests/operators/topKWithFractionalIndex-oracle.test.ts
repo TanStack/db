@@ -7,12 +7,14 @@ import { topKWithFractionalIndex } from '../../src/operators/topKWithFractionalI
 import { groupedTopKWithFractionalIndex } from '../../src/operators/groupedTopKWithFractionalIndex.js'
 import { join, map, output } from '../../src/operators/index.js'
 import { oracleProperty } from '../../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../../db/tests/oracle-config.js'
 import { TopKRelation } from './topk-relation-oracle.js'
 import {
   checkTopKComparisons,
   topKRecorder,
   topKReferences,
 } from './topk-property-oracle.js'
+import type { RowTopKFactory } from './topk-window-model-oracle.js'
 
 /**
  * Fractional windows preserve the independently recomputed selected relation.
@@ -27,7 +29,7 @@ import {
 
 afterEach(() => vi.restoreAllMocks())
 
-const groupedWindow: typeof topKWithFractionalIndex = (comparator, options) =>
+const groupedWindow: RowTopKFactory = (comparator, options) =>
   groupedTopKWithFractionalIndex(comparator, {
     ...options,
     groupKeyFn: () => `group`,
@@ -326,7 +328,8 @@ describe.each([
           if (collision) vi.spyOn(hashing, `hash`).mockReturnValue(7)
         })
         oracleProperty<KeyedHistory, Array<unknown>>({
-          id: keyedHistory,
+          // One law per collision setting, each with its own cell id.
+          id: oracleCellId(keyedHistory, `collision ${collision}`),
           law: {
             statement: `Match the signed cumulative selected relation through keyed histories and digest collisions.`,
             authority: `The existing fractional-window contract and independent recomputation documented above.`,

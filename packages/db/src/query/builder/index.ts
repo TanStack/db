@@ -1,3 +1,4 @@
+import { normalizeWindowCount } from '@tanstack/db-ivm'
 import { CollectionImpl } from '../../collection/index.js'
 import { hasCollectionOptionsBrand } from '../../collection-options.js'
 import { isPlainObject as isRecord } from '../../utils/type-guards.js'
@@ -22,7 +23,6 @@ import {
   SubQueryMustHaveFromClauseError,
 } from '../../errors.js'
 import { validateJoinConditions } from '../join-conditions.js'
-import { validateLimit } from '../validate-limit.js'
 import { codedMessage, devBuild } from '../../error-message.js'
 import { getQueryIR } from './query-ir.js'
 import { cloneQueryForPlacement } from './clone-query.js'
@@ -775,7 +775,7 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
    *
    * @param count - Maximum number of rows to return
    * @returns A QueryBuilder with the limit applied
-   * @throws RangeError if count is negative
+   * @throws RangeError if PostgreSQL bigint conversion rejects count
    *
    * @example
    * ```ts
@@ -786,10 +786,9 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
    *   .limit(5)
    * ```
    */
-  limit(count: number): QueryBuilder<TContext> {
-    validateLimit(count)
+  limit(count: number | null): QueryBuilder<TContext> {
     return this._clone({
-      limit: count,
+      limit: normalizeWindowCount(count) ?? undefined,
     }) as any
   }
 
@@ -810,9 +809,9 @@ export class BaseQueryBuilder<TContext extends Context = Context> {
    *   .limit(pageSize)
    * ```
    */
-  offset(count: number): QueryBuilder<TContext> {
+  offset(count: number | null): QueryBuilder<TContext> {
     return this._clone({
-      offset: count,
+      offset: normalizeWindowCount(count) ?? 0,
     }) as any
   }
 

@@ -6,7 +6,10 @@ import {
   UNSUBSCRIBED_GC_FLOOR_MS,
 } from './collection/lifecycle.js'
 import { createLiveQueryCollection } from './query/live-query-collection.js'
-import { LIVE_QUERY_INTERNAL } from './query/live/internal.js'
+import {
+  LIVE_QUERY_INTERNAL,
+  POOLED_LIVE_QUERIES,
+} from './query/live/internal.js'
 import { getBuilderFromConfig } from './query/live/collection-registry.js'
 import {
   getQueryIdentity,
@@ -29,17 +32,15 @@ import type {
 
 /**
  * A hook config's pool: `pooledLiveQueries` or nothing. Any other value, such
- * as the removed boolean form, contradicts the hook contract, so every reader
- * rejects it the same way, whatever the config's other options. An adapter
- * that reads the pool from its own options, as Angular does, checks it here.
+ * as the removed boolean form or an object that copies its methods,
+ * contradicts the hook contract, so every reader rejects it the same way,
+ * whatever the config's other options. The check asks a registry that only
+ * `pooledLiveQueries` joins, so it does not bundle pooling. An adapter that reads the pool from
+ * its own options, as Angular does, checks it here.
  */
 export function configPool(config: object): PooledLiveQueries | undefined {
   const { pool } = config as { pool?: unknown }
-  if (
-    pool !== undefined &&
-    typeof (pool as Partial<PooledLiveQueries> | null)
-      ?.createPooledLiveQuery !== `function`
-  )
+  if (pool !== undefined && !POOLED_LIVE_QUERIES.has(pool as object))
     throw new InvalidPoolOptionError()
   return pool as PooledLiveQueries | undefined
 }
@@ -244,8 +245,9 @@ export type LiveQueryRowOptions = readonly [getKey: unknown, schema: unknown]
 export function getLiveQueryRowOptions(value: unknown): LiveQueryRowOptions {
   if (isCollection(value)) {
     const { config } = value
-    const internal = config.utils?.[LIVE_QUERY_INTERNAL] as
-      { hasCustomGetKey?: boolean } | undefined
+    const internal = (
+      config.sync as { [LIVE_QUERY_INTERNAL]?: { hasCustomGetKey?: boolean } }
+    )[LIVE_QUERY_INTERNAL]
     return [
       internal?.hasCustomGetKey ? config.getKey : undefined,
       config.schema,
@@ -356,7 +358,7 @@ function moveExistingWindow(
     query.singleResult ||
     !query.orderBy?.length ||
     oldQuery.limit === undefined ||
-    limit === undefined ||
+    limit == null ||
     !Number.isSafeInteger(limit) ||
     limit < 0 ||
     !Number.isSafeInteger(offset) ||

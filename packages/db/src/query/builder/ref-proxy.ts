@@ -79,63 +79,113 @@ export function createSingleRowRefProxy<
   T extends Record<string, any>,
   TKey extends string | number = string | number,
 >(): SingleRowRefProxy<T, TKey, true> {
-  const cache = new Map<string, any>()
+  return createPathRefFactory(0)([]) as SingleRowRefProxy<T, TKey, true>
+}
 
-  function createProxy(path: Array<string>): any {
-    const pathKey = JSON.stringify(path)
-    if (cache.has(pathKey)) {
-      return cache.get(pathKey)
-    }
+// These keys have the same presence and hidden-descriptor contract in every mode.
+// Native descriptor queries copy these private attributes into returned objects.
+const hiddenMetadata = { enumerable: false, configurable: true }
 
-    const proxy = new Proxy({} as any, {
-      get(target, prop, receiver) {
-        if (prop === `__refProxy`) return true
-        if (prop === `__path`) return path
-        if (prop === `__sourceAlias`) return undefined
-        if (prop === `__bindingId`) return undefined
-        if (prop === `__type`) return undefined // Type is only for TypeScript inference
-        if (prop === REF_PROXY_BRAND) return true
-        if (typeof prop === `symbol`) return Reflect.get(target, prop, receiver)
+const REF_METADATA_KEYS = new Set<string | symbol>([
+  `__refProxy`,
+  `__path`,
+  `__sourceAlias`,
+  `__bindingId`,
+  `__type`,
+])
 
-        const newPath = [...path, String(prop)]
-        return createProxy(newPath)
+/** Read one synthetic field without evaluating another field's live inputs.
+ * Modes: unbound path, selected path, bound path, and namespace root.
+ */
+function readRefMetadata(
+  prop: string | symbol,
+  path: Array<string> | undefined,
+  mode: 0 | 1 | 2 | 3,
+  bindings?: ReadonlyMap<string, string>,
+): unknown {
+  if (prop === `__refProxy`) return true
+  if (prop === `__path`)
+    return mode === 3 ? [] : mode === 1 ? [`$selected`, ...path!] : path
+  if (prop === `__sourceAlias`)
+    return mode === 1 ? `$selected` : mode === 2 ? path![0] : undefined
+  if (prop === `__bindingId` && mode === 2) return bindings?.get(path![0] ?? ``)
+  // __type exists only for TypeScript inference.
+  return undefined
+}
+
+/**
+ * All paths use the same traps. Bound paths cache children under each parent;
+ * unbound and selected paths retain their separate JSON-keyed cache policy.
+ */
+function createPathRefFactory(
+  mode: 0 | 1 | 2,
+  bindings?: ReadonlyMap<string, string>,
+): (path: Array<string>) => object {
+  const bound = mode === 2
+  const cache = bound ? undefined : new Map<string, object>()
+  function createProxy(path: Array<string>): object {
+    const pathKey = cache ? JSON.stringify(path) : undefined
+    if (cache && cache.has(pathKey!)) return cache.get(pathKey!)!
+    let children: Map<string, object> | undefined
+    let spreadSentinel: { key: string; ref: PropRef } | undefined
+    const proxy = new Proxy(
+      {},
+      {
+        get(target, prop, receiver) {
+          if (REF_METADATA_KEYS.has(prop))
+            return readRefMetadata(prop, path, mode, bindings)
+          // A bound path answers with the path so toExpression reads it in one trap.
+          if (prop === REF_PROXY_BRAND) return bound ? path : true
+          if (typeof prop === `symbol`)
+            return Reflect.get(target, prop, receiver)
+          if (bound) {
+            if (prop === spreadSentinel?.key) return spreadSentinel.ref
+            if (Object.prototype.hasOwnProperty.call(target, prop))
+              return Reflect.get(target, prop, receiver)
+            children ??= new Map()
+            let child = children.get(prop)
+            if (child === undefined) {
+              child = createProxy([...path, prop])
+              children.set(prop, child)
+            }
+            return child
+          }
+          return createProxy([...path, String(prop)])
+        },
+        has(target, prop) {
+          if (bound && prop === spreadSentinel?.key) return true
+          return REF_METADATA_KEYS.has(prop) || Reflect.has(target, prop)
+        },
+        ownKeys(target) {
+          if (!bound) return Reflect.ownKeys(target)
+          const id = ++nextSpreadSentinelId
+          const sentinelKey = `__SPREAD_SENTINEL__${path.join(`.`)}__${id}`
+          // One enumeration contributes one marker. Retaining older markers on
+          // the proxy would make later spreads depend on earlier discarded ones.
+          spreadSentinel = {
+            key: sentinelKey,
+            ref: new PropRef(path, path[0], bindings?.get(path[0] ?? ``)),
+          }
+          return [...Reflect.ownKeys(target), sentinelKey]
+        },
+        getOwnPropertyDescriptor(target, prop) {
+          if (bound && prop === spreadSentinel?.key) {
+            return {
+              enumerable: true,
+              configurable: true,
+              value: spreadSentinel.ref,
+            }
+          }
+          return REF_METADATA_KEYS.has(prop)
+            ? hiddenMetadata
+            : Reflect.getOwnPropertyDescriptor(target, prop)
+        },
       },
-
-      has(target, prop) {
-        if (
-          prop === `__refProxy` ||
-          prop === `__path` ||
-          prop === `__sourceAlias` ||
-          prop === `__bindingId` ||
-          prop === `__type`
-        )
-          return true
-        return Reflect.has(target, prop)
-      },
-
-      ownKeys(target) {
-        return Reflect.ownKeys(target)
-      },
-
-      getOwnPropertyDescriptor(target, prop) {
-        if (
-          prop === `__refProxy` ||
-          prop === `__path` ||
-          prop === `__sourceAlias` ||
-          prop === `__bindingId` ||
-          prop === `__type`
-        ) {
-          return { enumerable: false, configurable: true }
-        }
-        return Reflect.getOwnPropertyDescriptor(target, prop)
-      },
-    })
-    cache.set(pathKey, proxy)
+    )
+    if (cache) cache.set(pathKey!, proxy)
     return proxy
   }
-
-  // Return the root proxy that starts with an empty path
-  return createProxy([]) as SingleRowRefProxy<T, TKey, true>
+  return createProxy
 }
 
 /**
@@ -148,90 +198,13 @@ export function createRefProxy<T extends Record<string, any>>(
 ): RefProxy<T> & T {
   // Each path has one proxy, cached by its parent under the property name.
   const aliasProxies = new Map<string, any>()
-
-  function createProxy(path: Array<string>): any {
-    let children: Map<string, any> | undefined
-    let spreadSentinel: { key: string; ref: PropRef } | undefined
-    const proxy = new Proxy({} as any, {
-      get(target, prop, receiver) {
-        if (prop === `__refProxy`) return true
-        if (prop === `__path`) return path
-        if (prop === `__sourceAlias`) return path[0]
-        if (prop === `__bindingId`) return bindings?.get(path[0] ?? ``)
-        if (prop === `__type`) return undefined // Type is only for TypeScript inference
-        // Answers with the path so toExpression reads it in one trap.
-        if (prop === REF_PROXY_BRAND) return path
-        if (typeof prop === `symbol`) return Reflect.get(target, prop, receiver)
-        if (prop === spreadSentinel?.key) return spreadSentinel.ref
-        if (Object.prototype.hasOwnProperty.call(target, prop)) {
-          return Reflect.get(target, prop, receiver)
-        }
-
-        children ??= new Map()
-        let child = children.get(prop)
-        if (child === undefined) {
-          child = createProxy([...path, prop])
-          children.set(prop, child)
-        }
-        return child
-      },
-
-      has(target, prop) {
-        if (prop === spreadSentinel?.key) return true
-        if (
-          prop === `__refProxy` ||
-          prop === `__path` ||
-          prop === `__sourceAlias` ||
-          prop === `__bindingId` ||
-          prop === `__type`
-        )
-          return true
-        return Reflect.has(target, prop)
-      },
-
-      ownKeys(target) {
-        const id = ++nextSpreadSentinelId
-        const sentinelKey = `__SPREAD_SENTINEL__${path.join(`.`)}__${id}`
-        // One enumeration contributes one marker. Retaining older markers on
-        // the proxy would make later spreads depend on earlier discarded ones.
-        spreadSentinel = {
-          key: sentinelKey,
-          ref: new PropRef(path, path[0], bindings?.get(path[0] ?? ``)),
-        }
-        return [...Reflect.ownKeys(target), sentinelKey]
-      },
-
-      getOwnPropertyDescriptor(target, prop) {
-        if (prop === spreadSentinel?.key) {
-          return {
-            enumerable: true,
-            configurable: true,
-            value: spreadSentinel.ref,
-          }
-        }
-        if (
-          prop === `__refProxy` ||
-          prop === `__path` ||
-          prop === `__sourceAlias` ||
-          prop === `__bindingId` ||
-          prop === `__type`
-        ) {
-          return { enumerable: false, configurable: true }
-        }
-        return Reflect.getOwnPropertyDescriptor(target, prop)
-      },
-    })
-    return proxy
-  }
+  const createProxy = createPathRefFactory(2, bindings)
 
   // Create the root proxy with all aliases as top-level properties
   const rootProxy = new Proxy({} as any, {
     get(target, prop, receiver) {
-      if (prop === `__refProxy`) return true
-      if (prop === `__path`) return []
-      if (prop === `__sourceAlias`) return undefined
-      if (prop === `__bindingId`) return undefined
-      if (prop === `__type`) return undefined // Type is only for TypeScript inference
+      if (REF_METADATA_KEYS.has(prop))
+        return readRefMetadata(prop, undefined, 3)
       if (prop === REF_PROXY_BRAND) return true
       if (typeof prop === `symbol`) return Reflect.get(target, prop, receiver)
 
@@ -249,38 +222,18 @@ export function createRefProxy<T extends Record<string, any>>(
     },
 
     has(target, prop) {
-      if (
-        prop === `__refProxy` ||
-        prop === `__path` ||
-        prop === `__sourceAlias` ||
-        prop === `__bindingId` ||
-        prop === `__type`
-      )
-        return true
+      if (REF_METADATA_KEYS.has(prop)) return true
       if (typeof prop === `string` && aliases.includes(prop)) return true
       return Reflect.has(target, prop)
     },
 
     ownKeys(_target) {
-      return [
-        ...aliases,
-        `__refProxy`,
-        `__path`,
-        `__sourceAlias`,
-        `__bindingId`,
-        `__type`,
-      ]
+      return [...aliases, ...REF_METADATA_KEYS]
     },
 
     getOwnPropertyDescriptor(target, prop) {
-      if (
-        prop === `__refProxy` ||
-        prop === `__path` ||
-        prop === `__sourceAlias` ||
-        prop === `__bindingId` ||
-        prop === `__type`
-      ) {
-        return { enumerable: false, configurable: true }
+      if (REF_METADATA_KEYS.has(prop)) {
+        return hiddenMetadata
       }
       if (typeof prop === `string` && aliases.includes(prop)) {
         return { enumerable: true, configurable: true }
@@ -308,63 +261,7 @@ export function createRefProxyWithSelected<T extends Record<string, any>>(
   T & { $selected: SingleRowRefProxy<any, string | number, true> } {
   const baseProxy = createRefProxy(aliases, bindings)
 
-  // Create a proxy for $selected that prefixes all paths with '$selected'
-  const cache = new Map<string, any>()
-
-  function createSelectedProxy(path: Array<string>): any {
-    const pathKey = JSON.stringify(path)
-    if (cache.has(pathKey)) {
-      return cache.get(pathKey)
-    }
-
-    const proxy = new Proxy({} as any, {
-      get(target, prop, receiver) {
-        if (prop === `__refProxy`) return true
-        if (prop === `__path`) return [`$selected`, ...path]
-        if (prop === `__sourceAlias`) return `$selected`
-        if (prop === `__bindingId`) return undefined
-        if (prop === `__type`) return undefined
-        if (prop === REF_PROXY_BRAND) return true
-        if (typeof prop === `symbol`) return Reflect.get(target, prop, receiver)
-
-        const newPath = [...path, String(prop)]
-        return createSelectedProxy(newPath)
-      },
-
-      has(target, prop) {
-        if (
-          prop === `__refProxy` ||
-          prop === `__path` ||
-          prop === `__sourceAlias` ||
-          prop === `__bindingId` ||
-          prop === `__type`
-        )
-          return true
-        return Reflect.has(target, prop)
-      },
-
-      ownKeys(target) {
-        return Reflect.ownKeys(target)
-      },
-
-      getOwnPropertyDescriptor(target, prop) {
-        if (
-          prop === `__refProxy` ||
-          prop === `__path` ||
-          prop === `__sourceAlias` ||
-          prop === `__bindingId` ||
-          prop === `__type`
-        ) {
-          return { enumerable: false, configurable: true }
-        }
-        return Reflect.getOwnPropertyDescriptor(target, prop)
-      },
-    })
-    cache.set(pathKey, proxy)
-    return proxy
-  }
-
-  const wrappedSelectedProxy = createSelectedProxy([])
+  const wrappedSelectedProxy = createPathRefFactory(1)([])
 
   // Wrap the base proxy to also handle $selected access
   const selectedRootProxy = new Proxy(baseProxy, {

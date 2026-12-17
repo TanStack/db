@@ -13,8 +13,8 @@ Use this skill whenever an oracle changes, or the production driver, history
 grammar, or comparison that it uses. This includes a change made while you fix
 a bug, fix a review finding, or evaluate review findings.
 
-Read [how oracle work is scored](../../../AGENTS.md#how-oracle-work-is-scored)
-first. Auditors check the order of your work and penalize shortcuts.
+Read [the requirements for oracle-owned changes](../../../AGENTS.md#changing-behavior-in-an-oracle-owned-area)
+first. Reviewers check the order of the work, not only the final result.
 
 Work in this order when a production change is part of the task:
 
@@ -69,8 +69,10 @@ wrong answer is a `calibrations` entry; a reach check over fixed scenarios is
 an enumerated source with declared `states`. Never register a list of closures
 under one property. Compile-time oracles generate legal TypeScript inputs and
 compare public types with a reusable independent law; a matrix of fixed
-assertions does not satisfy this requirement. Supplemental examples, model-rule
-expectations, and grammar-size checks belong in ordinary test files. An
+assertions does not satisfy this requirement. Existing supplemental examples,
+model-rule expectations, and grammar-size checks stay in ordinary test files,
+and no branch adds or changes one: the unit-test ratchet
+(`scripts/check-new-unit-tests.mjs`) fails every lint path on it. An
 `it.fails` witness of a known defect goes in an ordinary
 `<subject>-known-defects.test.ts` that reuses the oracle's driver and check,
 with the defect open in the coverage map. A spec for a runtime where

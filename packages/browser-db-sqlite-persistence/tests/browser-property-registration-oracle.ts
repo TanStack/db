@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe } from 'vitest'
 import {
   configureDbOracles,
   isGeneratedOracleCampaign,
+  oracleCellId,
   oracleProperty,
 } from '../../db/tests/oracle-config'
 import {
@@ -34,17 +35,29 @@ export function registerBrowserProperty<THistory>(
   judge: (history: THistory) => void | Promise<void>,
   timeout?: number,
 ): void {
-  const sources: Array<GeneratedHistories<THistory> | ReadonlyArray<THistory>> =
-    [
-      {
+  const sources: Array<{
+    id: string
+    histories: GeneratedHistories<THistory> | ReadonlyArray<THistory>
+  }> = [
+    {
+      id: campaign.id,
+      histories: {
         arbitrary,
         runs: campaign.runs,
         fixedSeeds: [campaign.fixedSeed],
       },
-    ]
+    },
+  ]
   // Historical examples need not belong to the bounded random arbitrary.
-  // Retain them as finite replays through the same independent helper.
-  if (campaign.examples?.length) sources.push(campaign.examples)
+  // Retain them as finite replays through the same independent helper. A
+  // fixed history must be one the arbitrary can shrink back, so the examples
+  // are an enumerated registration of their own. An oracleProperty id names
+  // one law in its file, so that registration's id is the `retained` cell id.
+  if (campaign.examples?.length)
+    sources.push({
+      id: oracleCellId(campaign.id, `retained`),
+      histories: campaign.examples,
+    })
   describe(statement, () => {
     let failed = false
     beforeEach(() => {
@@ -56,9 +69,9 @@ export function registerBrowserProperty<THistory>(
       if (failed) campaign.failedCampaign?.()
       else campaign.afterCampaign?.()
     })
-    for (const histories of sources)
+    for (const { id, histories } of sources)
       oracleProperty({
-        id: campaign.id,
+        id,
         owns: campaign.owns,
         law: {
           statement,

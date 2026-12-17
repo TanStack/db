@@ -1,13 +1,17 @@
 import fc from 'fast-check'
 import { describe, expect } from 'vitest'
+import { createCollection } from '../../src/collection/index.js'
 import { stripVirtualProps } from '../utils.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
+  rethrowOracleFailure,
 } from '../oracle-assertion-adapter.js'
 import { oracleProperty } from '../oracle-config.js'
+import { differs, pass, violation } from '../oracle-property.js'
+import { retainOracleCleanupObservation } from '../oracle-cleanup.js'
 import {
   BUCKETS,
   Driver,
@@ -1103,5 +1107,391 @@ describe(`bucket facade rollback`, () => {
         runHistory(plan.steps),
       ),
     check: forwardAssertionJudgment,
+  })
+
+  // Architecture law 13 bounds retained state by current rows and unfinished
+  // publication work, rather than settled delta history. At these cuts the
+  // facade has only its baseline rows: all fresh rows were retracted and the
+  // publication succeeded. A row-keyed metadata cache must not keep their keys.
+  // The same input varies ordinary deletion and failed-root-commit rollback.
+  // Nonempty baselines also update each retained key and roll it back before
+  // the old fresh-row history. Public values must restore at that cut. Cache
+  // keys are captured before the next public read, without prescribing the
+  // cache's internal value or wrapper identity for a still-retained key.
+  type CacheHistory = {
+    baselineCount: number
+    rounds: number
+    payload: number
+    schedule: `rollback` | `published` | `mixed`
+  }
+  const cacheHistory: fc.Arbitrary<CacheHistory> = fc.record({
+    baselineCount: fc.integer({ min: 0, max: 3 }),
+    rounds: fc.integer({ min: 1, max: 6 }),
+    payload: fc.integer({ min: -100, max: 100 }),
+    schedule: fc.constantFrom(`rollback`, `published`, `mixed`),
+  })
+  type CacheCut = {
+    kind: `rollback` | `published` | `baseline update rollback`
+    rows: Array<{ id: number; v: number }>
+    cacheKeys: Array<number>
+  }
+  const retainedCacheModel = (h: CacheHistory) =>
+    Array.from({ length: h.baselineCount }, (_, index) => ({
+      id: -index - 1,
+      v: h.payload,
+    }))
+  oracleProperty({
+    id: `bucket-facade.rollback-cache-space`,
+    owns: [
+      `src/query/live/bucket-facade-adapter.ts`,
+      `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
+    ],
+    law: {
+      statement: `Rolled-back retained-key updates restore the public baseline. After retracted fresh rows reach successful facade publication, row-keyed metadata retains only current-row keys, independently of settled rollback and deletion history. Repeated current-row reads preserve the enrichment cache's work saving.`,
+      authority: `ARCHITECTURE.md normative law 13 Space and Coherent publication rollback/retry contract; speed-shortcut cost law, maintainer decision 2026-11-12.`,
+      limits: `One real D2 bucket/facade, zero to three retained baseline rows and one to six rounds of fresh insert/retract, with ordinary publication or rollback after prepare. Nonempty baselines first update and roll back every retained key. A direct Collection receiver counts native value-getter reads across two unchanged public reads. No optimistic hold, total allocation, internal cached-value identity, wrapper identity, complete root-query or elapsed-time claim.`,
+    },
+    histories: {
+      arbitrary: cacheHistory,
+      runs: 50,
+      fixedSeeds: [20261215],
+      states: [
+        `rollback then cancellation`,
+        `published then deletion`,
+        `current rows read repeatedly`,
+        `baseline key update rolled back`,
+      ],
+      constructed: [
+        {
+          name: `both settled histories preserve the baseline`,
+          enters: [`rollback then cancellation`, `published then deletion`],
+          build: (base): CacheHistory => ({ ...base, schedule: `mixed` }),
+        },
+        {
+          name: `a nonempty baseline is read repeatedly`,
+          enters: [
+            `current rows read repeatedly`,
+            `baseline key update rolled back`,
+          ],
+          build: (base): CacheHistory => ({
+            ...base,
+            baselineCount: Math.max(1, base.baselineCount),
+          }),
+        },
+      ],
+      fixed: [
+        {
+          name: `fresh rollback rows do not accumulate after cancellation`,
+          history: {
+            baselineCount: 0,
+            rounds: 4,
+            payload: 1,
+            schedule: `rollback`,
+          },
+        },
+      ],
+    },
+    model: retainedCacheModel,
+    driver: async (h, observe) => {
+      const driver = new Driver()
+      const baseline = retainedCacheModel(h)
+      let rowReads = 0
+      // A getter returns unchanged row data and counts native spread work.
+      // This direct Collection receiver keeps the authored getter, whereas
+      // D2 may copy its row values. It shares the independent row judgment.
+      const current = createCollection<{ id: number; v: number }>({
+        getKey: (row) => row.id,
+        startSync: false,
+        sync: {
+          sync: (params) => {
+            params.begin()
+            for (const row of baseline)
+              params.write({
+                type: `insert`,
+                value: {
+                  id: row.id,
+                  get v() {
+                    rowReads++
+                    return row.v
+                  },
+                },
+              })
+            params.commit()
+            params.markReady()
+          },
+        },
+      })
+      const result = await retainOracleCleanupObservation<{
+        cuts: Array<CacheCut>
+        error: { message: string } | null
+        currentReads?: Array<Array<{ id: number; v: number }>>
+        rowReads?: number
+        cleanupErrors?: ReadonlyArray<string>
+      }>(async () => {
+        const cuts: Array<CacheCut> = []
+        try {
+          await current.preload()
+          driver.send([
+            { type: `activate`, bucket: `b0` },
+            ...baseline.map((row, rank) => ({
+              type: `insert` as const,
+              bucket: `b0`,
+              ...row,
+              rank,
+            })),
+          ])
+          driver.adapter.flush().publish()
+          const facade = driver.entry(`b0`)!.collection
+          const cache = Reflect.get(facade._state, `virtualPropsCache`) as Map<
+            number,
+            unknown
+          >
+          for (let round = 0; round < h.rounds; round++) {
+            for (const [rank, row] of baseline.entries()) {
+              driver.send([
+                {
+                  type: `update`,
+                  bucket: `b0`,
+                  id: row.id,
+                  v: h.payload + round + 1,
+                  rank,
+                },
+              ])
+              const publication = driver.adapter.flush()
+              publication.prepare()
+              publication.rollback()
+              const cacheKeys = [...cache.keys()]
+              cuts.push({
+                kind: `baseline update rollback`,
+                rows: facade.toArray.map(({ id, v }) => ({ id, v })),
+                cacheKeys,
+              })
+              // Rollback preserves the graph's pending write for a retry.
+              // Compensate it before the entire original history continues.
+              driver.send([{ type: `update`, bucket: `b0`, ...row, rank }])
+              driver.adapter.flush().publish()
+            }
+          }
+          let key = 0
+          for (let round = 0; round < h.rounds; round++) {
+            const kinds =
+              h.schedule === `mixed`
+                ? ([`rollback`, `published`] as const)
+                : [h.schedule]
+            for (const kind of kinds) {
+              driver.send([
+                {
+                  type: `insert`,
+                  bucket: `b0`,
+                  id: ++key,
+                  v: h.payload + round,
+                  rank: h.baselineCount,
+                },
+              ])
+              const publication = driver.adapter.flush()
+              if (kind === `rollback`) {
+                publication.prepare()
+                publication.rollback()
+              } else publication.publish()
+              driver.send([{ type: `delete`, bucket: `b0`, id: key }])
+              driver.adapter.flush().publish()
+              // Two reads at the same completed cut exercise the existing
+              // enrichment shortcut without asserting wrapper identity.
+              for (let read = 0; read < 2; read++)
+                cuts.push({
+                  kind,
+                  rows: facade.toArray.map(({ id, v }) => ({ id, v })),
+                  cacheKeys: [...cache.keys()],
+                })
+            }
+          }
+          rowReads = 0
+          const currentReads = Array.from({ length: 2 }, () =>
+            baseline.flatMap(({ id }) => {
+              const row = current.get(id)
+              return row ? [{ id: row.id, v: row.v }] : []
+            }),
+          )
+          return { cuts, error: null, currentReads, rowReads }
+        } catch (error) {
+          rethrowOracleFailure(error)
+          return { cuts, error: { message: String(error) } }
+        }
+      }, [() => driver.cleanup(), () => current.cleanup()])
+      for (const cut of result.cuts) {
+        observe(`settled facade`, cut)
+        observe(
+          `reach`,
+          cut.kind === `baseline update rollback`
+            ? `baseline key update rolled back`
+            : cut.kind === `rollback`
+              ? `rollback then cancellation`
+              : `published then deletion`,
+        )
+      }
+      observe(`facade operations`, result.error)
+      observe(`current row read work`, {
+        rows: result.currentReads,
+        rowReads: result.rowReads,
+      })
+      if (result.currentReads?.every((rows) => rows.length > 0))
+        observe(`reach`, `current rows read repeatedly`)
+      observe(`cleanup diagnostics`, result.cleanupErrors ?? [])
+    },
+    check: (h, trace, baseline) => {
+      const cleanupErrors = trace.find(
+        (entry) => entry.checkpoint === `cleanup diagnostics`,
+      )?.value
+      const failure = trace.find(
+        (entry) => entry.checkpoint === `facade operations`,
+      )?.value
+      if (failure !== null)
+        return violation(
+          `facade operations`,
+          `legal facade history failed`,
+          `facade retained-state space`,
+          { actual: { failure, cleanupErrors }, expected: null },
+        )
+      const current = trace.find(
+        (entry) => entry.checkpoint === `current row read work`,
+      )?.value as
+        | { rows: Array<Array<{ id: number; v: number }>>; rowReads: number }
+        | undefined
+      const currentDifference = differs(
+        `current row read work`,
+        `facade retained-state space`,
+        current?.rows,
+        [baseline, baseline],
+      )
+      if (currentDifference)
+        return {
+          ...currentDifference,
+          values: {
+            actual: { current, cleanupErrors },
+            expected: { rows: [baseline, baseline] },
+          },
+        }
+      if (!current || current.rowReads > baseline.length)
+        return violation(
+          `current row read work`,
+          `repeated reads repeated native row work`,
+          `enrichment cache work`,
+          {
+            actual: { current, cleanupErrors },
+            expected: { maximumRowReads: baseline.length },
+          },
+        )
+      for (const entry of trace) {
+        if (entry.checkpoint !== `settled facade`) continue
+        const cut = entry.value as CacheCut
+        const rowDifference = differs(
+          `settled facade`,
+          `facade retained-state space`,
+          cut.rows,
+          baseline,
+        )
+        if (rowDifference)
+          return {
+            ...rowDifference,
+            values: {
+              actual: { rows: cut.rows, cleanupErrors },
+              expected: { rows: baseline },
+            },
+          }
+        const deleted = cut.cacheKeys.filter(
+          (key) => !baseline.some((row) => row.id === key),
+        )
+        if (deleted.length)
+          return violation(
+            `settled facade`,
+            `metadata retained retracted keys`,
+            `facade retained-state space`,
+            { actual: { history: h, cut, cleanupErrors }, expected: baseline },
+          )
+      }
+      // Teardown alone is an instrument failure. A product mismatch above
+      // keeps its original law and cut, with these diagnostics beside it.
+      if (Array.isArray(cleanupErrors) && cleanupErrors.length)
+        throw new Error(`Oracle cleanup failed`, { cause: cleanupErrors })
+      return pass
+    },
+    calibrations: [
+      {
+        name: `a rolled-back baseline update remains public`,
+        history: { constructed: `a nonempty baseline is read repeatedly` },
+        law: `facade retained-state space`,
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `settled facade`) return entry
+            const cut = entry.value as CacheCut
+            if (cut.kind !== `baseline update rollback`) return entry
+            return {
+              ...entry,
+              value: {
+                ...cut,
+                rows: cut.rows.map((row, index) =>
+                  index === 0 ? { ...row, v: row.v + 1 } : row,
+                ),
+              },
+            }
+          }),
+      },
+      {
+        name: `repeated current reads repeat native value work`,
+        history: { constructed: `a nonempty baseline is read repeatedly` },
+        law: `enrichment cache work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `current row read work`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as object),
+                    rowReads: Number.MAX_SAFE_INTEGER,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `a retracted key remains cached`,
+        history: {
+          constructed: `both settled histories preserve the baseline`,
+        },
+        law: `facade retained-state space`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `settled facade`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CacheCut),
+                    cacheKeys: [1],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `a retracted row remains visible`,
+        history: {
+          constructed: `both settled histories preserve the baseline`,
+        },
+        law: `facade retained-state space`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `settled facade`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as CacheCut),
+                    rows: [{ id: 1, v: 0 }],
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+    work: { ratio: 1 },
   })
 })

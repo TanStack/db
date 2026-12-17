@@ -203,16 +203,14 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
   }
 
   let maintenance: Promise<void> = Promise.resolve()
-  const orderedPageResults = new WeakMap<
-    AnyQuery,
-    {
-      readKey: string
-      leadingValue: ReturnType<typeof compileSingleRowExpression>
-      compare: (a: unknown, b: unknown) => number
-      keys: string
-      last: { value: unknown } | undefined
-    }
-  >()
+  type OrderedPageResult = {
+    readKey: string
+    // Key membership and the full order values of the last row are
+    // independent of extraction order. No last row means an empty page.
+    keys: string
+    last?: Array<unknown>
+  }
+  const orderedPageResults = new WeakMap<AnyQuery, OrderedPageResult>()
   const effectivePersistedGcTimes = new Map<string, number>()
   const persistedRetentionTimers = new Map<
     string,
@@ -407,45 +405,64 @@ export function createQueryExtensions(c: QueryExtensionsContext) {
     if (!isStoredLoadSubsetOptions(options) || !options.orderBy?.length) return
     const previous = orderedPageResults.get(query)
     const { where, orderBy } = options
-    const next = {
+    const order = orderBy.map(({ expression, compareOptions }) => ({
+      value: compileSingleRowExpression(expression),
+      compare: c.db.makeComparator(compareOptions),
+    }))
+    const compare = (a: Array<unknown>, b: Array<unknown>) =>
+      order.reduce(
+        (result, term, index) => result || term.compare(a[index], b[index]),
+        0,
+      )
+    const next: OrderedPageResult = {
       readKey:
         previous?.readKey ?? c.db.getLoadSubsetDemandKey({ where, orderBy })!,
-      leadingValue:
-        previous?.leadingValue ??
-        compileSingleRowExpression(orderBy[0]!.expression),
-      compare:
-        previous?.compare ?? c.db.makeComparator(orderBy[0]!.compareOptions),
       keys: JSON.stringify(
-        rows.map((row) => JSON.stringify(c.getKey(row))).sort(),
+        rows
+          .map((row) => {
+            const key = c.getKey(row)
+            return `${typeof key}:${String(key)}`
+          })
+          .sort(),
       ),
-      last: undefined as { value: unknown } | undefined,
     }
     for (const row of rows) {
-      const value: unknown = next.leadingValue(row)
-      if (next.last === undefined || next.compare(value, next.last.value) > 0)
-        next.last = { value }
+      const values = order.map(({ value }) => value(row))
+      const last = next.last
+      // Every authored term matters: a secondary-column change can move
+      // the endpoint while its leading value stays equal. Within the
+      // supported homogeneous column domains, tied tuples are interchangeable.
+      if (last === undefined || compare(values, last) > 0) next.last = values
     }
     orderedPageResults.set(query, next)
     if (
       invalidationTimer !== undefined ||
       c.acquisitionRefetches.has(hashedQueryKey) ||
-      previous?.last === undefined
+      previous === undefined
     )
       return
-    const end = previous.last.value
-    const endMovedEarlier =
-      next.last === undefined || next.compare(next.last.value, end) < 0
-    const hasLaterPage = () =>
+    // Another page with the same predicate and order ends deeper in the
+    // order. An empty page counts: it continues from an earlier page's end.
+    const hasLaterPage = (end: Array<unknown>) =>
       [...c.observers.values()].some((observer) => {
         const other = orderedPageResults.get(c.getQuery(observer))
         return (
           other !== undefined &&
           other !== next &&
           other.readKey === next.readKey &&
-          (other.last === undefined || next.compare(other.last.value, end) > 0)
+          (other.last === undefined || compare(other.last, end) > 0)
         )
       })
-    if (endMovedEarlier || (previous.keys !== next.keys && hasLaterPage())) {
+    // One report per queued burst, after the establishing writes are accepted.
+    // An empty page gaining an endpoint needs its leading tie acquired too.
+    const end = previous.last
+    const needsRepair =
+      end === undefined
+        ? next.last !== undefined
+        : next.last === undefined ||
+          compare(next.last, end) < 0 ||
+          (previous.keys !== next.keys && hasLaterPage(end))
+    if (needsRepair) {
       invalidationTimer = setTimeout(() => {
         invalidationTimer = undefined
         if (c.isSessionActive()) c.invalidateLoadedSubsets()

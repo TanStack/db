@@ -38,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [db-1, db-2, db-3, db-replay]
+        group: [db-1, db-2, db-3]
     env:
       TEST_GROUP: ${{ matrix.group }}
     steps:
@@ -79,6 +79,8 @@ jobs:
             collections-3,
             collections-4,
             collections-5,
+            collections-6,
+            collections-7,
           ]
     env:
       TEST_GROUP: ${{ matrix.group }}

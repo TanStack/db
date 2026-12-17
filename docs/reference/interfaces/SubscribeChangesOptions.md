@@ -86,7 +86,7 @@ Optional limit to include in loadSubset for query-specific cache keys.
 optional onLoadSubsetError?: (event) => void;
 ```
 
-Defined in: [packages/db/src/types.ts:1305](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1305)
+Defined in: [packages/db/src/types.ts:1308](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1308)
 
 **`Internal`**
 
@@ -107,7 +107,7 @@ Receives subset-load failures scoped to this subscription.
 ### onLoadSubsetResult?
 
 ```ts
-optional onLoadSubsetResult?: (result) => void;
+optional onLoadSubsetResult?: (result, options) => void;
 ```
 
 Defined in: [packages/db/src/types.ts:1303](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1303)
@@ -122,6 +122,10 @@ Allows the caller to directly track the loading promise for isReady status.
 ##### result
 
 [`LoadSubsetRequestResult`](../type-aliases/LoadSubsetRequestResult.md)
+
+##### options
+
+[`LoadSubsetOptions`](../type-aliases/LoadSubsetOptions.md)
 
 #### Returns
 
@@ -147,6 +151,30 @@ Registered BEFORE any snapshot is requested, ensuring no status transitions are 
 ##### event
 
 [`SubscriptionStatusChangeEvent`](SubscriptionStatusChangeEvent.md)
+
+#### Returns
+
+`void`
+
+***
+
+### onTruncateReplayStart?
+
+```ts
+optional onTruncateReplayStart?: (completion) => void;
+```
+
+Defined in: [packages/db/src/types.ts:1310](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1310)
+
+**`Internal`**
+
+Receives the current demand replay after truncate or reload.
+
+#### Parameters
+
+##### completion
+
+`Promise`\<`void`\>
 
 #### Returns
 
@@ -189,7 +217,7 @@ The live query or Effect this subscription reads for, so
 optional truncateReplayPublication?: object;
 ```
 
-Defined in: [packages/db/src/types.ts:1307](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1307)
+Defined in: [packages/db/src/types.ts:1312](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1312)
 
 **`Internal`**
 
