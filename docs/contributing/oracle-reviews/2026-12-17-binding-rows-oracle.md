@@ -1,0 +1,50 @@
+# Binding rows oracle (conformance slice four)
+
+This slice of #2541's conformance conversion moves the last twelve ordinary
+scenarios of the shared suite into `oracleProperty` owners.
+
+## Design
+
+The design-grammar card compared four forms for the rows these scenarios
+checked. The maintainer chose form 4 (decision by Kyle Mathews, GitHub
+KyleAMathews, 2026-12-17): compare each binding with its own live-query
+Collection, and move the one engine claim no core oracle owned into core.
+
+- `binding-rows-oracle.ts` states contract.ts's shared binding law. Its
+  model is the binding's own live-query Collection, read at the same cut.
+- The `nested-aggregates` scenario's engine claim joins the join result-key
+  oracle as a grouped-subquery property. This strengthens that oracle's
+  adopted law (a left or full join keeps an unmatched row with own undefined
+  fields for its missing side) with a new joined-side kind.
+
+## Results on production
+
+| Owner | Units |
+| --- | --- |
+| `framework.<driver>.binding-rows`, each of React, Preact, Vue, Solid, Angular, Svelte | 32 |
+| `join-result-key.grouped-subquery` | 15 |
+
+All pass, calibrations included. The grouped-subquery property reached all
+six of its states in one random campaign without its constructed histories.
+
+## Mutants
+
+| Mutant | Result |
+| --- | --- |
+| Vue applies inserts but drops updates to its keyed map | 7 units fail `binding rows` |
+| Vue drops deletes from its keyed map | 14 units fail `binding rows` |
+
+Calibrations reject an order-only move that keeps the old order, a findOne
+that keeps a deleted row, a keyed state that misses an optimistic row, a
+missing group that gets coalesce's default, and a dropped unmatched row.
+
+## Gap reports
+
+Pending. Before is #2611's head; after is this branch, for each hook and for
+core's `processJoins` and `processGroupBy`.
+
+## Limits
+
+- Query results themselves are judged by core's query oracles.
+- One binding per history; status, recompilation and publications between
+  settled cuts belong to their own owners.

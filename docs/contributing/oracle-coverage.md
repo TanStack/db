@@ -9005,6 +9005,36 @@ adapter keeps its last rows in a kept value. Window moves, retention of an
 unchanged explicit key, Suspense and `DbClient` preloads stay with other
 owners.
 
+### Framework binding rows
+
+[binding-rows-oracle.ts](../../packages/db/tests/conformance/binding-rows-oracle.ts)
+owns the rows a binding shows, from contract.ts's shared live-query binding
+law ("an enabled array query exposes row data from its live-query
+Collection; findOne exposes one row or undefined"). Each framework's
+conformance oracle file registers it with that framework's driver and hook,
+as `framework.<driver>.binding-rows`. At every settled cut, and inside an
+optimistic write's update scope, the binding's `data` equals its own
+live-query Collection's rows (in order for an ordered query, as a bag
+otherwise), its keyed state equals the Collection's entries as key-row
+pairs, include children hold the same rows, and findOne shows the
+Collection's row or `undefined`. It replaces the suite's last twelve
+scenarios (`live-insert`, `live-update`, `live-delete`, `orderby`,
+`findone-cardinality`, `join`, `groupby-aggregate`, `nested-aggregates`,
+`includes-subquery`, `findone-reactive`, `optimistic-insert` and
+`order-only-move`). Histories pick one of eight query shapes over generated
+people and issues and apply up to four writes; eight constructed histories
+enter its fifteen states. Dropping Vue's keyed-map updates fails 7 units,
+dropping its deletes 14.
+
+The rows a query computes are core's: the `nested-aggregates` scenario's
+engine claim (a left join to a grouped subquery leaves a missing group's
+coalesced count undefined) is the join result-key oracle's
+`join-result-key.grouped-subquery` property, which generates inner, left and
+full joins to a grouped subquery with count, sum or coalesce around either.
+
+Limits: one binding per history; status, recompilation and publications
+between settled cuts belong to their own owners.
+
 ### Projection and negative-window gaps from removal review (2026-11-02)
 
 The shared framework owner now includes
