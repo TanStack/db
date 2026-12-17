@@ -63,6 +63,19 @@ CodeRabbit reviewed `629029b55` and reported five items, all fixed:
 - The law names the optimistic read point the driver uses: after the update
   scope returns and before the server confirms.
 
+## Review round 2 (2026-12-17)
+
+CodeRabbit reviewed `d5879cad5` and reported three items:
+
+- Fixed: deleting an issue whose owner is already gone no longer enters the
+  child or joined-side change states.
+- Fixed: the constructed histories keep the generated base's people, issues,
+  ages and writes, and change only what their state needs. The
+  grouped-subquery builder keeps the base's other rows and values in a third
+  group. When a base allows no order-only move (ages 18 and 60, ties broken by
+  id), the builder gives its first two people room to move.
+- Decided: the gap comparison is not run (see "Gap reports").
+
 ## Limits
 
 - Query results themselves are judged by core's query oracles.

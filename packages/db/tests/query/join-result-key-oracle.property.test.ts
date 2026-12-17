@@ -2118,20 +2118,32 @@ describe(`joined result key oracle: grouped subquery`, () => {
             `group empties`,
             `group gains a row`,
           ],
-          build: (base: GroupedHistory): GroupedHistory => ({
-            ...base,
-            join: `left`,
-            aggregate: `coalesce count`,
-            left: [
-              { id: `a`, g: 0 },
-              { id: `b`, g: 1 },
-            ],
-            right: [
-              { id: `r1`, g: 0, v: 1 },
-              { id: `r2`, g: 1, v: 2 },
-            ],
-            changes: [{ side: `right`, index: 1, g: 0 }],
-          }),
+          // Keep the base's other rows and values in group 2, apart from
+          // the two groups the state needs; then move r2 out of group 1.
+          build: (base: GroupedHistory): GroupedHistory => {
+            const v = (id: string, fallback: number) =>
+              base.right.find((row) => row.id === id)?.v ?? fallback
+            return {
+              ...base,
+              join: `left`,
+              aggregate: `coalesce count`,
+              left: [
+                { id: `a`, g: 0 },
+                { id: `b`, g: 1 },
+                ...base.left
+                  .filter(({ id }) => id !== `a` && id !== `b`)
+                  .map((row) => ({ ...row, g: 2 })),
+              ],
+              right: [
+                { id: `r1`, g: 0, v: v(`r1`, 1) },
+                { id: `r2`, g: 1, v: v(`r2`, 2) },
+                ...base.right
+                  .filter(({ id }) => id !== `r1` && id !== `r2`)
+                  .map((row) => ({ ...row, g: 2 })),
+              ],
+              changes: [{ side: `right`, index: 1, g: 0 }],
+            }
+          },
         },
         {
           name: `an unmatched group in a full join`,

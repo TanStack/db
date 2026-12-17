@@ -198,8 +198,11 @@ function rowsPlan(history: RowsHistory) {
       if (issues.length === 0 || people.length === 0) continue
       const at = write.index % issues.length
       if (write.kind === `delete issue`) {
-        applied.push({ kind: `issue delete`, issue: issues[at]! })
+        const issue = issues[at]!
+        applied.push({ kind: `issue delete`, issue })
         issues.splice(at, 1)
+        // An issue whose owner is gone shows in no child or joined row.
+        if (people.every((person) => person.id !== issue.userId)) continue
       } else {
         const issue = {
           ...issues[at]!,
@@ -573,8 +576,41 @@ function checkRows(plan: RowsPlan, trace: ReadonlyArray<Observation>): Verdict {
 // Definition and registration
 // ---------------------------------------------------------------------------
 
-const person = (age: number, team: `a` | `b` = `a`) =>
-  ({ kind: `insert person`, age, team }) as const
+// Each builder keeps the generated base's people, issues and ages, and
+// changes only what its state needs. The team a person starts in is set by
+// its index, as the plan sets it.
+const teamOf = (index: number): `a` | `b` => (index % 2 === 0 ? `a` : `b`)
+const atLeast = (ages: Array<number>, count: number) =>
+  ages.length >= count
+    ? ages
+    : [
+        ...ages,
+        ...Array.from({ length: count - ages.length }, (_, at) => 20 + at * 7),
+      ]
+
+// An age update that changes the order by age, found from the base's ages:
+// the first person and age, of the extremes, that reorders the people.
+// Some bases allow none: ages 18 and 60 with ties broken by id.
+function orderMove(ages: Array<number>): Write | undefined {
+  const people = ages.map((age, at) => ({
+    id: `p${at}`,
+    name: ``,
+    age,
+    team: teamOf(at),
+  }))
+  const before = ageOrder(people).join()
+  for (const [index, person] of people.entries())
+    for (const age of [18, 60, person.age + 1, person.age - 1]) {
+      if (age < 18 || age > 60) continue
+      const moved = people.map((other) =>
+        other === person ? { ...other, age } : other,
+      )
+      if (ageOrder(moved).join() !== before)
+        return { kind: `update person`, index, age, team: person.team }
+    }
+  return undefined
+}
+
 const CONSTRUCTED: ReadonlyArray<{
   name: string
   enters: Array<(typeof STATES)[number]>
@@ -583,12 +619,16 @@ const CONSTRUCTED: ReadonlyArray<{
   {
     name: `an order-only move`,
     enters: [`shape orderBy`, `settled write`, `order-only move`],
-    build: (base) => ({
-      ...base,
-      shape: `orderBy`,
-      ages: [30, 25, 35],
-      writes: [{ kind: `update person`, index: 1, age: 59, team: `b` }],
-    }),
+    build: (base) => {
+      const generated = atLeast(base.ages, 2)
+      const move = orderMove(generated)
+      if (move)
+        return { ...base, shape: `orderBy`, ages: generated, writes: [move] }
+      // No age reorders this base: keep its other people, and give the first
+      // two room to move.
+      const ages = [30, 40, ...generated.slice(2)]
+      return { ...base, shape: `orderBy`, ages, writes: [orderMove(ages)!] }
+    },
   },
   {
     name: `an optimistic insert under select`,
@@ -596,7 +636,10 @@ const CONSTRUCTED: ReadonlyArray<{
     build: (base) => ({
       ...base,
       shape: `select`,
-      writes: [{ kind: `optimistic insert`, age: 20 }],
+      writes: [
+        ...base.writes.slice(0, 3),
+        { kind: `optimistic insert`, age: base.ages[0]! },
+      ],
     }),
   },
   {
@@ -605,9 +648,11 @@ const CONSTRUCTED: ReadonlyArray<{
     build: (base) => ({
       ...base,
       shape: `findOne`,
+      // p0 is still the first person when these writes run.
       writes: [
         { kind: `rename person`, index: 0 },
         { kind: `delete person`, index: 0 },
+        ...base.writes.slice(0, 2),
       ],
     }),
   },
@@ -617,8 +662,15 @@ const CONSTRUCTED: ReadonlyArray<{
     build: (base) => ({
       ...base,
       shape: `groupBy`,
-      ages: [30, 25],
-      writes: [{ kind: `update person`, index: 0, age: 30, team: `b` }],
+      writes: [
+        {
+          kind: `update person`,
+          index: 0,
+          age: base.ages[0]!,
+          team: teamOf(1),
+        },
+        ...base.writes.slice(0, 3),
+      ],
     }),
   },
   ...([`join`, `grouped join`, `include`] as const).map((shape) => ({
@@ -630,13 +682,22 @@ const CONSTRUCTED: ReadonlyArray<{
         ? (`include child change` as const)
         : (`joined side change` as const),
     ],
-    build: (base: RowsHistory): RowsHistory => ({
-      ...base,
-      shape,
-      ages: [30, 25, 35],
-      issueOwners: [0, 1, 0],
-      writes: [{ kind: `move issue`, index: 1, person: 2 }],
-    }),
+    build: (base: RowsHistory): RowsHistory => {
+      const ages = atLeast(base.ages, 2)
+      const issueOwners = base.issueOwners.length > 0 ? base.issueOwners : [0]
+      // Move the first issue to the person after its owner, who differs.
+      const owner = issueOwners[0]! % ages.length
+      return {
+        ...base,
+        shape,
+        ages,
+        issueOwners,
+        writes: [
+          { kind: `move issue`, index: 0, person: (owner + 1) % ages.length },
+          ...base.writes.slice(0, 3),
+        ],
+      }
+    },
   })),
   {
     name: `inserts under where`,
@@ -644,7 +705,10 @@ const CONSTRUCTED: ReadonlyArray<{
     build: (base) => ({
       ...base,
       shape: `where`,
-      writes: [person(40), person(20)],
+      writes: [
+        { kind: `insert person`, age: 41, team: `a` },
+        ...base.writes.slice(0, 3),
+      ],
     }),
   },
 ]
@@ -725,7 +789,7 @@ export function registerBindingRowsOracle(
         history: { constructed: `an optimistic insert under select` },
         corrupt: (trace: ReadonlyArray<Observation>) =>
           trace.map((entry) =>
-            entry.checkpoint === `write 0 optimistic`
+            entry.checkpoint.endsWith(` optimistic`)
               ? {
                   ...entry,
                   value: {
