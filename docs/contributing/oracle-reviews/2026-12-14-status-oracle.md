@@ -570,3 +570,35 @@ public Collection is judged only as an object; health is judged at settled
 reads, not after a cleanup, and the root `error` only once the query is
 ready; the value a throw-surface read throws is not judged. Suspense and
 DbClient preloads stay with their owners.
+
+## Addendum, 2026-12-17: code weight at the merged head
+
+The merge of `main` moved the merge-base. `pnpm size:compare --files` against
+the merge-base `27bb252f9`, at `ac4852d94` (the head that merged as #2591),
+in gzip bytes of each package's production bundle:
+
+| Package | Base | Head | Change |
+| --- | --- | --- | --- |
+| `@tanstack/db` | 111393 | 111851 | +458 (all in `query/pooled-live-query.js`) |
+| `@tanstack/vue-db` | 1773 | 1899 | +126 |
+| `@tanstack/solid-db` | 2665 | 2751 | +86 |
+| `@tanstack/angular-db` | 1084 | 1067 | -17 |
+| `@tanstack/svelte-db` | 1642 | 1686 | +44 |
+
+The Svelte row is esbuild's minified `src/useLiveQuery.svelte.ts` at each
+commit, before the Svelte compiler, in gzip -9 bytes. The `app` scenario
+and every other tree-shaken scenario stay the same.
+
+Since `a1518a346`, Vue also pays for an explicit record of success or
+failure, so a callback that throws `undefined` is reported as `undefined`
+(decision 19). Decision 20 costs each of the four hooks one `shown`
+snapshot, kept with the Collection it belongs to: Angular also keeps its
+resolved input and a destroyed flag, and Solid fills its row stores at a
+read before its effect subscribes. Core's growth since then is the hold's
+own root error and the deletes it delivers at the catch-up.
+
+Open, added the same day: CI on `2f5a5a56d` failed
+`sync-metadata-session.persisted-peers-full`, random seed -2011437948 (path
+`145:2:3:6:7:8:16:27:…`), outside this branch's code. The exact replay fails
+the same way on `main` at `27bb252f9`; it is recorded on #2317, which tracks
+the same law.
