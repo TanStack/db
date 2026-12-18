@@ -1,6 +1,7 @@
+import { IR } from '@tanstack/db'
 import { serialize } from './pg-serializer'
 import type { SubsetParams } from '@electric-sql/client'
-import type { IR, LoadSubsetOptions } from '@tanstack/db'
+import type { LoadSubsetOptions } from '@tanstack/db'
 
 export type CompiledSqlRecord = Omit<SubsetParams, `params`> & {
   params?: Array<unknown>
@@ -33,18 +34,25 @@ export function compileSQL<T>(
 
   const params: Array<T> = []
   const compiledSQL: CompiledSqlRecord = { params }
+  const restricted = where && restrictToColumns(where)
 
-  if (where) {
+  if (restricted) {
     // TODO: this only works when the where expression's PropRefs directly reference a column of the collection
     //       doesn't work if it goes through aliases because then we need to know the entire query to be able to follow the reference until the base collection (cf. followRef function)
-    compiledSQL.where = compileBasicExpression(where, params, encodeColumnName)
+    compiledSQL.where = compileBasicExpression(
+      restricted.expression,
+      params,
+      encodeColumnName,
+    )
   }
 
   if (orderBy) {
     compiledSQL.orderBy = compileOrderBy(orderBy, params, encodeColumnName)
   }
 
-  if (limit) {
+  // A restricted filter selects more rows than the query's, so a limit on it
+  // would cut rows the query still needs.
+  if (limit && restricted?.exact !== false) {
     compiledSQL.limit = limit
   }
 
@@ -73,6 +81,75 @@ export function compileSQL<T>(
   return {
     ...compiledSQL,
     params: paramsRecord,
+  }
+}
+
+const memberComparisons = new Set([
+  `eq`,
+  `gt`,
+  `gte`,
+  `lt`,
+  `lte`,
+  `like`,
+  `ilike`,
+  `in`,
+])
+const isNullOf = (column: string) =>
+  new IR.Func(`isNull`, [new IR.PropRef([column])])
+const notOf = (arg: IR.BasicExpression) => new IR.Func(`not`, [arg])
+
+/**
+ * The filter with each comparison on a JSON member (`metadata.score`)
+ * replaced by a test of its column that Electric can run, and whether the
+ * result is still the query's filter. Such a comparison is UNKNOWN when the
+ * column is null, so it is TRUE or FALSE only on rows where the column holds
+ * a value: outside a negation it becomes `column IS NOT NULL`, and under one
+ * `column IS NULL`, which the negation turns into the same test. Either way
+ * the filter selects every row the query's filter selects. An empty `in` is
+ * FALSE on every row, as SQL's `= ANY('{}')` is, so it stays exact.
+ */
+function restrictToColumns(
+  exp: IR.BasicExpression<unknown>,
+  negated = false,
+): { expression: IR.BasicExpression<unknown>; exact: boolean } {
+  if (exp.type !== `func`) return { expression: exp, exact: true }
+  const [subject, list] = exp.args
+  if (
+    memberComparisons.has(exp.name) &&
+    subject?.type === `ref` &&
+    subject.path.length > 1
+  ) {
+    const column = subject.path[0]!
+    if (
+      exp.name === `in` &&
+      list?.type === `val` &&
+      Array.isArray(list.value) &&
+      list.value.length === 0
+    )
+      return {
+        expression: new IR.Func(`and`, [
+          isNullOf(column),
+          notOf(isNullOf(column)),
+        ]),
+        exact: true,
+      }
+    return {
+      expression: negated ? isNullOf(column) : notOf(isNullOf(column)),
+      exact: false,
+    }
+  }
+  const args = exp.args.map((arg) =>
+    restrictToColumns(arg, exp.name === `not` ? !negated : negated),
+  )
+  // Only a filter with a member comparison below changes.
+  if (args.every((arg, i) => arg.expression === exp.args[i]))
+    return { expression: exp, exact: true }
+  return {
+    expression: new IR.Func(
+      exp.name,
+      args.map((arg) => arg.expression),
+    ),
+    exact: args.every((arg) => arg.exact),
   }
 }
 

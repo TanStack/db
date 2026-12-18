@@ -78,22 +78,10 @@
     "@tanstack/pacer-lite": "^0.3.0"
   },
   "peerDependencies": {
-    "typescript": ">=4.7",
-    "@tanstack/oracles": "0.0.7",
-    "vitest": "^4.1.0 || ^5.0.0",
-    "fast-check": "^4.0.0"
+    "typescript": ">=4.7"
   },
   "peerDependenciesMeta": {
     "typescript": {
-      "optional": true
-    },
-    "@tanstack/oracles": {
-      "optional": true
-    },
-    "vitest": {
-      "optional": true
-    },
-    "fast-check": {
       "optional": true
     }
   },
@@ -104,8 +92,10 @@
     "@vitest/coverage-istanbul": "^5.1.2",
     "arktype": "^2.2.10",
     "fake-indexeddb": "^6.2.9",
+    "fast-check": "^4.11.0",
     "mitt": "^3.0.1",
     "superjson": "^2.2.7",
-    "temporal-polyfill": "^0.3.2"
+    "temporal-polyfill": "^0.3.2",
+    "vitest": "^5.1.2"
   }
 }

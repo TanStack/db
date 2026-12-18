@@ -17,6 +17,12 @@ interface FilterOptions {
    * whitespace) from splitting a condition.
    */
   quoteScalars?: boolean
+  /**
+   * Send a comparison on a JSON member as a test that its column holds a
+   * value (see `memberComparison`). The read then selects more rows than the
+   * filter, so only a request whose rows TanStack filters again may set it.
+   */
+  restrictMembers?: boolean
   strict?: boolean
   stripAlias?: boolean
 }
@@ -86,6 +92,39 @@ export const quoteValue = (value: unknown): string => {
 
 const SCALAR_OPERATORS = ['eq', 'gt', 'gte', 'lt', 'lte', 'like', 'ilike']
 
+/**
+ * A comparison on a JSON member (`metadata.score`), which PostgREST would
+ * read as a column named `metadata.score`, as a test of its column; `null`
+ * when it cannot be sent, and `undefined` when `expr` is not one. The
+ * comparison is UNKNOWN when the column is null, so it is TRUE, and under NOT
+ * FALSE, only where the column holds a value: `column IS NOT NULL` selects
+ * every row either selects. An empty `in` is FALSE on every row, as on a
+ * column, so it is sent exactly.
+ */
+function memberComparison(
+  expr: Expression,
+  options: FilterOptions,
+): Comparison | null | undefined {
+  if (expr.type !== 'func') return undefined
+  const [left, right] = expr.args
+  if (left?.type !== 'ref') return undefined
+  const [column, ...members] = options.stripAlias
+    ? left.path.slice(1)
+    : left.path
+  if (column === undefined || members.length === 0) return undefined
+  if (expr.name !== 'in' && !SCALAR_OPERATORS.includes(expr.name)) return null
+  if (
+    expr.name === 'in' &&
+    right?.type === 'val' &&
+    Array.isArray(right.value) &&
+    right.value.length === 0
+  )
+    return { column, operator: 'in', value: '()' }
+  return options.restrictMembers
+    ? { column, operator: 'not.is', value: 'null' }
+    : null
+}
+
 function renderComparison(
   expr: Expression,
   quoteScalars: boolean,
@@ -108,6 +147,11 @@ function renderComparison(
       left.args[1].value.some((value) => value == null)
     )
       return null
+    const member = memberComparison(left, options)
+    if (member !== undefined)
+      return member?.operator === 'in'
+        ? { ...member, operator: 'not.in' }
+        : member
     // An empty IN is FALSE for every row, null included, as in SQL, so
     // PostgREST's NOT IN () selects every row, as TanStack's does.
     const inner = renderComparison(left, quoteScalars, options)
@@ -118,6 +162,8 @@ function renderComparison(
     }
   }
   if (left?.type !== 'ref' || left.path[0] === '$selected') return null
+  const member = memberComparison(expr, options)
+  if (member !== undefined) return member
   const column = (options.stripAlias ? left.path.slice(1) : left.path).join('.')
   if (!column) return null
   if (expr.name === 'isNull') return { column, operator: 'is', value: 'null' }

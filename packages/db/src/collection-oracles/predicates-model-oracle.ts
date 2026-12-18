@@ -145,9 +145,21 @@ function comparableOf(
   return value
 }
 
-/** A recorded field value as the primitive the model compares, or null. */
+/**
+ * A recorded field value as the primitive the model compares, or null. A
+ * dotted field (`metadata.score`) reads a JSON object's member; under a null
+ * object it is null, as SQL's `metadata->'score'` is.
+ */
 export function fieldOf(row: EncodedRow, field: string): unknown {
-  const value = row[field]
+  const value = field
+    .split(`.`)
+    .reduce<unknown>(
+      (object, key) =>
+        typeof object === `object` && object !== null
+          ? (object as Record<string, unknown>)[key]
+          : null,
+      row,
+    )
   if (typeof value === `object` && value !== null && `date` in value)
     return (value as { date: number }).date
   return value

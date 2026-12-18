@@ -72,6 +72,13 @@ export default mergeConfig(
       `./src/collection-oracles/fixture.ts`,
     ],
     srcDir: `./src`,
+    // The collection oracles import these from the adapter's own test setup.
+    // They are not dependencies of the package, so name them as external.
+    externalDeps: [
+      /^@tanstack\/oracles(?:\/|$)/,
+      /^fast-check(?:\/|$)/,
+      /^vitest(?:\/|$)/,
+    ],
     // Keep the advertised CommonJS entrypoint independent of require(ESM).
     bundledDeps: [/^@tanstack\/pacer-lite(?:\/|$)/],
     beforeWriteDeclarationFile: commonJsDeclarations,

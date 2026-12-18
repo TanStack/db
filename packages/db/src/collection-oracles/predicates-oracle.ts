@@ -45,8 +45,11 @@
  * beyond 2^53, a bigint range across digit lengths, a pattern across a
  * newline, an empty `inArray`, nested boolean
  * logic, an empty `inArray` over a field that holds null, a negated
- * membership whose list holds null, and an ordered
- * window. The 43 persisted-host regressions are fixed
+ * membership whose list holds null, an equality on a member of a JSON
+ * field and a negated comparison or empty membership on one, a lone
+ * equality on a field that holds null, and an ordered window. Number comparisons and memberships also
+ * reach two members of the Users' JSON `metadata` (`metadata.score`,
+ * `metadata.level`), which are null where `metadata` is. The 43 persisted-host regressions are fixed
  * histories of the same grammar. The model (predicates-model-oracle.ts)
  * evaluates each history over the fixture rows that the driver recorded; the
  * driver (predicates-driver.ts) observes the public rows; the check compares
@@ -71,6 +74,7 @@ import {
   comparablePredicateRows,
   evaluate,
   expectedPredicateRows,
+  fieldOf,
   nullableFields,
   predicateRegressions,
   stringTemplates,
@@ -146,9 +150,17 @@ interface TableShape {
   orders: ReadonlyArray<string>
 }
 
+// Two members of the Users' JSON `metadata`, which is null for 60% of them.
+const metadataScores = fc.integer({ min: -10, max: 1000 })
+const metadataLevels = fc.integer({ min: -1, max: 12 })
+
 const shapes: Record<FixtureTable, TableShape> = {
   users: {
-    numbers: { age: ages },
+    numbers: {
+      age: ages,
+      'metadata.score': metadataScores,
+      'metadata.level': metadataLevels,
+    },
     booleans: [`isActive`],
     dates: [`createdAt`, `deletedAt`],
     orders: [`name`],
@@ -343,24 +355,29 @@ const states = [
   `empty inArray`,
   `empty inArray over a null field`,
   `negated membership with a null item`,
+  `equality on a JSON member`,
+  `negated comparison on a JSON member`,
+  `lone equality on a nullable field`,
   `nested boolean logic`,
   `ordered window`,
 ] as const
 
-/** The memberships under an odd number of negations, where SQL's rules matter. */
-function negatedMemberships(
+/** The leaves under an odd number of negations, where SQL's rules matter. */
+function negatedLeaves(
   filters: ReadonlyArray<Predicate>,
   negated = false,
-): Array<Extract<Predicate, { kind: `in` }>> {
+): Array<Predicate> {
   return filters.flatMap((predicate) => {
-    if (predicate.kind === `in`) return negated ? [predicate] : []
-    if (predicate.kind === `not`)
-      return negatedMemberships([predicate.arg], !negated)
+    if (predicate.kind === `not`) return negatedLeaves([predicate.arg], !negated)
     if (predicate.kind === `and` || predicate.kind === `or`)
-      return negatedMemberships(predicate.args, negated)
-    return []
+      return negatedLeaves(predicate.args, negated)
+    return negated ? [predicate] : []
   })
 }
+const negatedMemberships = (filters: ReadonlyArray<Predicate>) =>
+  negatedLeaves(filters).filter(
+    (p): p is Extract<Predicate, { kind: `in` }> => p.kind === `in`,
+  )
 
 function predicates(history: PredicateHistory): Array<Predicate> {
   const all: Array<Predicate> = []
@@ -457,6 +474,40 @@ function reachedStates(
     reached.push(`empty inArray over a null field`)
   if (negated.some((p) => p.values.includes(null)))
     reached.push(`negated membership with a null item`)
+  // An equality on a JSON member that some fixture row holds: an adapter
+  // that compares the whole JSON column instead drops that row.
+  if (
+    all.some(
+      (p) =>
+        p.kind === `compare` &&
+        p.op === `eq` &&
+        p.field.includes(`.`) &&
+        fixture?.some((row) => fieldOf(row, p.field) === p.value),
+    )
+  )
+    reached.push(`equality on a JSON member`)
+  // A negated comparison on a JSON member over a fixture row that the
+  // negation selects: there NOT keeps a FALSE member comparison, or turns
+  // an empty membership TRUE even where the JSON field is null.
+  if (
+    negatedLeaves(history.wheres).some(
+      (p) =>
+        (p.kind === `compare` || p.kind === `in`) &&
+        p.field.includes(`.`) &&
+        fixture?.some((row) => evaluate(p, row, fixture) === false),
+    )
+  )
+    reached.push(`negated comparison on a JSON member`)
+  // A history whose only filter is one equality: the shape an adapter sends
+  // to its backend most directly, here on a field that holds null.
+  const [only] = history.wheres
+  if (
+    history.wheres.length === 1 &&
+    only?.kind === `compare` &&
+    only.op === `eq` &&
+    nullableFields[history.table].includes(only.field)
+  )
+    reached.push(`lone equality on a nullable field`)
   if (history.wheres.some((p) => depth(p) >= 2))
     reached.push(`nested boolean logic`)
   if (history.order?.limit != null && (expected.rows?.length ?? 0) > 0)
@@ -613,6 +664,55 @@ const constructed = [
           arg: { kind: `in`, field: `age`, values: [31, null] },
         },
       ],
+      order: base.table === `users` ? base.order : null,
+    }),
+  },
+  {
+    // The fixture gives User i a score of 10 * i when i % 5 is 0 or 1, so
+    // 50, 60 and 100 are held; another filter of the base may stay.
+    name: `equality on a JSON member`,
+    enters: [`equality on a JSON member`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      table: `users`,
+      wheres: [
+        {
+          kind: `compare`,
+          op: `eq`,
+          field: `metadata.score`,
+          value: [50, 60, 100][base.wheres.length % 3]!,
+        },
+      ],
+      order: base.table === `users` ? base.order : null,
+    }),
+  },
+  // NOT of a member equality selects the Users whose score differs; NOT of
+  // an empty membership selects every User, those without metadata too.
+  ...(
+    [
+      [`equality`, { kind: `compare`, op: `eq`, value: 50 }],
+      [`empty membership`, { kind: `in`, values: [] }],
+    ] as const
+  ).map(([shape, leaf]) => ({
+    name: `negated comparison on a JSON member, ${shape}`,
+    enters: [`negated comparison on a JSON member`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      table: `users`,
+      wheres: [
+        {
+          kind: `not`,
+          arg: { ...leaf, field: `metadata.score` } as Predicate,
+        },
+      ],
+      order: base.table === `users` ? base.order : null,
+    }),
+  })),
+  {
+    name: `lone equality on a nullable field`,
+    enters: [`lone equality on a nullable field`],
+    // Users, whose email is the field an adapter is likeliest to convert.
+    build: (base: PredicateHistory): PredicateHistory => ({
+      table: `users`,
+      wheres: [nullableEquality(`users`)],
       order: base.table === `users` ? base.order : null,
     }),
   },

@@ -4,6 +4,7 @@ import {
   validateSyncPersistenceCapability,
   withCollectionConfigFactory,
 } from '@tanstack/db'
+import { isNotNull } from 'trailbase'
 import {
   ExpectedDeleteTypeError,
   ExpectedInsertTypeError,
@@ -601,9 +602,20 @@ export function trailBaseCollectionOptions<
 }
 
 /**
+ * Whether the collection converts `column`. The backend compares such a
+ * column by its stored form, which can differ from the collection's value.
+ */
+function isConverted(
+  config: { parse: object; serialize: object },
+  column: string,
+): boolean {
+  return column in config.parse || column in config.serialize
+}
+
+/**
  * The backend order for a load, and whether it is the query's order. SQLite
  * puts nulls first ascending and last descending, compares text by code
- * point, and compares a serialized column by its stored form, so only a
+ * point, and compares a converted column by its stored form, so only a
  * plain column term with that null placement and lexical strings is exact.
  */
 function buildOrder<
@@ -624,8 +636,8 @@ function buildOrder<
           if (
             o.expression.path.length !== 1 ||
             field === undefined ||
-            field in config.serialize ||
-            stringSort === `locale` ||
+            isConverted(config, field) ||
+            stringSort !== `lexical` ||
             nulls !== (direction === `asc` ? `first` : `last`)
           )
             exact = false
@@ -704,12 +716,21 @@ function buildFilters<
       }
 
       if (field?.type === 'ref' && val?.type === 'val') {
-        const column = field.path.at(0)
-        // A serialized column compares by its stored form, which keeps
-        // equality but not order, so only equality on it is exact.
+        const [column, ...members] = field.path
+        // A comparison on a JSON member (`metadata.score`) is UNKNOWN where
+        // its column is null, so only rows whose column holds a value can
+        // match: send that test, which selects more rows than the query.
+        if (column !== undefined && members.length > 0)
+          return { filters: [isNotNull(column)], exact: false }
+        // A converted column compares by its stored form. When the collection
+        // serializes it, the value converts too, which keeps equality but
+        // not order; a column it only parses has no stored form for the
+        // value, so no comparison on it can be sent.
         if (
-          column &&
-          (op === `equal` || op === `notEqual` || !(column in config.serialize))
+          column !== undefined &&
+          (!isConverted(config, column) ||
+            (column in config.serialize &&
+              (op === `equal` || op === `notEqual`)))
         ) {
           const f = [
             {

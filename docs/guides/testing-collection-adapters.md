@@ -40,7 +40,8 @@ and its limits. Read them in `node_modules/@tanstack/db/src/collection-oracles/`
 
 ## Requirements
 
-- These packages, which are optional peer dependencies of `@tanstack/db`:
+- These packages in your test setup. `@tanstack/db` does not depend on
+  them, so install them as devDependencies of your adapter:
   - `@tanstack/oracles` 0.0.7
   - `fast-check` 4
   - `vitest` 4.1 or later. The oracles register their tests with Vitest.
@@ -295,6 +296,14 @@ They do not judge your mutation handlers, optimistic state, persistence, or
 error reporting. `paginationRequestsOracle` judges the order and the
 filters of each request your backend receives, but not its cursor or offset,
 so you can page through the data in any way that gives the correct rows. The histories are generated over one fixture of about 100 rows
-per table; each oracle's file lists its further limits. A green run means
+per table, with ASCII strings; each oracle's file lists its further limits.
+
+Your adapter may send a query's string order to its backend when the
+backend collates as the query asks. `stringSort: 'lexical'` compares UTF-16
+code units, as JavaScript's `<` does. A binary SQL collation, such as
+SQLite's `BINARY` or PostgreSQL's `"C"`, compares code points. The two
+differ only between a character above U+FFFF and one from U+E000 to
+U+FFFF. The oracles do not test that difference: the adapter assumes that the
+backend's collation is the query's. A green run means
 that your adapter satisfies these laws for the histories that ran. It does
 not prove that your adapter is correct for every history.

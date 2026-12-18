@@ -86,9 +86,17 @@ export function encodeFields(
 }
 
 // A field reference of the query's single source. The builder types each
-// field from the source's row type; this driver addresses fields by name.
+// field from the source's row type; this driver addresses fields by name, and
+// a dotted name (`metadata.score`) by the path of a JSON member.
 type FieldRef = Parameters<typeof eq>[0]
 export type Row = Record<string, FieldRef>
+const refOf = (row: Row, field: string): FieldRef =>
+  field
+    .split(`.`)
+    .reduce<unknown>(
+      (ref, key) => (ref as Record<string, unknown>)[key],
+      row,
+    ) as FieldRef
 
 const comparisons = { eq, gt, gte, lt, lte }
 
@@ -110,11 +118,11 @@ export function expressionOf(
   switch (predicate.kind) {
     case `compare`:
       return comparisons[predicate.op](
-        row[predicate.field]!,
+        refOf(row, predicate.field),
         valueOf(predicate.value, rows) as never,
       )
     case `like`: {
-      const field = row[predicate.field]!
+      const field = refOf(row, predicate.field)
       const operand = predicate.lower ? lower(field as never) : field
       const pattern = predicate.pattern.join(``)
       return predicate.op === `like`
@@ -123,13 +131,13 @@ export function expressionOf(
     }
     case `in`:
       return inArray(
-        row[predicate.field]!,
+        refOf(row, predicate.field),
         predicate.values.map((value) =>
           value === null ? null : valueOf(value, rows),
         ) as never,
       )
     case `isNull`:
-      return isNull(row[predicate.field]!)
+      return isNull(refOf(row, predicate.field))
     case `not`:
       return not(expressionOf(predicate.arg, row, rows))
     case `and`:

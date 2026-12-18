@@ -35,12 +35,26 @@ afterAll(async () => {
 const getConfig = () => Promise.resolve(config)
 
 predicatesOracle(getConfig, {
-  owns: [`src/electric.ts#electricCollectionOptions`],
+  owns: [
+    `src/electric.ts#electricCollectionOptions`,
+    `src/sql-compiler.ts#compileSQL`,
+  ],
 })
 paginationOracle(getConfig, {
-  owns: [`src/electric.ts#electricCollectionOptions`],
+  owns: [
+    `src/electric.ts#electricCollectionOptions`,
+    `src/sql-compiler.ts#compileSQL`,
+  ],
 })
-joinsOracle(getConfig, { owns: [`src/electric.ts#electricCollectionOptions`] })
+joinsOracle(getConfig, {
+  owns: [
+    `src/electric.ts#electricCollectionOptions`,
+    `src/sql-compiler.ts#compileSQL`,
+  ],
+})
 liveUpdatesOracle(getConfig, {
-  owns: [`src/electric.ts#electricCollectionOptions`],
+  owns: [
+    `src/electric.ts#electricCollectionOptions`,
+    `src/sql-compiler.ts#compileSQL`,
+  ],
 })

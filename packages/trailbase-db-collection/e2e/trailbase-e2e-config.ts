@@ -91,7 +91,7 @@ function toTrailBaseId(id: string): string {
 interface UserRecord {
   id: string // base64 encoded UUID
   name: string
-  email: string | null
+  email: string | null // stored behind its length, read through parse only
   age: number
   isActive: number // SQLite INTEGER (0/1) for boolean
   createdAt: string // ISO date string
@@ -123,8 +123,23 @@ interface CommentRecord {
  * Serialize functions - transform app types to DB storage types
  * ID is base64 encoded for TrailBase BLOB storage
  */
+/**
+ * The backend stores an email behind its length (`17:user1@example.com`),
+ * and the collection reads it back through `parse` alone, without a
+ * `serialize`: the type allows it, because the stored and the app form are
+ * both strings. The stored form neither equals nor sorts as the email does
+ * (`17:user2@…` before `18:user10@…`), so a filter or order on the column
+ * cannot be sent as is. A row the collection itself writes keeps the bare
+ * email, which holds no colon, and `parse` reads it unchanged.
+ */
+const storedEmail = (email: string | null) =>
+  email === null ? null : `${email.length}:${email}`
+const parseEmail = (email: string | null) =>
+  email === null ? null : email.slice(email.indexOf(`:`) + 1)
+
 const serializeUser = (user: User): UserRecord => ({
   ...user,
+  email: storedEmail(user.email),
   isActive: user.isActive ? 1 : 0,
   createdAt: user.createdAt.toISOString(),
   metadata: user.metadata ? JSON.stringify(user.metadata) : null,
@@ -169,6 +184,7 @@ function createCollectionsForSyncMode(
       defaultIndexType: BTreeIndex,
       parse: {
         id: parseTrailBaseId,
+        email: parseEmail,
         isActive: (isActive) => Boolean(isActive),
         createdAt: (createdAt) => new Date(createdAt),
         metadata: (m) => (m ? JSON.parse(m) : null),
@@ -437,7 +453,8 @@ export async function createTrailBaseE2E(registration: string) {
           const partialRecord: Partial<UserRecord> = {}
           if (updates.age !== undefined) partialRecord.age = updates.age
           if (updates.name !== undefined) partialRecord.name = updates.name
-          if (updates.email !== undefined) partialRecord.email = updates.email
+          if (updates.email !== undefined)
+            partialRecord.email = storedEmail(updates.email)
           if (updates.isActive !== undefined)
             partialRecord.isActive = updates.isActive ? 1 : 0
           await usersRecordApi.update(id, partialRecord)

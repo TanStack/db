@@ -49,7 +49,8 @@
  * window, mixed directions, null sort values in a window (also under a
  * descending order with no tiebreak term), an order by a bigint field, a
  * window whose
- * locale and lexical orders differ, a tuple sort term, a moved window, and a
+ * locale and lexical orders differ, lexical strings that do not rank by
+ * length, a tuple sort term, a moved window, and a
  * second query held while the first moves. The 29 persisted-host
  * regressions are fixed histories of the same grammar. The model
  * (pagination-model-oracle.ts) ranks the fixture rows that the driver
@@ -99,7 +100,7 @@ import type { GetCollectionOracleConfig } from './types.js'
 const paginationLaw = {
   statement: `For every generated window history, at each checkpoint (preload() resolving, and each setWindow receipt), each query's public rows are distinct captured fixture rows that its filters select, unchanged, under their own keys, and with no field outside the schema but the live-query virtual properties; position i holds a row that ranks equal, under the history's sort terms, to the model's row at offset + i; and the count is min(limit, rows selected - offset). A second live query on the same collection keeps its own window while the first one moves.`,
   authority: `TanStack DB live-query guide, "Order By, Limit, and Offset" (call order sets precedence; later terms only break ties; strings use the configured collation, including its ties); Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: an explicit null placement holds whatever the direction, as SQL's ORDER BY ... NULLS FIRST | NULLS LAST does (ISO/IEC 9075-2, <sort specification>); Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: stringSort 'locale' orders as JavaScript's Intl.Collator for the given locale (Unicode collation as ICU implements it), so a backend that cannot match it must not receive that sort; live-query guide, "Virtual properties"; Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a public row carries no field outside its schema but the live-query virtual properties; LiveQueryCollectionUtils.setWindow: its promise resolves when the subset has been loaded.`,
-  limits: `One fixture's value distribution; the default string collation and default null placement are not exercised; tuple fields are never null; rows that rank equal may come in any order, and two windows of one query may share a tied row; windows are judged after their receipts; the adapter's requests are judged by paginationRequestsOracle, not here. ICU versions differ slightly between runtimes, so a locale order is judged by the runtime that runs the oracle. A cache-backed adapter may resolve preload() of a reacquired subset with the rows it cached when the subset was released, until its refetch lands, so the consumer drops released subsets before each history.`,
+  limits: `One fixture's value distribution; the default string collation and default null placement are not exercised; tuple fields are never null; rows that rank equal may come in any order, and two windows of one query may share a tied row; windows are judged after their receipts; the adapter's requests are judged by paginationRequestsOracle, not here. ICU versions differ slightly between runtimes, so a locale order is judged by the runtime that runs the oracle. Lexical strings are ASCII: stringSort 'lexical' compares UTF-16 code units and a SQL backend's binary collation compares code points, which differ only between a character above U+FFFF and one from U+E000 to U+FFFF; an adapter assumes its backend collates as the query asks (Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17). A cache-backed adapter may resolve preload() of a reacquired subset with the rows it cached when the subset was released, until its refetch lands, so the consumer drops released subsets before each history.`,
 }
 
 // The history grammar. Offsets and limits span the fixture's 100 rows and
@@ -185,6 +186,7 @@ const states = [
   `window moved`,
   `second query held`,
   `order by a bigint field`,
+  `lexical order across string lengths`,
 ] as const
 
 interface Expected {
@@ -254,6 +256,24 @@ function reachedStates(
         if (lexical.some((row, i) => row.id !== owed[i]!.id))
           reached.add(`locale and lexical orders differ`)
       }
+      // Lexical strings that do not rank by length (`user6@…` between
+      // `user70@…` and `user66@…`): a backend that sorts a stored form, such
+      // as text behind its length, ranks them otherwise.
+      const [first] = history.terms
+      const lengths = owed.map((row) => fieldOf(row, first!.fields[0]!))
+      if (
+        first?.stringSort === `lexical` &&
+        first.fields.length === 1 &&
+        lengths.some(
+          (value, i) =>
+            typeof value === `string` &&
+            typeof lengths[i + 1] === `string` &&
+            (first.direction === `asc` ? 1 : -1) *
+              (value.length - (lengths[i + 1] as string).length) >
+              0,
+        )
+      )
+        reached.add(`lexical order across string lengths`)
     }
   if (new Set(history.terms.map((term) => term.direction)).size > 1)
     reached.add(`mixed directions`)
@@ -307,9 +327,30 @@ const ageTerm = (base: PaginationHistory): SortTerm => ({
 const constructed = [
   {
     // Nulls first under a descending order, with no tiebreak term: a backend
-    // whose default puts nulls last descending returns the wrong rows.
+    // whose default puts nulls last descending returns the wrong rows. A
+    // Post's content is text that adapters store as is.
     name: `null sort values in a window, no tiebreak`,
     enters: [`null sort values in a window`],
+    build: (base: PaginationHistory): PaginationHistory => ({
+      table: `posts`,
+      wheres: [],
+      terms: [
+        {
+          fields: [`content`],
+          direction: `desc`,
+          nulls: `first`,
+          stringSort: `lexical`,
+        },
+      ],
+      queries: [{ offset: 0, limit: 5 + (firstWindow(base).offset % 10) }],
+      moves: [],
+    }),
+  },
+  {
+    // Emails highest first: `user6@example.com` ranks after `user70@…` and
+    // before `user66@…`, so ranks 18 to 27 mix 17- and 18-character emails.
+    name: `lexical order across string lengths`,
+    enters: [`lexical order across string lengths`],
     build: (base: PaginationHistory): PaginationHistory => ({
       table: `users`,
       wheres: [],
@@ -317,11 +358,11 @@ const constructed = [
         {
           fields: [`email`],
           direction: `desc`,
-          nulls: `first`,
+          nulls: `last`,
           stringSort: `lexical`,
         },
       ],
-      queries: [{ offset: 0, limit: 5 + (firstWindow(base).offset % 10) }],
+      queries: [{ offset: 16 + (firstWindow(base).offset % 4), limit: 10 }],
       moves: [],
     }),
   },
