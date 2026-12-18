@@ -3,11 +3,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll } from 'vitest'
 import { BTreeIndex, createCollection } from '@tanstack/db'
-import { persistedCollectionOptions } from '../src'
 import {
   captureSeedData,
   generateSeedData,
-} from '../../db-collection-e2e/src/fixtures/seed-data'
+} from '@tanstack/db/collection-oracles/fixture'
+import { persistedCollectionOptions } from '../src'
 import { runPersistedCollectionConformanceSuite } from '../../db-sqlite-persistence-core/tests/contracts/persisted-collection-conformance-contract'
 import { createOpSQLiteTestDatabase } from '../tests/helpers/op-sqlite-test-db'
 import type { Collection } from '@tanstack/db'

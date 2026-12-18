@@ -10,13 +10,24 @@
 
 import { describe, expect, it } from 'vitest'
 import { createLiveQueryCollection, eq, gt } from '@tanstack/db'
-import { waitFor, waitForQueryData } from '../utils/helpers'
-import type { E2ETestConfig, User } from '../types'
+import {
+  waitFor,
+  waitForQueryData,
+} from '../../../db-collection-e2e/src/utils/helpers'
+import type { E2ETestConfig, User } from '../../../db-collection-e2e/src/types'
 import type { Collection } from '@tanstack/db'
-import type { ElectricCollectionUtils } from '@tanstack/electric-db-collection'
+import type { ElectricCollectionUtils } from '../../src/index'
+
+/**
+ * The suite's view of the config: it predates required mutations and still
+ * checks for them, so they are optional here.
+ */
+type ProgressiveConfig = Omit<E2ETestConfig, `mutations`> & {
+  mutations?: Partial<E2ETestConfig[`mutations`]>
+}
 
 export function createProgressiveTestSuite(
-  getConfig: () => Promise<E2ETestConfig>,
+  getConfig: () => Promise<ProgressiveConfig>,
 ) {
   describe(`Progressive Mode Suite`, () => {
     describe(`Basic Progressive Mode`, () => {

@@ -161,7 +161,8 @@ function isPushableFilter(
   // Text ranges stay in TanStack DB, as the Collection's reads keep them: the
   // server would order text by its collation, TanStack DB by code unit.
   return (
-    isPushable(where, { localTextRanges: true }) &&
+    // Its refs carry the query's alias, which the request leaves out.
+    isPushable(where, { localTextRanges: true, stripAlias: true }) &&
     IR.collectPropRefs(where as IR.BasicExpression).every(
       ({ path }) => !parsed.has(path[1]!),
     )

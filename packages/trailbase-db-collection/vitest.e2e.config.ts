@@ -1,5 +1,8 @@
 import { resolve } from 'node:path'
 import { defineConfig } from 'vitest/config'
+import { chooseTimeZone } from '../db-collection-e2e/support/time-zone'
+
+chooseTimeZone()
 
 const packagesDir = resolve(__dirname, '..')
 
@@ -13,7 +16,9 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      '@tanstack/db': resolve(packagesDir, 'db/src/index.ts'),
+      // The directory, so subpaths such as `@tanstack/db/collection-oracles`
+      // resolve to source too.
+      '@tanstack/db': resolve(packagesDir, 'db/src'),
       '@tanstack/db-ivm': resolve(packagesDir, 'db-ivm/src/index.ts'),
       '@tanstack/db-collection-e2e': resolve(
         packagesDir,

@@ -882,6 +882,7 @@ For a complete reference of all available functions, see the [Expression Functio
 Comparisons follow SQL/PostgreSQL conventions rather than raw JavaScript:
 
 - **`null` / `undefined` use three-valued logic.** Any comparison involving `null` or `undefined` evaluates to `UNKNOWN`, so the row is not matched. For example `eq(user.score, null)` matches nothing — use a dedicated null check (e.g. `isUndefined`) to match missing values.
+- **`inArray` follows SQL's `= ANY`.** An empty list matches nothing, even for a `null` value, so `not(inArray(user.email, []))` matches every row, including rows whose `email` is `null`. A `null` value against a non-empty list is `UNKNOWN`. When no list item equals the value and the list holds a `null` item, the result is `UNKNOWN`, so `not(inArray(user.role, ['admin', null]))` matches no row.
 - **`NaN` follows PostgreSQL float semantics.** `eq(row.value, NaN)` matches `NaN` rows. In ascending numeric order, `NaN` follows even `Infinity`. An invalid Date behaves like `NaN`. See [comparing values](./sorting.md#comparing-values) for direction and null placement.
 
 ## Select

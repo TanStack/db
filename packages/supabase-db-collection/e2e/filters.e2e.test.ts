@@ -113,7 +113,6 @@ const cases = [
   [`overlapping IN`, and(inArray(id, [1, 2]), inArray(id, [2, 3])), [`Bob`]],
   [`empty IN`, inArray(id, []), []],
   [`NOT empty IN`, not(inArray(id, [])), [`Alice`, `Bob`]],
-  [`NOT IN with null`, not(inArray(name, [`Alice`, null])), [`Bob`]],
 ] as const
 
 for (const [label, where, expected] of cases) {

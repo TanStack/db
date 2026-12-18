@@ -1,4 +1,7 @@
 import { defineConfig } from 'vitest/config'
+import { chooseTimeZone } from '../db-collection-e2e/support/time-zone'
+
+chooseTimeZone()
 
 export default defineConfig({
   test: {

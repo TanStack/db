@@ -65,8 +65,20 @@ const config = defineConfig({
 export default mergeConfig(
   config,
   tanstackViteConfig({
-    entry: [`./src/index.ts`],
+    entry: [
+      `./src/index.ts`,
+      `./src/collection-oracles/index.ts`,
+      // The fixture alone, for runtimes the oracle framework cannot load in.
+      `./src/collection-oracles/fixture.ts`,
+    ],
     srcDir: `./src`,
+    // The collection oracles import these from the adapter's own test setup.
+    // They are not dependencies of the package, so name them as external.
+    externalDeps: [
+      /^@tanstack\/oracles(?:\/|$)/,
+      /^fast-check(?:\/|$)/,
+      /^vitest(?:\/|$)/,
+    ],
     // Keep the advertised CommonJS entrypoint independent of require(ESM).
     bundledDeps: [/^@tanstack\/pacer-lite(?:\/|$)/],
     beforeWriteDeclarationFile: commonJsDeclarations,

@@ -24,26 +24,30 @@ db-collection-e2e/
 │   ├── docker-compose.yml    # Postgres + Electric
 │   └── postgres.conf         # Optimized for fast tests
 ├── src/
-│   ├── types.ts              # TypeScript interfaces
-│   ├── fixtures/             # Test data and schemas
-│   │   ├── seed-data.ts      # Generate ~100 records per table
-│   │   └── test-schema.ts    # SQL schema definitions
+│   ├── types.ts              # E2ETestConfig: the public oracle config plus hooks
+│   ├── fixtures/
+│   │   ├── test-schema.ts    # SQL schema definitions
+│   │   └── persisted-conformance-manifest.ts
 │   ├── suites/               # Test suite modules
-│   │   ├── predicates.test.ts
-│   │   ├── pagination.test.ts
-│   │   ├── joins.test.ts
-│   │   ├── deduplication.test.ts
-│   │   ├── collation.test.ts
-│   │   ├── mutations.test.ts
-│   │   ├── live-updates.test.ts
-│   │   └── regressions.test.ts
+│   │   ├── predicates-witness.suite.ts    # fixed histories of the public oracles,
+│   │   ├── pagination-witness.suite.ts    # for runtimes where oracleProperty
+│   │   ├── joins-witness.suite.ts         # cannot load (WebView hosts)
+│   │   ├── live-updates-witness.suite.ts
+│   │   ├── deduplication.suite.ts
+│   │   ├── collation.suite.ts
+│   │   ├── mutations.suite.ts
+│   │   └── live-updates.suite.ts
 │   └── utils/                # Helper functions
 │       ├── helpers.ts        # Common utilities
 │       └── assertions.ts     # Custom assertions
-└── support/                  # Vitest setup
-    ├── global-setup.ts       # Health checks, DB init
-    └── test-context.ts       # Vitest fixtures
+└── support/
+    └── global-setup.ts       # Health checks, DB init
 ```
+
+The fixture generator and the four collection oracles (predicates,
+pagination, joins, live updates) are public in `@tanstack/db/collection-oracles`;
+see the "Testing Collection Adapters" guide. Electric's move and progressive
+suites live in `packages/electric-db-collection/e2e/suites/`.
 
 ## Getting Started
 

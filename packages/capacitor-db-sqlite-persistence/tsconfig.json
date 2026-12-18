@@ -12,6 +12,10 @@
     "forceConsistentCasingInFileNames": true,
     "paths": {
       "@tanstack/db": ["../db/src"],
+      "@tanstack/db/collection-oracles": ["../db/src/collection-oracles"],
+      "@tanstack/db/collection-oracles/fixture": [
+        "../db/src/collection-oracles/fixture.ts"
+      ],
       "@tanstack/db-ivm": ["../db-ivm/src"],
       "@tanstack/db-sqlite-persistence-core": [
         "../db-sqlite-persistence-core/src"

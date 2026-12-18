@@ -1239,7 +1239,11 @@ and scope B overlaps A. Both scopes match row `x`:
 This is a lower-level API. Use `collection.utils.refetch()` to request current
 server rows for tracked scopes, but do not treat one scope's result as a global
 snapshot. If an older request for the same Query is still in flight, that
-explicit refetch starts a new request.
+explicit refetch starts a new request once the Query has data. While the
+Query is still waiting for its first data, the refetch joins that request, as
+Query Core does, so a backend write made after the request began arrives with
+the next fetch. A direct write made after the request began is the exception:
+the refetch then starts a new request.
 
 Deleting a fetched row ends its existing subset ownership. Inserting or
 upserting the same key afterward creates a new direct row without inheriting

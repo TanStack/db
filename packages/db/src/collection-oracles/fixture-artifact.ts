@@ -1,4 +1,4 @@
-import type { SeedDataResult } from '../types'
+import type { CollectionOracleFixture as SeedDataResult } from './types.js'
 
 export type FixtureValue =
   | ['null']
