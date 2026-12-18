@@ -13,7 +13,13 @@
  */
 import { createLiveQueryCollection, eq, isUndefined, not } from '../index.js'
 import { PUBLIC_ROWS } from './options.js'
-import { encodeFields, encodeRow, expressionOf } from './predicates-driver.js'
+import {
+  EXTRA_FIELDS,
+  encodeFields,
+  encodeRow,
+  expressionOf,
+  virtualProperties,
+} from './predicates-driver.js'
 import { appliedFilters, commentFields } from './joins-model-oracle.js'
 import { ownedId } from './owned-ids.js'
 import type { Collection } from '../collection/index.js'
@@ -44,7 +50,11 @@ const encodeSide = (alias: JoinAlias, row: object): EncodedRow =>
       ? encodeRow(`posts`, row)
       : encodeFields(commentFields, row)
 
-/** A joined result row as data: each present side, encoded. */
+/**
+ * A joined result row as data: each present side, encoded, and under
+ * `EXTRA_FIELDS` any field of the result itself that is neither a side nor
+ * a live-query virtual property.
+ */
 export function encodeJoined(row: object): JoinedRow {
   const source = row as Record<string, unknown>
   const joined: JoinedRow = {}
@@ -52,6 +62,10 @@ export function encodeJoined(row: object): JoinedRow {
     const side = source[alias]
     if (side !== undefined) joined[alias] = encodeSide(alias, side as object)
   }
+  const extra = Object.keys(source).filter(
+    (key) => !aliases.includes(key as JoinAlias) && !virtualProperties.has(key),
+  )
+  if (extra.length > 0) joined[EXTRA_FIELDS] = extra.sort()
   return joined
 }
 

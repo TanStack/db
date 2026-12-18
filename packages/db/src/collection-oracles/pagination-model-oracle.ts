@@ -299,6 +299,8 @@ export interface EncodedOrderTerm {
   /** Absent when the backend's request names no collation (PostgREST). */
   stringSort?: string
   locale?: string
+  /** The `Intl.Collator` options of a locale term, when the request names any. */
+  localeOptions?: unknown
 }
 export interface EncodedRequest {
   where: EncodedExpression | null
@@ -334,7 +336,9 @@ export function owedRequestOrder(
 // model evaluates a history's filters: a comparison with null is UNKNOWN,
 // `not` keeps UNKNOWN, `and` and `or` follow Kleene's tables.
 function valueOf(expression: EncodedExpression, row: EncodedRow): unknown {
-  if (`ref` in expression) return fieldOf(row, expression.ref.at(-1)!)
+  // A request's reference is collection-relative: `metadata.score` reads
+  // the member of the JSON field, as the backend does.
+  if (`ref` in expression) return fieldOf(row, expression.ref.join(`.`))
   if (`val` in expression) {
     const value = expression.val
     if (typeof value === `object` && value !== null && `date` in value)
@@ -444,7 +448,8 @@ function ordersAsOwed(
         (term.nulls === wanted.nulls || !nullable.has(field)) &&
         (term.stringSort === undefined ||
           (term.stringSort === wanted.stringSort &&
-            term.locale === wanted.locale))
+            term.locale === wanted.locale &&
+            sameValue(term.localeOptions, wanted.localeOptions)))
       )
     })
   )

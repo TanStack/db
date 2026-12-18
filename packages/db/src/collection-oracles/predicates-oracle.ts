@@ -69,7 +69,11 @@
 import fc from 'fast-check'
 import { differs, oracleProperty, pass, violation } from '@tanstack/oracles'
 import { PUBLIC_ROWS } from './options.js'
-import { EXTRA_FIELDS, observePredicateQuery } from './predicates-driver.js'
+import {
+  EXTRA_FIELDS,
+  FIELD_KINDS,
+  observePredicateQuery,
+} from './predicates-driver.js'
 import {
   comparablePredicateRows,
   evaluate,
@@ -862,6 +866,23 @@ const calibrations = [
     corrupt: corruptRows((rows) => {
       if (rows.length === 0) return undefined
       rows[0]![1][EXTRA_FIELDS] = [`internalVersion`]
+      return rows
+    }),
+  },
+  {
+    // An adapter that delivers a Date field as the plain object its
+    // encoding resembles, `{ date: <ms> }`.
+    name: `a Date delivered as a plain object`,
+    law: predicatesLaw.statement,
+    history: { constructed: `ordered window` },
+    corrupt: corruptRows((rows) => {
+      const row = rows[0]?.[1]
+      const kinds = row?.[FIELD_KINDS] as Record<string, string> | undefined
+      const field = Object.keys(kinds ?? {}).find((f) => kinds![f] === `Date`)
+      if (row === undefined || field === undefined) return undefined
+      const { [field]: _date, ...rest } = kinds!
+      if (Object.keys(rest).length > 0) row[FIELD_KINDS] = rest
+      else delete row[FIELD_KINDS]
       return rows
     }),
   },

@@ -107,6 +107,7 @@ const allRequests = (
 const severalTerms = `a limited request with several sort terms`
 const filtered = `a filtered window`
 const nullableOrder = `a limited request on a nullable field`
+const flagFiltered = `a window filtered on a flag`
 const states = [severalTerms, filtered, nullableOrder]
 function reachedStates(
   history: PaginationHistory,
@@ -208,6 +209,22 @@ const constructed = [
           pattern: [`%`],
         },
       ],
+      terms: [
+        { ...optionsOf(base), fields: [`age`] },
+        { ...optionsOf(base), fields: [`id`] },
+      ],
+      queries: [{ offset: 0, limit: 10 }],
+      moves: [],
+    }),
+  },
+  {
+    // Rejects the inactive Users, some of whom have metadata, so a request
+    // that reads a JSON member can select a rejected row.
+    name: flagFiltered,
+    enters: [filtered],
+    build: (base: PaginationHistory): PaginationHistory => ({
+      table: `users`,
+      wheres: [{ kind: `compare`, op: `eq`, field: `isActive`, value: true }],
       terms: [
         { ...optionsOf(base), fields: [`age`] },
         { ...optionsOf(base), fields: [`id`] },
@@ -329,6 +346,42 @@ const calibrations = [
         where: {
           fn: `not`,
           args: [{ fn: `in`, args: [{ ref: [`email`] }, { val: [] }] }],
+        },
+      }),
+      false,
+    ),
+  },
+  {
+    // Locale options the history never asked for change the collation:
+    // `{ numeric: true }` puts 'Alice 2' before 'Alice 10'.
+    name: `a request that adds locale options`,
+    law: requestsLaw.statement,
+    history: { constructed: severalTerms },
+    corrupt: corruptFirstRequest(
+      (request) =>
+        request.orderBy
+          ? {
+              ...request,
+              orderBy: request.orderBy.map((term, i) =>
+                i === 0 ? { ...term, localeOptions: { numeric: true } } : term,
+              ),
+            }
+          : undefined,
+      true,
+    ),
+  },
+  {
+    // A filter on a JSON member, read at its full path: it selects every
+    // User with a score, inactive ones among them, which the history rejects.
+    name: `a request with a wider filter on a JSON member`,
+    law: requestsLaw.statement,
+    history: { constructed: flagFiltered },
+    corrupt: corruptFirstRequest(
+      (request) => ({
+        ...request,
+        where: {
+          fn: `gte`,
+          args: [{ ref: [`metadata`, `score`] }, { val: 0 }],
         },
       }),
       false,

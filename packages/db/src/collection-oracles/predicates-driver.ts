@@ -41,14 +41,15 @@ import type { GetCollectionOracleConfig } from './types.js'
 /**
  * A row as data: Dates become `{ date: <ms> }`. A field outside the table's
  * schema, other than the live-query virtual properties, is recorded under
- * `EXTRA_FIELDS`, so a row that carries one differs from its fixture row.
+ * `EXTRA_FIELDS`, so a row that carries one differs from its fixture row,
+ * and `FIELD_KINDS` names the fields that hold a Date or no value.
  */
 export function encodeRow(table: FixtureTable, row: object): EncodedRow {
   return encodeFields(tableFields[table], row)
 }
 
 /** The live-query guide's "Virtual properties", present on every row. */
-const virtualProperties = new Set([
+export const virtualProperties = new Set([
   `$key`,
   `$origin`,
   `$hasPendingWrites`,
@@ -58,12 +59,29 @@ const virtualProperties = new Set([
 /** The entry under which a row's fields outside its schema are recorded. */
 export const EXTRA_FIELDS = `(fields outside the schema)`
 
+/**
+ * The entry that names each field holding a Date or no value, so neither
+ * encoding matches a plain value: a plain object `{ date: 5 }` is not the
+ * Date 5, and the string `(missing)` is not a missing field.
+ */
+export const FIELD_KINDS = `(field kinds)`
+
 /** A row's `fields` as data: Dates become `{ date: <ms> }`. */
 export function encodeFields(
   fields: ReadonlyArray<string>,
   row: object,
 ): EncodedRow {
   const source = row as Record<string, unknown>
+  const kinds = Object.fromEntries(
+    fields.flatMap((field) => {
+      const value = source[field]
+      return value instanceof Date
+        ? [[field, `Date`]]
+        : value === undefined
+          ? [[field, `missing`]]
+          : []
+    }),
+  )
   const encoded: EncodedRow = Object.fromEntries(
     fields.map((field) => {
       const value = source[field]
@@ -82,6 +100,7 @@ export function encodeFields(
     (key) => !schema.has(key) && !virtualProperties.has(key),
   )
   if (extra.length > 0) encoded[EXTRA_FIELDS] = extra.sort()
+  if (Object.keys(kinds).length > 0) encoded[FIELD_KINDS] = kinds
   return encoded
 }
 

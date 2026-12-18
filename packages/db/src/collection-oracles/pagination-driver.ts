@@ -110,6 +110,10 @@ export function encodeRequest(options: LoadSubsetOptions): EncodedRequest {
             compareOptions.locale !== undefined
               ? { locale: compareOptions.locale }
               : {}),
+            ...(compareOptions.stringSort === `locale` &&
+            compareOptions.localeOptions !== undefined
+              ? { localeOptions: structuredClone(compareOptions.localeOptions) }
+              : {}),
           })),
     limit: options.limit ?? null,
   }

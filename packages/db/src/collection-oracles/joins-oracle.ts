@@ -534,6 +534,17 @@ const calibrations = [
     }),
   },
   {
+    // An adapter that leaves a field of its own on the joined result.
+    name: `a field outside the schema on the joined row`,
+    law: joinsLaw.statement,
+    history: { constructed: `several matches for one row` },
+    corrupt: corruptRows((rows) => {
+      if (rows.length === 0) return undefined
+      rows[0]![1][`(fields outside the schema)`] = [`debug`]
+      return rows
+    }),
+  },
+  {
     // A default read as inner: the Users without Posts are lost.
     name: `a default join read as inner`,
     law: joinsLaw.statement,

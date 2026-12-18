@@ -118,8 +118,15 @@ export function joinSources(
   }
 }
 
-/** A joined row: the present sides, each a whole source row. */
-export type JoinedRow = Partial<Record<JoinAlias, EncodedRow>>
+/**
+ * A joined row: the present sides, each a whole source row. The driver
+ * records a field of the result outside its sides and the live-query
+ * virtual properties under `(fields outside the schema)`; a model row
+ * never has one.
+ */
+export type JoinedRow = Partial<Record<JoinAlias, EncodedRow>> & {
+  '(fields outside the schema)'?: Array<string>
+}
 
 function joinOn(
   rows: Array<JoinedRow>,
