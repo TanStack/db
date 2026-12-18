@@ -781,14 +781,20 @@ const boundarySlotArbitrary: fc.Arbitrary<BoundarySlot> = fc.record(
   { requiredKeys: [`kind`, `value`] },
 )
 // The demand-field properties compare keys, so their boundaries are the ones
-// a key can name; ir-identity.cursor-boundary owns a read that throws.
+// a key can name, and they build a request again as its copy, so a boundary
+// rebuilds as the same data: ir-identity.cursor-boundary owns a read that
+// throws and a plain object built for each request, which ties no copy.
 const keyedBoundarySlotArbitrary: fc.Arbitrary<BoundarySlot> = fc.record(
   {
     kind: fc.constantFrom(
-      ...boundaryKinds.filter((kind) => kind !== `throwing read`),
+      ...boundaryKinds.filter(
+        (kind) => kind !== `throwing read` && kind !== `object`,
+      ),
     ),
     value: fc.integer({ min: -2, max: 2 }),
-    element: fc.constantFrom(...elementKinds),
+    element: fc.constantFrom(
+      ...elementKinds.filter((kind) => kind !== `object`),
+    ),
   },
   { requiredKeys: [`kind`, `value`] },
 )
@@ -1177,7 +1183,7 @@ describe(`loadSubset demand identity`, () => {
     law: {
       statement: `For every two loadSubset requests, the demand keys are equal exactly when the requests ask for the same data: the same WHERE, order, limit and offset (an offset of 0 as none), and no cursor or cursors with the same predicates, last key and boundary.`,
       authority: `The query-collection guide (Using Query Key Builders): filters, ordering, limits, offsets and cursor hints distinguish cache entries when they change the requested data, limit 0 included. getLoadSubsetDemandKey: "the exact semantic identity of a loadSubset request", and equivalent data demands reuse one cache entry. ir-identity.cursor-boundary decides boundaries.`,
-      limits: `A WHERE of one equality on 0 or 1, an order on one field in either direction, limits and offsets of 0 to 2, cursor predicates on 0 or 1, numeric last keys, and the boundary grammar of ir-identity.cursor-boundary without a boundary whose read throws, which that law owns. Owner fields (signal, subscription, refetch, generation) are not generated. Pairs whose boundaries tie across kinds leave the key relation open.`,
+      limits: `A WHERE of one equality on 0 or 1, an order on one field in either direction, limits and offsets of 0 to 2, cursor predicates on 0 or 1, numeric last keys, and the boundary grammar of ir-identity.cursor-boundary without a boundary whose read throws or a plain object built for each request (alone or in an array), which that law owns. Owner fields (signal, subscription, refetch, generation) are not generated. Pairs whose boundaries tie across kinds leave the key relation open.`,
     },
     owns: ['src/query/ir-stable-identity.ts#getLoadSubsetDemandKey'],
     histories: {

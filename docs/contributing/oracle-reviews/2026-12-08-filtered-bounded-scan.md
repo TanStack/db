@@ -1881,3 +1881,11 @@ comparison operand built from the boundary).
   `ir-stable-identity.ts`, all 126 db oracle files passing) and
   `ce6239329f07` (authored mutants `boundary-keyed-by-value`,
   `array-elements-by-ordering` and `array-by-identity`, all killed).
+- **CI follow-up:** a random `ir-identity.demand-fields` unit on CI
+  (seed -658432356) spliced a base whose boundary was a plain object built
+  for each request into "two requests that differ only in order", so the pair
+  also differed in its boundary. The demand-field grammar rebuilds a request
+  as its copy, so it now leaves out the per-request plain object, alone or in
+  an array; `ir-identity.cursor-boundary` owns it. The demand-field grammar
+  had no object boundaries before this round. db gap run `0b93bb0e18fe`:
+  24 of 24 on changed lines, all 126 db oracle files pass.
