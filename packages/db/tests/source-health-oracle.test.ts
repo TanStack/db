@@ -212,8 +212,11 @@
  * `message`, `cause`, and `at` are not its newest failure's projects as a
  * mismatch. A legal `report` or `healthy` that changes the tree announces
  * one `health:change`, and one that leaves the frame as it was announces
- * none. An Effect that ends as it is created leaves A's listener count
- * where it was. While a Collection is cleaning up or cleaned up, no sync run
+ * none. A report that replaces the last stopped node also lets the query
+ * recover. Its relay still shows the failed query, followed by the query's
+ * own reload and readiness announcements. An Effect that ends as it is
+ * created leaves A's listener count where it was. While a Collection is
+ * cleaning up or cleaned up, no sync run
  * of it is live at the adapter (every run it started has had its cleanup
  * called), and a cleanup during a reload leaves that reload settled. It also checks identity: reading twice gives the same tree,
  * and between steps a node is the same object exactly when its expected
@@ -310,7 +313,7 @@ import {
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from './oracle-assertion-adapter.js'
-import { flushPromises } from './utils.js'
+import { captureUnhandledRejections, flushPromises } from './utils.js'
 import { unmapping } from './unmapping.js'
 import { createSource } from './source-health-support.js'
 import {
@@ -1924,6 +1927,7 @@ const recoveryReachStates = [
   `a source still in error keeps the query's failed first load`,
   `a stopped source keeps the query's failed first load`,
   `a stopped source's reload commit starts the query's reload of its failed first load`,
+  `a stopped source's new report starts the query's reload of its failed first load`,
 ] as const
 type HistoryReachState =
   (typeof historyReachStates)[number] | (typeof recoveryReachStates)[number]
@@ -2424,6 +2428,11 @@ async function runHistory(
         : () => {}
       let immediateSourceHealth: ExpectedNode | undefined
       const expected = applyModel(shape, model, step)
+      const reportRecoversQuery =
+        step.kind === `report` &&
+        queryBefore.gate === `error` &&
+        !queryBefore.reloading &&
+        model.query.gate === `ready`
       if (
         reach &&
         stepInput &&
@@ -2710,6 +2719,7 @@ async function runHistory(
         thrown = error
       }
       stopReportAnnouncements()
+      const eventsAtReturn = events.length
       await flushPromises()
       globalThis.queueMicrotask = queueMicrotask
       stopReadyCallback()
@@ -2720,8 +2730,13 @@ async function runHistory(
         thrown === undefined &&
         sources[step.source].collection.status === `ready` &&
         sources[step.source].collection.health.reloading
-      )
+      ) {
         reach?.reach(`held reload reports after a ${heldReportPrior} run`)
+        if (heldReportPrior === `stopped` && reportRecoversQuery)
+          reach?.reach(
+            `a stopped source's new report starts the query's reload of its failed first load`,
+          )
+      }
 
       if (expected !== `ok`) {
         oracleAssertion(`runHistory:2384`, () =>
@@ -2947,10 +2962,25 @@ async function runHistory(
               `${label}: last event is current`,
             ).toEqual(tree),
           )
-          // Law 17: a report or a healthy call is one change, also when it
-          // only adds a failure to the frame or empties it, so the query
-          // announces it once.
-          if (
+          // Law 17 gives the report one relay. If it replaces the last
+          // stopped node, the relay shows the new frame under the failed
+          // query. R9 then gives the query its own reload, which announces
+          // reloading and the transition to ready (status before health).
+          if (reportRecoversQuery) {
+            const relay = expectedTree(shape, { ...model, query: queryBefore })
+            oracleAssertion(`runHistory:report-recovery`, () => {
+              expect(eventsAtReturn, `${label}: one report relay`).toBe(1)
+              expect(
+                events.map((event) => [event.kind, event.tree]),
+                `${label}: report relay then query recovery`,
+              ).toEqual([
+                [`health`, relay],
+                [`health`, { ...relay, reloading: true }],
+                [`status`, tree],
+                [`health`, tree],
+              ])
+            })
+          } else if (
             expected === `ok` &&
             (step.kind === `report` || step.kind === `healthy`)
           )
@@ -3859,15 +3889,20 @@ describe(`source failure and health oracle`, () => {
   ]
   // B stops after its first load, A's failed first load fails the join, and
   // A's reload commit leaves B's stopped node, which keeps the query's failed
-  // run until B's reload commits.
-  const recoversWithStoppedInput: ReadonlyArray<Step> = [
+  // run until B's reload commits or its new run reports (law 16).
+  const reloadStoppedInput: ReadonlyArray<Step> = [
     on(`ready`, `B`),
     on(`fail`, `B`),
-    on(`fail`, `A`),
-    on(`reload`, `A`),
-    on(`ready`, `A`),
+    ...recoversWithA,
     on(`reload`, `B`),
+  ]
+  const recoversWithStoppedInput: ReadonlyArray<Step> = [
+    ...reloadStoppedInput,
     on(`ready`, `B`),
+  ]
+  const recoversWithReport: ReadonlyArray<Step> = [
+    ...reloadStoppedInput,
+    on(`report`, `B`),
   ]
   // fail() on a source whose adapter already stopped.
   const failOnStopped: ReadonlyArray<Step> = [
@@ -3888,6 +3923,7 @@ describe(`source failure and health oracle`, () => {
     recoversWithInputs,
     recoversWhileInputFailed,
     recoversWithStoppedInput,
+    recoversWithReport,
     // A held reload retains its old problem until a new run reports. The
     // report then replaces it immediately, and repeated reports keep one
     // failure per value. The existing retrying prefix below supplies the
@@ -4186,7 +4222,36 @@ describe(`source failure and health oracle`, () => {
     histories: {
       arbitrary: historyArbitrary,
       runs: 60,
-      fixedSeeds: [],
+      fixedSeeds: [20261215],
+      fixed: [
+        {
+          name: `a stopped source's new report replaces the last error in a join`,
+          history: [
+            [`join`, [...recoversWithReport]],
+            true,
+            standaloneConstructions,
+          ],
+        },
+        {
+          name: `a stopped source's new report leaves the join waiting for a failed first load`,
+          history: [
+            [
+              `join`,
+              [
+                on(`ready`, `B`),
+                on(`fail`, `B`),
+                on(`fail`, `A`),
+                on(`reload`, `A`),
+                on(`reload`, `B`),
+                on(`report`, `B`),
+                on(`ready`, `A`),
+              ],
+            ],
+            false,
+            standaloneConstructions,
+          ],
+        },
+      ],
       states: [
         ...recoveryReachStates,
         ...Object.values(constructionReachStates),
@@ -4233,6 +4298,14 @@ describe(`source failure and health oracle`, () => {
                 `a stopped source's reload commit starts the query's reload of its failed first load`,
               ],
               prefix: recoversWithStoppedInput,
+              shape: `join`,
+            },
+            {
+              name: `a stopped source's new report lets the join recover while that source still reloads`,
+              enters: [
+                `a stopped source's new report starts the query's reload of its failed first load`,
+              ],
+              prefix: recoversWithReport,
               shape: `join`,
             },
           ] satisfies Array<{
@@ -6873,14 +6946,19 @@ describe(`source failure and health oracle: recovery with an on-demand source`, 
  * - Source cleanup after ready: the first sync run marks ready and serves
  *   every request, and the app cleans up the source once the queries are
  *   ready, which crashes them.
- * After either source cleanup, the source starts again, fails that first
- * load, and its reload makes it `ready`.
+ * After either source cleanup above, the source starts again, fails that
+ * first load, and its reload makes it `ready`.
+ * - Reload after cleanup and crash: each cleaned-up query's reload starts
+ *   it and waits for its initial request (R7, law 10). Once the queries
+ *   are ready, source cleanup crashes them. Restart the source with a failed
+ *   first load. A crashed query's reload must reject without retrying that
+ *   source (R7), so its failed run still shows `error` with no requests.
  *
  * The model: for an own request, every query shows `error` with no rows
  * before and after the health change, and the source saw one request per
  * query, all before the change. For a cleanup at the commit, every query is
  * `cleaned-up` with no rows once the reload has settled, and the source's
- * new run saw no request. After a source cleanup, the source is `ready`,
+ * new run saw no request. After a source cleanup and source reload, the source is `ready`,
  * every query has ended its run with no rows, and the source's last run saw
  * one request per query: the queries' demand, which the source's reload
  * re-issues (R7). A ready query over a source that the app cleans up is
@@ -6895,12 +6973,18 @@ type RecoveryBoundaryHistory = {
     | `cleanup at the commit`
     | `source cleanup`
     | `source cleanup after ready`
+    | `reload after cleanup and crash`
   queries: 1 | 2
 }
 type RecoveryBoundaryView = {
   source: string
   queries: Array<{ status: string; rows: Array<number> }>
   requests: number
+  reloads?: {
+    held: Array<string>
+    ready: Array<string>
+    crashed: Array<string>
+  }
 }
 const recoveryBoundaryHistories: ReadonlyArray<RecoveryBoundaryHistory> = (
   [
@@ -6908,6 +6992,7 @@ const recoveryBoundaryHistories: ReadonlyArray<RecoveryBoundaryHistory> = (
     `cleanup at the commit`,
     `source cleanup`,
     `source cleanup after ready`,
+    `reload after cleanup and crash`,
   ] as const
 ).flatMap((boundary) =>
   ([1, 2] as const).map((queries) => ({ boundary, queries })),
@@ -6917,6 +7002,7 @@ const recoveryBoundaryStates = {
   'cleanup at the commit': `a query cleaned up at its source's reload commit stays cleaned up`,
   'source cleanup': `a source's fresh start after its cleanup leaves the query's failed run`,
   'source cleanup after ready': `a source's fresh start after its cleanup leaves the query it crashed`,
+  'reload after cleanup and crash': `a reloaded query's next reload meets a crash and a failed source`,
 } as const
 
 function expectedRecoveryBoundary(
@@ -6927,15 +7013,28 @@ function expectedRecoveryBoundary(
     'cleanup at the commit': `cleaned-up`,
     'source cleanup': `ended`,
     'source cleanup after ready': `crashed`,
+    'reload after cleanup and crash': `crashed`,
   }[history.boundary]
+  const reloadAfterCrash = history.boundary === `reload after cleanup and crash`
+  const each = (outcome: string) =>
+    Array.from({ length: history.queries }, () => outcome)
   return {
-    source: `ready`,
+    source: reloadAfterCrash ? `error` : `ready`,
     queries: Array.from({ length: history.queries }, () => ({
       status,
       rows: [],
     })),
     requests:
-      history.boundary === `cleanup at the commit` ? 0 : history.queries,
+      reloadAfterCrash || history.boundary === `cleanup at the commit`
+        ? 0
+        : history.queries,
+    ...(reloadAfterCrash && {
+      reloads: {
+        held: each(`pending`),
+        ready: each(`fulfilled`),
+        crashed: each(`rejected`),
+      },
+    }),
   }
 }
 
@@ -6944,6 +7043,11 @@ async function runRecoveryBoundary(
   observe: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
   let lastRunRequests = 0
+  let reloads: RecoveryBoundaryView[`reloads`]
+  const held =
+    history.boundary === `reload after cleanup and crash`
+      ? createDeferred<void>()
+      : undefined
   let failNextRun =
     history.boundary === `cleanup at the commit` ||
     history.boundary === `source cleanup`
@@ -6955,6 +7059,7 @@ async function runRecoveryBoundary(
     failNextRun = false
     return () => {
       lastRunRequests++
+      if (held) return held.promise
       if (run === 1 && failFirstRunRequests)
         return Promise.reject(new Error(`request failed`))
       return Promise.resolve()
@@ -6976,6 +7081,7 @@ async function runRecoveryBoundary(
         rows,
       })),
       requests: lastRunRequests,
+      ...(reloads && { reloads }),
     }
   }
   // Each boundary's steps; each returns whether it entered its state.
@@ -7028,6 +7134,35 @@ async function runRecoveryBoundary(
       await settleWithin(source.cleanup())
       return (await startFailingThenReload()) && ready
     },
+    'reload after cleanup and crash': async () => {
+      const reload = () => {
+        const outcomes = queries.map(() => `pending`)
+        queries.forEach((query, index) => {
+          void query.reload().then(
+            () => (outcomes[index] = `fulfilled`),
+            () => (outcomes[index] = `rejected`),
+          )
+        })
+        return outcomes
+      }
+      const first = reload()
+      await flushPromises()
+      const waiting = queries.every(({ status }) => status === `loading`)
+      const before = [...first]
+      held!.resolve()
+      await flushPromises()
+      const started = queries.every(({ status }) => status === `ready`)
+      const ready = [...first]
+      await settleWithin(source.cleanup())
+      failNextRun = true
+      await settleWithin(source.preload())
+      const crashed =
+        queries.every(({ status }) => status === `crashed`) &&
+        source.status === `error`
+      reloads = { held: before, ready, crashed: reload() }
+      await flushPromises()
+      return waiting && started && crashed
+    },
   }
   // A fresh start of the cleaned-up source fails its first load, and the
   // source's reload then makes it ready.
@@ -7042,7 +7177,9 @@ async function runRecoveryBoundary(
   }
   await fixture.run(async () => {
     await settleWithin(
-      Promise.allSettled(queries.map((query) => query.preload())),
+      Promise.allSettled(
+        queries.map((query) => (held ? query.cleanup() : query.preload())),
+      ),
     )
     await flushPromises()
     if (await boundaries[history.boundary]())
@@ -7055,9 +7192,9 @@ describe(`source failure and health oracle: recovery boundaries`, () => {
   oracleProperty<RecoveryBoundaryHistory, RecoveryBoundaryView>({
     id: `source-health.recovery-boundaries`,
     law: {
-      statement: `A live query recovers with its sources only when its first load failed with a source's and only in that sync run: a query whose own request failed keeps its error through a change of its source's health, a query cleaned up at its source's reload commit stays cleaned up, and a source cleaned up under the query ends its recovery.`,
-      authority: `RULES R9 (its last sentences) and I5, the TLA+ model's NewQ for a cleaned-up source, and this file's opening prose; ARCHITECTURE law 16.`,
-      limits: `One on-demand source with one or two filtered queries; the health change is a failure reason that clears; the cleanups run from the source's health:change; the model does not decide between error and crashed for a failed query whose source was cleaned up.`,
+      statement: `A live query recovers with its sources only when its first load failed with a source's and only in that sync run: a query whose own request failed keeps its error through a change of its source's health, a query cleaned up at its source's reload commit stays cleaned up, and a source cleaned up under the query ends its recovery. An explicit reload starts a cleaned-up query and waits for its first load, but rejects on a crashed query without reloading its source.`,
+      authority: `RULES R7, R9 (its last sentences) and I5, the TLA+ model's NewQ for a cleaned-up source, and this file's opening prose; ARCHITECTURE laws 10 and 16.`,
+      limits: `One on-demand source with one or two filtered queries; the health change is a failure reason that clears; cleanup runs at the source's health:change, before query startup or after readiness; the model does not decide between error and crashed for a failed query whose source was cleaned up.`,
     },
     owns: [`src/query/live/collection-config-builder.ts`],
     histories: {
@@ -7090,44 +7227,53 @@ describe(`source failure and health oracle: recovery boundaries`, () => {
  * ready. A's reload marks ready, which starts each query's recovery; the
  * recovery's new run asks A for its data once (A serves every load at
  * once) and then waits for B. A may then stop (`fail()` after its ready,
- * a node `error`), so the call also reloads A, and that reload's new run
- * fails inside `sync()`. The app then calls the first query's `reload()`.
+ * a node `error`). The app calls the first query's `reload()`. If A stopped,
+ * the call also reloads A. That new run fails inside `sync()` or keeps
+ * retrying while B decides the recovery.
  *
  * The history grammar is a finite product, run whole: how many queries read
- * the sources (one or two), whether A stays ready or stops, whether B then
- * fails its first load or marks ready, and whether B does so in a microtask
- * queued just before the call, so the recovery settles before the call's
- * source reloads return, or just after the call.
+ * the sources (one or two), A's three schedules above, whether B then
+ * fails its first load or marks ready, and when B does so. Queue B just
+ * before or after the call, or hold B through a turn so even an immediate
+ * failure of A's reload has time to reach the caller.
  *
  * The model: B decides every recovery. A's stop does not: A's gate stays
  * `ready` (R4), and the TLA+ model's NewQ moves a recovering query by its
  * sources' gates. When B fails, every query shows `error` and the call
  * rejects with B's failure; when B marks ready, every query is `ready` and
- * the call fulfills. A's failed reload is not the call's outcome, but the
- * call still reloads A (R9), so A's node shows its reload's failure. While A
+ * the call fulfills. The call still reloads a stopped A (R9), so A's node
+ * shows the new failure or keeps its old error with `reloading` (R7). We
+ * observe the call before ending a held reload to expose a caller waiting
+ * on A even though B has already decided the recovery. While A
  * stays ready, A has seen one request per query, the recovery's own: no
  * second run of the first query asks again. The driver records how the
  * call settled after it settles B and flushes, so a call that never
- * settles shows as `pending` and the fixture still cleans up.
+ * settles shows as `pending` and the fixture still cleans up. The caller
+ * handles both outcomes of its reload. Any further rejection escaping to
+ * the host, even when A fails later, would escape that caller's handling.
  */
 type RecoveryJoinHistory = {
   queries: 1 | 2
-  a: `stays ready` | `stops`
+  a: `stays ready` | `stops` | `stops and retries`
   b: `fails` | `marks ready`
-  at: `before the call resumes` | `after the call`
+  at: `before the call resumes` | `after the call` | `after a turn`
 }
 type RecoveryJoinView = {
   queries: Array<string>
   reload: string
   requests?: number
   a?: string
+  reloadingA?: boolean
+  beforeB?: string
 }
 const recoveryJoinHistories: ReadonlyArray<RecoveryJoinHistory> = (
   [1, 2] as const
 ).flatMap((queries) =>
-  ([`stays ready`, `stops`] as const).flatMap((a) =>
+  ([`stays ready`, `stops`, `stops and retries`] as const).flatMap((a) =>
     ([`fails`, `marks ready`] as const).flatMap((b) =>
-      ([`before the call resumes`, `after the call`] as const).map((at) => ({
+      (
+        [`before the call resumes`, `after the call`, `after a turn`] as const
+      ).map((at) => ({
         queries,
         a,
         b,
@@ -7139,6 +7285,8 @@ const recoveryJoinHistories: ReadonlyArray<RecoveryJoinHistory> = (
 const recoveryJoinStates = [
   `a query's reload joins its recovery in flight`,
   `a query's reload joins its recovery past a stopped source`,
+  `the recovery settles while the stopped source's reload is pending`,
+  `the stopped source's reload fails while the recovery is pending`,
 ] as const
 
 function expectedRecoveryJoin(history: RecoveryJoinHistory): RecoveryJoinView {
@@ -7148,9 +7296,13 @@ function expectedRecoveryJoin(history: RecoveryJoinHistory): RecoveryJoinView {
     ),
     reload:
       history.b === `fails` ? `rejected: B failed its first load` : `fulfilled`,
+    ...(history.at === `after a turn` && { beforeB: `pending` }),
     ...(history.a === `stays ready`
       ? { requests: history.queries }
-      : { a: `A failed its reload` }),
+      : {
+          a: history.a === `stops` ? `A failed its reload` : `A stopped`,
+          reloadingA: history.a === `stops and retries`,
+        }),
   }
 }
 
@@ -7172,8 +7324,9 @@ async function runRecoveryJoin(
         paramsA = next
         const run = ++runsA
         if (run === 1) next.fail(new Error(`A failed its first load`))
-        else if (run === 3) next.fail(new Error(`A failed its reload`))
-        else next.markReady()
+        else if (run === 3) {
+          if (history.a === `stops`) next.fail(new Error(`A failed its reload`))
+        } else next.markReady()
         return {
           loadSubset: () => {
             requests++
@@ -7199,6 +7352,7 @@ async function runRecoveryJoin(
       paramsB.fail(new Error(`B failed its first load`))
     else paramsB.markReady()
   }
+  const unhandled = captureUnhandledRejections()
   const consoleError = console.error
   console.error = () => {}
   try {
@@ -7213,7 +7367,7 @@ async function runRecoveryJoin(
       )
     )
       observe(`reach`, `a query's reload joins its recovery in flight`)
-    if (history.a === `stops`) {
+    if (history.a !== `stays ready`) {
       paramsA.fail(new Error(`A stopped`))
       if (queries.every((query) => query._lifecycle.reloading))
         observe(
@@ -7229,15 +7383,51 @@ async function runRecoveryJoin(
         (reloaded = `rejected: ${error instanceof Error ? error.message : String(error)}`),
     )
     if (history.at === `after the call`) queueMicrotask(settleB)
+    let beforeB: string | undefined
+    if (history.at === `after a turn`) {
+      await flushPromises()
+      beforeB = reloaded
+      if (
+        a.health.error?.message === `A failed its reload` &&
+        queries.every((query) => query.health.reloading)
+      )
+        observe(
+          `reach`,
+          `the stopped source's reload fails while the recovery is pending`,
+        )
+      settleB()
+    }
     await flushPromises()
+    if (
+      runsA === 3 &&
+      a.health.reloading &&
+      queries.every((query) => !query.health.reloading)
+    )
+      observe(
+        `reach`,
+        `the recovery settles while the stopped source's reload is pending`,
+      )
     observe(`settled`, {
       queries: queries.map(({ status }) => status),
       reload: reloaded,
+      ...(history.at === `after a turn` && { beforeB }),
       ...(history.a === `stays ready`
         ? { requests }
-        : { a: String(a.health.error?.message) }),
+        : {
+            a: String(a.health.error?.message),
+            reloadingA: a.health.reloading,
+          }),
     })
+    if (history.a === `stops and retries`) {
+      paramsA.fail(new Error(`A failed its reload`))
+      await flushPromises()
+    }
+    observe(
+      `unhandled`,
+      unhandled.events.map(({ reason }) => String(reason)),
+    )
   } finally {
+    unhandled.restore()
     console.error = consoleError
     for (const query of queries) await query.cleanup()
     await a.cleanup()
@@ -7251,7 +7441,7 @@ describe(`source failure and health oracle: a reload joins the recovery`, () => 
     law: {
       statement: `A query's reload() called while its recovery is in flight returns that recovery, also when it settles before the call's source reloads return: the call starts no second run, and its caller gets the recovery's outcome.`,
       authority: `RULES R7 (a reload in flight returns its promise) and R9, stated in this file's opening prose and ARCHITECTURE law 16.`,
-      limits: `An on-demand source joined to an eager source that still loads its first ready; one or two queries; the on-demand source may stop, and its reload then fails inside sync(); the eager source settles its first load just before or just after the call; A serves every load at once; A's requests are compared only while A stays ready.`,
+      limits: `An on-demand source joined to an eager source that still loads its first ready; one or two queries; the on-demand source may stop, and its reload then fails inside sync() or remains pending through the observation; the eager source settles its first load in a microtask or after a turn; A serves every load at once; A's requests are compared only while A stays ready.`,
     },
     owns: [`src/query/live/collection-config-builder.ts`],
     histories: {
@@ -7269,7 +7459,38 @@ describe(`source failure and health oracle: a reload joins the recovery`, () => 
         `a reload in flight is the one the call returns`,
         observations.find(({ checkpoint }) => checkpoint === `settled`)?.value,
         expected,
-      ) ?? pass,
+      ) ??
+      differs(
+        `unhandled`,
+        `the call handles each source reload's rejection`,
+        observations.find(({ checkpoint }) => checkpoint === `unhandled`)
+          ?.value,
+        [],
+      ) ??
+      pass,
+    calibrations: [
+      {
+        name: `the caller still waits for A after B decides the recovery`,
+        history: {
+          enumerated: recoveryJoinHistories.findIndex(
+            ({ a }) => a === `stops and retries`,
+          ),
+        },
+        law: `a reload in flight is the one the call returns`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `settled`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as RecoveryJoinView),
+                    reload: `pending`,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 })
 

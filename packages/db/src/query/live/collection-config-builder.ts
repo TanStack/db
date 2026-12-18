@@ -193,15 +193,12 @@ export class CollectionConfigBuilder<
    * Reload each source with an error anywhere in its tree, then this query if
    * its own node shows an error. A nested live query passes the reload down the
    * same way. A source's reload keeps this query's status until it commits.
-   * A query that is not running starts once its sources reloaded, as any
-   * Collection's reload starts one; `query` is the live-query Collection,
-   * which a query that never started has not given this builder yet.
+   * The caller supplies its Collection even before its first sync run,
+   * when this builder has yet to receive it through the sync config.
    */
-  async reload(
-    query: Collection<any, any, any> | undefined = this.liveQueryCollection,
-  ): Promise<void> {
+  async reload(query: NonNullable<this[`liveQueryCollection`]>): Promise<void> {
     // A crashed query rejects without touching its sources.
-    if (query?.status === `crashed`) return query._sync.reload()
+    if (query.status === `crashed`) return query._sync.reload()
     const failed = this.collectionSources
       .map(({ collection }) => collection)
       .filter(
@@ -210,18 +207,17 @@ export class CollectionConfigBuilder<
       )
     // Only a query that was not running starts: a cleanup that ends it during
     // the reload cancels the reload, as the app ended it.
-    const ended = query?.status === `idle` || query?.status === `cleaned-up`
-    // A reload of the query in flight is the one this call returns (R7). The
-    // sources still reload first (R9), but their outcomes are not the call's.
-    const inFlight = query?._lifecycle.reloading
+    const ended = query.status === `idle` || query.status === `cleaned-up`
+    // Capture the query's reload before starting the source reloads (R9).
+    // A source can keep retrying after the joined query settles (R7).
+    const inFlight = query._lifecycle.reloading
       ? query._lifecycle.beginReload()
       : undefined
     const reloads = Promise.all(failed.map((collection) => collection.reload()))
-    if (inFlight)
-      return reloads.then(
-        () => inFlight,
-        () => inFlight,
-      )
+    if (inFlight) {
+      void reloads.catch(() => undefined)
+      return inFlight
+    }
     const recovery = this.recovery
     await reloads
     // Its preload is what lets a live query start its sources.
@@ -233,7 +229,7 @@ export class CollectionConfigBuilder<
     // The query reloads itself after its sources when its own node shows an
     // error (a failed first load or a request error); a reload of it already
     // in flight settles with that run.
-    if (query?._lifecycle.problems.error || query?._lifecycle.reloading)
+    if (query._lifecycle.problems.error || query._lifecycle.reloading)
       await query._sync.reload()
   }
 
@@ -1673,11 +1669,11 @@ export class CollectionConfigBuilder<
         syncState.unsubscribeCallbacks.add(
           collection.on(`health:change`, () => {
             this.liveQueryCollection?._emitHealthChange()
-            // R9: once no source shows an error, which only a source's
-            // reload commit causes, a query whose first load failed with a
-            // source's reloads itself. The microtask lets the source's reload
-            // return its new loader first, because that commit can happen
-            // inside sync(). The reload's own failure shows on the query.
+            // R9: the source whose first load failed must finish its reload.
+            // An already-ready source's new run can replace its stopped
+            // error with a failure reason earlier (law 16). Once no error
+            // remains, reload the query. A source may signal inside sync(),
+            // so let it return its new loader first.
             queueMicrotask(() => {
               if (
                 this.failedRun === `sources` &&

@@ -601,7 +601,6 @@ class PooledLiveQuery {
   readonly config = undefined
   readonly _subscribeLayoutChanges = undefined
   private collection: Collection<any, any, any> | undefined = undefined
-  private listenerCount = 0
   // This view's share of its partition ends once, at its first cleanup.
   private released = false
   private collectionHold: { unsubscribe: () => void } | undefined = undefined
@@ -619,9 +618,8 @@ class PooledLiveQuery {
   // Set while a reload reconciles: changes the group delivers meanwhile wait
   // behind the reconciliation, so each reaches a subscriber once.
   private waiting: Array<() => void> | undefined = undefined
-  // The changes and status listeners of this view's own subscribers, which a
-  // reload that ends the hold brings the view's rows and status to.
-  private readonly deliveries = new Set<Listener>()
+  // Each subscription owns one listener, even if callbacks are shared.
+  private readonly listeners = new Set<Listener>()
   private readonly statusListeners = new Set<StatusListener>()
 
   constructor(
@@ -751,20 +749,19 @@ class PooledLiveQuery {
     // A held view delivers none of its group's changes.
     const listener: Listener = (changes) => {
       if (this.hold) return
-      if (this.waiting) this.waiting.push(() => deliver(changes))
+      if (this.waiting)
+        this.waiting.push(() => {
+          if (this.listeners.has(listener)) deliver(changes)
+        })
       else deliver(changes)
     }
     const group = this.partition.group(this.groupKey)
     this.partition.addListener(group, listener)
-    this.deliveries.add(deliver)
-    this.listenerCount++
-    let subscribed = true
+    this.listeners.add(listener)
     const unsubscribe = () => {
-      if (!subscribed) return
-      subscribed = false
-      this.deliveries.delete(deliver)
+      this.listeners.delete(listener)
       this.partition.removeListener(group, listener)
-      if (--this.listenerCount === 0) {
+      if (this.listeners.size === 0) {
         this.collectionHold?.unsubscribe()
         this.collectionHold = undefined
       }
@@ -791,7 +788,7 @@ class PooledLiveQuery {
   // While the view is observed, its built Collection stays subscribed, as
   // the Collection would be if it served the observer itself.
   private holdCollection(): void {
-    if (this.collection && this.listenerCount > 0) {
+    if (this.collection && this.listeners.size > 0) {
       this.collectionHold ??= this.collection.subscribeChanges(() => {})
     }
   }
@@ -863,11 +860,11 @@ class PooledLiveQuery {
           : { type: `insert`, key, value },
       )
     }
-    // A listener joining during ready already gets the new rows in its
-    // initial state. Only existing subscribers need the reconciliation.
-    const deliveries = [...this.deliveries]
+    // Reserve the catch-up for existing subscriptions before announcing
+    // ready. A new subscriber already sees these rows in its initial read.
     const waiting: Array<() => void> = (this.waiting = [])
     this.endHold()
+    if (changes.length) for (const listener of this.listeners) listener(changes)
     // Publish the status first so the observer's health is current when
     // it receives the rows. A ready listener's writes wait behind them.
     dispatchStatus(
@@ -875,12 +872,17 @@ class PooledLiveQuery {
       { ...event, collection: this as unknown as Collection },
       false,
     )
-    try {
-      if (changes.length > 0) for (const deliver of deliveries) deliver(changes)
-    } finally {
-      this.waiting = undefined
-      for (const run of waiting) run()
+    // Keep the queue open during delivery. A callback can append another
+    // write, end the view or throw without overtaking another subscriber.
+    for (const run of waiting) {
+      if (this.released || this.partition.terminated) break
+      try {
+        run()
+      } catch (error) {
+        reportUncaught(error)
+      }
     }
+    this.waiting = undefined
   }
 
   preload(): Promise<void> {

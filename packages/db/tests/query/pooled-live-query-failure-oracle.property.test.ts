@@ -47,18 +47,27 @@
  * exception must be reported. The check compares both the pooled view and
  * the live-query Collection with the model and with each other.
  *
- * Limits: one eager source of up to four rows on two teams whose first run
- * fails or reaches ready as a control; up to three peers; no unmount or
- * residual conjunct; a successful reload through a peer's own Collection,
- * a crash only on a retry of the failed source. Health covers only the
- * presence of a root error before cleanup. Only status listeners throw.
+ * The peer comparison covers one eager source and two teams. Its first
+ * run fails or reaches ready as a control. Up to three peers stay mounted
+ * without a residual predicate. A successful reload goes through a peer's
+ * own Collection. Only a retry can crash the source. Health covers the
+ * presence of a root error before cleanup. Only status listeners throw in
+ * the peer comparison. The publication histories below also stop individual
+ * subscriptions and throw from row callbacks during a source reload, with
+ * an optional residual predicate that excludes one row.
  */
 import fc from 'fast-check'
+import { vi } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { createLiveQueryObserver } from '../../src/live-query-observer.js'
 import { getPublicCollection } from '../../src/live-query-primitives.js'
-import { Query } from '../../src/query/builder/index.js'
-import { createLiveQueryCollection, eq } from '../../src/query/index.js'
+import { BaseQueryBuilder, Query } from '../../src/query/builder/index.js'
+import {
+  and,
+  createLiveQueryCollection,
+  eq,
+  gt,
+} from '../../src/query/index.js'
 import { createPooledLiveQuery } from '../../src/query/pooled-live-query.js'
 import { makeControlledSource } from '../conformance/controlled-source'
 import { corruptAt } from '../conformance/trace-edits'
@@ -66,6 +75,7 @@ import { oracleRuns } from '../oracle-config'
 import { differs, oracleProperty, pass, violation } from '../oracle-property'
 import { rethrowOracleFailure } from '../oracle-assertion-adapter'
 import { withOracleCleanup } from '../utils.js'
+import type { Collection } from '../../src/collection/index.js'
 import type { Observation, Verdict } from '../oracle-property'
 
 // ---------------------------------------------------------------------------
@@ -403,14 +413,16 @@ function replay(history: FailureHistory): {
       if ([...held.values()].some((value) => value && value.length > 0))
         reached.add(`view at error keeps its rows through a write`)
     }
-    // The reloaded view is read as soon as its own reload settles, before the
-    // live-query Collection's reload could load the source for it.
+    // Read the caller immediately, then every peer and its reference after
+    // scheduled work settles. An explicit reference retry could hide a peer
+    // that did not recover automatically.
     if (pooledRead) {
       const index = (planned as { peer: number }).peer
       checkpoints.push({
         checkpoint: `step ${steps.length} pooled`,
         peers: owed(``).peers.filter((entry) => entry.peer === index),
       })
+      checkpoints.push(owed(`step ${steps.length} automatic`))
     }
     checkpoints.push(owed(`step ${steps.length}`))
     steps.push(planned)
@@ -433,8 +445,8 @@ function replay(history: FailureHistory): {
 // counts those reports. The view is observed in wholesale mode, as the
 // adapters observe it, and by a granular subscriber that folds its changes
 // and records each one that contradicts what it holds. A reload calls the
-// view's public Collection's `reload()`, reads the view, then reloads the
-// live-query Collection. Each checkpoint records,
+// view's public Collection's `reload()`, reads the view, waits for all peers
+// and references, then retries the live-query Collection. Each checkpoint records,
 // as sorted row values, the view's snapshot and folded rows, the live-query
 // Collection's rows and status, and whether each root shows an `error`.
 
@@ -457,6 +469,12 @@ const seenRows = (rows: Iterable<unknown>) =>
     })
     .sort()
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+// Controlled runs finish in microtasks. A pending receipt after that turn
+// fails the history while the driver can still release its listeners.
+async function settledReload(receipt: Promise<unknown>): Promise<void> {
+  const settled = await Promise.race([receipt.then(() => true), settle()])
+  if (!settled) throw new Error(`reload did not settle`)
+}
 let serial = 0
 
 function throwingStatusListener(pending: Set<unknown>) {
@@ -659,7 +677,7 @@ async function runFailure(
       if (step.kind === `fail`) source.fail(new Error(`first load failed`))
       else if (step.kind === `ready`) source.markReady()
       else if (step.kind === `crash`)
-        await source.crash(new Error(`reload crashed`))
+        await settledReload(source.crash(new Error(`reload crashed`)))
       else if (step.kind === `mount`) mount(step.peer)
       else if (step.kind === `cleanup`)
         await source.collection.cleanup({ dependents: true })
@@ -719,12 +737,20 @@ async function runFailure(
           if (step.kind === `reload-write`) source.insert(step.row)
           else source.remove(step.row)
         })
-        await getPublicCollection(entry.view).reload()
-        firstReady = undefined
-        reloading = false
-        off()
-        observe(`step ${index} pooled`, [seen(step.peer, entry)])
-        await entry.reference.reload()
+        // Take the caller's read in the receipt's first continuation,
+        // before waiting for any other scheduled recovery work.
+        await settledReload(
+          getPublicCollection(entry.view)
+            .reload()
+            .then(() => {
+              firstReady = undefined
+              reloading = false
+              off()
+              observe(`step ${index} pooled`, [seen(step.peer, entry)])
+            }),
+        )
+        await record(`step ${index} automatic`)
+        await settledReload(entry.reference.reload())
       } else if (step.kind === `insert`) source.insert(step.row)
       else if (step.kind === `update`) source.update(step.row)
       else source.remove(step.row)
@@ -1186,6 +1212,17 @@ oracleProperty({
       })),
     },
     {
+      name: `a reference recovers only after its explicit retry`,
+      law: `pooled view over a failed source`,
+      history: { constructed: RELOADED },
+      corrupt: corruptAt<Array<Seen>>(`step 1 automatic`, (entries) =>
+        entries.map((entry) => ({
+          ...entry,
+          unpooled: { ...entry.unpooled, status: `error` },
+        })),
+      ),
+    },
+    {
       name: `a peer stays failed after the source recovered`,
       law: `pooled view over a failed source`,
       history: { constructed: RELOADED },
@@ -1201,4 +1238,351 @@ oracleProperty({
     },
   ],
   timeout: oracleRuns(60_000),
+})
+
+// Recovery publication
+//
+// For each live registration the catch-up precedes the writes from ready
+// and from row callbacks. A callback can throw without interrupting any
+// other registration, even on the same view. Unsubscribe retires just that
+// registration. Ending the view retires every outstanding delivery.
+// Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-16 and 17,
+// https://github.com/TanStack/db/pull/2607 (change subscribers, rounds 5-7).
+//
+// Generate one missed insert, a write in ready and optionally a write from
+// its delivery. Retire a registration or the whole view on either side of
+// the ready write. Multiple registrations use the same function so removing
+// one and adding it back cannot be mistaken for continuous ownership.
+const stops = [`none`, `unsubscribe`, `replace`, `view`, `source`] as const
+const publication = fc.record({
+  stop: fc.constantFrom(...stops),
+  filtered: fc.boolean(),
+  beforeWrite: fc.boolean(),
+  copies: fc.integer({ min: 1, max: 3 }),
+  nested: fc.boolean(),
+  throws: fc.boolean(),
+  team,
+  snapshotOnReload: fc.boolean(),
+})
+type Publication = typeof publication extends fc.Arbitrary<infer T> ? T : never
+const publicationLaw = `recovery delivery`
+const once: Publication = {
+  stop: `none`,
+  filtered: false,
+  beforeWrite: false,
+  copies: 1,
+  nested: false,
+  throws: false,
+  team: `a`,
+  snapshotOnReload: false,
+}
+
+// Derive each stream from the insert order and the registrations alive at
+// both the write and delivery. A replacement has no initial read. It gets
+// only writes made after its start, including any nested write.
+function owedPublication(h: Publication) {
+  const ended = h.stop === `view` || h.stop === `source`
+  const writes = ended ? [] : [`held`, `ready`, ...(h.nested ? [`nested`] : [])]
+  const survivors =
+    h.copies - Number(h.stop === `unsubscribe` || h.stop === `replace`)
+  return {
+    status: ended ? `cleaned-up` : `ready`,
+    // The public Collection stays subscribed while any listener remains.
+    // Read it before subscribing, with one listener left, after the last
+    // one leaves, then on a fresh subscription (pooled GC contract).
+    observed: h.stop === `unsubscribe` ? [false, true, false, true] : [],
+    // A failed initial read leaves no subscription. Only the successful
+    // replacement sees the deletion, reinsertion and second deletion.
+    // Both the starting set and subsequent inserts seed a filtered reader.
+    restart:
+      h.stop === `unsubscribe`
+        ? [
+            `setup threw`,
+            `released`,
+            `delete held`,
+            `insert held`,
+            `delete held`,
+          ]
+        : [],
+    writes,
+    others: writes.flatMap((id) => {
+      const replacement =
+        h.stop === `replace` &&
+        (id === `nested` || (id === `ready` && h.beforeWrite))
+      return Array.from({ length: survivors + Number(replacement) }, () => id)
+    }),
+    missingReports: 0,
+  }
+}
+
+async function publishRecovery(
+  h: Publication,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const source = makeControlledSource<Row>(
+    createCollection,
+    `pooled-publication-${serial++}`,
+    {
+      rows: [],
+      start: `fails`,
+      syncMode: `eager`,
+      snapshotOnReload: h.snapshotOnReload,
+    },
+  )
+  const query = new Query()
+    .from({ r: source.collection as Collection<Row, string> })
+    .where(({ r }) => {
+      const selected = eq(r.team, h.team)
+      return h.filtered ? and(selected, gt(r.id, `a`)) : selected
+    })
+  if (!(query instanceof BaseQueryBuilder)) throw new Error(`not a builder`)
+  const view = createPooledLiveQuery(query, { gcTime: 1 })!
+  const writes: Array<string> = []
+  const others: Array<string> = []
+  const insert = (id: string) => source.insert({ id, team: h.team })
+  const pending = new Set<unknown>()
+  const restore = swallowAppListenerErrors(pending)
+  const subscriptions: Array<{ unsubscribe: () => void }> = []
+  await withOracleCleanup(async () => {
+    const observed: Array<boolean> = []
+    const restart: Array<string> = []
+    const readSubscription = () =>
+      observed.push(getPublicCollection(view).subscriberCount > 0)
+    if (h.stop === `unsubscribe`) readSubscription()
+    // The first listener exercises the drain. Its second write must not
+    // overtake the first for a listener still waiting for that change.
+    const first = view.subscribeChanges((changes) => {
+      for (const { key } of changes) {
+        writes.push(String(key))
+        if (key === `ready` && h.nested) insert(`nested`)
+      }
+      if (h.throws) {
+        const error = new Error(`row listener threw`)
+        pending.add(error)
+        throw error
+      }
+    })
+    subscriptions.push(first)
+    const receive = (changes: ReadonlyArray<{ key: string | number }>) => {
+      for (const { key } of changes) others.push(String(key))
+    }
+    const original = view.subscribeChanges(receive)
+    subscriptions.push(original)
+    for (let i = 1; i < h.copies; i++)
+      subscriptions.push(view.subscribeChanges(receive))
+    let cleanup: Promise<void> | undefined
+    const off = view.on(`status:change`, ({ status }) => {
+      if (status !== `ready`) return
+      if (!h.beforeWrite) insert(`ready`)
+      if (h.stop === `source`)
+        cleanup = source.collection.cleanup({ dependents: true })
+      if (h.stop === `view`) cleanup = view.cleanup()
+      if (h.stop === `unsubscribe` || h.stop === `replace`)
+        original.unsubscribe()
+      if (h.stop === `replace`)
+        subscriptions.push(view.subscribeChanges(receive))
+      if (h.beforeWrite && !cleanup) insert(`ready`)
+    })
+    subscriptions.push({ unsubscribe: off })
+    if (h.filtered) insert(`0`)
+    insert(`held`)
+    await settledReload(source.collection.reload())
+    await cleanup
+    await settle()
+    if (h.stop === `unsubscribe`) {
+      for (const other of subscriptions.slice(1)) other.unsubscribe()
+      readSubscription()
+      // Initial delivery throws to the subscriber. Release the partition
+      // before reattaching so a filtered subscriber must seed its rows
+      // from the refilled group, even after a failed subscription.
+      vi.useFakeTimers()
+      try {
+        first.unsubscribe()
+        const failure = new Error(`setup`)
+        try {
+          subscriptions.push(
+            view.subscribeChanges(
+              () => {
+                throw failure
+              },
+              { includeInitialState: true },
+            ),
+          )
+        } catch (error) {
+          rethrowOracleFailure(error)
+          restart.push(error === failure ? `setup threw` : String(error))
+        }
+        readSubscription()
+        await vi.advanceTimersByTimeAsync(100)
+        if (!source.collection.subscriberCount) restart.push(`released`)
+      } finally {
+        vi.useRealTimers()
+      }
+      subscriptions.push(
+        view.subscribeChanges((changes) => {
+          for (const { type, key } of changes)
+            restart.push(`${type} ${String(key)}`)
+        }),
+      )
+      readSubscription()
+      try {
+        source.remove({ id: `held`, team: h.team })
+        insert(`held`)
+        source.remove({ id: `held`, team: h.team })
+      } catch (error) {
+        rethrowOracleFailure(error)
+        restart.push(`write threw: ${String(error)}`)
+      }
+    }
+    observe(`after reload`, {
+      status: view.status,
+      observed,
+      restart,
+      writes,
+      others,
+      missingReports: pending.size,
+    })
+  }, [
+    () => subscriptions.forEach((s) => s.unsubscribe()),
+    () => view.cleanup(),
+    () => source.collection.cleanup({ dependents: true }),
+    restore,
+  ])
+}
+
+const publicationStates = [
+  `registration retired`,
+  `registration replaced`,
+  `view ended`,
+  `partition ended`,
+  `write during delivery`,
+  `row listener throws`,
+  `registrations share a callback`,
+] as const
+oracleProperty({
+  id: `pooled-live-query.recovery-delivery`,
+  owns: [
+    `src/query/pooled-live-query.ts#PooledLiveQuery.recover`,
+    `src/query/pooled-live-query.ts#PooledLiveQuery.subscribeChanges`,
+  ],
+  law: {
+    statement: `For every recovery each live subscription receives the missed rows and later changes once in order until it or its view ends, and each listener throw is reported once without stopping delivery.`,
+    authority: `docs/guides/live-queries.md (pooling), decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-16 and 17, https://github.com/TanStack/db/pull/2607 (subscriber failures, registration lifetime and delivery order).`,
+    limits: `One eager source, one view, direct subscriptions and inserts during recovery. One failed initial delivery and deletion after recovery. No framework scheduling.`,
+  },
+  histories: {
+    arbitrary: publication,
+    states: publicationStates,
+    runs: 40,
+    fixedSeeds: [2499],
+    fixed: [
+      {
+        name: `unsubscribe in ready`,
+        history: { ...once, stop: `unsubscribe`, beforeWrite: true },
+      },
+      {
+        name: `cascade in ready`,
+        history: { ...once, stop: `source`, beforeWrite: true },
+      },
+      { name: `a write during delivery`, history: { ...once, nested: true } },
+      {
+        name: `a throw during reconciliation`,
+        history: { ...once, throws: true },
+      },
+      {
+        name: `same callback registered twice`,
+        history: { ...once, copies: 2 },
+      },
+    ],
+    constructed: [
+      {
+        name: `retire`,
+        enters: [`registration retired`],
+        build: (h): Publication => ({
+          ...h,
+          stop: `unsubscribe`,
+          filtered: true,
+          beforeWrite: false,
+        }),
+      },
+      {
+        name: `replace`,
+        enters: [`registration replaced`],
+        build: (h): Publication => ({
+          ...h,
+          stop: `replace`,
+          beforeWrite: false,
+        }),
+      },
+      {
+        name: `release`,
+        enters: [`view ended`],
+        build: (h): Publication => ({ ...h, stop: `view`, beforeWrite: false }),
+      },
+      {
+        name: `cascade`,
+        enters: [`partition ended`],
+        build: (h): Publication => ({
+          ...h,
+          stop: `source`,
+          beforeWrite: false,
+        }),
+      },
+      {
+        name: `drain`,
+        enters: [
+          `write during delivery`,
+          `row listener throws`,
+          `registrations share a callback`,
+        ],
+        build: (h): Publication => ({
+          ...h,
+          stop: `none`,
+          filtered: false,
+          nested: true,
+          throws: true,
+          copies: 2,
+        }),
+      },
+    ],
+  },
+  model: owedPublication,
+  driver: publishRecovery,
+  reached: (h, trace) => {
+    const seen = trace[0]?.value as ReturnType<typeof owedPublication>
+    const found = new Set<(typeof publicationStates)[number]>()
+    if (h.stop === `unsubscribe`) found.add(`registration retired`)
+    if (h.stop === `replace`) found.add(`registration replaced`)
+    if (h.stop === `view` && seen.status === `cleaned-up`)
+      found.add(`view ended`)
+    if (h.stop === `source` && seen.status === `cleaned-up`)
+      found.add(`partition ended`)
+    if (seen.writes.includes(`nested`)) found.add(`write during delivery`)
+    if (h.throws && seen.writes.length) found.add(`row listener throws`)
+    if (h.copies > 1 && seen.others.length)
+      found.add(`registrations share a callback`)
+    return found
+  },
+  check: (_h, trace, expected) =>
+    differs(
+      `after reload`,
+      publicationLaw,
+      trace[0]?.value,
+      expected,
+      `each subscription receives exactly its ordered changes through recovery`,
+    ) ?? pass,
+  calibrations: [
+    {
+      name: `a row arrives after cleanup`,
+      law: publicationLaw,
+      history: { constructed: `cascade` },
+      corrupt: corruptAt<ReturnType<typeof owedPublication>>(
+        `after reload`,
+        (value) => ({
+          ...value,
+          others: [`held`],
+        }),
+      ),
+    },
+  ],
 })
