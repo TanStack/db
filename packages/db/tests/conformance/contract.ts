@@ -84,9 +84,10 @@
  * native scope that a rejected mount acquired. A reactive driver rejects
  * after mount when its new input fails to compile, as when a re-render drops
  * `groupKeys()`. Vue's computed serves its previous value after it throws
- * once, so vue-db catches the error in a computed that does not throw and
- * clears its rows before it rethrows; before that repair this check failed
- * there. React unmounts a tree whose render throws, so its driver rethrows
+ * once, so vue-db catches the error in a computed that does not throw, and
+ * its readers show no rows for a rejected input; before that repair this
+ * check failed there. A value a caller kept from an earlier read is not part
+ * of this law (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-17). React unmounts a tree whose render throws, so its driver rethrows
  * on later reads. Preact keeps a component whose render throws mounted, so
  * its driver mounts the hook under an error boundary, as an application must
  * to recover, and rethrows on later reads. A Preact component without a

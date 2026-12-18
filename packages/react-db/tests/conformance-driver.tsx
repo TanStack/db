@@ -104,9 +104,13 @@ export const mountControllableWith = (
             ? usePage({ ...opts, query, client })
             : client
               ? usePage(
-                  input instanceof Query
-                    ? { query: input, client }
-                    : { ...input, client },
+                  // A disabled input takes the conditional config form, whose
+                  // query callback returns nothing.
+                  input === null || input === undefined
+                    ? { query, client }
+                    : input instanceof Query
+                      ? { query: input, client }
+                      : { ...input, client },
                 )
               : // The callback captures param, so its IR identity changes with it.
                 usePage(query)

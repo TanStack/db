@@ -24,7 +24,7 @@ import {
   gt,
   sum,
 } from '@tanstack/db'
-import { flushSync } from 'svelte'
+import { flushSync, untrack } from 'svelte'
 import { useLiveQuery } from '../src/useLiveQuery.svelte.js'
 import { createPublicationLog } from '../../db/tests/conformance/publication-log'
 import { conformanceSources } from '../../db/tests/conformance/source-handles'
@@ -139,7 +139,14 @@ function mountDisabled() {
   return makeHandle(() => query, dispose)
 }
 
-export const mountControllableWith = (withClient: boolean | DbClient = false) =>
+// How a parameter change reaches a hook without a client. `tracked`: the
+// query callback reads the parameter's state, so Svelte's own tracking sees
+// the change. `dependency list`: the callback reads it untracked, so only the
+// dependency list tells the hook that the parameter changed.
+export const mountControllableWith = (
+  withClient: boolean | DbClient = false,
+  path: `tracked` | `dependency list` = `tracked`,
+) =>
   function mountControllable<P>(
     build: (q: any, param: P) => any,
     initial: P,
@@ -155,22 +162,25 @@ export const mountControllableWith = (withClient: boolean | DbClient = false) =>
     if (client && opts)
       throw new Error(`the DbClient controllable driver takes no options`)
     let param = $state(initial)
+    const current = () => (path === `tracked` ? param : untrack(() => param))
     let query: any
     const published = createPublicationLog()
     const dispose = $effect.root(() => {
       query = client
         ? useLiveQuery(() => {
             const input = build(new Query(), param)
+            // A disabled input returns nothing; the hook keeps its claims.
+            if (input === null || input === undefined) return input
             return input instanceof Query
               ? { query: input, client }
               : { ...input, client }
           })
         : opts !== undefined && Object.keys(opts).length > 0
           ? useLiveQuery(
-              { ...opts, query: (q: any) => build(q, param) } as any,
+              { ...opts, query: (q: any) => build(q, current()) } as any,
               [() => param],
             )
-          : useLiveQuery((q: any) => build(q, param), [() => param])
+          : useLiveQuery((q: any) => build(q, current()), [() => param])
       // Svelte renders the value each pre-effect run reads.
       $effect.pre(() => {
         published.record(query.data, query.state, query.status)
