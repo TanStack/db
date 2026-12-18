@@ -235,3 +235,34 @@ killed stays killed.
   belongs to the status oracle.
 - Window moves, retention of an unchanged explicit key, Suspense and
   `DbClient` preloads stay with their owners.
+
+## Addendum, 2026-12-18: gap results
+
+The gap reports finished after #2611 merged. Seed 2541, `--contexts 2`,
+`@tanstack/oracles` 0.0.7. "Before" is `main` at `3d1dc8f19`. "After" is
+`a904536bc` for every package. Round 3 (`31455fae7`) only added checks and
+histories, so every kill on `a904536bc` stays a kill on the merged head.
+Each row compares stable mutant keys.
+
+| Package | Mutants | Killed before | Killed after | Lost | Gained |
+| --- | --- | --- | --- | --- | --- |
+| React | 253 | 107 | 107 | 0 | 0 |
+| Preact | 52 | 41 | 41 | 0 | 0 |
+| Vue | 137 | 113 | 115 | 0 | 2 |
+| Solid | 208 | 135 | 135 | 0 | 0 |
+| Svelte | 169 | 113 | 121 | 0 | 8 |
+| Angular | 118 | 27 | 27 | 0 | 0 |
+
+No package lost a kill, and no mutant key is new or gone. Three reports are
+provisional for causes outside this branch, and each cause is the same on
+both sides:
+
+- React: 35 mutants are blocked on both sides, because
+  `bound-schema-options-oracle.test.tsx` fails all 158 of its tests under the
+  gap runner. Preact's `bound-schema-options-oracle.test.ts` fails all 79 of
+  its tests the same way, but blocks no mutant. Both fail the same way on
+  `main`.
+- Angular: 91 mutants are setup errors on both sides (TanStack/oracles#430).
+
+React's run outlived the job script's six-hour limit and resumed from the
+gap runner's store with a twelve-hour limit.
