@@ -10,7 +10,11 @@ import { createLiveQueryCollection } from '../index.js'
 import type { Collection } from '../collection/index.js'
 import type { CollectionOracleConfig, OracleUser as User } from './types.js'
 
-/** Wait until `condition` holds, polling every `interval` milliseconds. */
+/**
+ * Wait until `condition` holds, polling every `interval` milliseconds. One
+ * deadline bounds the whole wait, including a condition that never settles,
+ * and a condition that holds only after the deadline does not count.
+ */
 export async function waitFor(
   condition: () => boolean | Promise<boolean>,
   options: {
@@ -25,15 +29,27 @@ export async function waitFor(
     message = `Condition not met`,
   } = options
 
+  const timedOut = () => new Error(`${message} (timeout after ${timeout}ms)`)
   const start = Date.now()
-  while (Date.now() - start < timeout) {
-    if (await condition()) {
-      return
+  const expired = () => Date.now() - start >= timeout
+  const polling = (async () => {
+    while (!expired()) {
+      if ((await condition()) && !expired()) return
+      await new Promise((resolve) => setTimeout(resolve, interval))
     }
-    await new Promise((resolve) => setTimeout(resolve, interval))
+    throw timedOut()
+  })()
+  // The deadline can settle the wait first; the poll then ends unobserved.
+  polling.catch(() => {})
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(timedOut()), timeout)
+  })
+  try {
+    await Promise.race([polling, deadline])
+  } finally {
+    clearTimeout(timer)
   }
-
-  throw new Error(`${message} (timeout after ${timeout}ms)`)
 }
 
 /**
@@ -182,9 +198,11 @@ export async function withOwnedUsers(
   try {
     // Eager mode can pause at zero subscribers. Own this observation before
     // any writes, and release it last so backing-row cleanup stays observed.
-    const backing = createLiveQueryCollection((q) =>
-      q.from({ user: config.collections.eager.users }),
-    )
+    // It has no subscriber, so only that release, not GC, may end it.
+    const backing = createLiveQueryCollection({
+      query: (q) => q.from({ user: config.collections.eager.users }),
+      gcTime: Infinity,
+    })
     cleanups.push(() => backing.cleanup())
     await backing.preload()
     expect(backing.status).toBe(`ready`)
@@ -196,8 +214,14 @@ export async function withOwnedUsers(
       async insert(row) {
         const id = row.id
         let needsDeletion = true
+        // The provider call, which a concurrent insert's failure can leave
+        // in flight when cleanup starts.
+        let written: Promise<void> = Promise.resolve()
         const remove = async () => {
           if (!needsDeletion) return
+          // Delete only after the insert settles, so it cannot commit after
+          // the delete. A rejected insert may still have been accepted.
+          await written.catch(() => {})
           await mutations.deleteUser(id)
           needsDeletion = false
           await vi.waitFor(
@@ -209,7 +233,8 @@ export async function withOwnedUsers(
         }
         // Register before the provider call, including ambiguous failed inserts.
         cleanups.push(remove)
-        await mutations.insertUser(structuredClone(row))
+        written = mutations.insertUser(structuredClone(row))
+        await written
         await waitForOwnedUser(config, row)
         return remove
       },

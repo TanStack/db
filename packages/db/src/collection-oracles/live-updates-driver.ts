@@ -13,10 +13,14 @@
  * waits until the query holds it, deletes it, and records how many callbacks
  * ran after `unsubscribe()`, so law (c) always meets a write it could report.
  * Every owned row is deleted before the driver returns, and a removal that
- * the eager collection never shows is recorded as `cleanup error`, so no
- * later history inherits it. A production error is recorded as `error`. The
- * driver imports nothing from the oracle framework, so the WebView witness
- * runs it too.
+ * the eager collection never shows is recorded as `cleanup error`. Such a
+ * row stays in the consumer's backend, so every later history of that
+ * consumer records an `error` that names it and writes nothing, instead of
+ * running on a fixture that is no longer the captured one. A production
+ * error is recorded as `error`. Both live queries that the driver owns are
+ * kept from garbage collection until it cleans them up, since a history's
+ * waits can outlast the default `gcTime`. The driver imports nothing from
+ * the oracle framework, so the WebView witness runs it too.
  */
 import { createLiveQueryCollection } from '../index.js'
 import { encodeRow, expressionOf } from './predicates-driver.js'
@@ -90,12 +94,23 @@ export const liveOwnedIds = (history: LiveUpdatesHistory) =>
     write.kind === `insert` ? [ownedId(history, `user ${write.owned}`)] : [],
   )
 
+/** The owned User ids that a failed cleanup left in each consumer's backend. */
+const residualUsers = new WeakMap<GetCollectionOracleConfig, Set<string>>()
+
 export async function observeLiveUpdates(
   getConfig: GetCollectionOracleConfig,
   history: LiveUpdatesHistory,
   observe: (checkpoint: string, value: unknown) => void,
   { keepSubscription = false }: LiveUpdatesDriverOptions = {},
 ): Promise<void> {
+  const residual = residualUsers.get(getConfig)
+  if (residual !== undefined) {
+    observe(
+      `error`,
+      `an earlier history could not delete the owned Users ${[...residual].join(`, `)}, so the backend no longer holds the captured fixture`,
+    )
+    return
+  }
   const config = await getConfig()
   const fixtureUsers = config.fixture().users.map(encodeUser)
   observe(`fixture`, fixtureUsers)
@@ -110,19 +125,25 @@ export async function observeLiveUpdates(
   const releases: Array<() => Promise<void> | void> = []
   try {
     // Eager mode can pause at zero subscribers: keep it observed while the
-    // owned rows arrive and leave.
-    const backing = createLiveQueryCollection((q) =>
-      q.from({ user: eager.users }),
-    )
+    // owned rows arrive and leave. `backing` never has a subscriber, and the
+    // filtered query has none after unsubscribe(), so GC must not end
+    // either one: only its release below does.
+    const backing = createLiveQueryCollection({
+      query: (q) => q.from({ user: eager.users }),
+      gcTime: Infinity,
+    })
     releases.push(() => backing.cleanup())
     await backing.preload()
-    const query = createLiveQueryCollection((q) => {
-      let builder = q.from({ user: source })
-      for (const predicate of history.wheres)
-        builder = builder.where(({ user }) =>
-          expressionOf(predicate, user as unknown as Row, fixtureUsers),
-        )
-      return builder
+    const query = createLiveQueryCollection({
+      query: (q) => {
+        let builder = q.from({ user: source })
+        for (const predicate of history.wheres)
+          builder = builder.where(({ user }) =>
+            expressionOf(predicate, user as unknown as Row, fixtureUsers),
+          )
+        return builder
+      },
+      gcTime: Infinity,
     })
     releases.push(() => query.cleanup())
     await query.preload()
@@ -224,6 +245,10 @@ export async function observeLiveUpdates(
       try {
         await removeOwned(config, row.id)
       } catch (error) {
+        residualUsers.set(
+          getConfig,
+          (residualUsers.get(getConfig) ?? new Set()).add(row.id),
+        )
         observe(
           `cleanup error`,
           error instanceof Error ? error.message : String(error),

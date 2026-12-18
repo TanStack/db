@@ -22,8 +22,19 @@ import { createSupabaseE2E } from './supabase-e2e-config'
 
 let e2e: Awaited<ReturnType<typeof createSupabaseE2E>>
 const owned: Array<() => Promise<void>> = []
+// Attempt every release, in reverse order, before reporting any failure.
 const releaseOwned = async () => {
-  for (const cleanup of owned.splice(0).reverse()) await cleanup()
+  const errors: Array<unknown> = []
+  for (const cleanup of owned.splice(0).reverse()) {
+    try {
+      await cleanup()
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  if (errors.length === 1) throw errors[0]
+  if (errors.length > 1)
+    throw new AggregateError(errors, `Supabase collection cleanup failed`)
 }
 
 beforeAll(async () => {

@@ -137,14 +137,24 @@ const storedEmail = (email: string | null) =>
 const parseEmail = (email: string | null) =>
   email === null ? null : email.slice(email.indexOf(`:`) + 1)
 
-const serializeUser = (user: User): UserRecord => ({
-  ...user,
-  email: storedEmail(user.email),
-  isActive: user.isActive ? 1 : 0,
-  createdAt: user.createdAt.toISOString(),
-  metadata: user.metadata ? JSON.stringify(user.metadata) : null,
-  deletedAt: user.deletedAt ? user.deletedAt.toISOString() : null,
-})
+/** The stored form of each User field present in `user`; others stay out. */
+function serializeUserFields(user: Partial<User>): Partial<UserRecord> {
+  const record: Partial<UserRecord> = {}
+  if (user.id !== undefined) record.id = user.id
+  if (user.name !== undefined) record.name = user.name
+  if (user.email !== undefined) record.email = storedEmail(user.email)
+  if (user.age !== undefined) record.age = user.age
+  if (user.isActive !== undefined) record.isActive = user.isActive ? 1 : 0
+  if (user.createdAt !== undefined)
+    record.createdAt = user.createdAt.toISOString()
+  if (user.metadata !== undefined)
+    record.metadata = user.metadata ? JSON.stringify(user.metadata) : null
+  if (user.deletedAt !== undefined)
+    record.deletedAt = user.deletedAt ? user.deletedAt.toISOString() : null
+  return record
+}
+
+const serializeUser = (user: User) => serializeUserFields(user) as UserRecord
 
 const serializePost = (post: Post): PostRecord => ({
   ...post,
@@ -450,14 +460,7 @@ export async function createTrailBaseE2E(registration: string) {
           // ID is preserved from the user object
         },
         updateUser: async (id, updates) => {
-          const partialRecord: Partial<UserRecord> = {}
-          if (updates.age !== undefined) partialRecord.age = updates.age
-          if (updates.name !== undefined) partialRecord.name = updates.name
-          if (updates.email !== undefined)
-            partialRecord.email = storedEmail(updates.email)
-          if (updates.isActive !== undefined)
-            partialRecord.isActive = updates.isActive ? 1 : 0
-          await usersRecordApi.update(id, partialRecord)
+          await usersRecordApi.update(id, serializeUserFields(updates))
         },
         deleteUser: async (id) => {
           await usersRecordApi.delete(id)
