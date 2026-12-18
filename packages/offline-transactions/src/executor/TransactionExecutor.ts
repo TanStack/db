@@ -29,6 +29,10 @@ export class TransactionExecutor {
   private offlineExecutor: TransactionSignaler
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private fatalError: Error | null = null
+  // The settled transaction whose outbox removal failed, with its settled
+  // phase, so that recovery retries only the removal and never re-sends it.
+  private stuckRemoval: OfflineTransaction | null = null
+  private recovery: Promise<void> | null = null
 
   constructor(
     scheduler: KeyScheduler,
@@ -47,8 +51,11 @@ export class TransactionExecutor {
   }
 
   async execute(transaction: OfflineTransaction): Promise<void> {
-    this.assertHealthy()
+    // Queue the row before the health check. A stopped executor refuses to
+    // run it, but a row that is already in the outbox must still be waiting
+    // when a later recovery resumes the queue.
     this.scheduler.schedule(transaction)
+    this.assertHealthy()
     await this.executeAll()
   }
 
@@ -301,6 +308,7 @@ export class TransactionExecutor {
   private async removeSettledTransaction(
     transaction: OfflineTransaction,
     persistMarker: boolean,
+    fenced = false,
   ): Promise<void> {
     // Read by this function's development-only oracle probes, as above.
     const probing =
@@ -325,8 +333,14 @@ export class TransactionExecutor {
           }
         }
       }
+      // A recovery is new work, not issued work finishing. If this tab lost
+      // leadership meanwhile, the new leader owns the row.
+      if (fenced && !this.offlineExecutor.isOfflineEnabled)
+        throw new Error(`Leadership was lost during recovery`)
       await this.outbox.remove(transaction.id)
       this.scheduler.markCompleted(transaction)
+      this.fatalError = null
+      this.stuckRemoval = null
     } catch (error) {
       const storageError = toError(error)
       // Development-only oracle probe; a production build removes it. The
@@ -341,6 +355,10 @@ export class TransactionExecutor {
           this.scheduler.getPendingCount() > 1,
         )
       this.fatalError = storageError
+      this.stuckRemoval = transaction
+      // The provider call already settled. Keep the settled phase in memory so
+      // a retry only removes the row, as a restarted executor would.
+      this.scheduler.updateTransaction(transaction)
       this.scheduler.markFailed(transaction)
       this.clearRetryTimer()
       throw storageError
@@ -349,6 +367,36 @@ export class TransactionExecutor {
 
   assertHealthy(): void {
     if (this.fatalError) throw this.fatalError
+  }
+
+  get isStopped(): boolean {
+    return this.fatalError !== null
+  }
+
+  /**
+   * Throws the storage error that stopped the executor, after retrying the
+   * removal that caused it. Once storage works again the retry succeeds,
+   * clears the error and resumes the queued work, then new transactions run.
+   * Concurrent callers share one retry. Only a new commit triggers this;
+   * online notifications and timers do not retry it.
+   */
+  recover(): Promise<void> {
+    if (!this.fatalError) return Promise.resolve()
+    const stuck = this.stuckRemoval
+    if (!stuck || this.isExecuting || !this.offlineExecutor.isOfflineEnabled)
+      return Promise.reject(this.fatalError)
+    this.recovery ??= this.removeSettledTransaction(stuck, true, true)
+      .then(() => {
+        // The commit that triggered this may still fail to admit its own
+        // transaction, so the queue it held must not wait for that.
+        this.executeAll().catch((error) => {
+          console.warn(`Failed to resume queued transactions:`, error)
+        })
+      })
+      .finally(() => {
+        this.recovery = null
+      })
+    return this.recovery
   }
 
   private getTerminalError(transaction: OfflineTransaction): Error {
