@@ -77,8 +77,11 @@ function isPlainPrototype(prototype: object | null): boolean {
 
 function enumerableOwnKeys(value: object): Array<string | symbol> {
   const keys: Array<string | symbol> = Object.keys(value)
-  for (const key of Object.getOwnPropertySymbols(value)) {
-    if (Object.prototype.propertyIsEnumerable.call(value, key)) keys.push(key)
+  const symbols = Object.getOwnPropertySymbols(value)
+  if (symbols.length > 0) {
+    for (const key of symbols) {
+      if (Object.prototype.propertyIsEnumerable.call(value, key)) keys.push(key)
+    }
   }
   return keys
 }
@@ -338,16 +341,30 @@ export function deepEqualsInternal(
   // allocates no cycle map.
   let registered = false
   let result = true
-  for (const key of keysA) {
-    const value = a[key]
-    if (!registered && value !== null && typeof value === `object`) {
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i]!
+    if (!Object.prototype.propertyIsEnumerable.call(b, key)) {
+      result = false
+      break
+    }
+    const valueA = a[key]
+    const valueB = b[key]
+    if ((!(mode & ROW) && valueA === valueB) || Object.is(valueA, valueB))
+      continue
+    if (
+      valueA == null ||
+      valueB == null ||
+      typeof valueA !== `object` ||
+      typeof valueB !== `object`
+    ) {
+      result = false
+      break
+    }
+    if (!registered) {
       ;(visited ??= new Map()).set(a, b)
       registered = true
     }
-    if (
-      !Object.prototype.propertyIsEnumerable.call(b, key) ||
-      !deepEqualsInternal(value, b[key], mode, visited)
-    ) {
+    if (!deepEqualsInternal(valueA, valueB, mode, visited)) {
       result = false
       break
     }
