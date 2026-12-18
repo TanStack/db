@@ -56,11 +56,14 @@ import { afterAll, beforeAll, describe, expect, vi } from 'vitest'
 import {
   Query,
   add,
+  coalesce,
   compileQuery,
+  count,
   createLiveQueryCollection,
   eq,
   include,
   materialize,
+  sum,
   toArray,
 } from '../../src/query/index.js'
 import { getQueryIR } from '../../src/query/builder/query-ir.js'
@@ -1765,4 +1768,439 @@ oracleProperty({
         ),
     },
   ],
+})
+
+// ---------------------------------------------------------------------------
+// A grouped subquery as the joined side
+// ---------------------------------------------------------------------------
+//
+// The same law with a grouped subquery on the right. The subquery publishes
+// one row per right group, with its aggregate over that group's rows, and the
+// outer join pairs each left row with the group it matches. A left or full
+// join keeps an unmatched left row, and that row's group fields are own
+// undefined fields. The aggregate, and a `coalesce` around it, run inside the
+// subquery's groups, so a missing group has no value to invent, not even
+// `coalesce`'s default (docs/guides/live-queries.md, Left Join: the joined
+// side is optional). A full join also keeps each group no left row matches.
+//
+// Model: group the current right rows by `g`, aggregate each group, then join
+// with nested loops. Driver: two mock sync Collections, the public query, and
+// synced group changes to either side. Check: after preload and after each
+// change, the published rows, each with its own keys, equal the model's rows
+// as a bag. Keys and change messages stay with the pair campaign above.
+
+const groupedProperty = `join-result-key.grouped-subquery`
+type GroupedAggregate = `count` | `sum` | `coalesce count` | `coalesce sum`
+type GroupedLeft = { id: string; g: number }
+type GroupedRight = { id: string; g: number; v: number }
+type GroupedHistory = {
+  join: JoinType
+  aggregate: GroupedAggregate
+  left: Array<GroupedLeft>
+  right: Array<GroupedRight>
+  changes: Array<Change>
+}
+
+const groupedHistoryArbitrary: fc.Arbitrary<GroupedHistory> = fc.record({
+  join: fc.constantFrom<JoinType>(`inner`, `left`, `full`),
+  aggregate: fc.constantFrom<GroupedAggregate>(
+    `count`,
+    `sum`,
+    `coalesce count`,
+    `coalesce sum`,
+  ),
+  left: fc.uniqueArray(
+    fc.record({
+      id: fc.constantFrom(`a`, `b`, `c`, `d`),
+      g: fc.integer({ min: 0, max: 2 }),
+    }),
+    { selector: (row) => row.id, maxLength: 4 },
+  ),
+  right: fc.uniqueArray(
+    fc.record({
+      id: fc.constantFrom(`r1`, `r2`, `r3`, `r4`),
+      g: fc.integer({ min: 0, max: 2 }),
+      v: fc.integer({ min: 0, max: 3 }),
+    }),
+    { selector: (row) => row.id, maxLength: 4 },
+  ),
+  changes: fc.array(
+    fc.record({
+      side: fc.constantFrom<Change[`side`]>(`left`, `right`),
+      index: fc.nat({ max: 3 }),
+      g: fc.integer({ min: 0, max: 2 }),
+    }),
+    { maxLength: 3 },
+  ),
+})
+
+// A change moves the row at `index` (modulo the side's length) to group `g`;
+// a change to an empty side or to the row's own group writes nothing.
+function groupedPlan(history: GroupedHistory) {
+  const rows = {
+    left: history.left.map((row) => ({ ...row })),
+    right: history.right.map((row) => ({ ...row })),
+  }
+  const writes = history.changes.flatMap(({ side, index, g }, step) => {
+    const sideRows: Array<GroupedLeft | GroupedRight> = rows[side]
+    if (!sideRows.length) return []
+    const position = index % sideRows.length
+    if (sideRows[position]!.g === g) return []
+    sideRows[position] = { ...sideRows[position]!, g }
+    return [
+      {
+        side,
+        value: { ...sideRows[position] },
+        checkpoint: `after change ${step}`,
+        left: rows.left.map((row) => ({ ...row })),
+        right: rows.right.map((row) => ({ ...row })),
+      },
+    ]
+  })
+  return { history, writes }
+}
+type GroupedPlan = ReturnType<typeof groupedPlan>
+
+type GroupedSeen = { keys: Array<string>; l: unknown; g: unknown; n: unknown }
+const describeGrouped = ({ keys, l, g, n }: GroupedSeen) => {
+  const show = (value: unknown) =>
+    value === undefined ? `undefined` : `${typeof value}:${String(value)}`
+  return `[${keys.join(`,`)}] l=${show(l)} g=${show(g)} n=${show(n)}`
+}
+
+function groupedRows(
+  history: GroupedHistory,
+  left: ReadonlyArray<GroupedLeft>,
+  right: ReadonlyArray<GroupedRight>,
+): Array<string> {
+  const groups = new Map<number, Array<number>>()
+  for (const row of right)
+    groups.set(row.g, [...(groups.get(row.g) ?? []), row.v])
+  // A group exists only with rows, so `coalesce` never meets an empty one.
+  const value = (values: Array<number>) =>
+    history.aggregate.endsWith(`count`)
+      ? values.length
+      : values.reduce((total, v) => total + v, 0)
+  const keys = [`g`, `l`, `n`]
+  const rows: Array<GroupedSeen> = []
+  for (const l of left) {
+    const values = groups.get(l.g)
+    if (values) rows.push({ keys, l: l.id, g: l.g, n: value(values) })
+    else if (history.join !== `inner`)
+      rows.push({ keys, l: l.id, g: undefined, n: undefined })
+  }
+  if (history.join === `full`)
+    for (const [g, values] of groups)
+      if (left.every((l) => l.g !== g))
+        rows.push({ keys, l: undefined, g, n: value(values) })
+  return rows.map(describeGrouped).sort()
+}
+
+function groupedModel({ history, writes }: GroupedPlan) {
+  const cuts = [
+    {
+      checkpoint: `after preload`,
+      rows: groupedRows(history, history.left, history.right),
+      left: history.left,
+      right: history.right,
+    },
+    ...writes.map(({ checkpoint, left, right }) => ({
+      checkpoint,
+      rows: groupedRows(history, left, right),
+      left,
+      right,
+    })),
+  ]
+  const reached = new Set<string>()
+  for (const [index, { left, right }] of cuts.entries()) {
+    const groups = new Set(right.map((row) => row.g))
+    const unmatched = left.some((l) => !groups.has(l.g))
+    if (history.join !== `inner` && unmatched) {
+      reached.add(`unmatched left row`)
+      if (history.aggregate.startsWith(`coalesce`))
+        reached.add(`coalesce beside a missing group`)
+    }
+    if (left.some((l) => groups.has(l.g))) reached.add(`matched group`)
+    if (
+      history.join === `full` &&
+      [...groups].some((g) => left.every((l) => l.g !== g))
+    )
+      reached.add(`missing left`)
+    const before = cuts[index - 1]
+    if (before) {
+      const earlier = new Set(before.right.map((row) => row.g))
+      if ([...earlier].some((g) => !groups.has(g))) reached.add(`group empties`)
+      if (
+        right.some(
+          (row, at) => row.g !== before.right[at]!.g && earlier.has(row.g),
+        )
+      )
+        reached.add(`group gains a row`)
+    }
+  }
+  return { cuts, reached }
+}
+
+let groupedSerial = 0
+async function driveGrouped(
+  { history, writes }: GroupedPlan,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  const serial = groupedSerial++
+  const left = createCollection(
+    mockSyncCollectionOptions<GroupedLeft>({
+      id: `join-grouped-left-${serial}`,
+      getKey: (row) => row.id,
+      initialData: history.left.map((row) => ({ ...row })),
+    }),
+  )
+  const right = createCollection(
+    mockSyncCollectionOptions<GroupedRight>({
+      id: `join-grouped-right-${serial}`,
+      getKey: (row) => row.id,
+      initialData: history.right.map((row) => ({ ...row })),
+    }),
+  )
+  const aggregate = (r: { id: unknown; v: unknown }) =>
+    history.aggregate === `count`
+      ? count(r.id as never)
+      : history.aggregate === `sum`
+        ? sum(r.v as never)
+        : history.aggregate === `coalesce count`
+          ? coalesce(count(r.id as never), 0)
+          : coalesce(sum(r.v as never), 0)
+  const build = () =>
+    createLiveQueryCollection((q) => {
+      const groups = q
+        .from({ r: right })
+        .groupBy(({ r }) => r.g)
+        .select(({ r }) => ({ g: r.g, n: aggregate(r) }))
+      return q
+        .from({ l: left })
+        .join({ s: groups }, ({ l, s }) => eq(l.g, s.g), history.join)
+        .select(({ l, s }) => ({ l: l.id, g: s.g, n: s.n }))
+    })
+  // The query is built inside the cleanup scope, so both sources clean up
+  // even when building it throws.
+  let live: ReturnType<typeof build> | undefined
+  const snapshot = (current: ReturnType<typeof build>, checkpoint: string) =>
+    observe(
+      checkpoint,
+      current.toArray
+        .map((row) => {
+          const record = row as unknown as Record<string, unknown>
+          return describeGrouped({
+            keys: Object.keys(record)
+              .filter((key) => !key.startsWith(`$`))
+              .sort(),
+            l: record.l,
+            g: record.g,
+            n: record.n,
+          })
+        })
+        .sort(),
+    )
+  await withOracleCleanup(async () => {
+    let current: ReturnType<typeof build>
+    try {
+      current = build()
+      live = current
+      await current.preload()
+    } catch (error) {
+      rethrowOracleFailure(error)
+      observe(`after preload`, asProductionError(error))
+      return
+    }
+    snapshot(current, `after preload`)
+    for (const { side, value, checkpoint } of writes) {
+      const collection = (side === `left` ? left : right) as typeof right
+      collection.utils.begin()
+      collection.utils.write({ type: `update`, value: { ...value } as never })
+      collection.utils.commit()
+      snapshot(current, checkpoint)
+    }
+  }, [
+    () => live?.cleanup(),
+    () => Promise.all([left.cleanup(), right.cleanup()]),
+  ])
+}
+
+function checkGrouped(
+  _plan: GroupedPlan,
+  trace: ReadonlyArray<Observation>,
+  { cuts }: ReturnType<typeof groupedModel>,
+): Verdict {
+  for (const [index, { checkpoint, rows }] of cuts.entries()) {
+    const cut = trace[index]
+    if (cut && isErrorObservation(cut.value))
+      return errorViolation(
+        cut.checkpoint,
+        groupedProperty,
+        cut.value,
+        `joined rows`,
+      )
+    if (cut?.checkpoint !== checkpoint)
+      return violation(
+        checkpoint,
+        `expected a snapshot, got ${cut?.checkpoint}`,
+        groupedProperty,
+      )
+    const wrong = differs(
+      checkpoint,
+      groupedProperty,
+      cut.value,
+      rows,
+      `the joined rows differ from the grouped-subquery model`,
+    )
+    if (wrong) return wrong
+  }
+  if (trace.length !== cuts.length)
+    return violation(
+      `trace`,
+      `the driver recorded ${trace.length} snapshots for ${cuts.length} cuts`,
+      groupedProperty,
+    )
+  return pass
+}
+
+const GROUPED_STATES = [
+  `matched group`,
+  `unmatched left row`,
+  `coalesce beside a missing group`,
+  `missing left`,
+  `group empties`,
+  `group gains a row`,
+] as const
+
+// The shared suite's nested-aggregates case: three people, issues on the
+// first two, and a person with none, whose coalesced count stays undefined.
+const suiteCase: GroupedHistory = {
+  join: `left`,
+  aggregate: `coalesce count`,
+  left: [
+    { id: `a`, g: 0 },
+    { id: `b`, g: 1 },
+    { id: `c`, g: 2 },
+  ],
+  right: [
+    { id: `r1`, g: 0, v: 1 },
+    { id: `r2`, g: 1, v: 1 },
+    { id: `r3`, g: 0, v: 1 },
+  ],
+  changes: [],
+}
+
+describe(`joined result key oracle: grouped subquery`, () => {
+  oracleProperty({
+    id: groupedProperty,
+    law: {
+      statement: `Each left row joined to a grouped subquery retains one public row with its group's aggregate after preload and synced group changes; a left or full join keeps an unmatched left row with own undefined group fields, coalesce included, and a full join keeps each unmatched group.`,
+      authority: `docs/guides/live-queries.md, Joins and Left Join (the joined side is optional), and the key contract above.`,
+      limits: `Two sources, one grouped subquery on the right with count, sum or coalesce around either, up to four rows a side, three groups and three synced group changes. Keys and change messages are judged by the pair campaign.`,
+    },
+    owns: [
+      `src/query/compiler/joins.ts#processJoins`,
+      `src/query/compiler/group-by.ts#processGroupBy`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+    ],
+    histories: {
+      arbitrary: groupedHistoryArbitrary,
+      runs: 60,
+      fixedSeeds: [2611],
+      states: GROUPED_STATES,
+      constructed: [
+        {
+          name: `a group empties under a coalesced left join`,
+          enters: [
+            `matched group`,
+            `unmatched left row`,
+            `coalesce beside a missing group`,
+            `group empties`,
+            `group gains a row`,
+          ],
+          // Keep the base's other rows and values in group 2, apart from
+          // the two groups the state needs; then move r2 out of group 1.
+          build: (base: GroupedHistory): GroupedHistory => {
+            const v = (id: string, fallback: number) =>
+              base.right.find((row) => row.id === id)?.v ?? fallback
+            return {
+              ...base,
+              join: `left`,
+              aggregate: `coalesce count`,
+              left: [
+                { id: `a`, g: 0 },
+                { id: `b`, g: 1 },
+                ...base.left
+                  .filter(({ id }) => id !== `a` && id !== `b`)
+                  .map((row) => ({ ...row, g: 2 })),
+              ],
+              right: [
+                { id: `r1`, g: 0, v: v(`r1`, 1) },
+                { id: `r2`, g: 1, v: v(`r2`, 2) },
+                ...base.right
+                  .filter(({ id }) => id !== `r1` && id !== `r2`)
+                  .map((row) => ({ ...row, g: 2 })),
+              ],
+              changes: [{ side: `right`, index: 1, g: 0 }],
+            }
+          },
+        },
+        {
+          name: `an unmatched group in a full join`,
+          enters: [`missing left`, `unmatched left row`, `matched group`],
+          build: (base: GroupedHistory): GroupedHistory => ({
+            ...base,
+            join: `full`,
+            left: [{ id: `a`, g: 0 }],
+            right: [{ id: `r1`, g: 1, v: 3 }],
+            changes: [{ side: `right`, index: 0, g: 0 }],
+          }),
+        },
+      ],
+      fixed: [
+        { name: `the suite's nested-aggregates case`, history: suiteCase },
+      ],
+    },
+    resolve: groupedPlan,
+    model: groupedModel,
+    reached: (_plan, _trace, expected) => expected.reached,
+    driver: driveGrouped,
+    check: checkGrouped,
+    calibrations: [
+      {
+        name: `a missing group gets coalesce's default`,
+        law: groupedProperty,
+        history: { fixed: `the suite's nested-aggregates case` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry, index) =>
+            index === 0
+              ? {
+                  ...entry,
+                  value: (entry.value as Array<string>).map((row) =>
+                    row.includes(`l=string:c`)
+                      ? `[g,l,n] l=string:c g=undefined n=number:0`
+                      : row,
+                  ),
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `an unmatched left row is dropped`,
+        law: groupedProperty,
+        history: { fixed: `the suite's nested-aggregates case` },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry, index) =>
+            index === 0
+              ? {
+                  ...entry,
+                  value: (entry.value as Array<string>).filter(
+                    (row) => !row.includes(`l=string:c`),
+                  ),
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
 })

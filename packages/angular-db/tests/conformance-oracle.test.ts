@@ -4,6 +4,7 @@
  * packages/db/tests/conformance/; this file supplies Angular's conformance
  * driver and the hook those oracles judge.
  */
+import { registerBindingRowsOracle } from '../../db/tests/conformance/binding-rows-oracle'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
 import { registerQueryIdentityOracle } from '../../db/tests/conformance/query-identity-oracle'
 import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
@@ -21,6 +22,9 @@ registerPoolingOracle(angularDriver, {
   owns: [`src/index.ts#injectLiveQuery`],
 })
 registerStatusOracle(angularDriver, {
+  owns: [`src/index.ts#injectLiveQuery`],
+})
+registerBindingRowsOracle(angularDriver, {
   owns: [`src/index.ts#injectLiveQuery`],
 })
 registerQueryIdentityOracle(angularDriver, {
