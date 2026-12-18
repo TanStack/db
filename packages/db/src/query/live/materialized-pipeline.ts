@@ -440,9 +440,26 @@ function setNestedValue(
   return root
 }
 
+function hasCollectionFacadeDescendant(
+  includes: ReadonlyArray<IncludesCompilationResult>,
+): boolean {
+  for (const include of includes) {
+    if (include.materialization === `collection`) return true
+    if (
+      hasCollectionFacadeDescendant(
+        include.childCompilationResult.includes ?? [],
+      )
+    )
+      return true
+  }
+  return false
+}
+
 // Materialization introduces references only at statically known include paths.
 // Walking an application document to rediscover those paths adds work unrelated
-// to the query. Build one resolver per relation and touch those paths only.
+// to the query. Build one resolver per relation and touch only paths that can
+// contain a Collection facade (inline child rows are already stripped of
+// INCLUDES_ROUTING in exposeRouting before entering bucket values).
 function compileValueResolver(
   includes: ReadonlyArray<IncludesCompilationResult>,
   scalarField?: string,
@@ -450,14 +467,17 @@ function compileValueResolver(
   const fields = includes.flatMap((include) => {
     if (scalarField !== undefined && include.resultPath[0] !== scalarField)
       return []
+    const childIncludes = include.childCompilationResult.includes ?? []
+    if (
+      include.materialization !== `collection` &&
+      !hasCollectionFacadeDescendant(childIncludes)
+    )
+      return []
     const path =
       scalarField === undefined
         ? include.resultPath
         : include.resultPath.slice(1)
-    const child = compileValueResolver(
-      include.childCompilationResult.includes ?? [],
-      include.scalarField,
-    )
+    const child = compileValueResolver(childIncludes, include.scalarField)
     return [{ path, include, child }]
   })
   return (value, resolveFacade) => {

@@ -37,6 +37,7 @@ import {
   INCLUDES_PUBLIC_KEY,
   INCLUDES_ROUTING,
   attachRouteMetadata,
+  createRoutedEnvelope,
   getRouteMetadata,
   getSourceRouting,
   restoreInternalRouteMetadata,
@@ -192,15 +193,7 @@ function parameterizeJoinInputByParentRoutes(
           valueIdentity.equality(correlationKey),
           getParentContextIdentity(parentContext),
         ]),
-        attachRouteMetadata(
-          {
-            ...(row as Record<string, unknown>),
-            // Only the internal contribution key includes the parent route.
-            [INCLUDES_PUBLIC_KEY]: rowKey,
-          },
-          correlationKey,
-          parentContext,
-        ),
+        createRoutedEnvelope(row, correlationKey, parentContext, rowKey),
         metadata,
       ] as unknown as [unknown, unknown]
     },
@@ -247,13 +240,11 @@ function filterMainInputByParentKeys(
     }),
     map(([_correlationIdentity, [childSide, parentSide]]: any) => {
       const [childKey, childRow, correlationValue, metadata] = childSide
-      const tagged: any = attachRouteMetadata(
-        {
-          ...childRow,
-          [INCLUDES_PUBLIC_KEY]: childKey,
-        },
+      const tagged = createRoutedEnvelope(
+        childRow,
         correlationValue,
         parentSide,
+        childKey,
       )
       const effectiveKey =
         parentSide != null
@@ -824,33 +815,44 @@ function compileIncludesStage(
             string,
             { key: unknown; weight: number }
           >()
+          let activeDemandKeys = new Set<unknown>()
 
           parentKeys = parentKeys.pipe(
             tap((data: MultiSet<InputRow>) => {
+              const changedKeys = new Set<string>()
               for (const [[correlationValue], weight] of data.getInner()) {
                 if (correlationValue == null) continue
                 const encoded =
                   valueIdentity.serializeEquality(correlationValue)
-                const nextWeight =
-                  (demandWeights.get(encoded)?.weight ?? 0) + weight
+                const previous = demandWeights.get(encoded)
+                const nextWeight = (previous?.weight ?? 0) + weight
+                if ((previous?.weight ?? 0) > 0 !== nextWeight > 0) {
+                  if (!changedKeys.delete(encoded)) changedKeys.add(encoded)
+                }
                 if (nextWeight === 0) demandWeights.delete(encoded)
                 else
                   demandWeights.set(encoded, {
-                    key: correlationValue,
+                    key: previous?.key ?? correlationValue,
                     weight: nextWeight,
                   })
               }
-              const keys = new Set(
-                [...demandWeights.values()]
-                  .filter(({ weight }) => weight > 0)
-                  .map(({ key: demandedKey }) => demandedKey),
-              )
-              lazyTargets.forEach((target, index) =>
-                callbacks[target.sourceId]?.setDemand?.(
+              if (changedKeys.size > 0) {
+                const nextKeys = new Set<unknown>()
+                for (const entry of demandWeights.values()) {
+                  if (entry.weight > 0) nextKeys.add(entry.key)
+                }
+                activeDemandKeys = nextKeys
+              }
+              for (let index = 0; index < lazyTargets.length; index++) {
+                const target = lazyTargets[index]!
+                const targetCallbacks = callbacks[target.sourceId]
+                targetCallbacks?.setDemand?.(
                   demandPlans[index]!,
-                  keys,
-                ),
-              )
+                  targetCallbacks.readonlyKeys
+                    ? activeDemandKeys
+                    : new Set(activeDemandKeys),
+                )
+              }
             }),
           )
         }
