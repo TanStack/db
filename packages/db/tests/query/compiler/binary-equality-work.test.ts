@@ -6,19 +6,6 @@ import { PropRef, Value } from '../../../src/query/ir.js'
 const makeOp = (op: string, left: PropRef, right: Value) =>
   op === `in` ? inArray(left, right) : eq(left, right)
 
-const cases = [0, 129, 65536].flatMap((size) =>
-  [`eq`, `in`].flatMap((operator) =>
-    [`array`, `buffer`, `mixed`].flatMap((form) =>
-      [`equal`, `offset`, `different`, `length`].map((shape) => ({
-        size,
-        operator,
-        form,
-        shape,
-      })),
-    ),
-  ),
-)
-
 // Count bytes encoded, without retaining one mock-call record per byte.
 function measureEncoding(run: () => unknown) {
   const original = String.fromCharCode
@@ -35,41 +22,6 @@ function measureEncoding(run: () => unknown) {
 }
 
 describe(`binary equality work`, () => {
-  it.each(cases)(
-    `compares $size bytes with $operator/$form/$shape without encoding strings`,
-    ({ size, operator, form, shape }) => {
-      const left =
-        form === `buffer`
-          ? Buffer.alloc(size, 65)
-          : new Uint8Array(size).fill(65)
-      const backing = new Uint8Array(size + 2).fill(65)
-      backing[0] = 99
-      backing[backing.length - 1] = 99
-      let right: Uint8Array =
-        shape === `offset`
-          ? backing.subarray(1, size + 1)
-          : Uint8Array.from(left)
-      if (shape === `different`) {
-        if (size === 0) right = new Uint8Array([66])
-        else right[size - 1] = 66
-      }
-      if (shape === `length`) right = new Uint8Array(size + 1).fill(65)
-      if (form !== `array`)
-        right = Buffer.from(right.buffer, right.byteOffset, right.byteLength)
-      const expected = shape === `equal` || shape === `offset`
-      const evaluate = compileSingleRowExpression(
-        makeOp(
-          operator,
-          new PropRef([`blob`]),
-          new Value(operator === `in` ? [null, right] : right),
-        ),
-      )
-      const observed = measureEncoding(() => evaluate({ blob: left }))
-      expect(observed.result).toBe(expected)
-      expect(observed.bytes).toBe(0)
-    },
-  )
-
   it.each([`eq`, `in`])(
     `compares a MiB using %s without encoding strings`,
     (operator) => {

@@ -26,7 +26,7 @@ replays it.
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
 | `predicatesOracle`  | A filtered query over an on-demand collection shows exactly the fixture rows that its filters select under SQL three-valued logic: comparisons, `like` and `ilike` (with `lower()`), `inArray`, `isNull`, `not`, `and`, `or`, over strings, numbers, `bigint`, `Date`, and members of the JSON field (`metadata.score`), plus null checks on the JSON field. Each row has its own key and unchanged values, JSON included, in order when ordered. | when `preload()` resolves                       |
 | `paginationOracle`  | An ordered, windowed query shows the rows of exactly its window: one to three sort terms with explicit direction, null placement, and collation, any `offset` and `limit`, and `setWindow` moves. A second query on the same collection keeps its own window. Rows that rank equal may come in any order.                                              | when `preload()` and each `setWindow` resolve |
-| `paginationRequestsOracle` | Each subset request that your backend receives with a limit orders by every sort term of the query, in order, with its direction, null placement, and collation, and no request selects a row that the query's filters reject. It needs `backendRequests` in your configuration. | the requests your backend received by `preload()` and each `setWindow` |
+| `paginationRequestsOracle` | Each subset request that your backend receives with a limit orders by every sort term of the query, in order, with its direction, null placement, and collation, and no request selects a row that the query's filters reject. It needs `backendRequests` in your configuration. The filter clause assumes that your adapter sends each filter exactly: an adapter that sends a wider filter and filters the rows itself fails it. | the requests your backend received by `preload()` and each `setWindow` |
 | `joinsOracle`       | An `inner`, `left`, `right`, or `full` join of Users, Posts, and Comments, over eager and on-demand collections, shows exactly the joined rows, including Users with several Posts, unmatched rows on either side, filters on an absent side, and ordered windows.                                                                                      | when `preload()` resolves                       |
 | `liveUpdatesOracle` | Under a filtered query, inserts, updates, and deletes in your backend reach the query's rows, and the subscription's change events rebuild those rows at every callback. After `unsubscribe()`, no callback runs.                                                                                                                                      | after each write settles                        |
 
@@ -75,7 +75,8 @@ and its limits. Read them in `node_modules/@tanstack/db/src/collection-oracles/`
    them. The captured copy is the authority for every expected result.
 2. Load the rows into your backend unchanged.
 3. Create the collections.
-4. Return a `CollectionOracleConfig`, and register each oracle with the
+4. Return a `CollectionOracleConfig`, with `backendRequests` for
+   `paginationRequestsOracle` (a `CollectionOracleRequestsConfig`), and register each oracle with the
    adapter code it judges in `owns`.
 
 ```ts
@@ -93,13 +94,13 @@ import { afterAll, beforeAll } from 'vitest'
 import { acmeCollectionOptions } from '../src'
 import { acmeTestBackend } from './backend'
 import type {
-  CollectionOracleConfig,
+  CollectionOracleRequestsConfig,
   OracleComment,
   OraclePost,
   OracleUser,
 } from '@tanstack/db/collection-oracles'
 
-let config: CollectionOracleConfig
+let config: CollectionOracleRequestsConfig
 
 beforeAll(async () => {
   // 1. Capture the rows before the backend receives them.
@@ -151,6 +152,8 @@ beforeAll(async () => {
       insertPost: (post) => backend.insert(`posts`, post),
       deletePost: (id) => backend.delete(`posts`, id),
     },
+    // The subset requests the backend received, for paginationRequestsOracle.
+    backendRequests: () => backend.takeRequests(),
   }
 })
 
@@ -168,7 +171,6 @@ const getConfig = () => Promise.resolve(config)
 
 predicatesOracle(getConfig, { owns: [`src/acme.ts#acmeCollectionOptions`] })
 paginationOracle(getConfig, { owns: [`src/acme.ts#acmeCollectionOptions`] })
-// With `backendRequests: () => backend.takeRequests()` in `config`:
 paginationRequestsOracle(getConfig, {
   owns: [`src/acme.ts#acmeCollectionOptions`],
 })

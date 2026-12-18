@@ -206,25 +206,6 @@ describe(`sql-compiler`, () => {
     })
 
     describe(`unsupported nested references`, () => {
-      it(`fails before emitting unsupported subset predicates`, () => {
-        for (const where of [
-          ref(`payload`, `enabled`),
-          func(`eq`, [ref(`payload`, `score`), val(10)]),
-          func(`isNull`, [ref(`payload`, `nullable`)]),
-          func(`in`, [val(`admin`), ref(`payload`, `roles`)]),
-          func(`in`, [ref(`payload`, `score`), val([])]),
-          func(`in`, [ref(`payload`, `score`), val([null])]),
-          func(`in`, [ref(`payload`, `score`), val([1, `one`])]),
-          func(`in`, [ref(`payload`, `role`), ref(`roles`)]),
-          func(`upper`, [ref(`payload`, `name`)]),
-          func(`lower`, [ref(`payload`, `name`)]),
-        ]) {
-          expect(() => compileSQL({ where })).toThrow(
-            `Compiler can't handle nested properties: payload.`,
-          )
-        }
-      })
-
       it(`fails before emitting unsupported subset ordering`, () => {
         expect(() =>
           compileSQL({

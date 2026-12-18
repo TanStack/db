@@ -53,7 +53,9 @@
  * request may select fewer rows than the filters; a request that the
  * adapter answers from a cache never reaches the backend and is not judged;
  * the requests are as the consumer translates them back, so a translation
- * that hides a mistake hides it here too. A request that names no collation,
+ * that hides a mistake hides it here too. The filter clause assumes exact
+ * pushdown: an adapter that sends a wider filter, and filters the rows it
+ * gets back, fails it, though its rows are right. A request that names no collation,
  * as PostgREST's cannot, is read as the backend's: an adapter assumes the
  * backend collates as the query asks, so the e2e backends use the collation
  * of the queries they serve.
@@ -82,7 +84,7 @@ import type {
 const requestsLaw = {
   statement: `For every generated window history, each request that the backend receives with a limit orders first by every sort term of the history, in call order, with its direction, null placement (for a field that holds null) and collation (a tuple term as one term per field), and any later term only breaks the remaining ties; and no request selects a fixture row that the history's filters reject under SQL three-valued logic.`,
   authority: `TanStack DB live-query guide, "Order By, Limit, and Offset"; the LoadSubsetOptions contract (where, orderBy, limit); Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: the backend receives the query's whole order and its filters.`,
-  limits: `A request's cursor and offset are not judged, and it may select fewer rows than the filters; a request answered from the adapter's cache never reaches the backend; requests are judged as the consumer translates them back. A request that names no collation, as PostgREST's cannot, is read as the backend's, which the adapter assumes collates as the query asks (Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17).`,
+  limits: `A request's cursor and offset are not judged, and it may select fewer rows than the filters; a request answered from the adapter's cache never reaches the backend; requests are judged as the consumer translates them back. The filter clause assumes exact pushdown: an adapter that sends a wider filter and filters the rows itself fails it, and the bounded-reads law will judge that case. A request that names no collation, as PostgREST's cannot, is read as the backend's, which the adapter assumes collates as the query asks (Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17).`,
 }
 
 const valueAt = (trace: ReadonlyArray<Observation>, checkpoint: string) =>

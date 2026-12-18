@@ -186,6 +186,10 @@ export function compare(op: CompareOp, left: unknown, right: unknown): Truth {
   }
 }
 
+// The `u` flag, so `_` matches one code point. Taken from a literal, because
+// the db build's property mangler reserves every short string in its source.
+const unicodeFlags = /(?:)/u.flags
+
 /** PostgreSQL LIKE: `%` is any run of characters, `_` any one character. */
 export function likeMatches(value: string, pattern: string): boolean {
   let source = ``
@@ -194,7 +198,7 @@ export function likeMatches(value: string, pattern: string): boolean {
     else if (char === `_`) source += `[\\s\\S]`
     else source += char.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)
   }
-  return new RegExp(`^${source}$`, `u`).test(value)
+  return new RegExp(`^${source}$`, unicodeFlags).test(value)
 }
 
 export function evaluate(

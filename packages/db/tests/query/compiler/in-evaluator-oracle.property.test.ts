@@ -63,7 +63,11 @@ import type {
  * each row, as a WHERE clause does.
  *
  * Refinement check: production and the model return the same value for every
- * case. Each property runs a fixed campaign and a random or replayed campaign.
+ * case, and the evaluation encodes no byte as a string (the binary-equality
+ * work rule: byte arrays compare by content, never through
+ * `String.fromCharCode`, so a large blob costs no string the size of it).
+ * The driver counts the code units that `String.fromCharCode` receives while
+ * the requested row evaluates; the model owes zero. Each property runs a fixed campaign and a random or replayed campaign.
  * A calibration test feeds the checker an evaluator that compares raw values
  * without normalization and requires the checker to reject it.
  *
@@ -374,10 +378,20 @@ function driveIn(
     inArray(new PropRef([`row`, `value`]), list),
   )
   evaluate({ row: { value: `a`, list: [`a`] } })
-  observe(
-    `evaluation returned`,
-    evaluate({ row: { value: plan.value, list: plan.list } }),
-  )
+  const encode = String.fromCharCode
+  let encoded = 0
+  String.fromCharCode = (...codes) => {
+    encoded += codes.length
+    return encode(...codes)
+  }
+  let result: unknown
+  try {
+    result = evaluate({ row: { value: plan.value, list: plan.list } })
+  } finally {
+    String.fromCharCode = encode
+  }
+  observe(`evaluation returned`, result)
+  observe(`bytes encoded`, encoded)
   recordInReach(plan, observe)
 }
 function checkIn(
@@ -401,6 +415,13 @@ function checkIn(
     expected.result,
   )
   if (mismatch !== undefined) return mismatch
+  const encoded = trace.find(({ checkpoint }) => checkpoint === `bytes encoded`)
+  if (encoded?.value !== 0)
+    return violation(
+      `bytes encoded`,
+      `the evaluation encoded ${String(encoded?.value)} code units as a string`,
+      `no byte encoding`,
+    )
   const reached = new Set(
     trace
       .filter(({ checkpoint }) => checkpoint === `reach`)
@@ -419,8 +440,8 @@ function checkIn(
 oracleProperty({
   id: `evaluators.in`,
   law: {
-    statement: `IN returns the independent three-valued membership result for each constant or changing row list, with normalized value equality and exact reference leaves.`,
-    authority: `The IN and equality contracts in evaluators.ts, stated at the start of this owner; the live-query guide, "Comparison semantics": comparisons follow SQL/PostgreSQL. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: in follows SQL's = ANY, so an empty list is FALSE and a non-match beside a null item is UNKNOWN.`,
+    statement: `IN returns the independent three-valued membership result for each constant or changing row list, with normalized value equality and exact reference leaves, and encodes no byte as a string while it compares.`,
+    authority: `The IN and equality contracts in evaluators.ts, stated at the start of this owner; the live-query guide, "Comparison semantics": comparisons follow SQL/PostgreSQL. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: in follows SQL's = ANY, so an empty list is FALSE and a non-match beside a null item is UNKNOWN. The binary-equality work rule of binary-equality-work.test.ts: byte arrays compare by content without String.fromCharCode.`,
     limits: `The original finite value pool and retained fixed values, arrays of zero to six items, constant or row-field lists. No non-array-list, WHERE publication, index, or subset-loading claim.`,
   },
   owns: [
@@ -559,6 +580,15 @@ oracleProperty({
       },
     },
     {
+      name: `bytes compared through a string key`,
+      law: `no byte encoding`,
+      history: { fixed: `equal bytes` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `bytes encoded` ? { ...entry, value: 2 } : entry,
+        ),
+    },
+    {
       name: `omits a constructed state`,
       law: `constructed reach`,
       corrupt: (trace, plan) => {
@@ -599,8 +629,8 @@ const originalCalibrationCandidates: ReadonlyArray<InHistory> = fc
 oracleProperty({
   id: `evaluators.in-original-calibration`,
   law: {
-    statement: `IN returns the independent three-valued membership result for each constant or changing row list, with normalized value equality and exact reference leaves.`,
-    authority: `The IN and equality contracts in evaluators.ts, stated at the start of this owner; the live-query guide, "Comparison semantics": comparisons follow SQL/PostgreSQL. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: in follows SQL's = ANY, so an empty list is FALSE and a non-match beside a null item is UNKNOWN.`,
+    statement: `IN returns the independent three-valued membership result for each constant or changing row list, with normalized value equality and exact reference leaves, and encodes no byte as a string while it compares.`,
+    authority: `The IN and equality contracts in evaluators.ts, stated at the start of this owner; the live-query guide, "Comparison semantics": comparisons follow SQL/PostgreSQL. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: in follows SQL's = ANY, so an empty list is FALSE and a non-match beside a null item is UNKNOWN. The binary-equality work rule of binary-equality-work.test.ts: byte arrays compare by content without String.fromCharCode.`,
     limits: `The original calibration search: 500 candidates sampled at seed 0x2029 from the original 28-value pool, replayed through the shared model, driver, and check. No non-array-list, WHERE publication, index, or subset-loading claim.`,
   },
   owns: [

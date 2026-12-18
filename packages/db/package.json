@@ -18,7 +18,7 @@
   "scripts": {
     "build": "vite build",
     "build:minified": "vite build --minify",
-    "test:build": "node ../../scripts/check-built-package.mjs",
+    "test:build": "node ../../scripts/check-built-package.mjs --exclude-entrypoints ./collection-oracles ./collection-oracles/fixture && node ../../scripts/check-built-package.mjs --profile esm-only --entrypoints ./collection-oracles ./collection-oracles/fixture",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
