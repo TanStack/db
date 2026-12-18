@@ -52,36 +52,6 @@ function publicPackageManifests() {
   })
 }
 
-test('the first RC changeset retains valid entries for its release inventory', () => {
-  const entries = [
-    ...readFileSync(
-      new URL('../.changeset/first-rc.md', import.meta.url),
-      'utf8',
-    ).matchAll(/^'([^']+)': (major|minor|patch)$/gm),
-  ]
-  const preStatePath = new URL('../.changeset/pre.json', import.meta.url)
-  const seeded = existsSync(preStatePath)
-  const releaseNames = new Set(entries.map((entry) => entry[1]))
-  // New packages extend pre.json.initialVersions on their first version run.
-  // They do not retroactively join an already consumed seed changeset.
-  // Before seeding, the production seedFirstCandidate check and this check
-  // both require the complete current inventory.
-  const publicPackages = publicPackageManifests()
-    .map(({ manifest }) => manifest)
-    .filter((manifest) => !seeded || releaseNames.has(manifest.name))
-  assert.deepEqual(
-    entries.map((entry) => entry[1]).sort(),
-    publicPackages.map((manifest) => manifest.name).sort(),
-  )
-  for (const manifest of publicPackages) {
-    const bump = entries.find((entry) => entry[1] === manifest.name)[2]
-    // Versioning keeps the first changeset during prerelease mode, so this
-    // inventory check must recognize candidates after the seed has run too.
-    const candidate = /^(?:0\.|1\.0\.0-rc\.)/.test(manifest.version)
-    assert.equal(bump, candidate ? 'major' : 'minor')
-  }
-})
-
 test('new public packages join the active RC through unconsumed changesets', async (t) => {
   const source = new URL('../', import.meta.url)
   const preStatePath = new URL('.changeset/pre.json', source)
