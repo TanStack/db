@@ -1559,7 +1559,7 @@ oracleProperty({
           temporal: `Temporal.Instant`,
           rows: [
             { kind: `number`, at: 2, w: 0, held: false, key: 1 },
-            { kind: `string`, at: -2, w: 0, held: false, key: 2 },
+            { kind: `string`, at: -3, w: 0, held: false, key: 2 },
           ],
           second: false,
           route: `continuation`,
@@ -1573,15 +1573,17 @@ oracleProperty({
     ],
     constructed: [
       {
-        // '1' coerces below 2, so a `gt` predicate leaves it out in either
-        // direction.
+        // The string is '1' (lexical) or 'a' (locale). Each sorts after 2,
+        // but '1' coerces below 2 and 'a' compares false with it, so the
+        // cursor predicates (`gt` ascending, `lt` descending) leave the row
+        // after the boundary out in either direction; '3' would pass `gt`.
         name: `a continuation from a number to a string`,
         enters: [continuationStates.crossClass],
         build: (base): History =>
           continueAtAdded(
             withRows(base, [
               { kind: `number`, at: 2 },
-              { kind: `string`, at: -2 },
+              { kind: `string`, at: -3 },
             ]),
             2,
           ),
@@ -2069,7 +2071,11 @@ oracleProperty({
  * call reads its offset unjudged. The driver puts the count in place of the
  * one the request was built with and then hands the request over, so a
  * continuation's first page and core's own cursor stay as a live query
- * sends them.
+ * sends them. A request that crosses the wire or is validated owes the
+ * handover's own outcome as well (`handed`): the projection or the
+ * validation refuses the count before the adapter reads it, so an adapter
+ * that refuses the same count cannot stand in for a wire that let it
+ * through.
  */
 type LimitHistory = {
   history: History
@@ -2082,20 +2088,28 @@ const refusal = (field: LimitHistory[`field`]) => ({
   rejected: `RemoteSubsetWireValueError`,
   path: `options.${field}`,
 })
-type LimitOwed = { loaded: unknown; continued?: unknown }
+type LimitOwed = { handed?: unknown; loaded: unknown; continued?: unknown }
 
 function limitModel({ history, field, sent }: LimitHistory): LimitOwed {
   const owed = admitted(sent) ? model({ ...history, [field]: sent }) : undefined
+  // A refused handover throws where the adapter would have read, so the
+  // read that follows it owes the same refusal.
+  const handed =
+    history.transport === `direct`
+      ? {}
+      : { handed: owed ? { handed: true } : refusal(field) }
   if (history.route !== `continuation`)
-    return { loaded: owed ? { keys: owed.keys } : refusal(field) }
+    return { ...handed, loaded: owed ? { keys: owed.keys } : refusal(field) }
   return {
+    ...handed,
     loaded: { keys: model(history).keys },
     continued: owed ? { keys: owed.next } : refusal(field),
   }
 }
 
-// Every owed checkpoint must hold its owed value: the page of an admitted
-// count, key for key, or the wire's rejection at the refused field.
+// Every owed checkpoint must hold its owed value: the handover's outcome,
+// the page of an admitted count, key for key, or the wire's rejection at
+// the refused field.
 function checkLimit(
   _history: LimitHistory,
   trace: ReadonlyArray<{ checkpoint: string; value: unknown }>,
@@ -2104,6 +2118,9 @@ function checkLimit(
   const seen = (checkpoint: string) =>
     trace.find((entry) => entry.checkpoint === checkpoint)?.value
   return (
+    (owed.handed === undefined
+      ? undefined
+      : differs(`handed`, limitLaw, seen(`handed`), owed.handed)) ??
     differs(`loaded`, limitLaw, seen(`loaded`), owed.loaded) ??
     (owed.continued === undefined
       ? undefined
@@ -2209,11 +2226,15 @@ const throughThree = (base: History): History =>
 oracleProperty({
   id: `sqlite-persistence.limit-admission`,
   law: {
-    statement: `For every loadSubset request to the SQLite adapter (an offset window, a cursor without a boundary, or the cursor that core sends with its boundary), sent directly, across the coordinator wire or validated, a limit, and the offset of a window that crosses the wire or is validated, is admitted when it is a finite non-negative integer, -0 and integers past 2^53 and past 2^63 among them, and the call returns the page that the mixed-kind order and cursor continuation laws owe for that count; any other count (a fraction, a negative number, NaN or an infinity) rejects the call with RemoteSubsetWireValueError at options.limit or options.offset, and no row is returned.`,
+    statement: `For every loadSubset request to the SQLite adapter (an offset window, a cursor without a boundary, or the cursor that core sends with its boundary), sent directly, across the coordinator wire or validated, a limit, and the offset of a window that crosses the wire or is validated, is admitted when it is a finite non-negative integer, -0 and integers past 2^53 and past 2^63 among them, and the call returns the page that the mixed-kind order and cursor continuation laws owe for that count; any other count (a fraction, a negative number, NaN or an infinity) rejects the call with RemoteSubsetWireValueError at options.limit or options.offset, and no row is returned; a request that crosses the wire or is validated is refused by the projection or the validation itself, before the adapter reads it.`,
     authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: a direct adapter call and the remote-subset wire admit a limit or an offset by one rule, any finite non-negative integer, and a count past the rows reads every row. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a direct adapter call rejects a non-integer limit as the wire does, reusing the wire's check (remote-subset-wire.ts, projectNumber). Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-01 (packages/db/src/query/live/ARCHITECTURE.md, "Physical planning and work"): "Representable nonnegative JavaScript counts below 2 ** 63 remain valid, including counts above Number.MAX_SAFE_INTEGER"; CollectionSubscription.requestSnapshot adds the pending optimistic rows to that limit, and readOrderedSnapshot reads every row for a prefix of 2^63 or more.`,
     limits: `A direct call's offset is not judged. The driver sends the windows and cursors that a live query builds, and core's own continuation, with the count in place; it does not run a live query. The wire's other refusals are the remote-subset-wire oracles'. The rows, keys and pages are those of the mixed-kind order and cursor continuation laws.`,
   },
-  owns: [`src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`],
+  owns: [
+    `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`,
+    `src/remote-subset-wire.ts#toTransportedLoadSubsetOptions`,
+    `src/remote-subset-wire.ts#validateRemoteSubsetOptions`,
+  ],
   histories: {
     arbitrary: arbitraryLimit,
     runs: 40,
@@ -2370,13 +2391,25 @@ oracleProperty({
   model: limitModel,
   reached: reachedLimit,
   // The driver reads the request as built; the count goes in place, and the
-  // request is then handed over by the history's transport.
+  // request is then handed over by the history's transport, whose outcome
+  // is observed before the adapter reads the request.
   driver: ({ history, field, sent }, observe) =>
     driver(
       { ...history, transport: `direct` },
       observe,
       history.mode,
-      (built) => handOver(history, { ...built, [field]: sent }),
+      (built) => {
+        const counted = { ...built, [field]: sent }
+        if (history.transport === `direct`) return counted
+        try {
+          const handed = handOver(history, counted)
+          observe(`handed`, { handed: true })
+          return handed
+        } catch (error) {
+          observe(`handed`, rejectionOf(error))
+          throw error
+        }
+      },
     ),
   check: checkLimit,
   calibrations: [
@@ -2420,6 +2453,19 @@ oracleProperty({
         trace.map((entry) =>
           entry.checkpoint === `continued`
             ? { ...entry, value: refusal(`limit`) }
+            : entry,
+        ),
+    },
+    {
+      // A wire that lets a refused limit through to the adapter, which
+      // refuses it with the same error and path.
+      name: `hands a refused limit to the adapter`,
+      law: limitLaw,
+      history: { constructed: `a negative limit on a validated cursor` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `handed`
+            ? { ...entry, value: { handed: true } }
             : entry,
         ),
     },

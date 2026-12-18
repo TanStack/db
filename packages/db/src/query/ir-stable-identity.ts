@@ -1028,13 +1028,12 @@ function canonicalizeOrderingRuntimeValue(
   try {
     return canonicalizeRuntimeValue(value, path, seen)
   } catch (error) {
-    if (
-      error instanceof UnhashableQueryIRError &&
-      typeof value === `object` &&
-      value !== null
-    ) {
-      return getRuntimeReferenceIdentity(value)
-    }
+    // The values that have no stable hash, a symbol, a function and an
+    // object that is not plain, are references: the boundary names that one
+    // value by its runtime identity, as core's comparator orders a symbol or
+    // an object by it.
+    if (error instanceof UnhashableQueryIRError)
+      return getRuntimeReferenceIdentity(value as object | symbol)
     throw error
   }
 }

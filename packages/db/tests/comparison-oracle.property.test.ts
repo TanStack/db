@@ -3557,20 +3557,41 @@ const tripleOperand = (kind: TripleKind, at: number): unknown =>
         ? undefined
         : kindOperand(kind, at)
 
-function owedTriple({ kinds: three }: TripleHistory) {
+// Two calendar Durations of equal fields: `Temporal.Duration.compare`
+// returns 0 for them before it needs `relativeTo`, so a scan orders them.
+const equalCalendarDurations = (
+  three: TripleHistory[`kinds`],
+  at: TripleHistory[`at`],
+  left: number,
+  right: number,
+) =>
+  three[left] === `calendar Temporal.Duration` &&
+  three[right] === `calendar Temporal.Duration` &&
+  at[left] === at[right]
+
+function owedTriple({ kinds: three, at }: TripleHistory) {
   return {
     // A scan may throw only on two Temporal values that it cannot order:
     // two types (a calendar Duration is a kind apart from a clock one), or a
-    // type without an order. Two values of one ordered type, and an operand
-    // against itself, owe a sign.
-    scanMayThrow: three.map((left) =>
+    // type without an order, other than two calendar Durations of equal
+    // fields. Two values of one ordered type, and an operand against itself,
+    // owe a sign.
+    // Two calendar Durations of equal fields tie in both scopes: a scan
+    // through Temporal.Duration.compare, and an index, whose order ties them
+    // exactly when their fields are equal (comparison.index-only-order).
+    ties: three.map((_, i) =>
+      three.map((__, j) => equalCalendarDurations(three, at, i, j)),
+    ),
+    scanMayThrow: three.map((left, i) =>
       three.map(
-        (right) =>
+        (right, j) =>
           left !== `function` &&
           right !== `function` &&
           isTemporalKind(left as Kind) &&
           isTemporalKind(right as Kind) &&
-          (left !== right || unorderedInScan.includes(left as Kind)),
+          (left !== right ||
+            (unorderedInScan.includes(left as Kind) &&
+              !equalCalendarDurations(three, at, i, j))),
       ),
     ),
   }
@@ -3581,9 +3602,11 @@ const tripleStates = {
   nullishAmongKinds: `null or undefined beside two values of other kinds`,
   laterTypeNames: `a symbol, a string and an object`,
   twoTemporalTypes: `two Temporal values of different types`,
+  equalCalendarDurations: `two calendar Durations of equal fields`,
 } as const
 
-function reachedTripleStates({ kinds: three }: TripleHistory): Array<string> {
+function reachedTripleStates(plan: TripleHistory): Array<string> {
+  const three = plan.kinds
   const numeric = new Set(three.filter((kind) => numericTypes.includes(kind)))
   const reached: Array<string> = []
   if (three.includes(`function`) && numeric.size >= 2)
@@ -3603,6 +3626,15 @@ function reachedTripleStates({ kinds: three }: TripleHistory): Array<string> {
     (kind) => kind !== `function` && isTemporalKind(kind as Kind),
   )
   if (new Set(temporal).size >= 2) reached.push(tripleStates.twoTemporalTypes)
+  if (
+    [0, 1, 2].some((left) =>
+      [0, 1, 2].some(
+        (right) =>
+          left !== right && equalCalendarDurations(three, plan.at, left, right),
+      ),
+    )
+  )
+    reached.push(tripleStates.equalCalendarDurations)
   return reached
 }
 
@@ -3715,11 +3747,25 @@ function checkTotalOrder(
     ?.value as TripleObservation | undefined
   if (!seen)
     return differs(`compared`, `total order`, undefined, `the signs`) ?? pass
+  // A pair that owes a tie must return 0, not only a consistent sign.
+  const untied = (scope: keyof TripleObservation) =>
+    owed.ties.flatMap((row, left) =>
+      row.flatMap((tie, right) =>
+        tie && seen[scope][left]![right] !== 0
+          ? [
+              `${scope} ${left} against ${right}: ${seen[scope][left]![right]}, owed 0`,
+            ]
+          : [],
+      ),
+    )[0]
   const broken =
     totalOrderBreak(
       seen.values,
       (left, right) => owed.scanMayThrow[left]![right]!,
-    ) ?? totalOrderBreak(seen.index, () => false)
+    ) ??
+    totalOrderBreak(seen.index, () => false) ??
+    untied(`values`) ??
+    untied(`index`)
   return (
     differs(
       `compared`,
@@ -4339,8 +4385,8 @@ describe(`order across kinds`, () => {
   oracleProperty({
     id: `comparison.total-order`,
     law: {
-      statement: `For every three values of any kinds, functions, symbols, null and undefined included, the signs that makeComparator(options) and makeComparator(options, 'index') return for their pairs form a total preorder: the reversed pair has the opposite sign, and a <= b with b <= c gives a <= c. Only the scan comparator may throw, only on two Temporal values that it cannot order (two types, or a type without an order), and then in both directions.`,
-      authority: `The comparator laws of this owner: reflexivity, deterministic sign, antisymmetry and transitivity under one resolved option set, here over values of different kinds. Array.prototype.sort orders only by a consistent comparator (ECMA-262, SortCompare), and an index stores every value, so its comparator is total. compareTemporalValues documents that a scan throws on Temporal values it cannot order.`,
+      statement: `For every three values of any kinds, functions, symbols, null and undefined included, the signs that makeComparator(options) and makeComparator(options, 'index') return for their pairs form a total preorder: the reversed pair has the opposite sign, and a <= b with b <= c gives a <= c. Only the scan comparator may throw, only on two Temporal values that it cannot order (two types, or a type without an order, two calendar Durations of equal fields excepted), and then in both directions. Two calendar Durations of equal fields tie in both comparators.`,
+      authority: `The comparator laws of this owner: reflexivity, deterministic sign, antisymmetry and transitivity under one resolved option set, here over values of different kinds. Array.prototype.sort orders only by a consistent comparator (ECMA-262, SortCompare), and an index stores every value, so its comparator is total. compareTemporalValues documents that a scan throws on Temporal values it cannot order, and delegates two Durations to Temporal.Duration.compare, which returns 0 for two Durations of equal fields before it needs relativeTo (Temporal proposal, Temporal.Duration.compare).`,
       limits: `Three values of the kinds of the mixed-kind law, a function, null or undefined, each built from an integer from -3 to 3; nulls first or last; both directions; lexical and en-locale strings. Which order the classes take is the mixed-kind law's; this law claims only that the signs are consistent.`,
     },
     owns: [`src/utils/comparison.ts#makeComparator`],
@@ -4401,6 +4447,21 @@ describe(`order across kinds`, () => {
               `Temporal.Instant`,
               `Temporal.PlainDate`,
             ],
+          }),
+        },
+        {
+          // Duration.compare returns 0 for equal fields without relativeTo,
+          // so a scan owes the pair a sign.
+          name: `two equal calendar Durations beside a number`,
+          enters: [tripleStates.equalCalendarDurations],
+          build: (base): TripleHistory => ({
+            ...base,
+            kinds: [
+              `calendar Temporal.Duration`,
+              `calendar Temporal.Duration`,
+              `number`,
+            ],
+            at: [base.at[0], base.at[0], base.at[2]],
           }),
         },
         {
@@ -4483,6 +4544,41 @@ describe(`order across kinds`, () => {
         law: `total order`,
         history: { constructed: `an Instant and a PlainDate beside a number` },
         corrupt: wrongTriple(`values`, [[1, 0, 1]]),
+      },
+      {
+        // Both directions throw, so only the equal fields reject it.
+        name: `throws on two equal calendar Durations in a scan`,
+        law: `total order`,
+        history: {
+          constructed: `two equal calendar Durations beside a number`,
+        },
+        corrupt: wrongTriple(`values`, [
+          [0, 1, `threw RangeError`],
+          [1, 0, `threw RangeError`],
+        ]),
+      },
+      {
+        // Identity order: consistent, and a total preorder, but no tie.
+        name: `orders two equal calendar Durations by identity in a scan`,
+        law: `total order`,
+        history: {
+          constructed: `two equal calendar Durations beside a number`,
+        },
+        corrupt: wrongTriple(`values`, [
+          [0, 1, -1],
+          [1, 0, 1],
+        ]),
+      },
+      {
+        name: `orders two equal calendar Durations by identity in an index`,
+        law: `total order`,
+        history: {
+          constructed: `two equal calendar Durations beside a number`,
+        },
+        corrupt: wrongTriple(`index`, [
+          [0, 1, 1],
+          [1, 0, -1],
+        ]),
       },
       {
         name: `orders a function after itself in a scan`,

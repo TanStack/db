@@ -2207,7 +2207,11 @@ function expectedIndexedScan(
 }
 
 const noSnapshot = `no snapshot`
-type Snapshot = Array<number> | string
+// A row the read owes is an insert, recorded as its key; any other change is
+// recorded with its type, so a delete in place of an insert differs.
+type Snapshot = Array<number | string> | string
+const changeEntry = (type: string, key: number): number | string =>
+  type === `insert` ? key : `${type} ${key}`
 type IndexedObservation = {
   iteration: Array<number>
   optimizedFirst: Snapshot
@@ -2241,16 +2245,18 @@ function firstPage(
   where: Func | undefined,
   orderBy: OrderBy,
   rankOptions: CompareOptions,
+  asType?: string,
 ): Snapshot | null {
   const reader =
     history.then === `none` && !history.computed
       ? findIndexForField(collection, [`rank`], rankOptions)
       : undefined
   if (!reader) return null
-  const delivered: Array<number> = []
+  const delivered: Array<number | string> = []
   const subscription = collection.subscribeChanges(
     (changes) => {
-      for (const change of changes) delivered.push(change.key)
+      for (const change of changes)
+        delivered.push(changeEntry(asType ?? change.type, change.key))
     },
     { includeInitialState: false, whereExpression: where },
   )
@@ -2269,11 +2275,14 @@ function firstPage(
  * The production path is the public Collection of `driveScan`, with the
  * history's index mode. A manual index exists before the optimistic changes,
  * so they reach it as changes. The cut is each snapshot's return. A snapshot
- * that throws, or returns no array, is an observation for the check.
+ * that throws, or returns no array, is an observation for the check. Each
+ * change is recorded with its type unless it is an insert; `asType` is a
+ * calibration's wrong change type.
  */
 async function driveIndexedScan(
   history: ReadonlyHistory<IndexedScanCase>,
   observe: (checkpoint: string, value: unknown) => void,
+  asType?: string,
 ): Promise<void> {
   const rankOptions = {
     ...history.term,
@@ -2307,7 +2316,8 @@ async function driveIndexedScan(
           return (
             collection
               .currentStateAsChanges({ where, ...options })
-              ?.map(({ key }) => key) ?? noSnapshot
+              ?.map(({ key, type }) => changeEntry(asType ?? type, key)) ??
+            noSnapshot
           )
         } catch (error) {
           return `threw ${String(error)}`
@@ -2324,7 +2334,14 @@ async function driveIndexedScan(
         bounded: snapshot({ orderBy, limit: history.limit }),
         unbounded: snapshot({ orderBy }),
         optimizedWhere: where ? snapshot({ optimizedOnly: true }) : null,
-        page: firstPage(collection, history, where, orderBy, rankOptions),
+        page: firstPage(
+          collection,
+          history,
+          where,
+          orderBy,
+          rankOptions,
+          asType,
+        ),
         requested: snapshot({ orderBy, limit: history.requestedLimit }),
       } satisfies IndexedObservation)
       for (const state of expectedIndexedScan(history, iteration).reached)
@@ -2369,6 +2386,8 @@ function checkIndexedScan(
       entry.checkpoint,
       law,
       snapshot.map((key, at) => {
+        // A change other than an insert is never an owed row.
+        if (typeof key === `string`) return key
         const found = expected.passing.get(key)
         return !found
           ? `${key} does not pass where`
@@ -2698,6 +2717,15 @@ oracleProperty({
       history: { constructed: `the index leads with a row without the tag` },
       corrupt: (trace) =>
         trace.filter(({ checkpoint }) => checkpoint !== `reach`),
+    },
+    {
+      // Every row that each snapshot returns arrives as a delete; the first
+      // snapshot judged is the optimized first read.
+      name: `returns each row as a delete`,
+      law: `optimized only`,
+      history: { constructed: `the index leads with a row without the tag` },
+      driver: (history, observe) =>
+        driveIndexedScan(history, observe, `delete`),
     },
     {
       name: `returns the indexed leader that WHERE rejects`,

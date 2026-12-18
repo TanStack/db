@@ -1803,3 +1803,47 @@ three open questions of the fourth round.
 - **M26:** an allowance. No law makes a demand key's text stable across
   releases; a changed key misses its persisted coverage and reads from the
   network.
+
+## Sixth review fixes (2026-12-18)
+
+The CodeRabbit review of `ca5fd19df` had 16 items: 13 inline, one
+architecture note, one additional comment and one pre-merge warning.
+Maintainer decisions, 2026-12-17 and 2026-12-18: keep the eager order-term
+evaluation of a SQLite read (R3-06, core parity: a live query evaluates every
+order term for every row); a delete that throws inside an ambient `mutate`
+is a stated limit (R3-X1); the identical-symbol comparator shortcut is an
+implementation choice (R3-11, a stated limit); equal-field calendar Durations
+tie in both comparators (R3-12); a cursor boundary whose read throws makes
+`getLoadSubsetDemandKey` throw that error (M599).
+
+- **R3-10:** a symbol or function boundary made `getLoadSubsetDemandKey`
+  throw `UnhashableQueryIRError`, and core sends both (`buildCursorCurrent`
+  builds `eq(expr, value)` for any non-object). `ir-identity.cursor-boundary`
+  now generates local and registered symbols, functions, and a boundary whose
+  read throws. On the unchanged code 19 of 135 identity units failed. Every
+  value that canonicalization refuses as unhashable is now keyed by its
+  runtime reference identity; any other error is rethrown.
+- **R3-12:** the total-order check now owes 0 for two calendar Durations of
+  equal fields, in a scan and in an index. Production already returned 0; the
+  authored mutant `calendar-duration-scan-always-throws` and two identity-order
+  calibrations fail it.
+- **R3-13:** the indexed snapshot driver records the change type, so a
+  delete in place of an insert fails `optimized only`.
+- **R3-07:** the lexical continuation witness now uses `'1'`, which the old
+  predicates drop; `'3'` passed them.
+- **R3-08:** `limit-admission` observes the wire's own outcome before the
+  adapter reads the request, and owns the wire entry points; the mutant
+  `wire-limit-unchecked` survived before and is killed now.
+- **R3-09:** `CountingDriver` counts every Collection SELECT when it enters
+  the driver, so a SELECT that SQLite refuses still counts; a calibration
+  that sends one is rejected now and was accepted before.
+- **R3-01 to R3-05:** changeset wording (boundaries that tie share a key;
+  arrays of binary values; equal calendar Durations; the plain-object tie;
+  the predicate path of a `null` boundary).
+- **R3-A1:** the D6 limit, #2609. **R3-PM1:** the scope of slice 3 of #2491.
+- **Runs:** db gap runs `399fe2c66f43` (R3-10, 120 of 121 on changed
+  lines, M599 open), `2fe1164fbbc2` (R3-12, 114 of 114) and `b49561b34b1f`
+  (M599 killed, 7 of 7 on the changed lines of `ir-stable-identity.ts`), with
+  all 126 db oracle files passing; authored mutants `e259d9a2fb8f`. SQLite
+  gap run `c3e1eca07861`: all 24 oracle files pass, 80 of 80 on changed lines;
+  authored mutants `2fabe9c88d81` (before) and `c13e7a5841e6` (after).

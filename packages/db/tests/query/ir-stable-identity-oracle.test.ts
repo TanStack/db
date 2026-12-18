@@ -67,7 +67,7 @@ import type { CursorExpressions, LoadSubsetOptions } from '../../src/types.js'
 function checkIdentityRelations<TPlan>(
   _plan: TPlan,
   trace: ReadonlyArray<Observation>,
-  expected: Readonly<Record<string, boolean | null>>,
+  expected: Readonly<Record<string, boolean | string | null>>,
 ): Verdict {
   for (const [checkpoint, relation] of Object.entries(expected)) {
     const observation = trace.find((entry) => entry.checkpoint === checkpoint)
@@ -619,7 +619,16 @@ describe(`semantic expression identity`, () => {
 // The model reads the sorting law, not the key encoder. Numbers, bigints,
 // booleans (0 and 1) and Dates (their timestamp) compare by numeric value,
 // invalid Dates tie NaN at the end of that class, null and undefined tie, and
-// lexical strings compare by code units. Two boundaries that do not tie order
+// lexical strings compare by code units. Symbols follow every other kind and
+// order by their runtime identity, so a symbol ties only itself: a live query
+// ordered by a symbol column sends its last row's symbol as the boundary, and
+// a local symbol and a registered one (`Symbol.for`) with one description
+// are two boundaries. Core sends a function boundary as well, for which it
+// builds an equality predicate; two functions of different source text do not
+// tie. A direct caller can send a boundary that core never sends, a plain
+// object or an array, and reading one can throw (a getter): the key then
+// throws that same error, so a request no key can name fails at once instead
+// of sharing an identity-named entry. Two boundaries that do not tie order
 // some row differently, so their keys must differ; a cursor without a boundary
 // differs from every cursor with one, an undefined boundary included. Two
 // boundaries of one kind and one value ask for the same rows and must share a
@@ -640,6 +649,10 @@ type BoundaryKind =
   | `Date`
   | `invalid Date`
   | `string`
+  | `local symbol`
+  | `registered symbol`
+  | `function`
+  | `throwing read`
 type BoundarySlot = { kind: BoundaryKind; value: number }
 type CursorPlan = {
   from: number
@@ -682,11 +695,47 @@ const boundaryKinds: ReadonlyArray<BoundaryKind> = [
   `Date`,
   `invalid Date`,
   `string`,
+  `local symbol`,
+  `registered symbol`,
+  `function`,
+  `throwing read`,
 ]
+// The error that reading a `throwing read` boundary throws: a plain object
+// for an even slot value and an array for an odd one, each with a getter.
+const boundaryReadError = `boundary read failed`
+const throwingRead = (value: number): unknown => {
+  const target: object = value % 2 === 0 ? {} : []
+  return Object.defineProperty(target, value % 2 === 0 ? `at` : `0`, {
+    enumerable: true,
+    get() {
+      throw new Error(boundaryReadError)
+    },
+  })
+}
+// A pair owes the read's error when either request's boundary throws; the
+// driver records only that error.
+const throwsOnRead = ({ first, second }: DemandPair) =>
+  [first, second].some(
+    ({ cursor }) => cursor?.boundary.kind === `throwing read`,
+  )
+const readFailure = { error: `Error: ${boundaryReadError}` }
+// One local symbol and one function per slot value, made once, so a slot
+// names the same value in both requests: neither has a separately built copy.
+// The functions' source texts differ, so no two of them tie.
+const localSymbols = [-2, -1, 0, 1, 2].map((value) => Symbol(`b${value}`))
+const boundaryFunctions = [() => -2, () => -1, () => 0, () => 1, () => 2]
 const smallOption = (max: number) =>
   fc.option(fc.integer({ min: 0, max }), { nil: null })
 const boundarySlotArbitrary: fc.Arbitrary<BoundarySlot> = fc.record({
   kind: fc.constantFrom(...boundaryKinds),
+  value: fc.integer({ min: -2, max: 2 }),
+})
+// The demand-field properties compare keys, so their boundaries are the ones
+// a key can name; ir-identity.cursor-boundary owns a read that throws.
+const keyedBoundarySlotArbitrary: fc.Arbitrary<BoundarySlot> = fc.record({
+  kind: fc.constantFrom(
+    ...boundaryKinds.filter((kind) => kind !== `throwing read`),
+  ),
   value: fc.integer({ min: -2, max: 2 }),
 })
 const demandPlanArbitrary: fc.Arbitrary<DemandPlan> = fc.record({
@@ -699,7 +748,7 @@ const demandPlanArbitrary: fc.Arbitrary<DemandPlan> = fc.record({
       from: fc.integer({ min: 0, max: 1 }),
       current: fc.integer({ min: 0, max: 1 }),
       lastKey: smallOption(1),
-      boundary: boundarySlotArbitrary,
+      boundary: keyedBoundarySlotArbitrary,
     }),
     { nil: null },
   ),
@@ -761,6 +810,14 @@ function boundaryValue({ kind, value }: BoundarySlot): unknown {
       return new Date(Number.NaN)
     case `string`:
       return String(value)
+    case `local symbol`:
+      return localSymbols[value + 2]
+    case `registered symbol`:
+      return Symbol.for(`b${value}`)
+    case `function`:
+      return boundaryFunctions[value + 2]
+    case `throwing read`:
+      return throwingRead(value)
   }
 }
 
@@ -778,6 +835,11 @@ function boundaryOrder(slot: BoundarySlot): string {
       return `numeric NaN`
     case `boolean`:
       return `numeric ${slot.value % 2 !== 0 ? 1 : 0}`
+    case `local symbol`:
+    case `registered symbol`:
+    case `function`:
+    case `throwing read`:
+      return `${slot.kind} ${slot.value}`
     default:
       return `numeric ${slot.value}`
   }
@@ -948,7 +1010,7 @@ describe(`loadSubset demand identity`, () => {
     law: {
       statement: `For every two loadSubset requests, the demand keys are equal exactly when the requests ask for the same data: the same WHERE, order, limit and offset (an offset of 0 as none), and no cursor or cursors with the same predicates, last key and boundary.`,
       authority: `The query-collection guide (Using Query Key Builders): filters, ordering, limits, offsets and cursor hints distinguish cache entries when they change the requested data, limit 0 included. getLoadSubsetDemandKey: "the exact semantic identity of a loadSubset request", and equivalent data demands reuse one cache entry. ir-identity.cursor-boundary decides boundaries.`,
-      limits: `A WHERE of one equality on 0 or 1, an order on one field in either direction, limits and offsets of 0 to 2, cursor predicates on 0 or 1, numeric last keys, and the boundary grammar of ir-identity.cursor-boundary. Owner fields (signal, subscription, refetch, generation) are not generated. Pairs whose boundaries tie across kinds leave the key relation open.`,
+      limits: `A WHERE of one equality on 0 or 1, an order on one field in either direction, limits and offsets of 0 to 2, cursor predicates on 0 or 1, numeric last keys, and the boundary grammar of ir-identity.cursor-boundary without a boundary whose read throws, which that law owns. Owner fields (signal, subscription, refetch, generation) are not generated. Pairs whose boundaries tie across kinds leave the key relation open.`,
     },
     owns: ['src/query/ir-stable-identity.ts#getLoadSubsetDemandKey'],
     histories: {
@@ -1209,9 +1271,9 @@ describe(`cursor boundary demand identity`, () => {
   oracleProperty({
     id: `ir-identity.cursor-boundary`,
     law: {
-      statement: `For every two loadSubset requests that differ only in their cursor boundary, the demand keys are equal when neither cursor has a boundary or both boundaries are one value of one kind, and differ when only one cursor has a boundary (an undefined boundary included) or the two boundaries do not tie under the sorting law.`,
-      authority: `CursorExpressions.boundary in types.ts: an adapter that orders with core's comparator selects the boundary's tie group and the rows after it, so the boundary is request data, and DemandKey is the "exact identity for one loadSubset demand". getLoadSubsetDemandKey: equivalent data demands reuse one cache entry. The sorting law (docs/guides/sorting.md) decides which boundaries tie. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: the demand key includes the boundary, and a cursor without one differs from a cursor whose boundary is undefined.`,
-      limits: `Boundaries of the numeric class, nullish values, invalid Dates and lexical strings, built from -2..2, beside one fixed WHERE, order, limit and predicate pair. Two boundaries of different kinds that tie (2 and 2n, a Date and its timestamp, 1 and true, null and undefined) may share a key or not. Array, object, binary and Temporal boundaries, which core never sends, are not generated. The adapter's answers are not observed here; the relation between boundary and answer comes from the CursorExpressions contract.`,
+      statement: `For every two loadSubset requests that differ only in their cursor boundary, the demand keys are equal when neither cursor has a boundary or both boundaries are one value of one kind, and differ when only one cursor has a boundary (an undefined boundary included) or the two boundaries do not tie under the sorting law; when reading either boundary throws, getLoadSubsetDemandKey throws that same error.`,
+      authority: `CursorExpressions.boundary in types.ts: an adapter that orders with core's comparator selects the boundary's tie group and the rows after it, so the boundary is request data, and DemandKey is the "exact identity for one loadSubset demand". getLoadSubsetDemandKey: equivalent data demands reuse one cache entry. The sorting law (docs/guides/sorting.md) decides which boundaries tie. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: the demand key includes the boundary, and a cursor without one differs from a cursor whose boundary is undefined. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-18: a boundary whose read throws makes getLoadSubsetDemandKey throw that same error (AGENTS.md, "Code Weight and Fail-Fast Design").`,
+      limits: `Boundaries of the numeric class, nullish values, invalid Dates, lexical strings, local and registered symbols, and functions, built from -2..2, beside one fixed WHERE, order, limit and predicate pair. Two boundaries of different kinds that tie (2 and 2n, a Date and its timestamp, 1 and true, null and undefined) may share a key or not. Array and object boundaries are generated only as a direct caller's boundary whose read throws; other array, object, binary and Temporal boundaries, which core never sends, are not generated; two functions of one source text are not generated. The adapter's answers are not observed here; the relation between boundary and answer comes from the CursorExpressions contract.`,
     },
     owns: ['src/query/ir-stable-identity.ts#getLoadSubsetDemandKey'],
     histories: {
@@ -1227,6 +1289,9 @@ describe(`cursor boundary demand identity`, () => {
         `an undefined boundary beside a cursor without one`,
         `two boundaries that order rows differently`,
         `a boundary and a separately built copy`,
+        `a symbol boundary`,
+        `a function boundary`,
+        `a boundary whose read throws`,
       ],
       measured: [`two boundaries of two kinds that tie`],
       constructed: [
@@ -1269,6 +1334,60 @@ describe(`cursor boundary demand identity`, () => {
             copy: true,
           }),
         },
+        {
+          name: `a local symbol boundary in both requests`,
+          enters: [
+            `a boundary and a separately built copy`,
+            `a symbol boundary`,
+          ],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `local symbol`, value: base.first.value },
+            second: base.second,
+            copy: true,
+          }),
+        },
+        {
+          name: `a function boundary in both requests`,
+          enters: [
+            `a boundary and a separately built copy`,
+            `a function boundary`,
+          ],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `function`, value: base.first.value },
+            second: base.second,
+            copy: true,
+          }),
+        },
+        {
+          name: `a plain-object boundary whose read throws`,
+          enters: [`a boundary whose read throws`],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `throwing read`, value: 0 },
+            second: base.second,
+            copy: true,
+          }),
+        },
+        {
+          name: `an array boundary whose read throws beside a number`,
+          enters: [`a boundary whose read throws`],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `number`, value: base.first.value },
+            second: { kind: `throwing read`, value: 1 },
+            copy: false,
+          }),
+        },
+        {
+          name: `a local and a registered symbol of one description`,
+          enters: [
+            `two boundaries that order rows differently`,
+            `a symbol boundary`,
+          ],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `local symbol`, value: base.first.value },
+            second: { kind: `registered symbol`, value: base.first.value },
+            copy: false,
+          }),
+        },
       ],
     },
     resolve: ({ first, second, copy }): DemandPair => ({
@@ -1276,17 +1395,32 @@ describe(`cursor boundary demand identity`, () => {
       second: boundaryDemand(copy ? first : second),
     }),
     model: (pair) => {
+      if (throwsOnRead(pair)) return readFailure
       const relation = demandRelation(pair)
       const expected: Record<string, boolean | null> = { error: null }
       if (relation !== `open`) expected.sameDemandIdentity = relation === `same`
       return expected
     },
     reached: ({ first, second }) =>
-      boundaryStates({
-        first: first.cursor!.boundary,
-        second: second.cursor!.boundary,
-        copy: false,
-      }),
+      throwsOnRead({ first, second })
+        ? [`a boundary whose read throws`]
+        : [
+            ...boundaryStates({
+              first: first.cursor!.boundary,
+              second: second.cursor!.boundary,
+              copy: false,
+            }),
+            ...([first, second].some(({ cursor }) =>
+              cursor!.boundary.kind.endsWith(`symbol`),
+            )
+              ? [`a symbol boundary`]
+              : []),
+            ...([first, second].some(
+              ({ cursor }) => cursor!.boundary.kind === `function`,
+            )
+              ? [`a function boundary`]
+              : []),
+          ],
     driver: demandDriver(false),
     check: checkIdentityRelations,
     calibrations: [
@@ -1311,6 +1445,28 @@ describe(`cursor boundary demand identity`, () => {
         law: `identity relations`,
         history: { constructed: `a Date boundary and its copy` },
         corrupt: corruptSameDemandIdentity(false),
+      },
+      {
+        // The identity fallback applied to every refused read: the key
+        // returns, naming the boundary by its runtime identity.
+        name: `rejects a key that names a boundary whose read throws by identity`,
+        law: `identity relations`,
+        history: { constructed: `a plain-object boundary whose read throws` },
+        corrupt: (trace) => [
+          ...trace.filter(({ checkpoint }) => checkpoint !== `error`),
+          { checkpoint: `sameDemandIdentity`, value: false },
+          { checkpoint: `first unconstrained`, value: false },
+          { checkpoint: `second unconstrained`, value: false },
+          { checkpoint: `error`, value: null },
+        ],
+      },
+      {
+        name: `rejects a key that reads a symbol by its description`,
+        law: `identity relations`,
+        history: {
+          constructed: `a local and a registered symbol of one description`,
+        },
+        corrupt: corruptSameDemandIdentity(true),
       },
     ],
   })

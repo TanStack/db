@@ -48,7 +48,8 @@ import { CountingDriver } from './sqlite-boolean-arity-support'
  * beyond the range, and Dates valid, at the time-value edges, and invalid.
  * The driver runs the real adapter against `node:sqlite` with the counting
  * driver, and observes whether the call rejected and, when it did, how many
- * Collection SELECTs ran first. Which rows an admitted WHERE returns is the
+ * Collection SELECTs it started first, counted before SQLite prepares each
+ * one, so a SELECT that SQLite refuses to bind still counts. Which rows an admitted WHERE returns is the
  * boolean-arity oracle's.
  *
  * Limits: ordinary loads only, without `orderBy`, a limit, or a cursor;
@@ -233,9 +234,12 @@ const rows = [
   { id: `y`, n: 2, a: [] },
 ]
 
+// `selectFirst` is a calibration's wrong adapter: it sends a Collection
+// SELECT, which SQLite rejects, before the adapter judges the literal.
 async function driver(
   { where }: History,
   observe: (checkpoint: string, value: unknown) => void,
+  selectFirst = false,
 ) {
   const counting = new CountingDriver()
   const adapter = new SQLiteCorePersistenceAdapter({ driver: counting })
@@ -251,12 +255,19 @@ async function driver(
       value: structuredClone(row),
     })),
   })
-  counting.reads = []
+  // Collection SELECTs are counted as they start, so one that SQLite itself
+  // rejects (a BigInt it cannot bind) counts as a read the call attempted.
+  counting.selects = 0
   try {
+    if (selectFirst)
+      await counting.query(
+        `SELECT key, value, metadata, row_version FROM rows WHERE n = ?`,
+        [-(2n ** 63n) - 1n],
+      )
     await adapter.loadSubset(target, { where: toIR(where) })
     observe(`loaded`, { rejected: false })
   } catch {
-    observe(`loaded`, { rejected: true, reads: counting.reads.length })
+    observe(`loaded`, { rejected: true, reads: counting.selects })
   } finally {
     counting.db.close()
   }
@@ -383,6 +394,13 @@ oracleProperty({
         constructed: `2^63 under a deep numeric path beside a scalar match`,
       },
       corrupt: loaded({ rejected: true, reads: 1 }),
+    },
+    {
+      // SQLite refuses the SELECT, so the call rejects after one SELECT.
+      name: `sends a SELECT that SQLite rejects`,
+      law: lawName,
+      history: { constructed: `-2^63 - 1 in a scalar comparison` },
+      driver: (history, observe) => driver(history, observe, true),
     },
     {
       name: `returns rows for an unbindable bare operand`,
