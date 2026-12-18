@@ -84,7 +84,7 @@ export const todos = createCollection(
 )
 ```
 
-`parse` receives each synced row. It must return a value with the same `id`. Use it to validate rows and convert values, for example to turn integers into booleans or ISO strings into dates.
+`parse` receives each synced row. It must return a value with the same `id` (or, with [`numericIds`](#integer-primary-keys), the same `id` as a number). Use it to validate rows and convert values, for example to turn integers into booleans or ISO strings into dates.
 
 Streams can take [parameters](https://docs.powersync.com/sync/streams/parameters), and an optional [priority override](https://docs.powersync.com/sync/streams/client-usage#priority-override):
 
@@ -93,6 +93,36 @@ streams: [{ name: 'list_todos', parameters: { list_id: listId }, priority: 1 }]
 ```
 
 A collection includes **all** synced rows of its table, whichever collection requested the stream they came from. A collection that only displays rows synced through other collections can leave `streams` empty. Filtering happens in your TanStack DB queries.
+
+### Integer Primary Keys
+
+PowerSync sends every row `id` as text. If your backend uses integer primary keys, convert `id` to a number in `parse` and set `numericIds: true`. The collection key is then a number, so integer foreign keys match it, for example in `eq(line.part_id, part.id)`.
+
+```ts
+import { createCollection } from '@tanstack/react-db'
+import { powerSyncCollectionOptions } from '@tanstack/powersync-direct-db-collection'
+import { z } from 'zod'
+
+const Part = z.object({
+  id: z.coerce.number(), // '5' from PowerSync becomes the key 5
+  name: z.string(),
+})
+type Part = z.infer<typeof Part>
+
+export const parts = createCollection(
+  powerSyncCollectionOptions<Part>({
+    client: powerSync,
+    table: 'parts',
+    streams: [{ name: 'parts' }],
+    numericIds: true,
+    parse: (row) => Part.parse(row),
+  }),
+)
+
+parts.get(5)
+```
+
+TypeScript requires `numericIds: true` when `parse` returns a number `id`, and rejects it otherwise. An `id` that may be either a string or a number is not supported. Numeric IDs must be safe JavaScript integers, and converting the number back to text must reproduce the PowerSync ID exactly: if `parse` returns any other number, synchronization stops as for any other `parse` error. Keep IDs as strings if they can exceed the safe integer range or contain leading zeros. Mutation handlers receive the numeric key.
 
 ## Querying
 
@@ -241,5 +271,6 @@ Errors surface through TanStack DB's collection status and `health` tree. See [L
 | `parse`            | Yes         | Converts a synced JSON row (including `id`) into the collection's row type.                       |
 | `streams`          | No          | Sync Streams to subscribe to while the collection syncs (eager mode).                             |
 | `getSubscriptions` | No          | Maps a query's load options to Sync Streams (on-demand mode). Cannot be combined with `streams`.  |
+| `numericIds`       | With number ids | Set to `true` when `parse` returns a number `id`. See [Integer Primary Keys](#integer-primary-keys). |
 | `id`               | No          | Unique identifier for the collection.                                                             |
 | `onInsert`, `onUpdate`, `onDelete` | No | Mutation handlers that upload writes to your backend.                                   |

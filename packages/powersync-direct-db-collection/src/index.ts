@@ -30,7 +30,20 @@ export {
   type TableListener,
 } from '@powersync/standalone-client'
 
-interface BaseCollectionOptions<T extends { id: string }> {
+/**
+ * The collection key: the type of the parsed row's `id`. It is a string unless
+ * `parse` converts `id` to a number.
+ */
+export type PowerSyncKey<T> = T extends { id: infer TId }
+  ? TId extends number
+    ? number
+    : string
+  : string
+
+interface BaseCollectionOptions<
+  T extends { id: string | number },
+  TKey extends string | number = PowerSyncKey<T>,
+> {
   id?: string
   client: PowerSyncClient
   /**
@@ -42,53 +55,73 @@ interface BaseCollectionOptions<T extends { id: string }> {
    * When multiple collections on the same client use the same table, all synced rows of that table are included.
    */
   table: string
-  /** Decode and validate PowerSync's JSON values into application values. */
+  /**
+   * Decode and validate PowerSync's JSON values into application values.
+   *
+   * The returned `id` must be the row's PowerSync id. With `numericIds`, it is
+   * the number whose decimal text is that id, for example `5` for `'5'`.
+   */
   parse: (row: Record<string, unknown>) => T
   onInsert?: CollectionConfig<
     T,
-    string,
+    TKey,
     never,
     PowerSyncCollectionUtils
   >['onInsert']
   onUpdate?: CollectionConfig<
     T,
-    string,
+    TKey,
     never,
     PowerSyncCollectionUtils
   >['onUpdate']
   onDelete?: CollectionConfig<
     T,
-    string,
+    TKey,
     never,
     PowerSyncCollectionUtils
   >['onDelete']
 }
 
-export type PowerSyncCollectionOptions<T extends { id: string }> =
-  BaseCollectionOptions<T> &
-    (
-      | {
-          /** Query-driven subscriptions; this is the default when getSubscriptions is provided. */
-          syncMode?: 'on-demand'
-          getSubscriptions: GetSubscriptions
-          streams?: never
-        }
-      | {
-          /**
-           * Streams to request while the collection is syncing, with all query filtering performed locally. May be
-           * empty when rows for this table are synced through other collections or default streams.
-           */
-          syncMode?: 'eager'
-          streams?: ReadonlyArray<StreamSubscription>
-          /**
-           * Whether to also request Sync Streams marked as `auto_subscribe: true` in the Sync Config.
-           *
-           * Defaults to false.
-           */
-          includeDefaultStreams?: boolean
-          getSubscriptions?: never
-        }
-    )
+/**
+ * PowerSync sends every row `id` as text. Set `numericIds: true` when `parse`
+ * converts `id` to a number, as for a backend with integer primary keys. The
+ * collection key is then the number. The option is required exactly when the
+ * parsed `id` is a number.
+ */
+type NumericIdsOption<TKey extends string | number> = TKey extends number
+  ? { numericIds: true }
+  : { numericIds?: false }
+
+type SyncModeOptions =
+  | {
+      /** Query-driven subscriptions; this is the default when getSubscriptions is provided. */
+      syncMode?: 'on-demand'
+      getSubscriptions: GetSubscriptions
+      streams?: never
+    }
+  | {
+      /**
+       * Streams to request while the collection is syncing, with all query filtering performed locally. May be
+       * empty when rows for this table are synced through other collections or default streams.
+       */
+      syncMode?: 'eager'
+      streams?: ReadonlyArray<StreamSubscription>
+      /**
+       * Whether to also request Sync Streams marked as `auto_subscribe: true` in the Sync Config.
+       *
+       * Defaults to false.
+       */
+      includeDefaultStreams?: boolean
+      getSubscriptions?: never
+    }
+
+type CollectionOptionsWithKey<
+  T extends { id: string | number },
+  TKey extends string | number,
+> = BaseCollectionOptions<T, TKey> & NumericIdsOption<TKey> & SyncModeOptions
+
+export type PowerSyncCollectionOptions<T extends { id: string | number }> =
+  CollectionOptionsWithKey<T, PowerSyncKey<T>>
 
 export type PowerSyncCollectionUtils = {
   /**
@@ -104,21 +137,36 @@ export type PowerSyncCollectionUtils = {
   confirmWrites: (options?: ConfirmWritesOptions) => Promise<void>
 }
 
-type PowerSyncConfig<T extends { id: string }> = CollectionConfig<
-  T,
-  string,
-  never,
-  PowerSyncCollectionUtils
-> & {
+type PowerSyncConfig<
+  T extends { id: string | number },
+  TKey extends string | number = PowerSyncKey<T>,
+> = CollectionConfig<T, TKey, never, PowerSyncCollectionUtils> & {
   utils: PowerSyncCollectionUtils
 }
 
 export function powerSyncCollectionOptions<T extends { id: string }>(
-  options: PowerSyncCollectionOptions<T>,
-): PowerSyncConfig<T> {
+  options: CollectionOptionsWithKey<T, string>,
+): PowerSyncConfig<T, string>
+export function powerSyncCollectionOptions<T extends { id: number }>(
+  options: CollectionOptionsWithKey<T, number>,
+): PowerSyncConfig<T, number>
+export function powerSyncCollectionOptions<
+  T extends { id: string | number },
+  Key extends string | number,
+>(options: CollectionOptionsWithKey<T, Key>): PowerSyncConfig<T, Key> {
   const { client } = options
+  const numericIds = options.numericIds === true
   const onDemand = options.getSubscriptions !== undefined
-  const sync: SyncConfig<T, string> = {
+  // The key of the row with PowerSync id `id`, or undefined when no parsed row
+  // can have that id: with numericIds, only canonical integer text round-trips.
+  const keyOf = (id: string): Key | undefined => {
+    if (!numericIds) return id as Key
+    const key = Number(id)
+    return Number.isSafeInteger(key) && String(key) === id
+      ? (key as Key)
+      : undefined
+  }
+  const sync: SyncConfig<T, Key> = {
     rowUpdateMode: 'full',
     sync: ({
       begin,
@@ -239,13 +287,25 @@ export function powerSyncCollectionOptions<T extends { id: string }>(
         changes: TableChanges,
         replace = replacePending && !onDemand,
       ) => {
-        const writes = [...changes].map(([id, row]) => {
-          if (row == null) return { type: 'delete' as const, key: id }
+        const writes: Array<
+          { type: 'delete'; key: Key } | { type: 'update'; value: T }
+        > = []
+        for (const [id, row] of changes) {
+          if (row == null) {
+            const key = keyOf(id)
+            // No parsed row can have a non-canonical id, so none is deleted.
+            if (key !== undefined) writes.push({ type: 'delete', key })
+            continue
+          }
           const value = options.parse({ ...row, id })
-          if (value.id !== id)
-            throw new Error('parse must preserve the PowerSync row id')
-          return { type: 'update' as const, value }
-        })
+          if (value.id !== keyOf(id))
+            throw new Error(
+              numericIds
+                ? 'With numericIds, parse must return the PowerSync row id as the safe integer it spells'
+                : 'parse must preserve the PowerSync row id',
+            )
+          writes.push({ type: 'update', value })
+        }
         if (!replace && !writes.length) return
         if (replace) replacePending = false
         begin()
@@ -338,7 +398,16 @@ export function powerSyncCollectionOptions<T extends { id: string }>(
   return {
     id: options.id,
     syncMode: onDemand ? 'on-demand' : 'eager',
-    getKey: (row) => row.id,
+    getKey: (row) => {
+      const { id } = row
+      if (numericIds ? !Number.isSafeInteger(id) : typeof id !== 'string')
+        throw new Error(
+          numericIds
+            ? 'With numericIds, a row id must be a safe integer'
+            : 'Row must have a string id; set numericIds for number ids',
+        )
+      return id as Key
+    },
     onInsert: options.onInsert,
     onUpdate: options.onUpdate,
     onDelete: options.onDelete,
