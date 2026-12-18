@@ -10,13 +10,19 @@ import { buildHealthTree, healthNode } from '../collection/health-tree.js'
 import { makeComparator } from '../utils/comparison.js'
 import { reportUncaught, runAllCallbacks } from '../utils/callbacks.js'
 import { isVirtualPropName } from '../virtual-props.js'
+import { isFailedStatus } from '../live-query-primitives.js'
 import { getWhereExpression } from './ir.js'
-import { equalityConjunct, equalityKey, readPath } from './equality-conjunct.js'
+import {
+  equalityConjunct,
+  equalityValue,
+  readPath,
+} from './equality-conjunct.js'
 import { compileExpression, toBooleanPredicate } from './compiler/evaluators.js'
 import { buildCompareOptions } from './compiler/order-by.js'
 import { createLiveQueryCollection } from './live-query-collection.js'
 import { registerPooledSource } from './pooled-source.js'
 import { POOLED_LIVE_QUERIES } from './live/internal.js'
+import type { EqualityValue } from './equality-conjunct.js'
 import type { BasicExpression, OrderBy, QueryIR } from './ir.js'
 import type { BaseQueryBuilder } from './builder/index.js'
 import type { Collection, CollectionImpl } from '../collection/index.js'
@@ -71,7 +77,8 @@ const EMPTY_GROUP: PartitionGroup = {
 }
 
 // Length-prefixed, so no two part lists share an encoding.
-function appendGroupKeyPart(groupKey: string, part: string): string {
+function appendGroupKeyPart(groupKey: string, value: EqualityValue): string {
+  const part = `${typeof value}:${value}`
   return `${groupKey}${part.length}:${part}`
 }
 
@@ -120,7 +127,7 @@ class Partition {
     if (row === undefined) return undefined
     let groupKey = ``
     for (const path of this.paths) {
-      const key = equalityKey(readPath(row, path))
+      const key = equalityValue(readPath(row, path))
       if (key === undefined) return undefined
       groupKey = appendGroupKeyPart(groupKey, key)
     }
@@ -394,7 +401,11 @@ class Partition {
   }
 }
 
-type Conjunct = { path: Array<string>; pathKey: string; literalKey: string }
+type Conjunct = {
+  path: Array<string>
+  pathKey: string
+  value: EqualityValue
+}
 
 type PoolableShape = {
   paths: Array<Array<string>>
@@ -430,21 +441,15 @@ function collectConjuncts(
     }
     return true
   }
-  const conjunct = equalityConjunctOf(expression, alias)
-  if (conjunct) out.push(conjunct)
-  else if (readsOnlyRow(expression, alias)) residual.push(expression)
-  else return false
-  return true
-}
-
-function equalityConjunctOf(
-  expression: BasicExpression,
-  alias: string,
-): Conjunct | undefined {
   const conjunct = equalityConjunct(expression, (ref) =>
     ref.path[0] === alias ? ref.path.slice(1) : undefined,
   )
-  return conjunct && { ...conjunct, pathKey: JSON.stringify(conjunct.path) }
+  if (conjunct) {
+    const { path, value } = conjunct
+    out.push({ path, value, pathKey: JSON.stringify(path) })
+  } else if (readsOnlyRow(expression, alias)) residual.push(expression)
+  else return false
+  return true
 }
 
 // Whether a row passes every residual conjunct, as a WHERE filter decides.
@@ -515,11 +520,11 @@ function poolableShape(query: QueryIR): PoolableShape | undefined {
   const paths: Array<Array<string>> = []
   let shapeKey = ``
   let groupKey = ``
-  for (const { path, pathKey, literalKey } of conjuncts) {
+  for (const { path, pathKey, value } of conjuncts) {
     paths.push(path)
     // Each JSON path delimits itself, so concatenation stays unambiguous.
     shapeKey += pathKey
-    groupKey = appendGroupKeyPart(groupKey, literalKey)
+    groupKey = appendGroupKeyPart(groupKey, value)
   }
   // Groups of one shape share a row order, so the order is part of it.
   if (orderKey) shapeKey += `|${orderKey}`
@@ -590,6 +595,25 @@ class PooledLiveQuery {
   // This view's share of its partition ends once, at its first cleanup.
   private released = false
   private collectionHold: { unsubscribe: () => void } | undefined = undefined
+  /**
+   * The rows a view shows while its source's first load has failed, as a
+   * live-query Collection does: none for a view created then (law 16), the
+   * rows it held for one created before, which take no later write (a query
+   * at `error` "no longer updates"). The hold shows `error` and lasts until a
+   * `reload()` of the view's own Collection loads the source again.
+   */
+  private hold: Map<string | number, Row> | undefined
+  // The failure a hold shows as the root's `error`, as a live-query
+  // Collection keeps its own failure after its source recovers through
+  // another query's reload.
+  private heldError: HealthProblem | null = null
+  // Set while a reload reconciles: changes the group delivers meanwhile wait
+  // behind the reconciliation, so each reaches a subscriber once.
+  private waiting: Array<() => void> | undefined = undefined
+  // The changes and status listeners of this view's own subscribers, which a
+  // reload that ends the hold brings the view's rows and status to.
+  private readonly deliveries = new Set<Listener>()
+  private readonly statusListeners = new Set<StatusListener>()
 
   constructor(
     readonly source: CollectionImpl<any, any, any, any, any>,
@@ -601,15 +625,40 @@ class PooledLiveQuery {
     private readonly passes: ((row: Row) => boolean) | undefined,
     private readonly alias: string,
   ) {
+    if (isFailedStatus(source.status)) this.holdRows(new Map())
     partition.retain(gcTime)
+    // Before any subscriber's listener, so a failure holds the rows first.
+    partition.statusListeners.add(this.holdAtFailure)
     registerPooledSource(this, source)
+  }
+
+  // A source failure holds the rows the view shows. A partition that ended
+  // is the cleanup's, not a failure: one that ended `cleaned-up` emptied its
+  // groups, and the view shows none of the rows it held either.
+  private readonly holdAtFailure: StatusListener = ({ status }) => {
+    const ended = this.partition.terminated
+    if (ended === `cleaned-up`) this.endHold()
+    else if (!this.hold && !ended && isFailedStatus(status))
+      this.holdRows(new Map(this.entries()))
+  }
+
+  private holdRows(rows: Map<string | number, Row>): void {
+    this.hold = rows
+    this.heldError = this.source._lifecycle.statusProblem
+  }
+
+  private endHold(): void {
+    this.hold = undefined
+    this.heldError = null
   }
 
   // Cleanup discards a view's state, as it does any Collection's (law 14).
   get status(): CollectionStatus {
-    return this.released
-      ? `cleaned-up`
-      : (this.partition.terminated ?? this.source.status)
+    if (this.released) return `cleaned-up`
+    const status = this.partition.terminated ?? this.source.status
+    return this.hold && !isFailedStatus(status) && !this.partition.terminated
+      ? `error`
+      : status
   }
 
   private endedProblem: HealthProblem | undefined
@@ -626,6 +675,7 @@ class PooledLiveQuery {
     // ended this view, for example when its source was cleaned up under it.
     const error =
       this.source._lifecycle.statusProblem ??
+      this.heldError ??
       (this.partition.terminated === `crashed`
         ? (this.endedProblem ??= problemOf([
             describeProblem(
@@ -654,18 +704,24 @@ class PooledLiveQuery {
     return this.partition.peek(this.groupKey)
   }
 
-  // A cleaned-up view's revisions never match a group's, which start at 0,
-  // so a reader that cached its rows reads them again.
+  // A cleaned-up or held view's revisions never match a group's, which
+  // start at 0, so a reader that cached its rows reads them again once a
+  // reload ends the hold.
+  private revision(groupRevision: number): number {
+    return this.released ? -1 : this.hold ? -2 : groupRevision
+  }
+
   get _stateRevision(): number {
-    return this.released ? -1 : this.group.revision
+    return this.revision(this.group.revision)
   }
 
   get _layoutRevision(): number {
-    return this.released ? -1 : this.group.layoutRevision
+    return this.revision(this.group.layoutRevision)
   }
 
   entries(): Iterable<[string | number, Row]> {
     if (this.released) return []
+    if (this.hold) return this.hold.entries()
     const rows = this.group.rows.entries()
     const passes = this.passes
     return passes ? [...rows].filter(([, row]) => passes(row)) : rows
@@ -677,14 +733,22 @@ class PooledLiveQuery {
   ): { unsubscribe: () => void } {
     // A released partition refills its group here, so seed the filter after.
     this.partition.subscribe()
-    const listener = this.passes ? this.filterChanges(callback) : callback
+    const deliver = this.passes ? this.filterChanges(callback) : callback
+    // A held view delivers none of its group's changes.
+    const listener: Listener = (changes) => {
+      if (this.hold) return
+      if (this.waiting) this.waiting.push(() => deliver(changes))
+      else deliver(changes)
+    }
     const group = this.partition.group(this.groupKey)
     this.partition.addListener(group, listener)
+    this.deliveries.add(deliver)
     this.listenerCount++
     let subscribed = true
     const unsubscribe = () => {
       if (!subscribed) return
       subscribed = false
+      this.deliveries.delete(deliver)
       this.partition.removeListener(group, listener)
       if (--this.listenerCount === 0) {
         this.collectionHold?.unsubscribe()
@@ -752,9 +816,68 @@ class PooledLiveQuery {
         if (!this.partition.terminated) listener(change as never)
       })
     if (event !== `status:change`) return this.source.on(...args)
+    // Each event shows this view's own status, which a held view keeps.
+    const own: StatusListener = (change) =>
+      (listener as StatusListener)({ ...change, status: this.status })
     const listeners = this.partition.statusListeners
-    listeners.add(listener as StatusListener)
-    return () => listeners.delete(listener as StatusListener)
+    listeners.add(own)
+    this.statusListeners.add(own)
+    return () => {
+      listeners.delete(own)
+      this.statusListeners.delete(own)
+    }
+  }
+
+  /**
+   * The public Collection's `reload()`: reloads this view's live-query
+   * Collection, which reloads its source. The view itself, which observers
+   * read, has no reload of its own. Once the source has loaded again, a held view shows its group's rows:
+   * each status listener gets the change, and each subscriber the changes
+   * from the held rows.
+   */
+  async reloadPublicCollection(): Promise<void> {
+    await this.materialize().reload()
+    const held = this.hold
+    if (!held || isFailedStatus(this.source.status)) return
+    // One reconciliation, from the held rows to the group's rows now, as the
+    // group's own changes. A write a listener makes meanwhile waits behind it.
+    const rows = this.group.rows
+    const changes: Array<ChangeMessage<Row, string | number>> = []
+    for (const [key, value] of held)
+      if (!rows.has(key)) changes.push({ type: `delete`, key, value })
+    for (const [key, value] of rows.entries()) {
+      const previousValue = held.get(key)
+      if (previousValue === value) continue
+      changes.push(
+        previousValue
+          ? { type: `update`, key, value, previousValue }
+          : { type: `insert`, key, value },
+      )
+    }
+    const waiting: Array<() => void> = (this.waiting = [])
+    this.endHold()
+    // The status first, so a listener that reads the health tree with it
+    // sees the view's new status, then the rows. Each listener gets its own
+    // call, and a throw is reported uncaught, as from a Collection's emitter.
+    const change = {
+      type: `status:change` as const,
+      collection: this as unknown as Collection,
+      previousStatus: `error` as const,
+      status: this.status,
+    }
+    for (const listener of [...this.statusListeners])
+      try {
+        listener(change)
+      } catch (error) {
+        reportUncaught(error)
+      }
+    try {
+      if (changes.length > 0)
+        for (const deliver of [...this.deliveries]) deliver(changes)
+    } finally {
+      this.waiting = undefined
+      for (const run of waiting) run()
+    }
   }
 
   preload(): Promise<void> {
@@ -770,6 +893,7 @@ class PooledLiveQuery {
       (this.collection?._lifecycle.hasStartedCleanup() ?? true)
     ) {
       this.released = true
+      this.partition.statusListeners.delete(this.holdAtFailure)
       this.partition.releaseView()
     }
     return cleanup
@@ -801,6 +925,8 @@ class PooledLiveQuery {
 // The observer reads the view itself; users get the live-query Collection.
 const forwardToCollection: ProxyHandler<PooledLiveQuery> = {
   get(view, property) {
+    // A reload must also end the view's hold over a failed source.
+    if (property === `reload`) return () => view.reloadPublicCollection()
     const collection = view.materialize()
     const value = Reflect.get(collection, property, collection)
     return typeof value === `function` ? value.bind(collection) : value

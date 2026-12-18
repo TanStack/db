@@ -1694,8 +1694,11 @@ export class CollectionConfigBuilder<
 
       const lazyCallbacks = this.lazySourcesCallbacks[sourceId]
       if (lazyCallbacks) {
-        lazyCallbacks.setDemand = (plan, keys) =>
-          collectionSubscriber.setDemand(subscription, plan, keys)
+        lazyCallbacks.setDemand = (
+          plan: Parameters<typeof collectionSubscriber.setDemand>[1],
+          keys: ReadonlySet<unknown>,
+        ) => collectionSubscriber.setDemand(subscription, plan, keys)
+        lazyCallbacks.readonlyKeys = true
         for (const plan of lazyCallbacks.plans ?? []) {
           // A window requested before start with a nonzero offset can drop
           // the rows a static filter names, so it gets no static demand.

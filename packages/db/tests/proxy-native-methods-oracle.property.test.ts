@@ -1,7 +1,9 @@
 import { describe, expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
-import { withChangeTracking } from '../src/proxy'
-import { oracleProperty, pass, violation } from './oracle-config.js'
+import { createChangeProxy, withChangeTracking } from '../src/proxy'
+import { asProductionError } from './oracle-error-observation'
+import { registerReplacement } from './proxy-replacement-oracle'
+import { differs, oracleProperty, pass, violation } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -328,4 +330,142 @@ describe(`typed-array methods behave like native typed arrays`, () => {
         : violation(`complete history`, `the typed-array call did not return`)
     },
   })
+})
+
+registerReplacement({
+  id: `proxy.replacement-native`,
+  owns: [`src/proxy.ts`],
+  edits: {
+    fill: (row, original) => {
+      row.list.fill(original.item)
+      row.list[0]!.x++
+    },
+    at: (row) => row.list.at(0)!.x++,
+    reverse: (row) => row.list.reverse()[1]!.x++,
+  },
+})
+
+// At a typed-array root there is no containing field. A native mutator
+// reports the whole copy. A direct index write reports that index alone.
+// Distinct adjacent values ensure that all three operations change the first byte.
+const operations = [`reverse`, `index`, `subarray`, 'left', 'right'] as const
+oracleProperty({
+  id: `proxy.typed-root`,
+  law: {
+    statement: `For every byte draft, reversing the root or its full subarray and copying overlapping ranges report the native array. A single index write reports that index. The input bytes survive each edit.`,
+    authority: `The native method law above and createChangeProxy's whole-copy report for a native mutation with no assigned property.`,
+    limits: `A Uint8Array root with two consecutive bytes and one edit. An overlapping copy adds a third byte equal to the first.`,
+  },
+  owns: [`src/proxy.ts`],
+  histories: {
+    arbitrary: fc.record({
+      op: fc.constantFrom(...operations),
+      x: fc.nat(254),
+    }),
+    states: operations,
+    constructed: operations.map((op) => ({
+      name: op,
+      enters: [op],
+      build: (base: { op: (typeof operations)[number]; x: number }) => ({
+        ...base,
+        op,
+      }),
+    })),
+    fixed: [{ name: 'right overlap', history: { op: 'right' as const, x: 1 } }],
+    runs: 100,
+    fixedSeeds: [2491],
+  },
+  // Native set takes its source before the first write, in either direction.
+  model: ({ op, x }) =>
+    op === 'left' || op === 'right'
+      ? {
+          stored: [x, x + 1, x],
+          kind: 'Uint8Array',
+          entries: Object.entries(
+            op === 'left' ? [x + 1, x, x] : [x, x, x + 1],
+          ),
+        }
+      : {
+          stored: [x, x + 1],
+          kind: op === `index` ? `record` : `Uint8Array`,
+          entries:
+            op !== `index`
+              ? [
+                  [`0`, x + 1],
+                  [`1`, x],
+                ]
+              : [[`0`, x + 1]],
+        },
+  driver: ({ op, x }, observe) => {
+    try {
+      const stored =
+        op === 'left' || op === 'right'
+          ? Uint8Array.of(x, x + 1, x)
+          : Uint8Array.of(x, x + 1)
+      const { proxy, getChanges } = createChangeProxy(stored)
+      if (op === 'left') proxy.set(proxy.subarray(1), 0)
+      else if (op === 'right') proxy.set(proxy.subarray(0, 2), 1)
+      else if (op === `reverse`) proxy.reverse()
+      else if (op === `subarray`) proxy.subarray(0).reverse()
+      else proxy[0] = x + 1
+      const patch = getChanges()
+      observe(`reach`, op)
+      observe(`report`, {
+        stored: [...stored],
+        kind:
+          Object.getPrototypeOf(patch) === Object.prototype
+            ? `record`
+            : patch.constructor.name,
+        entries: Object.entries(patch),
+      })
+    } catch (error) {
+      observe(`report`, asProductionError(error))
+    }
+  },
+  check: (_, trace, expected) =>
+    differs(`report`, `typed root`, trace.at(-1)?.value, expected) ?? pass,
+  calibrations: [
+    {
+      name: `index write moved to another byte`,
+      law: `typed root`,
+      history: { constructed: `index` },
+      corrupt: (trace, { x }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), entries: [[`1`, x + 1]] },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `typed array in place of index record`,
+      law: `typed root`,
+      history: { constructed: `index` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), kind: `Uint16Array` },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `mutator loses array type`,
+      law: `typed root`,
+      history: { constructed: `reverse` },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `report`
+            ? {
+                ...entry,
+                value: { ...(entry.value as object), kind: `record` },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

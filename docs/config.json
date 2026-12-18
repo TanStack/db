@@ -35,6 +35,10 @@
           "to": "guides/live-queries"
         },
         {
+          "label": "Sorting",
+          "to": "guides/sorting"
+        },
+        {
           "label": "SSR and Hydration",
           "to": "guides/ssr"
         },
