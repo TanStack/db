@@ -1022,6 +1022,18 @@ export class CollectionSubscription
     )
   }
 
+  /**
+   * The source shows a failed first load (status `error`, or `crashed`):
+   * newly requested demand stays detached with no adapter request until the
+   * source's restart or next replay requests it (ARCHITECTURE law 16).
+   */
+  public get hasFailedFirstLoad(): boolean {
+    return (
+      this.collection.config.syncMode === `on-demand` &&
+      isFailedStatus(this.collection.status)
+    )
+  }
+
   setOrderByIndex(index: IndexReader<any>) {
     this.orderByIndex = index
   }

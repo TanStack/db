@@ -469,6 +469,179 @@ async function expectDemandReactivationRetriesAfterReleaseFailure(
   ])
 }
 
+// The retention half of the churn law, at the acquisition boundary. Every
+// adapter request, unload, and acquisition-signal abort the driver can see.
+type ReplayRetentionTrace = {
+  requests: Array<Array<number>>
+  unloads: Array<Array<number>>
+  // The retired key's replay acquisition: a retired segment leaves at once.
+  retiredReplayLoadAbortedAtContraction: boolean
+  // The superseded segment's replay acquisition at each later cut. The churn
+  // law holds it until the retried union applies, wherever the replay's
+  // verdict lands between those cuts. The retry's own start is a cut too:
+  // a replacement retires the superseded coverage only at its applied
+  // settlement, never when the retry is issued.
+  supersededReplayLoadAborted: {
+    afterRejection: boolean
+    afterVerdict: boolean
+    atRetryStart: boolean
+    afterRetryApplies: boolean
+  }
+  // Every unload through the retry's start: the failed replacement's own
+  // dead lease leaves with the demand change; the superseded lease stays.
+  unloadsAtRetryStart: Array<Array<number>>
+}
+
+// Drives the demand controller against a real subscription's public truncate
+// replay: established growth, the replay's lease handoff, a churn
+// contraction that starts the union replacement during the open replay, the
+// union's rejection, the verdict, and the retry. It records the trace; the
+// model states the lawful trace from the history and the churn law alone.
+async function driveReplayReplacementRetention(churn: {
+  established: ReadonlyArray<number>
+  retire: number
+  growth: number
+}): Promise<ReplayRetentionTrace & { cleanupErrors?: ReadonlyArray<string> }> {
+  const requests: Array<{
+    deferred: Deferred<void>
+    outcome: Promise<void>
+    keys: Array<number>
+    signal: AbortSignal | undefined
+  }> = []
+  const unloads: Array<Array<number>> = []
+  let childParams!: {
+    begin: () => void
+    commit: () => void
+    truncate: (options?: { markReady?: boolean }) => void
+    markReady: () => void
+  }
+  const comments = createCollection<Comment>({
+    id: nextCollectionId(`temporal-replay-retention-comments`),
+    getKey: (comment) => comment.id,
+    syncMode: `on-demand`,
+    sync: {
+      sync: (params) => {
+        childParams = params
+        params.markReady()
+        return {
+          loadSubset: (options) => {
+            const deferred = createDeferred<void>()
+            const outcome = deferred.promise.then(() => {
+              if (!options.signal?.aborted) params.markReady()
+            })
+            requests.push({
+              deferred,
+              outcome,
+              keys: correlationKeys([options], `postId`),
+              signal: options.signal,
+            })
+            return outcome
+          },
+          unloadSubset: (options) => {
+            unloads.push(correlationKeys([options], `postId`))
+          },
+        }
+      },
+    },
+  })
+  const subscription = comments.subscribeChanges(() => {}, {
+    includeInitialState: false,
+  })
+  const controller = new SubsetDemandController()
+  const plan: LazyDemandPlan = {
+    SubsetDemandController,
+    id: `replay-retention`,
+    path: [`postId`],
+    collectionId: comments.id,
+    initialKeys: new Set(),
+  }
+  const settle = async (index: number, ready: Promise<unknown> | true) => {
+    requests[index]!.deferred.resolve()
+    await requests[index]!.outcome
+    if (ready instanceof Promise) await ready
+    await flushPromises()
+  }
+  return retainOracleCleanupObservation(async (): Promise<
+    ReplayRetentionTrace & { cleanupErrors?: ReadonlyArray<string> }
+  > => {
+    const kept = churn.established.filter((key) => key !== churn.retire)
+    const union = [...kept, churn.growth]
+    for (let size = 1; size <= churn.established.length; size++) {
+      const update = controller.setDemand(
+        subscription,
+        plan,
+        new Set(churn.established.slice(0, size)),
+      )
+      await settle(requests.length - 1, update.ready)
+    }
+
+    // The truncate replay re-acquires every established segment in demand
+    // order and holds publication until the replay's loads settle.
+    childParams.begin()
+    childParams.truncate({ markReady: false })
+    childParams.commit()
+    await flushPromises()
+    const replayAt = (key: number) =>
+      requests[churn.established.length + churn.established.indexOf(key)]!
+    const replayedRetired = replayAt(churn.retire)
+    const replayedSuperseded = replayAt(kept[0]!)
+    const replacementIndex = churn.established.length * 2
+
+    // The contraction starts one union replacement during the open replay:
+    // it supersedes the kept segments and retires the rest at once.
+    const replacement = controller.setDemand(subscription, plan, new Set(union))
+    if (!(replacement.ready instanceof Promise)) {
+      throw new Error(`Expected replacement demand to be asynchronous`)
+    }
+    const retiredReplayLoadAbortedAtContraction =
+      replayedRetired.signal?.aborted === true
+
+    // The union rejects while the replay's re-acquisition of the superseded
+    // segment is still held.
+    const failure = new Error(`replacement failed`)
+    requests[replacementIndex]!.deferred.reject(failure)
+    await requests[replacementIndex]!.outcome.catch(() => undefined)
+    await replacement.ready
+    await flushPromises()
+    const afterRejection = replayedSuperseded.signal?.aborted === true
+
+    // The replay's remaining held load settles: its verdict fails, and the
+    // superseded segment's acquisition stays live through it.
+    await settle(replacementIndex - 1, true)
+    const afterVerdict = replayedSuperseded.signal?.aborted === true
+
+    // A later demand retries the same union; the retried union's applied
+    // settlement retires the superseded coverage. At the retry's start the
+    // superseded lease must still be live and installed.
+    const retry = controller.setDemand(subscription, plan, new Set(union))
+    const atRetryStart = replayedSuperseded.signal?.aborted === true
+    const unloadsAtRetryStart = [...unloads]
+    await settle(requests.length - 1, retry.ready)
+    const afterRetryApplies = replayedSuperseded.signal?.aborted === true
+
+    return {
+      requests: requests.map(({ keys }) => keys),
+      unloads: [...unloads],
+      retiredReplayLoadAbortedAtContraction,
+      supersededReplayLoadAborted: {
+        afterRejection,
+        afterVerdict,
+        atRetryStart,
+        afterRetryApplies,
+      },
+      unloadsAtRetryStart,
+    }
+  }, [
+    () => {
+      for (const request of requests) request.deferred.resolve()
+      return Promise.allSettled(requests.map(({ outcome }) => outcome))
+    },
+    () => controller.clear(),
+    () => subscription.unsubscribe(),
+    () => comments.cleanup(),
+  ])
+}
+
 // Model D: source Collection readiness gates initial-query readiness only for
 // an eager source.
 //
@@ -2325,6 +2498,195 @@ describe(`includes temporal oracle`, () => {
         expectDemandReactivationRetriesAfterReleaseFailure(plan.keys),
       ),
     check: forwardAssertionJudgment,
+  })
+
+  // The churn law's retention half, at the moment the replacement rejects
+  // inside an open truncate replay. The replay's verdict, not the failed
+  // replacement, decides the superseded segments: their replay acquisitions
+  // stay live and installed until the verdict, the failed replacement stays
+  // held for the retry, and a later demand asks for the same union again and
+  // retires the superseded coverage only after the retried union applies.
+  // The model below reads the history's keys and the law; it never reads the
+  // controller's segment bookkeeping. The fixed history's `rejected union
+  // during an open truncate replay` cell reconstructs issue #2593's schedule.
+  // Limit: the truncate form of the barrier stands for the reload form, which
+  // shares `pendingTruncateReplacement`; the source-health churn and retry
+  // grammars exercise reload churn at the live-query boundary. The witness
+  // observes adapter requests, unloads, and acquisition-signal aborts, not
+  // controller segments; it does not check rows or publication.
+  oracleProperty({
+    id: `includes-temporal.replay-replacement-retention`,
+    law: {
+      statement: `A churn replacement that rejects while a truncate replay is open retires no established acquisition: the superseded segment's replay lease stays live and installed through the replay's verdict, and a later demand retries the same union and retires that coverage only after the retried union applies.`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md demand plane ("A failed or obsolete replacement cannot retire established coverage, and a retry requests the same union again") and normative law 10 ("A fragmented churn replacement retires prior coverage only after its union applies; failure preserves it"), stated at the start of this owner.`,
+      limits: `Two established single-key segments {1} and {2}, a truncate replay held open by deferred adapter loads, the contraction {1,2} to {2,3}, one rejected union, and a same-union retry. The truncate replay stands for the reload replay, which shares the barrier promise. No rows, publication, or provider scheduling claim.`,
+    },
+    owns: [
+      `src/query/live/subset-demand-controller.ts`,
+      `src/collection/subscription.ts`,
+    ],
+    histories: [
+      {
+        name: `rejected union during an open truncate replay retains coverage`,
+        established: [1, 2],
+        retire: 1,
+        growth: 3,
+      },
+    ],
+    label: ({ name }) => name,
+    resolve: (history) => ({ ...history }),
+    // The lawful trace from the history's keys and the churn law: growth
+    // loads each established key alone, the replay's handoff re-acquires and
+    // releases each one, the churn asks for the one current union, the
+    // rejected union retires nothing it superseded, and the retry asks for
+    // the same union and retires the failed replacement's dead lease with
+    // the change and the superseded segment only after the retried union
+    // applies.
+    model: ({ established, retire, growth }) => {
+      const kept = established.filter((key) => key !== retire)
+      const union = [...kept, growth]
+      return {
+        requests: [
+          ...established.map((key) => [key]),
+          ...established.map((key) => [key]),
+          union,
+          union,
+        ],
+        unloads: [...established.map((key) => [key]), [retire], union, kept],
+        retiredReplayLoadAbortedAtContraction: true,
+        supersededReplayLoadAborted: {
+          afterRejection: false,
+          afterVerdict: false,
+          atRetryStart: false,
+          afterRetryApplies: true,
+        },
+        unloadsAtRetryStart: [
+          ...established.map((key) => [key]),
+          [retire],
+          union,
+        ],
+      }
+    },
+    driver: async (plan, observe) => {
+      const { cleanupErrors, ...trace } =
+        await driveReplayReplacementRetention(plan)
+      observe(`retention trace`, trace)
+      if (cleanupErrors?.length) observe(`cleanup diagnostics`, cleanupErrors)
+    },
+    check: (_plan, trace, expected) =>
+      checkTemporalObservation(
+        trace,
+        `retention trace`,
+        `replay replacement retention`,
+        expected,
+      ),
+    calibrations: [
+      {
+        name: `a rejected replacement retires the superseded acquisition at once`,
+        history: {
+          enumerated: `rejected union during an open truncate replay retains coverage`,
+        },
+        law: `replay replacement retention`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retention trace`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReplayRetentionTrace),
+                    supersededReplayLoadAborted: {
+                      afterRejection: true,
+                      afterVerdict: true,
+                      atRetryStart: true,
+                      afterRetryApplies: true,
+                    },
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `a rejected replacement unloads the superseded lease before the verdict`,
+        history: {
+          enumerated: `rejected union during an open truncate replay retains coverage`,
+        },
+        law: `replay replacement retention`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retention trace`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReplayRetentionTrace),
+                    unloads: [[1], [2], [1], [2], [2, 3]],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `the retry requests only the uncovered key`,
+        history: {
+          enumerated: `rejected union during an open truncate replay retains coverage`,
+        },
+        law: `replay replacement retention`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retention trace`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReplayRetentionTrace),
+                    requests: [[1], [2], [1], [2], [2, 3], [3]],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `a retry retires the superseded acquisition at its start`,
+        history: {
+          enumerated: `rejected union during an open truncate replay retains coverage`,
+        },
+        law: `replay replacement retention`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retention trace`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReplayRetentionTrace),
+                    supersededReplayLoadAborted: {
+                      afterRejection: false,
+                      afterVerdict: false,
+                      atRetryStart: true,
+                      afterRetryApplies: true,
+                    },
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `a retry unloads the superseded lease at its start`,
+        history: {
+          enumerated: `rejected union during an open truncate replay retains coverage`,
+        },
+        law: `replay replacement retention`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `retention trace`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as ReplayRetentionTrace),
+                    unloadsAtRetryStart: [[1], [2], [1], [2], [2, 3]],
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 
   describe(`source Collection readiness gates only an eager source`, () => {

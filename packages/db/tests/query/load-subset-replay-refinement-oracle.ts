@@ -4052,11 +4052,16 @@ const failedReplayWitnesses: ReadonlyArray<ReplayWitness> = [
       'includeDemandFailures',
       'requestErrorChecks',
     ],
+    // The union replacement fails while the replay it joined still loads. A
+    // failed replacement cannot retire established coverage (law 10), so the
+    // replay's held loads settle explicitly here; only their settlement lets
+    // the replay's verdict report the failure this history checks.
     history: [
       { type: 'hold' },
       { type: 'truncateMarkers' },
       { type: 'move', id: 3, rank: 1 },
       { type: 'settle', ok: false, newest: true },
+      { type: 'settle', ok: true, keepHolding: false, newest: false },
     ],
     scenario: {
       ...ordinaryOrderedScenario,
