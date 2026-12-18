@@ -310,6 +310,7 @@ function isBinaryOp(name: string): boolean {
     `gte`,
     `lt`,
     `lte`,
+    `add`,
     `and`,
     `or`,
     `in`,
