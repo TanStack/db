@@ -33,6 +33,7 @@ import type {
 } from '../types.js'
 import type { CollectionImpl } from './index.js'
 import type { Deferred } from '../deferred.js'
+import type { WatchedPaths } from '../query/live/watched-paths.js'
 import type * as OrderedSnapshots from './ordered-snapshots.js'
 import type { OrderedSnapshotHost } from './ordered-snapshots.js'
 
@@ -80,6 +81,16 @@ export type CollectionSubscriptionOptions = {
   includeInitialState?: boolean
   /** Pre-compiled expression for filtering changes */
   whereExpression?: BasicExpression<boolean>
+  /** Static field paths read by this subscription's query. */
+  watchedPaths?: WatchedPaths | null
+  /** Returns whether this subscription can skip unchanged batches. */
+  canSkipBatch?: () => boolean
+  /** Per-subscription predicate to drop unchanged updates before `whereExpression`. */
+  skipUpdate?: (
+    key: string | number,
+    previousValue: unknown,
+    nextValue: unknown,
+  ) => boolean
   /** Callback to call when the subscription is unsubscribed */
   onUnsubscribe?: (event: SubscriptionUnsubscribedEvent) => void
   /** Callback for subset-load failures scoped to this subscription. */
@@ -245,6 +256,10 @@ export class CollectionSubscription
   private truncateReplacementPending = false
   private unsubscribed = false
   private defersAcquisition: boolean
+  /** @internal Static field paths read by this subscription's query. */
+  public readonly watchedPaths: WatchedPaths | null | undefined
+  /** @internal Returns whether this subscription can skip unchanged batches. */
+  public readonly canSkipBatch: (() => boolean) | undefined
 
   /** @internal The live query or Effect this subscription reads for. */
   public get owner(): CollectionSubscriptionOptions[`owner`] {
@@ -266,6 +281,8 @@ export class CollectionSubscription
   ) {
     super()
     this.defersAcquisition = options.deferAcquisition === true
+    this.watchedPaths = options.watchedPaths
+    this.canSkipBatch = options.canSkipBatch
     if (options.onUnsubscribe) {
       this.on(`unsubscribed`, options.onUnsubscribe)
     }

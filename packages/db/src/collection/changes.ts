@@ -7,6 +7,11 @@ import {
 } from '../query/builder/ref-proxy.js'
 import { codedMessage, devBuild } from '../error-message.js'
 import { getBuilderFromConfig } from '../query/live/collection-registry.js'
+import {
+  areWatchedPathsEqual,
+  mergeWatchedPaths,
+} from '../query/live/watched-paths.js'
+import { isVirtualPropName } from '../virtual-props.js'
 import { CollectionSubscription } from './subscription.js'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type { ChangeMessage, SubscribeChangesOptions } from '../types'
@@ -16,6 +21,14 @@ import type { CollectionEventsManager } from './events.js'
 import type { CollectionImpl } from './index.js'
 import type { CollectionStateManager } from './state.js'
 import type { WithVirtualProps } from '../virtual-props.js'
+import type { WatchedPaths } from '../query/live/watched-paths.js'
+
+type WatchedPlan = {
+  readonly hasWatched: boolean
+  readonly allWatched: boolean
+  readonly watchesVirtualProp: boolean
+  readonly unionWatched: WatchedPaths | null
+}
 
 export type PublicationDeferral = {
   publish: () => void
@@ -54,6 +67,7 @@ export class CollectionChangesManager<
       }
     | undefined
   private layoutChangeListeners = new Set<() => void>()
+  private watchedPlan: WatchedPlan | undefined
   // Whether this Collection has had a subscriber or a preload in its current
   // sync run. A live-query Collection defers acquisition on its own source
   // subscriptions until then.
@@ -254,12 +268,82 @@ export class CollectionChangesManager<
     }
   }
 
+  private getWatchedPlan(): WatchedPlan {
+    if (this.watchedPlan !== undefined) return this.watchedPlan
+    const watchedList: Array<WatchedPaths> = []
+    let unwatchedCount = 0
+    for (const sub of this.changeSubscriptions) {
+      if (sub.watchedPaths) {
+        watchedList.push(sub.watchedPaths)
+      } else {
+        unwatchedCount++
+      }
+    }
+    if (watchedList.length === 0) {
+      this.watchedPlan = {
+        hasWatched: false,
+        allWatched: false,
+        watchesVirtualProp: false,
+        unionWatched: null,
+      }
+    } else {
+      const unionWatched = mergeWatchedPaths(watchedList)
+      const watchesVirtualProp =
+        unionWatched.flatKeys.some(isVirtualPropName) ||
+        unionWatched.nestedPaths.some((path) => isVirtualPropName(path[0]!))
+      this.watchedPlan = {
+        hasWatched: true,
+        allWatched: unwatchedCount === 0,
+        watchesVirtualProp,
+        unionWatched,
+      }
+    }
+    return this.watchedPlan
+  }
+
   private publishEvents(
     rawEvents: Array<ChangeMessage<TOutput, TKey>>,
     layoutChanged: boolean,
   ): void {
     if (rawEvents.length === 0 && !layoutChanged) {
       return
+    }
+
+    const plan = this.getWatchedPlan()
+    if (
+      rawEvents.length > 0 &&
+      plan.hasWatched &&
+      plan.allWatched &&
+      !plan.watchesVirtualProp &&
+      !layoutChanged
+    ) {
+      let allCanSkip = true
+      for (const sub of this.changeSubscriptions) {
+        if (!sub.canSkipBatch?.()) {
+          allCanSkip = false
+          break
+        }
+      }
+      if (allCanSkip) {
+        let anyChanged = false
+        for (const change of rawEvents) {
+          if (
+            change.type !== `update` ||
+            change.previousValue === undefined ||
+            !areWatchedPathsEqual(
+              change.previousValue,
+              change.value,
+              plan.unionWatched!,
+            )
+          ) {
+            anyChanged = true
+            break
+          }
+        }
+        if (!anyChanged) {
+          return
+        }
+      }
     }
 
     // Enrich all change messages with virtual properties
@@ -272,13 +356,52 @@ export class CollectionChangesManager<
     // graphs run. This keeps repeated aliases and sibling subqueries coherent.
     const layoutListeners = [...this.layoutChangeListeners]
     const subscriptions = [...this.changeSubscriptions]
-    withPublicationContext(() => {
-      const callbacks: Array<() => void> = subscriptions.map(
-        (subscription) => () => subscription.emitEvents(enrichedEvents),
-      )
-      if (rawEvents.length === 0) {
-        callbacks.unshift(...layoutListeners)
+
+    let watchedEvents = enrichedEvents
+    if (rawEvents.length > 0 && plan.hasWatched) {
+      let filtered:
+        Array<ChangeMessage<WithVirtualProps<TOutput, TKey>, TKey>> | undefined
+      for (let i = 0; i < enrichedEvents.length; i++) {
+        const change = enrichedEvents[i]!
+        if (
+          change.type === `update` &&
+          change.previousValue !== undefined &&
+          areWatchedPathsEqual(
+            change.previousValue,
+            change.value,
+            plan.unionWatched!,
+          )
+        ) {
+          if (!filtered) filtered = enrichedEvents.slice(0, i)
+          continue
+        }
+        if (filtered) filtered.push(change)
       }
+      if (filtered) watchedEvents = filtered
+    }
+
+    const callbacks: Array<() => void> = []
+    if (rawEvents.length === 0) {
+      callbacks.push(...layoutListeners)
+    }
+    for (const subscription of subscriptions) {
+      if (
+        rawEvents.length > 0 &&
+        subscription.watchedPaths &&
+        subscription.canSkipBatch?.()
+      ) {
+        if (watchedEvents.length === 0) continue
+        const evs = watchedEvents
+        callbacks.push(() => subscription.emitEvents(evs))
+      } else {
+        callbacks.push(() => subscription.emitEvents(enrichedEvents))
+      }
+    }
+    if (callbacks.length === 0) {
+      return
+    }
+
+    withPublicationContext(() => {
       try {
         runAllCallbacks(callbacks)
       } catch (error) {
@@ -338,7 +461,10 @@ export class CollectionChangesManager<
         onUnsubscribe: () => {
           setupState.closed = true
           this.removeSubscriber(subscription?.isDeferringAcquisition() ?? false)
-          if (subscription) this.changeSubscriptions.delete(subscription)
+          if (subscription) {
+            this.changeSubscriptions.delete(subscription)
+            this.watchedPlan = undefined
+          }
         },
       })
 
@@ -363,7 +489,10 @@ export class CollectionChangesManager<
       }
 
       // Add to batched listeners
-      if (!setupState.closed) this.changeSubscriptions.add(subscription)
+      if (!setupState.closed) {
+        this.changeSubscriptions.add(subscription)
+        this.watchedPlan = undefined
+      }
     } catch (error) {
       if (subscription) {
         try {

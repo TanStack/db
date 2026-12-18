@@ -6,11 +6,15 @@ import {
   loadOnDemandRuntime,
 } from './on-demand-runtime.js'
 import {
+  areWatchedPathsEqual,
   computeSubscriptionOrderByHints,
+  extractWatchedPathsForSource,
+  filterUnchangedUpdates,
   reconcileChangesForD2,
   sendChangesToInput,
   splitUpdates,
 } from './utils.js'
+import type { WatchedPaths } from './utils.js'
 import type { OrderedSourceLoader } from './ordered-source-loader.js'
 import type { SubsetDemandController } from './subset-demand-controller.js'
 import type { Collection } from '../../collection/index.js'
@@ -60,12 +64,19 @@ export class CollectionSubscriber<
   // lazy demand is actually used.
   private demand: SubsetDemandController | undefined
 
+  private readonly watchedPaths: WatchedPaths | null
+
   constructor(
     private sourceId: string,
     private alias: string,
     private collection: Collection,
     private collectionConfigBuilder: CollectionConfigBuilder<TContext, TResult>,
-  ) {}
+  ) {
+    this.watchedPaths = extractWatchedPathsForSource(
+      collectionConfigBuilder.query,
+      sourceId,
+    )
+  }
 
   /** The live query this subscription reads for, as `subscribers` lists it. */
   private owner(): SubscribeChangesOptions[`owner`] {
@@ -285,7 +296,15 @@ export class CollectionSubscriber<
     const reconciledChanges = reconcileChangesForD2(
       changesArray,
       this.sentToD2Rows,
+      this.watchedPaths,
     )
+    if (
+      reconciledChanges.length === 0 &&
+      changesArray.length > 0 &&
+      this.collectionConfigBuilder.liveQueryCollection?.status === `ready`
+    ) {
+      return
+    }
     // currentSyncState and input are always defined when this method is called
     // (only called from active subscriptions during a sync run)
     const input =
@@ -295,6 +314,31 @@ export class CollectionSubscriber<
     }
     // A zero-change source settlement can still release ordered demand.
     this.collectionConfigBuilder.scheduleGraphRun()
+  }
+
+  private watchedSubscriptionOptions(
+    includeInitialState: boolean,
+  ): Pick<
+    SubscribeChangesOptions<any, string | number>,
+    `watchedPaths` | `canSkipBatch` | `skipUpdate`
+  > {
+    const watchedPaths = this.watchedPaths
+    if (!watchedPaths) return {}
+    const eagerCollection = this.collection.config.syncMode !== `on-demand`
+    const eagerFull = includeInitialState && eagerCollection
+    return {
+      watchedPaths,
+      canSkipBatch: eagerCollection
+        ? () =>
+            this.collectionConfigBuilder.liveQueryCollection?.status === `ready`
+        : undefined,
+      skipUpdate: (key, prev, next) =>
+        (this.sentToD2Rows.has(key) ||
+          (eagerFull &&
+            this.collectionConfigBuilder.liveQueryCollection?.status ===
+              `ready`)) &&
+        areWatchedPathsEqual(prev, next, watchedPaths),
+    }
   }
 
   private subscribeToMatchingChanges(
@@ -326,6 +370,7 @@ export class CollectionSubscriber<
     const subscription = this.collection.subscribeChanges(sendChanges, {
       ...(includeInitialState && { includeInitialState }),
       whereExpression,
+      ...this.watchedSubscriptionOptions(includeInitialState),
       onStatusChange,
       onLoadSubsetError,
       deferAcquisition: this.defersAcquisition(),
@@ -360,15 +405,27 @@ export class CollectionSubscriber<
       const subscription = subscriptionHolder.current
       if (!subscription) return
       const changesArray = Array.isArray(changes) ? changes : [...changes]
+      const filteredChanges = filterUnchangedUpdates(
+        changesArray,
+        this.sentToD2Rows,
+        this.watchedPaths,
+      )
+      if (
+        filteredChanges.length === 0 &&
+        changesArray.length > 0 &&
+        this.collectionConfigBuilder.liveQueryCollection?.status === `ready`
+      ) {
+        return
+      }
 
       this.orderedLoader?.onSourceChanges(
-        changesArray,
+        filteredChanges,
         this.sentToD2Rows,
         (key) => this.collection._hasOptimisticOverlay(key),
       )
 
       // Split live updates into a delete of the old value and an insert of the new value
-      const splittedChanges = splitUpdates(changesArray)
+      const splittedChanges = splitUpdates(filteredChanges)
       this.sendChangesToPipeline(splittedChanges)
     }
 
@@ -376,6 +433,7 @@ export class CollectionSubscriber<
     // values bigger than what we've sent don't need to be sent because they can't affect the topK
     const subscription = this.collection.subscribeChanges(sendChangesInRange, {
       whereExpression,
+      ...this.watchedSubscriptionOptions(true),
       onStatusChange,
       onLoadSubsetError,
       deferAcquisition: this.defersAcquisition(),
