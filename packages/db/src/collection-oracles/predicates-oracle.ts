@@ -368,7 +368,8 @@ function negatedLeaves(
   negated = false,
 ): Array<Predicate> {
   return filters.flatMap((predicate) => {
-    if (predicate.kind === `not`) return negatedLeaves([predicate.arg], !negated)
+    if (predicate.kind === `not`)
+      return negatedLeaves([predicate.arg], !negated)
     if (predicate.kind === `and` || predicate.kind === `or`)
       return negatedLeaves(predicate.args, negated)
     return negated ? [predicate] : []

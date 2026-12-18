@@ -6,7 +6,10 @@
 
 export * from './types'
 export * from './fixtures/test-schema'
-export { captureSeedData, generateSeedData } from '@tanstack/db/collection-oracles'
+export {
+  captureSeedData,
+  generateSeedData,
+} from '@tanstack/db/collection-oracles'
 export * from './utils/helpers'
 export * from './utils/assertions'
 
