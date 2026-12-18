@@ -16,7 +16,8 @@
  * subscription.requestLimitedSnapshot({ orderBy, limit: 1, minValues: [2] }) // → loadSubset: the rows tied with 2 (2n among them), then '1', of the rows the WHERE keeps
  * loadSubset(target, toTransportedLoadSubsetOptions(request)) // → the rows that loadSubset(target, request) returns
  * loadSubset(target, { orderBy, cursor: { whereCurrent, whereFrom, boundary: [{ a: 1 }] }, limit: 1 }) // → the page of a cursor without a boundary
- * loadSubset(target, { orderBy, limit: 1.25 }) // → rejects as the wire does, as for -1, NaN, Infinity or 2 ** 60
+ * loadSubset(target, { orderBy, limit: 1.25 }) // → rejects as the wire does, as for -1, NaN or Infinity
+ * loadSubset(target, { orderBy, limit: 2 ** 60 }) // → admitted: every row in that order, as the wire admits it
  * ```
  *
  * Why is `new Date(5)` after `2` and before `10n`? SQLite persistence stores a

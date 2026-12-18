@@ -235,7 +235,8 @@ const rows = [
 ]
 
 // `selectFirst` is a calibration's wrong adapter: it sends a Collection
-// SELECT, which SQLite rejects, before the adapter judges the literal.
+// SELECT before the adapter judges the literal. The SELECT prepares, so
+// SQLite rejects it at binding (`BigInt value is too large to bind`).
 async function driver(
   { where }: History,
   observe: (checkpoint: string, value: unknown) => void,
@@ -261,7 +262,7 @@ async function driver(
   try {
     if (selectFirst)
       await counting.query(
-        `SELECT key, value, metadata, row_version FROM rows WHERE n = ?`,
+        `SELECT key, value, metadata, row_version FROM (SELECT 1 AS key, 1 AS value, 1 AS metadata, 1 AS row_version) WHERE key = ?`,
         [-(2n ** 63n) - 1n],
       )
     await adapter.loadSubset(target, { where: toIR(where) })

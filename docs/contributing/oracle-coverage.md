@@ -3277,11 +3277,19 @@ The following related oracles own distinct production paths or observation cuts:
   requires one key for a boundary and its copy (decision by Kyle Mathews,
   GitHub KyleAMathews, 2026-12-16). Symbol and function boundaries, which
   core sends for a column of those values, are keyed by runtime reference
-  identity, and a direct caller's boundary whose read throws makes
-  `getLoadSubsetDemandKey` throw that error (decision by Kyle Mathews,
-  GitHub KyleAMathews, 2026-12-18). Boundaries of two kinds that tie may
-  share a key; array and object boundaries are generated only as a boundary
-  whose read throws, and binary and Temporal boundaries are not generated. The oracle judges how keys relate, not their text, so the key's
+  identity (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-18).
+  The key follows core's comparator for the rest: an array is keyed element
+  by element, so `[-0]` and `[0]` share a key, and a plain object is keyed by
+  its reference without a read of its fields, so two requests that each
+  build `{ rank: 1 }` have two keys. When the key's read of an array element
+  throws, `getLoadSubsetDemandKey` throws that same error object; a plain
+  object whose getter throws still has a key (decision by Kyle Mathews,
+  GitHub KyleAMathews, 2026-12-18, after CodeRabbit review 6414488993).
+  Boundaries of two kinds that tie may share a key. The grammar holds plain
+  objects, Temporal.PlainDate values and arrays of one element; binary
+  values, Maps, Sets, class instances, other Temporal types, and nested or
+  longer arrays are not generated. A circular array boundary overflows the
+  stack, as the comparator's element-by-element order does. The oracle judges how keys relate, not their text, so the key's
   `type: 'loadSubsetDemand'` tag is open: a key without it keeps every
   relation, and only the fixed test that pins a key's exact text sees it
   (gap M26 in `getLoadSubsetDemandKey`, an allowance by Kyle Mathews, GitHub

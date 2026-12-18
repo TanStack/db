@@ -1847,3 +1847,37 @@ tie in both comparators (R3-12); a cursor boundary whose read throws makes
   all 126 db oracle files passing; authored mutants `e259d9a2fb8f`. SQLite
   gap run `c3e1eca07861`: all 24 oracle files pass, 80 of 80 on changed lines;
   authored mutants `2fabe9c88d81` (before) and `c13e7a5841e6` (after).
+
+## Seventh review fixes (2026-12-18)
+
+The CodeRabbit review of `cdbb672ad` (6414488993) had five items: two inline
+and three additional comments. Maintainer decision, 2026-12-18: a
+plain-object cursor boundary is keyed by its reference without a read of its
+fields, as core's comparator orders it, so the rule that a throwing read
+throws covers only the values that the key reads (an array element, or a
+comparison operand built from the boundary).
+
+- **R4-01:** two requests with one predicate pair and two separately built
+  `{ rank: 1 }` boundaries shared a demand key, although the comparator
+  orders the two objects apart. Neighbors that the review did not report:
+  `[sym]` built twice and `[-0]` beside `[0]` tie under the comparator but
+  had two keys, and an array of a fresh plain object had one. The boundary
+  grammar now generates plain objects (built for each request and shared),
+  Temporal.PlainDate values, `-0`, one-element arrays, and predicates built
+  from a throwing boundary. On the unchanged code 17 of 167 identity units
+  failed. A new boundary encoder keys an array element by element and an
+  object of the comparator's `Object` kind by reference; comparison operands
+  keep the ordering encoder.
+- **R4-03:** the throwing getter throws one known error object, and the
+  driver records whether the key threw that object; a calibration rejects a
+  key that throws a new Error with the same message.
+- **R4-05:** symbols, functions and shared objects enter `one reference in
+  both requests`; the copy state is kept for values built for each request.
+- **R4-02:** the opening example lists `2 ** 60` as an admitted limit.
+- **R4-04:** the calibration's SELECT prepares, so SQLite rejects it at
+  binding (`BigInt value is too large to bind`); before, it failed at
+  prepare with `no such table: rows`.
+- **Runs:** db gap runs `a550fe233751` (24 of 24 on the changed lines of
+  `ir-stable-identity.ts`, all 126 db oracle files passing) and
+  `ce6239329f07` (authored mutants `boundary-keyed-by-value`,
+  `array-elements-by-ordering` and `array-by-identity`, all killed).
