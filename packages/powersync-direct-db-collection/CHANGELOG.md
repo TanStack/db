@@ -1,5 +1,12 @@
 # @tanstack/powersync-direct-db-collection
 
+## 1.0.0-rc.1.6
+
+### Patch Changes
+
+- Updated dependencies [[`3d1dc8f`](https://github.com/TanStack/db/commit/3d1dc8f1999ce341d6c5d84d9e51d9bd4bb91b02)]:
+  - @tanstack/db@1.0.0-rc.1.11
+
 ## 1.0.0-rc.1.5
 
 ### Patch Changes
