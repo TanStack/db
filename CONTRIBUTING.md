@@ -188,6 +188,15 @@ and publish under npm's `latest` tag. Release candidates also publish under
 republished to move a tag: use `npm dist-tag add <package>@<version> latest`.
 This preserves any existing `rc` alias.
 
+A package can move to a later major line during the RC period. Set its
+`package.json` version to `M.0.0-rc.0` in the same pull request as its
+changeset. The same rules then apply within that line: a patch on
+`2.0.0-rc.1` produces `2.0.0-rc.1.1`, a minor or major produces `2.0.0-rc.2`,
+and the RC exit releases `2.0.0`. Under the maintainer's 2026-12-16 decision,
+`@tanstack/solid-db` uses this for Solid 2: `2.x` supports Solid 2 and
+publishes from `main`, and `1.x` supports Solid 1 and is maintained on the
+`solid-db-v1` branch.
+
 ## Pull requests
 
 Maintainers merge pull requests by squashing all commits and editing the commit message if necessary using the GitHub user interface.
