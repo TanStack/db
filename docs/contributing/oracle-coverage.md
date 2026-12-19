@@ -3278,18 +3278,22 @@ The following related oracles own distinct production paths or observation cuts:
   GitHub KyleAMathews, 2026-12-16). Symbol and function boundaries, which
   core sends for a column of those values, are keyed by runtime reference
   identity (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-18).
-  The key follows core's comparator for the rest: an array is keyed element
-  by element, so `[-0]` and `[0]` share a key, and a plain object is keyed by
-  its reference without a read of its fields, so two requests that each
-  build `{ rank: 1 }` have two keys. When the key's read of an array element
+  The key follows core's scan comparator for the rest: an array is keyed
+  element by element, a hole read as `undefined`, so `[-0]` and `[0]` share
+  a key, and a plain object or a binary value is keyed by its reference
+  without a read of its fields, so two requests that each build `{ rank: 1 }`
+  or `Uint8Array([1])` have two keys. When the key's read of an array element
   throws, `getLoadSubsetDemandKey` throws that same error object; a plain
   object whose getter throws still has a key (decision by Kyle Mathews,
-  GitHub KyleAMathews, 2026-12-18, after CodeRabbit review 6414488993).
-  Boundaries of two kinds that tie may share a key. The grammar holds plain
-  objects, Temporal.PlainDate values and arrays of one element; binary
-  values, Maps, Sets, class instances, other Temporal types, and nested or
-  longer arrays are not generated. A circular array boundary overflows the
-  stack, as the comparator's element-by-element order does. The oracle judges how keys relate, not their text, so the key's
+  GitHub KyleAMathews, 2026-12-18, after CodeRabbit review 6414488993). A
+  cyclic array makes the key throw `UnhashableQueryIRError`, and a binary
+  boundary follows the scan's reference order, not an index's byte order
+  (decisions by Kyle Mathews, GitHub KyleAMathews, 2026-12-18, after
+  CodeRabbit review 6418654385). Boundaries of two kinds that tie may share
+  a key. The grammar holds plain objects, Uint8Arrays, Temporal.PlainDate
+  values, arrays of one element or one hole, and a cyclic array;
+  ArrayBuffers and other typed arrays, Maps, Sets, class instances, other
+  Temporal types, and nested or longer arrays are not generated. The oracle judges how keys relate, not their text, so the key's
   `type: 'loadSubsetDemand'` tag is open: a key without it keeps every
   relation, and only the fixed test that pins a key's exact text sees it
   (gap M26 in `getLoadSubsetDemandKey`, an allowance by Kyle Mathews, GitHub

@@ -1,6 +1,7 @@
 import { isPlainObject } from '../utils/type-guards.js'
 import { UnhashableQueryIRError } from '../errors.js'
-import { indexObjectKind, normalizeValue } from '../utils/comparison.js'
+import { normalizeValue } from '../utils/comparison.js'
+import { isTemporal } from '../utils.js'
 import { isRefProxy, toExpression } from './builder/ref-proxy.js'
 import { getQueryIR } from './builder/query-ir.js'
 import {
@@ -1038,26 +1039,27 @@ function canonicalizeOrderingRuntimeValue(
   }
 }
 
-// A boundary is keyed as core's comparator ties it: an array element by
-// element, and an object of no ordered kind (a plain object, a Map, a class
-// instance) by the runtime identity that the comparator orders it by, so the
-// key never reads its fields.
+// A boundary is keyed as core's scan comparator ties it: an array element by
+// element, a hole read as `undefined`, and an object without a content order
+// (a plain object, a binary value, a Map, a class instance) by the runtime
+// identity that the scan orders it by, so the key never reads its fields. An
+// array that holds itself has no order and is refused.
 function canonicalizeBoundaryValue(
   value: unknown,
   path: string,
   seen: WeakSet<object>,
 ): StableIdentityValue {
   if (Array.isArray(value))
-    return [
+    return withCircularGuard(value, path, seen, () => [
       `array`,
-      value.map((item, index) =>
+      Array.from(value, (item, index) =>
         canonicalizeBoundaryValue(item, `${path}[${index}]`, seen),
       ),
-    ]
+    ])
   return typeof value === `object` &&
     value !== null &&
     !(value instanceof Date) &&
-    indexObjectKind(value) === `Object`
+    !isTemporal(value)
     ? getRuntimeReferenceIdentity(value)
     : canonicalizeOrderingRuntimeValue(value, path, seen)
 }

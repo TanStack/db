@@ -243,32 +243,36 @@ async function driver(
   selectFirst = false,
 ) {
   const counting = new CountingDriver()
-  const adapter = new SQLiteCorePersistenceAdapter({ driver: counting })
-  const target = { kind: `eager`, collectionId: `unbindable` } as const
-  await adapter.applyCommittedTx(target, {
-    txId: `seed`,
-    term: 1,
-    seq: 1,
-    rowVersion: 1,
-    mutations: rows.map((row) => ({
-      type: `insert` as const,
-      key: row.id,
-      value: structuredClone(row),
-    })),
-  })
-  // Collection SELECTs are counted as they start, so one that SQLite itself
-  // rejects (a BigInt it cannot bind) counts as a read the call attempted.
-  counting.selects = 0
+  // The database closes even when seeding fails; a seeding error fails the
+  // history instead of counting as a rejected load.
   try {
-    if (selectFirst)
-      await counting.query(
-        `SELECT key, value, metadata, row_version FROM (SELECT 1 AS key, 1 AS value, 1 AS metadata, 1 AS row_version) WHERE key = ?`,
-        [-(2n ** 63n) - 1n],
-      )
-    await adapter.loadSubset(target, { where: toIR(where) })
-    observe(`loaded`, { rejected: false })
-  } catch {
-    observe(`loaded`, { rejected: true, reads: counting.selects })
+    const adapter = new SQLiteCorePersistenceAdapter({ driver: counting })
+    const target = { kind: `eager`, collectionId: `unbindable` } as const
+    await adapter.applyCommittedTx(target, {
+      txId: `seed`,
+      term: 1,
+      seq: 1,
+      rowVersion: 1,
+      mutations: rows.map((row) => ({
+        type: `insert` as const,
+        key: row.id,
+        value: structuredClone(row),
+      })),
+    })
+    // Collection SELECTs are counted as they start, so one that SQLite itself
+    // rejects (a BigInt it cannot bind) counts as a read the call attempted.
+    counting.selects = 0
+    try {
+      if (selectFirst)
+        await counting.query(
+          `SELECT key, value, metadata, row_version FROM (SELECT 1 AS key, 1 AS value, 1 AS metadata, 1 AS row_version) WHERE key = ?`,
+          [-(2n ** 63n) - 1n],
+        )
+      await adapter.loadSubset(target, { where: toIR(where) })
+      observe(`loaded`, { rejected: false })
+    } catch {
+      observe(`loaded`, { rejected: true, reads: counting.selects })
+    }
   } finally {
     counting.db.close()
   }

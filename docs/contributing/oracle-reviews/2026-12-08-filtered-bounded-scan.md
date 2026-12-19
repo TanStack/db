@@ -1889,3 +1889,28 @@ comparison operand built from the boundary).
   an array; `ir-identity.cursor-boundary` owns it. The demand-field grammar
   had no object boundaries before this round. db gap run `0b93bb0e18fe`:
   24 of 24 on changed lines, all 126 db oracle files pass.
+
+## Eighth review fixes (2026-12-18)
+
+The CodeRabbit review of `f95190546` (6418654385) had four items. Maintainer
+decisions, 2026-12-18: a cyclic array boundary throws a clear error, and a
+binary boundary follows the scan comparator, which orders binary values by
+reference. A search of the repository found no earlier decision on ties
+between binary values; the 2026-12-09 decision orders kinds only.
+
+- **R5-01:** `Array(1)` and `[undefined]` tie under the comparator, but
+  `.map()` skipped the hole and gave two keys. The encoder reads every
+  index.
+- **R5-02:** a cyclic array boundary overflowed the stack. The circular
+  guard makes the key throw `UnhashableQueryIRError`, and a calibration
+  rejects a key that names the array by identity.
+- **R5-03:** two separate `Uint8Array([1])` boundaries shared a key, but the
+  scan comparator orders them apart. A binary boundary or element is now
+  keyed by reference.
+- **R5-04:** the unbindable-literal driver closes its database when seeding
+  fails, and a seeding error still fails the history.
+- **Runs:** on the unchanged code 10 of 184 identity units failed. db gap run
+  `d8db0f8ab8f2`: 25 of 25 on the changed lines, all 126 db oracle files
+  pass. Authored mutants `array-map-skips-holes`,
+  `array-without-circular-guard` and `binary-keyed-by-bytes` are killed
+  (`74f064e61f1e`).

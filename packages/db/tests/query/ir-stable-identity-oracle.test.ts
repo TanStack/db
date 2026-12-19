@@ -26,6 +26,7 @@ import {
 import {
   GroupingOperatorRequiredError,
   IncludeOperatorRequiredError,
+  UnhashableQueryIRError,
 } from '../../src/errors.js'
 import { getPreparedLiveQueryIdentity } from '../../src/live-query-options.js'
 import { Query, getQueryIR } from '../../src/query/builder/index.js'
@@ -627,8 +628,10 @@ describe(`semantic expression identity`, () => {
 // are two boundaries. Core sends a function boundary as well, for which it
 // builds an equality predicate; two functions of different source text do not
 // tie. Arrays compare element by element. Temporal values compare by their
-// position. A plain object has no content order: core's comparator orders it
-// by its runtime identity, so a plain object ties only itself, and two
+// position. A plain object has no content order, and a scan orders a binary
+// value by reference too (an index orders bytes; the boundary follows the
+// scan): core's comparator orders each by its runtime identity, so a plain
+// object or a Uint8Array ties only itself, and two
 // requests that each build `{ rank: 1 }` ask for different pages. A direct
 // caller can send a boundary that core never sends, such as a plain object or
 // an array, and an element read can throw (a getter). The key reads what the
@@ -642,8 +645,11 @@ describe(`semantic expression identity`, () => {
 // with one, an undefined boundary included. Two boundaries of one kind that
 // tie ask for the same rows and must share a key. That holds when each
 // request allocates its own Date, Temporal date or array, and for `-0` beside
-// `0`. Boundaries of two kinds that tie may share a key or not: the model
-// leaves that relation out.
+// `0`, and for an array with a hole beside `[undefined]`: the comparator
+// reads the hole as `undefined`. An array that holds itself has no order, so
+// the key refuses it with UnhashableQueryIRError instead of recursing
+// without end. Boundaries of two kinds that tie may share a key or not: the
+// model leaves that relation out.
 //
 // The grammar builds each request afresh from small integers: a WHERE on
 // `group`, an order on `rank`, a limit, an offset, and a cursor of two
@@ -668,9 +674,13 @@ type BoundaryKind =
   | `negative zero`
   | `object`
   | `shared object`
+  | `binary`
+  | `shared binary`
   | `Temporal date`
   | `array`
+  | `cyclic array`
   | `throwing read`
+  | `hole`
 // An `array` slot holds one element of kind `element` (a number when unset)
 // and the slot's value.
 type BoundarySlot = {
@@ -728,14 +738,25 @@ const boundaryKinds: ReadonlyArray<BoundaryKind> = [
   `negative zero`,
   `object`,
   `shared object`,
+  `binary`,
+  `shared binary`,
   `Temporal date`,
   `array`,
+  `cyclic array`,
   `throwing read`,
 ]
-// The kinds an array's one element takes.
-const elementKinds = boundaryKinds.filter(
-  (kind) => kind !== `none` && kind !== `array` && kind !== `throwing read`,
-)
+// The kinds an array's one element takes. A `hole` is an empty slot,
+// `Array(1)`, which the comparator reads as `undefined`.
+const elementKinds: ReadonlyArray<BoundaryKind> = [
+  ...boundaryKinds.filter(
+    (kind) =>
+      kind !== `none` &&
+      kind !== `array` &&
+      kind !== `cyclic array` &&
+      kind !== `throwing read`,
+  ),
+  `hole`,
+]
 // A `throwing read` boundary has a getter that throws this one error object:
 // a plain object for an even slot value, whose field the key never reads,
 // and an array for an odd one, whose element the key reads.
@@ -753,16 +774,24 @@ const readsThrowingElement = ({ kind, value }: BoundarySlot) =>
   kind === `throwing read` && value % 2 !== 0
 const hasUnreadThrowingField = ({ kind, value }: BoundarySlot) =>
   kind === `throwing read` && value % 2 === 0
-// A pair owes the read's error when the key reads a throwing value: an array
-// boundary's element, or a predicate operand built from a throwing boundary.
-// The driver records only whether the key threw that same error object.
-const throwsOnRead = ({ first, second }: DemandPair) =>
-  [first, second].some(
-    ({ cursor }) =>
-      cursor !== null &&
-      (readsThrowingElement(cursor.boundary) || cursor.fromBoundary === true),
-  )
+// A request owes the read's error when the key reads a throwing value: an
+// array boundary's element, or a predicate operand built from a throwing
+// boundary. It owes the key's refusal for a cyclic array, which the
+// comparator cannot order. The driver keys the first request, then the
+// second, so the first request's error is the pair's.
+const keyError = ({ cursor }: DemandPlan): string | null =>
+  cursor === null
+    ? null
+    : readsThrowingElement(cursor.boundary) || cursor.fromBoundary === true
+      ? readFailure.error
+      : cursor.boundary.kind === `cyclic array`
+        ? refusal
+        : null
+const pairError = ({ first, second }: DemandPair) =>
+  keyError(first) ?? keyError(second)
+const throwsOnRead = (pair: DemandPair) => pairError(pair) === readFailure.error
 const readFailure = { error: `the boundary read error` }
+const refusal = `the key's refusal of an unhashable value`
 // One local symbol, one function and one plain object per slot value, made
 // once, so a slot names the same reference in both requests: none of them has
 // a separately built copy. The functions' source texts differ, so no two of
@@ -770,6 +799,7 @@ const readFailure = { error: `the boundary read error` }
 const localSymbols = [-2, -1, 0, 1, 2].map((value) => Symbol(`b${value}`))
 const boundaryFunctions = [() => -2, () => -1, () => 0, () => 1, () => 2]
 const sharedObjects = [-2, -1, 0, 1, 2].map((rank) => ({ rank }))
+const sharedBinaries = [0, 1, 2, 3, 4].map((byte) => new Uint8Array([byte]))
 const smallOption = (max: number) =>
   fc.option(fc.integer({ min: 0, max }), { nil: null })
 const boundarySlotArbitrary: fc.Arbitrary<BoundarySlot> = fc.record(
@@ -788,12 +818,16 @@ const keyedBoundarySlotArbitrary: fc.Arbitrary<BoundarySlot> = fc.record(
   {
     kind: fc.constantFrom(
       ...boundaryKinds.filter(
-        (kind) => kind !== `throwing read` && kind !== `object`,
+        (kind) =>
+          kind !== `throwing read` &&
+          kind !== `cyclic array` &&
+          kind !== `object` &&
+          kind !== `binary`,
       ),
     ),
     value: fc.integer({ min: -2, max: 2 }),
     element: fc.constantFrom(
-      ...elementKinds.filter((kind) => kind !== `object`),
+      ...elementKinds.filter((kind) => kind !== `object` && kind !== `binary`),
     ),
   },
   { requiredKeys: [`kind`, `value`] },
@@ -882,24 +916,40 @@ function boundaryValue({ kind, value, element }: BoundarySlot): unknown {
       return { rank: value }
     case `shared object`:
       return sharedObjects[value + 2]
+    case `binary`:
+      return new Uint8Array([value + 2])
+    case `shared binary`:
+      return sharedBinaries[value + 2]
     case `Temporal date`:
       return Temporal.PlainDate.from({ year: 2026, month: 1, day: value + 3 })
     case `array`:
-      return [boundaryValue(elementOf({ kind, value, element }))]
+      return element === `hole`
+        ? new Array<unknown>(1)
+        : [boundaryValue(elementOf({ kind, value, element }))]
+    case `cyclic array`: {
+      const cyclic: Array<unknown> = [value]
+      cyclic.push(cyclic)
+      return cyclic
+    }
     case `throwing read`:
       return throwingRead(value)
+    case `hole`:
+      return undefined
   }
 }
 
+// An array's element as a slot of its own; a hole reads as `undefined`.
 const elementOf = ({ value, element }: BoundarySlot): BoundarySlot => ({
-  kind: element ?? `number`,
+  kind: element === `hole` ? `undefined` : (element ?? `number`),
   value,
 })
 
-// A plain object that each request builds for itself ties no other boundary:
-// the comparator orders a plain object by its identity.
+// A plain object or a binary value that each request builds for itself ties
+// no other boundary: the scan comparator orders both by their identity.
 const builtPerRequest = (slot: BoundarySlot) =>
-  slot.kind === `object` || hasUnreadThrowingField(slot)
+  slot.kind === `object` ||
+  slot.kind === `binary` ||
+  hasUnreadThrowingField(slot)
 
 // The sorting law's tie class and position of one boundary.
 function boundaryOrder(slot: BoundarySlot): string {
@@ -923,6 +973,7 @@ function boundaryOrder(slot: BoundarySlot): string {
     case `registered symbol`:
     case `function`:
     case `shared object`:
+    case `shared binary`:
     case `Temporal date`:
       return `${slot.kind} ${slot.value}`
     default:
@@ -1062,7 +1113,11 @@ const demandDriver =
       // The boundary read's own error object, not a copy of its message.
       observe(
         `error`,
-        error === boundaryReadError ? readFailure.error : String(error),
+        error === boundaryReadError
+          ? readFailure.error
+          : error instanceof UnhashableQueryIRError
+            ? refusal
+            : String(error),
       )
     }
   }
@@ -1127,6 +1182,7 @@ const referenceKinds = new Set<BoundaryKind>([
   `registered symbol`,
   `function`,
   `shared object`,
+  `shared binary`,
 ])
 const builtValueKinds = new Set<BoundaryKind>([
   `Date`,
@@ -1158,6 +1214,9 @@ function boundaryKindStates(pair: DemandPair): Array<string> {
       ? [`an object boundary`]
       : []),
     ...(has(({ kind }) => kind === `array`) ? [`an array boundary`] : []),
+    ...(has(({ kind }) => kind === `binary` || kind === `shared binary`)
+      ? [`a binary boundary`]
+      : []),
     ...(has(({ kind }) => kind === `Temporal date`)
       ? [`a Temporal boundary`]
       : []),
@@ -1167,6 +1226,12 @@ function boundaryKindStates(pair: DemandPair): Array<string> {
       : []),
     ...(has(hasUnreadThrowingField)
       ? [`a plain object whose getter is not read`]
+      : []),
+    ...([pair.first, pair.second].some(
+      ({ cursor }) =>
+        cursor?.boundary.kind === `array` && cursor.boundary.element === `hole`,
+    )
+      ? [`an array with a hole`]
       : []),
   ]
 }
@@ -1444,9 +1509,9 @@ describe(`cursor boundary demand identity`, () => {
   oracleProperty({
     id: `ir-identity.cursor-boundary`,
     law: {
-      statement: `For every two loadSubset requests that differ only in their cursor boundary, the demand keys are equal when neither cursor has a boundary or both boundaries are of one kind and tie under the sorting law (an array element by element, a plain object only with itself), and differ when only one cursor has a boundary (an undefined boundary included) or the two boundaries do not tie; when the key's read of an array element, or of a predicate operand built from the boundary, throws, getLoadSubsetDemandKey throws that same error object, and it never reads a plain-object boundary's fields.`,
-      authority: `CursorExpressions.boundary in types.ts: an adapter that orders with core's comparator selects the boundary's tie group and the rows after it, so the boundary is request data, and DemandKey is the "exact identity for one loadSubset demand". getLoadSubsetDemandKey: equivalent data demands reuse one cache entry. The sorting law (docs/guides/sorting.md) decides which boundaries tie. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: the demand key includes the boundary, and a cursor without one differs from a cursor whose boundary is undefined. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-18: a boundary whose read throws makes getLoadSubsetDemandKey throw that same error (AGENTS.md, "Code Weight and Fail-Fast Design"). Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-18, after review 6414488993: the key names a plain-object boundary by its reference without reading it, as core's comparator orders it, so the throw covers the values that the key reads, such as an array element.`,
-      limits: `Boundaries of the numeric class (-0 included), nullish values, invalid Dates, lexical strings, local and registered symbols, functions, plain objects (built for each request or shared), Temporal.PlainDate values, and arrays of one such element, built from -2..2, beside one fixed WHERE, order, limit and predicate pair. Two boundaries of different kinds that tie (2 and 2n, a Date and its timestamp, 1 and true, null and undefined) may share a key or not. A throwing getter sits on a plain object's field or an array's element. Binary values, Maps, Sets, class instances, other Temporal types, nested or longer arrays, and two functions of one source text are not generated. The adapter's answers are not observed here; the relation between boundary and answer comes from the CursorExpressions contract.`,
+      statement: `For every two loadSubset requests that differ only in their cursor boundary, the demand keys are equal when neither cursor has a boundary or both boundaries are of one kind and tie under the sorting law (an array element by element, a plain object or a binary value only with itself), and differ when only one cursor has a boundary (an undefined boundary included) or the two boundaries do not tie; when the key's read of an array element, or of a predicate operand built from the boundary, throws, getLoadSubsetDemandKey throws that same error object, and it never reads a plain-object boundary's fields; a cyclic array, which the comparator cannot order, makes it throw UnhashableQueryIRError.`,
+      authority: `CursorExpressions.boundary in types.ts: an adapter that orders with core's comparator selects the boundary's tie group and the rows after it, so the boundary is request data, and DemandKey is the "exact identity for one loadSubset demand". getLoadSubsetDemandKey: equivalent data demands reuse one cache entry. The sorting law (docs/guides/sorting.md) decides which boundaries tie. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: the demand key includes the boundary, and a cursor without one differs from a cursor whose boundary is undefined. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-18: a boundary whose read throws makes getLoadSubsetDemandKey throw that same error (AGENTS.md, "Code Weight and Fail-Fast Design"). Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-18, after review 6414488993: the key names a plain-object boundary by its reference without reading it, as core's comparator orders it, so the throw covers the values that the key reads, such as an array element. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-18, after review 6418654385: a cyclic array boundary throws a clear error at once (AGENTS.md, "Code Weight and Fail-Fast Design"). Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-18, after the same review: a binary boundary follows the scan comparator, which orders binary values by reference (docs/guides/sorting.md: "A scan can order binary values by runtime identity"), so the key names it by reference.`,
+      limits: `Boundaries of the numeric class (-0 included), nullish values, invalid Dates, lexical strings, local and registered symbols, functions, plain objects and Uint8Arrays (built for each request or shared), Temporal.PlainDate values, arrays of one such element or of one hole, and an array that holds itself, built from -2..2, beside one fixed WHERE, order, limit and predicate pair. Two boundaries of different kinds that tie (2 and 2n, a Date and its timestamp, 1 and true, null and undefined) may share a key or not. A throwing getter sits on a plain object's field or an array's element. ArrayBuffers and other typed arrays, Maps, Sets, class instances, other Temporal types, nested or longer arrays, and two functions of one source text are not generated. The adapter's answers are not observed here; the relation between boundary and answer comes from the CursorExpressions contract.`,
     },
     owns: ['src/query/ir-stable-identity.ts#getLoadSubsetDemandKey'],
     histories: {
@@ -1477,6 +1542,9 @@ describe(`cursor boundary demand identity`, () => {
         `a boundary whose read throws`,
         `predicates built from a boundary whose read throws`,
         `a plain object whose getter is not read`,
+        `an array with a hole`,
+        `a cyclic array boundary`,
+        `a binary boundary`,
       ],
       measured: [`two boundaries of two kinds that tie`],
       constructed: [
@@ -1621,6 +1689,64 @@ describe(`cursor boundary demand identity`, () => {
           }),
         },
         {
+          // The comparator reads the hole at index 0 as `undefined`.
+          name: `an array with a hole beside an array of undefined`,
+          enters: [
+            `a boundary and a separately built copy`,
+            `an array boundary`,
+            `an array with a hole`,
+          ],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `array`, value: base.first.value, element: `hole` },
+            second: {
+              kind: `array`,
+              value: base.second.value,
+              element: `undefined`,
+            },
+            copy: false,
+          }),
+        },
+        {
+          // Each request builds `Uint8Array([n])`: the scan comparator orders
+          // the two by identity, so they ask for different pages.
+          name: `a binary value built for each request`,
+          enters: [
+            `two boundaries that order rows differently`,
+            `a binary boundary`,
+          ],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `binary`, value: base.first.value },
+            second: base.second,
+            copy: true,
+          }),
+        },
+        {
+          name: `one shared binary value in an array in both requests`,
+          enters: [
+            `a boundary and a separately built copy`,
+            `an array boundary`,
+            `a binary boundary`,
+          ],
+          build: (base): BoundaryHistory => ({
+            first: {
+              kind: `array`,
+              value: base.first.value,
+              element: `shared binary`,
+            },
+            second: base.second,
+            copy: true,
+          }),
+        },
+        {
+          name: `a cyclic array boundary`,
+          enters: [`a cyclic array boundary`],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `cyclic array`, value: base.first.value },
+            second: base.second,
+            copy: true,
+          }),
+        },
+        {
           name: `a Temporal date and its copy`,
           enters: [
             `a boundary and a separately built copy`,
@@ -1686,30 +1812,33 @@ describe(`cursor boundary demand identity`, () => {
       second: boundaryDemand(copy ? first : second, fromBoundary),
     }),
     model: (pair) => {
-      if (throwsOnRead(pair)) return readFailure
+      const error = pairError(pair)
+      if (error !== null) return { error }
       const relation = demandRelation(pair)
       const expected: Record<string, boolean | null> = { error: null }
       if (relation !== `open`) expected.sameDemandIdentity = relation === `same`
       return expected
     },
     reached: (pair) =>
-      throwsOnRead(pair)
-        ? [
-            `a boundary whose read throws`,
-            ...([pair.first, pair.second].some(
-              ({ cursor }) => cursor?.fromBoundary,
-            )
-              ? [`predicates built from a boundary whose read throws`]
-              : []),
-          ]
-        : [
-            ...boundaryStates({
-              first: pair.first.cursor!.boundary,
-              second: pair.second.cursor!.boundary,
-              copy: false,
-            }),
-            ...boundaryKindStates(pair),
-          ],
+      pairError(pair) === refusal
+        ? [`a cyclic array boundary`]
+        : throwsOnRead(pair)
+          ? [
+              `a boundary whose read throws`,
+              ...([pair.first, pair.second].some(
+                ({ cursor }) => cursor?.fromBoundary,
+              )
+                ? [`predicates built from a boundary whose read throws`]
+                : []),
+            ]
+          : [
+              ...boundaryStates({
+                first: pair.first.cursor!.boundary,
+                second: pair.second.cursor!.boundary,
+                copy: false,
+              }),
+              ...boundaryKindStates(pair),
+            ],
     driver: demandDriver(false),
     check: checkIdentityRelations,
     calibrations: [
@@ -1757,6 +1886,23 @@ describe(`cursor boundary demand identity`, () => {
         history: {
           constructed: `a local and a registered symbol of one description`,
         },
+        corrupt: corruptSameDemandIdentity(true),
+      },
+      {
+        // The key names a cyclic array by its identity instead of refusing it.
+        name: `rejects a key that names a cyclic array by identity`,
+        law: `identity relations`,
+        history: { constructed: `a cyclic array boundary` },
+        corrupt: (trace) => [
+          ...trace.filter(({ checkpoint }) => checkpoint !== `error`),
+          { checkpoint: `sameDemandIdentity`, value: false },
+          { checkpoint: `error`, value: null },
+        ],
+      },
+      {
+        name: `rejects a key that reads a binary value by its bytes`,
+        law: `identity relations`,
+        history: { constructed: `a binary value built for each request` },
         corrupt: corruptSameDemandIdentity(true),
       },
       {
