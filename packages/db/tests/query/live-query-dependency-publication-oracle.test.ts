@@ -8,6 +8,7 @@ import {
   deferredStarts,
   diamondReaderFirstState,
   driver,
+  graphRunWorkLaw,
   historyArb,
   model,
   readerFirstStates,
@@ -33,6 +34,7 @@ tx.mutate(() => { B.insert({ id: 1 }); A.insert({ id: 1 }) })
 // → the same, whether `inner` came from createLiveQueryCollection,
 //   createCollection(liveQueryCollectionOptions(...)), the same options spread
 //   with other utils, or DbClient.collection()
+// → each scheduled turn runs a live-query Collection's graph at most once
 ```
 
 Why does the order of two writes in one transaction matter? `joined` full
@@ -132,17 +134,35 @@ write that sets the same key on the other source. Decision by Kyle Mathews
 join defect, in which the joined row keeps the value from before the
 transaction (#2530); it is fixed apart from this oracle, and
 `live-query-dependency-publication-known-defects.test.ts` keeps it open until
-then. No law here judges scheduling work: a shared ancestor is scheduled once
-per path that reaches it, which #2534 tracks by the same decision.
+then. Scheduling order and the number of scheduled turns are not judged: a
+shared ancestor is scheduled once per path that reaches it, which #2534
+tracks by the same decision.
+
+One work bound is judged. Maintainer decision 2026-12-18: scheduling order
+and counts stay unjudged except a work bound: a scheduled turn runs the graph
+at most once. The equal-output mutant that this bound rejects runs a builder's
+graph twice in one turn: the second run finds no pending input, so every
+reader still publishes the same rows in the same batches. No public
+observation counts graph runs, so the driver wraps two internal seams for the
+history: the transaction-scoped scheduler's `schedule`, whose job's run
+function is one scheduled turn, and the live-query builder's `maybeRunGraph`,
+whose calls are graph runs. A call nested in another call of the same
+builder's, from a loader that writes synchronously, returns without running
+the graph, so it is not counted. The check reads the largest number of graph
+runs that one turn made, from the readers' start to their cleanup, and owes
+at most one. A turn may run the graph no time. An Effect's graph runs through
+its own pipeline, which the recorder does not count, and the bound says
+nothing about graph runs outside a scheduled turn, which production does not
+make.
 */
 
 describe(`live-query dependency publication`, () => {
   oracleProperty<History, Expected>({
     id: `live-query-dependency.atomic-publication`,
     law: {
-      statement: `After each optimistic transaction, a live-query Collection or Effect that reads another live-query Collection has published at most one change batch, exactly one when its rows changed, and its rows equal the full join of its source Collections' rows, however each live-query Collection was built.`,
-      authority: `The scheduler's single-batch promise (#628), graph turn step 7 of src/query/live/ARCHITECTURE.md, the glossary's atomic publication, and the source-health law that a live-query Collection's behavior does not depend on how it was built.`,
-      limits: `One optimistic transaction that never commits, checked after each transaction's mutate() call, over two ready local source Collections that may hold rows when readers start before the transactions, two keys, a full join through one level of live-query nesting (chain or diamond), the four public construction paths (a wrapper that builds a new sync object without the options' symbol keys is outside them, decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-10), and a reader started before the transactions or by the client's deferred start inside a transaction or a change publication; includes, pooled live queries, and sync transactions are outside it. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no transaction deletes one source's key beside a write that sets it on the other source, a separate join defect that the known-defects witness keeps open.`,
+      statement: `After each optimistic transaction, a live-query Collection or Effect that reads another live-query Collection has published at most one change batch, exactly one when its rows changed, and its rows equal the full join of its source Collections' rows, however each live-query Collection was built. Each scheduled turn runs a live-query Collection's graph at most once.`,
+      authority: `The scheduler's single-batch promise (#628), graph turn step 7 of src/query/live/ARCHITECTURE.md, the glossary's atomic publication, and the source-health law that a live-query Collection's behavior does not depend on how it was built. Maintainer decision 2026-12-18: scheduling order and counts stay unjudged except a work bound: a scheduled turn runs the graph at most once.`,
+      limits: `One optimistic transaction that never commits, checked after each transaction's mutate() call, over two ready local source Collections that may hold rows when readers start before the transactions, two keys, a full join through one level of live-query nesting (chain or diamond), the four public construction paths (a wrapper that builds a new sync object without the options' symbol keys is outside them, decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-10), and a reader started before the transactions or by the client's deferred start inside a transaction or a change publication; includes, pooled live queries, and sync transactions are outside it. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no transaction deletes one source's key beside a write that sets it on the other source, a separate join defect that the known-defects witness keeps open. The work bound counts the graph runs of live-query Collections' builders in each scheduled turn; an Effect's graph runs and the number and order of scheduled turns are not judged.`,
     },
     owns: [
       `src/query/live/collection-registry.ts`,
@@ -207,6 +227,18 @@ describe(`live-query dependency publication`, () => {
         difference: `batches in this transaction`,
         history: { constructed: `B before A in a chain, inner standalone` },
         driver: (history, observe) => driver(history, observe, true),
+      },
+      {
+        name: `a scheduled turn that runs a graph twice`,
+        law: graphRunWorkLaw,
+        difference: `the graph runs in one scheduled turn`,
+        history: { constructed: `B before A in a diamond` },
+        corrupt: (observations) =>
+          observations.map((observation) =>
+            observation.checkpoint === `graph runs`
+              ? { ...observation, value: { mostGraphRunsInOneTurn: 2 } }
+              : observation,
+          ),
       },
     ],
   })

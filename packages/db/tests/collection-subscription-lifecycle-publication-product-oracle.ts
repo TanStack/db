@@ -30,7 +30,13 @@ export type SourceMutation = {
 export type PublicationCommand =
   | Exclude<LifecycleCommand, { type: `truncate` | `settle` }>
   | (Extract<LifecycleCommand, { type: `settle` }> & { value?: number })
-  | { type: `truncate`; replacement?: Row }
+  | {
+      type: `truncate`
+      replacement?: Row
+      // The replay load writes its demanded row, cleans up the Collection
+      // from inside `loadSubset`, then returns, throws, or stays pending.
+      reentrantCleanup?: `return` | `throw` | `resolve` | `reject`
+    }
   | SourceMutation
 
 export type SourceEffect = `insert` | `update` | `delete`

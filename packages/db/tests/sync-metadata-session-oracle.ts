@@ -71,8 +71,11 @@ import type { MetadataDiagnosticError } from './sync-metadata-diagnostics'
  *   stored metadata may become source-written (D15 and D18).
  * - Row metadata exists only with its row (decision 23, which retires D16).
  *   `metadata.row.set` throws when the row is missing from the source's
- *   view at the call and records nothing; `metadata.row.delete` of a missing
- *   row changes nothing. Independent transactions can still order a legal
+ *   view at the call and records nothing, unless the collection is persisted:
+ *   then the set is legal when storage holds the row, and it lands only
+ *   where storage holds its row (maintainer decision of 2026-12-11); a
+ *   persisted tab reads no metadata for a row its view lacks (2026-12-10).
+ *   `metadata.row.delete` of a missing row changes nothing. Independent transactions can still order a legal
  *   set after its row's delete. That write never happened: a read gives no
  *   metadata while the row is missing, a later recreation does not revive
  *   it, and a later seed is not beneath it. A peer's metadata for a row this tab lacks is dropped the
@@ -579,6 +582,7 @@ export function createSessionModel(grammar: SessionGrammar): SessionModel {
     grammar.fullRows,
     grammar.insertsReplace === true,
     grammar.onDemand === true,
+    grammar.storeHold === true,
   )
   if (grammar.cached === true)
     model.seed(1, cachedRow, { present: true, value: cachedMetadata }, true)
@@ -2293,6 +2297,12 @@ type ModelFrame = {
    * no read includes it until a delivery or a named journal reveals it.
    */
   unknown?: boolean
+  /**
+   * Keys of an unknown peer transaction that this tab has read from storage.
+   * Their writes join reads at the transaction's position as source writes
+   * of this run (decision 11); its other keys stay unknown.
+   */
+  readKeys?: Set<SessionRowKey>
 }
 type ModelSeed = {
   key: SessionRowKey
@@ -2343,6 +2353,12 @@ export class SessionModel {
     private readonly fullRows = false,
     private readonly insertsReplace = false,
     private readonly resetKeepsSeeds = false,
+    /**
+     * A persisted collection's set on a row this tab does not hold is legal
+     * when storage holds the row (2026-12-11). Only the source view is judged
+     * at the call; the set lands in storage only where its row is stored.
+     */
+    readonly persisted = false,
   ) {
     this.durableTrace.push(this.storedRowMetadata())
   }
@@ -2647,7 +2663,7 @@ export class SessionModel {
         metadata: !row.present
           ? absent
           : writesMetadata
-            ? this.fold(`rowMetadata`, key, entries)
+            ? this.fold(`rowMetadata`, key, entries, entries.length, true)
             : previous.row.present
               ? previous.metadata
               : absent,
@@ -2673,9 +2689,13 @@ export class SessionModel {
     metadata: ModelValue,
   ): void {
     this.storage.set(key, { row: { present: true, value: row }, metadata })
+    this.storedAtStart.add(key)
     if (this.durableTrace.length === 1)
       this.durableTrace[0] = this.storedRowMetadata()
   }
+
+  /** Rows storage held before this run, which no entry put there. */
+  private storedAtStart = new Set<SessionRowKey>()
 
   hold(blocksNotices = false, reads = false, readFails = false): void {
     this.holding = true
@@ -2839,6 +2859,25 @@ export class SessionModel {
             if (hasBaselineRow) continue
             const stored = this.storage.get(key)
             if (!stored?.row.present) continue
+            // Storage can hold a peer's write of this run whose notice this
+            // tab never received. Reading the row reveals that write as a
+            // source write (decision 11; maintainer decision 2026-12-17), so
+            // a later seed cannot replace it. Older stored objects stay part
+            // of the cached seed (decision 9).
+            for (const item of this.accepted) {
+              if (!(`frame` in item)) continue
+              const frame = this.frames[item.frame]!
+              if (frame.unknown !== true) continue
+              if (
+                this.frameEntries(item.frame).some(
+                  (entry) =>
+                    `event` in entry &&
+                    !entry.event.truncate &&
+                    entry.event.key === key,
+                )
+              )
+                (frame.readKeys ??= new Set()).add(key)
+            }
             seedsToInsert.push({
               seed: {
                 key,
@@ -3683,11 +3722,20 @@ export class SessionModel {
    */
   private acceptedEntries(): Array<ModelEntry> {
     return this.accepted.flatMap((item) =>
-      `frame` in item
-        ? this.frames[item.frame]!.unknown === true
-          ? []
-          : this.frameEntries(item.frame)
-        : [item],
+      `frame` in item ? this.knownFrameEntries(item.frame) : [item],
+    )
+  }
+
+  /** A frame's entries that this tab knows: all, or an unknown one's read keys. */
+  private knownFrameEntries(frame: number): Array<ModelEntry> {
+    const { unknown, readKeys } = this.frames[frame]!
+    const entries = this.frameEntries(frame)
+    if (unknown !== true) return entries
+    return entries.filter(
+      (entry) =>
+        `event` in entry &&
+        !entry.event.truncate &&
+        readKeys?.has(entry.event.key as SessionRowKey) === true,
     )
   }
 
@@ -3706,9 +3754,8 @@ export class SessionModel {
   private consumerEntries(): Array<ModelEntry> {
     return this.accepted.flatMap((item) =>
       `frame` in item
-        ? this.frames[item.frame]!.status === `applied` &&
-          this.frames[item.frame]!.unknown !== true
-          ? this.frameEntries(item.frame)
+        ? this.frames[item.frame]!.status === `applied`
+          ? this.knownFrameEntries(item.frame)
           : []
         : item.seed.applied
           ? [item]
@@ -3725,6 +3772,7 @@ export class SessionModel {
     key: string | number,
     entries: ReadonlyArray<ModelEntry>,
     end = entries.length,
+    durable = false,
   ): ModelValue {
     for (let index = end - 1; index >= 0; index--) {
       const entry = entries[index]!
@@ -3752,7 +3800,7 @@ export class SessionModel {
       // Row metadata exists only with its row (decision 23). A write that
       // lands on a missing row in this order never happened, so a later
       // recreation without a metadata write does not revive it.
-      if (this.landsOnMissingRow(store, entries, index)) continue
+      if (this.landsOnMissingRow(store, entries, index, durable)) continue
       if (
         !this.fullRows &&
         event.rowWrite === `update` &&
@@ -3804,15 +3852,74 @@ export class SessionModel {
     store: ObjectStore,
     entries: ReadonlyArray<ModelEntry>,
     index: number,
+    durable = false,
   ): boolean {
     const entry = entries[index]!
+    if (
+      store !== `rowMetadata` ||
+      !(`event` in entry) ||
+      entry.event.truncate ||
+      entry.event.store !== `rowMetadata` ||
+      !entry.event.value.present
+    )
+      return false
+    const key = entry.event.key
+    // A persisted transaction applies its row writes, then its metadata, so
+    // a set lands on the row its whole transaction leaves (maintainer
+    // decision 2026-12-17). A row that arrives after the transaction, from a
+    // seed or a peer, is not that row.
+    const end = this.persisted
+      ? this.frameEnd(entries, index, entry.event.frame)
+      : index
+    if (this.fold(`row`, key, entries, end).present) return false
+    // A row this tab has not loaded may be in storage. The set lands there
+    // (2026-12-11) and only there: this tab reads it when it loads the row
+    // from storage. Only a row the order has seen and lost drops it.
+    return !(
+      durable &&
+      this.persisted &&
+      this.storedUnloadedRow(key as SessionRowKey, entries, index)
+    )
+  }
+
+  /** The index after the last entry of `frame` in the run that holds `index`. */
+  private frameEnd(
+    entries: ReadonlyArray<ModelEntry>,
+    index: number,
+    frame: number,
+  ): number {
+    let end = index + 1
+    while (
+      end < entries.length &&
+      `event` in entries[end]! &&
+      (entries[end] as { event: ModelEvent }).event.frame === frame
+    )
+      end++
+    return end
+  }
+
+  /**
+   * Whether storage holds the row while no entry before `end` has put it in
+   * this tab's view or taken it out: the row is stored but not loaded. With
+   * no such entry, storage at `end` still holds what it held at the start;
+   * a later write that stores the row cannot make an earlier set land.
+   */
+  private storedUnloadedRow(
+    key: SessionRowKey,
+    entries: ReadonlyArray<ModelEntry>,
+    end: number,
+  ): boolean {
     return (
-      store === `rowMetadata` &&
-      `event` in entry &&
-      !entry.event.truncate &&
-      entry.event.store === `rowMetadata` &&
-      entry.event.value.present &&
-      !this.fold(`row`, entry.event.key, entries, index).present
+      this.storedAtStart.has(key) &&
+      !entries
+        .slice(0, end)
+        .some((entry) =>
+          `seed` in entry
+            ? entry.seed.key === key
+            : entry.event.truncate
+              ? truncatesRow(entry.event, key)
+              : entry.event.store === `row` && entry.event.key === key,
+        )
     )
   }
 
@@ -4368,7 +4475,7 @@ function compareStoredMetadata(
     : {
         step,
         action,
-        law: `durable row metadata follows committed writes: a keep writes nothing and a write that lands on a missing row is dropped (decisions 9, 18 and 23)`,
+        law: `keeping metadata does not write it to durable storage, and a write that lands on a missing row is dropped (decisions 9, 18 and 23)`,
         expected,
         actual,
       }
@@ -4616,7 +4723,11 @@ function rejectedMetadataSteps(
   const steps = new Set<number>()
   for (const [step, action] of history.entries()) {
     if (!isLegal(grammar, model, action)) continue
-    if (action.type === `rowSet` && !model.sourceRow(action.key).present)
+    if (
+      action.type === `rowSet` &&
+      !model.persisted &&
+      !model.sourceRow(action.key).present
+    )
       steps.add(step)
     void planAction(model, action, { s: step })(modelOnly)
   }
@@ -4781,9 +4892,11 @@ export function planAction(
       model.abandon()
       return (driver) => driver.abandon!()
     case `rowSet`:
-      // Row metadata needs its row in the source's view at the call
-      // (decision 23). The sync API rejects the write and records nothing.
-      if (!model.sourceRow(action.key).present)
+      // Row metadata needs its row in the source's view at the call, or,
+      // for a persisted collection, in storage (decision 23 and 2026-12-11).
+      // A persisted set on a row neither holds lands on no row and writes
+      // nothing. Without persistence the sync API rejects the write.
+      if (!model.persisted && !model.sourceRow(action.key).present)
         return async (driver) => {
           if (driver === modelOnly) return
           try {

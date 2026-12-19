@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { createCollection } from '../src/collection'
 import { createDeferred } from '../src/deferred'
 import { BasicIndex } from '../src/indexes/basic-index'
-import { createLiveQueryCollection, eq } from '../src/query'
+import { eq } from '../src/query'
 import { PropRef } from '../src/query/ir'
 import { evaluateReferenceExpression } from './reference-expression-oracle'
 import { withHistoryCleanup } from './optimistic-history-oracle'
@@ -57,28 +57,6 @@ function expectDelegatedStorageAbsent(
 const idRef = () => new PropRef<number>([`id`])
 const shape = (changes: Array<ChangeMessage<Row, string | number>>): Batch =>
   changes.map((c) => [c.type, c.key, c.value.version])
-
-/** Retention witness: private replacement rows held per subscription. */
-function replayStates(collection: unknown) {
-  const internals = collection as {
-    _changes: {
-      changeSubscriptions: Iterable<{
-        options: { truncateReplayPublication?: unknown }
-        truncateReplayState?: { privateRows?: ReadonlyMap<unknown, unknown> }
-      }>
-    }
-  }
-  return [...internals._changes.changeSubscriptions].flatMap((s) =>
-    s.truncateReplayState
-      ? [
-          {
-            delegated: Boolean(s.options.truncateReplayPublication),
-            privateRows: s.truncateReplayState.privateRows?.size ?? null,
-          },
-        ]
-      : [],
-  )
-}
 
 function makeSource(id: string) {
   let version = 1
@@ -208,161 +186,6 @@ describe(`Replay publication storage`, () => {
       `pending`,
       `source`,
     ])
-  })
-
-  it(`publishes raw replay transactions while the query peer retains its complete result`, async () => {
-    return withReplayResources(async (resources) => {
-      const s = makeSource(`probe-direct`)
-      resources.sources.push(() => s.source.cleanup())
-      const batches: Array<Batch> = []
-      const sub = s.source.subscribeChanges(
-        (changes) => changes.length && batches.push(shape(changes)),
-        { includeInitialState: false },
-      )
-      resources.consumers.push(() => sub.unsubscribe())
-      sub.requestSnapshot({ where: eq(idRef(), 1), optimizedOnly: false })
-      sub.requestSnapshot({ where: eq(idRef(), 2), optimizedOnly: false })
-      // A demand-free peer sees every source delta immediately.
-      const peerBatches: Array<Batch> = []
-      const peer = s.source.subscribeChanges(
-        (changes) => changes.length && peerBatches.push(shape(changes)),
-        { includeInitialState: false },
-      )
-      resources.consumers.push(() => peer.unsubscribe())
-      // A query peer over the same source uses the delegated publication path.
-      const peerLive = createLiveQueryCollection((q) =>
-        q.from({ row: s.source }).where(({ row }) => eq(row.id, 2)),
-      )
-      resources.consumers.push(() => peerLive.cleanup())
-      await peerLive.preload()
-      expect(batches.flat()).toEqual([
-        [`insert`, 1, 1],
-        [`insert`, 2, 1],
-      ])
-      expect(peerLive.get(2)?.version).toBe(1)
-      batches.length = 0
-      peerBatches.length = 0
-
-      s.setVersion(2)
-      const hold = createDeferred<void>()
-      resources.gates.push(() => hold.resolve())
-      s.setHold(hold)
-      s.truncate()
-      const completion = sub.pendingTruncateReplacement
-      const observedCompletion = Promise.resolve(completion)
-      void observedCompletion.catch(() => {})
-      resources.pending.push(observedCompletion)
-      expect(completion).toBeInstanceOf(Promise)
-      await flushPromises()
-      expect(sub.status).toBe(`loadingSubset`)
-      expect(batches[0]).toEqual([
-        [`delete`, 1, 1],
-        [`delete`, 2, 1],
-      ])
-      // Each load authored one source transaction. Acquisition order may
-      // vary, but merging the two callbacks would erase an applied boundary.
-      const byFirstKey = (left: Batch, right: Batch) =>
-        Number(left[0]?.[1]) - Number(right[0]?.[1])
-      expect(batches.slice(1).sort(byFirstKey)).toEqual([
-        [[`insert`, 1, 2]],
-        [[`insert`, 2, 2]],
-      ])
-      // The query peer keeps its last complete result behind its own barrier.
-      expect(peerLive.get(2)?.version).toBe(1)
-      // The demand-free peer saw the truncate deletes and the reloads.
-      expect(peerBatches[0]).toEqual([
-        [`delete`, 1, 1],
-        [`delete`, 2, 1],
-      ])
-      expect(peerBatches.slice(1).sort(byFirstKey)).toEqual([
-        [[`insert`, 1, 2]],
-        [[`insert`, 2, 2]],
-      ])
-
-      // A request made during replay still has its own applied transaction.
-      sub.requestSnapshot({ where: eq(idRef(), 3), optimizedOnly: false })
-      expect(batches.at(-1)).toEqual([[`insert`, 3, 2]])
-      const beforeCompletion = [...batches]
-      const retention = replayStates(s.source)
-      expect(retention).toContainEqual({ delegated: false, privateRows: null })
-      expectDelegatedStorageAbsent(retention)
-
-      hold.resolve()
-      await flushPromises()
-      await completion
-      expect(sub.status).toBe(`ready`)
-      expect(batches).toEqual(beforeCompletion)
-      expect(peerLive.get(2)?.version).toBe(2)
-      expect(replayStates(s.source)).toEqual([])
-
-      // A later plain delta publishes normally.
-      s.sync.begin()
-      s.sync.write({ type: `update`, value: { id: 3, version: 5 } })
-      s.sync.commit()
-      expect(batches.at(-1)).toEqual([[`update`, 3, 5]])
-    })
-  })
-
-  it(`retires the last demand without republishing its applied rows and allows reacquisition`, async () => {
-    return withReplayResources(async (resources) => {
-      const s = makeSource(`probe-release`)
-      resources.sources.push(() => s.source.cleanup())
-      const visible = new Map<string | number, number>()
-      const batches: Array<Batch> = []
-      const sub = s.source.subscribeChanges(
-        (changes) => {
-          changes.length && batches.push(shape(changes))
-          for (const c of changes) {
-            if (c.type === `delete`) visible.delete(c.key)
-            else visible.set(c.key, c.value.version)
-          }
-        },
-        { includeInitialState: false },
-      )
-      resources.consumers.push(() => sub.unsubscribe())
-      const where = eq(idRef(), 1)
-      sub.requestSnapshot({ where, optimizedOnly: false })
-      expect(visible.get(1)).toBe(1)
-
-      s.setVersion(2)
-      const hold = createDeferred<void>()
-      resources.gates.push(() => hold.resolve())
-      s.setHold(hold)
-      s.truncate()
-      const settled = Promise.allSettled([sub.pendingTruncateReplacement])
-      resources.pending.push(settled)
-      await flushPromises()
-      expect(sub.status).toBe(`loadingSubset`)
-      expect(s.source.get(1)?.version).toBe(2)
-      expect(visible.get(1)).toBe(2)
-      expect(batches.at(-1)).toEqual([[`insert`, 1, 2]])
-      const beforeRelease = [...batches]
-
-      sub.releaseSnapshot(where)
-      const [outcome] = await settled
-      expect(outcome.status).toBe(`fulfilled`)
-      expect(sub.status).toBe(`ready`)
-      expect(sub.hasPendingTruncateReplacement).toBe(false)
-      expect(visible.get(1)).toBe(2)
-      expect(batches).toEqual(beforeRelease)
-      expect(replayStates(s.source)).toEqual([])
-
-      // Late settlement of the released transport changes nothing.
-      hold.resolve()
-      await flushPromises()
-      expect(visible.get(1)).toBe(2)
-      expect(sub.status).toBe(`ready`)
-      expect(batches).toEqual(beforeRelease)
-
-      // Re-acquiring reconciles the row against the source.
-      s.setHold(undefined)
-      s.setVersion(3)
-      sub.requestSnapshot({ where, optimizedOnly: false })
-      await flushPromises()
-      expect(visible.get(1)).toBe(3)
-      expect(batches.at(-1)).toEqual([[`update`, 1, 3]])
-      expect(sub.status).toBe(`ready`)
-    })
   })
 
   it(`direct: on-demand restart reacquires demand behind one private batch`, async () => {

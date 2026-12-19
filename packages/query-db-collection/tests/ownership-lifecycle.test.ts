@@ -2055,69 +2055,6 @@ describe(`query collection ownership lifecycle`, () => {
   })
 
   /**
-   * ## A claim that inserts a row replaces its applied metadata
-   *
-   * Law: an insert names the whole metadata of its row. An insert that names
-   * none clears the row's previous metadata, and a later write in the same
-   * session reads its own earlier writes. Query's claim of an absent row is a
-   * source insert with no metadata. It stages its owners only after that
-   * clear, so the published metadata contains the owner edge and nothing from
-   * the applied metadata that the clear removed. Metadata written outside a
-   * Query, here a plain metadata write with no row data, is not a hydration
-   * seed. The source sees the row as absent, so the insert is not an update.
-   *
-   * Authority: the sync metadata session law (an insert without metadata
-   * clears it, and a read includes the session's own earlier write), and the
-   * insert comment in the result-application path ("An insert clears stale
-   * metadata for its key").
-   *
-   * Reference: one absent row `shared` whose applied metadata carries a
-   * non-owner field `user`. A claim of the row by `detail` publishes the owner
-   * edge for `detail`, with no `user` field.
-   *
-   * History: seed the metadata through `setupMetadata` without any row data,
-   * then load `detail`. The result inserts the row and stages the owner edge
-   * in the same transaction. The checkpoint reads the published metadata.
-   *
-   * Why it fails: the owner write reads the row's metadata after the insert
-   * has staged the clear. `metadata.row.get` returns the clear as `undefined`,
-   * and `getRowMetadata` treats `undefined` as "no session value", falling
-   * back with `??` to the applied `{ user }`. The owner write spreads that
-   * fallback, so `user` survives the insert.
-   *
-   * Limits: one row, one claimant, no hold, and an in-memory baseline. The
-   * history checks the published row metadata. It does not model persistence
-   * or a row that already has data.
-   */
-  it(`does not keep applied row metadata when a claim inserts its row`, async () => {
-    const id = `claim-insert-replaces-metadata`
-    const detail = categorySubset(`detail`)
-    const { collection } = createOwnershipFixture({
-      id,
-      results: [[shared]],
-      setupMetadata: (metadata) => {
-        metadata.row.set(shared.id, { user: `stale` })
-      },
-    })
-
-    await collection._sync.loadSubset(detail)
-
-    expect({
-      rows: rows(collection),
-      user: (
-        collection._state.syncedMetadata.get(shared.id) as
-          Record<string, unknown> | undefined
-      )?.user,
-      owners: persistedOwners(collection._state.syncedMetadata, shared.id)
-        .length,
-    }).toEqual({
-      rows: [shared.id],
-      user: undefined,
-      owners: 1,
-    })
-  })
-
-  /**
    * ## A persisted claim that inserts its row does not keep applied row metadata
    *
    * Law: the claim-insert law above also holds behind the persistence wrapper.
@@ -8605,42 +8542,6 @@ describe(`query collection ownership lifecycle`, () => {
   it(`rejects emitted ownership that is absent from cold storage`, async () => {
     const observations = await observeColdOwnerRevalidation(true)
     expect(() => expectColdOwnerRevalidation(observations)).toThrow()
-  })
-
-  it(`restages a persisted owner when its absent row arrives`, async () => {
-    const id = `persisted-owner-before-row`
-    const queryHash = hashKey([id])
-    const result = createDeferred<Array<Item>>()
-    const metadata: MetadataRecorder = { rows: new Map(), writes: [] }
-    let setupCalls = 0
-    const { collection, queryFn } = createOwnershipFixture({
-      id,
-      syncMode: `eager`,
-      results: [result.promise, [{ ...shared, name: `Restarted` }]],
-      metadataRecorder: metadata,
-      setupMetadata: (api) => {
-        setupCalls++
-        api.row.set(shared.id, {
-          queryCollection: { owners: { [queryHash]: true } },
-        })
-      },
-    })
-
-    expect(rows(collection)).toEqual([])
-    expect(persistedOwners(metadata.rows, shared.id)).toEqual([queryHash])
-    result.resolve([shared])
-    await collection.stateWhenReady()
-    expect(rows(collection)).toEqual([shared.id])
-    expect(persistedOwners(metadata.rows, shared.id)).toEqual([queryHash])
-
-    await collection.cleanup()
-    await collection.preload()
-    await vi.waitFor(() => {
-      expect(queryFn).toHaveBeenCalledTimes(2)
-      expect(collection.get(shared.id)?.name).toBe(`Restarted`)
-    })
-    expect(setupCalls).toBe(1)
-    expect(persistedOwners(metadata.rows, shared.id)).toEqual([queryHash])
   })
 
   it(`uses the replacement Query when the cache is cleared before an explicit refetch`, async () => {

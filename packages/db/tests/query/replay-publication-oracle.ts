@@ -87,7 +87,11 @@ export class ReplayPublicationModel {
   private publishIfComplete(): void {
     if (this.closed || this.receipts.size) return
     for (const owner of this.owners) {
-      if (!this.replaying.has(owner) || this.failed.has(owner)) continue
+      // A failed owner keeps its last complete publication until a replay.
+      if (this.failed.has(owner)) continue
+      // An owner with no outstanding participant owes nothing: it publishes
+      // the applied rows. That includes an owner whose replay already
+      // succeeded, which follows each later applied write.
       if (
         [...this.participants.values()].some(
           (participant) => participant.owner === owner,

@@ -420,12 +420,48 @@ async function observeNested(
   }
 }
 
+type Observe = (checkpoint: string, value: unknown) => void
+
+// The bounded grammar must keep a witness for each write rule, or a rule can
+// leave the enumeration unseen. Each witness below is a declared state that
+// the driver enters when it runs that history, so the enumerated `reach` test
+// fails if a grammar edit drops one. The grammar's exclusions need no state:
+// the sync API refuses a set for a missing row (decision 23), so a history
+// such as `absent: set` that entered the enumeration would make the driver
+// throw, and the comparison records that throw as a mismatch.
+const productionPathWitnesses = [
+  `present-with-metadata: delete+metadata`,
+  `present-without-metadata: set, delete, insert`,
+  `absent: insert+metadata, set`,
+  `present-with-metadata: update`,
+  `present-with-metadata: reinsert`,
+  `absent: insert+metadata, reinsert`,
+]
+// A rebuild that deletes key 1 first turns the open transaction's first
+// insert from an equal re-insert into an insert of an absent key.
+const rebuiltWitness = `rebuilt: key 1 deleted, then insert`
+// Each nested variant keeps the writes that reclassify or reorder positions.
+const nestedWitnesses = [
+  `present-with-metadata, nested delete: set, insert`,
+  `absent, nested insert: insert, set`,
+  `absent, nested seed: insert, set`,
+  `present-with-metadata, nested delete: set`,
+  `absent, nested insert+set: insert+metadata`,
+  `present-without-metadata, nested delete: insert, set, delete`,
+  `absent, nested insert: insert, set, truncate`,
+  `absent, nested seed: insert, update, set`,
+]
+
 // Each production path's driver runs the whole bounded grammar and compares
 // every observation with the model, recording mismatches by history label.
-async function runNestedPathCase(path: `immediate` | `held`): Promise<void> {
+async function runNestedPathCase(
+  path: `immediate` | `held`,
+  observe: Observe,
+): Promise<void> {
   const mismatches: Array<string> = []
   for (const [index, history] of nestedHistories.entries()) {
     const label = describeNested(history)
+    if (nestedWitnesses.includes(label)) observe(`reach`, label)
     let actual: unknown
     try {
       actual = await observeNested(
@@ -480,6 +516,7 @@ async function runHeldWindowCase(open: HeldOpen): Promise<void> {
 
 async function runProductionPathCase(
   productionPath: ProductionPath,
+  observe: Observe,
 ): Promise<void> {
   const cases =
     productionPath === `rebuilt`
@@ -488,6 +525,13 @@ async function runProductionPathCase(
   const mismatches: Array<string> = []
   for (const [index, { start, sequence, earlier }] of cases.entries()) {
     const label = `${start}${earlier ? ` after ${earlier.kind} ${earlier.key}` : ``}: ${sequence.map(describeWrite).join(`, `)}`
+    if (productionPathWitnesses.includes(label)) observe(`reach`, label)
+    if (
+      earlier?.key === 1 &&
+      earlier.kind === `delete` &&
+      sequence[0]?.kind === `insert`
+    )
+      observe(`reach`, rebuiltWitness)
     let actual: unknown
     try {
       actual = await observeMetadata(
@@ -517,20 +561,23 @@ describe(`row metadata composition oracle`, () => {
     law: {
       statement: `After a nested transaction or hydration seed, the open transaction's row metadata follows last-write-wins as the model judges the reclassified sequence.`,
       authority: `The maintainer decision of 2026-10-05 and the glossary's accepted sync transaction, as stated above`,
-      limits: `The 1925 nested histories, one key, on the immediate and held paths.`,
+      limits: `The 1160 nested histories, one key, on the immediate and held paths.`,
     },
     // What this oracle owns: the gap report judges how a sync transaction's row
     // metadata writes are applied and read, in sync.ts and state.ts, across the
     // immediate, held, and rebuilt production paths.
     owns: [`src/collection/sync.ts`, `src/collection/state.ts`],
-    histories: [`immediate`, `held`] as const,
+    histories: {
+      enumerated: [`immediate`, `held`] as const,
+      states: nestedWitnesses,
+    },
     label: (path) =>
       `matches last-write-wins metadata after a nested write (${path})`,
     resolve: (history) => ({ history }),
     model: recordedAssertionJudgment,
     driver: (plan, observe) =>
       recordAssertionJudgment(`row metadata nested write`, plan, observe, () =>
-        runNestedPathCase(plan.history),
+        runNestedPathCase(plan.history, observe),
       ),
     check: forwardAssertionJudgment,
     timeout: 120_000,
@@ -541,7 +588,7 @@ describe(`row metadata composition oracle`, () => {
     law: {
       statement: `A sync-side metadata read returns the value that the accepted writes and the open transaction determine, whether or not a persisting optimistic transaction holds them.`,
       authority: `The maintainer decision of 2026-10-05 and the glossary's accepted sync transaction, as stated above`,
-      limits: `The 1457 one-key histories, read at the committed, open, and applied checkpoints, with an open transaction that is empty or truncates; no read between writes of one open transaction.`,
+      limits: `The 1312 one-key histories, read at the committed, open, and applied checkpoints, with an open transaction that is empty or truncates; no read between writes of one open transaction.`,
     },
     // What this oracle owns: the gap report judges how a sync transaction's row
     // metadata writes are applied and read, in sync.ts and state.ts, across the
@@ -565,13 +612,16 @@ describe(`row metadata composition oracle`, () => {
     law: {
       statement: `One sync transaction's row metadata follows last-write-wins, with the maintainer's rules for writes that carry no metadata, on every production path.`,
       authority: `The maintainer decision of 2026-10-05 and the glossary's accepted sync transaction, as stated above`,
-      limits: `The 1457 one-key histories on the immediate and held paths and the 1767 rebuilt histories; no publication batches or other keys.`,
+      limits: `The 1312 one-key histories on the immediate and held paths and the 1597 rebuilt histories; no publication batches or other keys.`,
     },
     // What this oracle owns: the gap report judges how a sync transaction's row
     // metadata writes are applied and read, in sync.ts and state.ts, across the
     // immediate, held, and rebuilt production paths.
     owns: [`src/collection/sync.ts`, `src/collection/state.ts`],
-    histories: [`immediate`, `held`, `rebuilt`] as const,
+    histories: {
+      enumerated: [`immediate`, `held`, `rebuilt`] as const,
+      states: [...productionPathWitnesses, rebuiltWitness],
+    },
     label: (productionPath) =>
       `matches last-write-wins metadata on the ${productionPath} path`,
     resolve: (history) => ({ history }),
@@ -581,7 +631,7 @@ describe(`row metadata composition oracle`, () => {
         `row metadata production path`,
         plan,
         observe,
-        () => runProductionPathCase(plan.history),
+        () => runProductionPathCase(plan.history, observe),
       ),
     check: forwardAssertionJudgment,
     timeout: 120_000,

@@ -60,6 +60,8 @@ export const enumeratedProperties: ReadonlyArray<string> = [
   `collection-cleanup.dependent-preload`,
   `collection-cleanup.dependent-effect`,
   `collection-cleanup.late-effect`,
+  `collection-cleanup.direct-restart`,
+  `collection-cleanup.crashed-dependent-restart`,
   `db-client-hydration.authority`,
   `db-client-hydration.absent-seed-metadata`,
   `db-client-hydration.interleaving`,
@@ -146,7 +148,7 @@ export const owners: ReadonlyArray<ConvertedOwnerGroup> = [
   [
     `db/tests/collection-cleanup-restart-oracle.test.ts`,
     `collection-cleanup`,
-    `dependents subscriber-admission restart-boundary loading-restart dependent-preload dependent-effect late-effect`,
+    `dependents subscriber-admission restart-boundary loading-restart dependent-preload dependent-effect late-effect direct-restart crashed-dependent-restart`,
   ],
   [
     `db/tests/db-client-hydration-authority-oracle.test.ts`,

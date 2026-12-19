@@ -19,7 +19,8 @@
  * Grammar: 1–4 rows, short text, optional partial writes before failure,
  * 1–4 rejection turns, direct and live-query receivers in every history.
  * The constructive initial/failure/ordinary-write/retry sequence reconstructs
- * replay-failure-boundary.test.ts without its includes/peer profile. Partial
+ * the failed-replay histories of `load-subset.joint-replay` (packages/db/tests/
+ * query) without their includes/peer profile. Partial
  * writes distinguish failed publication from empty-source handling; later
  * writes distinguish failed graph authority from a temporary delay, while raw
  * writes must publish. Limits: one controlled core source/consumer; this file

@@ -9,7 +9,7 @@ import {
 import { createDeferred } from '../src/deferred'
 import { Query } from '../src/query/builder/index.js'
 import { createPooledLiveQuery } from '../src/query/pooled-live-query.js'
-import { oracleProperty } from './oracle-config.js'
+import { differs, oracleProperty, pass, violation } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -28,7 +28,8 @@ import type {
   DependentCleanupCell,
   DependentEnd,
 } from './collection-cleanup-restart-grammar-oracle.js'
-import type { CollectionDependent } from '../src/types'
+import type { CollectionDependent, SyncConfig } from '../src/types'
+import type { Observation, Verdict } from './oracle-config.js'
 import type { Row } from './collection-cleanup-restart-support.js'
 
 /**
@@ -1296,5 +1297,407 @@ describe(`Collection cleanup admission oracle`, () => {
         () => runLateEffectCase(plan.history),
       ),
     check: forwardAssertionJudgment,
+  })
+})
+
+/**
+ * ## Which consumer survives source cleanup and restart?
+ *
+ * Law 14 lets a direct subscription survive public cleanup, and law 15 says
+ * that a subscriber that survives cleanup still asks for data in the next
+ * sync run. The raw publication decision in
+ * `docs/contributing/oracle-reviews/2026-10-30-raw-collection-publication-decision.md`
+ * gives that subscriber each applied source transaction, also while its new
+ * acquisition is pending, and a later load failure does not retract it. So a
+ * source write after restart reaches the direct subscriber at once, and the
+ * restart acquisition's settlement, resolved or rejected, publishes nothing
+ * more.
+ *
+ * A live query is different. Public cleanup refuses while it reads the
+ * source, and internal teardown that bypasses the refusal crashes it at
+ * cleanup start (law 14). Law 16 makes `crashed` final in place: nothing but
+ * the query's own cleanup leaves it. A source restart, a later source write,
+ * and the restart acquisition's settlement therefore leave the query crashed,
+ * showing the rows it showed when it crashed and publishing nothing. Its
+ * source subscription is not cleaned up, so it too asks again in the next
+ * sync run (law 15), as the earlier fixed history of this case recorded.
+ *
+ * Histories: the consumer, direct or live, crossed with the restart
+ * acquisition's settlement, resolve or reject. An on-demand source answers
+ * the first acquisition synchronously with one row and holds the next. The
+ * driver observes five cuts: after the first acquisition, after cleanup,
+ * after restart, after a source write while the restart acquisition is
+ * pending, and after that acquisition settles. At each it records the
+ * consumer's public read (`toArray` for the live query, the callback's rows
+ * for the direct subscription), the callback's rows, the publications since
+ * the previous cut, the acquisition count, and the live query's status.
+ * Cleanup may republish the same rows with new row metadata, so the restart
+ * cut owes only that every such publication shows the initial rows. The model
+ * reads only the history. Limits: one key, one write after restart, a
+ * synchronous first acquisition, and no truncate or reload during the
+ * restart acquisition.
+ */
+type ConsumerRestartHistory = {
+  consumer: `direct` | `live`
+  outcome: `resolve` | `reject`
+}
+type ConsumerRow = { id: string; version: number }
+type ConsumerRestartCut = {
+  acquisitions?: number
+  publicCleanup?: string
+  source?: ReadonlyArray<ConsumerRow>
+  read?: ReadonlyArray<ConsumerRow>
+  events?: ReadonlyArray<ConsumerRow>
+  publications?: ReadonlyArray<ReadonlyArray<ConsumerRow>>
+  status?: string
+}
+
+const restartInitialRows: ReadonlyArray<ConsumerRow> = [
+  { id: `row`, version: 1 },
+]
+const restartReplacementRows: ReadonlyArray<ConsumerRow> = [
+  { id: `row`, version: 2 },
+]
+const consumerRestartCuts = [
+  `first acquisition`,
+  `cleanup`,
+  `restart`,
+  `source write`,
+  `restart settlement`,
+] as const
+
+/** Independent model: the owed value of every observed field at each cut. */
+function expectedConsumerRestart({
+  consumer,
+}: ConsumerRestartHistory): Record<
+  (typeof consumerRestartCuts)[number],
+  ConsumerRestartCut
+> {
+  const live = consumer === `live`
+  // The crashed query keeps the rows it showed; the direct subscriber shows
+  // each applied transaction.
+  const shown = live ? restartInitialRows : restartReplacementRows
+  const crashed = live ? { status: `crashed` } : {}
+  return {
+    [`first acquisition`]: {
+      acquisitions: 1,
+      read: restartInitialRows,
+      events: restartInitialRows,
+    },
+    cleanup: {
+      publicCleanup: live ? `rejected: dependent` : `resolved`,
+      ...crashed,
+    },
+    // `publications` here is the set the check allows: each shows these rows.
+    restart: {
+      acquisitions: 2,
+      read: restartInitialRows,
+      events: restartInitialRows,
+      publications: [restartInitialRows],
+      ...crashed,
+    },
+    [`source write`]: {
+      source: restartReplacementRows,
+      read: shown,
+      events: shown,
+      publications: live ? [] : [restartReplacementRows],
+      ...crashed,
+    },
+    [`restart settlement`]: {
+      read: shown,
+      events: shown,
+      publications: [],
+      ...crashed,
+    },
+  }
+}
+
+function consumerRows(values: ReadonlyArray<ConsumerRow>): Array<ConsumerRow> {
+  return values.map(({ id, version }) => ({ id, version }))
+}
+
+async function runConsumerRestartHistory(
+  { consumer, outcome }: ConsumerRestartHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  let operations!: Parameters<SyncConfig<ConsumerRow, string>[`sync`]>[0]
+  let acquisitions = 0
+  const pending = createDeferred<void>()
+  void pending.promise.catch(() => undefined)
+  const source = createCollection<ConsumerRow, string>({
+    getKey: ({ id }) => id,
+    syncMode: `on-demand`,
+    sync: {
+      sync: (next) => {
+        operations = next
+        next.markReady()
+        return {
+          loadSubset: () => {
+            if (++acquisitions > 1) return pending.promise
+            next.begin()
+            for (const row of restartInitialRows)
+              next.write({ type: `insert`, value: row })
+            next.commit()
+            return true
+          },
+          unloadSubset: () => {},
+        }
+      },
+    },
+  })
+  const live =
+    consumer === `live`
+      ? createLiveQueryCollection((q) => q.from({ row: source }))
+      : undefined
+  const visible = new Map<string, ConsumerRow>()
+  const readEvents = () => consumerRows([...visible.values()])
+  const read = () => (live ? consumerRows(live.toArray) : readEvents())
+  let publications: Array<Array<ConsumerRow>> = []
+  const subscription = (live ?? source).subscribeChanges(
+    (changes) => {
+      for (const change of changes) {
+        if (change.type === `delete`) visible.delete(String(change.key))
+        else visible.set(String(change.key), { ...change.value })
+      }
+      publications.push(readEvents())
+    },
+    { includeInitialState: consumer === `live` },
+  )
+  // The crash reports a live-query error; it is part of the history.
+  const reports = vi.spyOn(console, `error`).mockImplementation(() => {})
+  const cut = (checkpoint: string, fields: ConsumerRestartCut) => {
+    observe(checkpoint, {
+      ...fields,
+      ...(live ? { status: live.status } : {}),
+    })
+    publications = []
+  }
+  await withOracleCleanup(async () => {
+    if (live) await live.preload()
+    else subscription.requestSnapshot({})
+    await flushPromises()
+    observe(`first acquisition`, {
+      acquisitions,
+      read: read(),
+      events: readEvents(),
+    })
+    publications = []
+
+    let publicCleanup: string
+    try {
+      await source.cleanup()
+      publicCleanup = `resolved`
+    } catch (error) {
+      publicCleanup =
+        error instanceof Error && /dependent/.test(error.message)
+          ? `rejected: dependent`
+          : `rejected: ${String(error)}`
+    }
+    // Internal teardown bypasses the refusal, as a retiring facade does.
+    if (live) await source._lifecycle.cleanup()
+    cut(`cleanup`, { publicCleanup })
+    if (live?.status === `crashed`) observe(`reach`, `crashed-before-restart`)
+
+    source.startSyncImmediate()
+    await flushPromises()
+    cut(`restart`, {
+      acquisitions,
+      read: read(),
+      events: readEvents(),
+      publications,
+    })
+
+    operations.begin()
+    for (const row of restartReplacementRows)
+      operations.write({ type: `insert`, value: row })
+    await operations.commit()
+    await flushPromises()
+    observe(`reach`, `write-during-restart-acquisition`)
+    cut(`source write`, {
+      source: consumerRows(source.toArray),
+      read: read(),
+      events: readEvents(),
+      publications,
+    })
+
+    if (outcome === `resolve`) pending.resolve()
+    else pending.reject(new Error(`restart failed`))
+    await flushPromises()
+    observe(`reach`, `restart-acquisition-${outcome}`)
+    cut(`restart settlement`, {
+      read: read(),
+      events: readEvents(),
+      publications,
+    })
+  }, [
+    () => pending.resolve(),
+    () => subscription.unsubscribe(),
+    () => live?.cleanup(),
+    () => source.cleanup(),
+    () => reports.mockRestore(),
+  ])
+}
+
+/**
+ * The refinement check. Every cut compares exactly with the model, except the
+ * restart cut's publications, which may be any number of republications of
+ * the rows the model names.
+ */
+function checkConsumerRestart(law: string) {
+  return (
+    _history: ConsumerRestartHistory,
+    trace: ReadonlyArray<Observation>,
+    expected: ReturnType<typeof expectedConsumerRestart>,
+  ): Verdict => {
+    for (const checkpoint of consumerRestartCuts) {
+      const observed = trace.find(
+        (observation) => observation.checkpoint === checkpoint,
+      )
+      if (!observed)
+        return violation(
+          checkpoint,
+          `the driver did not reach this cut`,
+          law,
+        )
+      const owed = expected[checkpoint]
+      const actual = observed.value as ConsumerRestartCut
+      if (checkpoint === `restart`) {
+        const allowed = owed.publications![0]!
+        const { publications = [], ...rest } = actual
+        const { publications: _allowed, ...owedRest } = owed
+        const verdict =
+          differs(checkpoint, law, rest, owedRest) ??
+          differs(
+            checkpoint,
+            law,
+            publications.filter(
+              (rows) => JSON.stringify(rows) !== JSON.stringify(allowed),
+            ),
+            [],
+            `a publication during cleanup and restart changed the rows`,
+          )
+        if (verdict) return verdict
+        continue
+      }
+      const verdict = differs(checkpoint, law, actual, owed)
+      if (verdict) return verdict
+    }
+    return pass
+  }
+}
+
+describe(`Collection cleanup and restart of a source's consumers`, () => {
+  const outcomes = [`resolve`, `reject`] as const
+  const label = ({ consumer, outcome }: ConsumerRestartHistory) =>
+    `${consumer} consumer through source cleanup, restart, and a ${outcome}d restart acquisition`
+  const directHistories: Array<ConsumerRestartHistory> = outcomes.map(
+    (outcome) => ({ consumer: `direct`, outcome }),
+  )
+  const liveHistories: Array<ConsumerRestartHistory> = outcomes.map(
+    (outcome) => ({ consumer: `live`, outcome }),
+  )
+  const directLaw = `surviving direct subscription`
+  const crashedLaw = `crashed dependent stays crashed`
+  // Replace the source-write cut with the old retention design: the direct
+  // subscriber would show its rows from before the write until the restart
+  // acquisition settled.
+  const heldWrite = (trace: ReadonlyArray<Observation>) =>
+    trace.map((observation) =>
+      observation.checkpoint === `source write`
+        ? {
+            ...observation,
+            value: {
+              ...(observation.value as ConsumerRestartCut),
+              read: restartInitialRows,
+              events: restartInitialRows,
+              publications: [],
+            },
+          }
+        : observation,
+    )
+
+  oracleProperty({
+    id: `collection-cleanup.direct-restart`,
+    law: {
+      statement: `A direct subscription survives source cleanup, asks for its data again in the next sync run, and receives each applied source transaction while that acquisition is pending; the acquisition's settlement, resolved or rejected, publishes nothing more.`,
+      authority: `ARCHITECTURE.md laws 14 and 15, and the raw publication decision in docs/contributing/oracle-reviews/2026-10-30-raw-collection-publication-decision.md, as stated above`,
+      limits: `One key, one on-demand source whose first acquisition answers synchronously, one write while the restart acquisition is pending, and no truncate or reload during it.`,
+    },
+    // What this oracle owns: public cleanup and the lifecycle behind it, and
+    // the surviving subscription's re-acquisition in the next sync run.
+    owns: [
+      `src/collection/index.ts#CollectionImpl.cleanup`,
+      `src/collection/lifecycle.ts`,
+      `src/collection/subscription.ts#CollectionSubscription.restartDetachedDemands`,
+    ],
+    histories: {
+      enumerated: directHistories,
+      states: [
+        `write-during-restart-acquisition`,
+        `restart-acquisition-resolve`,
+        `restart-acquisition-reject`,
+      ],
+    },
+    label,
+    model: expectedConsumerRestart,
+    driver: runConsumerRestartHistory,
+    check: checkConsumerRestart(directLaw),
+    calibrations: [
+      {
+        name: `rejects a direct subscriber that waits for the restart acquisition before it shows a write`,
+        law: directLaw,
+        history: { enumerated: 0 },
+        corrupt: heldWrite,
+      },
+    ],
+  })
+
+  oracleProperty({
+    id: `collection-cleanup.crashed-dependent-restart`,
+    law: {
+      statement: `A live query left by internal source teardown is crashed from cleanup start, and a source restart, a later source write, and the restart acquisition's settlement leave it crashed, with the rows it showed and no publication.`,
+      authority: `ARCHITECTURE.md laws 14, 15 and 16 ("Nothing recovers it in place"), as stated above`,
+      limits: `One key, one on-demand source whose first acquisition answers synchronously, one write while the restart acquisition is pending, and a live query that reads the whole source.`,
+    },
+    // What this oracle owns: public cleanup and the lifecycle behind it, and
+    // the live query's crash when a source it reads starts cleanup.
+    owns: [
+      `src/collection/index.ts#CollectionImpl.cleanup`,
+      `src/collection/lifecycle.ts`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.handleSourceCleanupStart`,
+    ],
+    histories: {
+      enumerated: liveHistories,
+      states: [
+        `crashed-before-restart`,
+        `write-during-restart-acquisition`,
+        `restart-acquisition-resolve`,
+        `restart-acquisition-reject`,
+      ],
+    },
+    label,
+    model: expectedConsumerRestart,
+    driver: runConsumerRestartHistory,
+    check: checkConsumerRestart(crashedLaw),
+    calibrations: [
+      {
+        name: `rejects a crashed live query that a source restart revives`,
+        law: crashedLaw,
+        history: { enumerated: 0 },
+        corrupt: (trace) =>
+          trace.map((observation) =>
+            observation.checkpoint === `restart settlement`
+              ? {
+                  ...observation,
+                  value: {
+                    ...(observation.value as ConsumerRestartCut),
+                    read: restartReplacementRows,
+                    status: `ready`,
+                  },
+                }
+              : observation,
+          ),
+      },
+    ],
   })
 })

@@ -2403,8 +2403,8 @@ async function checkRetirementReceiver(
             `maybeRunGraphFn`,
           ) as () => void
           if (failedSupersession.kind === `graph-call-throw`) {
-            // This is the controlled synchronous graph-call fault used by the
-            // existing window-controller graph-throw retention test. It is not
+            // This is the controlled synchronous graph-call fault that the
+            // graph-call path of pagination.finite-snapshot-failure uses. It is not
             // claimed to be an adapter throw or a native provider witness.
             Reflect.set(builder, `maybeRunGraphFn`, () => {
               graphCallFailures++
@@ -9614,7 +9614,7 @@ describe(`Ordered source request authority`, () => {
       id: `ordered-loader.late-finite-failed-supersession`,
       law: {
         statement: `A failed superseding window reports its original failure, and an older successful participant cannot invent a chaining-cycle error or fulfill with a hidden chosen window. Handled public failures emit no additional unhandled internal rejection.`,
-        authority: `ARCHITECTURE.md: Atomic window publication and request error identity; replay.ordered-window-regressions newest-move/error law; existing window-controller graph-throw retention witness.`,
+        authority: `ARCHITECTURE.md: Atomic window publication and request error identity; replay.ordered-window-regressions newest-move/error law; the graph-call fault path of pagination.finite-snapshot-failure (last settled window retained, retry settles).`,
         limits: `One numeric ordered source and one real live-query Collection, a held applied initial tie, a completed newer repair, one superseding move with a native provider throw/rejection or controlled graph-call throw. No new framework/provider-server claim, abort/cleanup product, joined source, or replay.`,
       },
       owns: [

@@ -21,12 +21,12 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/collection-subscription-replay-oracle.property.test.ts`,
     `subscription-replay`,
-    `signed-zero transaction-partition`,
+    `signed-zero transaction-partition reentry ordered-prefix ordered-held-continuation retirement-failure shared-replay-promise cleanup-settlement adapter-ownership`,
   ],
   [
     `db/tests/collection-subscription-lifecycle-publication-oracle.property.test.ts`,
     `subscription-lifecycle`,
-    `publication-abort-authority`,
+    `publication-abort-authority publication-replay-boundaries`,
   ],
   [
     `db/tests/collection-subscription-lifecycle-history-oracle.property.test.ts`,
@@ -1813,6 +1813,11 @@ const ownerGroups: ReadonlyArray<
     `atomic-publication`,
   ],
   [
+    `db/tests/query/live-query-result-multiplicity-oracle.test.ts`,
+    `live-query-result`,
+    `multiplicity`,
+  ],
+  [
     `db/tests/collection-subscription-lifecycle-oracle.test.ts`,
     `subscription-lifecycle`,
     `async-statistics async-restart notification-error`,
@@ -1895,7 +1900,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db/tests/query/load-subset-joint-replay-oracle.property.test.ts`,
     `load-subset`,
-    `joint-replay`,
+    `joint-replay joint-replay-raw-composition`,
   ],
   [
     `db/tests/query/load-subset-oracle.property.test.ts`,
@@ -2576,7 +2581,7 @@ const ownerGroups: ReadonlyArray<
   [
     `db-sqlite-persistence-core/tests/sync-metadata-missing-row-oracle.test.ts`,
     `sync-metadata-session`,
-    `persisted-missing-row-metadata sqlite-missing-row-metadata`,
+    `persisted-missing-row-metadata sqlite-missing-row-metadata persisted-stored-row-metadata-set`,
   ],
   [
     `db-sqlite-persistence-core/tests/sync-metadata-buffered-recovery-oracle.test.ts`,
@@ -3424,6 +3429,7 @@ const nativeSyncMetadataProperties = new Set(
   [
     `persisted-missing-row-metadata`,
     `sqlite-missing-row-metadata`,
+    `persisted-stored-row-metadata-set`,
     `sqlite-recovery-schedules`,
     `sqlite-seed-reinsert-reload`,
     `sqlite-kept-metadata-durability`,

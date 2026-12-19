@@ -29,8 +29,9 @@ import type {
  * packages/db/src/query/live/ARCHITECTURE.md require a complete participating
  * source set before a truncate replay publishes. A failed replay keeps the
  * prior public snapshot and later partial source changes private. A retired
- * logical demand stops participating. Source cleanup terminates dependent
- * live queries. A direct subscriber can acquire again after restart.
+ * logical demand stops participating. Source cleanup and restart of a direct
+ * subscriber and a dependent live query belong to the consumer-restart
+ * properties of collection-cleanup-restart-oracle.test.ts.
  *
  * Model: the expected public rows are the last complete public snapshot until
  * every current replay participant succeeds or retires. Older overlapping
@@ -43,7 +44,7 @@ import type {
  *
  * History grammar: fixed one-row and multi-row source replacements, failed
  * work, later writes, overlapping attempts, retired include routes, joined
- * sources, and cleanup/restart. Deferred loadSubset results control settlement.
+ * sources. Deferred loadSubset results control settlement.
  * The driver uses real Collections and live queries. At each held or settled
  * checkpoint, it compares exact public rows and callback reads with the model;
  * selected histories also compare batches, readiness, and acquisition release.
@@ -133,126 +134,6 @@ describe(`loadSubset replay refinement`, () => {
     expect((failure.errors[1] as Error).message).toBe(`source cleanup failed`)
     expect((failure.errors[1] as Error).cause).toBe(sourceFailure)
   })
-
-  // A direct subscriber survives source Collection cleanup. A dependent live
-  // query enters
-  // a terminal error instead; restarting only its source must not revive it.
-  it.each(
-    ([`direct`, `live`] as const).flatMap((consumer) =>
-      ([`resolve`, `reject`] as const).map((outcome) => ({
-        consumer,
-        outcome,
-      })),
-    ),
-  )(
-    `separates direct restart from fatal source Collection cleanup for a live query: %j`,
-    async ({ consumer, outcome }) => {
-      let operations!: Parameters<SyncConfig<Row, string>[`sync`]>[0]
-      let loads = 0
-      const pending = createDeferred<void>()
-      void pending.promise.catch(() => undefined)
-      const initial = [{ id: `row`, version: 1 }]
-      const replacement = [{ id: `row`, version: 2 }]
-      const source = createCollection<Row, string>({
-        getKey: ({ id }) => id,
-        syncMode: `on-demand`,
-        sync: {
-          sync: (next) => {
-            operations = next
-            next.markReady()
-            return {
-              loadSubset: () => {
-                if (++loads > 1) return pending.promise
-                next.begin()
-                next.write({ type: `insert`, value: initial[0]! })
-                next.commit()
-                return true
-              },
-              unloadSubset: () => {},
-            }
-          },
-        },
-      })
-      const live =
-        consumer === `live`
-          ? createLiveQueryCollection((q) => q.from({ row: source }))
-          : undefined
-      const visible = new Map<string, Row>()
-      const rows = (values: ReadonlyArray<Row>) =>
-        values.map(({ id, version }) => ({ id, version }))
-      const readEvents = () => rows([...visible.values()])
-      const read = () => (live ? rows(live.toArray) : readEvents())
-      const publications: Array<Array<Row>> = []
-      const subscription = (live ?? source).subscribeChanges(
-        (changes) => {
-          for (const change of changes) {
-            if (change.type === `delete`) visible.delete(String(change.key))
-            else visible.set(String(change.key), { ...change.value })
-          }
-          publications.push(readEvents())
-        },
-        { includeInitialState: consumer === `live` },
-      )
-
-      let primaryFailure: { error: unknown } | undefined
-      try {
-        if (live) await live.preload()
-        else subscription.requestSnapshot({})
-        await flushPromises()
-        expect(loads).toBe(1)
-        expect(read()).toEqual(initial)
-        expect(readEvents()).toEqual(initial)
-        publications.length = 0
-
-        // A live query refuses the public cleanup; internal teardown that
-        // bypasses it is fatal for the query.
-        if (live) {
-          await expect(source.cleanup()).rejects.toThrow(/dependent/)
-          await source._lifecycle.cleanup()
-          expect(live.status).toBe(`crashed`)
-        } else await source.cleanup()
-        source.startSyncImmediate()
-        await flushPromises()
-        expect(loads).toBe(2)
-        expect(read()).toEqual(initial)
-        // Cleanup may change row metadata without changing the public data.
-        for (const publication of publications)
-          expect(publication).toEqual(initial)
-        publications.length = 0
-
-        operations.begin()
-        operations.write({ type: `insert`, value: replacement[0]! })
-        await operations.commit()
-        await flushPromises()
-        expect(rows(source.toArray)).toEqual(replacement)
-        const expected = live ? initial : replacement
-        expect(read()).toEqual(expected)
-        expect(readEvents()).toEqual(expected)
-        expect(publications).toEqual(live ? [] : [replacement])
-        publications.length = 0
-
-        if (outcome === `resolve`) pending.resolve()
-        else pending.reject(new Error(`restart failed`))
-        await flushPromises()
-        expect(read()).toEqual(expected)
-        expect(readEvents()).toEqual(expected)
-        expect(publications).toEqual([])
-        if (live) expect(live.status).toBe(`crashed`)
-      } catch (error) {
-        primaryFailure = { error }
-        throw error
-      } finally {
-        await finishCleanup(primaryFailure, [
-          [
-            { name: `pending replay`, run: () => pending.resolve() },
-            { name: `subscription`, run: () => subscription.unsubscribe() },
-          ],
-          [{ name: `live query`, run: () => live?.cleanup() }],
-          [{ name: `source`, run: () => source.cleanup() }],
-        ])
-      }
-    },
-  )
 
   it(`publishes a successful sibling after a settled failed include route retires`, async () => {
     type Parent = { id: string; left: number | null; right: number }

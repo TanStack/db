@@ -1003,6 +1003,9 @@ export class CollectionSubscription
     shouldReportError: () => boolean = () => true,
   ): void {
     if (!(syncResult instanceof Promise)) return
+    // A load aborted during its own call, as by a truncate it started, holds
+    // no readiness: that truncate's replay owns the hold.
+    trackStatus &&= !options.signal?.aborted
 
     const syncRunGeneration = this.collection._sync.getSyncRunGeneration()
     const participant = { demand, promise: syncResult }
