@@ -40,7 +40,14 @@
  * query builder's IR, and `createLiveQueryObserver` observes it in wholesale
  * and granular mode, as the framework adapters do. The view subscribes
  * before its live-query Collection preloads, so a peer mounted after cleanup
- * is the one that restarts the source.
+ * is the one that restarts the source. Every mounted view also carries an
+ * app change subscriber that throws, attached before its observers (issue
+ * #2602, maintainer decision): a change subscriber only listens, so like a
+ * DOM event listener its throw must not stop the view's other subscribers
+ * or the writer's commit, and each throw is reported uncaught. The
+ * observers' comparisons above are the other subscribers, so a partition
+ * that stops delivery at the throw, or rethrows it to the sync commit,
+ * fails them.
  *
  * Refinement check: after every step, each mounted peer's wholesale snapshot
  * equals its live-query Collection's keys in order, row values, and status,
@@ -118,6 +125,8 @@ const reachStates = [
   `detached-reader-holds-rows-at-cleanup`,
   // The reader's peer was unmounted, so no listener watches its group.
   `unwatched-reader-holds-rows-at-cleanup`,
+  // A group published a batch to a throwing app change listener.
+  `throwing-change-listener-batch`,
 ] as const
 type Reach = { reach: (state: (typeof reachStates)[number]) => void }
 
@@ -628,27 +637,42 @@ function foldChanges(
 // gives each listener its own call and reports a throw as uncaught, so the
 // other listeners still receive the status and cleanup still settles; a
 // pooled view must do the same. The driver counts these uncaught errors.
-const appListenerError = `app status listener threw`
+const appStatusListenerError = `app status listener threw`
 function throwingStatusListener(): void {
-  throw new Error(appListenerError)
+  throw new Error(appStatusListenerError)
+}
+
+// An app change listener that throws, subscribed to every mounted view
+// before its observers: it stands for a component whose render path has a
+// bug. Like the status listener, it only listens, so its throw must not
+// stop the view's other subscribers (the observers below) or the writer's
+// commit; the driver counts its calls and its uncaught reports.
+const appChangeListenerError = `app change listener threw`
+function throwingChangeListener(): void {
+  throw new Error(appChangeListenerError)
 }
 function captureAppListenerErrors(): {
-  count: () => number
+  count: (message: string) => number
   restore: () => void
 } {
   const original = globalThis.queueMicrotask
-  let count = 0
+  const counts = new Map<string, number>()
   globalThis.queueMicrotask = (callback) =>
     original(() => {
       try {
         callback()
       } catch (error) {
-        if ((error as Error | undefined)?.message === appListenerError) count++
-        else throw error
+        const message = (error as Error | undefined)?.message
+        if (
+          message === appStatusListenerError ||
+          message === appChangeListenerError
+        ) {
+          counts.set(message, (counts.get(message) ?? 0) + 1)
+        } else throw error
       }
     })
   return {
-    count: () => count,
+    count: (message) => counts.get(message) ?? 0,
     restore: () => {
       globalThis.queueMicrotask = original
     },
@@ -705,6 +729,10 @@ async function runHistory(history: History, reach?: Reach): Promise<void> {
     detached: Mounted[`detached`]
     reference: Mounted[`reference`]
   }> = []
+  // How many batches the views' throwing change listeners received. Every
+  // report must match an uncaught report below; no other subscriber may lose
+  // a batch to one of the throws.
+  let changeListenerCalls = 0
   const mount = async (index: number) => {
     const peer = history.peers[index]
     if (!peer || mounted.has(index)) return
@@ -720,6 +748,18 @@ async function runHistory(history: History, reach?: Reach): Promise<void> {
       `status:change`,
       throwingStatusListener,
     )
+    // Its change listener subscribes before the observers too, so a view
+    // that stops delivery at the throw leaves them without the batch.
+    const throwingChange = () => {
+      changeListenerCalls++
+      reach?.reach(`throwing-change-listener-batch`)
+      throwingChangeListener()
+    }
+    const offThrowingChange = (
+      view as unknown as {
+        subscribeChanges: (callback: () => void) => { unsubscribe: () => void }
+      }
+    ).subscribeChanges(throwingChange).unsubscribe
     const wholesale = createLiveQueryObserver(view as any, {
       mode: `wholesale`,
     })
@@ -759,6 +799,7 @@ async function runHistory(history: History, reach?: Reach): Promise<void> {
     })
     entry.unsubscribe = () => {
       offThrowing()
+      offThrowingChange()
       offReferenceThrowing()
       offWholesale()
       offGranular()
@@ -1073,6 +1114,15 @@ async function runHistory(history: History, reach?: Reach): Promise<void> {
         ).toBeDefined(),
       )
     }
+    // Every batch a throwing change listener received was reported uncaught:
+    // exactly one report per call, and no batch reached it twice.
+    await tick()
+    oracleAssertion(`throwing change listener reports`, () =>
+      expect(
+        appErrors.count(appChangeListenerError),
+        `throwing change listener reports`,
+      ).toBe(changeListenerCalls),
+    )
   }, [
     () => {
       for (const entry of mounted.values()) {
@@ -1166,19 +1216,61 @@ describe(`pooled live query oracle`, () => {
           enters: reachStates,
           build: (generated): History => {
             const literal = generated.peers[0]!.f
+            const g = generated.rows[0]?.g ?? `x`
             const peer = (index: number): Peer => {
               const order = generated.peers[index]?.order
               return { f: literal, ...(order === undefined ? {} : { order }) }
             }
             return {
               ...generated,
-              rows: [
-                { f: literal, g: generated.rows[0]?.g ?? `x` },
-                ...generated.rows.slice(1),
-              ],
+              rows: [{ f: literal, g }, ...generated.rows.slice(1)],
               peers: [peer(0), peer(1), ...generated.peers.slice(2)],
               steps: [
+                // The leading write updates row 0's `g`, staying in the
+                // first peer's group, so its throwing change listener also
+                // receives a batch; a fresh id would collide with a
+                // generated fourth row.
+                {
+                  kind: `sync`,
+                  ops: [
+                    {
+                      type: `update`,
+                      id: 0,
+                      f: literal,
+                      g: g === `x` ? `y` : `x`,
+                    },
+                  ],
+                },
                 { kind: `cleanup-restart`, unmountFirst: 0 },
+                ...generated.steps.slice(0, 6),
+              ],
+            }
+          },
+        },
+        {
+          // A row that joins the first peer's group makes the partition
+          // publish to its throwing change listener while the observers
+          // listen, which is where a stopped or rethrown delivery shows.
+          // The peer keeps no residual conjunct, which would filter the
+          // batch before the listener receives it.
+          name: `a write publishes to a view's throwing change listener`,
+          enters: [`throwing-change-listener-batch`],
+          build: (generated): History => {
+            const literal = generated.peers[0]!.f
+            const order = generated.peers[0]?.order
+            const peer: Peer = {
+              f: literal,
+              ...(order === undefined ? {} : { order }),
+            }
+            return {
+              ...generated,
+              rows: [{ f: literal, g: `x` }],
+              peers: [peer, ...generated.peers.slice(1)],
+              steps: [
+                {
+                  kind: `sync`,
+                  ops: [{ type: `insert`, id: 3, f: literal, g: `x` }],
+                },
                 ...generated.steps.slice(0, 7),
               ],
             }

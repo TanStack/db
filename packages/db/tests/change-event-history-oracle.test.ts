@@ -249,6 +249,11 @@ async function assertIndexedQueryAgreement(
   }
 }
 
+// Yields until the queued uncaught reports have run.
+const flushMicrotasks = async () => {
+  for (let index = 0; index < 5; index++) await Promise.resolve()
+}
+
 async function runHistory(
   sequence: ReadonlyArray<Op>,
   initialKeys: ReadonlyArray<Key>,
@@ -283,6 +288,8 @@ async function runHistory(
   let subscription: ReturnType<typeof collection.subscribeChanges> | undefined
   let index: BaseIndex<number> | undefined
   let primaryFailure: unknown
+  // Restores the uncaught capture; a nested block assigns it.
+  let restoreQueue = () => {}
   let hasPrimaryFailure = false
   // A subscriber callback cannot fail the test by throwing, so record each
   // message that is invalid for the mirror and assert at the checkpoint.
@@ -340,8 +347,10 @@ async function runHistory(
 
     // A second subscriber, after the mirror, throws while one operation
     // publishes. A local-only direct write stores its rows as it publishes
-    // them, so the throw cannot undo the write: the call rethrows, and its
-    // transaction still settles. The rows and the mirror follow the model.
+    // them, so the throw cannot undo the write, and it reaches no caller
+    // either (issue #2602): the call returns normally, its transaction still
+    // settles, the throw is reported uncaught, and the rows and the mirror
+    // follow the model.
     const injected = new Error(`subscriber failed`)
     let armed = false
     const throwing =
@@ -355,30 +364,44 @@ async function runHistory(
           )
     const { created, restore: restoreCreate } =
       captureCreatedTransactions(collection)
+    // Each armed operation's throw is reported uncaught exactly once; the
+    // capture keeps the failure from crashing the process. Declared before
+    // the history's try so a failed history still restores the queue.
+    const queueMicrotask = globalThis.queueMicrotask.bind(globalThis)
+    const uncaught: Array<unknown> = []
+    globalThis.queueMicrotask = (callback) =>
+      queueMicrotask(() => {
+        try {
+          callback()
+        } catch (error) {
+          if (error === injected) uncaught.push(error)
+          else throw error
+        }
+      })
+    restoreQueue = () => {
+      globalThis.queueMicrotask = queueMicrotask
+    }
     const applyAt = (op: Op, operationIndex: number) => {
       if (operationIndex !== throwOn) return applyOp(collection, op)
       armed = true
       const before = created.length
       try {
         applyOp(collection, op)
-      } catch (error) {
-        oracleAssertion(`operation ${operationIndex} rethrows`, () =>
-          expect(error, `operation ${operationIndex} rethrows`).toBe(injected),
-        )
-        oracleAssertion(`one transaction`, () =>
-          expect(created.length, `one transaction`).toBe(before + 1),
-        )
-        oracleAssertion(`operation ${operationIndex} settles`, () =>
-          expect(
-            created[before]!.state,
-            `operation ${operationIndex} settles`,
-          ).toBe(`completed`),
-        )
-        return created[before]!
       } finally {
         armed = false
       }
-      throw new Error(`operation ${operationIndex} did not meet the throw`)
+      // Reaching here proves the call returned normally: a rethrow would
+      // have left this driver's try/catch as the history's primary failure.
+      oracleAssertion(`one transaction`, () =>
+        expect(created.length, `one transaction`).toBe(before + 1),
+      )
+      oracleAssertion(`operation ${operationIndex} settles`, () =>
+        expect(
+          created[before]!.state,
+          `operation ${operationIndex} settles`,
+        ).toBe(`completed`),
+      )
+      return created[before]!
     }
 
     if (mode === `batched`) {
@@ -447,12 +470,24 @@ async function runHistory(
     }
     throwing?.unsubscribe()
     restoreCreate()
+    restoreQueue()
+    restoreQueue = () => {}
     oracleAssertion(`change-message protocol`, () =>
       expect(protocolViolations, `change-message protocol`).toEqual([]),
     )
+    if (throwOn !== undefined) {
+      await flushMicrotasks()
+      oracleAssertion(`the subscriber throw is reported uncaught`, () =>
+        expect(uncaught, `the subscriber throw is reported uncaught`).toEqual([
+          injected,
+        ]),
+      )
+    }
   } catch (error) {
     primaryFailure = error
     hasPrimaryFailure = true
+  } finally {
+    restoreQueue()
   }
 
   const cleanupFailures: Array<unknown> = []

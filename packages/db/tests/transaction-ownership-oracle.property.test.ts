@@ -24,7 +24,10 @@ import type { Transaction } from '../src/transactions.js'
  * success, failure, or rollback, it leaves every Collection that ever tracked
  * it, and each of those Collections stops showing its optimistic rows.
  * Settlement always settles `when('settled')`, even when a subscriber throws
- * during it.
+ * during it. A subscriber's throw changes no caller's result (issue #2602,
+ * the DOM EventTarget model): the settling call returns normally and the
+ * throw is reported uncaught, so a direct write or a rollback that a
+ * subscriber interrupts still completes.
  *
  * Ownership is wider than the transaction's current mutations. An insert and
  * a delete of one key in one transaction merge away, but the Collection that
@@ -58,16 +61,14 @@ import type { Transaction } from '../src/transactions.js'
  *   in its own transaction, which settles within its step: its handler
  *   resolves at once and writes no sync row, so afterwards it shows nothing
  *   and no Collection tracks it. A subscriber that throws while the write is
- *   admitted makes the write fail: the call rethrows that error, the write's
- *   transaction rolls back without rolling back other transactions, and no
- *   Collection keeps it. Either way the write's own transaction has settled,
- *   with its `when('settled')`. So a direct write never changes the model.
- * - Error shape: a settling call that ran no throwing subscriber reports no
- *   subscriber error. Otherwise it throws one of the subscriber errors, as
- *   is. The contract does not say which one, because these failures are rare
- *   and the other laws already require every step to run. A commit whose
- *   mutation function rejected rejects with that error, also when subscribers
- *   threw.
+ *   admitted changes nothing (issue #2602): the write succeeds, its
+ *   transaction settles within its step, and the throw is reported uncaught.
+ *   Either way the write's own transaction has settled, with its
+ *   `when('settled')`. So a direct write never changes the model.
+ * - Error shape: a settling call never reports a subscriber error; the throw
+ *   is reported uncaught and the call returns normally (issue #2602). A
+ *   commit whose mutation function rejected rejects with that error, also
+ *   when subscribers threw.
  *
  * The grammar opens up to four manual transactions over Collections A and B
  * (keys 1 and 2); an `open` may reuse an earlier transaction's id. A step's `tx` number chooses among the transactions whose
@@ -318,8 +319,11 @@ type Driven = {
 }
 
 /**
- * The error-shape law. `raised` are the subscriber errors a settling call ran
- * into; `mutationError` is the mutation function's rejection, if any.
+ * The error-shape law. A subscriber error never reaches the caller (issue
+ * #2602): the settling call returns normally and core reports the throw
+ * uncaught, which `withThrowingSubscribers` compares. `raised` names the
+ * subscriber errors the call ran into; `mutationError` is the mutation
+ * function's rejection, if any.
  */
 function expectErrorShape(
   label: string,
@@ -339,21 +343,11 @@ function expectErrorShape(
       )
     return
   }
-  if (raised.length === 0) {
-    oracleAssertion(`${label}: no settlement error`, () =>
-      expect(result.ok, `${label}: no settlement error`).toBe(true),
-    )
-    return
-  }
-  oracleAssertion(`${label}: settlement error reported`, () =>
-    expect(result.ok, `${label}: settlement error reported`).toBe(false),
-  )
-  if (result.ok) return
-  oracleAssertion(`${label}: one subscriber error rethrown as is`, () =>
-    expect(
-      raised.includes(result.error as Error),
-      `${label}: one subscriber error rethrown as is`,
-    ).toBe(true),
+  // A throwing subscriber cannot fail the call: it reaches no caller (issue
+  // #2602). `raised` only names the throws whose uncaught reports
+  // `withThrowingSubscribers` compares.
+  oracleAssertion(`${label}: no settlement error`, () =>
+    expect(result.ok, `${label}: no settlement error`).toBe(true),
   )
 }
 
@@ -434,6 +428,17 @@ async function runHistory(steps: ReadonlyArray<Step>): Promise<void> {
     const before = targets.map((on) => JSON.stringify(rows(on)))
     const raised: Array<Error> = []
     const calls = new Map<CollectionName, number>()
+    // Each throw is reported uncaught exactly once (issue #2602).
+    const queueMicrotask = globalThis.queueMicrotask.bind(globalThis)
+    const uncaught: Array<unknown> = []
+    globalThis.queueMicrotask = (callback) =>
+      queueMicrotask(() => {
+        try {
+          callback()
+        } catch (error) {
+          uncaught.push(error)
+        }
+      })
     // A subscriber that was sent the rows first is told of every later
     // change, including a delete; it throws only once armed.
     let armed = false
@@ -452,16 +457,31 @@ async function runHistory(steps: ReadonlyArray<Step>): Promise<void> {
     armed = true
     let result: { ok: true } | { ok: false; error: unknown } = { ok: true }
     try {
-      run()
-    } catch (error) {
-      result = { ok: false, error }
-    }
-    applyModel()
-    try {
+      try {
+        run()
+      } catch (error) {
+        result = { ok: false, error }
+      }
+      applyModel()
       await flush()
     } finally {
-      for (const subscription of subscriptions) subscription.unsubscribe()
+      // The original queue is restored even when applyModel's model
+      // assertion or a subscriber teardown throws, so a failed history
+      // cannot leave the wrapper installed for the next one.
+      for (const subscription of subscriptions) {
+        try {
+          subscription.unsubscribe()
+        } catch {
+          // Keep the queue restoration primary.
+        }
+      }
+      globalThis.queueMicrotask = queueMicrotask
     }
+    oracleAssertion(`${label}: every throw reported uncaught`, () =>
+      expect(uncaught, `${label}: every throw reported uncaught`).toEqual(
+        raised,
+      ),
+    )
     targets.forEach((on, position) => {
       if (JSON.stringify(rows(on)) !== before[position])
         oracleAssertion(`${label}: the throwing subscriber on ${on} ran`, () =>
@@ -607,44 +627,37 @@ async function runHistory(steps: ReadonlyArray<Step>): Promise<void> {
           () => {},
           current.seen,
         )
-        // The throwing subscriber must reach the admission of an insert or an
-        // update, so the write fails rather than passing unnoticed. A
+        // The throwing subscriber must reach the admission of an insert or
+        // an update, so the throw is made rather than passing unnoticed. A
         // subscriber is not told of a delete of a row it was never sent, so
         // such a delete's throwing subscriber runs only when the settled
-        // delete shows the row again, and the write itself succeeds.
-        const rejected =
+        // delete shows the row again.
+        const subscriberRan =
           current.throws && (current.op !== `delete` || current.seen)
-        if (rejected) {
+        if (subscriberRan)
           oracleAssertion(`${label}: throwing subscriber ran`, () =>
             expect(
               raised.length,
               `${label}: throwing subscriber ran`,
             ).toBeGreaterThan(0),
           )
-          oracleAssertion(`${label}: direct write rejected`, () =>
-            expect(result.ok, `${label}: direct write rejected`).toBe(false),
-          )
-        }
-        if (current.throws && !rejected)
-          oracleAssertion(`${label}: direct delete succeeds`, () =>
-            expect(result.ok, `${label}: direct delete succeeds`).toBe(true),
-          )
-        else expectErrorShape(`${label} direct write`, result, raised)
-        // A rejected write rolls back before its handler; an accepted one
-        // reaches its handler exactly once.
+        // The write never fails: a throwing subscriber reaches no caller
+        // (issue #2602), so the write is admitted and its handler runs.
+        expectErrorShape(`${label} direct write`, result, raised)
         oracleAssertion(`${label}: handler calls`, () =>
           expect(
             collections[current.on].handled.calls - handledBefore,
             `${label}: handler calls`,
-          ).toBe(rejected ? 0 : 1),
+          ).toBe(1),
         )
         oracleAssertion(`${label}: one direct transaction`, () =>
           expect(created.length, `${label}: one direct transaction`).toBe(1),
         )
         for (const tx of created) {
+          // The write always completes: a throwing subscriber never fails it.
           oracleAssertion(`${label}: direct transaction settled`, () =>
             expect(tx.state, `${label}: direct transaction settled`).toBe(
-              rejected ? `failed` : `completed`,
+              `completed`,
             ),
           )
           oracleAssertion(`${label}: direct transaction settled`, () =>
@@ -860,7 +873,7 @@ const fixedHistories: Array<{ name: string; history: Array<Step> }> = [
     ],
   },
   {
-    name: `conflicting rollbacks that throw settle every transaction and rethrow one subscriber error`,
+    name: `conflicting rollbacks that throw settle every transaction and report each subscriber throw uncaught`,
     history: [
       { type: `open`, reuse: undefined },
       { type: `edit`, tx: 0, on: `A`, key: 1, value: 5 },
