@@ -11,6 +11,104 @@ import { fc } from '@fast-check/vitest'
 import { expect } from 'vitest'
 import { compareAt } from './ordered-comparison-oracle.js'
 import type { Row, Scenario } from './ordered-work-support.js'
+import type { BasicExpression } from '../../src/query/ir.js'
+import type { Verdict } from '../oracle-property.js'
+
+/**
+ * Cost is separate from row truth: after settled finite coverage, a plan that
+ * admits bounded repair acquires no full-source scope. The primary Work
+ * driver already checks this rule for signalling repairs. Its Collection
+ * facade receiver uses the same judgment after classifying actual requests.
+ * This rule imposes no total request count or finite-limit maximum. In
+ * particular it does not replace optimistic headroom or leading-tie laws.
+ */
+export function boundedRepairCostViolations(
+  fullSourceAcquisitions: number,
+): Array<string> {
+  return fullSourceAcquisitions === 0
+    ? []
+    : [`bounded repair acquired ${fullSourceAcquisitions} full-source scopes`]
+}
+
+export type NumericRepairScope =
+  `finite` | `leading-tie` | `full-source` | `unresolved-unlimited`
+
+// This receiver's authored leading order is a finite numeric field. A predicate
+// proves a tie only if it entails equality on that field. The proof concerns
+// every supported numeric value, not merely the rows the provider selected.
+// Conjunction preserves an equality restriction; every disjunct must imply the
+// same equality. Merely having a predicate never proves bounded acquisition.
+function numericTieValue(
+  expression: BasicExpression,
+  leadingPath: ReadonlyArray<string>,
+): number | undefined {
+  if (expression.type !== `func`) return undefined
+  if (expression.name === `eq` && expression.args.length === 2) {
+    for (const [field, value] of [
+      [expression.args[0]!, expression.args[1]!],
+      [expression.args[1]!, expression.args[0]!],
+    ] as const) {
+      if (
+        field.type === `ref` &&
+        field.path.length === leadingPath.length &&
+        field.path.every((part, index) => part === leadingPath[index]) &&
+        value.type === `val` &&
+        typeof value.value === `number` &&
+        Number.isFinite(value.value)
+      )
+        return value.value
+    }
+  }
+  const values = expression.args.map((argument) =>
+    numericTieValue(argument, leadingPath),
+  )
+  if (expression.name === `and`)
+    return values.find((value) => value !== undefined)
+  if (
+    expression.name === `or` &&
+    values.length > 0 &&
+    values[0] !== undefined &&
+    values.every((value) => value === values[0])
+  )
+    return values[0]
+  return undefined
+}
+
+/**
+ * Normalize public request data for a direct numeric order with no authored
+ * source predicate. A finite limit permits optimistic headroom. An unlimited
+ * acquisition may be a proven leading tie. Other filtered/cursor predicates
+ * can have a lawful representation this small proof does not recognize; they
+ * remain an instrument limit, never proof of full-source work. A positive
+ * offset excludes a prefix, so an unlimited suffix is unresolved too. Other plans
+ * keep their existing Work models. These are model-only proof categories.
+ */
+export function numericRepairScope(
+  request: {
+    limit?: number
+    offset?: number
+    where?: BasicExpression
+    cursor?: { whereFrom: BasicExpression }
+  },
+  leadingPath: ReadonlyArray<string>,
+): NumericRepairScope {
+  if (
+    request.limit !== undefined &&
+    Number.isFinite(request.limit) &&
+    request.limit >= 0
+  )
+    return `finite`
+  if (
+    request.where &&
+    numericTieValue(request.where, leadingPath) !== undefined
+  )
+    return `leading-tie`
+  return !request.where &&
+    !request.cursor &&
+    (request.offset === undefined || request.offset === 0)
+    ? `full-source`
+    : `unresolved-unlimited`
+}
 
 // The fixed seed of the full-join campaign, which both the campaign and its
 // reconstruction census sample.
@@ -54,6 +152,14 @@ export const exhaustiveScenarios: ReadonlyArray<Scenario> = (
 )
 
 export type EagerCommand =
+  // Fixture-only selection from a completed honest adapter answer. It changes
+  // no row. The following writes retain that selected key and original rank;
+  // the independent array model still recomputes every public result.
+  | { type: `select-answer-boundary`; leadingRank: number }
+  | {
+      type: `write-answer-boundary`
+      destination: `null` | `undefined` | `original`
+    }
   | { type: `upsert`; id: number; rank: number; eligible: boolean }
   | { type: `delete`; id: number }
   // Changes only the label, so a row outside the window enters the query's
@@ -83,10 +189,32 @@ export type EagerCommand =
   | { type: `move`; offset: number; limit: number }
 
 export type EagerCase = {
+  // Receiving-only representation and physical reader configuration. The row
+  // model continues to use each authored numeric rank, never an accessor.
+  dateMove?: {
+    accessor: `stored` | `fresh`
+    physicalDirection: `asc` | `desc`
+    result: `literal` | `promise`
+  }
   // How rows reach the source: sync writes to an eager source, local-only
   // direct writes, or an on-demand source whose provider serves each
   // request from the rows and installs only what it returns.
   path: `sync` | `local-only` | `on-demand`
+  // Focused move histories also exercise an authored query with no source
+  // predicate. Omitted keeps the existing eligibility predicate.
+  sourcePredicate?: `none`
+  // A real disjoint subscription installs and retains the far filler range.
+  // It is independent of the ordinary wider-window peer below.
+  retainedFillerPeer?: { fromRank: number }
+  // A separate real subscription can install rows rejected by the source
+  // predicate, so source-prefix counts must still apply that predicate.
+  retainedExcludedPeer?: true
+  // Focused Work histories may put the unrelated far suffix in the supported
+  // nullish group; those histories request nulls last in either direction.
+  fillerKind?: `nullish`
+  // Both continuation transports implement LoadSubsetOptions. Existing
+  // histories keep their original cursor provider and random streams.
+  continuationTransport?: `offset`
   // How an on-demand provider delivers later changes. `forward` sends each
   // change to a row it sent, or to a row that matches a subset it served.
   // `refetch` sends nothing until a refetch, which keeps every served
@@ -142,12 +270,18 @@ export const EAGER_FILLER = 200
 export function fillerRows(
   direction: `asc` | `desc`,
   count: number = EAGER_FILLER,
+  kind?: `nullish`,
 ): Array<Row> {
   // Eligible rows that sort after every domain row, so a correct window never
   // needs them and a full rescan must deliver them.
   return Array.from({ length: count }, (_, index) => ({
     id: 1000 + index,
-    rank: direction === `asc` ? 100 + index : -100 - index,
+    rank:
+      kind === `nullish`
+        ? ((index % 2 === 0 ? null : undefined) as unknown as number)
+        : direction === `asc`
+          ? 100 + index
+          : -100 - index,
     eligible: true,
     label: `filler`,
   }))
@@ -168,6 +302,10 @@ export function eagerRowOf(maxId: number) {
 }
 
 export const eagerRow = eagerRowOf(29)
+
+// The fixed regression uses the same constant object as the broad grammar.
+// This preserves its generated stream and lets the arbitrary admit the replay.
+export const deleteVisibleCommand = { type: `delete-visible` as const }
 
 export function eagerHistory(
   flipWeight: number,
@@ -196,7 +334,7 @@ export function eagerHistory(
         id: fc.integer({ min: 0, max: maxId }),
       }),
       // Deletes the first visible row, so a repair runs on most histories.
-      fc.constant({ type: `delete-visible` as const }),
+      fc.constant(deleteVisibleCommand),
       fc.constant({ type: `refetch` as const }),
       fc.constant({ type: `answer` as const }),
       fc.record({
@@ -266,7 +404,14 @@ export function withoutPeerRefetch(testCase: EagerCase): EagerCase {
     : testCase
 }
 
-export const eagerCase = eagerCaseBase.map(withoutPeerRefetch)
+export const eagerCase = eagerCaseBase.map(withoutPeerRefetch, (input) => {
+  if (
+    !eagerCaseBase.canShrinkWithoutContext(input) ||
+    withoutPeerRefetch(input) !== input
+  )
+    throw new Error(`Expected a legal eager ordered-window history`)
+  return input
+})
 
 // The premise of the joined-filter law: an indexed single-term plan whose
 // filter drops rows after the bounded read.
@@ -539,7 +684,7 @@ export function isJoinedFilter({ filter }: EagerCase): boolean {
 
 export function eagerOrder(
   rows: ReadonlyMap<number, Row>,
-  { direction, nulls }: EagerCase,
+  { direction, nulls, sourcePredicate }: EagerCase,
 ): Array<Row> {
   // Documented order (live-queries guide): nulls first in either direction
   // unless the query asks for them last; NaN is greater than every other
@@ -551,7 +696,7 @@ export function eagerOrder(
     return [direction === `asc` ? 1 : 2, direction === `asc` ? rank : -rank]
   }
   return [...rows.values()]
-    .filter((row) => row.eligible)
+    .filter((row) => sourcePredicate === `none` || row.eligible)
     .sort((left, right) => {
       const [leftGroup, leftValue] = position(left.rank)
       const [rightGroup, rightValue] = position(right.rank)
@@ -605,6 +750,101 @@ export function expectEagerWindow(
 }
 
 /**
+ * A closed snapshot is one public ID choice already accepted by the independent
+ * full-sort/slice law. Joined ties permit several choices; after accepting one,
+ * atomic publication retains that exact choice until the replacement completes.
+ * A recent vector admitted only by the weaker in-flight law never closes it.
+ */
+export type ClosedEagerWindow = {
+  step: number
+  window: { offset: number; limit: number }
+  ids: Array<number>
+}
+export type HeldEagerWindowObservation = {
+  step: number
+  closed: ClosedEagerWindow
+  requested: { offset: number; limit: number }
+  // These authored move identities describe actual public calls sharing the
+  // still-unanswered live target work since the closed snapshot. They are not
+  // native window-operation generations or a model of loader state.
+  moves: Array<{
+    step: number
+    result: `literal` | `promise` | undefined
+    outcome: `pending` | `fulfilled` | `rejected`
+  }>
+  targetHeldRequests: number
+  targetHeldAttemptIds: Array<number>
+  ids: Array<number>
+  publications: Array<Array<number>>
+}
+
+// This predicate admits a new closed snapshot; it never requires publication
+// now. It enacts the same independent row law as expectEagerWindow, including
+// its permitted joined-tie choices, without observing production classifiers.
+export function eagerWindowMatches(
+  actual: ReadonlyArray<number>,
+  rows: ReadonlyMap<number, Row>,
+  testCase: EagerCase,
+): boolean {
+  const expected = eagerWindow(rows, testCase)
+  if (!isJoinedFilter(testCase) && testCase.filter !== `full-joined`)
+    return (
+      actual.length === expected.length &&
+      actual.every((id, index) => id === expected[index])
+    )
+  const rank = (id: number) => {
+    const row = rows.get(id)
+    return row?.eligible
+      ? ((row.rank as number | null | undefined) ?? null)
+      : `ineligible ${id}`
+  }
+  return (
+    actual.length === expected.length &&
+    new Set(actual).size === actual.length &&
+    actual.every((id, index) => Object.is(rank(id), rank(expected[index]!)))
+  )
+}
+
+/**
+ * Atomic window publication is an inductive retention law, not a fresh sort of
+ * private replacement rows. An actual unanswered target acquisition associated
+ * with a move keeps the prior accepted snapshot and every publication intact.
+ * A fulfilled move cannot evade this law by dropping its pending-promise flag.
+ * With no such acquisition, a pending handler alone imposes no old-snapshot cut.
+ */
+export function heldEagerWindowVerdict(
+  fact: HeldEagerWindowObservation,
+): Verdict {
+  const law = `atomic imperative window publication`
+  if (fact.moves.length === 0) return { kind: `pass` }
+  const violation = (checkpoint: string, difference: string): Verdict => ({
+    kind: `violation`,
+    law,
+    checkpoint,
+    difference,
+  })
+  if (fact.moves.some((move) => move.outcome === `fulfilled`))
+    return violation(
+      `held imperative window settlement`,
+      `A window move fulfilled while its live target acquisition remained unanswered at step ${fact.step}`,
+    )
+  const same = (ids: ReadonlyArray<number>) =>
+    ids.length === fact.closed.ids.length &&
+    ids.every((id, index) => id === fact.closed.ids[index])
+  if (!same(fact.ids))
+    return violation(
+      `held imperative window read`,
+      `Public IDs changed from the independently accepted closed snapshot at step ${fact.step}`,
+    )
+  if (fact.publications.some((ids) => !same(ids)))
+    return violation(
+      `held imperative window publication`,
+      `A publication changed the independently accepted closed snapshot at step ${fact.step}`,
+    )
+  return { kind: `pass` }
+}
+
+/**
  * Whether a bounded prefix of the source leaves the window short. The prefix
  * is the first `offset + limit` source rows in the query's order. A source
  * filter runs inside the request, so its prefix holds only eligible rows. A
@@ -623,7 +863,11 @@ export function prefixLeavesWindowShort(
           [...rows].map(([rowId, row]) => [rowId, { ...row, eligible: true }]),
         )
   const prefix = eagerOrder(candidates, testCase).slice(0, size)
-  return prefix.filter(({ id }) => rows.get(id)!.eligible).length < size
+  return (
+    prefix.filter(
+      ({ id }) => testCase.sourcePredicate === `none` || rows.get(id)!.eligible,
+    ).length < size
+  )
 }
 
 /** Ranks of the last window row and the first row after the window. */

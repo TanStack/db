@@ -59,7 +59,7 @@
     }
   },
   "devDependencies": {
-    "@vitest/coverage-istanbul": "^5.1.0",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "fractional-indexing": "^3.4.0",
     "temporal-polyfill": "^0.3.2"
   }

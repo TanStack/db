@@ -551,6 +551,21 @@ oracleProperty({
     runs: lazyOracleBaseRuns(4),
     fixedSeeds: [20261030],
     measured: states,
+    fixed: [
+      {
+        // A confirmed delete removes a row ahead of a served offset scope, so
+        // the current caches no longer complete that scope without another
+        // page while the SDK still holds its notifications.
+        name: `confirmed delete ahead of a served offset scope`,
+        history: {
+          size: 12,
+          pageSize: 2,
+          width: 6,
+          text: ``,
+          suffix: [cells[1]!, cells[4]!, cells[3]!, cells[2]!, cells[0]!],
+        },
+      },
+    ],
   },
   resolve: (history) => ({ history }),
   model: recordedAssertionJudgment,

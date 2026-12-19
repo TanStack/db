@@ -21,6 +21,9 @@ type Page<T> = {
  * split hints replace a range with its two disjoint halves. Only a complete
  * chain can replace the Collection's authoritative snapshot: eager mode needs
  * exhaustion; on-demand mode needs every active scope and its complete tie.
+ * In on-demand mode, a change to a published range republishes the published
+ * ranges with their current values while every one is still present, so a
+ * confirmed write never waits behind growth that a scope needs after it.
  */
 export function subscribePages<TQuery extends FunctionReference<`query`>, TRow>(
   client: ConvexCollectionClient,
@@ -59,7 +62,10 @@ export function subscribePages<TQuery extends FunctionReference<`query`>, TRow>(
       pending: boolean
     }
   >()
-  let publishedPages = new Set<Page<TRow>>()
+  // Each published range and the value it was published with. The SDK can
+  // advance its cache before it notifies, so a changed value marks the
+  // published result stale even when no callback has run yet.
+  let published = new Map<Page<TRow>, PaginationResult<TRow>>()
   const pages: Array<Page<TRow>> = []
   const boundaries = new Set<string>()
   const reject = (reason: unknown): void => {
@@ -99,9 +105,9 @@ export function subscribePages<TQuery extends FunctionReference<`query`>, TRow>(
       { ...args, paginationOpts } as FunctionArgs<TQuery>,
       () => {
         // Pending tail acquisition leaves prior applied shallow coverage usable.
-        // An update to a published range invalidates that cache until a new
-        // coherent prefix establishes every still-active served scope.
-        if (publishedPages.has(page)) result = undefined
+        // An update to a published range invalidates that cache until flush
+        // republishes it, with the complete chain or the changed ranges.
+        if (published.has(page)) result = undefined
         schedule()
       },
       reject,
@@ -142,11 +148,12 @@ export function subscribePages<TQuery extends FunctionReference<`query`>, TRow>(
     flushing = true
     try {
       const completePages: Array<Array<TRow>> = []
+      let current = new Map<Page<TRow>, PaginationResult<TRow>>()
       let rowCount = 0
       for (let index = 0; index < pages.length; index++) {
         const page = pages[index]!
         const value = page.subscription!.getCurrentValue()
-        if (value === undefined) return
+        if (value === undefined) break
         if (
           !Array.isArray(value.page) ||
           typeof value.isDone !== `boolean` ||
@@ -182,6 +189,7 @@ export function subscribePages<TQuery extends FunctionReference<`query`>, TRow>(
           return
         }
         completePages.push(value.page)
+        current.set(page, value)
         if (page.endCursor === undefined && !value.isDone) {
           const needTail =
             !queryOrder ||
@@ -196,27 +204,44 @@ export function subscribePages<TQuery extends FunctionReference<`query`>, TRow>(
       }
       // Acquisition can add many ranges. Materialize rows only once every
       // range is available, rather than copying each incomplete prefix.
-      const rows = completePages.flat()
       const tail = pages.at(-1)
-      const exhausted =
+      const loaded = current.size === pages.length
+      // The SDK can advance a published range's cache before it notifies.
+      // When every published range is still present, apply such a change at
+      // once; a split or a new range waits for the complete chain.
+      const changed =
+        queryOrder &&
+        [...published.keys()].every((page) => current.has(page)) &&
+        [...published].some(([page, value]) => current.get(page) !== value)
+      if (!loaded && !changed) return
+      let rows = completePages.flat()
+      let exhausted =
+        loaded &&
         tail?.endCursor === undefined &&
         tail?.subscription?.getCurrentValue()?.isDone === true
       if (
-        queryOrder
+        !loaded ||
+        (queryOrder
           ? [...demands.values()].some(
               (demand) => !demand.complete(rows, exhausted),
             )
-          : !exhausted
+          : !exhausted)
       ) {
-        if (tail?.endCursor !== undefined) {
+        if (loaded && tail?.endCursor !== undefined) {
           pages.push(createPage(tail.endCursor))
           schedule()
         }
-        return
+        if (!changed) return
+        // Republish the published ranges with their current values. Open
+        // scopes stay pending, and unpublished ranges stay unpublished.
+        const ranges = [...published.keys()]
+        rows = ranges.flatMap((page) => current.get(page)!.page)
+        exhausted = false
+        current = new Map(ranges.map((page) => [page, current.get(page)!]))
       }
       error = undefined
       result = rows
-      publishedPages = new Set(pages)
+      published = current
       if (queryOrder) {
         const { field, direction } = queryOrder
         const boundary = rows.at(-1)?.[field]
@@ -234,7 +259,7 @@ export function subscribePages<TQuery extends FunctionReference<`query`>, TRow>(
       }
       receive(rows)
       for (const demand of demands.values())
-        if (demand.pending) {
+        if (demand.pending && demand.complete(rows, exhausted)) {
           demand.pending = false
           demand.resolve()
         }

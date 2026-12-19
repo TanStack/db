@@ -1,4 +1,10 @@
-import type { BasicExpression } from '../src/query/ir.js'
+// Structural input lets recording drivers carry the same expression semantics
+// as plain data. Production IR classes also satisfy this shape; evaluation is
+// unchanged and depends only on these public expression operands.
+export type ReferenceExpression =
+  | { type: 'val'; value: unknown }
+  | { type: 'ref'; path: ReadonlyArray<string> }
+  | { type: 'func'; name: string; args: ReadonlyArray<ReferenceExpression> }
 
 function compareReferenceValues(left: unknown, right: unknown): number {
   if (left === right) return 0
@@ -13,7 +19,7 @@ function compareReferenceValues(left: unknown, right: unknown): number {
 
 /** Evaluate the BasicExpression subset used by test-only reference models. */
 export function evaluateReferenceExpression(
-  expression: BasicExpression,
+  expression: ReferenceExpression,
   row: object,
 ): unknown {
   if (expression.type === `val`) return expression.value

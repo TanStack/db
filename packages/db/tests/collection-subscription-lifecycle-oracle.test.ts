@@ -794,7 +794,10 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
       authority: `Collection cleanup/restart and logical demand ownership in the glossary; the lifecycle grammar's existing model`,
       limits: `The four async restart coverage scenarios, each replayed through the shared driver; a required regime is a declared state of the enumerated source.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: {
       enumerated: asyncRestartCoverageScenarios,
       states: requiredAsyncRestartRegimes,
@@ -959,7 +962,10 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
       authority: `Collection cleanup/restart and logical demand ownership in the glossary; the release law and boundary matrix stated at the top of this file, and startupRetirementModel.`,
       limits: `The four sync entry points, with and without a nested restart.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: startupRetirementCases,
     label: (row) =>
       `retires startup at ${row.entry} with nested restart=${row.restart}`,
@@ -1209,7 +1215,10 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
       authority: `Collection cleanup/restart and logical demand ownership in the glossary; the release law and boundary matrix stated at the top of this file, and the unavailable-wait model.`,
       limits: `A cleaned-up sync run, the bounded recovery outcomes and phases, and the snapshot and limited entries.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: unavailableDemandCases,
     label: (row) =>
       `observes unavailable demand synchronously: ${row.entry} / ${row.unavailable} / ${row.outcome} / ${row.phase}`,
@@ -1308,7 +1317,10 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
       authority: `Collection cleanup/restart and logical demand ownership in the glossary; the release law and boundary matrix stated at the top of this file, and the queued-cancel model.`,
       limits: `Loading and ready phases crossed with cleanup, release, and unsubscribe.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: queuedCancelCases,
     label: (row) =>
       `cancels queued acquisition during ${row.phase} via ${row.action}`,
@@ -1437,7 +1449,10 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
       authority: `Collection cleanup/restart and logical demand ownership in the glossary; the release law and boundary matrix stated at the top of this file, and the release-error model.`,
       limits: `Returning and throwing releases, with and without a self release.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: abortedReplayReleaseCases,
     label: (row) =>
       `retires only the acquired lease for aborted replay with unload=${row.outcome}, releaseSelf=${row.releaseSelf}`,
@@ -1567,7 +1582,10 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
       authority: `Collection cleanup/restart and logical demand ownership in the glossary; the release law and boundary matrix stated at the top of this file, and the reentry model.`,
       limits: `Adapter and error-listener reentry with one or two configured failures.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: releaseReentryCases,
     label: (row) =>
       `attempts release once across ${row.reentry} reentry with ${row.failures} configured failures`,
@@ -1729,7 +1747,10 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
       authority: `Collection cleanup/restart and logical demand ownership in the glossary; the release law and boundary matrix stated at the top of this file, and the three-generation model.`,
       limits: `Every obsolete and current outcome in both settlement orders.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: threeGenerationCases,
     label: (row) =>
       `fences three sync-run generations for ${row.obsoleteOutcome}/${row.currentOutcome} settled ${row.settlementOrder}`,
@@ -1755,7 +1776,10 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
     // What this oracle owns: the gap report judges the demand lifecycle of a
     // subscription in subscription.ts, its startup, cleanup, restart, and
     // release, by this file's tests.
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: {
       arbitrary: asyncRestartScenarioArbitrary,
       runs: 30,
@@ -1940,7 +1964,10 @@ describe(`resumption notification error and surviving demand`, () => {
       authority: `Collection cleanup/restart and logical demand ownership in the glossary, as stated above`,
       limits: `The existing pending-cleanup, notification-failure, and one-to-three-demand grammar; no arbitrary programming-error recovery or implicit restart.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: {
       arbitrary: notificationHistoryArbitrary,
       runs: 60,
@@ -2087,7 +2114,10 @@ describe(`resumption notification error and surviving demand`, () => {
       authority: `Collection cleanup/restart in the glossary and the lifecycle grammar's modelSubscriberStartCleanup.`,
       limits: `The grammar's start-cleanup histories crossed with three render gates and both source modes.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: startCleanupCases,
     label: (history) =>
       `ordinary admission preserves ${history.cleanupAt} cleanup (pending=${history.cleanupPending}, ${history.gate} start, ${history.syncMode})`,
@@ -2212,7 +2242,10 @@ describe(`resumption notification error and surviving demand`, () => {
       authority: `Collection cleanup/restart and logical demand ownership in the glossary, and the lifecycle grammar's modelSubscriberResumeRetirement.`,
       limits: `The grammar's resume-retirement histories crossed with both source modes and the render gate.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: resumeRetirementCases,
     label: (history) =>
       `balances resume at ${history.retireAt} (cleanup=${history.cleanup}, ${history.syncMode}, gate=${history.renderGate})`,

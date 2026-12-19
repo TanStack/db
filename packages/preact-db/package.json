@@ -49,7 +49,7 @@
     "preact": ">=10.0.0"
   },
   "devDependencies": {
-    "@vitest/coverage-istanbul": "^5.1.0",
-    "preact": "^11.2.0"
+    "@vitest/coverage-istanbul": "^5.1.2",
+    "preact": "^11.3.0"
   }
 }

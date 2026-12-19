@@ -80,7 +80,7 @@
     }
   },
   "devDependencies": {
-    "@vitest/coverage-istanbul": "^5.1.0",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "electron": "^42.11.18"
   }
 }

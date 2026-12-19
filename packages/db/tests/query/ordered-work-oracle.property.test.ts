@@ -1,15 +1,33 @@
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
-import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  vi,
+} from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { localOnlyCollectionOptions } from '../../src/local-only.js'
 import { createDeferred } from '../../src/deferred.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { INDEX_RUNTIME } from '../../src/indexes/index-runtime.js'
 import { createEffect } from '../../src/query/effect.js'
 import { getLoadSubsetDemandKey } from '../../src/query/ir-stable-identity.js'
 import { DeduplicatedLoadSubset } from '../../src/query/subset-dedupe.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
-import { eq, gte, isUndefined, not } from '../../src/query/builder/functions.js'
+import {
+  eq,
+  gte,
+  isNull,
+  isUndefined,
+  lte,
+  not,
+  or,
+} from '../../src/query/builder/functions.js'
+import { PropRef, Value } from '../../src/query/ir.js'
+import { getQueryIR } from '../../src/query/builder/index.js'
 import {
   isGeneratedOracleCampaign,
   oracleFixedSeed,
@@ -28,8 +46,25 @@ import {
   rejectAt,
 } from './ordered-comparison-oracle.js'
 import { receiveOrderedCompilerCacheHistory } from './ordered-compiler-cache-driver.js'
+import { registerOrderedDateAccessorHistories } from './ordered-date-accessor-oracle.js'
+import { registerOrderedDateReportHistories } from './ordered-date-report-oracle.js'
+import { registerIndexedWindowMoveWorkHistories } from './ordered-window-move-work-oracle.js'
+import { createDateMoveObservation } from './ordered-date-move-observation.js'
+import { createPrimitivePrefixObservation } from './ordered-primitive-prefix-observation.js'
+import { registerPrefixTransitionHistories } from './ordered-prefix-transition-oracle.js'
+import { registerNullishStartupHistories } from './ordered-nullish-startup-oracle.js'
+import { receiveNullishStartup } from './ordered-nullish-startup-driver.js'
+import { registerStaleCursorWindowHistories } from './ordered-stale-cursor-window-oracle.js'
+import {
+  dateBoundaryRange,
+  registerDateIndexedWorkHistories,
+} from './ordered-date-work-oracle.js'
 import { receiveOrderedJoinedPlanHistory } from './ordered-joined-plan-driver.js'
 import { receiveJoinedReplay } from './ordered-joined-replay-driver.js'
+import {
+  ProviderEntryProbe,
+  entryVerdict,
+} from './ordered-provider-entry-oracle.js'
 import {
   compareRows,
   expectDistinctRequests,
@@ -45,7 +80,9 @@ import {
   MAX_OPTIMISTIC_WINDOW_REQUESTS,
   OPTIMISTIC_ACQUISITION_OBSERVATION_TURNS,
   boundaryRanks,
+  boundedRepairCostViolations,
   copyOptimisticWindowPublication,
+  deleteVisibleCommand,
   eagerCase,
   eagerFullJoinCase,
   eagerHeldCase,
@@ -54,9 +91,11 @@ import {
   eagerOrder,
   eagerProvenReportCase,
   eagerWindow,
+  eagerWindowMatches,
   exhaustiveScenarios,
   expectEagerWindow,
   fillerRows,
+  heldEagerWindowVerdict,
   isJoinedFilter,
   optimisticWindowViolations,
   prefixLeavesWindowShort,
@@ -65,20 +104,41 @@ import {
 } from './ordered-work-model-oracle.js'
 import type { Marker, Row, Scenario } from './ordered-work-support.js'
 import type {
+  EntryRules,
+  ProviderEntry,
+} from './ordered-provider-entry-oracle.js'
+import type {
+  ClosedEagerWindow,
   EagerCase,
   EagerCommand,
+  HeldEagerWindowObservation,
   OptimisticWindowCase,
   OptimisticWindowExtent,
   OptimisticWindowObservation,
   OptimisticWindowPublication,
 } from './ordered-work-model-oracle.js'
+import type {
+  PrefixAdapterAnswer,
+  PrefixAdapterAttempt,
+  PrefixBoundarySelection,
+  PrefixTransitionEvent,
+  PrefixTransitionObservation,
+} from './ordered-prefix-transition-oracle.js'
 import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
+import type { IndexReader } from '../../src/indexes/base-index.js'
 import type { Observation } from '../oracle-config.js'
 import type {
   JoinedReplayHistory,
   JoinedReplayTrace,
 } from './ordered-joined-replay-driver.js'
+import type {
+  JoinedWindowProbe,
+  OrderedJoinedPlanHistory,
+} from './ordered-joined-plan-driver.js'
 import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
+import type { DateIndexedWorkObservation } from './ordered-date-work-oracle.js'
+import type { IndexedWindowMoveObservation } from './ordered-window-move-work-oracle.js'
+import type { BasicExpression } from '../../src/query/ir.js'
 
 /**
  * # Does ordered acquisition do only the work its result requires?
@@ -93,9 +153,10 @@ import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
  * bound cannot pass by dropping required rows.
  * Direct LEFT-joined filters require a finite indexed root prefix, settlement
  * of child demand before continuation, and one complete initial publication.
- * Custom collation uses one full-source request, while an unindexed underfilled
- * prefix falls back to full source. Both must wait for joined demand before
- * publishing an anti-join result.
+ * Custom collation uses one full-source request. An underfilled unindexed
+ * prefix grows by bounded doubling while growth adds rows, then stays short
+ * when growth adds none. Both wait for joined demand before publishing an
+ * anti-join result.
  * Demand for a separate include cannot hold the ordered root continuation.
  * An empty joined replay still wakes held Effect deltas.
  * An initial Effect with skipInitial waits for joined demand before it starts
@@ -304,7 +365,71 @@ function matchesJoinFilter(row: Row, joinFilter: JoinFilter): boolean {
   return joinFilter === `none` ? !row.eligible : row.eligible
 }
 
+// The existing initial model: authored rows are already in query order. An
+// index or acquired prefix never supplies expected membership to this model.
+function referenceInitialConsumerRows(
+  truth: ReadonlyArray<Row>,
+  joinFilter: JoinFilter,
+  width = 2,
+): Array<Row> {
+  return truth
+    .filter((row) => matchesJoinFilter(row, joinFilter))
+    .slice(0, width)
+}
+
 let harnessId = 0
+
+// New histories supply the same source contract through independent row truth
+// and provider tie order. These are fixture parameters, not loader state.
+type InitialTieKeyInput = { id: number; key: string | number }
+type InitialTiePublicCut = {
+  phase: `target` | `reference`
+  cut: `attached` | `callback` | `settled`
+  rows: Array<Row>
+  sourceRows: Array<Row>
+  markerRows: Array<Marker>
+  keys: Array<InitialTieKeyInput>
+  ready: boolean
+  synchronous: boolean
+}
+
+type JoinedContinuationFixture = {
+  observe: (checkpoint: string, value: unknown) => void
+}
+
+type InitialTieFixture = {
+  rows: ReadonlyArray<Row>
+  width: 1 | 2
+  permutation: `ascending public key` | `descending public key`
+  response: `literal true` | `promise`
+  observe: (checkpoint: string, value: unknown) => void
+}
+
+// Provider order follows the actual received terms. A key term, if supplied,
+// wins before the fixture permutation; only values equal under every term
+// may use a different provider tie order. The public model never calls this.
+function compareInitialTieRequest(
+  order: NonNullable<LoadSubsetOptions[`orderBy`]>,
+  left: Row,
+  right: Row,
+): number {
+  for (const term of order) {
+    const a = evaluateReferenceExpression(term.expression, left)
+    const b = evaluateReferenceExpression(term.expression, right)
+    if (
+      typeof a !== `number` ||
+      typeof b !== `number` ||
+      !Number.isFinite(a) ||
+      !Number.isFinite(b)
+    )
+      throw new Error(
+        `The initial-tie provider received an unsupported nonnumeric order term`,
+      )
+    const value = term.compareOptions.direction === `desc` ? b - a : a - b
+    if (value !== 0) return value
+  }
+  return 0
+}
 
 async function observeConsumer(
   kind: `collection` | `effect`,
@@ -313,9 +438,16 @@ async function observeConsumer(
   delayJoinedDemand = false,
   removeJoinedMarker = false,
   loadingMode: `indexed` | `unindexed` | `custom` = `indexed`,
+  entryProbe?: ProviderEntryProbe,
+  initialTie?: InitialTieFixture,
+  joinedContinuation?: JoinedContinuationFixture,
 ): Promise<ConsumerObservation> {
   type Sync = Parameters<SyncConfig<Row, number>[`sync`]>[0]
-  const truth = rowsForScenario(scenario).sort(compareRows(scenario.direction))
+  const truth = (
+    initialTie
+      ? initialTie.rows.map((row) => ({ ...row }))
+      : rowsForScenario(scenario)
+  ).sort(compareRows(scenario.direction))
   const sourceSize = truth.length
   // The reference evaluates relation existence from authoritative marker
   // membership. It does not use the compiler's predicate classifier.
@@ -335,10 +467,23 @@ async function observeConsumer(
   const joinedLoadGate = createDeferred<void>()
   let joinedRequests = 0
   const deliveredMarkers = new Set<number>()
+  const joinedMarkerWork: Array<Promise<void>> = []
+  let joinedObserverFailed = false
+  let joinedObserverFailure: unknown
+  const observeJoined = (checkpoint: string, value: unknown) => {
+    if (joinedObserverFailed) throw joinedObserverFailure
+    try {
+      joinedContinuation?.observe(checkpoint, value)
+    } catch (error) {
+      joinedObserverFailed = true
+      joinedObserverFailure = error
+      throw error
+    }
+  }
   let sync!: Sync
   let markerSync!: Parameters<SyncConfig<Marker, number>[`sync`]>[0]
 
-  const apply = async (rows: ReadonlyArray<Row>) => {
+  const apply = async (rows: ReadonlyArray<Row>, sequence?: number) => {
     const fresh = rows.filter((row) => !delivered.has(row.id))
     if (fresh.length === 0) return
     sync.begin()
@@ -347,7 +492,201 @@ async function observeConsumer(
       sync.write({ type: `insert`, value: { ...row } })
     }
     const receipt = sync.commit()
+    entryProbe?.receipt(sequence, receipt === true)
     if (receipt !== true) await receipt
+  }
+
+  // Optional entry observation preserves each default provider answer.
+  // Invocation return is recorded outside this existing asynchronous answer.
+  const completeLoadSubset = async (
+    options: LoadSubsetOptions,
+    sequence?: number,
+  ) => {
+    const hasOrderHint = options.orderBy !== undefined
+    requests.push({
+      kind: hasOrderHint ? `with-order` : `without-order`,
+      key: getLoadSubsetDemandKey(options),
+      fingerprint: requestFingerprint(options),
+      hasCursor: options.cursor !== undefined,
+      limit: options.limit,
+      offset: options.offset,
+      lastKey: options.cursor?.lastKey,
+    })
+    if (requests.length > truth.length * 3 + 4) {
+      throw new Error(`ordered loading did not reach a fixed point`)
+    }
+
+    const matching = options.where
+      ? truth.filter(
+          (row) => evaluateReferenceExpression(options.where!, row) === true,
+        )
+      : truth
+
+    if (!hasOrderHint) {
+      if (sequence !== undefined)
+        entryProbe?.answer(
+          sequence,
+          matching.map(({ id }) => id),
+        )
+      await apply(
+        matching.filter((row) => !delivered.has(row.id)),
+        sequence,
+      )
+      entryProbe?.applied(
+        sequence,
+        matching.map(({ id }) => id),
+      )
+      return
+    }
+
+    const candidates = options.cursor
+      ? matching.filter(
+          (row) =>
+            evaluateReferenceExpression(options.cursor!.whereFrom, row) ===
+            true,
+        )
+      : matching.slice(options.offset ?? 0)
+    const page = candidates.slice(0, options.limit)
+    if (sequence !== undefined)
+      entryProbe?.answer(
+        sequence,
+        page.map(({ id }) => id),
+      )
+    if (page.length > 0) {
+      await apply(page, sequence)
+    }
+    entryProbe?.applied(
+      sequence,
+      page.map(({ id }) => id),
+    )
+  }
+
+  // This optional receiving path is confined to the new initial-window law.
+  // Default callers retain their existing complete ordered/predicate answers.
+  // Complete answer rows are selected before duplicate-suppressed writes. A
+  // Promise never claims success before its actual establishing receipt.
+  const initialTieApplied = new Set<number>()
+  let initialTiePhase: `target` | `reference` = `target`
+  let initialTieAnswers = 0
+  let initialTieSynchronous = true
+  const initialTieMissing: Array<{ supplied: number; missing: number }> = []
+  const completeInitialTieSubset = (
+    options: LoadSubsetOptions,
+    sequence?: number,
+  ): true | Promise<void> => {
+    if (!initialTie) throw new Error(`Missing initial-tie fixture`)
+    const ordered = options.orderBy !== undefined
+    requests.push({
+      kind: ordered ? `with-order` : `without-order`,
+      key: getLoadSubsetDemandKey(options),
+      fingerprint: requestFingerprint(options),
+      hasCursor: options.cursor !== undefined,
+      limit: options.limit,
+      offset: options.offset,
+      lastKey: options.cursor?.lastKey,
+    })
+    // The existing finite apparatus guard remains unmarked. It is not a Work
+    // law or a semantic mutant rejection for this new geometry.
+    if (requests.length > truth.length * 3 + 4)
+      throw new Error(`initial tie fixture did not reach a fixed point`)
+    const matching = options.where
+      ? truth.filter(
+          (row) => evaluateReferenceExpression(options.where!, row) === true,
+        )
+      : [...truth]
+    const candidates = options.cursor
+      ? matching.filter(
+          (row) =>
+            evaluateReferenceExpression(options.cursor!.whereFrom, row) ===
+            true,
+        )
+      : matching
+    const providerRows = options.orderBy
+      ? [...candidates].sort(
+          (left, right) =>
+            compareInitialTieRequest(options.orderBy!, left, right) ||
+            (initialTie.permutation === `ascending public key`
+              ? left.id - right.id
+              : right.id - left.id),
+        )
+      : candidates
+    const page = ordered
+      ? (options.cursor
+          ? providerRows
+          : providerRows.slice(options.offset ?? 0)
+        ).slice(0, options.limit)
+      : providerRows
+    const pageKeys = new Set(page.map(({ id }) => id))
+    // An explicit later key term is honored above. This fact records actual
+    // comparison equality, rather than assuming authored rank-only hints.
+    const missingEqualOrder =
+      options.orderBy !== undefined && options.limit !== undefined
+        ? page.flatMap((row) =>
+            row.eligible
+              ? matching
+                  .filter(
+                    (other) =>
+                      other.eligible &&
+                      !pageKeys.has(other.id) &&
+                      !source.has(other.id) &&
+                      compareInitialTieRequest(options.orderBy!, other, row) ===
+                        0,
+                  )
+                  .map((other) => ({ supplied: row.id, missing: other.id }))
+              : [],
+          )
+        : []
+    if (initialTiePhase === `target`)
+      initialTieMissing.push(...missingEqualOrder)
+    initialTie.observe(`initial tie actual request terms`, {
+      sequence,
+      // The existing recorder tags supported same-copy IR as plain request
+      // data. Selection and application still use the original request.
+      phase: initialTiePhase,
+      fingerprint: requestFingerprint(options),
+    })
+    initialTie.observe(`initial tie complete authored answer`, {
+      phase: initialTiePhase,
+      sequence,
+      rows: page.map(({ id }) => id),
+      missingEqualOrder,
+    })
+    if (sequence !== undefined)
+      entryProbe?.answer(
+        sequence,
+        page.map(({ id }) => id),
+      )
+    const fresh = page.filter((row) => !delivered.has(row.id))
+    let receipt: true | Promise<void> = true
+    if (fresh.length > 0) {
+      sync.begin()
+      for (const row of fresh) {
+        delivered.add(row.id)
+        sync.write({ type: `insert`, value: { ...row } })
+      }
+      const applied = sync.commit()
+      entryProbe?.receipt(sequence, applied === true)
+      receipt = applied === true ? true : applied.then(() => undefined)
+    } else if (page.some(({ id }) => !initialTieApplied.has(id))) {
+      // A duplicate-only literal success cannot bypass an earlier pending
+      // establishing receipt. Such fixture reentry needs an explicit path.
+      throw new Error(`Initial-tie duplicate rows have no applied receipt`)
+    }
+    const applied = () => {
+      for (const row of page) initialTieApplied.add(row.id)
+      entryProbe?.applied(
+        sequence,
+        page.map(({ id }) => id),
+      )
+      initialTie.observe(`initial tie authored input applied`, {
+        phase: initialTiePhase,
+        sequence,
+        rows: page.map(({ id }) => id),
+      })
+    }
+    if (receipt !== true) return receipt.then(applied)
+    applied()
+    return initialTie.response === `literal true` ? true : Promise.resolve()
   }
 
   const source = createCollection<Row, number>({
@@ -362,46 +701,25 @@ async function observeConsumer(
         sync = operations
         operations.markReady()
         return {
-          loadSubset: async (options) => {
-            const hasOrderHint = options.orderBy !== undefined
-            requests.push({
-              kind: hasOrderHint ? `with-order` : `without-order`,
-              key: getLoadSubsetDemandKey(options),
-              fingerprint: requestFingerprint(options),
-              hasCursor: options.cursor !== undefined,
-              limit: options.limit,
-              offset: options.offset,
-              lastKey: options.cursor?.lastKey,
-            })
-            if (requests.length > truth.length * 3 + 4) {
-              throw new Error(`ordered loading did not reach a fixed point`)
-            }
-
-            const matching = options.where
-              ? truth.filter(
-                  (row) =>
-                    evaluateReferenceExpression(options.where!, row) === true,
-                )
-              : truth
-
-            if (!hasOrderHint) {
-              await apply(matching.filter((row) => !delivered.has(row.id)))
-              return
-            }
-
-            const candidates = options.cursor
-              ? matching.filter(
-                  (row) =>
-                    evaluateReferenceExpression(
-                      options.cursor!.whereFrom,
-                      row,
-                    ) === true,
-                )
-              : matching.slice(options.offset ?? 0)
-            const page = candidates.slice(0, options.limit)
-            if (page.length > 0) {
-              await apply(page)
-            }
+          loadSubset: (options) => {
+            const answer = initialTie
+              ? completeInitialTieSubset
+              : completeLoadSubset
+            return entryProbe
+              ? entryProbe.invoke(options, (sequence) => {
+                  const result = answer(options, sequence)
+                  if (initialTie && initialTiePhase === `target`) {
+                    initialTieAnswers++
+                    initialTieSynchronous &&= result === true
+                  }
+                  initialTie?.observe(`initial tie answer actually returned`, {
+                    phase: initialTiePhase,
+                    sequence,
+                    kind: result === true ? `literal true` : `promise`,
+                  })
+                  return result
+                })
+              : answer(options)
           },
           unloadSubset: () => {},
         }
@@ -414,7 +732,7 @@ async function observeConsumer(
   const markerSource = createCollection<Marker, number>({
     id: `ordered-marker-${kind}-${harnessId++}`,
     getKey: ({ id }) => id,
-    syncMode: delayJoinedDemand ? `on-demand` : `eager`,
+    syncMode: delayJoinedDemand || joinedContinuation ? `on-demand` : `eager`,
     startSync: true,
     autoIndex: `eager`,
     defaultIndexType: BTreeIndex,
@@ -446,6 +764,76 @@ async function observeConsumer(
             unloadSubset: () => {},
           }
         }
+        if (joinedContinuation) {
+          markReady()
+          return {
+            loadSubset: (options) => {
+              const sequence = joinedRequests++
+              observeJoined(`joined marker adapter entry`, {
+                sequence,
+                fingerprint: requestFingerprint(options),
+              })
+              const answer = async () => {
+                // This receiving path owes no particular acquisition shape.
+                const complete = markers.filter(
+                  (marker) =>
+                    !options.where ||
+                    evaluateReferenceExpression(options.where, marker) === true,
+                )
+                observeJoined(`joined marker complete answer`, {
+                  sequence,
+                  rows: complete.map((marker) => ({ ...marker })),
+                })
+                const fresh = complete.filter(
+                  (marker) => !deliveredMarkers.has(marker.id),
+                )
+                if (fresh.length > 0) {
+                  begin()
+                  for (const marker of fresh) {
+                    deliveredMarkers.add(marker.id)
+                    write({ type: `insert`, value: marker })
+                  }
+                  const receipt = commit(options.signal)
+                  observeJoined(`joined marker commit receipt`, {
+                    sequence,
+                    immediate: receipt === true,
+                    freshKeys: fresh.map(({ id }) => id),
+                  })
+                  if (receipt !== true) await receipt
+                }
+                // An empty complete answer is distinct from a duplicate-only
+                // answer. Installed rows record application, not model truth.
+                observeJoined(`joined marker answer applied`, {
+                  sequence,
+                  rows: complete.map((marker) => ({ ...marker })),
+                  installed: [...markerSource.values()].map(
+                    ({ id, rowId }) => ({
+                      id,
+                      rowId,
+                    }),
+                  ),
+                })
+              }
+              const result = answer()
+              const tracked = result.then(
+                () => {
+                  observeJoined(`joined marker adapter answer fulfilled`, {
+                    sequence,
+                  })
+                },
+                (error: unknown) => {
+                  observeJoined(`joined marker adapter answer rejected`, {
+                    sequence,
+                  })
+                  throw error
+                },
+              )
+              joinedMarkerWork.push(tracked)
+              return tracked
+            },
+            unloadSubset: () => {},
+          }
+        }
         begin()
         for (const marker of markers) {
           write({ type: `insert`, value: marker })
@@ -461,6 +849,40 @@ async function observeConsumer(
   let effect: ReturnType<typeof createEffect> | undefined
   const publications: Array<Array<Row>> = []
   const rawPublications: Array<Array<Row>> = []
+  const initialTieCuts: Array<InitialTiePublicCut> = []
+  const initialTieTargetKeys: Array<InitialTieKeyInput> = []
+  const initialTieReferenceKeys: Array<InitialTieKeyInput> = []
+  let initialTieExposure:
+    { id: number; keys: Array<string | number> } | undefined
+  const recordInitialTieCut = (cut: InitialTiePublicCut[`cut`]) => {
+    if (!initialTie) return
+    // These reads occur inside the callback, not after commit() returns: a
+    // publishing source transaction can be visible before its receipt ledger.
+    const value: InitialTiePublicCut = {
+      phase: initialTiePhase,
+      cut,
+      rows: (live ? [...live.values()] : [...effectRows.values()]).map(
+        copiedRow,
+      ),
+      sourceRows: [...source.values()].map(copiedRow),
+      markerRows: [...markerSource.values()].map(({ id, rowId }) => ({
+        id,
+        rowId,
+      })),
+      keys: live
+        ? [...live.values()].map((row) => ({
+            id: row.id as number,
+            key: row.$key,
+          }))
+        : [...effectRows].map(([key, row]) => ({ id: row.id, key })),
+      ready: live ? live.status === `ready` : false,
+      synchronous: initialTieAnswers > 0 && initialTieSynchronous,
+    }
+    initialTieCuts.push(value)
+    initialTie.observe(`initial tie public cut`, value)
+  }
+  let referenceSubscription:
+    ReturnType<typeof source.subscribeChanges> | undefined
   let subscription:
     ReturnType<NonNullable<typeof live>[`subscribeChanges`]> | undefined
   const query = (q: InitialQueryBuilder) => {
@@ -492,7 +914,7 @@ async function observeConsumer(
           })
         : joined.orderBy(({ row }) => row.rank, scenario.direction)
     return (rowToDelete ? ordered.orderBy(({ row }) => row.id, `asc`) : ordered)
-      .limit(2)
+      .limit(initialTie?.width ?? 2)
       .select(({ row }) => ({
         id: row.id,
         rank: row.rank,
@@ -508,13 +930,34 @@ async function observeConsumer(
 
   return withHistoryCleanup(
     async () => {
+      // This receiver supplies a real native rank index before query startup. Its
+      // presence is a fixture premise, not an assertion about cursor strategy.
+      if (joinedContinuation) {
+        const index = source.createIndex((row) => row.rank, {
+          indexType: BTreeIndex,
+          options: {
+            compareOptions: {
+              direction: scenario.direction,
+              nulls: `first`,
+              stringSort: `locale`,
+            },
+          },
+        })
+        observeJoined(`joined continuation native root index`, {
+          native: index instanceof BTreeIndex,
+          rank: index.matchesField([`rank`]),
+          ordered: index.supportsOrderOptimization === true,
+        })
+      }
       let preload: Promise<void> | undefined
       if (kind === `collection`) {
         live = createLiveQueryCollection(query)
         subscription = live.subscribeChanges(() => {
           publications.push(visibleRows())
           rawPublications.push([...live!.values()].map(copiedRow))
+          recordInitialTieCut(`callback`)
         })
+        recordInitialTieCut(`attached`)
         preload = live.preload()
       } else {
         effect = createEffect<Row, number>({
@@ -523,8 +966,36 @@ async function observeConsumer(
             for (const event of events) {
               if (event.type === `exit`) effectRows.delete(event.key)
               else effectRows.set(event.key, { ...event.value })
+              if (initialTie && event.type !== `exit`) {
+                if (initialTiePhase === `target`)
+                  initialTieTargetKeys.push({
+                    id: event.value.id,
+                    key: event.key,
+                  })
+                else {
+                  initialTieReferenceKeys.push({
+                    id: event.value.id,
+                    key: event.key,
+                  })
+                  if (
+                    event.type === `enter` &&
+                    initialTieExposure?.id === event.value.id
+                  )
+                    initialTieExposure.keys.push(event.key)
+                }
+              }
             }
             publications.push(visibleRows())
+            if (initialTie)
+              initialTie.observe(`initial tie Effect events`, {
+                phase: initialTiePhase,
+                events: events.map(({ type, key, value }) => ({
+                  type,
+                  key,
+                  value: copiedRow(value),
+                })),
+              })
+            recordInitialTieCut(`callback`)
           },
           onSourceError: (error) => errors.push(error.message),
         })
@@ -546,23 +1017,290 @@ async function observeConsumer(
           expect(requests.some(({ limit }) => limit === undefined)).toBe(true)
         joinedLoadGate.resolve()
       }
-      await preload
-
-      for (let turn = 0; turn < truth.length * 3 + 6; turn++) {
-        await flushPromises()
+      if (entryProbe) {
+        const completeInitial = async () => {
+          await preload
+          for (let turn = 0; turn < truth.length * 3 + 6; turn++)
+            await flushPromises()
+        }
+        const cut = await entryProbe.initialCut(completeInitial())
+        if (cut === `entry violation`) {
+          // The new companion judges actual entry Work before unpublished rows.
+          // Existing callers never enter this branch or lose a row comparison.
+          return {
+            rows: visibleRows(),
+            requests: requests.map((request) => ({ ...request })),
+            compareRequestTrace: false,
+            publications: publications.map((rows) => rows.map(copiedRow)),
+            errors: [...errors],
+            live: live ? live.status === `ready` : effect?.disposed === false,
+          }
+        }
+      } else {
+        await preload
+        for (let turn = 0; turn < truth.length * 3 + 6; turn++)
+          await flushPromises()
       }
 
+      if (joinedObserverFailed) throw joinedObserverFailure
       const rows = visibleRows()
       if (joinFilter === `none` && !delayJoinedDemand) {
         expect(
           [...markerSource.values()].map(({ rowId }) => rowId).sort(),
         ).toEqual(markers.map(({ rowId }) => rowId).sort())
       }
-      const expected = matchingTruth.slice(0, 2)
-      expect(
-        rows,
-        JSON.stringify({ kind, scenario, requests, publications }),
-      ).toEqual(expected)
+      if (initialTie) {
+        recordInitialTieCut(`settled`)
+        // Freeze every target observation and Work fact before reference work.
+        // The reference may make missing inputs arrive; those later rows must
+        // never repair the copied target that the independent model judges.
+        const target = {
+          rows: (live ? [...live.values()] : [...effectRows.values()]).map(
+            copiedRow,
+          ),
+          requests: requests.map((request) => ({ ...request })),
+          compareRequestTrace: false,
+          publications: publications.map((values) => values.map(copiedRow)),
+          errors: [...errors],
+          live: live ? live.status === `ready` : effect?.disposed === false,
+        }
+        initialTie.observe(`initial tie public snapshots`, {
+          consumer: kind,
+          // Qualify the first attachment cut from the entire frozen target
+          // chain. Deferring every acquisition until preload cannot erase a
+          // synchronous obligation merely because none returned at attachment.
+          synchronous: initialTieAnswers > 0 && initialTieSynchronous,
+          cuts: initialTieCuts.filter(({ phase }) => phase === `target`),
+        })
+        initialTie.observe(`completed initial tie rows`, target.rows)
+        initialTie.observe(`completed initial tie health`, {
+          errors: target.errors,
+          live: target.live,
+        })
+        initialTie.observe(`initial tie target frozen`, target)
+        initialTiePhase = `reference`
+        initialTie.observe(`initial tie phase`, { phase: initialTiePhase })
+        entryProbe?.setEpoch({
+          authoredWindowEpoch: 1,
+          authoredDataEpoch: 0,
+          phase: `settled`,
+        })
+        const expectedMembers = truth.filter(({ eligible }) => eligible)
+        const sameMembers = (
+          actual: ReadonlyArray<Row>,
+          expected: ReadonlyArray<Row>,
+        ) =>
+          isDeepStrictEqual(
+            [...actual].sort((a, b) => a.id - b.id).map(copiedRow),
+            [...expected].sort((a, b) => a.id - b.id).map(copiedRow),
+          )
+        const keys = new Map<number, string | number>()
+        const retainKey = (id: number, key: string | number) => {
+          if (
+            !expectedMembers.some((row) => row.id === id) ||
+            (typeof key !== `string` && typeof key !== `number`) ||
+            (keys.has(id) && !sameInitialTiePublicKey(keys.get(id)!, key)) ||
+            [...keys].some(
+              ([other, value]) =>
+                other !== id && sameInitialTiePublicKey(value, key),
+            )
+          )
+            throw new Error(
+              `Initial-tie reference supplied incomplete, duplicate or unstable public keys`,
+            )
+          keys.set(id, key)
+        }
+        const drainReference = async () => {
+          for (let turn = 0; turn < truth.length * 3 + 6; turn++)
+            await flushPromises()
+          if (errors.length || effect?.disposed)
+            throw new Error(`Initial-tie public-key reference failed`)
+        }
+        // Every reference first establishes complete root input independently
+        // of the target loader's continuation. This is a separate public source
+        // subscription; its exact normalized result waits for applied receipts.
+        // The @internal result observer is driver evidence, never model truth.
+        let completeInputResult: true | Promise<void> | undefined
+        initialTie.observe(`initial tie reference complete root demand`, {
+          phase: initialTiePhase,
+        })
+        referenceSubscription = source.subscribeChanges(() => {}, {
+          includeInitialState: true,
+          onLoadSubsetResult: (result, options) => {
+            if (
+              options.where !== undefined ||
+              options.limit !== undefined ||
+              options.cursor !== undefined ||
+              (options.offset !== undefined && options.offset !== 0)
+            )
+              throw new Error(
+                `Initial-tie reference did not request the complete root scope`,
+              )
+            completeInputResult = result
+            initialTie.observe(`initial tie reference complete root result`, {
+              phase: initialTiePhase,
+              kind: result === true ? `literal true` : `promise`,
+              fingerprint: requestFingerprint(options),
+            })
+          },
+        })
+        if (completeInputResult === undefined)
+          throw new Error(
+            `Initial-tie complete root reference supplied no result`,
+          )
+        if (completeInputResult !== true) await completeInputResult
+        initialTie.observe(`initial tie reference complete root settled`, {
+          phase: initialTiePhase,
+          kind: completeInputResult === true ? `literal true` : `promise`,
+        })
+        await drainReference()
+        const completeRoot = [...source.values()].map(copiedRow)
+        if (!sameMembers(completeRoot, truth))
+          throw new Error(
+            `Initial-tie reference lacks full authored root input`,
+          )
+        initialTie.observe(`initial tie reference root input`, {
+          rows: completeRoot,
+        })
+        if (live) {
+          // One receiving Collection, widened only after the target freeze.
+          // Membership/value validation precedes using its opaque key input;
+          // its returned order never supplies the model's expected order.
+          for (let repeat = 0; repeat < 2; repeat++) {
+            await live.utils.setWindow({ offset: 0, limit: truth.length })
+            await drainReference()
+            const referenceRows = [...live.values()]
+            if (!sameMembers(referenceRows.map(copiedRow), expectedMembers))
+              throw new Error(
+                `Initial-tie widened Collection reference omitted authored members`,
+              )
+            for (const row of referenceRows)
+              retainKey(row.id as number, row.$key)
+            initialTie.observe(`initial tie reference Collection read`, {
+              repeat,
+              rows: referenceRows.map(copiedRow),
+              keys: referenceRows.map((row) => ({ id: row.id, key: row.$key })),
+            })
+          }
+        } else {
+          // Keep the original Effect graph. Each marker exposure starts from
+          // empty and forces a fresh singleton enter, twice for each eligible
+          // pair. Target output never seeds the key input.
+          const replaceMarkers = async (next: ReadonlyArray<Marker>) => {
+            initialTie.observe(`initial tie reference marker input`, {
+              rows: next.map((row) => ({ ...row })),
+            })
+            markerSync.begin()
+            for (const value of markerSource.values())
+              markerSync.write({
+                type: `delete`,
+                value: { id: value.id, rowId: value.rowId },
+              })
+            for (const value of next)
+              markerSync.write({ type: `insert`, value: { ...value } })
+            const receipt = markerSync.commit()
+            if (receipt !== true) await receipt
+            await drainReference()
+            const actualMarkers = [...markerSource.values()]
+              .map(({ id, rowId }) => ({ id, rowId }))
+              .sort((a, b) => a.id - b.id)
+            if (
+              !isDeepStrictEqual(
+                actualMarkers,
+                [...next].sort((a, b) => a.id - b.id),
+              )
+            )
+              throw new Error(
+                `Initial-tie Effect reference marker input did not apply`,
+              )
+          }
+          await replaceMarkers([])
+          if (effectRows.size)
+            throw new Error(`Initial-tie Effect reference did not become empty`)
+          for (let repeat = 0; repeat < 2; repeat++) {
+            for (const row of expectedMembers) {
+              initialTieExposure = { id: row.id, keys: [] }
+              await replaceMarkers([{ id: row.id, rowId: row.id }])
+              if (
+                !sameMembers([...effectRows.values()], [row]) ||
+                !initialTieExposure.keys.length
+              )
+                throw new Error(
+                  `Initial-tie Effect reference did not expose its authored singleton`,
+                )
+              for (const key of initialTieExposure.keys) retainKey(row.id, key)
+              initialTie.observe(`initial tie reference Effect singleton`, {
+                repeat,
+                row: copiedRow(row),
+                keys: [...initialTieExposure.keys],
+              })
+              initialTieExposure = undefined
+              await replaceMarkers([])
+              if (effectRows.size)
+                throw new Error(
+                  `Initial-tie Effect reference retained a departed singleton`,
+                )
+            }
+          }
+          await replaceMarkers(markers)
+          if (
+            !sameMembers(
+              [...effectRows.values()],
+              referenceInitialTieWindowForKeys(
+                truth,
+                initialTie.width,
+                scenario.direction,
+                keys,
+              ),
+            )
+          )
+            throw new Error(
+              `Initial-tie Effect reference did not restore its complete keyed window`,
+            )
+          for (const { id, key } of [
+            ...initialTieTargetKeys,
+            ...initialTieReferenceKeys,
+          ])
+            if (!keys.has(id) || !sameInitialTiePublicKey(keys.get(id)!, key))
+              throw new Error(
+                `Initial-tie Effect key changed between target, repeated exposure and restoration`,
+              )
+        }
+        if (keys.size !== expectedMembers.length)
+          throw new Error(`Initial-tie public-key reference is incomplete`)
+        const keyInput = [...keys].map(([id, key]) => ({ id, key }))
+        initialTie.observe(`initial tie public key reference`, {
+          consumer: kind,
+          rows: expectedMembers.map(copiedRow),
+          keys: keyInput,
+        })
+        initialTie.observe(`initial tie missing eligible ordered tie`, {
+          pairs: initialTieMissing,
+          earlierEligibleTieMissing: initialTieMissing.some(
+            ({ supplied, missing }) =>
+              compareInitialTiePublicKeys(
+                keys.get(missing)!,
+                keys.get(supplied)!,
+              ) < 0,
+          ),
+        })
+        return target
+      }
+
+      const expected = referenceInitialConsumerRows(truth, joinFilter)
+      // Freeze the actual semantic-comparison input before cleanup can join
+      // any later marker work. Later observations cannot establish this cut.
+      if (joinedContinuation)
+        observeJoined(`joined continuation comparison input frozen`, {
+          rows: rows.map(copiedRow),
+        })
+      // Forward the existing row judgment at its original settlement cut.
+      compareAt(`completed ordered source rows`, () =>
+        expect(
+          rows,
+          JSON.stringify({ kind, scenario, requests, publications }),
+        ).toEqual(expected),
+      )
       if (live) {
         expectRawWindow(
           [...live.values()].map(copiedRow),
@@ -667,14 +1405,34 @@ async function observeConsumer(
       }
     },
     () => {
+      entryProbe?.stop()
       joinedLoadGate.resolve()
       const requestCount = requests.length
       return [
         () => subscription?.unsubscribe(),
         () => effect?.dispose(),
         () => live?.cleanup(),
+        () => {
+          if (!referenceSubscription) return
+          referenceSubscription.unsubscribe()
+          initialTie?.observe(
+            `initial tie reference subscription unsubscribed`,
+            { phase: initialTiePhase },
+          )
+        },
         () => markerSource.cleanup(),
         () => source.cleanup(),
+        () => entryProbe?.join(),
+        ...(joinedContinuation
+          ? [
+              async () => {
+                const settled = await Promise.allSettled(joinedMarkerWork)
+                observeJoined(`joined marker cleanup joined`, {
+                  outcomes: settled.map(({ status }) => status),
+                })
+              },
+            ]
+          : []),
         () => {
           expectNoProviderStart(requestCount, requests.length)
         },
@@ -1199,6 +1957,45 @@ describe(`ordered source work oracle`, () => {
           history.eligible.includes(id),
         ).length <
         (history.move?.offset ?? 0) + (history.move?.limit ?? history.limit)
+      // Judge the public continuation cut before asking which physical refill
+      // route ran. Source ownership, rows and publications are different facts:
+      // a missing acquisition must not hide a partial public replacement.
+      const continuation = trace.waitingForRefill
+      const completeWindowIsInstalled = expected.next.every((row) =>
+        continuation.installed.some(
+          (installed) => installed.id === row.id && installed.rank === row.rank,
+        ),
+      )
+      // A complete answer already held locally may legitimately need no new
+      // acquisition. Derive that permission from the full provider model and
+      // actual installed values, never from an acquisition-started flag alone.
+      // A still-held provider answer retains the publication barrier even if
+      // it already applied some or all of those rows.
+      const mayHaveCompleted =
+        expected.error === `none` &&
+        !trace.heldRefill &&
+        completeWindowIsInstalled
+      const actualPublication = [continuation.rows, continuation.publications]
+      const priorPublication = [expected.prior, []]
+      const completePublication = [expected.next, expected.publications]
+      if (
+        !isDeepStrictEqual(actualPublication, priorPublication) &&
+        !(
+          mayHaveCompleted &&
+          isDeepStrictEqual(actualPublication, completePublication)
+        )
+      )
+        return violation(
+          `joined continuation publication`,
+          `the joined continuation exposed a public window before the complete provider-model window was available`,
+          `complete-window publication`,
+          {
+            actual: actualPublication,
+            expected: mayHaveCompleted
+              ? [priorPublication, completePublication]
+              : priorPublication,
+          },
+        )
       const comparisons: Array<[string, unknown, unknown]> = [
         [`prior window`, trace.initial, expected.prior],
         [`bounded repair started`, trace.repairStarted, true],
@@ -2209,7 +3006,12 @@ describe(`ordered source work oracle`, () => {
  * pass the query, in its order. This is weaker than the architecture's
  * barrier rule (a repair or window move keeps the last public snapshot
  * until it settles), which on-demand joined plans break today (#2131). The
- * Effect is not checked while a load is in flight. A campaign fixed to that
+ * Effect is not checked while a load is in flight. For an imperative move's
+ * actual live unanswered target acquisitions, the stronger atomic publication
+ * law below retains the last independently accepted complete snapshot. A recent
+ * weak in-flight vector cannot replace it; completed publication before a caller
+ * Promise handler runs remains legal. Other unassociated pending loads retain
+ * the existing partial judgment. A campaign fixed to that
  * premise uses a forwarding provider and an indexed source filter or a
  * joined filter that refills from it, deletes three visible rows, then
  * upserts an eligible row with an unshared id; a reconstruction check, in
@@ -2261,8 +3063,61 @@ async function checkEagerWindow(testCase: EagerCase): Promise<void> {
   await runEagerWindow(testCase)
 }
 
+type EagerScanObservation = DateIndexedWorkObservation & {
+  orderTerms: number
+  indexedSource: boolean
+  sourceExit?: {
+    key: number
+    kind: `delete` | `predicate exit`
+    wasPublic: boolean
+    leftSourcePredicate: boolean
+    leftPublicWindow: boolean
+    refilledWindow: boolean
+  }
+}
+
+// These receiving facts describe actual adapter answers and public cuts. They
+// supply reach; the existing finite truth/window model still supplies rows.
+type EagerReportObservation =
+  | {
+      kind: `refetch-applied`
+      refetch: number
+      changed: boolean
+      signals: boolean
+      truth: Array<Row>
+      installedBefore: Array<Row>
+      installedAfter: Array<Row>
+      requests: Array<{
+        target: boolean
+        ordered: boolean
+        cursor: boolean
+        limit: number | undefined
+        fulfilled: boolean
+        before: Array<number>
+        after: Array<number>
+      }>
+    }
+  | { kind: `report-delivered`; refetch: number | undefined }
+  | {
+      kind: `step-compared`
+      operation: DateIndexedWorkObservation[`operation`]
+      step: number
+      truth: Array<Row>
+      ids: Array<number>
+      window: { offset: number; limit: number }
+      status: string
+    }
+
 /** Runs one case and returns its held-load reach counts. */
-async function runEagerWindow(testCase: EagerCase): Promise<{
+async function runEagerWindow(
+  testCase: EagerCase,
+  observeReadyScan?: (scan: EagerScanObservation) => void,
+  dateBaseMilliseconds?: number,
+  observeMove?: (move: IndexedWindowMoveObservation) => void,
+  observeReport?: (fact: EagerReportObservation) => void,
+  observePrefix?: (fact: PrefixTransitionObservation) => void,
+  observePrefixEvent?: (event: PrefixTransitionEvent) => void,
+): Promise<{
   heldChanges: number
   heldRequests: number
   cooperativeCancels: number
@@ -2271,6 +3126,55 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   unindexedRefetchChecks: number
   shortUnindexedRefills: number
 }> {
+  let prefixStep = -1
+  const primitivePrefix = observePrefix
+    ? createPrimitivePrefixObservation({
+        target: () => moveTargetSubscription,
+        count: (entry, phase) =>
+          observePrefixEvent?.({ kind: `count`, phase, entry }),
+        write: (write) => observePrefixEvent?.({ kind: `write`, write }),
+        starting: (start) =>
+          observePrefixEvent?.({ kind: `write-start`, start }),
+      })
+    : undefined
+  if (primitivePrefix) onTestFinished(() => primitivePrefix.restore())
+  const dateMove = testCase.dateMove
+    ? createDateMoveObservation(
+        dateBaseMilliseconds!,
+        testCase.dateMove.accessor,
+        () => measuringMove,
+      )
+    : undefined
+  if (dateMove) onTestFinished(() => dateMove.restore())
+  // Date histories keep the numeric timestamp model and work bounds. Only
+  // rows crossing into production change representation. Nullish rows retain
+  // their value, so the physical index also contains its nulls-last group.
+  const productionRow = (row: Row): Row => {
+    // Row's numeric model abstraction also carries the grammar's nullish ranks.
+    const rank = row.rank as number | null | undefined
+    if (dateMove && dateBaseMilliseconds === undefined)
+      throw new Error(`Date move receiving requires a timestamp base`)
+    if (dateMove && rank != null && !Number.isFinite(rank))
+      throw new Error(`Date move histories require finite model timestamps`)
+    if (dateMove)
+      return {
+        ...row,
+        rank:
+          rank == null
+            ? (rank as unknown as number)
+            : (new Date(dateBaseMilliseconds! + rank) as unknown as number),
+        dateOrder: dateMove.makeOrderData(rank),
+      }
+    if (dateBaseMilliseconds === undefined || rank == null) return row
+    if (!Number.isFinite(rank))
+      throw new Error(`Date work histories require finite model timestamps`)
+    return {
+      ...row,
+      rank: new Date(dateBaseMilliseconds + rank) as unknown as number,
+    }
+  }
+  const dateBoundaryRanges: Array<{ lower: number; upper: number }> = []
+  let physicalNullsLast = false
   const joined = isJoinedFilter(testCase)
   const fullJoin = testCase.filter === `full-joined`
   const viaLink = joined && testCase.via === `link`
@@ -2282,7 +3186,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
     !viaLink || eligible === admitsWhenMatched ? id : -1 - id
   const rows = new Map<number, Row>()
   for (const row of [
-    ...fillerRows(testCase.direction, testCase.fillers),
+    ...fillerRows(testCase.direction, testCase.fillers, testCase.fillerKind),
     ...testCase.initial,
   ]) {
     rows.set(row.id, {
@@ -2309,7 +3213,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
           localOnlyCollectionOptions<Row, number>({
             id,
             getKey: (row) => row.id,
-            initialData: [...rows.values()],
+            initialData: [...rows.values()].map(productionRow),
           }),
         )
       : createCollection<Row, number>({
@@ -2335,7 +3239,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
               }
               begin()
               for (const row of rows.values()) {
-                write({ type: `insert`, value: row })
+                write({ type: `insert`, value: productionRow(row) })
               }
               commit()
               markReady()
@@ -2354,7 +3258,29 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
     (testCase.provider === `refetch` || testCase.provider === `refetch-signal`)
   const signalsRefetch = refetching && testCase.provider === `refetch-signal`
   let providerRequests = 0
+  const dateMoveResults: Array<{
+    target: boolean
+    result: `literal` | `promise`
+    appliedReceipt: `literal` | `promise`
+  }> = []
+  let datePhysicalOptionsMatched = false
+  let datePhysicalDirectionMatched = false
   const sent = new Map<number, Row>()
+  const reportFulfillments = new Set<LoadSubsetOptions>()
+  let reportRefetch = 0
+  let deliveringReportRefetch: number | undefined
+  // Copy at the observation cut. Later refetches mutate both the provider's
+  // answer sets and installed rows; a retained reference would lose timing.
+  const reportFact = (fact: EagerReportObservation) =>
+    observeReport?.(structuredClone(fact))
+  const stopReportObservation = observeReport
+    ? source.on(`loadedSubsets:invalidated`, () =>
+        reportFact({
+          kind: `report-delivered`,
+          refetch: deliveringReportRefetch,
+        }),
+      )
+    : undefined
   // Rows the provider returns, the on-demand transfer the work law bounds,
   // in total and per consumer subscription (the query and its Effect load
   // separately).
@@ -2368,15 +3294,37 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   // sync run before any peer, so the first request is its own.
   const requestsBy = new Map<unknown, number>()
   let firstSubscription: unknown
+  // The first query constructs its source subscription before the Effect.
+  // The Effect can acquire first while that query still defers acquisition.
+  let moveTargetSubscription: unknown
+  let localUnsentReplay = false
+  const deliveredSourceKeys = new WeakMap<object, Set<string | number>>()
   // A refetching provider has skipped a change since its last refetch, so
   // the Collection may lag the rows and the window laws wait for a refetch.
   let stale = false
   // Read through a call: the provider's callbacks assign `stale`, which the
   // step loop's control flow cannot see.
   const lagging = () => stale
+  // Finite Dates represent numeric model ranks. Normalize actual request
+  // constants to that same abstraction before the independent evaluator runs;
+  // its number equality then also models distinct equal-timestamp Dates.
+  const modelExpression = (expression: BasicExpression): BasicExpression => {
+    if (dateBaseMilliseconds === undefined) return expression
+    if (
+      dateMove &&
+      expression.type === `ref` &&
+      expression.path.join(`.`) === `dateOrder.rank`
+    )
+      return new PropRef([`rank`])
+    if (expression.type === `val` && expression.value instanceof Date)
+      return new Value(expression.value.getTime() - dateBaseMilliseconds)
+    if (expression.type === `func`)
+      return { ...expression, args: expression.args.map(modelExpression) }
+    return expression
+  }
   const matches = (expression: unknown, row: Row) =>
     evaluateReferenceExpression(
-      expression as Parameters<typeof evaluateReferenceExpression>[0],
+      modelExpression(expression as BasicExpression),
       row,
     ) === true
   const matchesServedSubset = (row: Row) =>
@@ -2402,12 +3350,15 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
     for (const row of changed) {
       syncControls!.write({
         type: sent.has(row.id) ? `update` : `insert`,
-        value: { ...row },
+        value: productionRow({ ...row }),
       })
       sent.set(row.id, { ...row })
     }
     for (const rowId of removed) {
-      syncControls!.write({ type: `delete`, value: sent.get(rowId)! })
+      syncControls!.write({
+        type: `delete`,
+        value: productionRow(sent.get(rowId)!),
+      })
       sent.delete(rowId)
     }
     const applied = syncControls!.commit()
@@ -2417,9 +3368,23 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   // of its served range. A short answer does not prove source exhaustion
   // (glossary), so its range also ends at its last row.
   const rangeEnds = new Map<LoadSubsetOptions, Row>()
+  // A fixture move identity associates only acquisitions started by that
+  // public move or its still-open continuation. It persists independently of
+  // fulfillment, so a premature success cannot disable the publication law.
+  type WindowMove = {
+    step: number
+    result?: `literal` | `promise`
+    outcome:
+      | { kind: `pending` }
+      | { kind: `fulfilled` }
+      | { kind: `rejected`; reason: unknown }
+  }
+  let currentWindowMove: WindowMove | undefined
   // Requests a holding provider has not answered yet, oldest first. Holding
   // starts after the initial load.
   const heldRequests: Array<{
+    prefixAttemptId?: number
+    windowMove?: WindowMove
     options: LoadSubsetOptions
     resolve: () => void
     reject: (error: unknown) => void
@@ -2455,6 +3420,15 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   const dropHeld = (options: LoadSubsetOptions): boolean => {
     const index = heldRequests.findIndex((entry) => entry.options === options)
     if (index === -1) return false
+    const prefixAttemptId = heldRequests[index]!.prefixAttemptId
+    const attempt =
+      prefixAttemptId === undefined
+        ? undefined
+        : prefixAttempts[prefixAttemptId]
+    if (attempt) {
+      attempt.cancelled = true
+      emitAttempt(attempt, `cancelled`)
+    }
     if (testCase.cancellation === `late`) {
       heldRequests[index]!.answeredAfterAbort = true
       return true
@@ -2488,7 +3462,73 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   // the first repair request the first query issued meanwhile.
   let provenSinceOrderingChange = false
   let repairAfterProvenReport: string | undefined
+  const requestJournal: IndexedWindowMoveObservation[`requests`] = []
+  // Answer facts belong to the honest adapter, not to the loader. Completion
+  // follows the original send receipt; selecting one never reads private
+  // loader state or changes the independently recomputed row model.
+  const prefixAttempts: Array<
+    Omit<PrefixAdapterAttempt, `target`> & { subscription: unknown }
+  > = []
+  const attemptFact = ({
+    subscription,
+    ...attempt
+  }: (typeof prefixAttempts)[number]): PrefixAdapterAttempt => ({
+    ...attempt,
+    target: subscription === moveTargetSubscription,
+  })
+  const emitAttempt = (
+    attempt: (typeof prefixAttempts)[number],
+    phase: `issued` | `held` | `cancelled`,
+  ) =>
+    primitivePrefix?.record(() =>
+      observePrefixEvent?.({
+        kind: `adapter-attempt`,
+        phase,
+        attempt: attemptFact(attempt),
+      }),
+    )
+  const activeHeldAttemptIds = () =>
+    heldRequests.flatMap(({ prefixAttemptId }) => {
+      const attempt =
+        prefixAttemptId === undefined
+          ? undefined
+          : prefixAttempts[prefixAttemptId]
+      return attempt &&
+        attempt.subscription === moveTargetSubscription &&
+        attempt.held &&
+        !attempt.cancelled
+        ? [attempt.attemptId]
+        : []
+    })
+  const prefixAnswers: Array<
+    Omit<PrefixAdapterAnswer, `target`> & { subscription: unknown }
+  > = []
+  const prefixSelections: Array<PrefixBoundarySelection> = []
+  let selectedAnswerBoundary:
+    | { answerId: number; key: number; rank: number; leadingRank: number }
+    | undefined
+  const answerFact = ({
+    subscription,
+    ...answerRecord
+  }: (typeof prefixAnswers)[number]): PrefixAdapterAnswer => ({
+    ...answerRecord,
+    keys: [...answerRecord.keys],
+    target: subscription === moveTargetSubscription,
+  })
+  const emitAdapterAnswer = (
+    answerRecord: (typeof prefixAnswers)[number],
+    phase: `answered` | `applied` | `rejected`,
+  ) =>
+    primitivePrefix?.record(() =>
+      observePrefixEvent?.({
+        kind: `adapter-answer`,
+        phase,
+        answer: answerFact(answerRecord),
+      }),
+    )
   function servePage(options: LoadSubsetOptions): true | Promise<void> {
+    if (options.subscription === moveTargetSubscription)
+      localUnsentReplay = false
     firstSubscription ??= options.subscription
     // A repair marks its requests `refetch: true`. After a report the first
     // query's own page proved, it owes none until ordering changes again.
@@ -2510,16 +3550,61 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
       runaway = true
       return Promise.reject(new Error(`ordered loading did not stop`))
     }
+    const attempt: (typeof prefixAttempts)[number] | undefined = primitivePrefix
+      ? {
+          attemptId: prefixAttempts.length,
+          step: prefixStep,
+          subscription: options.subscription,
+          ordered: options.orderBy !== undefined,
+          cursor: options.cursor !== undefined,
+          limit: options.limit,
+          held: false,
+          cancelled: false,
+        }
+      : undefined
+    if (attempt) {
+      prefixAttempts.push(attempt)
+      emitAttempt(attempt, `issued`)
+    }
     if (!options.where && !options.cursor && options.limit === undefined) {
       fullSourceRequests++
     }
-    if (!holding) return answer(options)
+    if (!holding) {
+      const result = answer(options, attempt?.attemptId)
+      const supplied =
+        testCase.dateMove?.result === `promise`
+          ? Promise.resolve(result === true ? undefined : result)
+          : result
+      if (dateMove && measuringMove)
+        dateMoveResults.push({
+          target: options.subscription === moveTargetSubscription,
+          result: supplied === true ? `literal` : `promise`,
+          appliedReceipt: result === true ? `literal` : `promise`,
+        })
+      return supplied
+    }
     // A request whose signal is already aborted starts no work: it installs
     // no rows and its load fulfills.
-    if (options.signal?.aborted) return true
+    if (options.signal?.aborted) {
+      if (attempt) {
+        attempt.cancelled = true
+        emitAttempt(attempt, `cancelled`)
+      }
+      return true
+    }
     caseHeldRequests++
+    if (attempt) {
+      attempt.held = true
+      emitAttempt(attempt, `held`)
+    }
     return new Promise((resolve, reject) => {
-      heldRequests.push({ options, resolve, reject })
+      heldRequests.push({
+        options,
+        resolve,
+        reject,
+        prefixAttemptId: attempt?.attemptId,
+        windowMove: currentWindowMove,
+      })
       options.signal?.addEventListener(`abort`, () => dropHeld(options))
     })
   }
@@ -2528,12 +3613,12 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   // The held load fulfills when the applied receipt fulfills, and rejects
   // if it rejects; a rejection also fails the step.
   async function answerOldest(): Promise<void> {
-    const { options, resolve, reject, answeredAfterAbort } =
+    const { options, resolve, reject, answeredAfterAbort, prefixAttemptId } =
       heldRequests.shift()!
     if (answeredAfterAbort) lateAnswers++
     const applied = answeredAfterAbort
       ? send(pageFor(options))
-      : answer(options)
+      : answer(options, prefixAttemptId)
     try {
       if (applied !== true) await applied
       resolve()
@@ -2545,9 +3630,21 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
     }
   }
   // A request counts as served once it is answered.
-  function answer(options: LoadSubsetOptions): true | Promise<void> {
+  function answer(
+    options: LoadSubsetOptions,
+    prefixAttemptId?: number,
+  ): true | Promise<void> {
     servedRequests.push(options)
     const page = pageFor(options)
+    if (observeMove)
+      requestJournal.push({
+        target: options.subscription === moveTargetSubscription,
+        ordered: options.orderBy !== undefined,
+        cursor: options.cursor !== undefined,
+        offset: options.offset,
+        limit: options.limit,
+        keys: page.map((row) => row.id),
+      })
     lastAnswered.set(options, new Set(page.map((row) => row.id)))
     if (options.orderBy && options.limit !== undefined && page.length > 0) {
       rangeEnds.set(options, { ...page.at(-1)! })
@@ -2563,7 +3660,46 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
     const ids = servedIdsBy.get(options.subscription) ?? new Set<number>()
     for (const row of page) ids.add(row.id)
     servedIdsBy.set(options.subscription, ids)
-    return send(page)
+    const result = send(page)
+    if (primitivePrefix) {
+      const last = page.at(-1)
+      const fact: (typeof prefixAnswers)[number] = {
+        answerId: prefixAnswers.length,
+        attemptId: prefixAttemptId,
+        step: prefixStep,
+        subscription: options.subscription,
+        ordered: options.orderBy !== undefined,
+        cursor: options.cursor !== undefined,
+        limit: options.limit,
+        keys: page.map((row) => row.id),
+        boundaryKey: last?.id,
+        boundaryRank: last?.rank,
+        applied: result === true,
+        rejected: false,
+      }
+      prefixAnswers.push(fact)
+      emitAdapterAnswer(fact, `answered`)
+      if (result !== true)
+        void result.then(
+          () => {
+            fact.applied = true
+            emitAdapterAnswer(fact, `applied`)
+          },
+          () => {
+            fact.rejected = true
+            emitAdapterAnswer(fact, `rejected`)
+          },
+        )
+    }
+    if (observeReport) {
+      if (result === true) reportFulfillments.add(options)
+      else
+        void result.then(
+          () => reportFulfillments.add(options),
+          () => {},
+        )
+    }
+    return result
   }
   // A refetch keeps every served ordered range whole, as the LoadSubset
   // contract requires: it sends every row that now sorts from the start of
@@ -2618,6 +3754,13 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   // sync adapter report whenever its pages may have shifted, so this
   // provider judges the loader's response, not query-db's gate.
   async function refetch(): Promise<boolean> {
+    const refetchRevision = ++reportRefetch
+    const installedBefore = observeReport
+      ? [...sent.values()].map((row) => ({ ...row }))
+      : []
+    const beforeAnswers = observeReport
+      ? new Map([...lastAnswered].map(([request, ids]) => [request, [...ids]]))
+      : undefined
     const current = new Map<number, Row>()
     let changed = false
     for (const request of servedRequests) {
@@ -2645,10 +3788,34 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
     )
     if (applied !== true) await applied
     stale = false
+    if (observeReport)
+      reportFact({
+        kind: `refetch-applied`,
+        refetch: refetchRevision,
+        changed,
+        signals: signalsRefetch,
+        truth: [...rows.values()].map((row) => ({ ...row })),
+        installedBefore,
+        installedAfter: [...sent.values()].map((row) => ({ ...row })),
+        requests: [...beforeAnswers!].map(([request, before]) => ({
+          target: request.subscription === firstSubscription,
+          ordered: request.orderBy !== undefined,
+          cursor: request.cursor !== undefined,
+          limit: request.limit,
+          fulfilled: reportFulfillments.has(request),
+          before,
+          after: [...(refetchedAnswers.get(request) ?? [])],
+        })),
+      })
     if (signalsRefetch && changed) {
-      syncControls!.invalidateLoadedSubsets()
-      // Core reports in a microtask; the repair then runs its requests.
-      await flushPromises()
+      deliveringReportRefetch = refetchRevision
+      try {
+        syncControls!.invalidateLoadedSubsets()
+        // Core reports in a microtask; the repair then runs its requests.
+        await flushPromises()
+      } finally {
+        deliveringReportRefetch = undefined
+      }
     }
     return signalsRefetch && changed
   }
@@ -2720,10 +3887,13 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
     )
   }
   function pageFor(options: LoadSubsetOptions): Array<Row> {
+    const usesOffset = testCase.continuationTransport === `offset`
     let page = [...rows.values()].filter(
       (row) =>
         (!options.where || matches(options.where, row)) &&
-        (!options.cursor || matches(options.cursor.whereFrom, row)),
+        (usesOffset ||
+          !options.cursor ||
+          matches(options.cursor.whereFrom, row)),
     )
     if (options.orderBy) {
       // Serve the order the request names, not the query's: a loader that
@@ -2737,7 +3907,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
       page = order.map((rowId) => pageRows.get(rowId)!)
       // `offset` is the alternative to `cursor` (LoadSubsetOptions), so a
       // provider applies it only to a request without a cursor.
-      if (!options.cursor) page = page.slice(options.offset ?? 0)
+      if (usesOffset || !options.cursor) page = page.slice(options.offset ?? 0)
       if (options.limit !== undefined) page = page.slice(0, options.limit)
     }
     return page
@@ -2746,6 +3916,11 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   // has sent, and for rows that now match a subset it has served (inserted);
   // it writes nothing for any other row. A refetching provider writes
   // nothing until its next refetch.
+  const datePreparationWrites: Array<{
+    type: string
+    key: number
+    receipt: `literal` | `promise`
+  }> = []
   const sourceWrite = (type: `insert` | `update` | `delete`, value: Row) => {
     if (refetching) {
       stale = true
@@ -2762,6 +3937,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
     noteChange()
     if (type === `delete`) sent.delete(value.id)
     else sent.set(value.id, { ...value })
+    primitivePrefix?.starting(type, value, activeHeldAttemptIds())
     syncControls!.begin()
     syncControls!.write({
       type:
@@ -2772,29 +3948,282 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
               ? `update`
               : `insert`
             : type,
-      value,
+      value: productionRow(value),
     })
-    syncControls!.commit()
+    const receipt = syncControls!.commit()
+    primitivePrefix?.write(type, value, receipt)
+    if (dateMove)
+      datePreparationWrites.push({
+        type,
+        key: value.id,
+        receipt: receipt === true ? `literal` : `promise`,
+      })
   }
+  let measuringMove = false
+  let indexRangeResults: IndexedWindowMoveObservation[`indexRangeResults`] = []
+  let equalityBucketReads: IndexedWindowMoveObservation[`equalityBucketReads`] =
+    []
+  let nativeReaderCalls: IndexedWindowMoveObservation[`nativeReaderCalls`] = []
+  let logicalReaderCalls: IndexedWindowMoveObservation[`logicalReaderCalls`] =
+    []
+  let activeReaderCall: number | undefined
+  let nextReaderCall = 0
+  let moveReadEvent = 0
+  let equalityObserverPreservesExactBucket = false
+  let installIndexObservations: (() => void) | undefined
+  const indexObservationCleanup: Array<() => void> = []
   if (testCase.indexed) {
-    source.createIndex((row) => row.rank, {
-      indexType: BTreeIndex,
-      options: {
-        compareOptions: {
-          direction: `asc`,
-          nulls: testCase.nulls ?? `first`,
-          stringSort: `locale`,
+    const index = source.createIndex(
+      (row) => (dateMove ? row.dateOrder!.rank : row.rank),
+      {
+        indexType: BTreeIndex,
+        options: {
+          compareOptions: {
+            direction: testCase.dateMove?.physicalDirection ?? `asc`,
+            nulls: testCase.nulls ?? `first`,
+            stringSort: `locale`,
+          },
         },
       },
+    )
+    physicalNullsLast = index.matchesCompareOptions({
+      direction: testCase.dateMove?.physicalDirection ?? `asc`,
+      nulls: `last`,
+      stringSort: `locale`,
     })
+    if (dateMove) {
+      // Compare-option compatibility permits reversal, so it cannot witness
+      // the physical index direction. Record that native predicate separately.
+      datePhysicalDirectionMatched = index.matchesDirection(
+        testCase.dateMove!.physicalDirection,
+      )
+      datePhysicalOptionsMatched = index.matchesCompareOptions({
+        direction: testCase.dateMove!.physicalDirection,
+        nulls: testCase.nulls ?? `first`,
+        stringSort: `locale`,
+      })
+    }
+    if (observeMove) {
+      // Each resolved reader gets its own call scope. This instance-owned
+      // runtime facade observes factory outputs without changing their class
+      // or any native equality-admission identity. Setup remains unmeasured.
+      const runtimeDescriptor = Object.getOwnPropertyDescriptor(
+        index,
+        INDEX_RUNTIME,
+      )
+      const runtime = index[INDEX_RUNTIME]
+      const wrappedReaders = new WeakSet<object>()
+      const readerRestores: Array<() => void> = []
+      const observeReader = (reader: IndexReader<number> | undefined) => {
+        if (!reader || wrappedReaders.has(reader)) return reader
+        wrappedReaders.add(reader)
+        for (const method of [`take`, `takeFromStart`] as const) {
+          const descriptor = Object.getOwnPropertyDescriptor(reader, method)
+          const original = reader[method]
+          readerRestores.push(() => {
+            if (descriptor) Object.defineProperty(reader, method, descriptor)
+            else Reflect.deleteProperty(reader, method)
+          })
+          Object.defineProperty(reader, method, {
+            configurable: true,
+            writable: true,
+            value(...args: Array<unknown>) {
+              const requested = args[0]
+              const call:
+                | IndexedWindowMoveObservation[`logicalReaderCalls`][number]
+                | undefined =
+                measuringMove && typeof requested === `number`
+                  ? {
+                      id: nextReaderCall++,
+                      event: moveReadEvent++,
+                      method,
+                      requested,
+                      localUnsentReplay,
+                      returnedKeys: [],
+                    }
+                  : undefined
+              const previous = activeReaderCall
+              if (call) {
+                logicalReaderCalls.push(call)
+                activeReaderCall = call.id
+              }
+              try {
+                const result = Reflect.apply(original, reader, args)
+                if (call && Array.isArray(result))
+                  call.returnedKeys.push(...(result as Array<string | number>))
+                return result
+              } finally {
+                activeReaderCall = previous
+              }
+            },
+          })
+        }
+        return reader
+      }
+      let runtimeRestored = false
+      const restoreRuntime = () => {
+        if (runtimeRestored) return
+        runtimeRestored = true
+        for (const restore of readerRestores) restore()
+        if (runtimeDescriptor)
+          Object.defineProperty(index, INDEX_RUNTIME, runtimeDescriptor)
+        else Reflect.deleteProperty(index, INDEX_RUNTIME)
+      }
+      indexObservationCleanup.push(restoreRuntime)
+      onTestFinished(restoreRuntime)
+      Object.defineProperty(index, INDEX_RUNTIME, {
+        configurable: true,
+        value: {
+          ...runtime,
+          ...(dateMove
+            ? {
+                OrderedSourceLoader: dateMove.wrap(runtime.OrderedSourceLoader),
+              }
+            : primitivePrefix
+              ? {
+                  OrderedSourceLoader: primitivePrefix.wrap(
+                    runtime.OrderedSourceLoader,
+                  ),
+                }
+              : {}),
+          findIndexForField: ((
+            ...args: Parameters<typeof runtime.findIndexForField>
+          ) =>
+            observeReader(
+              Reflect.apply(runtime.findIndexForField, runtime, args) as
+                IndexReader<number> | undefined,
+            )) as typeof runtime.findIndexForField,
+        },
+      })
+      installIndexObservations = () => {
+        // The builtin equalityLookup copies this native iterable. Recording
+        // its actual yields preserves constructor/lookup/equalityLookup identity
+        // and the guarded exact-bucket path. The recorder never consumes it.
+        const descriptor = Object.getOwnPropertyDescriptor(
+          index,
+          `exactBucketKeys`,
+        )
+        const exactKeys = Reflect.get(index, `exactBucketKeys`) as (
+          value: unknown,
+        ) => Iterable<number> | undefined
+        const originalLookup = index.lookup
+        const originalEquality = index.equalityLookup
+        const nativeDescriptors = (
+          [`takeReversed`, `takeReversedFromEnd`] as const
+        ).map((method) => ({
+          method,
+          previous: Object.getOwnPropertyDescriptor(index, method),
+          original: Reflect.get(index, method) as (
+            ...args: Array<unknown>
+          ) => unknown,
+        }))
+        let restored = false
+        const restore = () => {
+          if (restored) return
+          restored = true
+          for (const { method, previous } of nativeDescriptors) {
+            if (previous) Object.defineProperty(index, method, previous)
+            else Reflect.deleteProperty(index, method)
+          }
+          if (descriptor)
+            Object.defineProperty(index, `exactBucketKeys`, descriptor)
+          else Reflect.deleteProperty(index, `exactBucketKeys`)
+        }
+        indexObservationCleanup.push(restore)
+        // A timed-out history may never enter its asynchronous finally block.
+        // This fallback owns only this concrete index, with no prototype state.
+        onTestFinished(restore)
+        Object.defineProperty(index, `exactBucketKeys`, {
+          configurable: true,
+          value(value: unknown) {
+            const keys = exactKeys.call(index, value)
+            if (keys === undefined) return undefined
+            return (function* () {
+              if (!measuringMove) {
+                yield* keys
+                return
+              }
+              const bucketRead: IndexedWindowMoveObservation[`equalityBucketReads`][number] =
+                {
+                  event: moveReadEvent++,
+                  readerCall: activeReaderCall,
+                  kind:
+                    value === null
+                      ? `null`
+                      : value === undefined
+                        ? `undefined`
+                        : `other`,
+                  keys: [],
+                }
+              equalityBucketReads.push(bucketRead)
+              for (const key of keys) {
+                bucketRead.keys.push(key)
+                yield key
+              }
+            })()
+          },
+        })
+        equalityObserverPreservesExactBucket =
+          Reflect.get(index, `constructor`) === BTreeIndex &&
+          index.lookup === originalLookup &&
+          index.equalityLookup === originalEquality
+        for (const { method, original } of nativeDescriptors) {
+          Object.defineProperty(index, method, {
+            configurable: true,
+            writable: true,
+            value(...args: Array<unknown>) {
+              const requested = args[0]
+              const call:
+                | IndexedWindowMoveObservation[`nativeReaderCalls`][number]
+                | undefined =
+                measuringMove && typeof requested === `number`
+                  ? {
+                      event: moveReadEvent++,
+                      method,
+                      requested,
+                      returnedKeys: [],
+                    }
+                  : undefined
+              if (call) nativeReaderCalls.push(call)
+              const result = Reflect.apply(original, index, args)
+              if (call && Array.isArray(result))
+                call.returnedKeys.push(...(result as Array<string | number>))
+              return result
+            },
+          })
+        }
+      }
+    }
+    // Returned keys are public call-output facts. The recorder's iteration
+    // copies that materialized result; it is not counted as producer work.
+    const range = index.rangeQuery.bind(index)
+    index.rangeQuery = (options) => {
+      dateMove?.range(options)
+      primitivePrefix?.range(options)
+      const result = range(options)
+      if (measuringMove)
+        indexRangeResults.push({ reversed: false, keys: [...result] })
+      return result
+    }
+    const reversedRange = index.rangeQueryReversed.bind(index)
+    index.rangeQueryReversed = (options) => {
+      dateMove?.range(options)
+      primitivePrefix?.range(options)
+      const result = reversedRange(options)
+      if (measuringMove)
+        indexRangeResults.push({ reversed: true, keys: [...result] })
+      return result
+    }
   }
+  let fillerPeer: ReturnType<typeof source.subscribeChanges> | undefined
+  let excludedPeer: ReturnType<typeof source.subscribeChanges> | undefined
   // A joined filter keeps eligibility on markers. A marker has its own key;
   // its `rowId` is the join key, so several markers can match one row.
   // The model keeps its own copy of every marker it writes, so the expected
   // rows never come from the Collection under test.
   let nextMarkerKey = 100_000
   const markerModel = new Map<number, JoinMarker>()
-  const marker = (rowId: number): JoinMarker => {
+  const makeMarker = (rowId: number): JoinMarker => {
     const entry = { key: nextMarkerKey++, rowId }
     markerModel.set(entry.key, entry)
     return { ...entry }
@@ -2809,7 +4238,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
           ? [
               ...Array.from({ length: 30 }, (_, rowId) => rowId),
               ...[...rows.keys()].filter((rowId) => rowId >= 1000),
-            ].map(marker)
+            ].map(makeMarker)
           : [...rows.values()]
               // A full join's markers are sparse: fillers have none, so a
               // window can need far fewer root rows than the source holds.
@@ -2818,8 +4247,8 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
                   row.eligible === admitsWhenMatched &&
                   !(fullJoin && row.id >= 1000),
               )
-              .map((row) => marker(row.id))
-              .concat((testCase.orphans ?? []).map(marker)),
+              .map((row) => makeMarker(row.id))
+              .concat((testCase.orphans ?? []).map(makeMarker)),
     }),
   )
   // Source changes committed by the current step. A joined step can change a
@@ -2838,7 +4267,7 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
     if (!matched) for (const { key } of current) markerModel.delete(key)
     await (
       matched
-        ? markers.insert(marker(rowId))
+        ? markers.insert(makeMarker(rowId))
         : markers.delete(current.map(({ key }) => key))
     ).when(`settled`)
   }
@@ -2851,28 +4280,68 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   // Work has two counts: rows a local snapshot reads for the query, and rows
   // the source delivers to it, which include index refills. Both are bounded.
   let read = 0
+  let unorderedSnapshots = 0
+  let snapshotKeys: Array<string | number> = []
+  let iteratorKeys: Array<string | number> = []
+  let getterKeys: Array<string | number> = []
+  // Only the production operation owns this interval. The driver's later
+  // full provider-ledger comparison uses source.values(), which calls get().
+  const getSourceRow = source.get.bind(source)
+  source.get = (key) => {
+    if (measuringMove) getterKeys.push(key)
+    return getSourceRow(key)
+  }
   const readSnapshot = source.currentStateAsChanges.bind(source)
   source.currentStateAsChanges = ((...args) => {
+    if (!args[0]?.orderBy) unorderedSnapshots++
     const result = readSnapshot(...args)
     read += result?.length ?? 0
+    if (measuringMove && result)
+      snapshotKeys.push(...result.map((change) => change.key))
+    if (dateBaseMilliseconds !== undefined && !args[0]?.orderBy) {
+      const range = dateBoundaryRange(args[0]?.where)
+      if (range) dateBoundaryRanges.push(range)
+    }
     return result
   }) as typeof source.currentStateAsChanges
   let delivered = 0
   const subscribe = source.subscribeChanges.bind(source)
-  source.subscribeChanges = ((callback, options) =>
-    subscribe((changes) => {
+  source.subscribeChanges = ((callback, options) => {
+    const received = new Set<string | number>()
+    const subscription = subscribe((changes) => {
+      for (const change of changes) {
+        if (change.type === `delete`) received.delete(change.key)
+        else received.add(change.key)
+      }
       delivered += changes.length
       callback(changes)
-    }, options)) as typeof source.subscribeChanges
+    }, options)
+    deliveredSourceKeys.set(subscription, received)
+    moveTargetSubscription ??= subscription
+    return subscription
+  }) as typeof source.subscribeChanges
   // Scan: installed rows a change visits.
   let scanned = 0
   const entries = source.entries.bind(source)
   source.entries = function* () {
     for (const entry of entries()) {
       scanned++
+      if (measuringMove) iteratorKeys.push(entry[0])
       yield entry
     }
   } as typeof source.entries
+  // A stored-field predicate can scan synced rows before virtual-field
+  // enrichment, bypassing Collection.entries(). Count each examined row at
+  // that existing traversal too; forward the original predicate unchanged.
+  const storedEntries = source._state.entriesPassing.bind(source._state)
+  source._state.entriesPassing = function* (prefilter) {
+    yield* storedEntries((row) => {
+      scanned++
+      return prefilter(row)
+    })
+  }
+  let configuredOrderTerms = 0
+  let configuredNullsLast = false
   const buildQuery = (
     q: InitialQueryBuilder,
     { offset, limit }: { offset: number; limit: number } = testCase,
@@ -2882,34 +4351,44 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
       .leftJoin({ marker: markers }, ({ row, marker: joinedMarker }) =>
         eq(row.link, joinedMarker.rowId),
       )
-    const ordered = (
-      fullJoin
-        ? // Same aliases as the LEFT join; only the join kind differs.
-          (q
-            .from({ row: source })
-            .fullJoin({ marker: markers }, ({ row, marker: joinedMarker }) =>
-              eq(row.link, joinedMarker.rowId),
-            ) as unknown as typeof joinedRows)
-        : joined
-          ? admitsWhenMatched
-            ? joinedRows.where(({ marker: joinedMarker }) =>
-                not(isUndefined(joinedMarker.rowId)),
-              )
-            : joinedRows.where(({ marker: joinedMarker }) =>
-                isUndefined(joinedMarker.rowId),
-              )
-          : testCase.filter === `function`
-            ? q.from({ row: source }).fn.where(({ row }) => row.eligible)
+    const filtered = fullJoin
+      ? // Same aliases as the LEFT join; only the join kind differs.
+        (q
+          .from({ row: source })
+          .fullJoin({ marker: markers }, ({ row, marker: joinedMarker }) =>
+            eq(row.link, joinedMarker.rowId),
+          ) as unknown as typeof joinedRows)
+      : joined
+        ? admitsWhenMatched
+          ? joinedRows.where(({ marker: joinedMarker }) =>
+              not(isUndefined(joinedMarker.rowId)),
+            )
+          : joinedRows.where(({ marker: joinedMarker }) =>
+              isUndefined(joinedMarker.rowId),
+            )
+        : testCase.filter === `function`
+          ? q.from({ row: source }).fn.where(({ row }) => row.eligible)
+          : testCase.sourcePredicate === `none`
+            ? q.from({ row: source })
             : q.from({ row: source }).where(({ row }) => eq(row.eligible, true))
-    ).orderBy(({ row }) => row.rank, {
+    const comparison = {
       direction: testCase.direction,
       nulls: testCase.nulls ?? `first`,
-    })
-    return (
+    } as const
+    const ordered = dateMove
+      ? filtered.orderBy(({ row }) => row.dateOrder!.rank, comparison)
+      : filtered.orderBy(({ row }) => row.rank, comparison)
+    const result = (
       testCase.terms === 2 ? ordered.orderBy(({ row }) => row.id) : ordered
     )
       .offset(offset)
       .limit(limit)
+    // The authored production query, rather than a history label, witnesses
+    // how many order terms this receiving path actually compiled.
+    configuredOrderTerms = getQueryIR(result).orderBy?.length ?? 0
+    configuredNullsLast =
+      getQueryIR(result).orderBy?.[0]?.compareOptions.nulls === `last`
+    return result
   }
   const query = createLiveQueryCollection({
     startSync: true,
@@ -3026,7 +4505,16 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   // step, also while a refetching provider lags the model's rows.
   const ledgerRows = (rowsToList: Iterable<Row>) =>
     [...rowsToList]
-      .map((row) => [row.id, row.rank, row.eligible, row.label, row.link])
+      .map((row) => [
+        row.id,
+        dateBaseMilliseconds !== undefined &&
+        (row.rank as unknown) instanceof Date
+          ? (row.rank as unknown as Date).getTime() - dateBaseMilliseconds
+          : row.rank,
+        row.eligible,
+        row.label,
+        row.link,
+      ])
       .sort(([left], [right]) => Number(left) - Number(right))
   const expectProviderLedger = (label: string) => {
     if (testCase.path !== `on-demand`) return
@@ -3092,568 +4580,1046 @@ async function runEagerWindow(testCase: EagerCase): Promise<{
   // receives must already show the window the change produces.
   const published: Array<Array<number>> = []
   let unsubscribe: (() => void) | undefined
-  try {
-    await query.preload()
-    await peer?.preload()
-    expectEagerWindow(visibleIds(), modelRows(), testCase, `initial rows`)
-    if (peer) {
-      expectEagerWindow(
-        visibleIds(peer),
-        modelRows(),
-        peerCase,
-        `initial peer rows`,
-      )
-    }
-    expectProviderLedger(`initial`)
-    compareAt(`ordered-work-oracle.property.test.ts:5105`, () =>
-      expect(runaway, `loading reached a fixed point at the initial load`).toBe(
-        false,
-      ),
-    )
-    if (effect) {
-      await flushPromises()
-      expectEagerWindow(
-        effectIds(),
-        modelRows(),
-        testCase,
-        `initial Effect rows`,
-      )
-    }
-    // The subscriber starts with every visible key, so it receives each
-    // later change to them, including a removal.
-    const subscription = query.subscribeChanges(
-      () => {
-        published.push(visibleIds())
-      },
-      { includeInitialState: true },
-    )
-    unsubscribe = () => subscription.unsubscribe()
-    // A joined filter needs the whole on-demand source only when the first
-    // window's worth of source rows, in query order, cannot prove the
-    // window: one fails the join, or a boundary value is null or NaN and
-    // cannot be a cursor. When every such row passes, the initial load
-    // must not request the whole source.
-    if (testCase.path === `on-demand` && joined && !peer) {
-      const sourceOrder = eagerOrder(
-        new Map(
-          [...rows].map(([rowId, row]) => [rowId, { ...row, eligible: true }]),
-        ),
-        testCase,
-      )
-      const prefix = sourceOrder.slice(0, window + 1)
-      const passesJoin = (row: Row) =>
-        markersOf(row.link ?? row.id).length > 0 === admitsWhenMatched
-      const proven =
-        prefix.slice(0, window).every(passesJoin) &&
-        // Generated rows may carry a null rank behind the `number` row type.
-        prefix.every(
-          (row) =>
-            (row.rank as number | null) != null && !Number.isNaN(row.rank),
-        )
-      if (proven) {
-        compareAt(`ordered-work-oracle.property.test.ts:5149`, () =>
-          expect(
-            fullSourceRequests,
-            `full-source requests by the initial load of a proven prefix`,
-          ).toBe(0),
-        )
-        // A bounded but oversized read also fails: each consumer (the query
-        // and its Effect load separately) receives at most the prefix, its
-        // boundary ties, and a refill, and never more distinct rows than the
-        // source holds.
-        const consumerBound = prefixBound(
-          prefix.map((row): number | null => row.rank).slice(-2),
-          window,
-        )
-        for (const [consumer, consumerServed] of servedBy) {
-          compareAt(`ordered-work-oracle.property.test.ts:5162`, () =>
-            expect(
-              consumerServed,
-              `rows one consumer is served by the initial load of a proven prefix`,
-            ).toBeLessThanOrEqual(consumerBound),
-          )
-          compareAt(`ordered-work-oracle.property.test.ts:5166`, () =>
-            expect(
-              servedIdsBy.get(consumer)!.size,
-              `distinct rows one consumer is served by the initial load`,
-            ).toBeLessThanOrEqual(Math.min(consumerBound, rows.size)),
-          )
-        }
+  return withHistoryCleanup(
+    async () => {
+      await query.preload()
+      await peer?.preload()
+      const initialIds = visibleIds()
+      expectEagerWindow(initialIds, modelRows(), testCase, `initial rows`)
+      let closedWindow: ClosedEagerWindow = {
+        step: -1,
+        window: { offset: testCase.offset, limit: testCase.limit },
+        ids: [...initialIds],
       }
-    }
-    // The work laws count one consumer, so a peer query turns them off.
-    const initialBound = peer
-      ? undefined
-      : workBound(boundaryRanks(rows, testCase))
-    // On demand, the provider's transfer is bounded; the local snapshot
-    // delivers every installed row, so read and delivered counts are not.
-    if (initialBound !== undefined && testCase.path === `on-demand`) {
-      compareAt(`ordered-work-oracle.property.test.ts:5180`, () =>
-        expect(served, `rows served by the initial load`).toBeLessThanOrEqual(
-          initialBound,
-        ),
-      )
-    } else if (initialBound !== undefined) {
-      compareAt(`ordered-work-oracle.property.test.ts:5184`, () =>
-        expect(read, `rows read by the initial load`).toBeLessThanOrEqual(
-          initialBound,
-        ),
-      )
-      compareAt(`ordered-work-oracle.property.test.ts:5187`, () =>
-        expect(
-          delivered,
-          `rows delivered by the initial load`,
-        ).toBeLessThanOrEqual(initialBound),
-      )
-    }
-    // While a load is in flight, a query may hold the window it showed at
-    // the previous checkpoint. A window that changes shows only distinct rows
-    // from the provider's ledger that pass the query, in the query's order.
-    let previousShown = visibleIds()
-    let previousPeerShown = peer ? visibleIds(peer) : []
-    const expectInFlightWindow = (
-      shownIds: Array<number>,
-      previous: Array<number>,
-      windowCase: EagerCase,
-      label: string,
-    ) => {
-      if (JSON.stringify(shownIds) === JSON.stringify(previous)) return
-      const ledger = modelRows(sent)
-      const position = new Map(
-        eagerOrder(ledger, windowCase).map((row, index) => [row.id, index]),
-      )
-      compareAt(`ordered-work-oracle.property.test.ts:5208`, () =>
-        expect(
-          shownIds.filter((rowId) => !position.has(rowId)),
-          `${label}: rows the ledger does not admit`,
-        ).toEqual([]),
-      )
-      compareAt(`ordered-work-oracle.property.test.ts:5212`, () =>
-        expect(new Set(shownIds).size, `${label}: distinct rows`).toBe(
-          shownIds.length,
-        ),
-      )
-      for (const [index, rowId] of shownIds.slice(1).entries()) {
-        const predecessor = shownIds[index]!
-        // `null` and `undefined` ranks tie, so either may come first.
-        const sameRank = Object.is(
-          ledger.get(predecessor)?.rank ?? null,
-          ledger.get(rowId)?.rank ?? null,
-        )
-        compareAt(`ordered-work-oracle.property.test.ts:5222`, () =>
-          expect(
-            sameRank || position.get(predecessor)! < position.get(rowId)!,
-            `${label}: rows in query order`,
-          ).toBe(true),
-        )
-      }
-    }
-    // Moves on a holding provider settle after `drain`.
-    const heldMoves: Array<{ settled: boolean; error?: unknown }> = []
-    // A refetching provider ends with a refetch, so the last step shows
-    // the rows.
-    // A holding provider ends by answering every held request.
-    const held = testCase.path === `on-demand` && testCase.latency === `held`
-    holding = held
-    const history: Array<EagerCommand> = [
-      ...testCase.history,
-      ...(refetching ? [{ type: `refetch` as const }] : []),
-      ...(held ? [{ type: `drain` as const }] : []),
-    ]
-    for (const [step, generated] of history.entries()) {
-      if (generated.type === `refetch` && !refetching) continue
-      if (
-        (generated.type === `answer` || generated.type === `drain`) &&
-        !held
-      ) {
-        continue
-      }
-      if (generated.type === `answer` && !inFlight()) continue
-      if (generated.type === `release-peer` && !held) continue
-      // Resolve a visible-row delete against the model's current window.
-      const visibleId = eagerWindow(rows, shown)[0]
-      if (generated.type === `delete-visible` && visibleId === undefined) {
-        continue
-      }
-      const command: Exclude<EagerCommand, { type: `delete-visible` }> =
-        generated.type === `delete-visible`
-          ? { type: `delete`, id: visibleId! }
-          : generated
-      const before = `id` in command ? rows.get(command.id) : undefined
-      const boundaryBefore = boundaryRanks(rows, shown)
-      const sizeBefore = rows.size
-      read = 0
-      delivered = 0
-      scanned = 0
-      served = 0
-      published.length = 0
-      commits = 1
-      const requestsBefore = providerRequests
-      const visibleBefore = JSON.stringify(visibleIds())
-      stepChangedInFlight = false
-      // Only a window move keeps a proven report's no-repair premise; any
-      // other step can change source ordering.
-      if (command.type !== `move`) provenSinceOrderingChange = false
-      if (command.type === `refetch`) {
-        const fullSourceBefore = fullSourceRequests
-        const unexpressibleBefore = unexpressiblePageEnds
-        const firstAnswers = firstPageAnswers()
-        const firstRequestsBefore = requestsBy.get(firstSubscription) ?? 0
-        const installedBefore = new Map(sent)
-        const reported = await refetch()
-        // A delete or rank change of an installed row that the first query's
-        // subscription received starts the repair path by itself
-        // (ARCHITECTURE.md), so only a refetch that changes neither is judged.
-        // A source-filter subscription receives every eligible row.
-        const keptInstalledRows = [...installedBefore.values()]
-          .filter((row) => row.eligible)
-          .every((row) => {
-            const now = sent.get(row.id)
-            return now !== undefined && Object.is(now.rank, row.rank)
-          })
-        // A report that changes nothing the first query's own page proves
-        // starts no request for it (ARCHITECTURE.md: a window inside the
-        // loader's own first page needs no repair).
-        // The report's repair would start on a later pass, so the step's
-        // checkpoint judges it.
-        if (
-          reported &&
-          keptInstalledRows &&
-          firstAnswers &&
-          provenFirstPage(firstAnswers)
-        ) {
-          provenReportRequestsBefore = firstRequestsBefore
-        }
-        // The repair a report starts reads each window's bounded prefix,
-        // tie, and refill; a whole-source read would be the cost the report
-        // exists to avoid. One documented fallback reads the full source
-        // instead: a page that ends on a null or NaN rank. An unindexed plan
-        // whose bounded prefix leaves the window short grows the prefix
-        // (ARCHITECTURE.md, "an underfilled unindexed prefix grows").
-        const shortRefill =
-          !testCase.indexed && prefixLeavesWindowShort(rows, shown)
-        if (signalsRefetch && unexpressiblePageEnds === unexpressibleBefore) {
-          if (!testCase.indexed) {
-            if (shortRefill) shortUnindexedRefills++
-            else unindexedRefetchChecks++
-          }
-        }
-        if (signalsRefetch && unexpressiblePageEnds === unexpressibleBefore) {
-          compareAt(`ordered-work-oracle.property.test.ts:5319`, () =>
-            expect(
-              fullSourceRequests,
-              `full-source requests after a signalling refetch at step ${step}`,
-            ).toBe(fullSourceBefore),
-          )
-        }
-      } else if (command.type === `move`) {
-        shown = { ...testCase, offset: command.offset, limit: command.limit }
-        // A held load can block the move's settlement, so a holding history
-        // moves without waiting; `drain` settles it.
-        const settled = query.utils.setWindow({
-          offset: command.offset,
-          limit: command.limit,
-        })
-        if (settled !== true && !held) await settled
-        else if (settled !== true) {
-          const move: { settled: boolean; error?: unknown } = {
-            settled: false,
-          }
-          heldMoves.push(move)
-          settled.then(
-            () => (move.settled = true),
-            (error: unknown) => {
-              move.settled = true
-              move.error = error
-            },
-          )
-        }
-      } else if (command.type === `release-peer`) {
-        const released = currentPeer()
-        if (!released) continue
-        peer = undefined
-        await released.cleanup()
-      } else if (command.type === `answer`) {
-        await answerOldest()
-      } else if (command.type === `drain`) {
-        commits = 0
-        while (inFlight()) {
-          commits++
-          await answerOldest()
-          await flushPromises()
-        }
-        // No load fails here, so every held move must settle successfully.
-        compareAt(`ordered-work-oracle.property.test.ts:5361`, () =>
-          expect(
-            heldMoves.filter((move) => !move.settled || move.error),
-            `window moves unsettled or rejected after drain`,
-          ).toEqual([]),
-        )
-      } else if (command.type === `delete`) {
-        if (!before) continue
-        rows.delete(command.id)
-        if (testCase.path !== `local-only`) {
-          sourceWrite(`delete`, before)
-        } else {
-          await source.delete(command.id).when(`settled`)
-        }
-        // A full join keeps the marker, which becomes a rootless row. An
-        // anti-join's deleted row needs no marker change.
-        if (!fullJoin && admitsWhenMatched) {
-          await setMarker(command.id, false)
-        }
-      } else if (command.type === `flip`) {
-        if (!before) continue
-        const eligible = !before.eligible
-        const next = {
-          ...before,
-          eligible,
-          link: linkFor(command.id, eligible),
-        }
-        rows.set(command.id, next)
-        if (testCase.path !== `local-only`) {
-          sourceWrite(`update`, next)
-        } else {
-          await source
-            .update(command.id, (draft) => {
-              draft.eligible = next.eligible
-              draft.link = next.link
-            })
-            .when(`settled`)
-        }
-        await setMarker(command.id, eligible)
-      } else if (command.type === `dup`) {
-        if (!(joined || fullJoin) || viaLink || !before) continue
-        if (markersOf(before.link ?? before.id).length === 0) continue
-        if (ledgerHasRoot(before.link ?? before.id)) noteChange()
-        await markers.insert(marker(before.link ?? before.id)).when(`settled`)
-      } else if (command.type === `touch`) {
-        if (!before) continue
-        const next = { ...before, label: `touched-${step}` }
-        rows.set(command.id, next)
-        if (testCase.path !== `local-only`) {
-          sourceWrite(`update`, next)
-        } else {
-          await source
-            .update(command.id, (draft) => {
-              draft.label = next.label
-            })
-            .when(`settled`)
-        }
-      } else {
-        const next = {
-          id: command.id,
-          rank: command.rank,
-          eligible: command.eligible,
-          label: `row`,
-          link: linkFor(command.id, command.eligible),
-        }
-        rows.set(command.id, next)
-        if (testCase.path !== `local-only`) {
-          sourceWrite(before ? `update` : `insert`, next)
-        } else if (before) {
-          await source
-            .update(command.id, (draft) => {
-              draft.rank = next.rank
-              draft.eligible = next.eligible
-              draft.link = next.link
-            })
-            .when(`settled`)
-        } else {
-          await source.insert(next).when(`settled`)
-        }
-        await setMarker(command.id, next.eligible)
-      }
-      await flushPromises()
-      // While a refetching provider lags the rows, the Collection holds an
-      // older state, so the window is checked over the provider's ledger
-      // until the next refetch.
-      compareAt(`ordered-work-oracle.property.test.ts:5444`, () =>
-        expect(runaway, `loading reached a fixed point by step ${step}`).toBe(
-          false,
-        ),
-      )
-      if (changedInFlight()) caseHeldChanges++
-      expectProviderLedger(`after step ${step}`)
-      if (provenReportRequestsBefore !== undefined) {
-        ignoredProvenReports++
-        compareAt(`ordered-work-oracle.property.test.ts:5451`, () =>
-          expect(
-            (requestsBy.get(firstSubscription) ?? 0) -
-              provenReportRequestsBefore!,
-            `requests the first query issued for a report its own page proves, at step ${step}`,
-          ).toBe(0),
-        )
-        provenReportRequestsBefore = undefined
-        provenSinceOrderingChange = true
-      }
-      compareAt(`ordered-work-oracle.property.test.ts:5458`, () =>
-        expect(
-          repairAfterProvenReport,
-          `a repair the first query issued after a report its own page proved, by step ${step}`,
-        ).toBeUndefined(),
-      )
-      if (inFlight()) {
-        expectInFlightWindow(
-          visibleIds(),
-          previousShown,
-          shown,
-          `in-flight rows after step ${step}`,
-        )
-        const inFlightPeer = currentPeer()
-        if (inFlightPeer) {
-          expectInFlightWindow(
-            visibleIds(inFlightPeer),
-            previousPeerShown,
-            peerCase,
-            `in-flight peer rows after step ${step}`,
-          )
-        }
-      }
-      previousShown = visibleIds()
-      const stepPeer = currentPeer()
-      previousPeerShown = stepPeer ? visibleIds(stepPeer) : []
-      if (!lagging() && !inFlight()) {
+      if (peer) {
         expectEagerWindow(
-          visibleIds(),
+          visibleIds(peer),
           modelRows(),
-          shown,
-          `rows after step ${step}`,
+          peerCase,
+          `initial peer rows`,
         )
-        if (stepPeer) {
-          expectEagerWindow(
-            visibleIds(stepPeer),
-            modelRows(),
-            peerCase,
-            `peer rows after step ${step}`,
-          )
-        }
       }
-      if (effect && !lagging() && !inFlight()) {
+      expectProviderLedger(`initial`)
+      compareAt(`ordered-work-oracle.property.test.ts:5105`, () =>
+        expect(
+          runaway,
+          `loading reached a fixed point at the initial load`,
+        ).toBe(false),
+      )
+      if (effect) {
+        await flushPromises()
         expectEagerWindow(
           effectIds(),
           modelRows(),
           testCase,
-          `Effect rows after step ${step}`,
+          `initial Effect rows`,
         )
       }
-      // Each commit publishes at most once, and the commit that completes
-      // the step publishes the final window. With one commit, every batch
-      // shows it. A step that changes the visible rows (their keys or order)
-      // publishes at least once; the subscriber holds every visible key, so
-      // no change is filtered away. An on-demand repair or refill can publish
-      // an intermediate window after each provider round trip (#2131), so a
-      // step allows one more publication per provider request it made, and
-      // only its last must show the final window.
-      if (JSON.stringify(visibleIds()) !== visibleBefore) {
-        compareAt(`ordered-work-oracle.property.test.ts:5515`, () =>
+      // The subscriber starts with every visible key, so it receives each
+      // later change to them, including a removal.
+      const subscription = query.subscribeChanges(
+        () => {
+          published.push(visibleIds())
+        },
+        { includeInitialState: true },
+      )
+      unsubscribe = () => subscription.unsubscribe()
+      // A joined filter needs the whole on-demand source only when the first
+      // window's worth of source rows, in query order, cannot prove the
+      // window: one fails the join, or a boundary value is null or NaN and
+      // cannot be a cursor. When every such row passes, the initial load
+      // must not request the whole source.
+      if (testCase.path === `on-demand` && joined && !peer) {
+        const sourceOrder = eagerOrder(
+          new Map(
+            [...rows].map(([rowId, row]) => [
+              rowId,
+              { ...row, eligible: true },
+            ]),
+          ),
+          testCase,
+        )
+        const prefix = sourceOrder.slice(0, window + 1)
+        const passesJoin = (row: Row) =>
+          markersOf(row.link ?? row.id).length > 0 === admitsWhenMatched
+        const proven =
+          prefix.slice(0, window).every(passesJoin) &&
+          // Generated rows may carry a null rank behind the `number` row type.
+          prefix.every(
+            (row) =>
+              (row.rank as number | null) != null && !Number.isNaN(row.rank),
+          )
+        if (proven) {
+          compareAt(`ordered-work-oracle.property.test.ts:5149`, () =>
+            expect(
+              fullSourceRequests,
+              `full-source requests by the initial load of a proven prefix`,
+            ).toBe(0),
+          )
+          // A bounded but oversized read also fails: each consumer (the query
+          // and its Effect load separately) receives at most the prefix, its
+          // boundary ties, and a refill, and never more distinct rows than the
+          // source holds.
+          const consumerBound = prefixBound(
+            prefix.map((row): number | null => row.rank).slice(-2),
+            window,
+          )
+          for (const [consumer, consumerServed] of servedBy) {
+            compareAt(`ordered-work-oracle.property.test.ts:5162`, () =>
+              expect(
+                consumerServed,
+                `rows one consumer is served by the initial load of a proven prefix`,
+              ).toBeLessThanOrEqual(consumerBound),
+            )
+            compareAt(`ordered-work-oracle.property.test.ts:5166`, () =>
+              expect(
+                servedIdsBy.get(consumer)!.size,
+                `distinct rows one consumer is served by the initial load`,
+              ).toBeLessThanOrEqual(Math.min(consumerBound, rows.size)),
+            )
+          }
+        }
+      }
+      // The work laws count one consumer, so a peer query turns them off.
+      const initialBound = peer
+        ? undefined
+        : workBound(boundaryRanks(rows, testCase))
+      // On demand, the provider's transfer is bounded; the local snapshot
+      // delivers every installed row, so read and delivered counts are not.
+      if (initialBound !== undefined && testCase.path === `on-demand`) {
+        compareAt(`ordered-work-oracle.property.test.ts:5180`, () =>
+          expect(served, `rows served by the initial load`).toBeLessThanOrEqual(
+            initialBound,
+          ),
+        )
+      } else if (initialBound !== undefined) {
+        compareAt(`ordered-work-oracle.property.test.ts:5184`, () =>
+          expect(read, `rows read by the initial load`).toBeLessThanOrEqual(
+            initialBound,
+          ),
+        )
+        compareAt(`ordered-work-oracle.property.test.ts:5187`, () =>
+          expect(
+            delivered,
+            `rows delivered by the initial load`,
+          ).toBeLessThanOrEqual(initialBound),
+        )
+      }
+      if (testCase.retainedFillerPeer) {
+        fillerPeer = source.subscribeChanges(() => {}, {
+          includeInitialState: false,
+        })
+        const boundary = testCase.retainedFillerPeer.fromRank
+        const value =
+          dateBaseMilliseconds === undefined
+            ? boundary
+            : new Date(dateBaseMilliseconds + boundary)
+        const result: { value?: true | Promise<void> } = {}
+        const later = (testCase.direction === `asc` ? gte : lte)(
+          new PropRef([`rank`]),
+          new Value(value),
+        )
+        fillerPeer.requestSnapshot({
+          where:
+            testCase.fillerKind === `nullish`
+              ? or(
+                  later,
+                  isNull(new PropRef([`rank`])),
+                  isUndefined(new PropRef([`rank`])),
+                )
+              : later,
+          onLoadSubsetResult: (loadResult) => {
+            result.value = loadResult
+          },
+        })
+        if (result.value instanceof Promise) await result.value
+        // The target's initial rows and work were judged before this independent
+        // acquisition. Its installed suffix and lease remain through the move.
+      }
+      if (testCase.retainedExcludedPeer) {
+        excludedPeer = source.subscribeChanges(() => {}, {
+          includeInitialState: false,
+        })
+        const result: { value?: true | Promise<void> } = {}
+        excludedPeer.requestSnapshot({
+          where: eq(new PropRef([`eligible`]), new Value(false)),
+          onLoadSubsetResult: (loadResult) => {
+            result.value = loadResult
+          },
+        })
+        if (result.value instanceof Promise) await result.value
+      }
+      installIndexObservations?.()
+      if (observeMove && typeof moveTargetSubscription === `object`) {
+        const target = moveTargetSubscription!
+        const descriptor = Object.getOwnPropertyDescriptor(
+          target,
+          `requestLimitedSnapshot`,
+        )
+        const original = Reflect.get(target, `requestLimitedSnapshot`) as (
+          ...args: Array<unknown>
+        ) => unknown
+        let restored = false
+        const restore = () => {
+          if (restored) return
+          restored = true
+          if (descriptor)
+            Object.defineProperty(target, `requestLimitedSnapshot`, descriptor)
+          else Reflect.deleteProperty(target, `requestLimitedSnapshot`)
+        }
+        indexObservationCleanup.push(restore)
+        onTestFinished(restore)
+        Object.defineProperty(target, `requestLimitedSnapshot`, {
+          configurable: true,
+          value(...args: Array<unknown>) {
+            const previous = localUnsentReplay
+            localUnsentReplay = true
+            try {
+              return Reflect.apply(original, target, args)
+            } finally {
+              localUnsentReplay = previous
+            }
+          },
+        })
+      }
+      // While a load is in flight, a query may hold the window it showed at
+      // the previous checkpoint. A window that changes shows only distinct rows
+      // from the provider's ledger that pass the query, in the query's order.
+      let previousShown = visibleIds()
+      let previousPeerShown = peer ? visibleIds(peer) : []
+      const expectInFlightWindow = (
+        shownIds: Array<number>,
+        previous: Array<number>,
+        windowCase: EagerCase,
+        label: string,
+      ) => {
+        if (JSON.stringify(shownIds) === JSON.stringify(previous)) return
+        const ledger = modelRows(sent)
+        const position = new Map(
+          eagerOrder(ledger, windowCase).map((row, index) => [row.id, index]),
+        )
+        compareAt(`ordered-work-oracle.property.test.ts:5208`, () =>
+          expect(
+            shownIds.filter((rowId) => !position.has(rowId)),
+            `${label}: rows the ledger does not admit`,
+          ).toEqual([]),
+        )
+        compareAt(`ordered-work-oracle.property.test.ts:5212`, () =>
+          expect(new Set(shownIds).size, `${label}: distinct rows`).toBe(
+            shownIds.length,
+          ),
+        )
+        for (const [index, rowId] of shownIds.slice(1).entries()) {
+          const predecessor = shownIds[index]!
+          // `null` and `undefined` ranks tie, so either may come first.
+          const sameRank = Object.is(
+            ledger.get(predecessor)?.rank ?? null,
+            ledger.get(rowId)?.rank ?? null,
+          )
+          compareAt(`ordered-work-oracle.property.test.ts:5222`, () =>
+            expect(
+              sameRank || position.get(predecessor)! < position.get(rowId)!,
+              `${label}: rows in query order`,
+            ).toBe(true),
+          )
+        }
+      }
+      // Moves on a holding provider settle after `drain`.
+      const heldMoves: Array<WindowMove> = []
+      // A refetching provider ends with a refetch, so the last step shows
+      // the rows.
+      // A holding provider ends by answering every held request.
+      const held = testCase.path === `on-demand` && testCase.latency === `held`
+      holding = held
+      const history: Array<EagerCommand> = [
+        ...testCase.history,
+        ...(refetching ? [{ type: `refetch` as const }] : []),
+        ...(held ? [{ type: `drain` as const }] : []),
+      ]
+      for (const [step, generated] of history.entries()) {
+        if (generated.type === `refetch` && !refetching) continue
+        if (
+          (generated.type === `answer` || generated.type === `drain`) &&
+          !held
+        ) {
+          continue
+        }
+        if (generated.type === `answer` && !inFlight()) continue
+        if (generated.type === `release-peer` && !held) continue
+        // Resolve a visible-row delete against the model's current window.
+        const visibleId = eagerWindow(rows, shown)[0]
+        if (generated.type === `delete-visible` && visibleId === undefined) {
+          continue
+        }
+        prefixStep = step
+        primitivePrefix?.step(step, generated.type)
+        type ResolvedCommand =
+          | Exclude<
+              EagerCommand,
+              {
+                type:
+                  | `delete-visible`
+                  | `select-answer-boundary`
+                  | `write-answer-boundary`
+              }
+            >
+          | { type: `answer-boundary-selected` }
+        let command: ResolvedCommand
+        if (generated.type === `select-answer-boundary`) {
+          const completedAnswer = [...prefixAnswers]
+            .reverse()
+            .find(
+              (fact) =>
+                fact.subscription === moveTargetSubscription &&
+                fact.applied &&
+                !fact.rejected &&
+                fact.ordered &&
+                fact.cursor &&
+                fact.limit !== undefined &&
+                fact.boundaryKey !== undefined &&
+                typeof fact.boundaryRank === `number` &&
+                Number.isFinite(fact.boundaryRank) &&
+                (testCase.direction === `asc`
+                  ? fact.boundaryRank > generated.leadingRank
+                  : fact.boundaryRank < generated.leadingRank),
+            )
+          if (
+            !completedAnswer ||
+            completedAnswer.boundaryKey === undefined ||
+            typeof completedAnswer.boundaryRank !== `number`
+          )
+            rejectAt(
+              `source-prefix boundary selection premise`,
+              new Error(
+                `No completed finite strict-successor target adapter answer`,
+              ),
+              `source-prefix boundary selection premise`,
+            )
+          selectedAnswerBoundary = {
+            answerId: completedAnswer.answerId,
+            key: completedAnswer.boundaryKey,
+            rank: completedAnswer.boundaryRank,
+            leadingRank: generated.leadingRank,
+          }
+          const selection: PrefixBoundarySelection = {
+            step,
+            phase: `selected`,
+            answerId: completedAnswer.answerId,
+            key: completedAnswer.boundaryKey,
+            originalRank: completedAnswer.boundaryRank,
+            leadingRank: generated.leadingRank,
+            before: { kind: `number`, value: completedAnswer.boundaryRank },
+          }
+          prefixSelections.push(selection)
+          primitivePrefix?.record(() =>
+            observePrefixEvent?.({
+              kind: `boundary-selection`,
+              selection: { ...selection, before: { ...selection.before } },
+            }),
+          )
+          command = { type: `answer-boundary-selected` }
+        } else if (generated.type === `write-answer-boundary`) {
+          const selected = selectedAnswerBoundary
+          const prior = selected ? rows.get(selected.key) : undefined
+          if (!selected || !prior)
+            rejectAt(
+              `source-prefix boundary selection premise`,
+              new Error(`Selected adapter boundary row is unavailable`),
+              `source-prefix boundary selection premise`,
+            )
+          const beforeRank = prior.rank as number | null | undefined
+          const selection: PrefixBoundarySelection = {
+            step,
+            phase:
+              generated.destination === `original`
+                ? `restore-finite`
+                : `write-nullish`,
+            answerId: selected.answerId,
+            key: selected.key,
+            originalRank: selected.rank,
+            leadingRank: selected.leadingRank,
+            before:
+              beforeRank === undefined
+                ? { kind: `undefined` }
+                : beforeRank === null
+                  ? { kind: `null` }
+                  : { kind: `number`, value: beforeRank },
+          }
+          prefixSelections.push(selection)
+          primitivePrefix?.record(() =>
+            observePrefixEvent?.({
+              kind: `boundary-selection`,
+              selection: { ...selection, before: { ...selection.before } },
+            }),
+          )
+          command = {
+            type: `upsert`,
+            id: selected.key,
+            eligible: prior.eligible,
+            rank: (generated.destination === `original`
+              ? selected.rank
+              : generated.destination === `null`
+                ? null
+                : undefined) as unknown as number,
+          }
+        } else
+          command =
+            generated.type === `delete-visible`
+              ? { type: `delete`, id: visibleId! }
+              : generated
+        const before = `id` in command ? rows.get(command.id) : undefined
+        const boundaryBefore = boundaryRanks(rows, shown)
+        const sizeBefore = rows.size
+        const readyBeforeMove = query.status === `ready`
+        const installedSourceKeys = observeMove ? [...source.base.keys()] : []
+        const previouslyDeliveredSourceKeys =
+          observeMove && typeof moveTargetSubscription === `object`
+            ? [...(deliveredSourceKeys.get(moveTargetSubscription!) ?? [])]
+            : []
+        const installedFillerKeys = observeMove
+          ? [...source.base.keys()].filter(
+              (key) => typeof key === `number` && key >= 1000,
+            )
+          : []
+        const installedNullishFillerKeys = installedFillerKeys.filter(
+          (key) => source.base.get(key)?.rank == null,
+        )
+        const installedNullishSourceKeys = installedSourceKeys.filter(
+          (key) => source.base.get(key)?.rank == null,
+        )
+        read = 0
+        delivered = 0
+        scanned = 0
+        snapshotKeys = []
+        iteratorKeys = []
+        getterKeys = []
+        indexRangeResults = []
+        equalityBucketReads = []
+        nativeReaderCalls = []
+        logicalReaderCalls = []
+        nextReaderCall = 0
+        moveReadEvent = 0
+        const requestJournalBefore = requestJournal.length
+        const unorderedSnapshotsBefore = unorderedSnapshots
+        const dateBoundariesBefore = dateBoundaryRanges.length
+        served = 0
+        published.length = 0
+        commits = 1
+        const requestsBefore = providerRequests
+        const publicIdsBefore = visibleIds()
+        const visibleBefore = JSON.stringify(publicIdsBefore)
+        const sourceExit =
+          before?.eligible &&
+          (command.type === `delete` || command.type === `flip`)
+            ? {
+                key: command.id,
+                kind:
+                  command.type === `delete`
+                    ? (`delete` as const)
+                    : (`predicate exit` as const),
+              }
+            : undefined
+        stepChangedInFlight = false
+        // Only a window move keeps a proven report's no-repair premise; any
+        // other step can change source ordering.
+        if (command.type !== `move`) provenSinceOrderingChange = false
+        if (command.type === `refetch`) {
+          const fullSourceBefore = fullSourceRequests
+          const unexpressibleBefore = unexpressiblePageEnds
+          const firstAnswers = firstPageAnswers()
+          const firstRequestsBefore = requestsBy.get(firstSubscription) ?? 0
+          const installedBefore = new Map(sent)
+          const reported = await refetch()
+          // A delete or rank change of an installed row that the first query's
+          // subscription received starts the repair path by itself
+          // (ARCHITECTURE.md), so only a refetch that changes neither is judged.
+          // A source-filter subscription receives every eligible row.
+          const keptInstalledRows = [...installedBefore.values()]
+            .filter((row) => row.eligible)
+            .every((row) => {
+              const now = sent.get(row.id)
+              return now !== undefined && Object.is(now.rank, row.rank)
+            })
+          // A report that changes nothing the first query's own page proves
+          // starts no request for it (ARCHITECTURE.md: a window inside the
+          // loader's own first page needs no repair).
+          // The report's repair would start on a later pass, so the step's
+          // checkpoint judges it.
+          if (
+            reported &&
+            keptInstalledRows &&
+            firstAnswers &&
+            provenFirstPage(firstAnswers)
+          ) {
+            provenReportRequestsBefore = firstRequestsBefore
+          }
+          // The repair a report starts reads each window's bounded prefix,
+          // tie, and refill; a whole-source read would be the cost the report
+          // exists to avoid. One documented fallback reads the full source
+          // instead: a page that ends on a null or NaN rank. An unindexed plan
+          // whose bounded prefix leaves the window short grows the prefix
+          // (ARCHITECTURE.md, "an underfilled unindexed prefix grows").
+          const shortRefill =
+            !testCase.indexed && prefixLeavesWindowShort(rows, shown)
+          if (signalsRefetch && unexpressiblePageEnds === unexpressibleBefore) {
+            if (!testCase.indexed) {
+              if (shortRefill) shortUnindexedRefills++
+              else unindexedRefetchChecks++
+            }
+          }
+          if (signalsRefetch && unexpressiblePageEnds === unexpressibleBefore) {
+            compareAt(`ordered-work-oracle.property.test.ts:5319`, () =>
+              expect(
+                boundedRepairCostViolations(
+                  fullSourceRequests - fullSourceBefore,
+                ),
+                `full-source requests after a signalling refetch at step ${step}`,
+              ).toEqual([]),
+            )
+          }
+        } else if (command.type === `move`) {
+          const move: WindowMove = { step, outcome: { kind: `pending` } }
+          currentWindowMove = move
+          heldMoves.push(move)
+          shown = { ...testCase, offset: command.offset, limit: command.limit }
+          // A held load can block the move's settlement, so a holding history
+          // moves without waiting; `drain` settles it.
+          dateMove?.beginMove()
+          dateMoveResults.length = 0
+          measuringMove = observeMove !== undefined
+          primitivePrefix?.record(() =>
+            observePrefixEvent?.({
+              kind: `window-request`,
+              step,
+              offset: command.offset,
+              limit: command.limit,
+              heldAttemptIds: activeHeldAttemptIds(),
+            }),
+          )
+          const settled = query.utils.setWindow({
+            offset: command.offset,
+            limit: command.limit,
+          })
+          move.result = settled === true ? `literal` : `promise`
+          if (settled === true) move.outcome = { kind: `fulfilled` }
+          else if (!held) {
+            try {
+              await settled
+              move.outcome = { kind: `fulfilled` }
+            } catch (reason) {
+              move.outcome = { kind: `rejected`, reason }
+              throw reason
+            }
+          } else {
+            settled.then(
+              () => {
+                move.outcome = { kind: `fulfilled` }
+              },
+              (reason: unknown) => {
+                move.outcome = { kind: `rejected`, reason }
+              },
+            )
+          }
+          measuringMove = false
+        } else if (command.type === `answer-boundary-selected`) {
+          // Selection is a fixture-only action. Native rows and demand are
+          // unchanged; all ordinary comparisons below still run.
+        } else if (command.type === `release-peer`) {
+          const released = currentPeer()
+          if (!released) continue
+          peer = undefined
+          await released.cleanup()
+        } else if (command.type === `answer`) {
+          await answerOldest()
+        } else if (command.type === `drain`) {
+          commits = 0
+          while (inFlight()) {
+            commits++
+            await answerOldest()
+            await flushPromises()
+          }
+          // No load fails here, so every held move must settle successfully.
+          compareAt(`ordered-work-oracle.property.test.ts:5361`, () =>
+            expect(
+              heldMoves.filter((move) => move.outcome.kind !== `fulfilled`),
+              `window moves unsettled or rejected after drain`,
+            ).toEqual([]),
+          )
+        } else if (command.type === `delete`) {
+          if (!before) continue
+          rows.delete(command.id)
+          if (testCase.path !== `local-only`) {
+            sourceWrite(`delete`, before)
+          } else {
+            await source.delete(command.id).when(`settled`)
+          }
+          // A full join keeps the marker, which becomes a rootless row. An
+          // anti-join's deleted row needs no marker change.
+          if (!fullJoin && admitsWhenMatched) {
+            await setMarker(command.id, false)
+          }
+        } else if (command.type === `flip`) {
+          if (!before) continue
+          const eligible = !before.eligible
+          const next = {
+            ...before,
+            eligible,
+            link: linkFor(command.id, eligible),
+          }
+          rows.set(command.id, next)
+          if (testCase.path !== `local-only`) {
+            sourceWrite(`update`, next)
+          } else {
+            await source
+              .update(command.id, (draft) => {
+                draft.eligible = next.eligible
+                draft.link = next.link
+              })
+              .when(`settled`)
+          }
+          await setMarker(command.id, eligible)
+        } else if (command.type === `dup`) {
+          if (!(joined || fullJoin) || viaLink || !before) continue
+          if (markersOf(before.link ?? before.id).length === 0) continue
+          if (ledgerHasRoot(before.link ?? before.id)) noteChange()
+          await markers
+            .insert(makeMarker(before.link ?? before.id))
+            .when(`settled`)
+        } else if (command.type === `touch`) {
+          if (!before) continue
+          const next = { ...before, label: `touched-${step}` }
+          rows.set(command.id, next)
+          if (testCase.path !== `local-only`) {
+            sourceWrite(`update`, next)
+          } else {
+            await source
+              .update(command.id, (draft) => {
+                draft.label = next.label
+              })
+              .when(`settled`)
+          }
+        } else {
+          const next = {
+            id: command.id,
+            rank: command.rank,
+            eligible: command.eligible,
+            label: `row`,
+            link: linkFor(command.id, command.eligible),
+          }
+          rows.set(command.id, next)
+          if (testCase.path !== `local-only`) {
+            sourceWrite(before ? `update` : `insert`, next)
+          } else if (before) {
+            await source
+              .update(command.id, (draft) => {
+                draft.rank = productionRow(next).rank
+                draft.eligible = next.eligible
+                draft.link = next.link
+              })
+              .when(`settled`)
+          } else {
+            await source.insert(productionRow(next)).when(`settled`)
+          }
+          await setMarker(command.id, next.eligible)
+        }
+        await flushPromises()
+        // While a refetching provider lags the rows, the Collection holds an
+        // older state, so the window is checked over the provider's ledger
+        // until the next refetch.
+        compareAt(`ordered-work-oracle.property.test.ts:5444`, () =>
+          expect(runaway, `loading reached a fixed point by step ${step}`).toBe(
+            false,
+          ),
+        )
+        if (changedInFlight()) caseHeldChanges++
+        expectProviderLedger(`after step ${step}`)
+        if (provenReportRequestsBefore !== undefined) {
+          ignoredProvenReports++
+          compareAt(`ordered-work-oracle.property.test.ts:5451`, () =>
+            expect(
+              (requestsBy.get(firstSubscription) ?? 0) -
+                provenReportRequestsBefore!,
+              `requests the first query issued for a report its own page proves, at step ${step}`,
+            ).toBe(0),
+          )
+          provenReportRequestsBefore = undefined
+          provenSinceOrderingChange = true
+        }
+        compareAt(`ordered-work-oracle.property.test.ts:5458`, () =>
+          expect(
+            repairAfterProvenReport,
+            `a repair the first query issued after a report its own page proved, by step ${step}`,
+          ).toBeUndefined(),
+        )
+        // Queue identity supplies the target and its actual cancellation/
+        // answer lifetime. A peer, retired acquisition, or delayed Promise
+        // handler cannot manufacture a publication hold. This controlled
+        // history has no target restart/truncate; later source writes while
+        // the move stays open join that move's replacement by the same law.
+        const targetHeld = heldRequests.filter(
+          ({ options, answeredAfterAbort }) =>
+            options.subscription === moveTargetSubscription &&
+            !options.signal?.aborted &&
+            !answeredAfterAbort,
+        )
+        // Superseding moves can join earlier required work without starting a
+        // new acquisition. Keep every public move since the closed snapshot
+        // in that same barrier, including a falsely fulfilled joiner.
+        const moves = targetHeld.some(
+          ({ windowMove }) => windowMove !== undefined,
+        )
+          ? heldMoves.filter((move) => move.step > closedWindow.step)
+          : []
+        const heldWindow: HeldEagerWindowObservation = {
+          step,
+          closed: {
+            ...closedWindow,
+            window: { ...closedWindow.window },
+            ids: [...closedWindow.ids],
+          },
+          requested: { offset: shown.offset, limit: shown.limit },
+          moves: moves.map((move) => ({
+            step: move.step,
+            result: move.result,
+            outcome: move.outcome.kind,
+          })),
+          targetHeldRequests: targetHeld.length,
+          targetHeldAttemptIds: activeHeldAttemptIds(),
+          ids: visibleIds(),
+          publications: published.map((ids) => [...ids]),
+        }
+        primitivePrefix?.record(() =>
+          observePrefixEvent?.({ kind: `held-window`, fact: heldWindow }),
+        )
+        const heldVerdict = heldEagerWindowVerdict(heldWindow)
+        if (heldVerdict.kind === `violation`)
+          rejectAt(
+            heldVerdict.checkpoint,
+            new Error(heldVerdict.difference, { cause: heldWindow }),
+            heldVerdict.law,
+          )
+        if (inFlight()) {
+          expectInFlightWindow(
+            visibleIds(),
+            previousShown,
+            shown,
+            `in-flight rows after step ${step}`,
+          )
+          const inFlightPeer = currentPeer()
+          if (inFlightPeer) {
+            expectInFlightWindow(
+              visibleIds(inFlightPeer),
+              previousPeerShown,
+              peerCase,
+              `in-flight peer rows after step ${step}`,
+            )
+          }
+        }
+        previousShown = visibleIds()
+        const stepPeer = currentPeer()
+        previousPeerShown = stepPeer ? visibleIds(stepPeer) : []
+        if (!lagging() && !inFlight()) {
+          expectEagerWindow(
+            visibleIds(),
+            modelRows(),
+            shown,
+            `rows after step ${step}`,
+          )
+          if (observeReport)
+            reportFact({
+              kind: `step-compared`,
+              operation: command.type,
+              step,
+              truth: [...rows.values()].map((row) => ({ ...row })),
+              ids: visibleIds(),
+              window: { offset: shown.offset, limit: shown.limit },
+              status: query.status,
+            })
+          if (stepPeer) {
+            expectEagerWindow(
+              visibleIds(stepPeer),
+              modelRows(),
+              peerCase,
+              `peer rows after step ${step}`,
+            )
+          }
+        }
+        if (effect && !lagging() && !inFlight()) {
+          expectEagerWindow(
+            effectIds(),
+            modelRows(),
+            testCase,
+            `Effect rows after step ${step}`,
+          )
+        }
+        // Each commit publishes at most once, and the commit that completes
+        // the step publishes the final window. With one commit, every batch
+        // shows it. A step that changes the visible rows (their keys or order)
+        // publishes at least once; the subscriber holds every visible key, so
+        // no change is filtered away. An on-demand repair or refill can publish
+        // an intermediate window after each provider round trip (#2131), so a
+        // step allows one more publication per provider request it made, and
+        // only its last must show the final window.
+        if (JSON.stringify(visibleIds()) !== visibleBefore) {
+          compareAt(`ordered-work-oracle.property.test.ts:5515`, () =>
+            expect(
+              published.length,
+              `publications by step ${step}`,
+            ).toBeGreaterThan(0),
+          )
+        }
+        const requests = providerRequests - requestsBefore
+        const onDemand = requests > 0
+        compareAt(`ordered-work-oracle.property.test.ts:5522`, () =>
           expect(
             published.length,
             `publications by step ${step}`,
-          ).toBeGreaterThan(0),
+          ).toBeLessThanOrEqual(commits + requests),
         )
+        for (const publishedWindow of lagging() || inFlight()
+          ? []
+          : commits === 1 && !onDemand
+            ? published
+            : published.slice(-1)) {
+          expectEagerWindow(
+            publishedWindow,
+            modelRows(),
+            shown,
+            `published window at step ${step}`,
+          )
+        }
+        // A post-limit filter plan reads its full source more than once per
+        // change on main too (402 of 201 rows here), so the scan law covers
+        // source-filter plans, whose bounded read could add a second pass.
+        if (
+          testCase.filter === `source` &&
+          testCase.path !== `on-demand` &&
+          !peer &&
+          // A window move is not a row change; a two-term move can scan the
+          // source four times, which no law here bounds.
+          command.type !== `move`
+        ) {
+          observeReadyScan?.({
+            visited: scanned,
+            maximumVisits: Math.max(sizeBefore, rows.size),
+            unorderedSnapshots: unorderedSnapshots - unorderedSnapshotsBefore,
+            operation: command.type,
+            orderTerms: configuredOrderTerms,
+            indexedSource: source.indexes.size > 0,
+            sourceExit: sourceExit && {
+              ...sourceExit,
+              wasPublic: publicIdsBefore.includes(sourceExit.key),
+              leftSourcePredicate:
+                source.base.get(sourceExit.key)?.eligible !== true,
+              leftPublicWindow: !visibleIds().includes(sourceExit.key),
+              refilledWindow: visibleIds().length === shown.limit,
+            },
+            dateBoundaryRanges: dateBoundaryRanges.slice(dateBoundariesBefore),
+            physicalNullsLast,
+            storedDateFillers:
+              dateBaseMilliseconds === undefined
+                ? 0
+                : [...source.base.values()].filter(
+                    (row) =>
+                      row.label === `filler` &&
+                      (row.rank as unknown) instanceof Date,
+                  ).length,
+          })
+          compareAt(`ordered-work-oracle.property.test.ts:5549`, () =>
+            expect(scanned, `rows scanned by step ${step}`).toBeLessThanOrEqual(
+              Math.max(sizeBefore, rows.size),
+            ),
+          )
+        }
+        // A NaN or null boundary cannot be expressed as a cursor
+        // (canExpressCursorOrder), so the loader takes the documented
+        // full-source fallback; only the rows and scan laws apply then.
+        // A refetching provider's loads follow the Collection's older state,
+        // so the work law applies only to a forwarding provider.
+        const bound =
+          refetching || held || peer || command.type === `move`
+            ? undefined
+            : workBound([...boundaryBefore, ...boundaryRanks(rows, shown)])
+        // A bounded step makes at most two loads, each a page and its tie
+        // request.
+        if (bound !== undefined) {
+          compareAt(`ordered-work-oracle.property.test.ts:5565`, () =>
+            expect(
+              requests,
+              `provider requests by step ${step}`,
+            ).toBeLessThanOrEqual(4),
+          )
+        }
+        if (bound !== undefined && testCase.path === `on-demand`) {
+          compareAt(`ordered-work-oracle.property.test.ts:5571`, () =>
+            expect(served, `rows served by step ${step}`).toBeLessThanOrEqual(
+              bound,
+            ),
+          )
+        } else if (bound !== undefined) {
+          compareAt(`ordered-work-oracle.property.test.ts:5573`, () =>
+            expect(read, `rows read by step ${step}`).toBeLessThanOrEqual(
+              bound,
+            ),
+          )
+          compareAt(`ordered-work-oracle.property.test.ts:5574`, () =>
+            expect(
+              delivered,
+              `rows delivered by step ${step}`,
+            ).toBeLessThanOrEqual(bound),
+          )
+          // A bounded read walks the index; it never scans the source.
+          compareAt(`ordered-work-oracle.property.test.ts:5578`, () =>
+            expect(
+              scanned,
+              `rows scanned by bounded step ${step}`,
+            ).toBeLessThanOrEqual(bound),
+          )
+        }
+        if (observeMove && command.type === `move`) {
+          observeMove({
+            indexed: source.indexes.size > 0,
+            sourceMode: source.config.syncMode ?? `eager`,
+            orderTerms: configuredOrderTerms,
+            initiallyReady: readyBeforeMove,
+            requested: { offset: command.offset, limit: command.limit },
+            settled: query.utils.getWindow(),
+            installedSourceKeys,
+            previouslyDeliveredSourceKeys,
+            installedFillerKeys,
+            installedNullishFillerKeys,
+            installedNullishSourceKeys,
+            queryNullsLast: configuredNullsLast,
+            physicalNullsLast,
+            retainedFillerPeer: fillerPeer !== undefined,
+            retainedExcludedPeer: excludedPeer !== undefined,
+            iteratorKeys: [...iteratorKeys],
+            getterKeys: [...getterKeys],
+            snapshotKeys: [...snapshotKeys],
+            indexRangeResults: indexRangeResults.map((range) => ({
+              ...range,
+              keys: [...range.keys],
+            })),
+            equalityBucketReads: equalityBucketReads.map((bucketRead) => ({
+              ...bucketRead,
+              keys: [...bucketRead.keys],
+            })),
+            nativeReaderCalls: nativeReaderCalls.map((call) => ({
+              ...call,
+              returnedKeys: [...call.returnedKeys],
+              returnedNonNull: call.returnedKeys.filter(
+                (key) =>
+                  typeof key === `number` && source.base.get(key)?.rank != null,
+              ).length,
+            })),
+            equalityObserverPreservesExactBucket,
+            logicalReaderCalls: logicalReaderCalls.map((call) => ({
+              ...call,
+              returnedKeys: [...call.returnedKeys],
+            })),
+            requests: requestJournal.slice(requestJournalBefore),
+            ...(dateMove
+              ? {
+                  dateAccessor: testCase.dateMove!.accessor,
+                  physicalDirection: testCase.dateMove!.physicalDirection,
+                  resultMode: testCase.dateMove!.result,
+                  countEntries: dateMove.snapshot(moveTargetSubscription),
+                  preparationWrites: [...datePreparationWrites],
+                  providerResults: [...dateMoveResults],
+                  physicalOptionsMatched: datePhysicalOptionsMatched,
+                  physicalDirectionMatched: datePhysicalDirectionMatched,
+                }
+              : {}),
+          })
+        }
+        // Admit a closed snapshot only with no unanswered barrier work and a
+        // complete independent window judgment. Barrier work is what a window
+        // move's chain or an authoritative repair holds: a move's own
+        // acquisitions (`windowMove`) or a repair acquisition (`refetch: true`,
+        // ARCHITECTURE "Every acquisition in this chain uses
+        // `refetch: true`"). An ordinary finite refill is not barrier work:
+        // a source change outside the barrier publishes synchronously
+        // (ARCHITECTURE "Ordinary source mutations stay synchronous except
+        // while ... owns this publication barrier"), and the refill it starts
+        // is an "ordinary finite root request" (ARCHITECTURE, finite
+        // continuation). A synchronous publication outside the barrier is
+        // therefore the next closed snapshot. This is conditional
+        // recognition, not a deadline: a nonmatching pending result cannot
+        // become the next expected snapshot. Peer-only work or an outstanding
+        // caller Promise handler does not invalidate a completed publication.
+        const barrierHeld = targetHeld.filter(
+          ({ options, windowMove }) =>
+            windowMove !== undefined || options.refetch === true,
+        )
+        if (barrierHeld.length === 0) {
+          const actual = visibleIds()
+          const reference = modelRows(lagging() ? sent : rows)
+          if (eagerWindowMatches(actual, reference, shown)) {
+            expectEagerWindow(
+              actual,
+              reference,
+              shown,
+              `closed public window at step ${step}`,
+            )
+            closedWindow = {
+              step,
+              window: { offset: shown.offset, limit: shown.limit },
+              ids: [...actual],
+            }
+            currentWindowMove = undefined
+          }
+        }
       }
-      const requests = providerRequests - requestsBefore
-      const onDemand = requests > 0
-      compareAt(`ordered-work-oracle.property.test.ts:5522`, () =>
-        expect(
-          published.length,
-          `publications by step ${step}`,
-        ).toBeLessThanOrEqual(commits + requests),
+      compareAt(`ordered-work-oracle.property.test.ts:5584`, () =>
+        expect(runaway, `loading reached a fixed point by the end`).toBe(false),
       )
-      for (const publishedWindow of lagging() || inFlight()
-        ? []
-        : commits === 1 && !onDemand
-          ? published
-          : published.slice(-1)) {
-        expectEagerWindow(
-          publishedWindow,
-          modelRows(),
-          shown,
-          `published window at step ${step}`,
-        )
+      if (primitivePrefix && observePrefix)
+        observePrefix({
+          ...primitivePrefix.snapshot(moveTargetSubscription),
+          attempts: prefixAttempts.map(attemptFact),
+          answers: prefixAnswers.map(answerFact),
+          selections: prefixSelections.map((selection) => ({
+            ...selection,
+            before: { ...selection.before },
+          })),
+          heldRequests: caseHeldRequests,
+          heldChanges: caseHeldChanges,
+          settled: query.utils.getWindow(),
+          requests: requestJournal.map((request) => ({
+            ...request,
+            keys: [...request.keys],
+          })),
+        })
+      return {
+        heldChanges: caseHeldChanges,
+        heldRequests: caseHeldRequests,
+        cooperativeCancels,
+        lateAnswers,
+        ignoredProvenReports,
+        unindexedRefetchChecks,
+        shortUnindexedRefills,
       }
-      // A post-limit filter plan reads its full source more than once per
-      // change on main too (402 of 201 rows here), so the scan law covers
-      // source-filter plans, whose bounded read could add a second pass.
-      if (
-        testCase.filter === `source` &&
-        testCase.path !== `on-demand` &&
-        !peer &&
-        // A window move is not a row change; a two-term move can scan the
-        // source four times, which no law here bounds.
-        command.type !== `move`
-      ) {
-        compareAt(`ordered-work-oracle.property.test.ts:5549`, () =>
-          expect(scanned, `rows scanned by step ${step}`).toBeLessThanOrEqual(
-            Math.max(sizeBefore, rows.size),
-          ),
-        )
-      }
-      // A NaN or null boundary cannot be expressed as a cursor
-      // (canExpressCursorOrder), so the loader takes the documented
-      // full-source fallback; only the rows and scan laws apply then.
-      // A refetching provider's loads follow the Collection's older state,
-      // so the work law applies only to a forwarding provider.
-      const bound =
-        refetching || held || peer || command.type === `move`
-          ? undefined
-          : workBound([...boundaryBefore, ...boundaryRanks(rows, shown)])
-      // A bounded step makes at most two loads, each a page and its tie
-      // request.
-      if (bound !== undefined) {
-        compareAt(`ordered-work-oracle.property.test.ts:5565`, () =>
-          expect(
-            requests,
-            `provider requests by step ${step}`,
-          ).toBeLessThanOrEqual(4),
-        )
-      }
-      if (bound !== undefined && testCase.path === `on-demand`) {
-        compareAt(`ordered-work-oracle.property.test.ts:5571`, () =>
-          expect(served, `rows served by step ${step}`).toBeLessThanOrEqual(
-            bound,
-          ),
-        )
-      } else if (bound !== undefined) {
-        compareAt(`ordered-work-oracle.property.test.ts:5573`, () =>
-          expect(read, `rows read by step ${step}`).toBeLessThanOrEqual(bound),
-        )
-        compareAt(`ordered-work-oracle.property.test.ts:5574`, () =>
-          expect(
-            delivered,
-            `rows delivered by step ${step}`,
-          ).toBeLessThanOrEqual(bound),
-        )
-        // A bounded read walks the index; it never scans the source.
-        compareAt(`ordered-work-oracle.property.test.ts:5578`, () =>
-          expect(
-            scanned,
-            `rows scanned by bounded step ${step}`,
-          ).toBeLessThanOrEqual(bound),
-        )
-      }
-    }
-    compareAt(`ordered-work-oracle.property.test.ts:5584`, () =>
-      expect(runaway, `loading reached a fixed point by the end`).toBe(false),
-    )
-    return {
-      heldChanges: caseHeldChanges,
-      heldRequests: caseHeldRequests,
-      cooperativeCancels,
-      lateAnswers,
-      ignoredProvenReports,
-      unindexedRefetchChecks,
-      shortUnindexedRefills,
-    }
-  } finally {
-    unsubscribe?.()
-    await effect?.dispose()
-    await query.cleanup()
-    await currentPeer()?.cleanup()
-    await source.cleanup()
-    await markers.cleanup()
-  }
+    },
+    () => [
+      // Each actual finalizer is independent. A failed cleanup cannot replace
+      // the row/Work mismatch or prevent a peer resource from being released.
+      () => {
+        measuringMove = false
+      },
+      () => stopReportObservation?.(),
+      ...indexObservationCleanup,
+      () => dateMove?.restore(),
+      () => primitivePrefix?.restore(),
+      () => fillerPeer?.unsubscribe(),
+      () => excludedPeer?.unsubscribe(),
+      () => unsubscribe?.(),
+      () => effect?.dispose(),
+      () => query.cleanup(),
+      () => currentPeer()?.cleanup(),
+      () => source.cleanup(),
+      () => markers.cleanup(),
+    ],
+  )
 }
 
 async function observeAcquisitionAcrossTaskTurns(
@@ -5327,7 +7293,10 @@ describe(`eager indexed ordered windows`, () => {
     try {
       await query.preload()
       const initial = ids()
-      if (ranks[1] !== ranks[2]) expect(initial).toEqual(order())
+      if (ranks[1] !== ranks[2])
+        compareAt(`initial installed window`, () =>
+          expect(initial).toEqual(order()),
+        )
       const departed = initial[0]!
       const publications: Array<Array<number>> = []
       const subscription = query.subscribeChanges(
@@ -5339,15 +7308,25 @@ describe(`eager indexed ordered windows`, () => {
 
       const transaction = source.delete(departed)
       const expected = order(departed)
-      expect(ids(), `immediate installed rows`).toEqual(expected)
-      expect(publications, `synchronous installed publication`).toEqual([
-        expected,
-      ])
+      // Read public rows before marking the matcher: a read failure remains
+      // a production-driver error rather than an ordered-window verdict.
+      const immediate = ids()
+      compareAt(`immediate installed rows`, () =>
+        expect(immediate, `immediate installed rows`).toEqual(expected),
+      )
+      compareAt(`synchronous installed publication`, () =>
+        expect(publications, `synchronous installed publication`).toEqual([
+          expected,
+        ]),
+      )
       if (outcome === `acknowledge`) persistence.resolve()
       else persistence.reject(new Error(`rollback`))
       await transaction.when(`settled`).catch(() => undefined)
-      expect(ids(), `settled installed rows`).toEqual(
-        outcome === `acknowledge` ? expected : initial,
+      const settled = ids()
+      compareAt(`settled installed rows`, () =>
+        expect(settled, `settled installed rows`).toEqual(
+          outcome === `acknowledge` ? expected : initial,
+        ),
       )
     } finally {
       persistence.resolve()
@@ -5380,6 +7359,119 @@ describe(`eager indexed ordered windows`, () => {
     check: (_plan, _observations, verdict) => verdict,
   })
 
+  // This construction extends the existing per-source-change scan law. Start
+  // ready with a numeric prefix, then change its visible rows to a nullish
+  // rank. Once the whole prefix is nullish, its continuation cannot express
+  // that boundary and the same native loader reads the full source. Counting
+  // the stored-row prefilter keeps that read visible to the shared scan check.
+  // This adds no initial-load scan bound or exact loader-call requirement.
+  const readyFallbackScan = fc.record({
+    path: fc.constantFrom(`sync` as const, `local-only` as const),
+    direction: fc.constantFrom(`asc` as const, `desc` as const),
+    undefinedRank: fc.boolean(),
+    width: fc.integer({ min: 1, max: 3 }),
+    fillers: fc.integer({ min: 24, max: 80 }),
+  })
+  type ReadyFallbackScan =
+    typeof readyFallbackScan extends fc.Arbitrary<infer H> ? H : never
+  const readyFallbackState = (
+    h: Pick<ReadyFallbackScan, `path` | `direction` | `undefinedRank`>,
+  ) =>
+    `${h.path} ${h.direction} ready ${h.undefinedRank ? `undefined` : `null`} fallback scan`
+  const readyFallbackRoutes = ([`sync`, `local-only`] as const).flatMap(
+    (path) =>
+      ([`asc`, `desc`] as const).flatMap((direction) =>
+        [false, true].map((undefinedRank) => ({
+          path,
+          direction,
+          undefinedRank,
+        })),
+      ),
+  )
+  oracleProperty({
+    id: `ordered-work.ready-fallback-scan`,
+    law: {
+      statement: `After a source-row change, an eager indexed source-predicate window visits each installed source row at most once, including a nullish full-source fallback.`,
+      authority: `The existing eager-window Scan law above; ARCHITECTURE.md Work and Ordered requests, continuation, and recovery.`,
+      limits: `One consumer, sync/local-only source, one indexed homogeneous numeric/nullish order, widths1..3 and24..80 filler rows. Existing row/publication and per-change scan checks; no initial scan or exact request-count bound.`,
+    },
+    owns: [
+      'src/query/live/ordered-source-loader.ts',
+      'src/collection/subscription.ts#CollectionSubscription.readOrderedSnapshot',
+      'src/collection/ordered-snapshots.ts#readOrderedSnapshot',
+    ],
+    histories: {
+      arbitrary: readyFallbackScan,
+      runs: 20,
+      fixedSeeds: [20261201],
+      states: readyFallbackRoutes.map(readyFallbackState),
+      constructed: readyFallbackRoutes.map((route) => ({
+        name: readyFallbackState(route),
+        enters: [readyFallbackState(route)],
+        build: (drawn: ReadyFallbackScan): ReadyFallbackScan => ({
+          ...drawn,
+          ...route,
+        }),
+      })),
+    },
+    model: (history, observations) => recordedComparison(history, observations),
+    driver: async (h, observe) =>
+      observeComparison(h, observe, async () => {
+        const rank = (h.undefinedRank ? undefined : null) as unknown as number
+        const sourceRank = (id: number) => (h.direction === `asc` ? id : -id)
+        await runEagerWindow(
+          {
+            path: h.path,
+            direction: h.direction,
+            indexed: true,
+            filter: `source`,
+            terms: 1,
+            nulls: `first`,
+            offset: 0,
+            limit: h.width,
+            fillers: h.fillers,
+            initial: Array.from({ length: h.width + 1 }, (_, id) => ({
+              id,
+              rank: sourceRank(id),
+              eligible: true,
+            })),
+            history: Array.from({ length: h.width }, (_, id) => ({
+              type: `upsert` as const,
+              id,
+              rank,
+              eligible: true,
+            })),
+          },
+          (scan) => {
+            observe(`ready source scan`, scan)
+            if (scan.unorderedSnapshots > 0)
+              observe(`reach`, readyFallbackState(h))
+          },
+        )
+      }),
+    check: (h, observations, verdict) => {
+      if (verdict.kind === `violation`) return verdict
+      return observations.some(
+        (o) => o.checkpoint === `reach` && o.value === readyFallbackState(h),
+      )
+        ? verdict
+        : {
+            kind: `violation` as const,
+            law: `constructed reach`,
+            checkpoint: `ready source scan`,
+            difference: `No actual unordered snapshot after a ready source change for ${readyFallbackState(h)}`,
+          }
+    },
+    calibrations: readyFallbackRoutes.map((route) => ({
+      name: `rejects missing ${readyFallbackState(route)}`,
+      history: { constructed: readyFallbackState(route) },
+      law: `constructed reach`,
+      corrupt: (observations) =>
+        observations.filter((o) => o.checkpoint !== `reach`),
+    })),
+    timeout: 60_000,
+  })
+
   oracleProperty({
     id: `ordered-work.eager-indexed-window`,
     law: {
@@ -5397,7 +7489,33 @@ describe(`eager indexed ordered windows`, () => {
       'src/query/live/ordered-source-loader.ts',
       'src/query/subset-dedupe.ts',
     ],
-    histories: { arbitrary: eagerCase, runs: 40, fixedSeeds: [2044] },
+    histories: {
+      arbitrary: eagerCase,
+      runs: 40,
+      fixedSeeds: [2044],
+      fixed: [
+        {
+          name: `two-term visible deletion scans the eager source once`,
+          history: {
+            path: `sync`,
+            provider: `forward`,
+            latency: `immediate`,
+            cancellation: `cooperative`,
+            peer: false,
+            filter: `source`,
+            via: `marker`,
+            indexed: true,
+            direction: `asc`,
+            nulls: `first`,
+            terms: 2,
+            limit: 1,
+            offset: 0,
+            initial: [],
+            history: [deleteVisibleCommand, { type: `flip`, id: 0 }],
+          } satisfies EagerCase,
+        },
+      ],
+    },
     model: (history, observations) => recordedComparison(history, observations),
     driver: async (history, observe) =>
       observeComparison(history, observe, async () => {
@@ -5406,6 +7524,134 @@ describe(`eager indexed ordered windows`, () => {
         await checkEagerWindow(scenario)
       }),
     check: (_history, _observations, verdict) => verdict,
+  })
+
+  // One source-predicate departure must leave the existing scan law intact
+  // when a secondary order keeps the local prefix read unbounded. One-term
+  // neighbors retain the stronger indexed-work check. The independent row,
+  // publication and work judgments all remain in runEagerWindow above.
+  const sourceExitWork = fc.record({
+    path: fc.constantFrom(`sync` as const, `local-only` as const),
+    direction: fc.constantFrom(`asc` as const, `desc` as const),
+    terms: fc.constantFrom(1 as const, 2 as const),
+    exit: fc.constantFrom(`delete` as const, `predicate exit` as const),
+    nulls: fc.constantFrom(`first` as const, `last` as const),
+    width: fc.integer({ min: 1, max: 3 }),
+    fillers: fc.integer({ min: 24, max: 200 }),
+    emptyInitial: fc.boolean(),
+  })
+  type SourceExitWork =
+    typeof sourceExitWork extends fc.Arbitrary<infer H> ? H : never
+  const sourceExitState = (
+    h: Pick<SourceExitWork, `path` | `direction` | `terms` | `exit`>,
+  ) => `${h.path} ${h.direction} ${h.terms}-term ${h.exit} refilled`
+  const sourceExitRoutes = ([`sync`, `local-only`] as const).flatMap((path) =>
+    ([`asc`, `desc`] as const).flatMap((direction) =>
+      ([1, 2] as const).flatMap((terms) =>
+        ([`delete`, `predicate exit`] as const).map((exit) => ({
+          path,
+          direction,
+          terms,
+          exit,
+        })),
+      ),
+    ),
+  )
+  const sourceExitConstructions = sourceExitRoutes.map((route) => ({
+    name: sourceExitState(route),
+    enters: [sourceExitState(route)],
+    build: (base: SourceExitWork): SourceExitWork => ({ ...base, ...route }),
+  }))
+  oracleProperty({
+    id: `ordered-work.source-predicate-exit-refill`,
+    law: {
+      statement: `Every eager source-predicate departure preserves the shared ordered window and publication laws while visiting each installed source row at most once, including a secondary order and its refill.`,
+      authority: `The eager indexed-window Rows and Scan laws above; ARCHITECTURE.md Ordered requests, continuation, and recovery and normative Work law12.`,
+      limits: `Native sync/local-only source Collections, one source-predicate consumer, one or two order terms, asc/desc leading order followed by ascending key, nulls first/last, widths1–3 and24–200 filler rows. Visible deletion or eligibility exit, empty or populated authored rows. Reuses all shared row/publication/work checks; no on-demand provider, joined filter, arbitrary secondary expression, optimistic-hold, initial-scan or window-move-work claim.`,
+    },
+    owns: [
+      'src/query/live/ordered-source-loader.ts',
+      'src/collection/subscription.ts#CollectionSubscription.requestSnapshot',
+      'src/collection/subscription.ts#CollectionSubscription.readOrderedSnapshot',
+      'src/collection/ordered-snapshots.ts#readOrderedSnapshot',
+      'src/collection/change-events.ts#currentStateAsChanges',
+    ],
+    histories: {
+      arbitrary: sourceExitWork,
+      runs: 25,
+      fixedSeeds: [20261201],
+      states: sourceExitRoutes.map(sourceExitState),
+      constructed: sourceExitConstructions,
+    },
+    model: (history, observations) => recordedComparison(history, observations),
+    driver: async (h, observe) =>
+      observeComparison(h, observe, async () => {
+        const key = h.emptyInitial ? 1000 : 0
+        await runEagerWindow(
+          {
+            path: h.path,
+            direction: h.direction,
+            filter: `source`,
+            indexed: true,
+            terms: h.terms,
+            nulls: h.nulls,
+            offset: 0,
+            limit: h.width,
+            fillers: h.fillers,
+            initial: h.emptyInitial
+              ? []
+              : Array.from({ length: h.width + 2 }, (_, id) => ({
+                  id,
+                  rank: h.direction === `asc` ? id : 15 - id,
+                  eligible: true,
+                })),
+            history:
+              h.exit === `delete`
+                ? [{ type: `delete-visible` }]
+                : [{ type: `flip`, id: key }],
+          },
+          (scan) => {
+            observe(`source-predicate exit scan`, scan)
+            const exit = scan.sourceExit
+            if (
+              scan.indexedSource &&
+              scan.orderTerms === h.terms &&
+              exit?.kind === h.exit &&
+              exit.wasPublic &&
+              exit.leftSourcePredicate &&
+              exit.leftPublicWindow &&
+              exit.refilledWindow
+            )
+              observe(`reach`, sourceExitState(h))
+          },
+        )
+      }),
+    check: (h, observations, verdict) => {
+      if (verdict.kind === `violation`) return verdict
+      return observations.some(
+        (item) =>
+          item.checkpoint === `reach` && item.value === sourceExitState(h),
+      )
+        ? verdict
+        : {
+            kind: `violation` as const,
+            law: `constructed reach`,
+            checkpoint: `source-predicate exit scan`,
+            difference: `No actual indexed source departure and complete refill for ${sourceExitState(h)}`,
+          }
+    },
+    calibrations: sourceExitConstructions.map(({ name, enters }) => ({
+      name: `rejects missing ${name}`,
+      history: { constructed: name },
+      law: `constructed reach`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(
+          (item) =>
+            item.checkpoint !== `reach` ||
+            !enters.includes(item.value as string),
+        ),
+    })),
+    timeout: 60_000,
   })
 
   oracleProperty({
@@ -5547,10 +7793,12 @@ describe(`eager indexed ordered windows`, () => {
         'src/query/subset-dedupe.ts',
       ],
       // Keep the existing seed and five-history minima, without changing the grammar.
+      // 687020980 is the campaign seed whose failure exposed the closed-snapshot
+      // readmission gap (barrier work only), kept as a fixed regression.
       histories: {
         arbitrary: eagerUnindexedRefetchCase,
         runs: 40,
-        fixedSeeds: [2094],
+        fixedSeeds: [2094, 687020980],
       },
       model: (history, observations) =>
         recordedComparison(history, observations),
@@ -5912,9 +8160,14 @@ const joinedPlanHistories = ([`collection`, `effect`] as const).flatMap(
 function expectedJoinedPlanWindow(
   history: (typeof joinedPlanHistories)[number],
   added: boolean,
+  window?: { offset: number; limit: number; emptyRoot?: boolean },
 ) {
-  const rows = [1, 2, 3].map((id) => ({ id, rank: id }))
-  if (added) rows.push({ id: 4, rank: history.direction === `asc` ? 0 : 4 })
+  const rows = (window?.emptyRoot ? [] : [1, 2, 3]).map((id) => ({
+    id,
+    rank: id,
+  }))
+  if (added && !window?.emptyRoot)
+    rows.push({ id: 4, rank: history.direction === `asc` ? 0 : 4 })
   const markers =
     history.placement === `two-filters`
       ? [
@@ -5929,8 +8182,8 @@ function expectedJoinedPlanWindow(
   )
   return expectedInstalledWindow(accepted, {
     direction: history.direction,
-    offset: 0,
-    limit: history.width,
+    offset: window?.offset ?? 0,
+    limit: window?.limit ?? history.width,
   })
 }
 // The held and settled premises belong to each complete matrix history;
@@ -6016,4 +8269,1922 @@ oracleProperty({
     `retains every joined dependency through ordered plans: ${JSON.stringify(history)}`,
   ...orderedWorkJudgment(runJoinedPlan),
   check: (_plan, _observations, verdict) => verdict,
+})
+
+// This adjunct supplies the setWindow cut absent from the initial joined-wait
+// driver and unmasked by replay/root participants. It reuses the existing plain
+// source-table join/sort/slice reference above, not another expected-row model.
+const joinedWindowSetups = [
+  `held-lazy`,
+  `eager-marker`,
+  `empty-lazy`,
+  `eager-computed-marker`,
+] as const
+type JoinedWindowHistory = OrderedJoinedPlanHistory & {
+  setup: JoinedWindowProbe[`setup`]
+}
+const joinedWindowArbitrary: fc.Arbitrary<JoinedWindowHistory> = fc.record(
+  {
+    receiver: fc.constant(`collection` as const),
+    direction: fc.constantFrom(`asc` as const, `desc` as const),
+    filter: fc.constantFrom(`some` as const, `none` as const),
+    placement: fc.constant(`direct` as const),
+    width: fc.constantFrom(1 as const, 2 as const),
+    releaseFirst: fc.constant(`first` as const),
+    blocker: fc.constant(`first` as const),
+    setup: fc.constantFrom(...joinedWindowSetups),
+  },
+  { noNullPrototype: true },
+)
+const joinedWindowCuts = (setup: JoinedWindowProbe[`setup`]) => [
+  `${setup}: unmasked window entry`,
+  `${setup}: chosen window fulfilled`,
+]
+const joinedWindowConstructions = joinedWindowSetups.flatMap((setup) =>
+  Array.from({ length: 4 }, (_, base) => ({
+    name: `${setup}, base ${base}`,
+    enters: joinedWindowCuts(setup),
+    build: (drawn: JoinedWindowHistory): JoinedWindowHistory => ({
+      ...drawn,
+      setup,
+    }),
+  })),
+)
+oracleProperty({
+  id: `ordered-work.preexisting-joined-window`,
+  law: {
+    statement: `A Collection window move joins pre-existing required lazy demand, keeps its settled window until completion, and fulfills with the independently joined/sorted chosen window. Eager or absent joined demand cannot make the operation fail.`,
+    authority: `query/live/ARCHITECTURE.md: Atomic window publication; Ordered requests, continuation, and recovery.`,
+    limits: `One eager root, one direct LEFT-joined eager/on-demand marker, some/none filters, ascending/descending numeric order, widths1/2 growing by one; held required demand, eager-marker/no-pending-participant, empty-root/no-active-demand, and eager computed joined-key/no-callback controls. Controlled core Collection receiver only.`,
+  },
+  owns: [
+    'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
+    'src/query/live/collection-subscriber.ts',
+    'src/query/live/ordered-source-loader.ts',
+  ],
+  histories: {
+    arbitrary: joinedWindowArbitrary,
+    runs: 24,
+    fixedSeeds: [20261130],
+    states: joinedWindowSetups.flatMap(joinedWindowCuts),
+    constructed: joinedWindowConstructions,
+  },
+  model: (history, observations) => recordedComparison(history, observations),
+  driver: async (history, observe) => {
+    const requested = { offset: 0, limit: history.width + 1 }
+    const initialWindow: { offset: number; limit: number } = {
+      offset: 0,
+      limit: history.width,
+    }
+    const emptyRoot = history.setup === `empty-lazy`
+    const expected = (added: boolean, window = initialWindow) =>
+      expectedJoinedPlanWindow(history, added, { ...window, emptyRoot })
+    await observeComparison(history, observe, () =>
+      receiveOrderedJoinedPlanHistory(
+        history,
+        (cut) => {
+          observe(`joined window observation`, {
+            ...cut,
+            history: { ...history },
+          })
+          if (cut.cut === `window-entry`) {
+            const p = cut.windowPremises
+            if (
+              p &&
+              p.rootIsEager &&
+              p.rootParticipants === 0 &&
+              (history.setup === `held-lazy`
+                ? cut.pending > 0 && p.pendingParticipants > 0
+                : history.setup === `eager-marker`
+                  ? // Eager delivery can still have a compiled lazy plan. This
+                    // control measures real mode and settled work, not callback
+                    // record absence.
+                    p.markerIsEager &&
+                    p.pendingParticipants === 0 &&
+                    cut.pending === 0
+                  : history.setup === `eager-computed-marker`
+                    ? p.markerIsEager &&
+                      p.joinedFilterSources > 0 &&
+                      p.callbackRecords === 0 &&
+                      p.plans === 0 &&
+                      p.pendingParticipants === 0 &&
+                      cut.pending === 0
+                    : p.plans > 0 &&
+                      p.missingActiveDemands === p.plans &&
+                      cut.pending === 0)
+            )
+              observe(`reach`, `${history.setup}: unmasked window entry`)
+          }
+          if (cut.cut === `window-held`) {
+            compareAt(
+              `pre-existing joined demand: public window operation`,
+              () => {
+                if (history.setup === `held-lazy`) {
+                  expect(cut.windowOperation?.outcome).toBe(`pending`)
+                  expect(cut.window).toEqual(initialWindow)
+                  expect(cut.rows).toEqual(expected(false))
+                  expect(cut.publications).toEqual([])
+                } else {
+                  expect(cut.windowOperation?.outcome).toBe(`fulfilled`)
+                  expect(cut.windowOperation?.rowsAtFulfillment).toEqual(
+                    expected(true, requested),
+                  )
+                  expect(cut.windowOperation?.windowAtFulfillment).toEqual(
+                    requested,
+                  )
+                  expect(cut.rows).toEqual(expected(true, requested))
+                }
+              },
+            )
+          }
+          if (cut.cut === `window-settled`) {
+            compareAt(
+              `pre-existing joined demand: chosen window at fulfillment`,
+              () => {
+                expect(cut.windowOperation?.outcome).toBe(`fulfilled`)
+                expect(cut.windowOperation?.rowsAtFulfillment).toEqual(
+                  expected(true, requested),
+                )
+                expect(cut.windowOperation?.windowAtFulfillment).toEqual(
+                  requested,
+                )
+                expect(cut.window).toEqual(requested)
+                expect(cut.rows).toEqual(expected(true, requested))
+                for (const publication of cut.publications)
+                  expect(publication).toEqual(expected(true, requested))
+              },
+            )
+            if (
+              cut.windowOperation?.outcome === `fulfilled` &&
+              cut.pending === 0
+            )
+              observe(`reach`, `${history.setup}: chosen window fulfilled`)
+          }
+        },
+        { setup: history.setup, requested },
+      ),
+    )
+  },
+  check: (history, observations, verdict) => {
+    if (verdict.kind === `violation`) return verdict
+    const missing = joinedWindowCuts(history.setup).filter(
+      (state) =>
+        !observations.some(
+          ({ checkpoint, value }) => checkpoint === `reach` && value === state,
+        ),
+    )
+    return missing.length
+      ? {
+          kind: `violation`,
+          law: `constructed reach`,
+          checkpoint: `unmasked joined window premises`,
+          difference: `Missing actual joined-window states: ${missing.join(`, `)}`,
+        }
+      : verdict
+  },
+  calibrations: joinedWindowConstructions.flatMap(({ name, enters }) =>
+    enters.map((state) => ({
+      name: `rejects missing ${state} in ${name}`,
+      history: { constructed: name },
+      law: `constructed reach`,
+      corrupt: (observations: ReadonlyArray<Observation>) =>
+        observations.filter(
+          ({ checkpoint, value }) => checkpoint !== `reach` || value !== state,
+        ),
+    })),
+  ),
+  timeout: 120_000,
+})
+
+registerStaleCursorWindowHistories({
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/query/live/collection-config-builder.ts',
+    'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
+  ],
+})
+
+registerOrderedDateAccessorHistories({
+  owns: ['src/query/live/ordered-source-loader.ts'],
+})
+
+registerOrderedDateReportHistories({
+  owns: ['src/query/live/ordered-source-loader.ts'],
+})
+
+registerDateIndexedWorkHistories({
+  run: runEagerWindow,
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/utils/index-optimization.ts',
+    'src/collection/change-events.ts#currentStateAsChanges',
+  ],
+})
+
+registerPrefixTransitionHistories({
+  // The shared driver keeps all existing array/publication/work comparisons.
+  // A move callback enables its existing native target-subscription recorder.
+  run: (input, observe, observeEvent) =>
+    runEagerWindow(
+      input,
+      undefined,
+      undefined,
+      () => undefined,
+      undefined,
+      observe,
+      observeEvent,
+    ),
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
+    'src/collection/ordered-snapshots.ts#countSourceRows',
+    'src/utils/index-optimization.ts#readOrderedPrefixKeys',
+    'src/utils/index-optimization.ts#countOrderedPrefixRows',
+  ],
+})
+
+registerNullishStartupHistories({
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
+    'src/collection/ordered-snapshots.ts#countSourceRows',
+    'src/utils/index-optimization.ts#readOrderedPrefixKeys',
+    'src/utils/index-optimization.ts#countOrderedPrefixRows',
+  ],
+  run: receiveNullishStartup,
+})
+
+registerIndexedWindowMoveWorkHistories({
+  run: runEagerWindow,
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/collection/subscription.ts#CollectionSubscription.countSourceRows',
+    'src/collection/ordered-snapshots.ts#countSourceRows',
+    'src/utils/index-optimization.ts#readOrderedPrefixKeys',
+    'src/utils/index-optimization.ts#countOrderedPrefixRows',
+    'src/indexes/reverse-index.ts#ReverseIndex.read',
+  ],
+})
+
+/**
+ * A refetch can move a first page's end before its previously acquired tie.
+ * Installed old tie rows do not prove that the new end's tie is complete.
+ * ARCHITECTURE.md, Ordered requests and Atomic window publication, requires the
+ * next settled window to include every needed page/tie/refill result. This
+ * adjunct reaches that case without a delete or rank update independently
+ * starting repair. `runEagerWindow` remains the provider, independent full-sort
+ * model, production driver and row/work/publication comparison.
+ *
+ * The grammar retains whole-range refetch and already-proven-page neighbors.
+ * Translation, positive spacing and key placement vary values without changing
+ * the causal shape. Removing the changed end or omitted equal-rank row loses
+ * the report premise; a rank update of an installed row is deliberately not a
+ * member of this grammar. It would exercise the direct invalidation path.
+ */
+const currentEndReportHistory = fc.record({
+  provider: fc.constantFrom(`refetch-signal` as const, `refetch` as const),
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  offset: fc.constantFrom(0 as const, 1 as const),
+  width: fc.constantFrom(1 as const, 2 as const),
+  translation: fc.integer({ min: -1000, max: 1000 }),
+  spacing: fc.integer({ min: 1, max: 10 }),
+  firstKey: fc.integer({ min: -200, max: 200 }),
+  tieCount: fc.constantFrom(2 as const, 3 as const),
+  reverseInput: fc.boolean(),
+  mode: fc.constantFrom(
+    `moved-end` as const,
+    `current-end` as const,
+    `broader-prefix` as const,
+  ),
+})
+type CurrentEndReportHistory =
+  typeof currentEndReportHistory extends fc.Arbitrary<infer H> ? H : never
+const currentEndReportRoutes = ([`refetch-signal`, `refetch`] as const).flatMap(
+  (provider) =>
+    ([`asc`, `desc`] as const).flatMap((direction) =>
+      ([0, 1] as const).flatMap((offset) =>
+        ([1, 2] as const).map((width) => ({
+          provider,
+          direction,
+          offset,
+          width,
+        })),
+      ),
+    ),
+)
+const currentEndReportState = (
+  h: Pick<
+    CurrentEndReportHistory,
+    `provider` | `direction` | `offset` | `width`
+  >,
+) =>
+  `${h.provider} ${h.direction} offset${h.offset} width${h.width}: changed end compared without direct invalidation`
+const currentEndReportConstructions = currentEndReportRoutes.map((route) => ({
+  name: currentEndReportState(route),
+  enters: [currentEndReportState(route)],
+  build: (base: CurrentEndReportHistory): CurrentEndReportHistory => ({
+    ...base,
+    ...route,
+    mode: `moved-end`,
+  }),
+}))
+
+// This function constructs legal input only. It computes no expected result.
+// Source truth and public window truth remain the existing eager-window model.
+function currentEndReportCase(h: CurrentEndReportHistory): EagerCase {
+  const p = h.offset + h.width
+  const sign = h.direction === `asc` ? 1 : -1
+  const rank = (position: number) => h.translation + sign * h.spacing * position
+  const oldRows = Array.from({ length: p + 2 }, (_, index) => ({
+    id: h.firstKey + 100 + index,
+    rank: rank(h.mode === `current-end` ? 2 * index : 0),
+    eligible: true,
+  }))
+  const ties = Array.from({ length: h.tieCount }, (_, index) => ({
+    type: `upsert` as const,
+    id: h.firstKey + 1 + index,
+    rank: rank(-1),
+    eligible: true,
+  }))
+  if (h.reverseInput) ties.reverse()
+  const changes: Array<EagerCommand> =
+    h.mode === `current-end`
+      ? [
+          {
+            type: `upsert`,
+            id: h.firstKey + 200,
+            rank: rank(2 * p - 1),
+            eligible: true,
+          },
+        ]
+      : [
+          ...Array.from({ length: p - 1 }, (_, index) => ({
+            type: `upsert` as const,
+            id: h.firstKey + 10 + index,
+            rank: rank(-2),
+            eligible: true,
+          })),
+          ...ties,
+        ]
+  return {
+    path: `on-demand`,
+    provider: h.provider,
+    latency: `immediate`,
+    cancellation: `cooperative`,
+    peer: h.mode === `current-end`,
+    filter: `source`,
+    indexed: true,
+    direction: h.direction,
+    nulls: `first`,
+    terms: 1,
+    fillers: 0,
+    offset: h.offset,
+    limit: h.width + (h.mode === `broader-prefix` ? 1 : 0),
+    initial: h.reverseInput ? oldRows.reverse() : oldRows,
+    history: [
+      ...(h.mode === `broader-prefix`
+        ? [{ type: `move` as const, offset: h.offset, limit: h.width }]
+        : []),
+      ...changes,
+      { type: `refetch` },
+      { type: `move`, offset: h.offset, limit: h.width + 1 },
+    ],
+  }
+}
+
+// This is a receiving-premise predicate, not a result classifier. Its inputs
+// are snapshots taken at adapter application, actual report delivery and the
+// existing settled public comparison. No loader flag supplies the answer.
+function enteredCurrentEndReport(
+  h: CurrentEndReportHistory,
+  facts: ReadonlyArray<EagerReportObservation>,
+): boolean {
+  const applied = facts.find(
+    (
+      fact,
+    ): fact is Extract<EagerReportObservation, { kind: `refetch-applied` }> =>
+      fact.kind === `refetch-applied` && fact.refetch === 1,
+  )
+  if (!applied || !applied.changed) return false
+  const own = applied.requests.filter((request) => request.target)
+  const page = own.find(
+    (request) =>
+      request.ordered &&
+      !request.cursor &&
+      request.limit === h.offset + h.width,
+  )
+  const tie = own.find(
+    (request) =>
+      !request.ordered && !request.cursor && request.limit === undefined,
+  )
+  if (!page?.fulfilled || !tie?.fulfilled) return false
+  const kept = applied.installedBefore.every((before) =>
+    applied.installedAfter.some(
+      (after) =>
+        after.id === before.id &&
+        Object.is(after.rank, before.rank) &&
+        after.eligible === before.eligible,
+    ),
+  )
+  const widened = facts.some(
+    (fact) =>
+      fact.kind === `step-compared` &&
+      fact.operation === `move` &&
+      fact.status === `ready` &&
+      fact.window.offset === h.offset &&
+      fact.window.limit === h.width + 1,
+  )
+  if (!kept || !widened) return false
+  if (h.provider === `refetch`) {
+    // The whole-range rival may complete without a report or bounded repair.
+    return (
+      !applied.signals &&
+      applied.truth.every(
+        (row) =>
+          !row.eligible ||
+          applied.installedAfter.some((installed) => installed.id === row.id),
+      )
+    )
+  }
+  const end = applied.truth.find((row) => row.id === page.after.at(-1))
+  const oldTieRows = applied.installedBefore.filter((row) =>
+    tie.before.includes(row.id),
+  )
+  const sign = h.direction === `asc` ? 1 : -1
+  return (
+    applied.signals &&
+    facts.some(
+      (fact) => fact.kind === `report-delivered` && fact.refetch === 1,
+    ) &&
+    end !== undefined &&
+    oldTieRows.length > 0 &&
+    oldTieRows.every((row) => sign * (end.rank - row.rank) < 0) &&
+    applied.truth.some(
+      (row) =>
+        row.eligible &&
+        Object.is(row.rank, end.rank) &&
+        !applied.installedAfter.some((installed) => installed.id === row.id),
+    )
+  )
+}
+
+const currentEndReportControlState = (
+  h: Pick<CurrentEndReportHistory, `mode` | `provider`>,
+) => `${h.provider} ${h.mode}: covering-result control compared`
+function enteredCurrentEndReportControl(
+  h: CurrentEndReportHistory,
+  facts: ReadonlyArray<EagerReportObservation>,
+): boolean {
+  const applied = facts.find(
+    (
+      fact,
+    ): fact is Extract<EagerReportObservation, { kind: `refetch-applied` }> =>
+      fact.kind === `refetch-applied` && fact.refetch === 1,
+  )
+  if (!applied || !applied.changed) return false
+  const p = h.offset + h.width
+  const page = applied.requests.find(
+    (request) =>
+      request.target &&
+      request.ordered &&
+      !request.cursor &&
+      request.fulfilled &&
+      request.limit === p + (h.mode === `broader-prefix` ? 1 : 0),
+  )
+  if (!page) return false
+  const ordered = eagerOrder(
+    new Map(applied.truth.map((row) => [row.id, row])),
+    currentEndReportCase(h),
+  )
+  const needed = ordered.slice(0, p)
+  const widened = facts.some(
+    (fact) =>
+      fact.kind === `step-compared` &&
+      fact.operation === `move` &&
+      fact.window.offset === h.offset &&
+      fact.window.limit === h.width + 1,
+  )
+  if (!widened || !needed.every((row) => page.after.includes(row.id)))
+    return false
+  if (h.mode === `broader-prefix`) return true
+  const end = needed.at(-1)
+  const next = ordered[p]
+  return (
+    end !== undefined &&
+    next !== undefined &&
+    !Object.is(end.rank, next.rank) &&
+    applied.installedAfter.some((row) => row.id === next.id) &&
+    isDeepStrictEqual(page.before, page.after) &&
+    applied.requests.some(
+      (request) =>
+        request.target &&
+        !request.ordered &&
+        !request.cursor &&
+        request.fulfilled &&
+        isDeepStrictEqual(request.before, request.after) &&
+        request.after.includes(end.id),
+    )
+  )
+}
+
+const currentEndReportFixed = {
+  provider: `refetch-signal` as const,
+  direction: `asc` as const,
+  offset: 0 as const,
+  width: 1 as const,
+  translation: 0,
+  spacing: 1,
+  firstKey: 0,
+  tieCount: 2 as const,
+  reverseInput: false,
+  mode: `moved-end` as const,
+}
+oracleProperty({
+  id: `ordered-work.report-current-end`,
+  law: {
+    statement: `A changed loaded-subsets report and later widening publish the complete independent ordered window, including rows equal to the page's current end.`,
+    authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery; Atomic window publication.`,
+    limits: `One real indexed numeric on-demand source/live-query Collection, complete controlled adapter answers, widths1/2, offsets0/1, both directions, finite translated/scaled ranks and numeric keys. The current-end neighbor additionally keeps one wider peer. No provider server, framework host, optimistic hold, rank update, delete or arbitrary concurrent repair.`,
+  },
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/query/live/collection-config-builder.ts',
+    'src/query/live/collection-subscriber.ts',
+    'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
+  ],
+  histories: {
+    arbitrary: currentEndReportHistory,
+    runs: 24,
+    fixedSeeds: [20261203],
+    states: currentEndReportRoutes.map(currentEndReportState),
+    measured: ([`refetch-signal`, `refetch`] as const).flatMap((provider) =>
+      ([`current-end`, `broader-prefix`] as const).map((mode) =>
+        currentEndReportControlState({ provider, mode }),
+      ),
+    ),
+    constructed: currentEndReportConstructions,
+    bases: 5,
+    fixed: [
+      {
+        name: `changed first page end before its old tie`,
+        history: currentEndReportFixed,
+      },
+      {
+        name: `current-end tie already proves the first page beside a wider peer`,
+        history: { ...currentEndReportFixed, mode: `current-end` as const },
+      },
+      {
+        name: `a broader own prefix proves the smaller window`,
+        history: { ...currentEndReportFixed, mode: `broader-prefix` as const },
+      },
+    ],
+  },
+  model: (history, observations) => recordedComparison(history, observations),
+  driver: async (history, observe) => {
+    const facts: Array<EagerReportObservation> = []
+    await observeComparison(history, observe, () =>
+      runEagerWindow(
+        currentEndReportCase(history),
+        undefined,
+        undefined,
+        undefined,
+        (fact) => {
+          facts.push(fact)
+          observe(`native current-end report fact`, fact)
+        },
+      ),
+    )
+    if (history.mode === `moved-end` && enteredCurrentEndReport(history, facts))
+      observe(`reach`, currentEndReportState(history))
+    if (
+      history.mode !== `moved-end` &&
+      enteredCurrentEndReportControl(history, facts)
+    )
+      observe(`reach`, currentEndReportControlState(history))
+  },
+  check: (history, observations, verdict) => {
+    if (verdict.kind === `violation`) return verdict
+    const facts = observations
+      .filter(
+        ({ checkpoint }) => checkpoint === `native current-end report fact`,
+      )
+      .map(({ value }) => value as EagerReportObservation)
+    // The receiving path already ran this same independent eager-window model.
+    // Reapplying it to recorded public cuts lets calibration corrupt an actual
+    // observation without changing either source truth or production execution.
+    for (const fact of facts) {
+      if (fact.kind !== `step-compared`) continue
+      const expected = eagerWindow(
+        new Map(fact.truth.map((row) => [row.id, row])),
+        { ...currentEndReportCase(history), ...fact.window },
+      )
+      if (!isDeepStrictEqual(fact.ids, expected))
+        return {
+          kind: `violation`,
+          law: `complete report window`,
+          checkpoint: `settled native current-end report window`,
+          difference: `The recorded public window differs from the existing independent full-sort window.`,
+          values: { actual: fact.ids, expected, step: fact.step },
+        }
+    }
+    if (
+      history.mode === `moved-end` &&
+      !observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` && value === currentEndReportState(history),
+      )
+    )
+      return {
+        kind: `violation`,
+        law: `constructed reach`,
+        checkpoint: `native current-end report receiving facts`,
+        difference: `The report/refetch receiving route or its widened public comparison did not occur.`,
+      }
+    if (
+      history.mode !== `moved-end` &&
+      !observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint === `reach` &&
+          value === currentEndReportControlState(history),
+      )
+    )
+      return {
+        kind: `violation`,
+        law: `receiving control reach`,
+        checkpoint: `native current-end report covering control`,
+        difference: `The control did not prove its current-end tie or broader prefix before the shared public comparison.`,
+      }
+    return verdict
+  },
+  calibrations: [
+    ...currentEndReportConstructions.map(({ name }) => ({
+      name: `rejects missing actual current-end report route in ${name}`,
+      history: { constructed: name },
+      law: `constructed reach`,
+      corrupt: (observations: ReadonlyArray<Observation>) =>
+        observations.filter(({ checkpoint }) => checkpoint !== `reach`),
+    })),
+    {
+      name: `rejects an omitted row at the recorded public window cut`,
+      history: { constructed: currentEndReportConstructions[0]!.name },
+      law: `complete report window`,
+      corrupt: (observations: ReadonlyArray<Observation>) =>
+        observations.map((entry) => {
+          if (entry.checkpoint !== `native current-end report fact`)
+            return entry
+          const fact = entry.value as EagerReportObservation
+          return fact.kind === `step-compared`
+            ? { ...entry, value: { ...fact, ids: fact.ids.slice(1) } }
+            : entry
+        }),
+    },
+  ],
+  timeout: 120_000,
+})
+
+/**
+ * Companion to work-underfilled-source. The old enumerated grammar and budget
+ * remain above. This generated dimension observes the same root provider before
+ * its safety guard, so real excessive Work has a finite comparison cut.
+ * A far eligible final row uses only the existing general driver bound. Neither
+ * a missing cursor nor a pending-request count is a violation here.
+ */
+const providerEntryArbitrary = fc.record({
+  middleCount: fc.integer({ min: 0, max: 4 }),
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  tied: fc.boolean(),
+  lastEligible: fc.boolean(),
+  consumer: fc.constantFrom(`collection` as const, `effect` as const),
+})
+type ProviderEntryHistory =
+  typeof providerEntryArbitrary extends fc.Arbitrary<infer H> ? H : never
+const providerEntryRoutes = ([`collection`, `effect`] as const).flatMap(
+  (consumer) =>
+    ([`asc`, `desc`] as const).flatMap((direction) =>
+      [false, true].flatMap((tied) =>
+        [false, true].map((lastEligible) => ({
+          consumer,
+          direction,
+          tied,
+          lastEligible,
+        })),
+      ),
+    ),
+)
+const providerEntryState = (h: Omit<ProviderEntryHistory, 'middleCount'>) =>
+  `${h.consumer} ${h.direction} ${h.tied ? 'tied' : 'distinct'} ${h.lastEligible ? 'complete' : 'underfilled'} root answer supplied`
+const providerEntryConstructions = providerEntryRoutes.map((route) => ({
+  name: providerEntryState(route),
+  enters: [providerEntryState(route)],
+  build: (base: ProviderEntryHistory): ProviderEntryHistory => ({
+    ...base,
+    ...route,
+  }),
+}))
+const providerEntryScenario = (h: ProviderEntryHistory): Scenario => ({
+  middleCount: h.middleCount,
+  direction: h.direction,
+  tied: h.tied,
+  middleEligible: false,
+  lastEligible: h.lastEligible,
+})
+function providerEntryRules(h: ProviderEntryHistory): EntryRules {
+  const size = rowsForScenario(providerEntryScenario(h)).length
+  return h.lastEligible
+    ? { distinct: false, total: 3 * size + 2 }
+    : { distinct: true, total: 2 * size, ordered: size, unordered: size }
+}
+const replaceEntryFacts = (
+  trace: ReadonlyArray<Observation>,
+  entries: Array<ProviderEntry>,
+): Array<Observation> => [
+  ...trace.filter((entry) => entry.checkpoint !== `actual root adapter entry`),
+  ...entries.map((value) => ({
+    checkpoint: `actual root adapter entry`,
+    value,
+  })),
+]
+
+// This optional plan field selects a receiving fixture. The independent
+// expected rows and root-entry rules remain the original computation.
+type ProviderEntryPlan = {
+  history: ProviderEntryHistory
+  joinedContinuation?: boolean
+}
+type ProviderEntryExpected = {
+  work: ReturnType<typeof entryVerdict>
+  judgment: ReturnType<typeof recordedComparison>
+  rows: Array<Row>
+}
+const joinedContinuationState = (
+  h: Pick<ProviderEntryHistory, `consumer` | `direction`>,
+) =>
+  `${h.consumer} ${h.direction} indexed far eligible joined on-demand receiver compared`
+const providerEntryReachState = (plan: ProviderEntryPlan) =>
+  plan.joinedContinuation
+    ? joinedContinuationState(plan.history)
+    : providerEntryState(plan.history)
+
+// This model-only receiving predicate combines actual fixture index creation,
+// root application, marker application/fulfillment and completed comparison.
+// It neither reads loader state nor mandates a page, cursor or request count.
+function joinedContinuationReceived(
+  plan: ProviderEntryPlan,
+  trace: ReadonlyArray<Observation>,
+): boolean {
+  const at = (checkpoint: string, sequence?: number) =>
+    trace.findIndex(
+      (entry) =>
+        entry.checkpoint === checkpoint &&
+        (sequence === undefined ||
+          (entry.value as { sequence?: number }).sequence === sequence),
+    )
+  const indexAt = at(`joined continuation native root index`)
+  const index = trace[indexAt]?.value as
+    { native: boolean; rank: boolean; ordered: boolean } | undefined
+  const comparedAt = at(`joined continuation comparison input frozen`)
+  const publicAt = at(`completed root consumer rows`)
+  const judgmentAt = at(`existing comparison`)
+  if (
+    !index?.native ||
+    !index.rank ||
+    !index.ordered ||
+    comparedAt < 0 ||
+    indexAt >= comparedAt ||
+    publicAt <= comparedAt ||
+    judgmentAt <= publicAt
+  )
+    return false
+  const frozen = trace[comparedAt]!.value as { rows: Array<Row> }
+  if (JSON.stringify(frozen.rows) !== JSON.stringify(trace[publicAt]!.value))
+    return false
+  const root = trace.filter(
+    ({ checkpoint }) => checkpoint === `actual root adapter entry`,
+  )
+  const rootApplied = root.some(({ value }) => {
+    const { sequence } = value as { sequence: number }
+    const receipt = at(`root answer commit receipt`, sequence)
+    const applied = at(`complete root answer applied`, sequence)
+    const fulfilled = at(`root adapter load settled`, sequence)
+    return (
+      receipt >= 0 &&
+      applied > receipt &&
+      fulfilled > applied &&
+      fulfilled < comparedAt &&
+      (trace[fulfilled]!.value as { outcome: string }).outcome === `fulfilled`
+    )
+  })
+  if (!rootApplied || at(`joined marker commit receipt`) < 0) return false
+  // Only established marker answers needed by authored eligibility must have
+  // fulfilled. An obsolete or redundant acquisition is not a readiness debt.
+  const established = new Set<number>()
+  for (const { value } of trace.filter(
+    ({ checkpoint }) => checkpoint === `joined marker adapter entry`,
+  )) {
+    const { sequence } = value as { sequence: number }
+    const entry = at(`joined marker adapter entry`, sequence)
+    const answer = at(`joined marker complete answer`, sequence)
+    const applied = at(`joined marker answer applied`, sequence)
+    const fulfilled = at(`joined marker adapter answer fulfilled`, sequence)
+    const rejected = at(`joined marker adapter answer rejected`, sequence)
+    if (
+      entry < 0 ||
+      answer <= entry ||
+      applied <= answer ||
+      fulfilled <= applied ||
+      fulfilled >= comparedAt ||
+      rejected >= 0
+    )
+      continue
+    const complete = trace[answer]!.value as { rows: Array<Marker> }
+    const installed = trace[applied]!.value as {
+      rows: Array<Marker>
+      installed: Array<Marker>
+    }
+    const receipt = at(`joined marker commit receipt`, sequence)
+    if (
+      JSON.stringify(complete.rows) !== JSON.stringify(installed.rows) ||
+      (receipt >= 0 && (receipt <= answer || receipt >= applied))
+    )
+      continue
+    for (const marker of complete.rows)
+      if (
+        installed.installed.some(
+          (row) => marker.id === row.id && marker.rowId === row.rowId,
+        )
+      )
+        established.add(marker.rowId)
+  }
+  return rowsForScenario(providerEntryScenario(plan.history))
+    .filter(({ eligible }) => eligible)
+    .every(({ id }) => established.has(id))
+}
+
+function modelProviderEntry(
+  plan: ProviderEntryPlan,
+  observations: ReadonlyArray<Observation>,
+): ProviderEntryExpected {
+  return {
+    work: entryVerdict(observations, providerEntryRules(plan.history)),
+    judgment: recordedComparison(plan, observations),
+    rows: referenceInitialConsumerRows(
+      rowsForScenario(providerEntryScenario(plan.history)).sort(
+        compareRows(plan.history.direction),
+      ),
+      `two-alias`,
+    ),
+  }
+}
+
+async function receiveProviderEntry(
+  plan: ProviderEntryPlan,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  const joinedObservations: Array<Observation> = []
+  const record = plan.joinedContinuation
+    ? (checkpoint: string, value: unknown) => {
+        joinedObservations.push({ checkpoint, value })
+        observe(checkpoint, value)
+      }
+    : observe
+  const receiving = { entered: false, supplied: false }
+  let cut: string | undefined
+  const probe = new ProviderEntryProbe((checkpoint, value) => {
+    record(checkpoint, value)
+    receiving.entered ||= checkpoint === `actual root adapter entry`
+    receiving.supplied ||= checkpoint === `authored complete root answer`
+    if (checkpoint === `selected initial provider cut`)
+      cut = (value as { kind: string }).kind
+  }, providerEntryRules(plan.history))
+  record(`provider entry law context`, {
+    sourceSize: rowsForScenario(providerEntryScenario(plan.history)).length,
+    rules: providerEntryRules(plan.history),
+  })
+  await observeComparison(plan, record, async () => {
+    const observed = await observeConsumer(
+      plan.history.consumer,
+      providerEntryScenario(plan.history),
+      `two-alias`,
+      false,
+      false,
+      `indexed`,
+      probe,
+      undefined,
+      plan.joinedContinuation ? { observe: record } : undefined,
+    )
+    if (cut === `settled`) {
+      record(`completed root consumer rows`, observed.rows)
+      record(`completed root consumer health`, {
+        errors: observed.errors,
+        live: observed.live,
+      })
+    }
+  })
+  if (plan.joinedContinuation) {
+    if (joinedContinuationReceived(plan, joinedObservations))
+      record(`reach`, joinedContinuationState(plan.history))
+  } else if (receiving.entered && receiving.supplied)
+    record(`reach`, providerEntryState(plan.history))
+}
+
+function checkProviderEntry(
+  plan: ProviderEntryPlan,
+  observations: ReadonlyArray<Observation>,
+  expected: ProviderEntryExpected,
+): ReturnType<typeof recordedComparison> {
+  if (expected.work) return expected.work
+  if (expected.judgment.kind === `violation`) return expected.judgment
+  const rows = observations.find(
+    (entry) => entry.checkpoint === `completed root consumer rows`,
+  )
+  if (JSON.stringify(rows?.value) !== JSON.stringify(expected.rows))
+    return {
+      kind: `violation`,
+      law: `complete fixed-source window`,
+      checkpoint: `completed root consumer rows`,
+      difference: `Expected ${JSON.stringify(expected.rows)}, observed ${JSON.stringify(rows?.value)}`,
+    }
+  const health = observations.find(
+    (entry) => entry.checkpoint === `completed root consumer health`,
+  )?.value as { errors: Array<string>; live: boolean } | undefined
+  if (!health || health.errors.length || !health.live)
+    return {
+      kind: `violation`,
+      law: `fixed-source consumer health`,
+      checkpoint: `completed root consumer health`,
+      difference: `Expected a live consumer without errors, observed ${JSON.stringify(health)}`,
+    }
+  if (
+    plan.joinedContinuation &&
+    !joinedContinuationReceived(plan, observations)
+  )
+    return {
+      kind: `violation`,
+      law: `joined receiving evidence`,
+      checkpoint: `joined continuation receiving facts`,
+      difference: `The controlled receiver did not prove its native rank index, complete applied root answer, and applied/fulfilled on-demand marker answers before the completed comparison.`,
+    }
+  if (
+    !observations.some(
+      (entry) =>
+        entry.checkpoint === `reach` &&
+        entry.value === providerEntryReachState(plan),
+    )
+  )
+    return {
+      kind: `violation`,
+      law: `constructed receiving reach`,
+      checkpoint: `reach`,
+      difference: `No actual root entry and complete authored answer for ${providerEntryState(plan.history)}`,
+    }
+  return { kind: `pass` }
+}
+
+oracleProperty({
+  id: `ordered-work.fixed-source-provider-entry`,
+  law: {
+    statement: `Fixed-source initial acquisition obeys its existing distinct-demand and per-row Work bounds at actual adapter entry, and settles the independently recomputed complete window.`,
+    authority: `ordered-work.work-underfilled-source; observeConsumer's existing general request bound; ARCHITECTURE.md Ordered requests, continuation, and recovery.`,
+    limits: `Numeric root rows, middle depth zero through four, width two, eager joined markers, both consumers/directions, tied/distinct ranks. The far-eligible companion uses only the general bound. No mutation, move, replay, overlap or transport-count law.`,
+  },
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
+    'src/query/effect.ts',
+    'src/query/live-query-collection.ts',
+  ],
+  histories: {
+    arbitrary: providerEntryArbitrary,
+    runs: 8,
+    fixedSeeds: [20261203],
+    states: providerEntryRoutes.map(providerEntryState),
+    constructed: providerEntryConstructions,
+  },
+  resolve: (history) => ({ history }),
+  model: modelProviderEntry,
+  driver: receiveProviderEntry,
+  check: checkProviderEntry,
+  calibrations: [
+    {
+      name: `rejects a repeated actual semantic demand`,
+      history: { constructed: providerEntryConstructions[0]!.name },
+      law: `distinct ordered source demand`,
+      corrupt: (trace) => {
+        const first = trace.find(
+          (entry) => entry.checkpoint === `actual root adapter entry`,
+        )!.value as ProviderEntry
+        return [
+          ...trace,
+          {
+            checkpoint: `actual root adapter entry`,
+            value: { ...first, sequence: 1_000 },
+          },
+        ]
+      },
+    },
+    ...([`total`, `ordered`, `unordered`] as const).map((measure) => ({
+      name: `rejects excessive ${measure} actual entry work`,
+      history: { constructed: providerEntryConstructions[0]!.name },
+      law:
+        measure === `total`
+          ? `bounded fixed-source adapter work`
+          : `bounded ${measure} adapter work`,
+      corrupt: (trace: ReadonlyArray<Observation>) => {
+        const first = trace.find(
+          (entry) => entry.checkpoint === `actual root adapter entry`,
+        )!.value as ProviderEntry
+        const context = trace.find(
+          (entry) => entry.checkpoint === `provider entry law context`,
+        )!.value as { sourceSize: number }
+        const count =
+          measure === `total`
+            ? 2 * context.sourceSize + 1
+            : context.sourceSize + 1
+        return replaceEntryFacts(
+          trace,
+          Array.from({ length: count }, (_, index) => ({
+            ...first,
+            sequence: index,
+            fingerprint: `calibrated unique demand ${index}`,
+            ordered:
+              measure === `total` ? index % 2 === 0 : measure === `ordered`,
+          })),
+        )
+      },
+    })),
+    {
+      name: `rejects wrong completed rows with legal work`,
+      history: { constructed: providerEntryConstructions[0]!.name },
+      law: `complete fixed-source window`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `completed root consumer rows`
+            ? { ...entry, value: [] }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a stopped consumer with correct rows`,
+      history: { constructed: providerEntryConstructions[0]!.name },
+      law: `fixed-source consumer health`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `completed root consumer health`
+            ? { ...entry, value: { errors: [], live: false } }
+            : entry,
+        ),
+    },
+    ...providerEntryConstructions.map(({ name }) => ({
+      name: `rejects missing receiving state ${name}`,
+      history: { constructed: name },
+      law: `constructed receiving reach`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(
+          (entry) => entry.checkpoint !== `reach` || entry.value !== name,
+        ),
+    })),
+  ],
+  timeout: 30_000,
+})
+
+/**
+ * A complete limited reply need not finish a leading tie. At initial-query
+ * readiness, core still owes the complete window over authored backend truth.
+ * Provider permutation is legal only among values equal under the ACTUAL
+ * received order terms; the numeric driver honors every term before using it.
+ *
+ * This geometry imports no optimistic-input rule, numeric work quota or
+ * initial absence premise.
+ * An empty authored window may publish no changes. Repeated unchanged public
+ * snapshots do not violate the initial-publication promise. Attached reads,
+ * delivered callbacks and settled reads remain distinct observations. Ordinary
+ * Effect startup is judged against its validated callback-visible inputs.
+ *
+ * Joined keys represent pairs; their format is implementation freedom. After
+ * freezing the target, a separate unlimited source snapshot establishes full
+ * root input before the same Collection widens or the same Effect exposes
+ * authored singleton pairs. Only those validated opaque public keys enter the
+ * independent rank/key model. The reference's order never supplies an answer.
+ */
+const initialTieArbitrary = fc.record({
+  consumer: fc.constantFrom(`collection` as const, `effect` as const),
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  width: fc.constantFrom(1 as const, 2 as const),
+  response: fc.constantFrom(`literal true` as const, `promise` as const),
+  geometry: fc.constantFrom(
+    `after rejected prefix` as const,
+    `whole source tie` as const,
+  ),
+  permutation: fc.constantFrom(
+    `ascending public key` as const,
+    `descending public key` as const,
+  ),
+  membership: fc.constantFrom(
+    `both tied eligible` as const,
+    `smaller only` as const,
+    `larger only` as const,
+    `neither tied eligible` as const,
+  ),
+  keyBase: fc.integer({ min: 1, max: 30 }),
+  keyGap: fc.integer({ min: 1, max: 5 }),
+})
+type InitialTieHistory =
+  typeof initialTieArbitrary extends fc.Arbitrary<infer H> ? H : never
+
+// Four authored roles suffice: a rejected leading group, two boundary ties,
+// and a rejected forward row. Whole-source ties are a positive neighboring
+// grammar. Keys remain numeric and distinct; at most two rows are eligible,
+// so this initial-only fixture cannot enter the legacy later-delete branch.
+function initialTieRows(history: InitialTieHistory): Array<Row> {
+  const { keyBase: lower, keyGap: gap } = history
+  const rank = (group: number) => (history.direction === `asc` ? group : -group)
+  const group = (value: number) =>
+    history.geometry === `whole source tie` ? 0 : value
+  return [
+    {
+      id: lower + 2 * gap,
+      rank: rank(group(0)),
+      eligible: false,
+      label: `rejected prefix`,
+    },
+    {
+      id: lower + gap,
+      rank: rank(group(1)),
+      eligible:
+        history.membership === `both tied eligible` ||
+        history.membership === `larger only`,
+      label: `larger tied key`,
+    },
+    {
+      id: lower,
+      rank: rank(group(1)),
+      eligible:
+        history.membership === `both tied eligible` ||
+        history.membership === `smaller only`,
+      label: `smaller tied key`,
+    },
+    {
+      id: lower + 3 * gap,
+      rank: rank(group(2)),
+      eligible: false,
+      label: `rejected forward row`,
+    },
+  ]
+}
+
+// This is the existing plain initial-window model with an explicit width.
+// It reads the complete authored backend, not provider order, installed rows,
+// continuation fields, claimed coverage or the optional missing-tie measure.
+function sameInitialTiePublicKey(
+  a: string | number,
+  b: string | number,
+): boolean {
+  return a === b || (Number.isNaN(a) && Number.isNaN(b))
+}
+function compareInitialTiePublicKeys(
+  a: string | number,
+  b: string | number,
+): number {
+  if (typeof a !== typeof b) return typeof a === `string` ? -1 : 1
+  if (sameInitialTiePublicKey(a, b)) return 0
+  if (Number.isNaN(a)) return 1
+  if (Number.isNaN(b)) return -1
+  return a < b ? -1 : 1
+}
+
+// Pair-key format remains implementation freedom. A complete post-target
+// public reference supplies only opaque key identity, not ordering or truth.
+// Authored rows and the stable-key comparison independently compute the window.
+function referenceInitialTieWindowForKeys(
+  rows: ReadonlyArray<Row>,
+  width: number,
+  direction: Scenario[`direction`],
+  keys: ReadonlyMap<number, string | number>,
+  markerIds?: ReadonlySet<number>,
+): Array<Row> {
+  return rows
+    .filter((row) => row.eligible && (!markerIds || markerIds.has(row.id)))
+    .sort(
+      (a, b) =>
+        (direction === `asc` ? a.rank - b.rank : b.rank - a.rank) ||
+        compareInitialTiePublicKeys(keys.get(a.id)!, keys.get(b.id)!),
+    )
+    .slice(0, width)
+    .map(copiedRow)
+}
+function referenceInitialTieWindow(
+  history: InitialTieHistory,
+  keys: ReadonlyMap<number, string | number>,
+): Array<Row> {
+  return referenceInitialTieWindowForKeys(
+    initialTieRows(history),
+    history.width,
+    history.direction,
+    keys,
+  )
+}
+
+const initialTieRoutes = ([`collection`, `effect`] as const).flatMap(
+  (consumer) =>
+    ([`asc`, `desc`] as const).flatMap((direction) =>
+      ([1, 2] as const).flatMap((width) =>
+        ([`literal true`, `promise`] as const).map((response) => ({
+          consumer,
+          direction,
+          width,
+          response,
+        })),
+      ),
+    ),
+)
+const initialTieState = (
+  h: Pick<InitialTieHistory, `consumer` | `direction` | `width` | `response`>,
+) =>
+  `${h.consumer} ${h.direction} width ${h.width} ${h.response} complete initial tie receiver`
+const initialTieConstructions = initialTieRoutes.map((route) => ({
+  name: initialTieState(route),
+  enters: [initialTieState(route)],
+  build: (base: InitialTieHistory): InitialTieHistory => ({
+    ...base,
+    ...route,
+    geometry: `after rejected prefix`,
+    permutation: `descending public key`,
+    membership: `both tied eligible`,
+  }),
+}))
+const initialTieMissingMeasure = `a complete finite reply left an earlier eligible equal-order key unapplied`
+const initialTiePositive: InitialTieHistory = {
+  consumer: `collection`,
+  direction: `asc`,
+  width: 1,
+  response: `literal true`,
+  geometry: `after rejected prefix`,
+  permutation: `ascending public key`,
+  membership: `both tied eligible`,
+  keyBase: 2,
+  keyGap: 1,
+}
+const initialTieWidthOne = initialTieConstructions.find(
+  (entry) =>
+    entry.name ===
+    initialTieState({
+      consumer: `collection`,
+      direction: `asc`,
+      width: 1,
+      response: `literal true`,
+    }),
+)!
+const initialTieWidthTwo = initialTieConstructions.find(
+  (entry) =>
+    entry.name ===
+    initialTieState({
+      consumer: `collection`,
+      direction: `asc`,
+      width: 2,
+      response: `literal true`,
+    }),
+)!
+const initialTieEffectWidthTwo = initialTieConstructions.find(
+  (entry) =>
+    entry.name ===
+    initialTieState({
+      consumer: `effect`,
+      direction: `asc`,
+      width: 2,
+      response: `literal true`,
+    }),
+)!
+const initialTieEmptyState = `complete empty authored initial window received`
+// Empty output is a legal neighbor, including a Collection with no changes to
+// publish. Enter it constructively instead of depending on a random mask draw.
+const initialTieEmptyConstruction = {
+  name: initialTieEmptyState,
+  enters: [initialTieWidthOne.name, initialTieEmptyState],
+  build: (base: InitialTieHistory): InitialTieHistory => ({
+    ...initialTieWidthOne.build(base),
+    membership: `neither tied eligible`,
+  }),
+}
+
+oracleProperty({
+  id: `ordered-work.initial-tie-prefix`,
+  law: {
+    statement: `A conforming ordered source may permute an equal-order leading tie within a complete finite reply; the completed initial public window still equals the full authored filter, sort and window result.`,
+    authority: `LoadSubsetOptions/CursorExpressions; ordered-subset-fulfillment-2026-11-24; ARCHITECTURE.md Ordered requests, continuation, and recovery, Nested materialization and Atomic window publication.`,
+    limits: `Four numeric authored roles with original keys1..45, eager joined eligibility, widths one/two, both directions and native Collection/Effect receivers. A post-freeze reference on the same receiver supplies only validated opaque pair keys; authored values and independent rank/key comparison supply expected windows. Collection attached/callback/settled cuts and Effect callback-visible input membership are distinct. The cursor provider honors all actual received numeric order terms before its tie permutation. No key encoding, reference-order, new Work quota, overlap restriction or optimistic-model rule.`,
+  },
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
+    'src/query/effect.ts',
+    'src/query/live-query-collection.ts',
+  ],
+  histories: {
+    arbitrary: initialTieArbitrary,
+    runs: 8,
+    fixedSeeds: [20261203],
+    states: [...initialTieRoutes.map(initialTieState), initialTieEmptyState],
+    constructed: [...initialTieConstructions, initialTieEmptyConstruction],
+    bases: 5,
+    measured: [initialTieMissingMeasure],
+    fixed: [
+      {
+        name: `provider ties align with public keys`,
+        history: initialTiePositive,
+      },
+      {
+        name: `complete whole-source tie`,
+        history: {
+          ...initialTiePositive,
+          geometry: `whole source tie`,
+          permutation: `descending public key`,
+        },
+      },
+      {
+        name: `empty authored initial window`,
+        history: { ...initialTiePositive, membership: `neither tied eligible` },
+      },
+    ],
+  },
+  resolve: (history) => ({ history }),
+  model: (plan, observations) => {
+    const keys = (
+      observations.find(
+        (entry) => entry.checkpoint === `initial tie public key reference`,
+      )?.value as
+        | {
+            keys: Array<InitialTieKeyInput>
+          }
+        | undefined
+    )?.keys
+    return {
+      judgment: recordedComparison(plan, observations),
+      keys,
+      rows: keys
+        ? referenceInitialTieWindow(
+            plan.history,
+            new Map(keys.map(({ id, key }) => [id, key])),
+          )
+        : undefined,
+    }
+  },
+  driver: async (plan, observe) => {
+    const receiving = {
+      entered: false,
+      supplied: false,
+      settled: false,
+      received: false,
+      receivedEmpty: false,
+      missingTieMeasured: false,
+    }
+    let referenceStarted = false
+    const returned = new Set<string>()
+    const entries = new ProviderEntryProbe(
+      (checkpoint, value) => {
+        observe(checkpoint, value)
+        if (referenceStarted) return
+        receiving.entered ||= checkpoint === `actual root adapter entry`
+        receiving.supplied ||= checkpoint === `authored complete root answer`
+        if (checkpoint === `selected initial provider cut`)
+          receiving.settled ||= (value as { kind: string }).kind === `settled`
+      },
+      { distinct: false },
+    )
+    // Entry facts remain diagnostic in the new geometry. The old B property's
+    // exact-demand/per-row rules and all16 constructions remain unchanged.
+    const fixtureObserve = (checkpoint: string, value: unknown) => {
+      observe(checkpoint, value)
+      if (
+        checkpoint === `initial tie phase` &&
+        (value as { phase: string }).phase === `reference`
+      )
+        referenceStarted = true
+      if (
+        checkpoint === `initial tie answer actually returned` &&
+        (value as { phase: string }).phase === `target`
+      )
+        returned.add((value as { kind: string }).kind)
+      if (checkpoint === `initial tie missing eligible ordered tie`)
+        receiving.missingTieMeasured ||= (
+          value as { earlierEligibleTieMissing: boolean }
+        ).earlierEligibleTieMissing
+    }
+    observe(`initial tie authored history`, plan.history)
+    observe(`initial tie phase`, { phase: `target` })
+    await observeComparison(plan, observe, async () => {
+      const result = await observeConsumer(
+        plan.history.consumer,
+        {
+          middleCount: 2,
+          middleEligible: false,
+          lastEligible: true,
+          tied: true,
+          direction: plan.history.direction,
+        },
+        `two-alias`,
+        false,
+        false,
+        `indexed`,
+        entries,
+        {
+          rows: initialTieRows(plan.history),
+          width: plan.history.width,
+          permutation: plan.history.permutation,
+          response: plan.history.response,
+          observe: fixtureObserve,
+        },
+      )
+      receiving.received = true
+      receiving.receivedEmpty =
+        result.rows.length === 0 && result.errors.length === 0 && result.live
+      // The receiver copied and recorded these target facts before its key
+      // reference tail. Receiving reach requires that reference to succeed too.
+    })
+    // Receiving minima do not mandate a particular acquisition strategy. A
+    // complete full-source first read may avoid the optional finite-tie fact.
+    if (
+      receiving.received &&
+      receiving.entered &&
+      receiving.supplied &&
+      receiving.settled &&
+      returned.has(plan.history.response)
+    ) {
+      observe(`reach`, initialTieState(plan.history))
+      if (
+        plan.history.membership === `neither tied eligible` &&
+        receiving.receivedEmpty
+      )
+        observe(`reach`, initialTieEmptyState)
+    }
+    if (receiving.missingTieMeasured) observe(`reach`, initialTieMissingMeasure)
+  },
+  check: (plan, observations, expected) => {
+    if (expected.judgment.kind === `violation`) return expected.judgment
+    const reference = observations.find(
+      (entry) => entry.checkpoint === `initial tie public key reference`,
+    )?.value as
+      | {
+          rows: Array<Row>
+          keys: Array<InitialTieKeyInput>
+        }
+      | undefined
+    const authored = initialTieRows(plan.history)
+    const eligibleRows = authored.filter(({ eligible }) => eligible)
+    const byId = (rows: ReadonlyArray<Row>) =>
+      [...rows].sort((a, b) => a.id - b.id)
+    const invalidReference =
+      !reference ||
+      !expected.keys ||
+      !isDeepStrictEqual(byId(reference.rows), byId(eligibleRows)) ||
+      reference.keys.length !== eligibleRows.length ||
+      new Set(reference.keys.map(({ id }) => id)).size !==
+        eligibleRows.length ||
+      new Set(reference.keys.map(({ key }) => key)).size !==
+        eligibleRows.length ||
+      reference.keys.some(
+        ({ id, key }) =>
+          !eligibleRows.some((row) => row.id === id) ||
+          (typeof key !== `string` && typeof key !== `number`),
+      )
+    if (invalidReference)
+      return {
+        kind: `violation`,
+        law: `initial tie public key input`,
+        checkpoint: `initial tie public key reference`,
+        difference: `The post-target public reference did not establish every authored eligible pair's distinct opaque key`,
+      }
+    const keys = new Map(expected.keys!.map(({ id, key }) => [id, key]))
+    const wanted = expected.rows!
+    const rows = observations.find(
+      (entry) => entry.checkpoint === `completed initial tie rows`,
+    )
+    const sameWindow = (actual: unknown, expectedRows: ReadonlyArray<Row>) =>
+      Array.isArray(actual) &&
+      isDeepStrictEqual(
+        plan.history.consumer === `effect` ? byId(actual) : actual,
+        plan.history.consumer === `effect` ? byId(expectedRows) : expectedRows,
+      )
+    if (!sameWindow(rows?.value, wanted))
+      return {
+        kind: `violation`,
+        law: `complete initial tie window`,
+        checkpoint: `completed initial tie rows`,
+        difference: `Expected ${JSON.stringify(wanted)}, observed ${JSON.stringify(rows?.value)}`,
+      }
+    const snapshots = observations.find(
+      (entry) => entry.checkpoint === `initial tie public snapshots`,
+    )?.value as
+      | {
+          consumer: `collection` | `effect`
+          synchronous: boolean
+          cuts: Array<InitialTiePublicCut>
+        }
+      | undefined
+    const publicationViolation = (difference: string) => ({
+      kind: `violation` as const,
+      law: `complete initial tie publication`,
+      checkpoint: `initial tie public snapshots`,
+      difference,
+    })
+    if (
+      !snapshots ||
+      !Array.isArray(snapshots.cuts) ||
+      !snapshots.cuts.some(({ cut }) => cut === `settled`) ||
+      (plan.history.consumer === `collection` &&
+        !snapshots.cuts.some(({ cut }) => cut === `attached`))
+    )
+      return publicationViolation(
+        `A required attached or settled public snapshot was not recorded`,
+      )
+    let complete = wanted.length === 0
+    for (const cut of snapshots.cuts) {
+      if (cut.phase !== `target`)
+        return publicationViolation(
+          `Reference work entered the frozen target trace`,
+        )
+      if (
+        cut.keys.length !== cut.rows.length ||
+        new Set(cut.keys.map(({ id }) => id)).size !== cut.rows.length ||
+        cut.keys.some(
+          ({ id, key }) =>
+            !cut.rows.some((row) => row.id === id) ||
+            !keys.has(id) ||
+            !sameInitialTiePublicKey(keys.get(id)!, key),
+        )
+      )
+        return publicationViolation(
+          `A target public key differs from its same-receiver reference identity`,
+        )
+      if (snapshots.consumer === `collection`) {
+        // Every nonempty startup read is already atomic. An attached complete
+        // read forbids a later empty callback even if no earlier callback ran.
+        const owesComplete =
+          complete ||
+          cut.rows.length > 0 ||
+          cut.cut === `settled` ||
+          (cut.cut === `attached` && snapshots.synchronous)
+        if (owesComplete && !sameWindow(cut.rows, wanted))
+          return publicationViolation(
+            `A public Collection read differs from its complete initial window`,
+          )
+        if (cut.cut === `attached` && snapshots.synchronous && !cut.ready)
+          return publicationViolation(
+            `Literal-true initial acquisition did not reach the synchronous readiness cut`,
+          )
+        complete ||= sameWindow(cut.rows, wanted)
+      } else {
+        // Ordinary startup may replace membership. Its expected value comes
+        // from actual public inputs visible inside that callback, independently
+        // validated against authored rows; Map/event iteration order is free.
+        const validSource =
+          new Set(cut.sourceRows.map(({ id }) => id)).size ===
+            cut.sourceRows.length &&
+          cut.sourceRows.every((row) =>
+            authored.some((truth) => isDeepStrictEqual(row, truth)),
+          )
+        const validMarkers =
+          new Set(cut.markerRows.map(({ id }) => id)).size ===
+            cut.markerRows.length &&
+          cut.markerRows.every(
+            (row) =>
+              row.id === row.rowId &&
+              eligibleRows.some(({ id }) => id === row.id),
+          )
+        if (!validSource || !validMarkers)
+          return publicationViolation(
+            `An Effect callback's public input facts contradict authored truth`,
+          )
+        const current = referenceInitialTieWindowForKeys(
+          cut.sourceRows,
+          plan.history.width,
+          plan.history.direction,
+          keys,
+          new Set(cut.markerRows.map(({ rowId }) => rowId)),
+        )
+        if (!sameWindow(cut.rows, current))
+          return publicationViolation(
+            `An Effect callback differs from its validated publicly visible inputs`,
+          )
+      }
+    }
+    const health = observations.find(
+      (entry) => entry.checkpoint === `completed initial tie health`,
+    )?.value as { errors: Array<string>; live: boolean } | undefined
+    if (!health || health.errors.length > 0 || !health.live)
+      return {
+        kind: `violation`,
+        law: `initial tie consumer health`,
+        checkpoint: `completed initial tie health`,
+        difference: `Expected a live consumer without errors, observed ${JSON.stringify(health)}`,
+      }
+    if (
+      !observations.some(
+        (entry) =>
+          entry.checkpoint === `reach` &&
+          entry.value === initialTieState(plan.history),
+      )
+    )
+      return {
+        kind: `violation`,
+        law: `constructed receiving reach`,
+        checkpoint: `reach`,
+        difference: `No actual complete initial-tie receiver for ${initialTieState(plan.history)}`,
+      }
+    if (
+      plan.history.membership === `neither tied eligible` &&
+      !observations.some(
+        (entry) =>
+          entry.checkpoint === `reach` && entry.value === initialTieEmptyState,
+      )
+    )
+      return {
+        kind: `violation`,
+        law: `constructed receiving reach`,
+        checkpoint: `reach`,
+        difference: `No actual complete empty initial-tie receiver`,
+      }
+    return { kind: `pass` }
+  },
+  calibrations: [
+    ...[initialTieWidthOne, initialTieWidthTwo].map(({ name }) => ({
+      name: `rejects a missing earlier eligible tie key in ${name}`,
+      history: { constructed: name },
+      law: `complete initial tie window`,
+      corrupt: (
+        trace: ReadonlyArray<Observation>,
+        plan: { history: InitialTieHistory },
+      ) => {
+        const lower = plan.history.keyBase
+        const keyInput = trace.find(
+          (entry) => entry.checkpoint === `initial tie public key reference`,
+        )?.value as { keys: Array<InitialTieKeyInput> }
+        const correct = referenceInitialTieWindow(
+          plan.history,
+          new Map(keyInput.keys.map(({ id, key }) => [id, key])),
+        )
+        const omitted = correct[0]?.id ?? lower
+        const wrong = correct.filter(({ id }) => id !== omitted)
+        if (plan.history.width === 1)
+          wrong.push(
+            initialTieRows(plan.history).find(
+              (row) => row.eligible && row.id !== omitted,
+            )!,
+          )
+        // The wrong public result wins over a simultaneously absent receiving
+        // label, calibrating result-before-reach judgment with the same model.
+        return trace
+          .filter((entry) => entry.checkpoint !== `reach`)
+          .map((entry) =>
+            entry.checkpoint === `completed initial tie rows`
+              ? { ...entry, value: wrong }
+              : entry,
+          )
+      },
+    })),
+    {
+      name: `rejects an earlier wrong-key public window even when final rows are correct`,
+      history: { constructed: initialTieWidthOne.name },
+      law: `complete initial tie publication`,
+      corrupt: (trace, plan) => {
+        const keyInput = trace.find(
+          (entry) => entry.checkpoint === `initial tie public key reference`,
+        )?.value as { keys: Array<InitialTieKeyInput> }
+        const correct = referenceInitialTieWindow(
+          plan.history,
+          new Map(keyInput.keys.map(({ id, key }) => [id, key])),
+        )
+        const wrong = initialTieRows(plan.history).find(
+          (row) => row.eligible && row.id !== correct[0]!.id,
+        )!
+        return trace.map((entry) => {
+          if (entry.checkpoint !== `initial tie public snapshots`) return entry
+          const value = entry.value as {
+            consumer: `collection`
+            cuts: Array<InitialTiePublicCut>
+          }
+          return {
+            ...entry,
+            value: {
+              ...value,
+              cuts: value.cuts.map((cut) =>
+                cut.cut === `attached` ? { ...cut, rows: [wrong] } : cut,
+              ),
+            },
+          }
+        })
+      },
+    },
+    ...[`missing attached snapshot`, `empty after complete`].map(
+      (corruption) => ({
+        name: `rejects ${corruption} for a nonempty initial Collection window`,
+        history: { constructed: initialTieWidthOne.name },
+        law: `complete initial tie publication`,
+        corrupt: (trace: ReadonlyArray<Observation>) => {
+          return trace.map((entry) => {
+            if (entry.checkpoint !== `initial tie public snapshots`)
+              return entry
+            const value = entry.value as {
+              consumer: `collection`
+              cuts: Array<InitialTiePublicCut>
+            }
+            const attached = value.cuts.find(({ cut }) => cut === `attached`)!
+            const cuts =
+              corruption === `missing attached snapshot`
+                ? value.cuts.filter(({ cut }) => cut !== `attached`)
+                : [
+                    attached,
+                    { ...attached, cut: `callback`, rows: [] },
+                    ...value.cuts.filter(({ cut }) => cut !== `attached`),
+                  ]
+            return { ...entry, value: { ...value, cuts } }
+          })
+        },
+      }),
+    ),
+    {
+      name: `rejects an Effect callback unsupported by its public inputs`,
+      history: { constructed: initialTieEffectWidthTwo.name },
+      law: `complete initial tie publication`,
+      corrupt: (trace) => {
+        return trace.map((entry) => {
+          if (entry.checkpoint !== `initial tie public snapshots`) return entry
+          const value = entry.value as {
+            consumer: `effect`
+            cuts: Array<InitialTiePublicCut>
+          }
+          const settled = value.cuts.find(({ cut }) => cut === `settled`)!
+          return {
+            ...entry,
+            value: {
+              ...value,
+              cuts: [...value.cuts, { ...settled, cut: `callback`, rows: [] }],
+            },
+          }
+        })
+      },
+    },
+    {
+      name: `rejects a missing complete empty receiving state`,
+      history: { constructed: initialTieEmptyState },
+      law: `constructed receiving reach`,
+      corrupt: (trace) =>
+        trace.filter(
+          (entry) =>
+            entry.checkpoint !== `reach` ||
+            entry.value !== initialTieEmptyState,
+        ),
+    },
+    ...initialTieConstructions.map(({ name }) => ({
+      name: `rejects missing initial-tie receiving route ${name}`,
+      history: { constructed: name },
+      law: `constructed receiving reach`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(
+          (entry) => entry.checkpoint !== `reach` || entry.value !== name,
+        ),
+    })),
+  ],
+  timeout: 30_000,
+})
+
+/**
+ * A real on-demand marker source can reject two or more distinct root ranks
+ * before the second eligible endpoint. Both sources answer their received scope
+ * completely. The same authored filter/sort/window and general root-entry bound
+ * apply; an early full-source answer remains legal. This strengthens receiving
+ * histories, not the product contract or the underfilled quota domain.
+ */
+const joinedContinuationArbitrary = fc.record({
+  middleCount: fc.integer({ min: 2, max: 4 }),
+  consumer: fc.constantFrom(`collection` as const, `effect` as const),
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+})
+type JoinedContinuationHistory =
+  typeof joinedContinuationArbitrary extends fc.Arbitrary<infer H> ? H : never
+const joinedContinuationRoutes = ([`collection`, `effect`] as const).flatMap(
+  (consumer) =>
+    ([`asc`, `desc`] as const).map((direction) => ({
+      consumer,
+      direction,
+    })),
+)
+const joinedContinuationConstructions = joinedContinuationRoutes.map(
+  (route) => ({
+    name: joinedContinuationState(route),
+    enters: [joinedContinuationState(route)],
+    build: (base: JoinedContinuationHistory): JoinedContinuationHistory => ({
+      ...base,
+      ...route,
+    }),
+  }),
+)
+
+oracleProperty({
+  id: `ordered-work.fixed-source-joined-continuation`,
+  law: {
+    statement: `Fixed-source initial acquisition with on-demand joined eligibility settles the independently recomputed complete ordered window after its reachable root and marker answers apply and fulfill, within the existing general root-entry Work bound.`,
+    authority: `ordered-work.fixed-source-provider-entry's complete far-eligible window and general 3*N+2 request bound; ARCHITECTURE.md Ordered requests, continuation, and recovery, Atomic window publication and Initial readiness; normative laws 7, 9 and 10.`,
+    limits: `Controlled core Collection/Effect receivers with native numeric rank indexes, width two, distinct ranks, two eligible endpoints and two through four rejected middle rows. Marker adapter entries do not count toward root Work. No required cursor, page shape, request strategy, exact first-page count, overlap, mutation, move, replay, transport, external provider or real-host claim. Eager/full-source alternatives remain legal.`,
+  },
+  owns: [
+    'src/query/live/ordered-source-loader.ts',
+    'src/collection/subscription.ts',
+    'src/collection/ordered-snapshots.ts',
+    'src/query/effect.ts',
+    'src/query/live-query-collection.ts',
+  ],
+  histories: {
+    arbitrary: joinedContinuationArbitrary,
+    runs: 8,
+    fixedSeeds: [20261203],
+    bases: 5,
+    states: joinedContinuationRoutes.map(joinedContinuationState),
+    constructed: joinedContinuationConstructions,
+  },
+  resolve: (history): ProviderEntryPlan => ({
+    history: { ...history, tied: false, lastEligible: true },
+    joinedContinuation: true,
+  }),
+  model: modelProviderEntry,
+  driver: receiveProviderEntry,
+  check: checkProviderEntry,
+  calibrations: [
+    ...[
+      [`joined marker adapter answer fulfilled`],
+      [
+        `joined marker answer applied`,
+        `joined marker adapter answer fulfilled`,
+      ],
+    ].map((checkpoints) => ({
+      name: `rejects joined facts established after the actual comparison cut: ${checkpoints.join(` and `)}`,
+      history: { constructed: joinedContinuationConstructions[0]!.name },
+      law: `joined receiving evidence`,
+      corrupt: (trace: ReadonlyArray<Observation>) => {
+        const moved = trace.filter((entry) =>
+          checkpoints.includes(entry.checkpoint),
+        )
+        const kept = trace.filter(
+          (entry) => !checkpoints.includes(entry.checkpoint),
+        )
+        const cut = kept.findIndex(
+          (entry) =>
+            entry.checkpoint === `joined continuation comparison input frozen`,
+        )
+        return [...kept.slice(0, cut + 1), ...moved, ...kept.slice(cut + 1)]
+      },
+    })),
+    {
+      name: `rejects missing far eligible rows with legal root work`,
+      history: { constructed: joinedContinuationConstructions[0]!.name },
+      law: `complete fixed-source window`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `completed root consumer rows`
+            ? { ...entry, value: (entry.value as Array<Row>).slice(0, 1) }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a stopped joined receiver with correct rows`,
+      history: { constructed: joinedContinuationConstructions[0]!.name },
+      law: `fixed-source consumer health`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `completed root consumer health`
+            ? { ...entry, value: { errors: [], live: false } }
+            : entry,
+        ),
+    },
+    ...joinedContinuationConstructions.map(({ name }) => ({
+      name: `rejects missing joined receiving state ${name}`,
+      history: { constructed: name },
+      law: `constructed receiving reach`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(
+          (entry) => entry.checkpoint !== `reach` || entry.value !== name,
+        ),
+    })),
+    ...[
+      `joined continuation native root index`,
+      `joined continuation comparison input frozen`,
+      `root answer commit receipt`,
+      `complete root answer applied`,
+      `joined marker adapter entry`,
+      `joined marker complete answer`,
+      `joined marker commit receipt`,
+      `joined marker answer applied`,
+      `joined marker adapter answer fulfilled`,
+    ].map((checkpoint) => ({
+      name: `rejects missing actual joined premise ${checkpoint}`,
+      history: { constructed: joinedContinuationConstructions[0]!.name },
+      law: `joined receiving evidence`,
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter((entry) => entry.checkpoint !== checkpoint),
+    })),
+  ],
+  timeout: 30_000,
 })

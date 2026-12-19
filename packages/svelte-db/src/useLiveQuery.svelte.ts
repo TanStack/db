@@ -559,10 +559,14 @@ export function useLiveQuery(
 
   // Source notifications write Svelte state. Apply moves outside the derived
   // input. Client-backed moves replace the observer for the new page hash;
-  // other window moves retain it.
+  // other window moves retain it. A move applies once: an unchanged client key
+  // returns the same binding after a rejected read, and replaying its move
+  // would undo a later imperative window change.
   $effect.pre(() => {
     const next = resolved
-    untrack(() => next.move?.())
+    const move = next.move
+    next.move = undefined
+    untrack(() => move?.())
   })
   const observerInput = $derived.by(() => {
     const next = resolved

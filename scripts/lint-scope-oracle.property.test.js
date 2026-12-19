@@ -68,7 +68,11 @@
  * outer plugin lints, or while it finds the merge-base, puts the line that
  * names that plugin before the failure line. A form
  * that lints no file cannot meet the rule's error, so it answers as a clean
- * run does.
+ * run does. Without `main`, an edit hook or a named run still lints what it
+ * would lint with `main`, and only the unit-test ratchet, which compares with
+ * the merge-base, adds its failure line beside those reports; a hook with that
+ * line alone hands it to the agent without blocking. An oracle file whose name
+ * holds a character that git quotes is selected like any other.
  *
  * Authority: AGENTS.md "Lint feedback while you work" says the hooks and
  * `pnpm lint:changed` return the oracle reports for the files that were edited,
@@ -112,7 +116,9 @@
  * The pre-commit leg is covered only by the script's file selection: the glob in
  * lint-staged.config.js is not evaluated here. A session works in the launch
  * checkout or in one worktree at `.worktrees/wt`, and a launch checkout can hold
- * one scratch directory. The hooks always pass `cwd`, and the hook process runs
+ * one scratch directory. The edit hook's input names the checkout by its real
+ * path or through a symlink to the launch checkout; the other hooks use the
+ * real path. The hooks always pass `cwd`, and the hook process runs
  * in the launch checkout: a hook input without `cwd` is not generated, and
  * neither is a worktree outside the launch checkout or one whose branch has no
  * copy of the script. A plugin change is a lockfile edit together with the
@@ -394,6 +400,20 @@ const skeletonArbitrary = fc.record({
   // Whether a failure's stop hook input says that a stop hook already
   // continued this turn. Drawn last, so the fields above keep their draws.
   stopHookActive: fc.boolean(),
+  // The spelling of the checkout's path in the edit hook's input: its real
+  // path, or a symlink to it, as macOS's `/tmp` is. Drawn last, so the fields
+  // above keep their draws.
+  hookSpelling: fc.oneof(
+    { weight: 3, arbitrary: fc.constant(`real`) },
+    { weight: 1, arbitrary: fc.constant(`link`) },
+  ),
+  // Whether the last of two or more oracle files has a name with a character
+  // that git quotes in its default output. Drawn last, so the fields above
+  // keep their draws.
+  quotedName: fc.oneof(
+    { weight: 3, arbitrary: fc.constant(false) },
+    { weight: 1, arbitrary: fc.constant(true) },
+  ),
 })
 
 function programOf({ shape, ...skeleton }) {
@@ -505,6 +525,14 @@ const constructions = [
     fault,
     stopHookActive: true,
   })),
+  // Without `main`, an edit to an oracle file still lints it.
+  (skeleton) => ({
+    ...skeleton,
+    dependencies: `installed`,
+    worktreeInstall: `own`,
+    fault: `no-main`,
+    hookKind: `oracle`,
+  }),
 ]
 
 function quietOuter(skeleton) {
@@ -625,7 +653,11 @@ function buildProgram(skeleton) {
   const oracles = skeleton.oracles.map((oracle, index) => ({
     // The rule skips basenames that start with `oracle-`, which are its own
     // machinery, so generated oracle files use another prefix.
-    name: `case-${index}-oracle.test.${oracle.extension}`,
+    name: `${
+      skeleton.quotedName && index > 0 && index === skeleton.oracles.length - 1
+        ? `cäse`
+        : `case`
+    }-${index}-oracle.test.${oracle.extension}`,
     kind: `oracle`,
     untracked: oracle.untracked,
     // An untracked file is new, so it has no separate edit.
@@ -740,6 +772,7 @@ function buildProgram(skeleton) {
         : `none`,
     faultValue: skeleton.faultValue,
     stopHookActive: skeleton.stopHookActive,
+    hookSpelling: skeleton.hookSpelling ?? `real`,
     edges,
     reexports,
     modules,
@@ -992,6 +1025,47 @@ function continuedStop(program, event) {
   )
 }
 
+/**
+ * What an edit hook or a named run owes without `main`, as `{ linted, blocks,
+ * failure }`, where `failure` is the channel of the failure line: `stderr`,
+ * `agent` (a Claude edit hook's `hookSpecificOutput.additionalContext`), or
+ * `none`. It lints what it would lint with `main`. The unit-test ratchet
+ * compares with the merge-base, so when the files include a module it adds
+ * the line that says it could not run, beside any lint reports on stderr. A
+ * hook that has only that line hands it to the agent without blocking. A
+ * lockfile edit is compared with the merge-base too, unless the settings
+ * module is edited as well, so then the whole run fails in one line.
+ */
+function withoutMain(program, files, format) {
+  const alone = format === `text` ? `stderr` : `agent`
+  if (files.includes(LOCKFILE) && !files.includes(SETTINGS))
+    return { linted: [], blocks: format === `text`, failure: alone }
+  const linted = predictSelected(program, files)
+  const fails = files.some((file) => /\.[cm]?[jt]sx?$/.test(file))
+  return {
+    linted,
+    blocks: linted.length > 0 || (format === `text` && fails),
+    failure: !fails ? `none` : linted.length > 0 ? `stderr` : alone,
+  }
+}
+
+/** A run as `withoutMain` describes it; any other channel is `elsewhere`. */
+function summarizedRun(run) {
+  const agent = run.stdout?.hookSpecificOutput?.additionalContext
+  const failure = run.stderr.includes(FAILURE_LINE)
+    ? `stderr`
+    : typeof agent === `string` && agent.split(`\n`).includes(FAILURE_LINE)
+      ? `agent`
+      : JSON.stringify(run).includes(FAILURE_PREFIX)
+        ? `elsewhere`
+        : `none`
+  return {
+    linted: reportedOracles(run.stderr).oracles,
+    blocks: run.exit === `nonzero`,
+    failure,
+  }
+}
+
 /** The run that each failure owes, by the form's name. */
 function predictFaults(program) {
   const runs = {}
@@ -1018,6 +1092,10 @@ function predictFaults(program) {
     : [FAILURE_LINE]
   const cliThrown = { ...CLI_FAILURE, stderr: thrown }
   if (fault === `no-main`) {
+    const scopes = editedByScope(program)
+    runs[`claude-edit`] = withoutMain(program, scopes.hook, `hook`)
+    if (scopes.named.length > 0)
+      runs.named = withoutMain(program, scopes.named, `text`)
     runs.changed = cliThrown
     runs[`run-budgets`] = CLI_FAILURE
     for (const format of HOOK_FORMATS)
@@ -1175,6 +1253,7 @@ let pluginPackage
 let settingsFile
 let feedbackScript
 let runCountScript
+let ratchetScript
 let loadFailureModule
 let gitignoreFile
 
@@ -1191,6 +1270,7 @@ beforeAll(() => {
     process.env.LINT_SCOPE_SCRIPT ??
     join(repoRoot, `scripts`, `agent-lint-feedback.mjs`)
   runCountScript = join(repoRoot, `scripts`, `check-oracle-run-counts.mjs`)
+  ratchetScript = join(repoRoot, `scripts`, `check-new-unit-tests.mjs`)
   loadFailureModule = join(repoRoot, `scripts`, `lint-load-failure.mjs`)
   gitignoreFile =
     process.env.LINT_SCOPE_GITIGNORE ?? join(repoRoot, `.gitignore`)
@@ -1321,6 +1401,10 @@ function repositoryOf(program) {
   writeFileSync(
     join(launch, `scripts`, `lint-load-failure.mjs`),
     readFileSync(loadFailureModule, `utf8`),
+  )
+  writeFileSync(
+    join(launch, `scripts`, `check-new-unit-tests.mjs`),
+    readFileSync(ratchetScript, `utf8`),
   )
   for (const module of program.modules) {
     if (!module.untracked)
@@ -1466,11 +1550,18 @@ function spawnCli(cwd, script, args, input) {
   })
 }
 
+const ratchetLine = / \(unit-test-ratchet\)$/
+
 function interpretCli(result, args, { launch, checkout }) {
   const named = (line) =>
     line.split(checkout).join(`<checkout>`).split(launch).join(`<launch>`)
   const isNotice = (line) => line.startsWith(NOTICE_PREFIX)
-  const all = result.stderr.split(`\n`).filter(Boolean)
+  // The unit-test ratchet's reports belong to scripts.unit-test-ratchet, which
+  // judges them; the oracle files that a scope lints are judged by the
+  // plugin's reports, which accompany each of them here.
+  const all = result.stderr
+    .split(`\n`)
+    .filter((line) => line !== `` && !ratchetLine.test(line))
   const lines = all.filter((line) => !isNotice(line))
   const notices = all.filter(isNotice)
   const hook = args.includes(`--format=claude`)
@@ -1697,6 +1788,18 @@ function observedFaults(program, repository) {
     }
   }
   if (fault === `no-main`) {
+    const { named } = editedByScope(program)
+    runs[`claude-edit`] = summarizedRun(hook(`claude`, `edit`))
+    if (named.length > 0)
+      runs.named = summarizedRun(
+        runRaw(
+          checkout,
+          own,
+          [`--format=text`, ...named.map((name) => pathOf(name))],
+          ``,
+          repository,
+        ),
+      )
     runs.changed = runRaw(checkout, own, [`--format=text`], ``, repository)
     runs[`run-budgets`] = runBudgets(repository)
     for (const format of HOOK_FORMATS)
@@ -1768,6 +1871,13 @@ async function observedSelections(program) {
     const scopes = editedByScope(program)
     const own = join(checkout, `scripts`, `agent-lint-feedback.mjs`)
     const launchScript = join(launch, `scripts`, `agent-lint-feedback.mjs`)
+    // The edit hook's input may name the checkout through a symlink to the
+    // launch checkout, which holds it.
+    if (program.hookSpelling === `link`) symlinkSync(launch, `${launch}-link`)
+    const spelled = (path) =>
+      program.hookSpelling === `link`
+        ? `${launch}-link${path.slice(launch.length)}`
+        : path
     // The four runs read the checkouts and write nothing, so they run at once.
     // Every run settles before the launch checkout is removed, and the first
     // failure is thrown as before.
@@ -1789,8 +1899,8 @@ async function observedSelections(program) {
         launchScript,
         [`--format=claude`, `--event=edit`],
         JSON.stringify({
-          cwd: checkout,
-          tool_input: { file_path: pathOf(program.hookTarget) },
+          cwd: spelled(checkout),
+          tool_input: { file_path: spelled(pathOf(program.hookTarget)) },
         }),
         repository,
       ),
@@ -1818,6 +1928,7 @@ async function observedSelections(program) {
         : undefined,
     }
   } finally {
+    rmSync(`${launch}-link`, { force: true })
     rmSync(launch, { recursive: true, force: true })
   }
 }
@@ -1944,6 +2055,9 @@ const STATES = [
   `hook-production`,
   `hook-production-boundary`,
   `hook-rule`,
+  `linked-hook-path`,
+  `quoted-oracle-name`,
+  `no-main-edit-lints`,
   `worktree-session`,
   `worktree-own-rule`,
   `worktree-outer-plugin`,
@@ -2002,6 +2116,12 @@ function recordStates(program, observe) {
   }
   if (program.fault !== `none`) {
     states.add(`${program.fault}-fault`)
+    if (
+      program.fault === `no-main` &&
+      withoutMain(program, editedByScope(program).hook, `hook`).linted.length >
+        0
+    )
+      states.add(`no-main-edit-lints`)
     if (program.outerInstall && program.fault === `lint-error`)
       states.add(`outer-plugin-lint-error`)
     if (continuedStop(program, `stop`))
@@ -2087,6 +2207,24 @@ function recordStates(program, observe) {
   states.add(`hook-${target?.kind ?? `rule`}`)
   if (target?.kind === `production` && states.has(`production-boundary`))
     states.add(`hook-production-boundary`)
+  // A name that git quotes in its default output is read in its own spelling.
+  if (
+    program.oracles.some((oracle) => oracle.name.startsWith(`cäse`)) &&
+    [...Object.values(editedByScope(program))].some((files) =>
+      predictSelected(program, files).some((name) => name.startsWith(`cäse`)),
+    )
+  )
+    states.add(`quoted-oracle-name`)
+  // An edit named through a symlink selects what the real path selects: the
+  // import graph, the settings module, and the lockfile are all named by the
+  // checkout's real path.
+  if (
+    program.hookSpelling === `link` &&
+    program.dependencies === `installed` &&
+    program.fault === `none` &&
+    predictSelected(program, editedByScope(program).hook).length > 0
+  )
+    states.add(`linked-hook-path`)
   if (program.session === `worktree`) {
     states.add(`worktree-session`)
     if (program.outerInstall) {
@@ -2161,6 +2299,7 @@ const constructedStates = [
   `outer-plugin-lint-error`,
   `unknown-option-continued-stop`,
   `no-main-continued-stop`,
+  `no-main-edit-lints`,
 ]
 
 oracleProperty({

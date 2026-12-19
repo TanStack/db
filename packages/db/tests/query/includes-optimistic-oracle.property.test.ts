@@ -867,7 +867,9 @@ async function judgeHeldRepairSnapshot(): Promise<void> {
         rows: Array<PublishedRoot>,
         events: typeof callbacks,
       ) => {
-        expect(rows).toEqual(after)
+        oracleAssertion(`includes-optimistic.held-repair: published rows`, () =>
+          expect(rows).toEqual(after),
+        )
         expect(events).toEqual(expectedPublication)
       }
       // A repair that drops the optimistic snapshot or retracts the root

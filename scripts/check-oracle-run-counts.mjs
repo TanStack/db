@@ -162,7 +162,9 @@ class SourceReader {
           : tsParser.parse(text, {
               range: true,
               loc: true,
-              jsx: /\.[jt]sx$/.test(file),
+              // TypeScript's own extensions forbid JSX, so `<T>value` stays
+              // a cast; JavaScript may hold JSX.
+              jsx: !/\.[cm]?ts$/.test(file),
             }),
       )
     }

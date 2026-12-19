@@ -69,9 +69,9 @@
     }
   },
   "devDependencies": {
-    "@tauri-apps/plugin-sql": "^2.6.0",
+    "@tauri-apps/plugin-sql": "^2.7.0",
     "@types/better-sqlite3": "^7.6.13",
-    "@vitest/coverage-istanbul": "^5.1.0",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "better-sqlite3": "^12.11.1"
   }
 }

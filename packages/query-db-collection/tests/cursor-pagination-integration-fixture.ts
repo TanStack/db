@@ -4,10 +4,13 @@ import {
   createLiveQueryCollection,
 } from '@tanstack/db'
 import { QueryClient } from '@tanstack/query-core'
-import { expect } from 'vitest'
 import { createDeferred } from '../../db/src/deferred.js'
 import { createCursorPager, queryCollectionOptions } from '../src/index.js'
 import { createBackend } from './cursor-pagination/backend.js'
+import {
+  validateFixtureCursor,
+  validateFixtureOrder,
+} from './cursor-pagination-integration-checks-oracle.js'
 import type { Row, Scope } from './cursor-pagination/model-oracle.js'
 
 // Shared fixture for the cursor adapter integration tests. The law is owned by
@@ -87,28 +90,10 @@ export function createFixture(
         }
         if (options?.cursor) {
           cursorRequestCount++
-          expect(options.cursor.whereCurrent).toMatchObject({
-            type: `func`,
-            name: `eq`,
-            args: [
-              { type: `ref`, path: [`rank`] },
-              { type: `val`, value: expect.any(Number) },
-            ],
-          })
-          expect(options.cursor.whereFrom).toMatchObject({
-            type: `func`,
-            name: scope.descending ? `lt` : `gt`,
-            args: [
-              { type: `ref`, path: [`rank`] },
-              { type: `val`, value: expect.any(Number) },
-            ],
-          })
+          validateFixtureCursor(options.cursor, scope.descending, rows)
         }
         if (options?.orderBy) {
-          expect(options.orderBy).toMatchObject([
-            { expression: { path: [`rank`] }, compareOptions: { direction } },
-            { expression: { path: [`id`] }, compareOptions: { direction } },
-          ])
+          validateFixtureOrder(options.orderBy, scope.descending)
         }
         const window = { offset: options?.offset ?? 0, limit: options?.limit }
         requests.push(window)

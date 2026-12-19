@@ -18,13 +18,14 @@
 import { DEFAULT_COMPARE_OPTIONS } from '../utils.js'
 import { ReverseIndex } from '../indexes/reverse-index.js'
 import { hasVirtualPropPath } from '../virtual-props.js'
+import { createFilterFunctionFromExpression } from '../collection/change-events.js'
 import {
   readExactBucket,
   reversedRangeOperation,
   supportsOrderedIndexStructure,
   supportsOrderedRange,
 } from '../indexes/index-runtime.js'
-import { makeComparator } from './comparison.js'
+import { ascComparator } from './comparison.js'
 import type { CompareOptions } from '../query/builder/types.js'
 import type {
   IndexReader,
@@ -34,6 +35,7 @@ import type {
 import type { RangeQueryOptions } from '../indexes/btree-index.js'
 import type { BasicExpression } from '../query/ir.js'
 import type { CollectionLike } from '../types.js'
+import type { CollectionImpl } from '../collection/index.js'
 
 export { supportsOrderedIndexStructure, supportsOrderedRange }
 
@@ -55,6 +57,57 @@ export interface OptimizationResult<TKey> {
 type IndexedMatch<TKey> = {
   matchingKeys: KeyBucket<TKey>
   isExact: boolean
+}
+
+/**
+ * Read through a leading value already admitted for finite continuation.
+ * The loader completes an inexpressible boundary before it can count a prefix.
+ */
+export function readOrderedPrefixKeys<TKey extends string | number>(
+  index: IndexReader<TKey>,
+  value: unknown,
+  nullsFirst: boolean,
+): Set<TKey> {
+  const reversed = index instanceof ReverseIndex
+  // A reverse reader's physical nullish group is at the opposite end.
+  // Exclude that later group by bounds, without materializing its keys.
+  if (reversed && !nullsFirst)
+    return index.rangeQuery({
+      from: undefined,
+      fromInclusive: false,
+      to: value,
+    })
+  const keys = index.rangeQuery({ to: value })
+  // Combine the required prefix without changing either input range.
+  return reversed
+    ? new Set([...keys, ...index.rangeQuery({ from: undefined })])
+    : keys
+}
+
+/**
+ * Count source rows through a leading value in index order: visible rows that
+ * match the predicate, without an optimistic overlay. Only source rows can
+ * establish a provider offset.
+ */
+export function countOrderedPrefixRows<TKey extends string | number>(
+  index: IndexReader<TKey>,
+  value: unknown,
+  nullsFirst: boolean,
+  collection: Pick<CollectionImpl<any, TKey>, `get` | `_hasOptimisticOverlay`>,
+  where?: BasicExpression<boolean>,
+): number {
+  const matches = where ? createFilterFunctionFromExpression(where) : undefined
+  let count = 0
+  for (const key of readOrderedPrefixKeys(index, value, nullsFirst)) {
+    const row = collection.get(key)
+    if (
+      row !== undefined &&
+      (matches?.(row) ?? true) &&
+      !collection._hasOptimisticOverlay(key)
+    )
+      count++
+  }
+  return count
 }
 
 /** Finds the first usable index matching a field path and comparison options. */
@@ -80,12 +133,34 @@ export function findIndexForField<TKey extends string | number>(
       const reader = !index.matchesDirection(compareOpts.direction)
         ? // Reversing the index also reverses where it keeps nulls, so the
           // reader moves them back to the requested end.
-          new ReverseIndex(index, compareOpts.nulls === `first`)
+          new ReverseIndex(index, compareOpts.nulls === `first`, true)
         : index
       if (!canUse || canUse(reader)) return reader
     }
   }
   return undefined
+}
+
+/** Predicate ranges use ascending value order; physical null placement is free. */
+function findPredicateIndex<T extends object, TKey extends string | number>(
+  collection: CollectionLike<T, TKey>,
+  fieldPath: Array<string>,
+  canUse?: (index: IndexReader<TKey>) => boolean,
+): IndexReader<TKey> | undefined {
+  const options = {
+    ...DEFAULT_COMPARE_OPTIONS,
+    ...collection.compareOptions,
+    direction: `asc` as const,
+  }
+  return (
+    findIndexForField(collection, fieldPath, options, canUse) ??
+    findIndexForField(
+      collection,
+      fieldPath,
+      { ...options, nulls: options.nulls === `first` ? `last` : `first` },
+      canUse,
+    )
+  )
 }
 
 /**
@@ -293,65 +368,75 @@ function optimizeCompoundRangeQuery<
 
   // Check if we have multiple operations on the same field
   for (const [fieldKey, operations] of fieldOperations) {
-    if (operations.length >= 2) {
-      const fieldPath = JSON.parse(fieldKey) as Array<string>
-      const index = findIndexForField(collection, fieldPath)
+    if (operations.length < 2) continue
+    const fieldPath = JSON.parse(fieldKey) as Array<string>
+    // Compare values with the same semantics the index uses (dates,
+    // locale strings, ...), in ascending order since bounds are about
+    // value order regardless of the index direction
+    const compareOptions = {
+      ...DEFAULT_COMPARE_OPTIONS,
+      ...collection.compareOptions,
+    }
 
-      // Only collapse this field into a range query when every bound's domain
-      // orders the same way the index does and the index supports trustworthy
-      // range traversal. Otherwise the index may omit matching rows that
-      // re-filtering cannot recover, so leave the field for a full scan.
-      if (
-        index &&
-        operations.some((op) => !canRangeOptimize(op.value, index, collection))
-      ) {
-        continue
+    // Keep the strictest bound on each side. Nullish operands
+    // cannot form a bound and require the full predicate to recheck.
+    const rangeOptions: RangeQueryOptions = {}
+    for (const { operation, value } of operations) {
+      if (!isExactComparisonValue(value)) continue
+      const lower = operation === `gt` || operation === `gte`
+      const bound = lower ? `from` : `to`
+      const inclusive = lower ? `fromInclusive` : `toInclusive`
+      const exclusive = operation === `gt` || operation === `lt`
+      const previous = rangeOptions[bound]
+      const order =
+        previous === undefined
+          ? 1
+          : ascComparator(value, previous, compareOptions) * (lower ? 1 : -1)
+      if (order > 0) {
+        rangeOptions[bound] = value
+        rangeOptions[inclusive] = !exclusive
+      } else if (order === 0 && exclusive) {
+        rangeOptions[inclusive] = false
+      }
+    }
+
+    // Select by capability and every bound's domain as well as field and
+    // collation. Each chosen bound is a lookup under the operation it uses
+    // (gte or gt for a lower bound, lte or lt for an upper bound), so the
+    // reader must advertise exactly those. An unusable earlier reader must
+    // not hide a later one.
+    const index = findPredicateIndex(
+      collection,
+      fieldPath,
+      (candidate) =>
+        (rangeOptions.from === undefined ||
+          candidate.supports(rangeOptions.fromInclusive ? `gte` : `gt`)) &&
+        (rangeOptions.to === undefined ||
+          candidate.supports(rangeOptions.toInclusive ? `lte` : `lt`)) &&
+        operations.every(
+          (op) =>
+            canRangeOptimize(op.value, candidate, collection) &&
+            (isExactComparisonValue(op.value) ||
+              candidate.supports(op.operation)),
+        ),
+    )
+    if (!index) continue
+
+    // A nullish operand is UNKNOWN for every row (func-evaluators.ts,
+    // compileComparison), so no row can satisfy the conjunction.
+    if (operations.some((op) => !isExactComparisonValue(op.value)))
+      return {
+        matchingKeys: new Set(),
+        isExact: false,
+        coveredArgIndices: new Set(operations.map((op) => op.argIndex)),
       }
 
-      if (index && index.supports(`gt`) && index.supports(`lt`)) {
-        // Compare values with the same semantics the index uses (dates,
-        // locale strings, ...), in ascending order since bounds are about
-        // value order regardless of the index direction
-        const compare = makeComparator({
-          ...DEFAULT_COMPARE_OPTIONS,
-          ...collection.compareOptions,
-          direction: `asc`,
-        })
-
-        // Keep the strictest bound on each side. Nullish operands
-        // cannot form a bound and require the full predicate to recheck.
-        const rangeOptions: RangeQueryOptions = {}
-        let isExact = true
-        for (const { operation, value } of operations) {
-          if (!isExactComparisonValue(value)) {
-            isExact = false
-            continue
-          }
-          const lower = operation === `gt` || operation === `gte`
-          const bound = lower ? `from` : `to`
-          const inclusive = lower ? `fromInclusive` : `toInclusive`
-          const exclusive = operation === `gt` || operation === `lt`
-          const previous = rangeOptions[bound]
-          const order =
-            previous === undefined
-              ? 1
-              : compare(value, previous) * (lower ? 1 : -1)
-          if (order > 0) {
-            rangeOptions[bound] = value
-            rangeOptions[inclusive] = !exclusive
-          } else if (order === 0 && exclusive) {
-            rangeOptions[inclusive] = false
-          }
-        }
-
-        // An open lower bound can include nullish index values.
-        isExact &&= rangeOptions.from !== undefined
-        return {
-          matchingKeys: index.rangeQuery(rangeOptions),
-          isExact,
-          coveredArgIndices: new Set(operations.map((op) => op.argIndex)),
-        }
-      }
+    // Either physical end can hold nullish rows, so the complete WHERE
+    // predicate judges range membership after the index narrows it.
+    return {
+      matchingKeys: index.rangeQuery(rangeOptions),
+      isExact: false,
+      coveredArgIndices: new Set(operations.map((op) => op.argIndex)),
     }
   }
 
@@ -374,7 +459,20 @@ function optimizeIndexedComparison<
   const queryValue = operands.literal.value
   const name = expression.name as RangeOperation | `eq` | `in`
   if (name === `in` && (operands.reversed || !Array.isArray(queryValue))) return
-  const index = findIndexForField(collection, operands.field.path)
+  const operation =
+    name === `eq` || name === `in` || !operands.reversed
+      ? name
+      : reversedRangeOperation[name]
+  const index = findPredicateIndex(
+    collection,
+    operands.field.path,
+    (candidate) =>
+      operation === `in`
+        ? candidate.supports(`in`) || candidate.supports(`eq`)
+        : candidate.supports(operation) &&
+          (operation === `eq` ||
+            canRangeOptimize(queryValue, candidate, collection)),
+  )
   if (!index) return
   if (name === `in`) {
     // Nullish members cannot match. Recheck a result that may include them.
@@ -392,35 +490,22 @@ function optimizeIndexedComparison<
     }
     return
   }
-  const operation =
-    operands.reversed && name !== `eq` ? reversedRangeOperation[name] : name
-  if (!index.supports(operation)) return
-  // A range lookup must use the same ordering law as the predicate.
-  // Re-filtering cannot recover keys an incompatible index omits.
-  if (operation !== `eq` && !canRangeOptimize(queryValue, index, collection))
-    return
-
+  // An AND intersection reads an equality bucket without copying it.
   const borrowed =
     borrowBucket && operation === `eq`
       ? index[readExactBucket]?.(queryValue)
       : undefined
-  const matchingKeys = borrowed ?? index.lookup(operation, queryValue)
+  // A nullish range operand is UNKNOWN for every row, so no row can match.
+  const matchingKeys =
+    borrowed ??
+    (operation === `eq` || isExactComparisonValue(queryValue)
+      ? index.lookup(operation, queryValue)
+      : new Set<TKey>())
 
-  // A comparison against a nullish value is never true, but BTree indexes
-  // store and return rows with nullish keys (they sort to the nulls end).
-  // Determine whether the index result is exact or a superset that the
-  // caller must re-filter:
-  // - eq/gt/gte: a nullish query value matches nothing while the index
-  //   still returns nullish-keyed rows -> inexact. A non-nullish lower
-  //   bound (gt/gte) excludes those bottom-sorted rows, so they stay exact.
-  // - lt/lte: the open lower bound always includes nullish-keyed rows,
-  //   so the result is conservatively inexact.
-  // NaN/invalid Dates are exact here: under PostgreSQL float semantics the
-  // evaluator and the index agree on them (equal to self, greatest).
-  const isExact =
-    operation !== `lt` &&
-    operation !== `lte` &&
-    isExactComparisonValue(queryValue)
+  // Exact non-nullish equality buckets need no recheck. A range can include
+  // nullish rows at either physical end or after direction reversal; WHERE
+  // must reject them regardless of the index's null placement.
+  const isExact = operation === `eq` && isExactComparisonValue(queryValue)
 
   return { matchingKeys, isExact }
 }

@@ -7,20 +7,20 @@ import type { ConvertedOwnerGroup } from './index.js'
 // the test file that registers each (the same list as the replay manifest's
 // window-history owners).
 const windowHistoryDrivers = [
-  [`react`, `react-db/tests/conformance.test.tsx`],
-  [`react-dependency-list`, `react-db/tests/conformance.test.tsx`],
-  [`react-DbClient`, `react-db/tests/conformance.test.tsx`],
-  [`react-Suspense`, `react-db/tests/conformance.test.tsx`],
-  [`react-Suspense-DbClient`, `react-db/tests/conformance.test.tsx`],
-  [`preact`, `preact-db/tests/conformance.test.ts`],
-  [`vue`, `vue-db/tests/conformance.test.ts`],
-  [`solid`, `solid-db/tests/conformance.test.tsx`],
-  [`angular`, `angular-db/tests/conformance.test.ts`],
-  [`svelte`, `svelte-db/tests/conformance.svelte.test.ts`],
-  [`svelte-DbClient`, `svelte-db/tests/conformance.svelte.test.ts`],
+  [`react`, `react-db/tests/conformance-oracle.test.tsx`],
+  [`react-dependency-list`, `react-db/tests/conformance-oracle.test.tsx`],
+  [`react-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+  [`react-Suspense`, `react-db/tests/conformance-oracle.test.tsx`],
+  [`react-Suspense-DbClient`, `react-db/tests/conformance-oracle.test.tsx`],
+  [`preact`, `preact-db/tests/conformance-oracle.test.ts`],
+  [`vue`, `vue-db/tests/conformance-oracle.test.ts`],
+  [`solid`, `solid-db/tests/conformance-oracle.test.tsx`],
+  [`angular`, `angular-db/tests/conformance-oracle.test.ts`],
+  [`svelte`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
+  [`svelte-DbClient`, `svelte-db/tests/conformance-oracle.svelte.test.ts`],
 ] as const
 
-export const properties: ReadonlyArray<string> = [
+export const enumeratedProperties: ReadonlyArray<string> = [
   // indexes and comparison
   `cursor.scalar-matrix`,
   `cursor.composite-width-matrix`,

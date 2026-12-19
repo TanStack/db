@@ -1768,7 +1768,10 @@ describe(`CollectionSubscription replay oracle`, () => {
       authority: `Collection subscribeChanges contract; the replay laws stated above and the filtered-replay model.`,
       limits: `The one callback-reentry history with three static rows and one held replay request.`,
     },
-    owns: [`src/collection/subscription.ts`],
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
     histories: [
       `continues after a filtered snapshot selected during callback reentry`,
     ] as const,
@@ -1891,7 +1894,10 @@ oracleProperty({
   },
   // What this oracle owns: the gap report judges every function in
   // collection/subscription.ts by this file's replay histories.
-  owns: [`src/collection/subscription.ts`],
+  owns: [
+    `src/collection/subscription.ts`,
+    `src/collection/ordered-snapshots.ts`,
+  ],
   histories: {
     arbitrary: replayScenarioArbitrary,
     runs: 30,
@@ -2280,7 +2286,10 @@ oracleProperty({
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
     limits: `Named regressions that the generated scenario grammar cannot take back; each is replayed through the same driver and comparison.`,
   },
-  owns: [`src/collection/subscription.ts`],
+  owns: [
+    `src/collection/subscription.ts`,
+    `src/collection/ordered-snapshots.ts`,
+  ],
   histories: replayFixedScenarios,
   label: ({ name }) => name,
   resolve: ({ history }) => ({ history }),
@@ -2303,7 +2312,10 @@ oracleProperty({
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
     limits: `The existing bounded scenario grammar and its public-row, error, readiness, and event checkpoints; no additional histories are claimed.`,
   },
-  owns: [`src/collection/subscription.ts`],
+  owns: [
+    `src/collection/subscription.ts`,
+    `src/collection/ordered-snapshots.ts`,
+  ],
   histories: {
     arbitrary: sequentialReplayScenarioArbitrary,
     runs: 30,
@@ -2403,7 +2415,10 @@ oracleProperty({
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
     limits: `The existing bounded scenario grammar and its public-row, error, readiness, and event checkpoints; no additional histories are claimed.`,
   },
-  owns: [`src/collection/subscription.ts`],
+  owns: [
+    `src/collection/subscription.ts`,
+    `src/collection/ordered-snapshots.ts`,
+  ],
   histories: {
     arbitrary: cleanupRestartScenarioArbitrary,
     runs: 30,
@@ -2429,7 +2444,10 @@ oracleProperty({
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
     limits: `The existing bounded scenario grammar and its public-row, error, readiness, and event checkpoints; no additional histories are claimed.`,
   },
-  owns: [`src/collection/subscription.ts`],
+  owns: [
+    `src/collection/subscription.ts`,
+    `src/collection/ordered-snapshots.ts`,
+  ],
   histories: { arbitrary: fc.scheduler(), runs: 30, fixedSeeds: [1760] },
   resolve: (history) => ({ history }),
   model: recordedAssertionJudgment,
@@ -2454,7 +2472,10 @@ oracleProperty({
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
     limits: `The existing bounded scenario grammar and its public-row, error, readiness, and event checkpoints; no additional histories are claimed.`,
   },
-  owns: [`src/collection/subscription.ts`],
+  owns: [
+    `src/collection/subscription.ts`,
+    `src/collection/ordered-snapshots.ts`,
+  ],
   histories: {
     arbitrary: sharedSubscriptionScenarioArbitrary,
     runs: 30,
@@ -2480,7 +2501,10 @@ oracleProperty({
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
     limits: `The existing bounded scenario grammar and its public-row, error, readiness, and event checkpoints; no additional histories are claimed.`,
   },
-  owns: [`src/collection/subscription.ts`],
+  owns: [
+    `src/collection/subscription.ts`,
+    `src/collection/ordered-snapshots.ts`,
+  ],
   histories: {
     arbitrary: optimisticReplayScenarioArbitrary,
     runs: 30,

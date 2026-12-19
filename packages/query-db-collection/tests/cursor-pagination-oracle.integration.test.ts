@@ -39,7 +39,8 @@ import type { Row } from './cursor-pagination/model-oracle.js'
  *
  * The fixture endpoint supports prefix and rank-equality tie requests. Other
  * predicates reject rather than silently dropping IR. The fixture validates
- * cursor expressions, then chooses the explicit offset for its local reader.
+ * cursor expressions by their numeric meaning, including nested Boolean IR,
+ * then chooses the explicit offset for its local reader.
  * Each tie filter has its own opaque backend sequence, just like the prefix.
  */
 const matrix = [0, 1, 9, 20].flatMap((count) =>

@@ -66,17 +66,18 @@ export function oracleAssertion<T>(checkpoint: string, compare: () => T): T {
   }
 }
 
-function comparisonCheckpoint(
+export function comparisonCheckpoint(
   error: unknown,
+  markedComparisons: WeakMap<Error, string>,
   seen = new Set<unknown>(),
 ): string | undefined {
   if (!(error instanceof Error) || seen.has(error)) return undefined
   seen.add(error)
-  const own = comparisonFailures.get(error)
+  const own = markedComparisons.get(error)
   if (own !== undefined) return own
   if (error instanceof AggregateError) {
     const checkpoints = error.errors.map((failure: unknown) =>
-      comparisonCheckpoint(failure, new Set(seen)),
+      comparisonCheckpoint(failure, markedComparisons, new Set(seen)),
     )
     // A mixed comparison/cleanup aggregate remains the original driver error.
     return checkpoints.length > 0 &&
@@ -84,7 +85,7 @@ function comparisonCheckpoint(
       ? checkpoints[0]
       : undefined
   }
-  return comparisonCheckpoint(error.cause, seen)
+  return comparisonCheckpoint(error.cause, markedComparisons, seen)
 }
 
 /** Run the complete existing independent helper. Its authored assertions stay
@@ -100,7 +101,7 @@ export async function recordAssertionJudgment(
   try {
     await judge()
   } catch (error) {
-    const checkpoint = comparisonCheckpoint(error)
+    const checkpoint = comparisonCheckpoint(error, comparisonFailures)
     if (checkpoint === undefined) throw error
     verdict = {
       kind: `violation`,
