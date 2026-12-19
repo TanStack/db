@@ -1914,3 +1914,19 @@ between binary values; the 2026-12-09 decision orders kinds only.
   pass. Authored mutants `array-map-skips-holes`,
   `array-without-circular-guard` and `binary-keyed-by-bytes` are killed
   (`74f064e61f1e`).
+
+## Ninth review fixes (2026-12-18)
+
+The CodeRabbit review of `298d013f5` (6420112909) had one item.
+
+- **R6-01:** the boundary encoder read an array through `Array.from`, which
+  follows the array's own `Symbol.iterator`, while the comparator reads
+  indexes. `[1]` whose iterator yields `2` keyed like `[2]`, and a
+  self-reference behind an empty iterator escaped the circular guard. The
+  grammar now generates an array whose iterator yields another number than
+  its index holds, and a cyclic array whose iterator yields nothing. On the
+  unchanged code 9 of 190 identity units failed. The encoder reads each
+  index.
+- **Runs:** db gap run `3d127cd7d7ed`: 26 of 26 on the changed lines, all
+  126 db oracle files pass. The authored mutant
+  `array-read-through-iterator` is killed (`9cbf8acd2150`).

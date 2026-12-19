@@ -1039,8 +1039,8 @@ function canonicalizeOrderingRuntimeValue(
   }
 }
 
-// A boundary is keyed as core's scan comparator ties it: an array element by
-// element, a hole read as `undefined`, and an object without a content order
+// A boundary is keyed as core's scan comparator ties it: an array index by
+// index, a hole read as `undefined`, and an object without a content order
 // (a plain object, a binary value, a Map, a class instance) by the runtime
 // identity that the scan orders it by, so the key never reads its fields. An
 // array that holds itself has no order and is refused.
@@ -1052,8 +1052,9 @@ function canonicalizeBoundaryValue(
   if (Array.isArray(value))
     return withCircularGuard(value, path, seen, () => [
       `array`,
-      Array.from(value, (item, index) =>
-        canonicalizeBoundaryValue(item, `${path}[${index}]`, seen),
+      // By index, as the comparator reads it: an own iterator is not read.
+      Array.from({ length: value.length }, (_, index) =>
+        canonicalizeBoundaryValue(value[index], `${path}[${index}]`, seen),
       ),
     ])
   return typeof value === `object` &&

@@ -3279,8 +3279,8 @@ The following related oracles own distinct production paths or observation cuts:
   core sends for a column of those values, are keyed by runtime reference
   identity (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-18).
   The key follows core's scan comparator for the rest: an array is keyed
-  element by element, a hole read as `undefined`, so `[-0]` and `[0]` share
-  a key, and a plain object or a binary value is keyed by its reference
+  index by index, a hole read as `undefined` and an own iterator not read,
+  so `[-0]` and `[0]` share a key, and a plain object or a binary value is keyed by its reference
   without a read of its fields, so two requests that each build `{ rank: 1 }`
   or `Uint8Array([1])` have two keys. When the key's read of an array element
   throws, `getLoadSubsetDemandKey` throws that same error object; a plain
