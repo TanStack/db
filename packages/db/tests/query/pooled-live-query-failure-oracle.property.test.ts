@@ -210,6 +210,13 @@ const failureHistory: fc.Arbitrary<FailureHistory> = fc.record({
 //   still holds - the ready listener's insert and the dance's write -
 //   reaches no consumer of that view, which folds to the rows its reload
 //   showed; other peers keep what the source shows at the end.
+// - A reload's reconciliation delivers the value difference between the
+//   rows the view held and its group's rows: a row whose value did not
+//   change delivers no change, and a reload that reconciles no changes
+//   delivers no change batch at all. A reloaded source that rewrites a
+//   row with an equal value is not a change (decision by Kyle Mathews,
+//   GitHub KyleAMathews, 2026-12-18, #2607; same rule as a Collection's
+//   own row values, `sameRowValue`).
 
 type Row = { id: string; team: Team }
 type PlanStep =
@@ -271,6 +278,7 @@ type FailureState =
   | `a queued write does not follow its view's end`
   | `delete in a reload's ready notification`
   | `reload reconciliation delivers to a throwing subscriber`
+  | `a held view reloads unchanged rows`
   | `cleanup ends a view that holds rows`
 const states: ReadonlyArray<FailureState> = [
   `view created before its source failed`,
@@ -288,6 +296,7 @@ const states: ReadonlyArray<FailureState> = [
   `a queued write does not follow its view's end`,
   `delete in a reload's ready notification`,
   `reload reconciliation delivers to a throwing subscriber`,
+  `a held view reloads unchanged rows`,
   `cleanup ends a view that holds rows`,
 ]
 type FailureExpected = {
@@ -295,6 +304,13 @@ type FailureExpected = {
   reached: Set<FailureState>
   /** Marker deliveries the direct dance counted, by peer. */
   direct: Record<string, Record<string, number>>
+  /**
+   * Whether each plain `reload` step's reconciliation delivered a change
+   * batch: 1 when the value difference between the view's held rows and
+   * its group's rows was non-empty, 0 otherwise, one entry per executed
+   * plain reload step, in step order.
+   */
+  reconcile: Array<0 | 1>
 }
 
 const rowValue = (row: Row) => JSON.stringify({ id: row.id, team: row.team })
@@ -316,6 +332,8 @@ function replay(history: FailureHistory): {
   const folded = new Map<number, Array<string>>()
   // Marker deliveries each peer's direct dance counted, by peer id.
   const direct: Record<string, Record<string, number>> = {}
+  // Whether each plain reload step's reconciliation delivers a batch.
+  const reconcile: Array<0 | 1> = []
   const selection = (index: number) =>
     rows
       .filter((row) => row.team === history.peers[index])
@@ -332,21 +350,30 @@ function replay(history: FailureHistory): {
           : `view created after a reload`,
     )
   }
-  const reload = (index: number) => {
+  // Whether a held view's reload reconciles changes: the value difference
+  // between the rows it held and its group's rows now. A reload that
+  // reconciles no changes delivers no change batch (decision by Kyle
+  // Mathews, GitHub KyleAMathews, 2026-12-18, #2607).
+  const reload = (index: number): boolean => {
     const rowsHeld = held.get(index)
+    const reconciles =
+      rowsHeld !== undefined &&
+      JSON.stringify(rowsHeld) !== JSON.stringify(selection(index))
     if (rowsHeld !== undefined) {
       reached.add(`view reloaded after its source failed`)
       // The reconciliation delivers the difference between the held rows
       // and the group's rows now, so the view's throwing subscriber
       // receives that batch.
-      if (JSON.stringify(rowsHeld) !== JSON.stringify(selection(index)))
+      if (reconciles)
         reached.add(`reload reconciliation delivers to a throwing subscriber`)
+      else reached.add(`a held view reloads unchanged rows`)
     }
     if (deletedWhileHeld.get(index))
       reached.add(`held row deleted, then reloaded`)
     deletedWhileHeld.delete(index)
     phase = `ready`
     held.set(index, undefined)
+    return reconciles
   }
   const mounted = [...history.peers.keys()].slice(0, history.mounted)
   mounted.forEach(mount)
@@ -423,7 +450,10 @@ function replay(history: FailureHistory): {
       planned = raw
     } else if (held.has(raw.peer) && phase !== `loading`) {
       if (raw.kind === `reload`) {
-        reload(raw.peer)
+        // A plain reload's reconciliation is judged exactly (below); the
+        // write variants queue a ready listener's row behind theirs, which a
+        // first-batch observation could not tell from the reconciliation.
+        reconcile.push(reload(raw.peer) ? 1 : 0)
         planned = raw
         pooledRead = true
       } else if (held.get(raw.peer) !== undefined) {
@@ -594,7 +624,7 @@ function replay(history: FailureHistory): {
   }
   return {
     plan: { history, mounted, steps },
-    expected: { checkpoints, reached, direct },
+    expected: { checkpoints, reached, direct, reconcile },
   }
 }
 
@@ -705,6 +735,10 @@ async function runFailure(
   let reconciling = false
   // Whether the current reload window's reconciliation batch was seen.
   let reconcileSeen = false
+  // Whether each plain reload step's window delivered a first change
+  // batch: the reconciliation's own, judged against the model's value
+  // difference between the view's held rows and its group's rows.
+  const reloadBatches: Array<0 | 1> = []
   const source = makeControlledSource<Row>(
     createCollection,
     `pooled-failure-${serial++}`,
@@ -1094,12 +1128,19 @@ async function runFailure(
         const wasReconcileSeen = reconcileSeen
         reconciling = true
         reconcileSeen = false
+        // A plain reload's window holds only the reconciliation's batch:
+        // its ready listener writes nothing, so the first batch the
+        // throwing subscriber receives, if any, is the reconciliation's
+        // own.
+        const batchesBefore = reconcileBatches
         try {
           await getPublicCollection(entry.view)!.reload()
         } finally {
           reconciling = wasReconciling
           reconcileSeen = wasReconcileSeen
         }
+        if (step.kind === `reload`)
+          reloadBatches.push(reconcileBatches > batchesBefore ? 1 : 0)
         for (const stop of off) stop()
         observe(`step ${index} pooled`, [seen(step.peer, entry)])
         // The cleanup dance ends the source mid-reload: the reference
@@ -1121,6 +1162,7 @@ async function runFailure(
       reconcileBatches,
     })
     observe(`direct drain deliveries`, directDeliveries)
+    observe(`reload reconciliation batches`, reloadBatches)
   }, [
     () =>
       peers.forEach(({ observer, granular }, index) => {
@@ -1242,6 +1284,28 @@ function checkFailure(
       `no reconciliation batch reached the throwing subscriber`,
       `throwing change subscriber`,
     )
+  // Each plain reload's reconciliation, judged exactly: the first batch
+  // its window delivered, against the value difference between the view's
+  // held rows and its group's rows. A row whose value did not change
+  // delivers no change; a reload that reconciles no changes delivers no
+  // batch (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-18,
+  // #2607).
+  const reconcileBatches = trace.find(
+    (entry) => entry.checkpoint === `reload reconciliation batches`,
+  )?.value as Array<0 | 1> | undefined
+  if (!reconcileBatches)
+    return violation(
+      `reload reconciliation batches`,
+      `the driver recorded no plain reload windows`,
+      `a reload's reconciliation delivers the value difference`,
+    )
+  const wrongBatches = differs(
+    `reload reconciliation batches`,
+    `a reload's reconciliation delivers the value difference between the rows the view held and its group's rows`,
+    reconcileBatches,
+    expected.reconcile,
+  )
+  if (wrongBatches) return wrongBatches
   if (reports.calls !== reports.reports)
     return violation(
       `app change listener reports`,
@@ -1326,6 +1390,7 @@ const DRAIN_SHARED = `two registrations of one callback share a reload's drain`
 const DRAIN_CLEANUP = `a queued write does not follow its view's end`
 const DELETE_ON_READY = `a ready listener deletes a row the reload brings in`
 const CLEANUP_HELD = `a cleanup ends a view that holds rows`
+const UNCHANGED = `a held view reloads unchanged rows`
 
 const editPeer =
   (index: number, edit: (seen: Seen[`pooled`]) => Seen[`pooled`]) =>
@@ -1342,9 +1407,9 @@ oracleProperty({
     `src/query/pooled-live-query.ts#PooledLiveQuery.subscribeChanges`,
   ],
   law: {
-    statement: `For every history over an eager source whose first load fails, a pooled view created while its source has not loaded again shows status error and no rows until its own Collection reloads, and one created while the source loaded keeps the rows it showed at the failure and takes no later write until then; a view reloaded, or created after a reload, shows status ready and the source rows its query selects through later writes; and at every checkpoint each view shows the same status and rows as the live-query Collection created and reloaded with it.`,
-    authority: `packages/db/src/query/live/ARCHITECTURE.md law 16 (a live query created after its source failed shows its status with no rows); docs/guides/error-handling.md ("call reload() to load again"); docs/guides/live-queries.md, pooling ("Results are the same with or without pooling."). Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a pooled view created over a failed source holds no rows only until its source loads again through a reload (decision 13), and a sync run's writes after its own fail() apply before readiness too (decision 17), and a live query at error, pooled or not, keeps the rows it held and takes no later write (decision 18).`,
-    limits: `One eager source of up to four rows on two teams whose first run fails, at once or after it loaded; up to three peers; no crash, unmount or residual conjunct; a reload only through a peer's own Collection, never through the source alone; health is judged only by whether each root shows an error, not at a cleanup; a throwing app listener on status changes, and on a view's own row changes.`,
+    statement: `For every history over an eager source whose first load fails, a pooled view created while its source has not loaded again shows status error and no rows until its own Collection reloads, and one created while the source loaded keeps the rows it showed at the failure and takes no later write until then; a view reloaded, or created after a reload, shows status ready and the source rows its query selects through later writes; at every checkpoint each view shows the same status and rows as the live-query Collection created and reloaded with it; and a plain reload's reconciliation delivers the value difference between the rows the view held and its group's rows - a row whose value did not change delivers no change, and a reload that reconciles no changes delivers no change batch.`,
+    authority: `packages/db/src/query/live/ARCHITECTURE.md law 16 (a live query created after its source failed shows its status with no rows); docs/guides/error-handling.md ("call reload() to load again"); docs/guides/live-queries.md, pooling ("Results are the same with or without pooling."). Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a pooled view created over a failed source holds no rows only until its source loads again through a reload (decision 13), and a sync run's writes after its own fail() apply before readiness too (decision 17), and a live query at error, pooled or not, keeps the rows it held and takes no later write (decision 18). Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-18: a reload's reconciliation is the value difference between the held rows and the group's rows, as a Collection's own row values are (sameRowValue), so an unchanged row delivers no change (#2607).`,
+    limits: `One eager source of up to four rows on two teams whose first run fails, at once or after it loaded; up to three peers; no crash, unmount or residual conjunct; a reload only through a peer's own Collection, never through the source alone; health is judged only by whether each root shows an error, not at a cleanup; a throwing app listener on status changes, and on a view's own row changes; the reconciliation's batch presence is judged for plain reloads only - a write variant's ready listener queues its row behind the reconciliation, which a first-batch observation could not tell apart.`,
   },
   histories: {
     arbitrary: failureHistory,
@@ -1502,6 +1567,21 @@ oracleProperty({
             { kind: `fail` } as Step,
             { kind: `cleanup` } as Step,
           ],
+        }),
+      },
+      {
+        name: UNCHANGED,
+        enters: [`a held view reloads unchanged rows`],
+        build: (generated): FailureHistory => ({
+          start: `loading`,
+          peers: [`a`, ...generated.peers.slice(1)],
+          mounted: 1,
+          steps: [
+            { kind: `insert`, team: `a` } as Step,
+            { kind: `fail` } as Step,
+            { kind: `reload`, peer: 0 } as Step,
+            ...generated.steps,
+          ].slice(0, 8),
         }),
       },
       {

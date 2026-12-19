@@ -8,6 +8,7 @@ import {
 } from '../collection/lifecycle.js'
 import { buildHealthTree, healthNode } from '../collection/health-tree.js'
 import { makeComparator } from '../utils/comparison.js'
+import { sameRowValue } from '../utils.js'
 import {
   reportUncaught,
   runAllCallbacks,
@@ -860,14 +861,19 @@ class PooledLiveQuery {
     const held = this.hold
     if (!held || isFailedStatus(this.source.status)) return
     // One reconciliation, from the held rows to the group's rows now, as the
-    // group's own changes. A write a listener makes meanwhile waits behind it.
+    // group's own changes: the value difference only, so a row the reload
+    // rewrote with an equal value delivers no change, and a reload that
+    // reconciles no changes delivers no batch. A write a listener makes
+    // meanwhile waits behind it (decision by Kyle Mathews, GitHub
+    // KyleAMathews, 2026-12-18, #2607).
     const rows = this.group.rows
     const changes: Array<ChangeMessage<Row, string | number>> = []
     for (const [key, value] of held)
       if (!rows.has(key)) changes.push({ type: `delete`, key, value })
     for (const [key, value] of rows.entries()) {
       const previousValue = held.get(key)
-      if (previousValue === value) continue
+      if (previousValue !== undefined && sameRowValue(previousValue, value))
+        continue
       changes.push(
         previousValue
           ? { type: `update`, key, value, previousValue }

@@ -321,9 +321,60 @@ oracle-first.
    fails six units. The wholesale history only counts the state: its
    setup suppresses listener delivery until it returns.
 
-### Ledger totals (30 findings)
+### Gap-check round (PR #2607, 2026-12-18)
 
-fixed-now 24; confirmed-open 3 (the cross-adapter witnesses, recorded
+The completed gap run (below) surfaced four surviving mutants anchored
+on lines this change added. Three closed and one was allowed by the
+maintainer, all decided the same day.
+
+1. **A held view's reload reconciliation diffed rows by object
+   identity** (correctness, found by the gap check): a reload
+   re-materializes the group's rows, so a view that held a row through
+   a failure and reloaded an unchanged source delivered a spurious
+   `update` for that row - probe: one row, equal value, reload, one
+   batch `[update:row1]` with a fresh row object - where the model's
+   stated rule ("the reconciliation delivers the difference between the
+   held rows and the group's rows now") and a Collection's own row
+   values are value-based. Because identity always differs after a
+   re-materialization, `changes` was never empty, which is why the
+   `changes.length > 0` guard's mutants survived. Law adopted
+   (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-18, #2607):
+   the reconciliation delivers the value difference - a row whose
+   value did not change delivers no change, and a reload that
+   reconciles no changes delivers no batch, by the same rule as a
+   Collection's own row values (`sameRowValue`). The failure oracle
+   gained the state `a held view reloads unchanged rows` with a
+   constructed history, an exact per-window `reload reconciliation
+   batches` checkpoint (plain reloads only: a write variant's ready
+   listener queues its row behind the reconciliation, which a
+   first-batch observation could not tell apart), and the model
+   prediction from the value difference. RED on unchanged production at
+   the new checkpoint, shrunk to `[insert, fail, reload]`; GREEN after
+   the diff compares row values (`sameRowValue`); the always-true guard
+   mutant - the gap run's M548/M550 pair, behaviorally one mutant -
+   fails six units, and the identity diff is the RED itself.
+2. **A drain that empties blocks the event loop under the mutant**
+   (`waiting.length > 0` → `>=`): the gap run judged it indeterminate
+   because a hand-applied run blocks the event loop inside the drain
+   and never completes - vitest's own timeout cannot fire - so the
+   suite hangs until its runner kills it. Verified by hand: killed by
+   hang on every reload, the judgment's classification limit, not a
+   survivor.
+3. **The second pre-baseline throw in one flush** (`seedFailure`
+   holder, `live-query-observer.ts` M428): no generated history takes
+   the branch - each setup publication gets its own flush and the
+   unseeded record is the sole target of its seed flush; a probe
+   confirmed the reachable routing (pre-seed status throws report
+   uncaught through the Collection's emitter, the replay-path throw
+   rethrows to `subscribe()`), and reaching the branch needs a
+   reentrant write by another actor during a first setup's dispatch,
+   which no current grammar generates. Allowed as an anchored gap
+   (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-18, #2607);
+   the coverage map records it with the round-2 law it enforces.
+
+### Ledger totals (31 findings)
+
+fixed-now 25; confirmed-open 3 (the cross-adapter witnesses, recorded
 as open limits in the coverage map with owners); design-decision 1
 (Opus's proposal: an internal live-query subscriber's throw now leaves
 that query silently missing its batch — presented to the maintainer,
@@ -332,7 +383,10 @@ the release finding, kept as the demand path's owned failure signal);
 duplicate 1 (the sixth round's inline finding, the same repair as its
 architecture finding, with the concrete liveness-flag fix kept).
 Stale 0. The seventh round's two findings entered as design decisions
-and closed as fixed the same day: the maintainer adopted both laws.
+and closed as fixed the same day: the maintainer adopted both laws. The
+gap-check round's identity-diff reconciliation entered and closed as
+fixed the same day, with one anchored gap allowed and one mutant killed
+by hang with recorded evidence.
 
 A follow-up sweep over the reviewed head found two regressions in the
 first review fixes, both closed in the same commit: the observer's
@@ -375,15 +429,23 @@ suites (`live-query-observer-history`, `ordered-source-loader`,
 `oracle-gaps --env-prefix TANSTACK_DB_ORACLE --package packages/db
 --source src/collection/changes.ts,src/collection/subscription.ts,src/live-query-observer.ts,src/scheduler.ts,src/query/pooled-live-query.ts,src/utils/callbacks.ts`
 runs against the pushed head on the Arca host `arca.ssh`, report
-`db2602-gap10`; its summary is bound to that head and covers every changed
-delivery function, including `publishSnapshot`, `publishReplayRows`, and
-`flushPublications`. Earlier runs were discarded: the partial runs on
-intermediate heads (`db2602-gap` through `-gap6`) moved under the tree
-(the first four also omitted `subscription.ts` and
-`live-query-observer.ts` from `--source`), `db2602-gap7` exhausted its
-8 GiB Node heap mid-baseline (the runner now gets 24 GiB), and
-`db2602-gap8` and `-gap9` were stopped when the fifth and sixth rounds
-moved the head again.
+`db2602-gap11` (run id `072705b3736d`, 2,539 mutants judged, 454
+survived), against `22b2326cc`: the follow-up type fix `8a7b83202`
+touches only the oracle file's type annotation, so the production-mutant
+results carry (the run's one typecheck error in that file is exactly the
+error that commit fixed; the other two typecheck notes are pre-existing
+in other owners). The surviving mutants were cross-checked against this
+change's added lines: almost all are the repository's standing gaps, and
+four sat on lines this change added. The gap-check round above closes
+them: two by the reconciliation law's new checkpoint, one by recorded
+hang evidence, and one by maintainer allowance (recorded in the coverage
+map). Earlier runs were discarded: the partial runs on intermediate
+heads (`db2602-gap` through `-gap6`) moved under the tree (the first
+four also omitted `subscription.ts` and `live-query-observer.ts` from
+`--source`), `db2602-gap7` exhausted its 8 GiB Node heap mid-baseline
+(the runner now gets 24 GiB), and `db2602-gap8`, `-gap9` and `-gap10`
+were stopped when the fifth, sixth and seventh rounds moved the head
+again.
 
 ## Removed tests
 
