@@ -18,6 +18,73 @@ import type { Observation } from '../../db/tests/oracle-property'
 import type { MetadataCleanupLineageHistory } from './sync-metadata-cleanup-lineage-oracle'
 import type { MetadataCleanupLineageResult } from './sync-metadata-cleanup-lineage-driver'
 
+function cutNamed(result: MetadataCleanupLineageResult, name: string) {
+  const cut = result.cuts.find((entry) => entry.name === name)
+  if (!cut) throw new Error(`cleanup run relabel lacks ${name}`)
+  return cut
+}
+
+/**
+ * Core sync-run tokens are opaque: a run may allocate a new token at restart
+ * as well as at cleanup. This relabels only receiving identities of a recorded
+ * result. Cuts before cleanup keep the initial run, cuts from cleanup to the
+ * restart take `cleanupRun`, and later cuts take `restartedRun`; every
+ * callback and exact-claim reference to a run moves with it. Rows, metadata,
+ * status and storage stay as production recorded them. With the default
+ * labels the result is an equally lawful account; the other labels below are
+ * the wrong answers the comparison must reject: cleanup that keeps the old run
+ * (`0, 2`) and a restart that returns to it (`1, 0`).
+ */
+function relabelRuns(
+  result: MetadataCleanupLineageResult,
+  cleanupRun = 1,
+  restartedRun = 2,
+) {
+  const copy = structuredClone(result)
+  const initial = copy.cuts[0]!
+  const restarted = cutNamed(copy, `new run restored`)
+  if (
+    initial.target?.kind !== `managed` ||
+    restarted.target?.kind !== `managed`
+  )
+    throw new Error(`cleanup run relabel lacks exact managed targets`)
+  const oldClaimId = initial.target.claimId
+  const newClaimId = restarted.target.claimId
+  const firstNewCallback = restarted.callbackIndex
+  const cleanupIndex = copy.cuts.findIndex(
+    (entry) => entry.name === `cleanup started`,
+  )
+  const restartIndex = copy.cuts.indexOf(restarted)
+  const callbackRun = (index: number) =>
+    index < firstNewCallback ? 0 : restartedRun
+  for (const [index, cut] of copy.cuts.entries()) {
+    cut.coreRun =
+      index < cleanupIndex
+        ? 0
+        : index < restartIndex
+          ? cleanupRun
+          : restartedRun
+    cut.callbacks = cut.callbacks.map((callback, callbackIndex) => ({
+      ...callback,
+      coreRun: callbackRun(callbackIndex),
+    }))
+    cut.claims = cut.claims.map((entry) => ({
+      ...entry,
+      coreRun:
+        entry.adapter === 0 && entry.claim.claimId === oldClaimId
+          ? 0
+          : entry.adapter === 0 && entry.claim.claimId === newClaimId
+            ? restartedRun
+            : entry.coreRun,
+    }))
+  }
+  copy.callbacks = copy.callbacks.map((callback, index) => ({
+    ...callback,
+    coreRun: callbackRun(index),
+  }))
+  return copy
+}
+
 export function registerMetadataCleanupLineage({
   property,
   owns,
@@ -56,6 +123,22 @@ export function registerMetadataCleanupLineage({
       const result = await receive(actual)
       mutate?.(result)
       const verdict = checkMetadataCleanupLineage(actual, result)
+      // Restart token allocation is lawful: the same recorded account with
+      // fresh opaque run tokens at cleanup and at restart must still pass.
+      // A comparison that rejected it would demand one token-allocation
+      // scheme, which the sync-run contract leaves open.
+      if (!mutate && !transform && verdict.kind === `pass`) {
+        const accepted =
+          checkMetadataCleanupLineage(actual, relabelRuns(result)).kind ===
+          `pass`
+        console.info(
+          `METADATA_CLEANUP_RUN_RELABEL_CONTROL ${JSON.stringify({ history: actual, accepted })}`,
+        )
+        if (!accepted)
+          throw new Error(
+            `a lawful restart run-token allocation was rejected by its comparison control`,
+          )
+      }
       if (
         transform &&
         verdict.kind === `violation` &&
@@ -105,6 +188,12 @@ export function registerMetadataCleanupLineage({
           verdict?: { law?: string; checkpoint: string }
         }
       | undefined
+  const relabelConstruction = cleanupLineageName({
+    phase: `application`,
+    role: 0,
+    fullRows: false,
+    metadata: `set`,
+  })
   oracleProperty({
     id: property,
     owns,
@@ -145,52 +234,83 @@ export function registerMetadataCleanupLineage({
           )
     },
     reached: (_history, trace) => received(trace)?.entered ?? [],
-    calibrations: constructed.flatMap((construction) => [
-      {
-        name: `real construction keeps its selected profile: ${construction.name}`,
-        history: { constructed: construction.name },
+    calibrations: [
+      ...constructed.flatMap((construction) => [
+        {
+          name: `real construction keeps its selected profile: ${construction.name}`,
+          history: { constructed: construction.name },
+          law: `selected cleanup lineage state is reached`,
+          difference: `selected cleanup lineage state is reached failed`,
+          driver: drive(undefined, (history) => ({
+            ...history,
+            role: history.role === 0 ? 1 : 0,
+          })),
+        },
+        {
+          name: `old original cannot replace current source metadata: ${construction.name}`,
+          history: { constructed: construction.name },
+          law: `cleanup and restart preserve the current run metadata`,
+          driver: drive((result) => {
+            result.cuts.find(
+              (cut) => cut.name === `old original delivered`,
+            )!.source.rowMetadata[1] = { oldOriginalWrong: true }
+          }),
+        },
+        {
+          name: `last active cut retains Collection availability: ${construction.name}`,
+          history: { constructed: construction.name },
+          law: `active current run retains Collection availability`,
+          difference: `active current run retains Collection availability failed`,
+          driver: drive((result) => {
+            result.cuts.find(
+              (cut) => cut.name === `missing row recreated`,
+            )!.status = `crashed`
+          }),
+        },
+        {
+          name: `old callback is retired when cleanup settles: ${construction.name}`,
+          history: { constructed: construction.name },
+          law: `selected cleanup lineage state is reached`,
+          difference: `selected cleanup lineage state is reached failed`,
+          driver: drive((result) => {
+            const callbackIndex = result.cuts[0]!.callbackIndex
+            result.cuts.find(
+              (cut) => cut.name === `cleanup settled`,
+            )!.callbacks[callbackIndex]!.cleaned = false
+            result.callbacks[callbackIndex]!.cleaned = true
+          }),
+        },
+      ]),
+      ...[
+        {
+          name: `cleanup cannot keep the old core run token`,
+          relabel: (result: MetadataCleanupLineageResult) =>
+            relabelRuns(result, 0, 2),
+        },
+        {
+          name: `restart cannot return to the old core run token`,
+          relabel: (result: MetadataCleanupLineageResult) =>
+            relabelRuns(result, 1, 0),
+        },
+        {
+          name: `restart callback cannot name the old core run`,
+          relabel: (result: MetadataCleanupLineageResult) => {
+            const relabeled = relabelRuns(result)
+            const restarted = cutNamed(relabeled, `new run restored`)
+            restarted.callbacks[restarted.callbackIndex]!.coreRun = 0
+            return relabeled
+          },
+        },
+      ].map(({ name, relabel }) => ({
+        name,
+        history: { constructed: relabelConstruction },
         law: `selected cleanup lineage state is reached`,
         difference: `selected cleanup lineage state is reached failed`,
-        driver: drive(undefined, (history) => ({
-          ...history,
-          role: history.role === 0 ? 1 : 0,
-        })),
-      },
-      {
-        name: `old original cannot replace current source metadata: ${construction.name}`,
-        history: { constructed: construction.name },
-        law: `cleanup and restart preserve the current run metadata`,
         driver: drive((result) => {
-          result.cuts.find(
-            (cut) => cut.name === `old original delivered`,
-          )!.source.rowMetadata[1] = { oldOriginalWrong: true }
+          Object.assign(result, relabel(result))
         }),
-      },
-      {
-        name: `last active cut retains Collection availability: ${construction.name}`,
-        history: { constructed: construction.name },
-        law: `active current run retains Collection availability`,
-        difference: `active current run retains Collection availability failed`,
-        driver: drive((result) => {
-          result.cuts.find(
-            (cut) => cut.name === `missing row recreated`,
-          )!.status = `crashed`
-        }),
-      },
-      {
-        name: `old callback is retired when cleanup settles: ${construction.name}`,
-        history: { constructed: construction.name },
-        law: `selected cleanup lineage state is reached`,
-        difference: `selected cleanup lineage state is reached failed`,
-        driver: drive((result) => {
-          const callbackIndex = result.cuts[0]!.callbackIndex
-          result.cuts.find((cut) => cut.name === `cleanup settled`)!.callbacks[
-            callbackIndex
-          ]!.cleaned = false
-          result.callbacks[callbackIndex]!.cleaned = true
-        }),
-      },
-    ]),
+      })),
+    ],
     timeout: 120_000,
   })
 }

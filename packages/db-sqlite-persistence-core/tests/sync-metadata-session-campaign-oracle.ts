@@ -17,9 +17,11 @@ import {
   seedReinsertReloadInputArbitrary,
 } from '../../db/tests/sync-metadata-session-oracle'
 import {
+  checkRecoveryPullFloor,
   checkSessionRuns,
   completedSessionRuns,
   observeSessionRun,
+  recoveryPullFloorCalibration,
   sessionRunCalibrations,
   sessionRuns,
 } from './sync-metadata-session-runs'
@@ -29,7 +31,11 @@ import type {
   SessionGrammar,
   runSessionHistory,
 } from '../../db/tests/sync-metadata-session-oracle'
-import type { OwedSessionRun, SessionRun } from './sync-metadata-session-runs'
+import type {
+  OwedSessionRun,
+  SessionRun,
+  SessionRunResult,
+} from './sync-metadata-session-runs'
 
 /**
  * Both receiving drivers run the same generated properties. The shared
@@ -46,7 +52,7 @@ const productionPaths = [
 type RunHistory = (
   history: ReadonlyArray<SessionAction>,
   productionPath: SessionGrammar,
-) => ReturnType<typeof runSessionHistory>
+) => Promise<SessionRunResult>
 
 /**
  * A source insert can be visible to an inner transaction before it commits;
@@ -215,6 +221,7 @@ export function registerKeptMetadataDurabilityProperty({
   owns,
   extraStates = [],
   extraReached = () => [],
+  recoveryPullFloor,
   timeout,
 }: {
   property: string
@@ -225,6 +232,12 @@ export function registerKeptMetadataDurabilityProperty({
     productionPath: SessionGrammar,
     result: Awaited<ReturnType<typeof runSessionHistory>>,
   ) => ReadonlyArray<string>
+  /**
+   * The row version of the last write stored before the run's startup read,
+   * when `runHistory` records the receiving tab's recovery pulls. Each pull
+   * must start at or after it.
+   */
+  recoveryPullFloor?: number
   timeout: number
 }): void {
   type Batch = ReturnType<typeof keptMetadataDurabilityBatch>
@@ -264,9 +277,9 @@ export function registerKeptMetadataDurabilityProperty({
   >({
     id: property,
     law: {
-      statement: `Tab-local and durable metadata stay distinct: cross updates and equal re-inserts with implicit keeps and explicit writes, before no notice, a named notice or a full reload, leave source reads, consumer rows and durable metadata equal to the session model at every checkpoint on every peer production path.`,
-      authority: `Sync metadata session oracle decisions D9, D15 and D18 (packages/db/tests/sync-metadata-session-oracle.ts, keptMetadataDurabilityHistoriesArbitrary).`,
-      limits: `Key 1 with one peer key; one sync run per history; store and read holds are outside this batch.`,
+      statement: `Tab-local and durable metadata stay distinct: cross updates and equal re-inserts with implicit keeps and explicit writes, before no notice, a named notice or a full reload, leave source reads, consumer rows and durable metadata equal to the session model at every checkpoint on every peer production path.${recoveryPullFloor === undefined ? `` : ` A recovery never pulls before the startup read: every recorded recovery pull starts at or after it, so a prior run's journal entry is never this run's write.`}`,
+      authority: `Sync metadata session oracle decisions D9, D15 and D18 (packages/db/tests/sync-metadata-session-oracle.ts, keptMetadataDurabilityHistoriesArbitrary)${recoveryPullFloor === undefined ? `` : `; this run's writes begin after its startup read`}.`,
+      limits: `Key 1 with one peer key; one sync run per history; store and read holds are outside this batch.${recoveryPullFloor === undefined ? `` : ` No legal history pulls before the startup read, which establishes publication through its own position, so no history reaches a recovery that crosses the cached prior-run write; the pull floor is checked instead.`}`,
     },
     owns: [...owns],
     histories: {
@@ -308,13 +321,23 @@ export function registerKeptMetadataDurabilityProperty({
             (result) => extraReached(productionPath, result),
           )
     },
-    check: (_batch, observations, owed) => checkSessionRuns(observations, owed),
+    check: (_batch, observations, owed) => {
+      const verdict = checkSessionRuns(observations, owed)
+      if (verdict.kind === `violation` || recoveryPullFloor === undefined)
+        return verdict
+      return checkRecoveryPullFloor(observations, recoveryPullFloor) ?? verdict
+    },
     reached: (_batch, trace) =>
       completedSessionRuns(trace).flatMap((run) => [
         state(run.path, run.name),
         ...(run.facts ?? []),
       ]),
-    calibrations: sessionRunCalibrations(),
+    calibrations: [
+      ...sessionRunCalibrations(),
+      ...(recoveryPullFloor === undefined
+        ? []
+        : [recoveryPullFloorCalibration(recoveryPullFloor)]),
+    ],
     timeout,
   })
 }

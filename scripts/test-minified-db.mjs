@@ -109,6 +109,7 @@ const errorGroups = {
   UnhashableQueryIRError: `UnhashableQueryIRError`,
   SourceCollectionIdReuseError: `SourceCollectionIdReuseError`,
   InvalidPoolOptionError: `InvalidPoolOptionError`,
+  MissingSyncRowError: `MissingSyncRowError`,
 }
 
 function checkErrorNames(db) {

@@ -28,7 +28,14 @@
  * 4. Optionally newer local metadata on row 2.
  * 5. Reconcile: `recover reconcile`; gap: a local cursor commit exposes the
  *    lost notice.
- * 6. `peerTx fresh`: a row write of row 2, delivered.
+ * 6. Optionally a later `DbClient` seed of row 1 with metadata. Row 1 is
+ *    source-written, and both peer operations drop it: a truncate's drop is
+ *    inferred from storage as a source delete (D15), and a delivered delete
+ *    is a named source write (D11). A seed is older than every source write
+ *    (D4), so it supplies neither the row nor its metadata. Row 1 is the
+ *    seeded key because no later write touches it, so the settled consumer
+ *    rows still show a seed that production wrongly applied.
+ * 7. `peerTx fresh`: a row write of row 2, delivered.
  *
  * ## Observation and limits
  *
@@ -57,11 +64,12 @@ type TruncateProfile = {
   operation: `truncate` | `delete`
   delivery: `direct` | `reconcile` | `gap`
   newer: boolean
+  lateSeed: boolean
 }
 
-/** The peer source operation history as grammar actions (steps 1–6). */
+/** The peer source operation history as grammar actions (steps 1–7). */
 export function peerTruncateHistory(
-  { operation, delivery, newer }: TruncateProfile,
+  { operation, delivery, newer, lateSeed }: TruncateProfile,
   repeats: number,
 ): Array<SessionAction> {
   return [
@@ -104,6 +112,7 @@ export function peerTruncateHistory(
             { type: `commit` },
           ] as Array<SessionAction>)
         : []),
+    ...(lateSeed ? ([{ type: `seed`, key: 1 }] as Array<SessionAction>) : []),
     {
       type: `peerTx`,
       id: `fresh`,
@@ -119,19 +128,28 @@ const profiles: Array<TruncateProfile> = (
   ([0, 1] as const).flatMap((role) =>
     ([`truncate`, `delete`] as const).flatMap((operation) =>
       ([`direct`, `reconcile`, `gap`] as const).flatMap((delivery) =>
-        [false, true].map((newer) => ({
-          path,
-          role,
-          operation,
-          delivery,
-          newer,
-        })),
+        [false, true].flatMap((newer) =>
+          [false, true].map((lateSeed) => ({
+            path,
+            role,
+            operation,
+            delivery,
+            newer,
+            lateSeed,
+          })),
+        ),
       ),
     ),
   ),
 )
-const runName = ({ operation, delivery, newer, role }: TruncateProfile) =>
-  `peer ${operation}, ${delivery}${newer ? `, newer local metadata` : ``}; tab ${role} elected`
+const runName = ({
+  operation,
+  delivery,
+  newer,
+  lateSeed,
+  role,
+}: TruncateProfile) =>
+  `peer ${operation}, ${delivery}${newer ? `, newer local metadata` : ``}${lateSeed ? `, later seed` : ``}; tab ${role} elected`
 const stateOf = (profile: TruncateProfile) =>
   `${profile.path}: ${runName(profile)}`
 

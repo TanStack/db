@@ -52,7 +52,8 @@ import type {
 
 type Row = { id: number; v: unknown }
 type Actions = Parameters<SyncConfig<Row, number>[`sync`]>[0]
-const cachedBeforeStartVersion = 1
+/** The row version of the cached row the fixture stores before either run. */
+export const cachedBeforeStartVersion = 1
 type MetadataBaselineSnapshot = {
   latestRowVersion: number
   resetEpoch: number
@@ -179,6 +180,8 @@ export type MetadataReceivingDriver = RecoveryDriver & {
   sourceStatus: () => string
   leaderRoles: () => ReadonlyArray<boolean>
   peerSourceCursor: () => unknown
+  /** The row version each of this tab's recovery pulls started from. */
+  recoveryPullStarts: () => ReadonlyArray<number>
   captureSourcePublications: (
     observe?: (rows: Record<string, unknown>) => void,
   ) => {
@@ -523,7 +526,9 @@ export async function createMetadataReceivingDriver(
     }
   }
   const pullSince = coordinators[0]!.pullSince.bind(coordinators[0])
+  const recoveryPullStarts: Array<number> = []
   coordinators[0]!.pullSince = async (...args) => {
+    recoveryPullStarts.push(args[1])
     const inputDeliveryGeneration = recorder.captureDeliveryGeneration()
     const metadataDeliveryGeneration =
       metadataRecorder.captureDeliveryGeneration()
@@ -1427,6 +1432,7 @@ export async function createMetadataReceivingDriver(
       coordinators.map((coordinator) => coordinator.isLeader(storageId)),
     peerSourceCursor: () =>
       read(actions[1]!.metadata!.collection.get(`cursor`)),
+    recoveryPullStarts: () => [...recoveryPullStarts],
     captureSourcePublications: (observe) => {
       const snapshots: Array<Record<string, unknown>> = []
       // Only the two authored source keys belong to this law. The optimistic

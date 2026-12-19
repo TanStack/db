@@ -31,6 +31,20 @@ const sourceDeliveryCompleted = (result: ElectricPrefixAuthorityResult) =>
           (event.event === `applied` && (event.writes ?? 0) > 0))),
   )
 
+// A calibration's wrong answer: the recorded result with one cut changed.
+const corruptPrefixResult =
+  (
+    change: (
+      result: ElectricPrefixAuthorityResult,
+      history: PrefixAuthorityHistory,
+    ) => ElectricPrefixAuthorityResult,
+  ) =>
+  (trace: ReadonlyArray<Observation>, history: PrefixAuthorityHistory) =>
+    trace.map((entry) => ({
+      ...entry,
+      value: change(entry.value as ElectricPrefixAuthorityResult, history),
+    }))
+
 export function registerElectricPrefixAuthority(
   driver: (
     history: PrefixAuthorityHistory,
@@ -235,6 +249,105 @@ export function registerElectricPrefixAuthority(
             }),
         }),
       ),
+      // A subscriber fold that loses the row while the exposed snapshot keeps
+      // it is a public loss at the fold cut, not only at the final rows.
+      {
+        name: `a stale subscriber fold cannot hide behind an intact exposed snapshot`,
+        law: `source-prefix public safety`,
+        history: { constructed: `present-after-reinsert` },
+        corrupt: corruptPrefixResult((result, history) => ({
+          ...result,
+          source: {
+            ...result.source,
+            publications: [
+              {
+                exposed: [
+                  prefixSourceRow({ id: history.key, value: history.value }),
+                ],
+                subscriber: [],
+                changes: [],
+              },
+            ],
+          },
+        })),
+      },
+      {
+        name: `an empty baseline cannot precede the stale callback`,
+        law: `source-prefix public safety`,
+        history: { constructed: `present-after-reinsert` },
+        corrupt: corruptPrefixResult((result) => ({
+          ...result,
+          source: { ...result.source, before: [] },
+        })),
+      },
+      // A tracked deletion allows the established row and then the empty
+      // result, in that order. Returning to the deleted row is a backward cut.
+      {
+        name: `a tracked deletion cannot publish its deleted row again`,
+        law: `source-prefix public safety`,
+        history: { constructed: `tracked-delete` },
+        corrupt: corruptPrefixResult((result, history) => ({
+          ...result,
+          source: {
+            ...result.source,
+            before: [],
+            publications: [],
+            cuts: [
+              {
+                at: `before source failure`,
+                rows: [{ id: history.key, value: history.value }],
+              },
+            ],
+            rows: [],
+          },
+        })),
+      },
+      // Raw physical loss never earns an omission proof. The public cut is
+      // judged first, so a wrong proof cannot hide an observed public loss,
+      // and a wrong key-evidence premise is reported as the premise.
+      {
+        name: `raw physical loss cannot acquire an omission proof`,
+        law: `source-prefix omission authority`,
+        history: { constructed: `raw-after-reinsert` },
+        corrupt: corruptPrefixResult((result) => ({
+          ...result,
+          authority: { ...result.authority, proof: true },
+        })),
+      },
+      {
+        name: `a wrong omission proof cannot hide public loss`,
+        law: `source-prefix public safety`,
+        history: { constructed: `raw-after-reinsert` },
+        corrupt: corruptPrefixResult((result) => ({
+          ...result,
+          authority: { ...result.authority, proof: true },
+          source: { ...result.source, rows: [] },
+        })),
+      },
+      {
+        name: `consistent key evidence cannot stand for raw physical loss`,
+        law: `source-prefix premise`,
+        history: { constructed: `raw-after-reinsert` },
+        corrupt: corruptPrefixResult((result) => ({
+          ...result,
+          authority: { ...result.authority, keyEvidence: `consistent` },
+        })),
+      },
+      // Secondary receiving diagnostics travel beside the product verdict.
+      // They never replace the public-safety law that the trace violates.
+      {
+        name: `a public loss keeps its law beside secondary cleanup diagnostics`,
+        law: `source-prefix public safety`,
+        history: { constructed: `present-after-reinsert` },
+        corrupt: corruptPrefixResult((result) => ({
+          ...result,
+          cleanupErrors: [
+            ...(result.cleanupErrors ?? []),
+            `secondary database close`,
+          ],
+          source: { ...result.source, rows: [] },
+        })),
+      },
       {
         name: `an unsafe publication is observable before source completion`,
         law: `source-prefix public safety`,

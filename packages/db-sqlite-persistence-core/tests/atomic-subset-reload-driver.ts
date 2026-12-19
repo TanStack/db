@@ -9,6 +9,8 @@ import { retainOracleCleanupObservation } from '../../db/tests/oracle-cleanup'
 import { persistedCollectionOptions } from '../src'
 import {
   ATOMIC_RELOAD_METADATA_KEY,
+  atomicReloadRefusalMessage,
+  atomicReloadRefusalState,
   atomicReloadRetirementState,
   atomicReloadRows,
   atomicReloadState,
@@ -84,6 +86,11 @@ export async function runAtomicSubsetReload(
   let certificates: AtomicReloadResult[`certificates`]
   let peerCommitted = false
   const retiring = history.retirement === `cleanup-after-certificate`
+  // One Error object, so the recorder can test identity in every host realm.
+  const refusing = history.refusesRead === true
+  const refusalError = new Error(atomicReloadRefusalMessage(history))
+  let refused = false
+  let refusal: AtomicReloadResult[`refusal`]
   const retirement: NonNullable<AtomicReloadResult[`retirement`]> = {
     afterCertificateHeld: false,
     cleanupStarted: false,
@@ -178,6 +185,15 @@ export async function runAtomicSubsetReload(
     }
     peerCommitted = true
   }
+  // A refusing history replaces the peer commit at the same seam: the native
+  // read has completed, and the scoped adapter throws instead of returning it.
+  const interveneAt = async (after: `metadata` | `subset`) => {
+    if (!refusing) return intervene(after)
+    if (!armed || intervention !== undefined) return
+    intervention = after
+    refused = true
+    throw refusalError
+  }
   const instrument = (
     scoped: HydrationPersistenceAdapter,
   ): HydrationPersistenceAdapter => ({
@@ -194,7 +210,7 @@ export async function runAtomicSubsetReload(
             latestRowVersion: snapshot.latestRowVersion,
             resetEpoch: snapshot.resetEpoch,
           }
-        if (retiring && positionSnapshots === 2) {
+        if (retiring && !refusing && positionSnapshots === 2) {
           retirement.afterCertificateHeld = true
           retirement.changedCertificate =
             beforeCertificate !== undefined &&
@@ -207,7 +223,7 @@ export async function runAtomicSubsetReload(
         }
       }
       if (args[1]?.includeRows === false && history.cut === `metadata`)
-        await intervene(`metadata`)
+        await interveneAt(`metadata`)
       return snapshot
     },
     ...(scoped.loadCollectionMetadata
@@ -219,7 +235,7 @@ export async function runAtomicSubsetReload(
           ) => {
             readStarted(`loadCollectionMetadata`)
             const metadata = await scoped.loadCollectionMetadata!(...args)
-            if (history.cut === `metadata`) await intervene(`metadata`)
+            if (history.cut === `metadata`) await interveneAt(`metadata`)
             return metadata
           },
         }
@@ -230,7 +246,7 @@ export async function runAtomicSubsetReload(
       readStarted(`loadSubset`)
       const rows = await scoped.loadSubset(...args)
       if (armed && ++subsetReads === 1 && history.cut === `subset`)
-        await intervene(`subset`)
+        await interveneAt(`subset`)
       return rows
     },
     ...(scoped.loadSubsetsSnapshot && !retiring && history.readMode === `atomic`
@@ -458,7 +474,23 @@ export async function runAtomicSubsetReload(
         latestRowVersion: 2,
         requiresFullReload: true,
       })
-    if (retiring) {
+    if (refusing) {
+      // The armed scope settles without any further driver input.
+      const settled = await hydrationSettlement
+      refusal = {
+        refused,
+        hydration: settled.kind,
+        ownError: settled.kind === `rejected` && settled.error === refusalError,
+        ...(settled.kind === `rejected`
+          ? {
+              error:
+                settled.error instanceof Error
+                  ? settled.error.message
+                  : String(settled.error),
+            }
+          : {}),
+      }
+    } else if (retiring) {
       const hold = await Promise.race([
         heldCertificate.then(() => ({ kind: `held` as const })),
         hydrationSettlement,
@@ -490,19 +522,26 @@ export async function runAtomicSubsetReload(
       await drain()
       capture(`settled`)
     }
-    const reached =
-      peerCommitted &&
-      intervention ===
-        (history.readMode === `atomic` ? `atomic` : history.cut) &&
-      certificates !== undefined &&
-      (history.peerChange === `reset`
-        ? certificates.before.rowVersion === certificates.after.rowVersion &&
-          certificates.before.resetEpoch !== certificates.after.resetEpoch
-        : certificates.before.rowVersion < certificates.after.rowVersion &&
-          certificates.before.resetEpoch === certificates.after.resetEpoch) &&
+    const routeReached =
       (history.route !== `gap` || gapWasFullReload) &&
       (history.route !== `reset` ||
         (resetEpoch !== undefined && resetEpoch > 0))
+    const reached = refusing
+      ? routeReached && refused && intervention === history.cut
+        ? [atomicReloadRefusalState(history)]
+        : []
+      : peerCommitted &&
+          intervention ===
+            (history.readMode === `atomic` ? `atomic` : history.cut) &&
+          certificates !== undefined &&
+          (history.peerChange === `reset`
+            ? certificates.before.rowVersion ===
+                certificates.after.rowVersion &&
+              certificates.before.resetEpoch !== certificates.after.resetEpoch
+            : certificates.before.rowVersion < certificates.after.rowVersion &&
+              certificates.before.resetEpoch ===
+                certificates.after.resetEpoch) &&
+          routeReached
         ? retiring
           ? retirement.afterCertificateHeld &&
             retirement.changedCertificate &&
@@ -519,6 +558,7 @@ export async function runAtomicSubsetReload(
       intervention,
       certificates,
       ...(retiring ? { retirement } : {}),
+      ...(refusing ? { refusal } : {}),
     }
   }, [
     () => {

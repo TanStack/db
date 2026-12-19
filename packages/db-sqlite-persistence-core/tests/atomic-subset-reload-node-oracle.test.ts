@@ -7,7 +7,9 @@ import {
 import { runNodeAtomicSubsetReload as runNode } from './atomic-subset-reload-node-driver'
 
 const options = atomicSubsetReloadOptions(runNode)
-const retirementOptions = atomicSubsetReloadRetirementOptions(runNode)
+const retirementOptions = atomicSubsetReloadRetirementOptions(runNode, {
+  refusal: true,
+})
 
 oracleProperty({
   id: `persistence.atomic-subset-reload-node`,

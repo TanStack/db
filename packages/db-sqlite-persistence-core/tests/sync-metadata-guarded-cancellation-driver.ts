@@ -211,7 +211,8 @@ export async function runGuardedCancellation(
           id: sameKey ? 1 : 2,
           v: { successor: h.value },
         }
-        if (sameKey) driver.update(1, value, undefined)
+        if (h.successor === `truncate`) driver.truncate()
+        else if (sameKey) driver.update(1, value, undefined)
         else driver.insert(2, value, undefined)
         event(`successor`)
         pending.push(

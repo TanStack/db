@@ -13,6 +13,13 @@
  * latches. It preserves the original guarded scenarios and replay coordinates.
  * Utility settlement is not evidence of application (#2265). Controlled HTTP
  * framing does not prescribe the installed SDK's subscriber or request counts.
+ *
+ * The receiver answers to the comparison too. A failed durable read keeps the
+ * public facts and announcements it followed, and the missing durable cut then
+ * blocks a pass. A failed health unsubscribe is a `causal outage receiving
+ * cleanup` violation that names every receiving failure; it ranks after any
+ * semantic violation in the observed prefix. A duplicate receipt for U1's held
+ * batch never stands in for the original receipt that the hold names.
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
@@ -29,11 +36,18 @@ export type CausalOutageHistory = {
   label: string
 }
 // Mutant receiving drivers use real source controls and the real durable read.
-// These faults are calibration inputs, never generated legal histories.
+// These faults are calibration inputs, never generated legal histories. The
+// last four fault the receiver itself: its durable read at outage A, its health
+// unsubscribe, or its receipt bookkeeping, which sees one extra applied receipt
+// for U1's held batch beside the original.
 export type CausalOutageFault =
   | `transient health`
   | `later observation failure`
   | `transient health then later observation failure`
+  | `durable read failure at outage A`
+  | `unsubscribe failure`
+  | `durable read failure at outage A then unsubscribe failure`
+  | `duplicate held receipt`
 export type CausalOutageValue = `A` | `B` | `shared` | `unknown`
 export type CausalOutagePhase =
   `outage A` | `U1 held` | `later failures` | `U1 applied` | `U2 applied`
@@ -123,6 +137,17 @@ const profiles = ([`acceptance`, `application`] as const).flatMap((hold) =>
   ),
 )
 
+function corruptCausalRecording(
+  observations: ReadonlyArray<Observation>,
+  corrupt: (recording: CausalOutageRecording) => CausalOutageRecording,
+) {
+  return observations.map((entry) =>
+    entry.checkpoint === `causal outage trace`
+      ? { ...entry, value: corrupt(entry.value as CausalOutageRecording) }
+      : entry,
+  )
+}
+
 function corruptCausalTrace(
   observations: ReadonlyArray<Observation>,
   corrupt: (
@@ -130,18 +155,59 @@ function corruptCausalTrace(
     recording: CausalOutageRecording,
   ) => CausalOutageCut,
 ) {
-  return observations.map((entry) => {
-    if (entry.checkpoint !== `causal outage trace`) return entry
-    const recording = entry.value as CausalOutageRecording
-    return {
-      ...entry,
-      value: {
-        ...recording,
-        trace: recording.trace.map((cut) => corrupt(cut, recording)),
-      },
-    }
-  })
+  return corruptCausalRecording(observations, (recording) => ({
+    ...recording,
+    trace: recording.trace.map((cut) => corrupt(cut, recording)),
+  }))
 }
+
+// A public announcement carrying a cut's own facts with another frame.
+const announcement = (
+  cut: CausalOutageCut,
+  frame: CausalOutageCut[`frame`],
+): CausalOutageHealthEvent => ({
+  rows: cut.rows,
+  status: cut.status,
+  terminalError: cut.terminalError,
+  frame,
+  reports: cut.reports,
+  failuresRejected: cut.failuresRejected,
+  u1Received: cut.u1Received,
+  u2Received: cut.u2Received,
+})
+
+// A wrong U1-applied failure frame in the host's own clock, before the
+// projection renames it. These calibrate the projection and the comparison
+// together: one injective renaming must keep each fault visible.
+type RawFrameFault = `retained timestamp` | `problem timestamp` | `nonfinite`
+const corruptRawFrame =
+  (fault: RawFrameFault) =>
+  (recording: CausalOutageRecording): CausalOutageRecording => ({
+    ...recording,
+    trace: recording.trace.map((cut) => {
+      if (cut.phase !== `U1 applied`) return cut
+      const shift = (at: number) =>
+        fault === `nonfinite` ? Number.NaN : at + 1
+      const newest = cut.frame.entries.at(-1)?.at ?? 0
+      return {
+        ...cut,
+        frame: {
+          ...cut.frame,
+          at:
+            fault === `problem timestamp`
+              ? newest + 1
+              : shift(cut.frame.at ?? 0),
+          entries:
+            fault === `problem timestamp`
+              ? cut.frame.entries
+              : cut.frame.entries.map((entry) => ({
+                  ...entry,
+                  at: shift(entry.at),
+                })),
+        },
+      }
+    }),
+  })
 
 const establishing = (
   receipt: CausalOutageReceipt | undefined,
@@ -600,6 +666,15 @@ export function checkCausalOutage(
     )
     if (eventFailure) return eventFailure
   }
+  // The judged prefix holds no semantic violation, so a failed receiver
+  // decides next. Its difference carries every receiving failure, body failure
+  // included, so neither can hide the other.
+  if (recording.cleanupErrors.length)
+    return fail(
+      `receiving cleanup`,
+      `the receiver did not release its observation: ${diagnostics.join(`; `)}`,
+      `causal outage receiving cleanup`,
+    )
   if (missingDurableObservation)
     return fail(
       `receiving premise`,
@@ -615,6 +690,16 @@ export function checkCausalOutage(
   return withReceivingDiagnostics(pass, diagnostics)
 }
 
+// Receiver faults use the application hold with a single U1 response.
+const receiverFaultHistory = profile({
+  hold: `application`,
+  laterFailures: 4,
+  errorValues: `distinct`,
+  paged: false,
+  key: 1,
+  label: ``,
+})
+
 export function registerElectricCausalOutage(
   receive: (
     history: CausalOutageHistory,
@@ -626,8 +711,10 @@ export function registerElectricCausalOutage(
     history: CausalOutageHistory,
     observe: (checkpoint: string, value: unknown) => void,
     fault?: CausalOutageFault,
+    rawFault?: (recording: CausalOutageRecording) => CausalOutageRecording,
   ) => {
-    const recording = await receive(history, fault)
+    const received = await receive(history, fault)
+    const recording = rawFault ? rawFault(received) : received
     // Retain the actual premises and earliest public facts for receiving/reach
     // accounting, including histories whose semantic comparison is already RED.
     console.info(
@@ -706,6 +793,99 @@ export function registerElectricCausalOutage(
         ) => execute(history, observe, fault),
       })),
 
+      // Receiver faults. A failed durable read keeps outage A's public facts
+      // and announcements, so the missing durable cut, not a lost frame or an
+      // absent cut, decides. A failed health unsubscribe is reported, alone or
+      // beside that body failure, and never outranks an observed violation.
+      {
+        name: `actual receiving fault: durable read failure at outage A`,
+        law: `causal outage receiving reach`,
+        difference: `outage A: the later durable observation is missing`,
+        history: { constructed: receiverFaultHistory },
+        driver: async (
+          history: CausalOutageHistory,
+          observe: (checkpoint: string, value: unknown) => void,
+        ) => execute(history, observe, `durable read failure at outage A`),
+      },
+      {
+        name: `actual receiving fault: unsubscribe failure`,
+        law: `causal outage receiving cleanup`,
+        difference: `Authored causal outage health unsubscribe failure`,
+        history: { constructed: receiverFaultHistory },
+        driver: async (
+          history: CausalOutageHistory,
+          observe: (checkpoint: string, value: unknown) => void,
+        ) => execute(history, observe, `unsubscribe failure`),
+      },
+      {
+        name: `actual receiving fault: unsubscribe failure beside the durable read failure`,
+        law: `causal outage receiving cleanup`,
+        difference:
+          /Authored causal outage health unsubscribe failure.*Receiving body failed after outage A public\/source capture.*Authored causal outage durable read failure at outage A/s,
+        history: { constructed: receiverFaultHistory },
+        driver: async (
+          history: CausalOutageHistory,
+          observe: (checkpoint: string, value: unknown) => void,
+        ) =>
+          execute(
+            history,
+            observe,
+            `durable read failure at outage A then unsubscribe failure`,
+          ),
+      },
+      {
+        name: `an observed retention violation outranks the unsubscribe failure`,
+        law: `causal outage retention`,
+        difference: `lost a causally newer report`,
+        history: {
+          constructed: profile({
+            hold: `application`,
+            laterFailures: 5,
+            errorValues: `distinct`,
+            paged: false,
+            key: 1,
+            label: ``,
+          }),
+        },
+        driver: async (
+          history: CausalOutageHistory,
+          observe: (checkpoint: string, value: unknown) => void,
+        ) =>
+          execute(history, observe, `unsubscribe failure`, (recording) => ({
+            ...recording,
+            trace: recording.trace.map((cut) =>
+              cut.phase === `U1 applied`
+                ? { ...cut, frame: { present: false, entries: [] } }
+                : cut,
+            ),
+          })),
+      },
+      // The bookkeeping also records an already applied duplicate receipt for
+      // U1's held batch. The original stays the hold's identity, so a duplicate
+      // that replaces it after the hold changes the establishing receipt. A
+      // bookkeeping that let the duplicate substitute at once would instead
+      // fail the U1-held hold, under another law.
+      {
+        name: `a duplicate held receipt replaces the original after the hold`,
+        law: `causal outage receiving reach`,
+        difference: `later failures: the establishing U1 receipt changed after the hold`,
+        history: { constructed: receiverFaultHistory },
+        driver: async (
+          history: CausalOutageHistory,
+          observe: (checkpoint: string, value: unknown) => void,
+        ) =>
+          execute(history, observe, `duplicate held receipt`, (recording) => ({
+            ...recording,
+            trace: recording.trace.map((cut) => {
+              const duplicate = cut.receipts
+                ?.filter(({ response }) => response === `U1`)
+                .at(-1)
+              if (cut.phase !== `later failures` || !duplicate) return cut
+              const { response: _response, ...receipt } = duplicate
+              return { ...cut, u1: receipt }
+            }),
+          })),
+      },
       ...(
         [
           `early U2`,
@@ -1034,6 +1214,143 @@ export function registerElectricCausalOutage(
               ? { ...cut, frame: recording.trace[0]!.frame }
               : cut,
           ),
+      },
+      // The application hold must hold at both held cuts. A correct
+      // later-failures projection cannot stand in for the U1-held cut.
+      ...([`acceptance pending`, `optimistic settled`] as const).map(
+        (fault) => ({
+          name: `actual application hold loses ${fault} at U1 held`,
+          law: `causal outage hold fidelity`,
+          history: {
+            constructed: profile({
+              hold: `application`,
+              laterFailures: 4,
+              errorValues: `distinct`,
+              paged: true,
+              key: 1,
+              label: ``,
+            }),
+          },
+          corrupt: (trace: ReadonlyArray<Observation>) =>
+            corruptCausalTrace(trace, (cut) => {
+              if (cut.phase !== `U1 held` || !cut.u1) return cut
+              return fault === `optimistic settled`
+                ? { ...cut, optimisticPersisting: false }
+                : { ...cut, u1: { ...cut.u1, accepted: `pending` as const } }
+            }),
+        }),
+      ),
+      ...(
+        [
+          [`retained timestamp`, `changed its original frame timestamp`],
+          [`problem timestamp`, `problem timestamp differs`],
+          [`nonfinite`, `lost its first-report timestamp`],
+        ] as const
+      ).map(([fault, difference]) => ({
+        name: `the clock renaming keeps a ${fault} fault visible`,
+        law: `causal outage frame fidelity`,
+        difference,
+        history: {
+          constructed: profile({
+            hold: `application`,
+            laterFailures: 5,
+            errorValues: `reused`,
+            paged: true,
+            key: 1,
+            label: ``,
+          }),
+        },
+        driver: async (
+          history: CausalOutageHistory,
+          observe: (checkpoint: string, value: unknown) => void,
+        ) => execute(history, observe, undefined, corruptRawFrame(fault)),
+      })),
+      {
+        name: `the later response clears B before its rows publish`,
+        law: `causal outage source application`,
+        difference: `cleared the outage before its received rows published`,
+        history: {
+          constructed: profile({
+            hold: `application`,
+            laterFailures: 5,
+            errorValues: `distinct`,
+            paged: false,
+            key: 1,
+            label: ``,
+          }),
+        },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          corruptCausalTrace(trace, (cut, recording) =>
+            cut.phase === `U2 applied`
+              ? {
+                  ...cut,
+                  healthEvents: cut.healthEvents.map((event) =>
+                    event.frame.entries.length
+                      ? event
+                      : { ...event, rows: recording.trace[3]!.rows },
+                  ),
+                }
+              : cut,
+          ),
+      },
+      // Missing later completion never replaces an observed violation: the
+      // judged prefix decides, whether it ends at a cut or in trailing
+      // announcements before a later body failure.
+      {
+        name: `an observed retention violation outranks missing U2 completion`,
+        law: `causal outage retention`,
+        difference: `lost a causally newer report`,
+        history: {
+          constructed: profile({
+            hold: `application`,
+            laterFailures: 5,
+            errorValues: `reused`,
+            paged: true,
+            key: 1,
+            label: ``,
+          }),
+        },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          corruptCausalRecording(trace, (recording) => ({
+            ...recording,
+            trace: recording.trace
+              .filter((cut) => cut.phase !== `U2 applied`)
+              .map((cut) =>
+                cut.phase === `U1 applied`
+                  ? { ...cut, frame: { present: false, entries: [] } }
+                  : cut,
+              ),
+          })),
+      },
+      {
+        name: `a trailing transient clear outranks the later body failure`,
+        law: `causal outage retention`,
+        difference: `outside the permitted response/application order`,
+        history: {
+          constructed: profile({
+            hold: `application`,
+            laterFailures: 5,
+            errorValues: `reused`,
+            paged: true,
+            key: 1,
+            label: ``,
+          }),
+        },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          corruptCausalRecording(trace, (recording) => ({
+            ...recording,
+            trace: recording.trace.slice(0, 3),
+            tail: {
+              phase: `U1 applied`,
+              healthEvents: [
+                announcement(recording.trace[3]!, {
+                  present: false,
+                  entries: [],
+                }),
+              ],
+            },
+            bodyFailure: `Authored receiving failure before the U1 applied cut`,
+          })),
       },
     ],
     timeout: 120_000,

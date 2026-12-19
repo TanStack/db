@@ -159,6 +159,11 @@ export function registerMetadataCacheLineage({
       entry.name.startsWith(`expired-receiver-demand:`) &&
       entry.name.endsWith(` at expiry`),
   )!.name
+  const renewedExpiredWrite = constructed.find(
+    (entry) =>
+      entry.name.startsWith(`expired-receiver-write:`) &&
+      entry.name.endsWith(` after renewal at expiry`),
+  )!.name
   const sameStorage = constructed.find((entry) =>
     entry.name.startsWith(`same-storage-restart:`),
   )!.name
@@ -611,6 +616,34 @@ export function registerMetadataCacheLineage({
             (cut) => cut.name === `source settled after expiry`,
           )!.callbacks[callbackIndex]!.cleanup = false
           abandoned.callbacks[callbackIndex]!.cleanup = true
+          Object.assign(result, abandoned)
+        }),
+      },
+      {
+        // The same retirement rule at the renewed exact-expiry deadline: the
+        // per-cut callback ledger, not the final ledger, decides whether the
+        // old callback was retired when the abandoned recovery settled.
+        name: `a cleaned final ledger cannot hide an unretired callback at renewed expiry`,
+        history: { constructed: renewedExpiredWrite },
+        law: `selected lineage state is reached`,
+        difference: `selected lineage state is reached failed`,
+        driver: drive((result, history) => {
+          const abandoned = metadataLineageBranchControl(history, `abandoned`)
+          if (checkMetadataLineage(history, abandoned).kind !== `pass`)
+            throw new Error(
+              `renewed abandonment calibration has no qualified baseline`,
+            )
+          const callbackIndex = abandoned.cuts[0]!.callbackIndex
+          abandoned.cuts.find(
+            (cut) => cut.name === `source settled after expiry`,
+          )!.callbacks[callbackIndex]!.cleanup = false
+          if (
+            !abandoned.callbacks[callbackIndex]!.cleanup ||
+            !abandoned.cuts.at(-1)!.callbacks[callbackIndex]!.cleanup
+          )
+            throw new Error(
+              `renewed abandonment calibration lacks a cleaned final ledger`,
+            )
           Object.assign(result, abandoned)
         }),
       },

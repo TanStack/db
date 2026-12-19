@@ -65,6 +65,23 @@ registerElectricGuardedAdmission(receiveElectricGuardedAdmissionNative, {
     `src/browser-coordinator.ts`,
     `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
   ],
+  // Every collection, provider, coordinator and database release and the
+  // directory removal run first; each then fails. A reported release failure
+  // shows that its release ran, so the receiver owes all five reports.
+  cleanupFault: {
+    receive: (plan) =>
+      receiveElectricGuardedAdmissionNative(plan, {
+        afterCleanup: (resource) => {
+          throw new Error(`injected ${resource} release`)
+        },
+        removeDirectory: async (directory) => {
+          await rm(directory, { recursive: true, force: true })
+          throw new Error(`injected directory removal`)
+        },
+      }),
+    reports:
+      /^(?=[^]*injected collection release)(?=[^]*injected provider release)(?=[^]*injected coordinator release)(?=[^]*injected database release)(?=[^]*injected directory removal)/,
+  },
 })
 
 registerElectricCausalOutage(

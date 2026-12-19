@@ -9,6 +9,11 @@
  * This history crosses a silent peer metadata set or clear with source apply
  * or abandonment. The peer commits before the read. SQLite holds just one
  * cached row, initially outside demand in the receiving Collection.
+ *
+ * The peer's edit is a source write of this run (D11), although its notice
+ * never reaches this tab. Once recovery reads the row from storage, a later
+ * seed cannot replace the edit (maintainer decision 2026-12-17, in `law.authority`). Until then
+ * the edit stays hidden and the seed supplies the row.
  */
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
@@ -56,6 +61,20 @@ const recoveryLaw = `recovery publishes the row with its durable metadata`
 const reachLaw = `the durable peer edit and failed SQLite read both ran`
 const lateSeedLaw = `an unaccepted source write cannot claim a later storage seed`
 
+// The peer's edit as the shared model authors it. The driver writes this
+// payload, so storage holds exactly the value the model judges.
+const peerEdit = (
+  model: ReturnType<typeof createSessionModel>,
+  edit: (typeof edits)[number],
+  peerValue: number,
+) =>
+  model.peerTransaction(
+    `silent peer`,
+    [{ op: edit === `set` ? `metadata` : `metadata-delete`, key: 1 }],
+    { peer: peerValue },
+    `lose`,
+  )[0]!
+
 const lateRow = (rank: number) => ({ id: 1, v: { late: rank } })
 const lateMetadata = (rank: number) => ({ late: rank })
 
@@ -69,8 +88,8 @@ const publishedRow = (observation: SessionObservation): PublishedRow =>
 oracleProperty<History, Expected>({
   id: `sync-metadata-session.sqlite-buffered-source-after-silent-peer`,
   law: {
-    statement: `The applied receipt and public row wait for the buffered partial update. After a failed read, recovery publishes the row with its durable metadata or abandons the update without undoing the peer edit. A canceled source write cannot prevent a later seed from replacing a stored seed.`,
-    authority: `SyncConfig.commit and sync metadata session decisions D4, D9, D18 and D21.`,
+    statement: `The applied receipt and public row wait for the buffered partial update. After a failed read, recovery publishes the row with its durable metadata or abandons the update without undoing the peer edit. A canceled source write cannot prevent a later seed from replacing a stored seed. A peer edit that recovery read is a source write, so a later seed cannot replace it.`,
+    authority: `SyncConfig.commit and sync metadata session decisions D4, D9, D11, D18 and D21. Maintainer decision 2026-12-17 ("B"): a peer's write of this run is a source write even when its notice is lost, so once this tab reads it from storage a later DbClient seed cannot replace it; stored objects from before the run stay seeds (D9), and an unread peer write stays hidden.`,
     limits: `One Node SQLite database, two coordinators and one cached row. The peer commits before the held read and its notice is dropped at the receiver.`,
   },
   owns: [
@@ -96,13 +115,9 @@ oracleProperty<History, Expected>({
   },
   model: ({ edit, ending, peerValue, sourceValue }) => {
     const model = createSessionModel(persistedReadUnhydratedGrammar)
-    // The independent edit changes storage before the receiver acquires any
-    // row or authorship evidence. Begin the shared model with that baseline.
-    const metadata =
-      edit === `set`
-        ? { present: true as const, value: { peer: peerValue } }
-        : { present: false as const }
-    model.seedStorageOnly(1, cachedRow, metadata)
+    // The peer commits its edit in this run and its notice is lost, so the
+    // receiver holds no row or authorship evidence until it reads storage.
+    const payload = peerEdit(model, edit, peerValue)
     const before = model.observe()
     const durableMetadata = model.storedRowMetadata()[1]
     model.hold(true, true, true)
@@ -127,8 +142,8 @@ oracleProperty<History, Expected>({
           {
             durableMetadata,
             replay: [
-              metadata.present
-                ? { type: `set`, key: 1, value: metadata.value }
+              payload.op === `metadata`
+                ? { type: `set`, key: 1, value: payload.metadata }
                 : { type: `delete`, key: 1 },
             ],
             receiver: publishedRow(before),
@@ -198,12 +213,17 @@ oracleProperty<History, Expected>({
       publications.push(publishedRow(driver.observe()))
     })
     try {
+      const payload = peerEdit(
+        createSessionModel(persistedReadUnhydratedGrammar),
+        edit,
+        peerValue,
+      )
       const replay = await driver.writeThroughPeerCoordinator(
         {
           mutations: [],
           rowMetadataMutations: [
-            edit === `set`
-              ? { type: `set`, key: 1, value: { peer: peerValue } }
+            payload.op === `metadata`
+              ? { type: `set`, key: 1, value: payload.metadata }
               : { type: `delete`, key: 1 },
           ],
         },

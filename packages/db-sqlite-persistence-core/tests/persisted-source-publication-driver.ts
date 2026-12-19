@@ -10,6 +10,12 @@ export type SourcePublicationHistory = {
   held: boolean
   abort: boolean
   title: string
+  /**
+   * A dependent suffix: the judged transaction also sets row metadata on
+   * `shared` when that row stays in view, and a later transaction reads it
+   * before the abort and writes `dependent` from it.
+   */
+  suffix: boolean
 }
 export type SourcePublicationFault = `corrupt-commit-then-read-fails`
 export type SourcePublicationObservation = {
@@ -20,6 +26,8 @@ export type SourcePublicationObservation = {
   reached: Array<string>
   executionErrors: Array<string>
   outcome: string
+  suffixOutcome?: string
+  durableMetadata?: unknown
   status: string
   cleanupErrors: Array<string>
   browserErrors?: ReadonlyArray<string>
@@ -57,6 +65,7 @@ export async function runSourcePublicationHistory(
     mutation = gate()
   const local = createTransaction({ mutationFn: () => mutation.promise })
   let receipt: Promise<unknown> | undefined
+  let suffixReceipt: Promise<unknown> | undefined
   const result: SourcePublicationObservation = {
     afterCommit: null,
     afterAbort: null,
@@ -102,17 +111,37 @@ export async function runSourcePublicationHistory(
           title: h.title,
         },
       })
+    // Row metadata needs its row in view (decision 23).
+    const setsMetadata =
+      h.suffix && (h.operation === `insert` || h.operation === `update`)
+    if (setsMetadata) source.metadata!.row.set(`shared`, { owner: h.title })
     receipt = Promise.resolve(source.commit(signal.signal))
     void receipt.catch(() => undefined)
     result.afterCommit = rows()
     const held = local.state === `persisting`
     result.reached.push(`${h.operation}:${held ? `held` : `visible`}`)
     if (fault) result.afterCommit = []
+    if (h.suffix) {
+      source.begin()
+      const owner = source.metadata!.row.get(`shared`) as
+        { owner?: string } | undefined
+      source.write({
+        type: `insert`,
+        value: { id: `dependent`, title: owner?.owner ?? `missing` },
+      })
+      suffixReceipt = Promise.resolve(source.commit())
+      void suffixReceipt.catch(() => undefined)
+    }
     if (h.abort) signal.abort()
-    result.afterAbort = rows()
+    // The suffix commits while the predecessor's durable write is pending,
+    // so its source is not idle and the idle-entry law sets no time for its
+    // visibility. This cut judges the predecessor's acceptance only.
+    result.afterAbort = rows().filter(({ id: key }) => key !== `dependent`)
     result.reached.push(
       signal.signal.aborted ? `post-commit-abort` : `post-commit-live`,
     )
+    if (setsMetadata && signal.signal.aborted && suffixReceipt)
+      result.reached.push(`dependent-suffix:post-commit-abort`)
     storage.resolve()
     mutation.resolve()
     if (h.held) await local.when(`settled`)
@@ -120,8 +149,14 @@ export async function runSourcePublicationHistory(
       () => `fulfilled`,
       (error: unknown) => (error instanceof Error ? error.name : `unknown`),
     )
+    if (suffixReceipt)
+      result.suffixOutcome = await suffixReceipt.then(
+        () => `fulfilled`,
+        (error: unknown) => (error instanceof Error ? error.name : `unknown`),
+      )
     result.final = rows()
     const stored = await store.read()
+    result.durableMetadata = stored.metadata
     if (fault) throw new Error(`calibrated durable observation failure`)
     result.durable = stored.rows
       .map(({ id: key, title }) => ({ id: key, title }))
@@ -134,6 +169,7 @@ export async function runSourcePublicationHistory(
     mutation.resolve()
     for (const cleanup of [
       () => receipt?.catch(() => undefined),
+      () => suffixReceipt?.catch(() => undefined),
       () => collection.cleanup(),
       () => store.close(),
     ]) {

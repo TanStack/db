@@ -16,6 +16,8 @@
  *
  * Histories cross partial/full/on-demand paths, elected roles, four signal
  * timings, row/metadata/replacement effects, seed timing and sibling dependency.
+ * A held replacement's truncate can be abandoned while a later truncate is
+ * queued behind it; the later truncate is independent and applies.
  * The receiving recorder is sync-metadata-guarded-cancellation-driver.ts.
  * Comparisons occur before coordinator invocation, while its real reply is
  * held, at source settlement before another input, after actual row-and-token
@@ -55,6 +57,7 @@ export type CancellationHistory = {
     | `same-key-independent`
     | `dependent`
     | `read-dependent`
+    | `truncate`
   seed: `none` | `before` | `during`
   bareSeed: boolean
   guarded: boolean
@@ -195,6 +198,14 @@ function authorQ(
 }
 function authorSuccessor(model: SessionModel, h: CancellationHistory) {
   model.begin()
+  if (h.successor === `truncate`) {
+    // A truncate reads nothing the abandoned delivery wrote, so it is an
+    // independent successor (D6, D21): it applies after that delivery is
+    // abandoned, as any accepted truncate does.
+    model.truncate()
+    model.commit()
+    return
+  }
   const sameKey =
     h.successor === `dependent` || h.successor === `same-key-independent`
   const key = sameKey ? 1 : 2

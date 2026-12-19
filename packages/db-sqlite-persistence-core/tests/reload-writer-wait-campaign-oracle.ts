@@ -319,6 +319,82 @@ export function reloadWriterWaitOptions(
           } satisfies Result)
         },
       },
+      // The receiver measures the durable cut first and reads diagnostics
+      // after it. A later diagnostic failure, including one that interrupts
+      // the second Collection's read, must not replace the measured mismatch
+      // with a receiving error or a pass.
+      ...(
+        [
+          { fault: `contents`, collections: 1 },
+          { fault: `partial-term`, collections: 2 },
+          { fault: `partial-contents`, collections: 2 },
+        ] as const
+      ).map(({ fault, collections }) => ({
+        name: `a later diagnostic cannot erase the captured ${fault} mismatch`,
+        history: { constructed: state(`none`, collections) },
+        law: fault.endsWith(`term`)
+          ? `writer-wait durable term`
+          : `reload writer-wait work and durability`,
+        difference: fault.endsWith(`term`)
+          ? `durable election term`
+          : `writer-wait election changed durable rows, metadata, row version or reset epoch`,
+        driver: async (
+          history: History,
+          observe: (checkpoint: string, value: unknown) => void,
+        ) => {
+          const actual = await receive({
+            ...history,
+            writerWaitDiagnosticFault: fault,
+          })
+          observe(`writer callbacks drained`, {
+            failures: reloadViolations(
+              history,
+              actual,
+              expectedReload(history, actual),
+            ),
+            writerWait: actual.writerWait,
+            diagnostics: actual.writerWaitDiagnostics,
+          } satisfies Result)
+        },
+      })),
+      // A cut that proves the wait but lacks one Collection's final storage
+      // reopen has not shown that the election left storage unchanged.
+      ...([`final term`, `reopened content`] as const).map((omitted) => ({
+        name: `a writer-wait cut cannot omit a Collection's ${omitted}`,
+        history: { constructed: state(`none`, 2) },
+        law: `writer-wait reach`,
+        difference: `missing final storage reopen`,
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) => {
+            const result = entry.value as Result
+            const cut = result.writerWait!
+            return {
+              ...entry,
+              value: {
+                ...result,
+                writerWait:
+                  omitted === `final term`
+                    ? {
+                        ...cut,
+                        finalTerms: cut.finalTerms.slice(0, -1),
+                        reopenedTerms: cut.reopenedTerms.slice(0, -1),
+                      }
+                    : {
+                        ...cut,
+                        contents: {
+                          ...cut.contents,
+                          reopened: cut.contents.reopened?.map(
+                            (content, index) =>
+                              index === 0
+                                ? { ...content, rows: undefined }
+                                : content,
+                          ),
+                        },
+                      },
+              },
+            }
+          }),
+      })),
     ],
     timeout: 120_000,
   }

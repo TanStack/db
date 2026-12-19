@@ -34,6 +34,10 @@ export async function runNodeAtomicSubsetReload(
         ? dependencies.removeDirectory(directory)
         : rmSync(directory, { recursive: true, force: true }),
   ]
+  // The recorder's own teardown, including after an early hydration refusal,
+  // must restore the reader's scope and release the peer's claim. Count the
+  // peer's held claims here and report residue beside the product result.
+  let heldPeerClaims = 0
   return retainOracleCleanupObservation(async () => {
     for (let index = 0; index < 2; index++) {
       const database = open(filename)
@@ -48,7 +52,19 @@ export async function runNodeAtomicSubsetReload(
           }),
       )
     }
-    return runAtomicSubsetReload(history, {
+    const peer = adapters[1]!
+    const claim = peer.claimCacheGeneration.bind(peer)
+    peer.claimCacheGeneration = async (...args) => {
+      const claimed = await claim(...args)
+      heldPeerClaims++
+      return claimed
+    }
+    const release = peer.releaseCacheGenerationClaim.bind(peer)
+    peer.releaseCacheGenerationClaim = async (...args) => {
+      await release(...args)
+      heldPeerClaims--
+    }
+    const result = await runAtomicSubsetReload(history, {
       reader: adapters[0]!,
       peer: adapters[1]!,
       collectionId: `atomic-subset-reload`,
@@ -63,5 +79,20 @@ export async function runNodeAtomicSubsetReload(
         }
       },
     })
+    const residue = [
+      ...(adapters[0]!.runInHydrationScope ===
+      SQLiteCorePersistenceAdapter.prototype.runInHydrationScope
+        ? []
+        : [`the receiver left its hydration-scope instrument installed`]),
+      ...(heldPeerClaims === 0
+        ? []
+        : [`the receiver left ${heldPeerClaims} peer cache claims held`]),
+    ]
+    return residue.length
+      ? {
+          ...result,
+          cleanupErrors: [...(result.cleanupErrors ?? []), ...residue],
+        }
+      : result
   }, cleanups)
 }

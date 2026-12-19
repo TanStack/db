@@ -1,5 +1,3 @@
-import type { MetadataReceivingPremise } from './sync-metadata-session-receiving-driver'
-
 export type MetadataStorageSnapshot = {
   latestRowVersion: number
   resetEpoch: number
@@ -102,42 +100,5 @@ export function projectMetadataProvenanceIdentities(
         return [key, item.map(identity)]
       return [key, projectMetadataProvenanceIdentities(item, identity)]
     }),
-  )
-}
-
-/**
- * Transaction IDs are opaque names within one receiving history. Repeatability
- * compares their equality relationships, ordering and batch boundaries, not
- * the random spelling of those names in separate runs. One injective renaming
- * covers the entire premise list, including references across its entries.
- * Raw identities remain in METADATA_RECEIVING_EVIDENCE for diagnosis.
- *
- * This records receiving facts. It predicts no metadata value and changes no
- * model, production input, receiving checkpoint or semantic comparison.
- */
-export function projectMetadataReceivingPremises(
-  premises: ReadonlyArray<MetadataReceivingPremise>,
-): Array<MetadataReceivingPremise> {
-  const identities = new Map<string, string>()
-  const identity = (value: string) => {
-    let name = identities.get(value)
-    if (name === undefined) {
-      name = `transaction ${identities.size}`
-      identities.set(value, name)
-    }
-    return name
-  }
-  const batches = (value: ReadonlyArray<Array<string> | null>) =>
-    value.map((batch) => (batch === null ? null : batch.map(identity)))
-  return premises.map((premise) =>
-    premise.kind !== `complete metadata journal`
-      ? { ...structuredClone(premise), txId: identity(premise.txId) }
-      : {
-          ...premise,
-          authoredId: identity(premise.authoredId),
-          exposingId: identity(premise.exposingId),
-          durable: batches(premise.durable),
-          received: batches(premise.received),
-        },
   )
 }

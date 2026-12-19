@@ -44,7 +44,7 @@ export async function recordElectricCausalOutageSDK(
     })
     const http = controlledHttp()
     cleanup.unshift(() => http.close())
-    const observed = createCausalOutageObservations(history)
+    const observed = createCausalOutageObservations(history, fault)
     const controller = new AbortController()
     const failingSignals = new WeakMap<AbortSignal, `A` | `B`>()
     let failedAttempt = deferred<void>()
@@ -182,7 +182,7 @@ export async function recordElectricCausalOutageSDK(
     })
     cleanup.unshift(faults.restoreClock)
     return recordCausalOutageBody(
-      {
+      faults.host({
         publicSnapshot: () => ({
           rows: Array.from(collection.base.values(), ({ id, label }) => ({
             id,
@@ -197,7 +197,6 @@ export async function recordElectricCausalOutageSDK(
         }),
         healthSnapshot: () => observed.healthEvent(collection),
         subscribeHealth: (record) => collection.on(`health:change`, record),
-        afterRead: faults.afterRead,
         readDurable: async () => {
           const stored = await persistence.adapter.loadResumeSnapshot({
             kind: `eager`,
@@ -210,7 +209,7 @@ export async function recordElectricCausalOutageSDK(
             })
             .sort((a, b) => a.id - b.id)
         },
-      },
+      }),
       async (sample) => {
         const failedRequests = async (outage: `A` | `B`, count: number) => {
           for (let attempt = 0; attempt < count; attempt++) {

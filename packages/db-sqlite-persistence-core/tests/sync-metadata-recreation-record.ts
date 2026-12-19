@@ -10,6 +10,7 @@ import { describeOracleCleanupError } from '../../db/tests/oracle-cleanup'
 import { runSessionHistory } from '../../db/tests/sync-metadata-session-oracle'
 import { sessionGrammarPaths } from './sync-metadata-session-paths'
 import { recreationPlan } from './sync-metadata-recreation-history-oracle'
+import { metadataRecreationDiagnosticFailure } from './sync-metadata-recreation-faults'
 import type {
   SessionDiagnostic,
   SessionDriver,
@@ -22,7 +23,25 @@ import type {
   MetadataSourceCommit,
 } from './sync-metadata-session-receiving-driver'
 
-export type RecreationFault = `peer-revival` | `durable-revival`
+/**
+ * Deliberate wrong receivers for the recreation calibrations. A revival
+ * fault shows the dropped metadata write again from the recreation's commit
+ * (`late-durable-revival`: only from the history's last commit). The
+ * `durable-revival-then-*` faults add a later failure after that first
+ * mismatch: a later authored commit throws, a later flush throws a nested
+ * AggregateError, or the cold restore rejects. `setup-failure` rejects the
+ * receiver before any action runs. The recorder must keep the earliest
+ * mismatch beside each later failure, keep comparing later cuts, and never
+ * report an unstarted run as a completed one.
+ */
+export type RecreationFault =
+  | `peer-revival`
+  | `durable-revival`
+  | `durable-revival-then-action`
+  | `durable-revival-then-flush`
+  | `durable-revival-then-cold`
+  | `late-durable-revival`
+  | `setup-failure`
 /** The value a revival fault shows for the row's dropped metadata write. */
 const revived = { revived: true }
 export async function recordMetadataRecreation(
@@ -52,7 +71,16 @@ export async function recordMetadataRecreation(
   const recreationCommit = actions
     .slice(0, recreationStep + 1)
     .filter((action) => action.type === `commit`).length
+  const lastCommit = actions.filter((action) => action.type === `commit`).length
   let commits = 0
+  const durableRevival = () =>
+    (fault?.startsWith(`durable-revival`) === true &&
+      commits >= recreationCommit) ||
+    (fault === `late-durable-revival` && commits >= lastCommit)
+  const restore =
+    fault === `durable-revival-then-cold`
+      ? () => Promise.reject(new Error(`injected cold restore failure`))
+      : coldRestore
   let sourceCommits: () => ReadonlyArray<MetadataSourceCommit> = () => []
   let receivingProvenance: (() => MetadataReceivingProvenance) | undefined
   let driverCreated = false as boolean
@@ -62,6 +90,8 @@ export async function recordMetadataRecreation(
       sessionGrammarPaths[history.path],
       actions,
       async () => {
+        if (fault === `setup-failure`)
+          throw new TypeError(`injected source setup failure`)
         const driver = await createDriver()
         driverCreated = true
         sourceCommits = driver.sourceCommits ?? (() => [])
@@ -94,13 +124,26 @@ export async function recordMetadataRecreation(
           commit: async () => {
             await driver.commit()
             commits++
+            if (
+              fault === `durable-revival-then-action` &&
+              commits === recreationCommit + 1
+            )
+              throw new Error(`injected later action failure`)
           },
+          ...(fault === `durable-revival-then-flush`
+            ? {
+                flush: async () => {
+                  await driver.flush()
+                  if (commits > recreationCommit)
+                    metadataRecreationDiagnosticFailure(`flush`)
+                },
+              }
+            : {}),
           ...(driver.storedRowMetadata
             ? {
                 storedRowMetadata: () => {
                   const metadata = driver.storedRowMetadata!()
-                  return fault === `durable-revival` &&
-                    commits >= recreationCommit
+                  return durableRevival()
                     ? { ...metadata, [history.key]: revived }
                     : metadata
                 },
@@ -110,8 +153,7 @@ export async function recordMetadataRecreation(
             ? {
                 storedMetadataTrace: () => {
                   const trace = driver.storedMetadataTrace!()
-                  return fault === `durable-revival` &&
-                    commits >= recreationCommit
+                  return durableRevival()
                     ? trace.map((entry, index) =>
                         index === trace.length - 1
                           ? { ...entry, [history.key]: revived }
@@ -165,7 +207,7 @@ export async function recordMetadataRecreation(
   }
   let cold: Awaited<ReturnType<typeof observeMetadataFreshRuns>> | undefined
   try {
-    cold = driverCreated && coldRestore ? await coldRestore() : undefined
+    cold = driverCreated && restore ? await restore() : undefined
   } catch (error) {
     recordingDiagnostics.push({
       step: actions.length,

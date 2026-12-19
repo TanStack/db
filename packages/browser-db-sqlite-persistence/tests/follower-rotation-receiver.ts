@@ -19,6 +19,12 @@ export type InvokeFollowerTab = <K extends keyof FollowerTab>(
 ) => Promise<Awaited<ReturnType<FollowerTab[K]>>>
 
 type RecordedState = ReturnType<FollowerTab[`state`]>
+// `caller settlement` is the completed crossing load. `publication trace` is
+// the raw subscription trace that followerPublicationViolations judges.
+// `head applications` are the deferred applied receipts that
+// followerHeadApplicationViolations judges after the held application.
+export type FollowerReceiverCut =
+  `caller settlement` | `publication trace` | `head applications`
 type OpenTab = (version: number, held: boolean) => Promise<InvokeFollowerTab>
 
 function throwReceiverFailures(failures: Array<unknown>) {
@@ -66,9 +72,11 @@ export async function runFollowerReceiver(
   },
   reach: (state: string, value: unknown) => void,
   beforeCleanup?: (judge: () => void) => Promise<void>,
-  // A checker calibration can corrupt the completed snapshot while preserving
-  // the actual native path and its earlier acquisition snapshots.
-  completedObservation?: (state: RecordedState) => void,
+  // A checker calibration can corrupt one recorded snapshot at a named cut
+  // while preserving the actual native path and every other snapshot. Each
+  // wrong answer keeps a correct later result beside it, so only the
+  // intermediate distinction at that cut can reject it.
+  corruptObservation?: (cut: FollowerReceiverCut, state: RecordedState) => void,
 ) {
   const cleanups: Array<() => Promise<void>> = []
   const openTracked: OpenTab = async (version, held) => {
@@ -814,6 +822,7 @@ export async function runFollowerReceiver(
           throw new Error(
             `Receiving premise missing: synchronous applied-receipt grammar`,
           )
+        corruptObservation?.(`publication trace`, state)
         await compare(() =>
           oracleAssertion(`fresh follower publication trace`, () =>
             expect(
@@ -1223,6 +1232,7 @@ export async function runFollowerReceiver(
         if (!history.holdApplication) await compareTrace(advanced)
         if (history.holdApplication) {
           const source = (await owner(`state`)).sourceRevisions
+          corruptObservation?.(`head applications`, advanced)
           await compare(() =>
             oracleAssertion(
               `required source heads are correct at their applied receipts`,
@@ -1265,7 +1275,7 @@ export async function runFollowerReceiver(
             ({ newLoad }) => newLoad !== `pending`,
             `crossing public load settled`,
           )
-          completedObservation?.(completed)
+          corruptObservation?.(`caller settlement`, completed)
           await compare(() =>
             oracleAssertion(
               `one acquisition per fresh demand at caller settlement`,

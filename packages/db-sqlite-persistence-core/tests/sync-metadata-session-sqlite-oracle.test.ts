@@ -28,13 +28,20 @@ import {
   restoreMetadataKey,
   runSQLiteSessionWithRestore,
 } from './sync-metadata-session-sqlite-recovery-driver'
+import { cachedBeforeStartVersion } from './sync-metadata-session-receiving-driver'
 import {
+  checkRecoveryPullFloor,
   checkSessionRuns,
   completedSessionRuns,
   observeSessionRun,
+  recoveryPullFloorCalibration,
   sessionRunCalibrations,
 } from './sync-metadata-session-runs'
-import type { OwedSessionRun, SessionRun } from './sync-metadata-session-runs'
+import type {
+  OwedSessionRun,
+  SessionRunResult,
+} from './sync-metadata-session-runs'
+import type { MetadataReceivingDriver } from './sync-metadata-session-receiving-driver'
 import type { PersistedTx } from '../src'
 import type { RestoredSessionValues } from './sync-metadata-session-sqlite-recovery-driver'
 import type {
@@ -47,13 +54,22 @@ const productionPaths = [
   persistedPeerFullGrammar,
   persistedPeerOnDemandGrammar,
 ]
+/**
+ * Runs one history and keeps where each recovery pull of the receiving tab
+ * started, which `recovery never pulls before the startup read` judges.
+ */
 async function check(
   history: ReadonlyArray<SessionAction>,
   productionPath: SessionGrammar,
-) {
-  return runSessionHistory(productionPath, history, () =>
+  createDriver: () => Promise<MetadataReceivingDriver> = () =>
     createSQLiteDriver(productionPath),
-  )
+): Promise<SessionRunResult> {
+  let driver: MetadataReceivingDriver | undefined
+  const result = await runSessionHistory(productionPath, history, async () => {
+    driver = await createDriver()
+    return driver
+  })
+  return { ...result, recoveryPullStarts: driver?.recoveryPullStarts() ?? [] }
 }
 // The seed/re-insert/reload replay through SQLite on each peer production
 // path, with the model, driver, and comparison of the generated campaigns.
@@ -107,28 +123,21 @@ registerSeedReinsertReloadProperty({
  * generated batch crosses implicit keeps with explicit writes and updates
  * with flat/inner equal re-inserts, before and after named/unknown reloads.
  *
- * The on-demand production path also reaches a host fact: a completed run
- * whose recovery crossed a cached prior-run version (row version 0 to 2 or
- * later). Every on-demand run of every batch reaches
- * it, so the batch construction enters it too.
+ * Every production path starts with a cached row that a prior run stored
+ * before this run's startup read. This run's writes begin after that read,
+ * and the read establishes publication through its own position, so every
+ * recovery pull starts at or after it (`recovery never pulls before the
+ * startup read`): a prior run's journal entry is never this run's write. An
+ * earlier encoding required on-demand runs to reach a recovery that crossed
+ * the cached version. Only the defect that left the publicly applied row
+ * version at zero after the startup read produced that crossing, so the
+ * crossing is now checked as an invariant rather than reached as a state.
  */
-const recoveryState = `on-demand: recovery crossed a cached prior-run write`
-const startupJournalState = `on-demand: journal included the cached prior-run write`
-const crossedCachedStartup = (
-  result: Awaited<ReturnType<typeof runSessionHistory>>,
-) =>
-  result.recoveryInputs.some(
-    (input) => input.fromRowVersion === 0 && input.latestRowVersion >= 2,
-  )
 registerKeptMetadataDurabilityProperty({
   property: `sync-metadata-session.sqlite-kept-metadata-durability`,
   runHistory: check,
   owns: [`src/persisted.ts`, `src/sqlite-core-adapter.ts`],
-  extraStates: [recoveryState],
-  extraReached: (productionPath, result) =>
-    productionPath.onDemand && crossedCachedStartup(result)
-      ? [recoveryState]
-      : [],
+  recoveryPullFloor: cachedBeforeStartVersion,
   timeout: 240_000,
 })
 
@@ -203,9 +212,9 @@ const declaredStates = new Set(peerNoticeKinds.flatMap(statesFor))
 oracleProperty({
   id: `sync-metadata-session.sqlite-peer-notices`,
   law: {
-    statement: `A real peer's full row, partial update, metadata or delete remains a named source write on delivery or journal recovery. A reload preserves the shared session's unknown-write rules, including for a cached write from before the current run. The other tab's sync run shows committed rows and their metadata after every action and after settlement; a metadata write for a missing row is refused, so none survives its row.`,
-    authority: `Session decisions 6 (independent sync transactions that apply in commit order), D9, D11, D15, D18 and 23, and the two-coordinator receiving path requested by #2272. The driver waits for each correlated notice on both coordinators before the per-action peer comparison.`,
-    limits: `Two real Browser coordinators sharing Node SQLite, with partial, full and on-demand peer production paths. Crosses immediate application, a core hold, one or two dropped notices followed by journal recovery, and recovery across the startup row version on the on-demand path. Each per-action checkpoint follows delivery of each correlated notice to both coordinators and a quiesced drain; reads during a delivery or a peer-local reload are not observed. The file's other properties compare the peer after settlement only.`,
+    statement: `A real peer's full row, partial update, metadata or delete remains a named source write on delivery or journal recovery. A reload preserves the shared session's unknown-write rules, including for a cached write from before the current run. The other tab's sync run shows committed rows and their metadata after every action and after settlement; a metadata write for a missing row is refused, so none survives its row. A recovery never pulls before the startup read: every recovery pull of the receiving tab starts at or after it, so a prior run's journal entry is never this run's write.`,
+    authority: `Session decisions 6 (independent sync transactions that apply in commit order), D9, D11, D15, D18 and 23, and the two-coordinator receiving path requested by #2272; this run's writes begin after its startup read. The driver waits for each correlated notice on both coordinators before the per-action peer comparison.`,
+    limits: `Two real Browser coordinators sharing Node SQLite, with partial, full and on-demand peer production paths. Crosses immediate application, a core hold, and one or two dropped notices followed by journal recovery. No legal history pulls before the startup read, which establishes publication through its own position, so the cached-startup histories check that floor instead of reaching a journal that includes the cached prior-run write. Each per-action checkpoint follows delivery of each correlated notice to both coordinators and a quiesced drain; reads during a delivery or a peer-local reload are not observed. The file's other properties compare the peer after settlement only.`,
   },
   owns: [
     `src/broadcast-coordinator.ts`,
@@ -347,57 +356,32 @@ oracleProperty({
           },
           actions,
           () =>
-            runSessionHistory(productionPath, actions, async () => ({
+            check(actions, productionPath, async () => ({
               ...(await createSQLiteDriver(productionPath, leader)),
               peerReplicaCheckpoint: `each-step` as const,
             })),
-          (result) => [
-            ...(isCachedStartup(notice) &&
-            result.recoveryInputs.some(
-              (input) => input.journalIncludesCachedStartup,
-            )
-              ? [startupJournalState]
-              : []),
-          ],
         )
       }
   },
-  // Every run of a construction must enter the states its notice names,
-  // including runs that generated histories build from it.
-  check: ({ notice }, observations, owed) => {
+  check: (_input, observations, owed) => {
     const verdict = checkSessionRuns(observations, owed)
     if (verdict.kind === `violation`) return verdict
-    const required = isCachedStartup(notice) ? [startupJournalState] : []
-    for (const run of completedSessionRuns(observations)) {
-      const missing = required.find((state) => !run.facts?.includes(state))
-      if (missing) return violation(`run`, run.name, missing)
-    }
-    return verdict
+    return (
+      checkRecoveryPullFloor(observations, cachedBeforeStartVersion) ?? verdict
+    )
   },
-  reached: ({ notice }, observations) =>
-    completedSessionRuns(observations).flatMap(({ path, name, facts }) => [
-      ...(!isCachedStartup(notice) || facts?.includes(startupJournalState)
-        ? [`${path}: ${name}`]
-        : []),
-    ]),
+  reached: (_input, observations) =>
+    completedSessionRuns(observations).map(
+      ({ path, name }) => `${path}: ${name}`,
+    ),
   calibrations: [
     ...sessionRunCalibrations().map((calibration) => ({
       ...calibration,
       history: { constructed: `real peer row with a live neighboring row` },
     })),
-    {
-      name: `a startup run lacks journal evidence`,
-      law: startupJournalState,
-      history: {
-        constructed: `real peer cached startup with unrelated write with a live neighboring row`,
-      },
-      corrupt: (trace) =>
-        trace.map((entry) =>
-          entry.checkpoint === `run`
-            ? { ...entry, value: { ...(entry.value as SessionRun), facts: [] } }
-            : entry,
-        ),
-    },
+    recoveryPullFloorCalibration(cachedBeforeStartVersion, {
+      constructed: `real peer cached startup with unrelated write with a live neighboring row`,
+    }),
   ],
   timeout: 90_000,
 })

@@ -22,6 +22,13 @@
  * host. Utility settlements are recorded as an authority probe only: #2265
  * permits stream evidence before persistence accepts, and this oracle does not
  * silently replace that allowance with an acceptance or visibility promise.
+ *
+ * Receiving teardown is judged after the product cut. A receiver must release
+ * its SDK, coordinators, databases and directory, or report the failure. A
+ * clean cut with a failed teardown fails as `receiving cleanup`, so a broken
+ * fixture never reads as a product pass. Beside a product violation, the
+ * teardown failure stays secondary: the violation keeps its law, checkpoint and
+ * difference, and the teardown failure joins its cause.
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
@@ -226,6 +233,40 @@ function corruptAdmissionTrace(
         }
       : entry,
   )
+}
+
+// Repeat executions have different clock origins, so the failure frames'
+// timestamps are renamed by rank. The renaming is injective and order
+// preserving, so equality, order and ties survive, as in the causal outage
+// projection.
+export function projectAdmissionTimestamps(
+  trace: ElectricGuardedAdmissionTrace,
+): ElectricGuardedAdmissionTrace {
+  const frames = trace.flatMap((cut) => [cut.errorFrame, cut.outageFrame])
+  const stamps = new Set<number>()
+  for (const frame of frames)
+    for (const at of [frame.at, ...frame.entries.map((entry) => entry.at)])
+      if (at !== undefined) stamps.add(at)
+  const ranks = new Map(
+    [...stamps]
+      .sort((left, right) => left - right)
+      .map((at, rank) => [at, rank]),
+  )
+  const projectFrame = <Frame extends ElectricAdmissionErrorFrame>(
+    frame: Frame,
+  ): Frame => ({
+    ...frame,
+    ...(frame.at === undefined ? {} : { at: ranks.get(frame.at) }),
+    entries: frame.entries.map((entry) => ({
+      ...entry,
+      at: ranks.get(entry.at)!,
+    })),
+  })
+  return trace.map((cut) => ({
+    ...cut,
+    errorFrame: projectFrame(cut.errorFrame),
+    outageFrame: projectFrame(cut.outageFrame),
+  }))
 }
 
 export function electricAdmissionReached(
@@ -486,11 +527,42 @@ export function checkElectricGuardedAdmissionRecording(
   recording: ElectricGuardedAdmissionRecording,
   model: ElectricAdmissionModel = electricAdmissionModel(plan),
 ) {
-  return withReceivingDiagnostics(
-    checkElectricGuardedAdmission(plan, recording.trace, model),
-    recording.cleanupErrors,
-  )
+  const verdict = checkElectricGuardedAdmission(plan, recording.trace, model)
+  // A clean product cut cannot hide a failed teardown. The receiver's failure
+  // has its own law, so a calibration can tell it from a product violation.
+  if (verdict.kind === `pass` && recording.cleanupErrors.length)
+    return violation(
+      `receiving diagnostics`,
+      recording.cleanupErrors.join(`; `),
+      `receiving cleanup`,
+    )
+  return withReceivingDiagnostics(verdict, recording.cleanupErrors)
 }
+
+const receivingDiagnostics = `receiving diagnostics`
+
+// The registered driver and the teardown-fault calibrations record the same
+// public projection of one completed receiving run.
+function observeAdmissionRecording(
+  recording: ElectricGuardedAdmissionRecording,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  observe(`admission trace`, projectAdmissionTimestamps(recording.trace))
+  if (recording.cleanupErrors.length)
+    observe(receivingDiagnostics, recording.cleanupErrors)
+}
+
+// A teardown failure added after the product cut. The precedence calibration
+// pairs it with a product fault; alone it is the receiving cleanup fault.
+const withSecondaryDiagnostic = (
+  observations: ReadonlyArray<Observation>,
+): Array<Observation> => [
+  ...observations,
+  {
+    checkpoint: receivingDiagnostics,
+    value: [`secondary receiving teardown failure`],
+  },
+]
 
 // Each construction changes only a scenario, retaining randomized row values
 // and framing. Fresh identities preserve every builder's reach obligation.
@@ -498,14 +570,28 @@ export function registerElectricGuardedAdmission(
   receive: (
     plan: ElectricAdmissionPlan,
   ) => Promise<ElectricGuardedAdmissionRecording>,
-  options: { id: string; host: string; owns: Array<string> },
+  options: {
+    id: string
+    host: string
+    owns: Array<string>
+    // The same receiver, except that each real teardown step fails after it
+    // runs. A host that can inject those failures supplies this receiver and
+    // the reports it owes, one per failed step.
+    cleanupFault?: {
+      receive: (
+        plan: ElectricAdmissionPlan,
+      ) => Promise<ElectricGuardedAdmissionRecording>
+      reports: RegExp
+    }
+  },
 ) {
+  const { cleanupFault } = options
   oracleProperty({
     id: options.id,
     law: {
       statement: `Complete rows remain valid; refused source admission cannot lose outage recovery or leave an aborted first load pending.`,
       authority: `Electric cleanup and resume safety; HEALTH-2, RETRY-1 and READY-9's accepted/rejected first snapshot rule.`,
-      limits: `Eager HTTP-only untagged source and controlled writer timing on ${options.host}. Utility settlement timing is an observational probe under the existing #2265 allowance.`,
+      limits: `Eager HTTP-only untagged source and controlled writer timing on ${options.host}. Utility settlement timing is an observational probe under the existing #2265 allowance. Receiving teardown failures are judged after the product cut: alone they fail receiving cleanup, and beside a product violation they join its cause. The calibrations check the reported law and difference, not the cause's structure.`,
     },
     owns: options.owns,
     histories: {
@@ -539,14 +625,10 @@ export function registerElectricGuardedAdmission(
     },
     resolve: electricAdmissionPlan,
     model: electricAdmissionModel,
-    driver: async (plan, observe) => {
-      const recording = await receive(plan)
-      // Check generated constructions with their actual observations too;
-      // framework builder bookkeeping alone does not enforce this reach.
-      observe(`admission trace`, recording.trace)
-      if (recording.cleanupErrors.length)
-        observe(`receiving diagnostics`, recording.cleanupErrors)
-    },
+    // Check generated constructions with their actual observations too;
+    // framework builder bookkeeping alone does not enforce this reach.
+    driver: async (plan, observe) =>
+      observeAdmissionRecording(await receive(plan), observe),
     reached: (plan, trace) =>
       electricAdmissionReached(
         plan,
@@ -558,21 +640,23 @@ export function registerElectricGuardedAdmission(
         {
           trace: (trace[0]?.value ?? []) as ElectricGuardedAdmissionTrace,
           cleanupErrors: (trace.find(
-            (entry) => entry.checkpoint === `receiving diagnostics`,
+            (entry) => entry.checkpoint === receivingDiagnostics,
           )?.value ?? []) as ReadonlyArray<string>,
         },
         model,
       ),
     calibrations: [
-      // These remain explicitly blocked while the unchanged implementation
-      // leaves aborted/refused first loads pending. After that product defect
-      // is repaired, the same real receiver must reject each detached cause.
+      // A refused first acceptance after a deferred give-up settles the first
+      // load. The real receiver must reject each detached cause: the loading
+      // error, its frame, the preload rejection and the health error all carry
+      // the one refused acceptance value.
       ...(
         [
           `missing health error`,
           `preload clone`,
           `health clone`,
           `missing frame`,
+          `cause clone`,
         ] as const
       ).map((fault) => ({
         name: `refused first acceptance has ${fault}`,
@@ -601,6 +685,9 @@ export function registerElectricGuardedAdmission(
                       ? { present: false }
                       : {}),
                     ...(fault === `missing frame` ? { entries: [] } : {}),
+                    ...(fault === `cause clone`
+                      ? { causeMatchesSource: false }
+                      : {}),
                   },
                 },
           ),
@@ -807,6 +894,65 @@ export function registerElectricGuardedAdmission(
             ),
           })),
       },
+      // The same lost source error beside a failed teardown. The product
+      // violation must keep its law and difference; a receiving failure that
+      // replaced it would hide which promise production broke.
+      {
+        name: `a secondary teardown failure keeps the lost source error primary`,
+        law: `complete versus partial rows`,
+        difference: `the source error disagrees with the accepted delivery`,
+        history: {
+          constructed: framedState(`partial unseen update after ready`, false),
+        },
+        corrupt: (trace) =>
+          withSecondaryDiagnostic(
+            corruptAdmissionTrace(trace, (cut) =>
+              cut.checkpoint === `settled`
+                ? { ...cut, errorFrame: { ...cut.errorFrame, present: false } }
+                : cut,
+            ),
+          ),
+      },
+      // A clean cut whose receiving teardown failed is not a product pass.
+      ...([false, true] as const).map((full) => ({
+        name: `a clean ${full ? `complete` : `partial`} cut keeps a failed teardown`,
+        law: `receiving cleanup`,
+        difference: `secondary receiving teardown failure`,
+        history: {
+          constructed: framedState(
+            full
+              ? `complete unseen update after ready`
+              : `partial unseen update after ready`,
+            true,
+          ),
+        },
+        corrupt: withSecondaryDiagnostic,
+      })),
+      // The host's real teardown fails after every step. The receiver must
+      // report each failure; one that swallowed a failure would pass here.
+      ...(cleanupFault
+        ? ([false, true] as const).map((full) => ({
+            name: `the real ${full ? `complete` : `partial`} receiver reports its failed teardown`,
+            law: `receiving cleanup`,
+            difference: cleanupFault.reports,
+            history: {
+              constructed: framedState(
+                full
+                  ? `complete unseen update after ready`
+                  : `partial unseen update after ready`,
+                true,
+              ),
+            },
+            driver: async (
+              plan: ElectricAdmissionPlan,
+              observe: (checkpoint: string, value: unknown) => void,
+            ) =>
+              observeAdmissionRecording(
+                await cleanupFault.receive(plan),
+                observe,
+              ),
+          }))
+        : []),
     ],
     // Eight authored runs include fresh worker/schema setup. Five-history OPFS
     // constructions took 28.4s before the setup watchdog was separated. Keep

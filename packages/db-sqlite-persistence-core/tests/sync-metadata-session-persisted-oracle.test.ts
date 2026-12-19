@@ -1421,15 +1421,34 @@ const dependencyCuts = [
   `set before list`,
   `delete before list`,
 ] as const
-type MetadataDependency = { cut: (typeof dependencyCuts)[number]; rank: number }
+// Row metadata reaches the same staged view through its own map, and its
+// queued write needs its row in view (decision 23), so the queued writer also
+// inserts that row. Row metadata has no list, so only the get cuts apply.
+const rowDependencyCuts = [
+  `passive read before abort`,
+  `read inside successor`,
+] as const
+type MetadataDependency =
+  | {
+      cut: (typeof dependencyCuts)[number]
+      rank: number
+      layer: `collection`
+    }
+  | {
+      cut: (typeof rowDependencyCuts)[number]
+      rank: number
+      layer: `row`
+    }
+const dependencyState = ({ cut, layer }: MetadataDependency) =>
+  layer === `row` ? `row metadata: ${cut}` : cut
 const dependencyLaw = `a transaction depends only on staged metadata it reads`
 
 oracleProperty<MetadataDependency, unknown>({
   id: `sync-metadata-session.persisted-staged-dependency`,
   law: {
     statement: `A successor that uses a queued metadata value rejects when that writer aborts before acceptance. A passive read or an open write that replaces the queued value leaves the successor independent. Collection metadata get and list see the same replacement. List includes settled entries and returns no entries after the source retires.`,
-    authority: `Sync metadata session decisions on the source's staged view and the abandonment of a write used by a later transaction.`,
-    limits: `One controlled receiver, one held durable write, and one queued collection metadata write followed by a successor.`,
+    authority: `Sync metadata session decisions on the source's staged view and the abandonment of a write used by a later transaction; decision 21 (acceptance is the handoff to core) and decision 23 (row metadata needs its row) in 2026-10-22-sync-metadata-session.md.`,
+    limits: `One controlled receiver, one held durable write, and one queued collection metadata write, or one queued row insert with its row metadata write, followed by a successor. Row metadata covers the passive and successor get cuts only.`,
   },
   owns: [
     `src/persisted.ts#markPendingMetadataDependency`,
@@ -1437,19 +1456,52 @@ oracleProperty<MetadataDependency, unknown>({
     `src/persisted.ts#list`,
   ],
   histories: {
-    arbitrary: fc.record({
-      cut: fc.constantFrom(...dependencyCuts),
-      rank: fc.integer({ min: 1, max: 100 }),
-    }),
+    arbitrary: fc.oneof(
+      fc.record({
+        cut: fc.constantFrom(...dependencyCuts),
+        rank: fc.integer({ min: 1, max: 100 }),
+        layer: fc.constant(`collection` as const),
+      }),
+      fc.record({
+        cut: fc.constantFrom(...rowDependencyCuts),
+        rank: fc.integer({ min: 1, max: 100 }),
+        layer: fc.constant(`row` as const),
+      }),
+    ),
     fixedSeeds: [2_220_092],
     runs: 8,
-    states: dependencyCuts,
-    constructed: dependencyCuts.map((cut) => ({
-      name: cut,
-      enters: [cut],
-      build: (history) => ({ ...history, cut }),
-    })),
+    states: [
+      ...dependencyCuts,
+      ...rowDependencyCuts.map((cut) =>
+        dependencyState({ cut, rank: 0, layer: `row` }),
+      ),
+    ],
+    constructed: [
+      ...dependencyCuts.map((cut) => ({
+        name: cut,
+        enters: [cut],
+        build: (history: MetadataDependency): MetadataDependency => ({
+          ...history,
+          cut,
+          layer: `collection`,
+        }),
+      })),
+      ...rowDependencyCuts.map((cut) => {
+        const name = dependencyState({ cut, rank: 0, layer: `row` })
+        return {
+          name,
+          enters: [name],
+          build: (history: MetadataDependency): MetadataDependency => ({
+            ...history,
+            cut,
+            layer: `row`,
+          }),
+        }
+      }),
+    ],
   },
+  // The prediction does not depend on the layer: a read of either layer's
+  // queued write makes the reader depend on that writer.
   model: ({ cut, rank }) => {
     const dependent =
       cut === `read inside successor` || cut.startsWith(`read queued`)
@@ -1487,7 +1539,8 @@ oracleProperty<MetadataDependency, unknown>({
       status: dependent ? `crashed` : `ready`,
     }
   },
-  driver: async ({ cut, rank }, observe) => {
+  driver: async (history, observe) => {
+    const { cut, rank, layer } = history
     const adapter = createRecordingAdapter()
     adapter.collectionMetadata.set(`base`, `Stable`)
     const queuedDelete = cut === `read queued delete from list`
@@ -1544,7 +1597,13 @@ oracleProperty<MetadataDependency, unknown>({
       const metadata = source.metadata!.collection
       const baseList = metadata.list()
       source.begin()
-      if (queuedDelete) metadata.delete(`shared`)
+      if (layer === `row`) {
+        source.write({
+          type: `insert`,
+          value: { id: `shared`, title: `Shared` },
+        })
+        source.metadata!.row.set(`shared`, `Queued ${rank}`)
+      } else if (queuedDelete) metadata.delete(`shared`)
       else metadata.set(`shared`, `Queued ${rank}`)
       const predecessor = receive(abort.signal)
 
@@ -1554,11 +1613,13 @@ oracleProperty<MetadataDependency, unknown>({
         metadata.set(`shared`, `Replacement ${rank}`)
       if (cut === `delete before list`) metadata.delete(`shared`)
       const read =
-        cut === `list excludes queued key`
-          ? metadata.list(`other`).at(0)?.value
-          : cut.endsWith(`list`)
-            ? metadata.list(`shared`).at(0)?.value
-            : metadata.get(`shared`)
+        layer === `row`
+          ? source.metadata!.row.get(`shared`)
+          : cut === `list excludes queued key`
+            ? metadata.list(`other`).at(0)?.value
+            : cut.endsWith(`list`)
+              ? metadata.list(`shared`).at(0)?.value
+              : metadata.get(`shared`)
       if (passive) source.begin()
       source.write({
         type: `insert`,
@@ -1572,7 +1633,7 @@ oracleProperty<MetadataDependency, unknown>({
       release.resolve()
       await gate
       const [before, after] = await Promise.allSettled([predecessor, successor])
-      observe(`staged metadata dependency reached`, cut)
+      observe(`staged metadata dependency reached`, dependencyState(history))
       const outcome = {
         read,
         baseList,
@@ -1588,7 +1649,10 @@ oracleProperty<MetadataDependency, unknown>({
             : after.status,
         visible: collection.base.get(`next`),
         durable: adapter.rows.get(`next`),
-        stored: adapter.collectionMetadata.get(`shared`),
+        stored:
+          layer === `row`
+            ? adapter.rowMetadata.get(`shared`)
+            : adapter.collectionMetadata.get(`shared`),
         status: collection.status,
       }
       await collection.cleanup()
@@ -1622,4 +1686,34 @@ oracleProperty<MetadataDependency, unknown>({
       )?.value,
       expected,
     ) ?? pass,
+  calibrations: [
+    // A suffix that read the aborted writer's queued row metadata built its
+    // row from a value that never happened. It cannot apply as independent.
+    {
+      name: `a successor that read queued row metadata cannot outlive its aborted writer`,
+      history: {
+        constructed: dependencyState({
+          cut: `read inside successor`,
+          rank: 0,
+          layer: `row`,
+        }),
+      },
+      law: dependencyLaw,
+      corrupt: (trace, { rank }) =>
+        trace.map((entry) =>
+          entry.checkpoint === `staged metadata dependency settlement`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as Record<string, unknown>),
+                  successor: `fulfilled`,
+                  visible: { id: `next`, title: `Queued ${rank}` },
+                  durable: { id: `next`, title: `Queued ${rank}` },
+                  status: `ready`,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

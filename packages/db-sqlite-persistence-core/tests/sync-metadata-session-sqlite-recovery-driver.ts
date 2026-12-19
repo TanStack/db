@@ -120,7 +120,6 @@ export async function createSQLiteRecoveryDriver(
   options: {
     databasePath?: string
     preloadDemand?: boolean
-    beforeMetadataTraceRead?: (scoped: boolean) => void
     beforeHydrationScope?: () => Promise<void>
     afterHydrationScope?: (error?: unknown) => void
     beforePullSince?: () => void | Promise<void>
@@ -254,7 +253,6 @@ export async function createSQLiteRecoveryDriver(
     HydrationPersistenceAdapter[`loadSubset`]
   >()
   const recordSQLiteMetadata = async (scoped?: HydrationPersistenceAdapter) => {
-    options.beforeMetadataTraceRead?.(scoped !== undefined)
     const read = scoped
       ? scopedMetadataReaders.get(scoped)
       : adapters[0]!.loadSubset.bind(adapters[0])

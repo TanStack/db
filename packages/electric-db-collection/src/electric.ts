@@ -1754,12 +1754,20 @@ function createElectricSync<T extends Row<unknown>>(
       if (!reportsHealth() || abortController.signal.aborted) return
       if (++failedAttempts === 5) params.reportError((outageFailure ??= cause))
     }
+    // The outage ends only when this up-to-date applies. A refused one puts
+    // its outage back, and a newer outage reported meanwhile stays: an older
+    // application cannot clear it.
     const endOutage = () => {
       const recovered = outageFailure
       failedAttempts = 0
       outageFailure = undefined
-      return () => {
-        if (recovered !== undefined && reportsHealth()) {
+      return (applied: boolean) => {
+        if (recovered === undefined) return
+        if (!applied) {
+          outageFailure ??= recovered
+        } else if (reportsHealth() && outageFailure !== recovered) {
+          // A newer outage that reports this same value is the same listed
+          // failure, so it stays; otherwise only this outage's failure goes.
           params.reportHealthy(recovered)
         }
       }
@@ -2604,7 +2612,10 @@ function createElectricSync<T extends Row<unknown>>(
               // Validate after all earlier events, including tag move-outs.
               // Cancel staged writes before publishing any part of an invalid
               // resumed callback; the next lifecycle must take a full snapshot.
+              // A replica-full update carries the whole row, so it establishes
+              // an absent key instead of naming an unseen one.
               if (
+                !receivesCompleteRows &&
                 (requiresCompleteResume ||
                   reanchoredResume ||
                   (readSourceProgress && hasReceivedUpToDate)) &&
@@ -2835,7 +2846,9 @@ function createElectricSync<T extends Row<unknown>>(
           void accepted.then(
             () => settleFirstSnapshot(wasBufferingInitialSync),
             (error: unknown) =>
-              sourcePositionChanged(error)
+              // A run that already gave up before ready must fail with its
+              // refused acceptance; no later first load will settle it.
+              sourcePositionChanged(error) && gaveUpBeforeReady === undefined
                 ? (firstSnapshotCommitted = false)
                 : settleFirstSnapshot(wasBufferingInitialSync, error),
           )
@@ -2848,11 +2861,13 @@ function createElectricSync<T extends Row<unknown>>(
         // Only the shape log's up-to-date shows the source recovered; a
         // subset's end belongs to its demand.
         const recover = commitPoint === `up-to-date` ? endOutage() : undefined
-        if (applied === true) recover?.()
+        if (applied === true) recover?.(true)
         else {
           void applied.then(
-            () => recover?.(),
+            () => recover?.(true),
             (error: unknown) => {
+              // A refused up-to-date keeps the outage it did not end.
+              recover?.(false)
               if (sourcePositionChanged(error)) return
               if (!isActiveLifecycle() || abortController.signal.aborted) {
                 return

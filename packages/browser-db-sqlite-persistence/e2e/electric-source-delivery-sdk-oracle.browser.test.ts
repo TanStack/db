@@ -6,6 +6,7 @@ import { registerElectricResetDelivery } from '../tests/electric-reset-delivery-
 import { registerElectricGuardedAdmission } from '../../electric-db-collection/tests/electric-guarded-admission-oracle'
 import { registerElectricCausalOutage } from '../../electric-db-collection/tests/electric-causal-outage-oracle'
 import { registerElectricDelivery } from '../tests/electric-source-delivery-sdk-oracle'
+import type { ElectricAdmissionPlan } from '../../electric-db-collection/tests/electric-guarded-admission-oracle'
 import type {} from './electric-source-delivery-sdk.opfs'
 
 let browser: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
@@ -75,8 +76,43 @@ registerElectricGuardedAdmission(
       `src/browser-coordinator.ts`,
       `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
     ],
+    // The history's page raises an error during teardown, then its real
+    // context closes and reports failure. The receiver owes both reports.
+    cleanupFault: {
+      receive: (plan) => receiveWithTeardownFaults(plan),
+      reports:
+        /^(?=[^]*injected guarded page error)(?=[^]*injected guarded context close)/,
+    },
   },
 )
+
+async function receiveWithTeardownFaults(plan: ElectricAdmissionPlan) {
+  if (!browser) throw new Error(`Electric receiving browser did not start`)
+  const chromium = browser.page.context().browser()!
+  const newContext = chromium.newContext.bind(chromium)
+  chromium.newContext = async (options) => {
+    const context = await newContext(options)
+    const close = context.close.bind(context)
+    context.close = async () => {
+      const page = context.pages()[0]!
+      const delivered = page.waitForEvent(`pageerror`)
+      await page.evaluate(() => {
+        setTimeout(() => {
+          throw new Error(`injected guarded page error`)
+        }, 0)
+      })
+      await delivered
+      await close()
+      throw new Error(`injected guarded context close`)
+    }
+    return context
+  }
+  try {
+    return await receiveElectricGuardedAdmissionOPFS(browser, plan)
+  } finally {
+    chromium.newContext = newContext
+  }
+}
 
 registerElectricCausalOutage(
   async (history, fault) => {

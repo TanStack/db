@@ -181,6 +181,70 @@ export function registerMetadataRecreation({
       updates: 0,
     },
   }
+  // The same eager keep run with one later metadata-free update, so a fault
+  // can fail after the recreation's first mismatch and a later commit has its
+  // own cut. This remains grammar input.
+  const laterControl = {
+    name: `eager recreation sensitivity with a later update`,
+    history: { ...keepControl.history, updates: 1 },
+  }
+  const laterPlan = recreationPlan(laterControl.history)
+  // describeMismatch names the step of the cut that first differed.
+  const atStep = (step: number) => `at step ${step} (`
+  const recreationCut = atStep(laterPlan.recreationStep)
+  const lastCommitCut = atStep(
+    laterPlan.actions.reduce(
+      (last, action, step) => (action.type === `commit` ? step : last),
+      -1,
+    ),
+  )
+  const durableLaw = `keeping metadata does not write it to durable storage, and a write that lands on a missing row is dropped (decisions 9, 18 and 23)`
+  /**
+   * Recorder calibrations. A wrong durable receiver revives the dropped
+   * write from the recreation's commit, and then a later commit throws, a
+   * later flush throws, or the cold restore rejects. The check must still
+   * report the recreation cut's mismatch, not the later failure or a later
+   * cut. A revival that starts only at the last commit must fail at that
+   * commit, so the recorder keeps comparing every cut after the first one. A
+   * receiver that fails before any action must not pass as a run.
+   */
+  const recorderCalibrations = [
+    ...(
+      [
+        `durable-revival-then-action`,
+        `durable-revival-then-flush`,
+        `durable-revival-then-cold`,
+      ] as const
+    ).map((fault) => ({
+      name: `the recreation mismatch survives a later failure (${fault})`,
+      history: { fixed: laterControl.name },
+      law: durableLaw,
+      difference: recreationCut,
+      driver: (
+        history: MetadataRecreationHistory,
+        observe: (checkpoint: string, value: unknown) => void,
+      ) => execute(history, observe, fault),
+    })),
+    {
+      name: `a revival that starts at the last commit fails at that cut`,
+      history: { fixed: laterControl.name },
+      law: durableLaw,
+      difference: lastCommitCut,
+      driver: (
+        history: MetadataRecreationHistory,
+        observe: (checkpoint: string, value: unknown) => void,
+      ) => execute(history, observe, `late-durable-revival`),
+    },
+    {
+      name: `a receiver that fails at setup is not a completed run`,
+      history: { fixed: laterControl.name },
+      law: `constructive recreation history`,
+      driver: (
+        history: MetadataRecreationHistory,
+        observe: (checkpoint: string, value: unknown) => void,
+      ) => execute(history, observe, `setup-failure`),
+    },
+  ]
   const read = (trace: ReadonlyArray<Observation>) =>
     trace.find(({ checkpoint }) => checkpoint === `recreation run`)?.value as
       | Omit<MetadataRecreationResult, `sourceCommits` | `receivingProvenance`>
@@ -218,7 +282,7 @@ export function registerMetadataRecreation({
       arbitrary,
       runs: 8,
       fixedSeeds: [2220042],
-      fixed: [baseGenerated, keepControl],
+      fixed: [baseGenerated, keepControl, laterControl],
       states: constructions.flatMap(({ enters }) => enters),
       constructed: constructions,
     },
@@ -269,7 +333,7 @@ export function registerMetadataRecreation({
       {
         name: `reviving a dropped metadata write in durable storage`,
         history: { fixed: keepControl.name },
-        law: `durable row metadata follows committed writes: a keep writes nothing and a write that lands on a missing row is dropped (decisions 9, 18 and 23)`,
+        law: durableLaw,
         driver: (history, observe) =>
           execute(history, observe, `durable-revival`),
       },
@@ -280,6 +344,7 @@ export function registerMetadataRecreation({
         corrupt: (trace: ReadonlyArray<Observation>) =>
           trace.filter(({ checkpoint }) => checkpoint !== `recreation run`),
       })),
+      ...recorderCalibrations,
       {
         name: `a base-generated receiver cannot omit its selected state`,
         history: { fixed: baseGenerated.name },

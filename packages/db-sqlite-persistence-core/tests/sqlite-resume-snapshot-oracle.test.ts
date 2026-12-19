@@ -20,7 +20,10 @@ import {
   persistedCollectionOptions,
 } from '../src'
 import { runSeedContinuation } from './source-progress-seed-continuation-driver'
-import { registerSeedContinuationProperty } from './source-progress-seed-continuation-oracle'
+import {
+  registerSeedContinuationProperty,
+  seedContinuationReceivingCalibrations,
+} from './source-progress-seed-continuation-oracle'
 import {
   checkPrefixAuthority,
   prefixAdditionalKey,
@@ -2019,6 +2022,21 @@ oracleProperty({
           value: { ...(point.value as PrefixAuthorityResult), proof: true },
         })),
     },
+    // The earlier deletion is still in the prefix, but the key came back.
+    // Crediting it as an omission proof is the stale-membership mistake the
+    // law names, with or without the later physical loss.
+    ...([`present-after-reinsert`, `raw-after-reinsert`] as const).map(
+      (loss) => ({
+        name: `an earlier deletion cannot prove omission after ${loss}`,
+        history: { constructed: loss },
+        law: `source-prefix omission authority`,
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((point) => ({
+            ...point,
+            value: { ...(point.value as PrefixAuthorityResult), proof: true },
+          })),
+      }),
+    ),
   ],
 })
 
@@ -2056,4 +2074,5 @@ registerSeedContinuationProperty({
     `src/persisted.ts#PersistedCollectionRuntime.applyBufferedSyncTransactionUnsafe`,
   ],
   driver: runSeedContinuation,
+  calibrations: seedContinuationReceivingCalibrations,
 })

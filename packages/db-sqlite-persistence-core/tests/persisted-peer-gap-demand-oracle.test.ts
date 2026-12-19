@@ -86,6 +86,11 @@ oracleProperty<GapDemand, unknown>({
     const requestedLimits: Array<number | undefined> = []
     coordinator.requestEnsureRemoteSubset = (_, request) => {
       requestedLimits.push(request.limit)
+      // Work bound: the owner's answer is a notice, so a follower that
+      // reacquires on each answer would feed itself without end. The model
+      // owes at most one acquisition; past a few, the owner stops answering
+      // and the check rejects the recorded acquisitions as a violation.
+      if (requestedLimits.length > 3) return Promise.resolve()
       version++
       emit({ ...initial, title: `New owner ${rank}` })
       return Promise.resolve()

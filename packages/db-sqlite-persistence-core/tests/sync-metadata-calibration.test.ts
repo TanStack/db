@@ -2,7 +2,6 @@
 import { fc } from '@fast-check/vitest'
 import { expect, it } from 'vitest'
 import {
-  missingRowMetadataHistoriesArbitrary,
   persistedPeerGrammar,
   persistedPeerOnDemandGrammar,
   queuedMetadataRepairHistoriesArbitrary,
@@ -13,7 +12,6 @@ import {
   seedReinsertReloadReplay,
 } from '../../db/tests/sync-metadata-session-oracle'
 import {
-  recoveryPhases,
   recoverySchedulesArbitrary,
   runRecoverySchedule,
 } from '../../db/tests/sync-metadata-recovery-oracle'
@@ -57,33 +55,6 @@ it(`credits a retired-demand delete only while the peer can delete the held row`
       expect(result.steps).toBe(actions.length)
       expect(retiredDemandReached(actions)).toBe(reached)
     }
-  }
-})
-
-it(`retains missing-row metadata boundaries in every generated batch`, () => {
-  const required = new Set([
-    `immediate: kept`,
-    `immediate: explicit`,
-    `core held: kept`,
-    `core held: explicit`,
-    `committed sets dropped before recreation: immediate`,
-    `committed sets dropped before recreation: core held`,
-    `after source truncate: immediate`,
-    `after source truncate: core held`,
-    `peer row replaces metadata`,
-    `peer row update keeps metadata`,
-    `peer metadata replaces metadata`,
-    `unknown writes replace metadata`,
-    `peer delete clears metadata`,
-    `source delete clears metadata`,
-    `source truncate clears metadata`,
-  ])
-  for (const batch of fc.sample(missingRowMetadataHistoriesArbitrary, {
-    seed: 2220037,
-    numRuns: 8,
-  })) {
-    expect(batch).toHaveLength(required.size)
-    expect(new Set(batch.map(({ name }) => name))).toEqual(required)
   }
 })
 
@@ -316,94 +287,5 @@ it.each(hosts)(
       type: `peer`,
       notice: `reload`,
     })
-  },
-)
-
-it.each(recoveryPhases)(
-  `compares source metadata while recovery is held at %s`,
-  async (phase) => {
-    let injected = false
-    await expect(
-      runRecoverySchedule(
-        { phase, interruption: `seed`, bare: false, value: 7 },
-        async () => {
-          const driver = await createSQLiteDriver(
-            persistedPeerOnDemandGrammar,
-            undefined,
-            0,
-          )
-          const hold = driver.holdRecovery
-          let holding = false
-          driver.holdRecovery = (selected) => {
-            const gate = hold(selected)
-            return {
-              reached: gate.reached.then(() => {
-                holding = true
-              }),
-              release: () => {
-                holding = false
-                gate.release()
-              },
-            }
-          }
-          const observe = driver.observe
-          driver.observe = () => {
-            const actual = observe()
-            if (!holding) return actual
-            injected = true
-            return {
-              ...actual,
-              rowMetadata: {
-                ...actual.rowMetadata,
-                1: { corrupt: `before application` },
-              },
-            }
-          }
-          return driver
-        },
-      ),
-    ).rejects.toThrow(`held ${phase}`)
-    expect(injected).toBe(true)
-  },
-)
-
-it.each(recoveryPhases)(
-  `compares stale source reads when cleanup interrupts %s`,
-  async (phase) => {
-    let injected = false
-    await expect(
-      runRecoverySchedule(
-        { phase, interruption: `cleanup`, bare: true, value: 7 },
-        async () => {
-          const driver = await createSQLiteDriver(
-            persistedPeerOnDemandGrammar,
-            undefined,
-            0,
-          )
-          const stop = driver.stopSource
-          const observe = driver.observe
-          let ended = false
-          driver.stopSource = () => {
-            const pending = stop()
-            ended = true
-            return pending
-          }
-          driver.observe = () => {
-            const actual = observe()
-            if (!ended) return actual
-            injected = true
-            return {
-              ...actual,
-              rowMetadata: {
-                ...actual.rowMetadata,
-                1: { corrupt: `stale recovery` },
-              },
-            }
-          }
-          return driver
-        },
-      ),
-    ).rejects.toThrow(`cleanup started`)
-    expect(injected).toBe(true)
   },
 )

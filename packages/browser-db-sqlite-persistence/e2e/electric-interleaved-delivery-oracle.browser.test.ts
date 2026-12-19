@@ -26,6 +26,7 @@ import {
   peerDeletionSchedules,
   runElectricCoveredDeletion,
 } from './electric-peer-deletion-driver'
+import type { Observation } from '../../db/tests/oracle-property'
 
 const entry = `/packages/browser-db-sqlite-persistence/e2e/electric-source-prefix.opfs.html`
 let browser: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
@@ -58,6 +59,7 @@ const arbitrary = fc.record({
 })
 type History =
   typeof arbitrary extends fc.Arbitrary<infer Value> ? Value : never
+type Observe = (checkpoint: string, value: unknown) => void
 const receivingCheckpoint = `real receiving schedule`
 const reachLaw = `ordered Electric receiving reach`
 
@@ -72,6 +74,64 @@ function comparePlaywright<T>(checkpoint: string, compare: () => T): T {
     throw error
   }
 }
+
+// Wrong-observation controls for calibrations only. Each changes what the
+// real driver sees after the actual provider delivers, never a generated
+// history: the lagging adapter omits its ordinary patch, or the lagging
+// recovery request starts but its replacement never applies.
+type ReceivingFault = {
+  omitOrdinaryUpdate?: boolean
+  missingLaggingRecovery?: boolean
+}
+
+const receive = (
+  plan: { history: History },
+  observe: Observe,
+  fault: ReceivingFault = {},
+) =>
+  recordAssertionJudgment(
+    `ordered eager Electric publication`,
+    plan,
+    observe,
+    async () => {
+      if (!browser) throw new Error(`Electric receiving browser did not start`)
+      const { schedule, tag } = plan.history
+      const { cuts, browserErrors, cleanupErrors } =
+        await browser.captureFreshHistory(async (page) => {
+          const url = new URL(entry, page.url()).href
+          const input = { tag: String(tag) }
+          const cuts =
+            schedule === peerDeletionSchedules[0] ||
+            schedule === peerDeletionSchedules[1]
+              ? await runElectricCoveredDeletion(
+                  page.context(),
+                  url,
+                  {
+                    ...input,
+                    schedule,
+                    omitOrdinaryUpdate: fault.omitOrdinaryUpdate,
+                  },
+                  comparePlaywright,
+                )
+              : await runInterleavedElectricPublication(
+                  page.context(),
+                  url,
+                  new URL(`/electric/v1/shape`, page.url()).href,
+                  {
+                    ...input,
+                    schedule,
+                    missingLaggingRecovery: fault.missingLaggingRecovery,
+                  },
+                  comparePlaywright,
+                )
+          return { cuts, cleanupErrors: [] }
+        })
+      if (browserErrors.length || cleanupErrors.length)
+        throw new Error([...browserErrors, ...cleanupErrors].join(`\n`))
+      observe(receivingCheckpoint, plan.history.schedule)
+      for (const cut of cuts) observe(cut, true)
+    },
+  )
 
 oracleProperty({
   id: `browser.electric-interleaved-source-publication.opfs`,
@@ -99,43 +159,7 @@ oracleProperty({
   },
   resolve: (history: History) => ({ history }),
   model: recordedAssertionJudgment,
-  driver: (plan, observe) =>
-    recordAssertionJudgment(
-      `ordered eager Electric publication`,
-      plan,
-      observe,
-      async () => {
-        if (!browser)
-          throw new Error(`Electric receiving browser did not start`)
-        const { schedule, tag } = plan.history
-        const { cuts, browserErrors, cleanupErrors } =
-          await browser.captureFreshHistory(async (page) => {
-            const url = new URL(entry, page.url()).href
-            const input = { tag: String(tag) }
-            const cuts =
-              schedule === peerDeletionSchedules[0] ||
-              schedule === peerDeletionSchedules[1]
-                ? await runElectricCoveredDeletion(
-                    page.context(),
-                    url,
-                    { ...input, schedule },
-                    comparePlaywright,
-                  )
-                : await runInterleavedElectricPublication(
-                    page.context(),
-                    url,
-                    new URL(`/electric/v1/shape`, page.url()).href,
-                    { ...input, schedule },
-                    comparePlaywright,
-                  )
-            return { cuts, cleanupErrors: [] }
-          })
-        if (browserErrors.length || cleanupErrors.length)
-          throw new Error([...browserErrors, ...cleanupErrors].join(`\n`))
-        observe(receivingCheckpoint, plan.history.schedule)
-        for (const cut of cuts) observe(cut, true)
-      },
-    ),
+  driver: (plan, observe) => receive(plan, observe),
   check: (plan, trace, judgment) =>
     judgment.kind !== `pass` ||
     trace.some(
@@ -151,12 +175,34 @@ oracleProperty({
     )
       ? [plan.history.schedule]
       : [],
-  calibrations: schedules.map((schedule) => ({
-    name: `missing real receiving evidence for ${schedule}`,
-    law: reachLaw,
-    history: { constructed: schedule },
-    corrupt: (trace) =>
-      trace.filter(({ checkpoint }) => checkpoint !== receivingCheckpoint),
-  })),
+  calibrations: [
+    ...schedules.map((schedule) => ({
+      name: `missing real receiving evidence for ${schedule}`,
+      law: reachLaw,
+      history: { constructed: schedule },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.filter(({ checkpoint }) => checkpoint !== receivingCheckpoint),
+    })),
+    // The peer write matches the omitted update, so only the lagging
+    // adapter's own publication can show that its ordinary patch is lost.
+    {
+      name: `an ordinary lagging update omitted behind a matching peer write`,
+      law: `ordered eager Electric publication`,
+      history: { constructed: peerDeletionSchedules[1] },
+      driver: (plan: { history: History }, observe: Observe) =>
+        receive(plan, observe, { omitOrdinaryUpdate: true }),
+    },
+    // A healthy survivor cannot stand in for a lagging recovery that starts
+    // but never applies its replacement.
+    ...([`coalesced stale`, `held initial snapshot`] as const).map(
+      (schedule) => ({
+        name: `a ${schedule} lagging recovery that never applies despite a healthy survivor`,
+        law: `ordered eager Electric publication`,
+        history: { constructed: schedule },
+        driver: (plan: { history: History }, observe: Observe) =>
+          receive(plan, observe, { missingLaggingRecovery: true }),
+      }),
+    ),
+  ],
   timeout: 120_000,
 })

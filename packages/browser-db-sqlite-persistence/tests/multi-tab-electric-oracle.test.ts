@@ -5641,7 +5641,7 @@ describe(`multi-tab Electric over one persisted database`, () => {
       return retainOracleCleanupObservation(async () => {
         host = openHost()
         const active = host
-        const observed = createCausalOutageObservations(history)
+        const observed = createCausalOutageObservations(history, fault)
         const candidate = active.openTab(
           `causal`,
           `eager`,
@@ -5679,7 +5679,7 @@ describe(`multi-tab Electric over one persisted database`, () => {
         )
         restoreClock = faults.restoreClock
         return recordCausalOutageBody(
-          {
+          faults.host({
             publicSnapshot: () => ({
               rows: Array.from(
                 candidate.collection.base.values(),
@@ -5692,7 +5692,6 @@ describe(`multi-tab Electric over one persisted database`, () => {
               holdEntered,
               optimisticPersisting: optimistic?.state === `persisting`,
             }),
-            afterRead: faults.afterRead,
             healthSnapshot: () => observed.healthEvent(candidate.collection),
             subscribeHealth: (record) =>
               candidate.collection.on(`health:change`, record),
@@ -5700,7 +5699,7 @@ describe(`multi-tab Electric over one persisted database`, () => {
               (await active.durableRows())
                 .map(({ id, label }) => ({ id, label }))
                 .sort((a, b) => a.id - b.id),
-          },
+          }),
           async (sample) => {
             const failRequests = async (outage: `A` | `B`, count: number) => {
               for (let attempt = 0; attempt < count; attempt++) {

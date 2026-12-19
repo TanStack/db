@@ -12,6 +12,13 @@
  * revisions here label those authored commits; they are not cache generations,
  * coordinator terms, or production row-version counters.
  *
+ * The retirement property shares this reload lifetime. On a host that opts
+ * in, it also owns the refused-read law: when the scoped adapter refuses a
+ * reload read, hydration rejects with the adapter's own Error object, never a
+ * wrapper, a same-message copy, or a fulfilled scope. Authority: maintainer
+ * decision 2026-12-18, a refused adapter read rejects hydration with the
+ * adapter's own error.
+ *
  * Limits: two active demands on one on-demand Collection, a peer commit or
  * native reset/replacement during reload, whole rows, and collection metadata not written by the
  * receiving source. Demand is filtered or an ordered window. Protected seeds,
@@ -40,6 +47,8 @@ export type AtomicReloadHistory = {
   firstGroup: `a` | `b`
   /** Cleanup starts while the legacy after-read certificate is withheld. */
   retirement?: `cleanup-after-certificate`
+  /** The scoped adapter refuses the reload's seam read after it completes. */
+  refusesRead?: boolean
 }
 export type AtomicReloadRow = {
   id: string
@@ -72,7 +81,16 @@ export type AtomicReloadResult = {
     cleanupSettled: boolean
     hydrationError?: string
   }
+  /** How the armed hydration scope settled after the adapter refused a read. */
+  refusal?: AtomicReloadRefusalObservation
   cleanupErrors?: ReadonlyArray<string>
+}
+export type AtomicReloadRefusalObservation = {
+  refused: boolean
+  hydration: `fulfilled` | `rejected`
+  /** The rejection is the very Error object that the adapter threw. */
+  ownError: boolean
+  error?: string
 }
 
 const atomicReloadFields = {
@@ -196,11 +214,13 @@ export const atomicReloadConstructions = atomicReloadReadModes.flatMap(
 export const atomicReloadRetirementState = (history: AtomicReloadHistory) =>
   `cleanup retires ${atomicReloadState(history)} at its changed after-certificate`
 
-export const atomicReloadRetirementHistory = fc.record({
-  ...atomicReloadFields,
-  readMode: fc.constant(`legacy` as const),
-  retirement: fc.constant(`cleanup-after-certificate` as const),
-})
+export const atomicReloadRetirementHistoryFor = (refusal: boolean) =>
+  fc.record({
+    ...atomicReloadFields,
+    readMode: fc.constant(`legacy` as const),
+    retirement: fc.constant(`cleanup-after-certificate` as const),
+    refusesRead: refusal ? fc.boolean() : fc.constant(false),
+  })
 
 export const atomicReloadRetirementConstructions = atomicReloadConstructions
   .filter(({ readMode }) => readMode === `legacy`)
@@ -212,8 +232,51 @@ export const atomicReloadRetirementConstructions = atomicReloadConstructions
     build: (history: AtomicReloadHistory): AtomicReloadHistory => ({
       ...construction.build(history),
       retirement: `cleanup-after-certificate`,
+      refusesRead: false,
     }),
   }))
+
+// An adapter that refuses a read owns the reason. Decision by the maintainer,
+// 2026-12-18: a refused adapter read rejects hydration with the adapter's own
+// error. The scoped adapter completes its native seam read, then throws one
+// Error object. The hydration scope that production awaited must reject with
+// that object: a wrapper, a copy with the same message, or a fulfilled scope
+// each hides the adapter's reason from whoever handles the failed reload.
+// Each route reaches the reload through a different production caller, and
+// each seam refuses a different adapter method, so both vary.
+export const atomicReloadRefusalMessage = (history: AtomicReloadHistory) =>
+  `the adapter refused the ${history.cut} read of a ${history.route} reload`
+
+export const atomicReloadRefusalState = (
+  history: Pick<AtomicReloadHistory, `route` | `cut`>,
+) =>
+  `${history.route}: hydration settles after the adapter refuses its ${history.cut} read`
+
+export const atomicReloadRefusalConstructions = atomicReloadRoutes.flatMap(
+  (route) =>
+    atomicReloadCuts.map((cut) => ({
+      name: atomicReloadRefusalState({ route, cut }),
+      enters: [atomicReloadRefusalState({ route, cut })],
+      build: (history: AtomicReloadHistory): AtomicReloadHistory => ({
+        ...history,
+        route,
+        cut,
+        readMode: `legacy`,
+        retirement: `cleanup-after-certificate`,
+        refusesRead: true,
+      }),
+    })),
+)
+
+/** The model: the scope rejects with the one Error object the adapter threw. */
+export const atomicReloadRefusalExpected = (
+  history: AtomicReloadHistory,
+): AtomicReloadRefusalObservation => ({
+  refused: true,
+  hydration: `rejected`,
+  ownError: true,
+  error: atomicReloadRefusalMessage(history),
+})
 
 export function atomicReloadRetirementViolations(
   result: AtomicReloadResult,

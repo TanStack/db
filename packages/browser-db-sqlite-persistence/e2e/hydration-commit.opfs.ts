@@ -146,7 +146,12 @@ async function run(): Promise<void> {
           // writing. Observe C at that real SQL boundary, through scope exit.
           // Election stream-position reads intentionally bypass this scheduler
           // and are not regular work (getStreamPosition's existing contract).
-          if (sql.includes(`AS already_applied`) && bindings?.includes(`c`)) {
+          // Match the read by the tables it joins, not by a column alias.
+          if (
+            sql.includes(`FROM applied_tx`) &&
+            sql.includes(`FROM collection_version`) &&
+            bindings?.includes(`c`)
+          ) {
             ordinaryCommitSqlCalls++
             observePeerWork(`ordinary-commit-sql`)
           }

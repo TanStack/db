@@ -114,6 +114,9 @@ export const assertFollowerGenerationNoticeHistory = async (
     noticeShape = `plain`,
   }: FollowerGenerationNoticeHistory,
   reached?: () => void,
+  // Called once the history's later step (none, an owner update, or a peer
+  // notice) has been delivered and its rows judged, before the ensure log.
+  laterProcessed?: () => void,
 ): Promise<void> => {
   const readFailure = new Error(`owner update read failed`)
   let failNextRead = false
@@ -391,6 +394,7 @@ export const assertFollowerGenerationNoticeHistory = async (
       await settled(`peer notice processed`)
       expectOwnerEvidence(visible)
     }
+    laterProcessed?.()
 
     oracleAssertion('existing comparison at 3828', () =>
       expect(ensures).toEqual([

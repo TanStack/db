@@ -1,12 +1,15 @@
 /** Shared registration data; native hosts supply only the production driver. */
-import { pass, violation } from '../../db/tests/oracle-property'
+import { differs, pass, violation } from '../../db/tests/oracle-property'
 import {
   atomicReloadConstructions,
   atomicReloadExpected,
   atomicReloadHistoryFor,
   atomicReloadReadModes,
+  atomicReloadRefusalConstructions,
+  atomicReloadRefusalExpected,
+  atomicReloadRefusalState,
   atomicReloadRetirementConstructions,
-  atomicReloadRetirementHistory,
+  atomicReloadRetirementHistoryFor,
   atomicReloadRetirementState,
   atomicReloadRetirementViolations,
   atomicReloadState,
@@ -18,9 +21,16 @@ import type {
 } from '../../db/tests/oracle-property'
 import type {
   AtomicReloadHistory,
+  AtomicReloadRefusalObservation,
   AtomicReloadResult,
   AtomicReloadSnapshot,
 } from './atomic-subset-reload-oracle'
+
+/** Retirement owes zero ended-run reads; a refused read owes its own error. */
+type AtomicReloadRetirementExpectation = {
+  readStarts: 0
+  refusal?: AtomicReloadRefusalObservation
+}
 
 export function atomicSubsetReloadOptions(
   run: (history: AtomicReloadHistory) => Promise<AtomicReloadResult>,
@@ -170,43 +180,104 @@ export function atomicSubsetReloadOptions(
  * Same native receiving loop, separate lifetime judgment. Correct rows cannot
  * excuse fresh adapter work from an ended sync run. Both an ordinary peer
  * commit and reset ABA force the held after-certificate to differ.
+ *
+ * A host that passes `refusal` also owns the refused-read law on the same
+ * reload lifetime: when the scoped adapter refuses a reload's seam read, the
+ * hydration scope rejects with that adapter's own Error object. The driver
+ * decides identity inside the host realm and records it as data, so a
+ * wrapper, a same-message copy, and a fulfilled scope all differ from the
+ * model. Hosts that do not pass it generate no refusing history.
  */
 export function atomicSubsetReloadRetirementOptions(
   run: (history: AtomicReloadHistory) => Promise<AtomicReloadResult>,
+  { refusal = false }: { refusal?: boolean } = {},
 ): Omit<
-  OraclePropertyOptions<AtomicReloadHistory, 0, AtomicReloadHistory>,
+  OraclePropertyOptions<
+    AtomicReloadHistory,
+    AtomicReloadRetirementExpectation,
+    AtomicReloadHistory
+  >,
   `id` | `owns`
 > {
   const resultOf = (trace: ReadonlyArray<Observation>) =>
     trace[0]?.value as AtomicReloadResult | undefined
+  const constructions = [
+    ...atomicReloadRetirementConstructions,
+    ...(refusal ? atomicReloadRefusalConstructions : []),
+  ]
+  const refusalConstruction = atomicReloadRefusalConstructions[0]!.name
+  const corruptRefusal =
+    (replace: (observed: AtomicReloadRefusalObservation) => unknown) =>
+    (trace: ReadonlyArray<Observation>) =>
+      trace.map((observation) => {
+        const result = observation.value as AtomicReloadResult
+        return {
+          ...observation,
+          value: { ...result, refusal: replace(result.refusal!) },
+        }
+      })
   return {
     law: {
-      statement: `Cleanup synchronously retires the receiving sync run: a completed certificate read may return, but retrying it cannot start another adapter read after cleanup begins.`,
-      authority: `The glossary's cleanup and cleanup-start laws; the persisted owner's existing ended-run storage-admission fence.`,
-      limits: `The shared native reload histories through a valid legacy scoped adapter, with its second position-only snapshot withheld after native completion. The driver starts cleanup, releases that snapshot, and awaits the actual hydration scope and cleanup before counting read entries. Already started reads may finish; no transport cancellation or private-turn deadline is required.`,
+      statement: refusal
+        ? `Cleanup synchronously retires the receiving sync run: a completed certificate read may return, but retrying it cannot start another adapter read after cleanup begins. When the adapter refuses a reload read, hydration rejects with the adapter's own error.`
+        : `Cleanup synchronously retires the receiving sync run: a completed certificate read may return, but retrying it cannot start another adapter read after cleanup begins.`,
+      authority: refusal
+        ? `The glossary's cleanup and cleanup-start laws; the persisted owner's existing ended-run storage-admission fence. Maintainer decision 2026-12-18: a refused adapter read rejects hydration with the adapter's own error.`
+        : `The glossary's cleanup and cleanup-start laws; the persisted owner's existing ended-run storage-admission fence.`,
+      limits: `The shared native reload histories through a valid legacy scoped adapter, with its second position-only snapshot withheld after native completion. The driver starts cleanup, releases that snapshot, and awaits the actual hydration scope and cleanup before counting read entries. Already started reads may finish; no transport cancellation or private-turn deadline is required.${refusal ? ` A refused read is the first armed metadata-seam position read or subset read, refused after its native read completes, on the notice, gap and reset routes. The observation is the settlement of the hydration scope that the adapter returned to production; a failure that production replaces after that scope settles, its later retry, and a refusal outside the reload are not observed.` : ``}`,
     },
     histories: {
-      arbitrary: atomicReloadRetirementHistory,
+      arbitrary: atomicReloadRetirementHistoryFor(refusal),
       runs: 4,
       fixedSeeds: [50071],
-      states: atomicReloadRetirementConstructions.flatMap(
-        ({ enters }) => enters,
-      ),
-      constructed: atomicReloadRetirementConstructions,
+      states: constructions.flatMap(({ enters }) => enters),
+      constructed: constructions,
     },
-    model: () => 0 as const,
+    model: (history) => ({
+      readStarts: 0 as const,
+      ...(history.refusesRead
+        ? { refusal: atomicReloadRefusalExpected(history) }
+        : {}),
+    }),
     driver: async (history, observe) =>
       observe(`native reload cleanup`, await run(history)),
-    check: (history, trace, expectedReadStarts) => {
+    check: (history, trace, expected) => {
       const result = resultOf(trace)
       if (!result)
         return violation(
           `native reload cleanup`,
           `missing receiver observations`,
         )
+      if (expected.refusal) {
+        if (!result.refusal?.refused)
+          return violation(
+            `complete generated refusal history`,
+            `the adapter never refused the seam read`,
+            `atomic reload refusal reach`,
+          )
+        return (
+          differs(
+            `hydration settlement after the refused read`,
+            `atomic reload refusal`,
+            result.refusal,
+            expected.refusal,
+            `hydration did not reject with the adapter's own error`,
+          ) ??
+          (result.reached.includes(atomicReloadRefusalState(history))
+            ? undefined
+            : violation(
+                `complete generated refusal history`,
+                `missing ${atomicReloadRefusalState(history)}`,
+                `atomic reload refusal reach`,
+              )) ??
+          (result.cleanupErrors?.length
+            ? violation(`receiver cleanup`, result.cleanupErrors.join(`\n`))
+            : pass)
+        )
+      }
       const failures = atomicReloadRetirementViolations(
         result,
-        expectedReadStarts,
+        expected.readStarts,
       )
       if (failures.length)
         return violation(
@@ -281,6 +352,52 @@ export function atomicSubsetReloadRetirementOptions(
             }
           }),
       },
+      ...(refusal
+        ? [
+            {
+              name: `a same-message copy is not the adapter's own refusal`,
+              history: { constructed: refusalConstruction },
+              law: `atomic reload refusal`,
+              corrupt: corruptRefusal((observed) => ({
+                ...observed,
+                ownError: false,
+              })),
+            },
+            {
+              name: `a wrapping hydration error replaces the adapter's refusal`,
+              history: { constructed: refusalConstruction },
+              law: `atomic reload refusal`,
+              corrupt: corruptRefusal((observed) => ({
+                ...observed,
+                ownError: false,
+                error: `Hydration failed`,
+              })),
+            },
+            {
+              name: `a fulfilled hydration scope swallows the adapter's refusal`,
+              history: { constructed: refusalConstruction },
+              law: `atomic reload refusal`,
+              corrupt: corruptRefusal((observed) => ({
+                refused: observed.refused,
+                hydration: `fulfilled`,
+                ownError: false,
+              })),
+            },
+            {
+              name: `a refusal history must enter its refused-read state`,
+              history: { constructed: refusalConstruction },
+              law: `atomic reload refusal reach`,
+              corrupt: (trace: ReadonlyArray<Observation>) =>
+                trace.map((observation) => ({
+                  ...observation,
+                  value: {
+                    ...(observation.value as AtomicReloadResult),
+                    reached: [],
+                  },
+                })),
+            },
+          ]
+        : []),
     ],
     timeout: 60_000,
   }

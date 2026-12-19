@@ -41,6 +41,41 @@ afterAll(async () => {
 const law = `Electric source-prefix recovery`
 const reachLaw = `source-prefix receiving reach`
 
+type Plan = { history: (typeof sourcePrefixCells)[number] }
+
+// The calibration's wrong observation rewrites only the final reopened tab's
+// first request; a later fallback cannot repair that first cut.
+const receive = (
+  plan: Plan,
+  observe: (checkpoint: string, value: unknown) => void,
+  wrongFinalFirstRequest = false,
+) =>
+  recordAssertionJudgment(law, plan, observe, async () => {
+    if (!browser) throw new Error(`Electric receiving browser did not start`)
+    const { cuts, cleanupErrors, browserErrors } =
+      await browser.captureFreshHistory((page) =>
+        runElectricSourcePrefix(
+          page.context(),
+          new URL(entry, page.url()).href,
+          wrongFinalFirstRequest
+            ? { ...plan.history, wrongFinalFirstRequest }
+            : plan.history,
+          async (checkpoint, compare) => {
+            try {
+              await compare()
+            } catch (error) {
+              if (error instanceof Error && `matcherResult` in error)
+                rejectAt(checkpoint, error)
+              throw error
+            }
+          },
+        ),
+      )
+    if (cleanupErrors.length || browserErrors.length)
+      throw new Error([...cleanupErrors, ...browserErrors].join(`\n`))
+    for (const cut of cuts) observe(cut, true)
+  })
+
 oracleProperty({
   id: `browser.electric-source-prefix.postgres-opfs`,
   law: {
@@ -63,30 +98,7 @@ oracleProperty({
   // The shared judgment compares a fresh source query with public and durable
   // rows after reopen. Browser startup and provider errors retain their cause.
   model: recordedAssertionJudgment,
-  driver: (plan, observe) =>
-    recordAssertionJudgment(law, plan, observe, async () => {
-      if (!browser) throw new Error(`Electric receiving browser did not start`)
-      const { cuts, cleanupErrors, browserErrors } =
-        await browser.captureFreshHistory((page) =>
-          runElectricSourcePrefix(
-            page.context(),
-            new URL(entry, page.url()).href,
-            plan.history,
-            async (checkpoint, compare) => {
-              try {
-                await compare()
-              } catch (error) {
-                if (error instanceof Error && `matcherResult` in error)
-                  rejectAt(checkpoint, error)
-                throw error
-              }
-            },
-          ),
-        )
-      if (cleanupErrors.length || browserErrors.length)
-        throw new Error([...cleanupErrors, ...browserErrors].join(`\n`))
-      for (const cut of cuts) observe(cut, true)
-    }),
+  driver: (plan, observe) => receive(plan, observe),
   reached: ({ history }, trace) =>
     sourcePrefixCuts(history).filter((cut) =>
       trace.some(
@@ -105,5 +117,23 @@ oracleProperty({
       ? violation(missing, `missing real startup observation`, reachLaw)
       : judgment
   },
+  // An interrupted replacement with a caller position must begin its final
+  // recovery from a fresh baseline, even when the final source head recovers.
+  calibrations: ([`now`, `resume`] as const).map((callerCursor) => ({
+    name: `a wrong first interrupted ${callerCursor} request even when the final source head recovers`,
+    law,
+    history: {
+      enumerated: sourcePrefixCells.findIndex(
+        (cell) =>
+          cell.interrupted === true &&
+          cell.present &&
+          cell.callerCursor === callerCursor,
+      ),
+    },
+    driver: (
+      plan: Plan,
+      observe: (checkpoint: string, value: unknown) => void,
+    ) => receive(plan, observe, true),
+  })),
   timeout: 180_000,
 })

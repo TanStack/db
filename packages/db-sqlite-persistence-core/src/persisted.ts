@@ -1,5 +1,4 @@
 import {
-  MissingSyncRowError,
   NoPendingSyncTransactionCommitError,
   NoPendingSyncTransactionWriteError,
   SYNC_PERSISTENCE_PROTOCOL,
@@ -1314,7 +1313,21 @@ type NormalizedSyncOperation<T extends object, TKey extends string | number> =
       value: T
     }
 
-type MetadataWrite = { type: `set`; value: unknown } | { type: `delete` }
+// A row metadata set keeps the clear it replaced in its transaction: a set
+// that lands on a missing row never happened (decision 23), so that clear
+// still stands.
+type MetadataWrite =
+  | { type: `set`; value: unknown; beneath?: { type: `delete` } }
+  | { type: `delete` }
+
+function dropRowMetadataSet<K>(
+  writes: Map<K, MetadataWrite>,
+  key: K,
+  set: MetadataWrite,
+): void {
+  if (set.type === `set` && set.beneath) writes.set(key, set.beneath)
+  else writes.delete(key)
+}
 
 function applyMetadataWrite<K>(
   target:
@@ -1355,6 +1368,13 @@ type BufferedSyncTransaction<T extends object, TKey extends string | number> = {
   operations: Array<NormalizedSyncOperation<T, TKey>>
   partialUpdateOperationIndexes: Set<number>
   rowMetadataWrites: Map<TKey, MetadataWrite>
+  /**
+   * Sets on rows that neither this transaction leaves nor this tab holds.
+   * They land only where storage holds the row; core never receives them,
+   * so a row that a seed or peer supplies later does not take them
+   * (2026-12-11 and maintainer decision 2026-12-17).
+   */
+  storedRowMetadataWrites?: Map<TKey, MetadataWrite>
   collectionMetadataWrites: Map<string, MetadataWrite>
   hydrationSequence?: number
   truncate: boolean
@@ -1852,8 +1872,9 @@ class PersistedCollectionRuntime<
   private latestRowVersion = 0
   // A metadata-only resume snapshot can advance latestRowVersion without
   // publishing rows. Gap checks must use the last publicly applied version.
+  // The startup read is the exception: the run holds no stored rows yet, and
+  // every row it publishes comes from a later read.
   private publicRowVersion = 0
-  private startupRowVersion = 0
   // Local commits beyond a gap can already be accepted here when their
   // journal entries return through the coordinator.
   private readonly sourceCommitsBeyondGap = new Map<string, number>()
@@ -2894,7 +2915,11 @@ class PersistedCollectionRuntime<
             this.peerWritesUnknown = true
             this.keysKnownSincePeerWrites.clear()
             const byKey = new Map(rows.map((row) => [row.key, row]))
+            // Rows that storage itself reports as physically lost cannot
+            // replace the established public result; the read returns an
+            // incompatible token, so the source takes a fresh snapshot.
             if (
+              baseline.keySet?.status !== `incompatible` &&
               !this.matchesCollectionSnapshot(
                 byKey,
                 baseline.collectionMetadata,
@@ -3058,7 +3083,6 @@ class PersistedCollectionRuntime<
           this.latestSeq = 0
           this.latestRowVersion = 0
           this.publicRowVersion = 0
-          this.startupRowVersion = 0
           this.sourceCommitsBeyondGap.clear()
           this.resetTermFence = undefined
           this.localTerm = 1
@@ -3376,7 +3400,7 @@ class PersistedCollectionRuntime<
     if (admitted) {
       this.persistedResumeGeneration =
         this.getResumeSnapshotGeneration(snapshot)
-      this.startupRowVersion = snapshot.latestRowVersion
+      this.advancePublicRowVersion(snapshot.latestRowVersion)
       this.persistedKeySetEvidence = snapshot.keySet
       this.sourceProgressCompatible = snapshot.sourceProgressCompatible
       this.observeStreamPosition(
@@ -4112,7 +4136,6 @@ class PersistedCollectionRuntime<
     this.persistedReadiness?.set({ status: `loading` })
     this.startupSettled = false
     this.publicRowVersion = 0
-    this.startupRowVersion = 0
     this.sourceCommitsBeyondGap.clear()
     this.resetTermFence = undefined
     this.hydratedDemands.clear()
@@ -4125,6 +4148,15 @@ class PersistedCollectionRuntime<
     this.sourceProgressCompatible = undefined
     this.persistedResumeGeneration = undefined
     this.resumeGenerationOwner = Symbol(`persisted resume generation owner`)
+  }
+
+  /**
+   * Whether this run may have put the key's row in this tab's view or taken
+   * it out: a source or named peer write, or a truncate. A row none touched
+   * is unloaded, and storage may still hold it (2026-12-11).
+   */
+  hasRunTouchedRow(key: TKey): boolean {
+    return this.runWritesUnknown || this.runWrittenKeys.has(key)
   }
 
   /** Whether a source may have written this key in this sync run. */
@@ -4189,19 +4221,32 @@ class PersistedCollectionRuntime<
     // A late effect refines only a row this tab holds; demand reads any other
     // key from storage, and the covering read took collection metadata. A
     // late effect equal to what this tab shows teaches it nothing, unless it
-    // lands on a held seed, which a named write replaces (D11). A journal
-    // entry is an ordinary named notice, so each of its effects applies.
+    // lands on a held seed, a cached row included (D9), which a named write
+    // replaces (D11). A journal entry is an ordinary named notice, so each of
+    // its effects applies.
+    // A named effect equal to the seed this tab shows still replaces that
+    // seed (D11), even at a position a storage read already reached: it
+    // changes no value, only the row's authority.
+    const replacesSeed = (
+      key: string | number,
+      shown: unknown,
+      named: unknown,
+    ) =>
+      shown !== undefined &&
+      state?.hydrationSeedKeys.has(key as TKey) === true &&
+      equalPersistedSnapshotValues(shown, named)
     const unlearned = (
       knownAt: Map<TKey, number>,
       key: string | number,
       shown: unknown,
       named: unknown,
     ) =>
-      (knownAt.get(key as TKey) ?? -1) < position &&
-      (!late ||
-        (state?.getAcceptedSyncedRow(key as TKey) !== undefined &&
-          (this.holdsHydrationSeed(key as TKey) ||
-            !equalPersistedSnapshotValues(shown, named))))
+      ((knownAt.get(key as TKey) ?? -1) < position &&
+        (!late ||
+          (state?.getAcceptedSyncedRow(key as TKey) !== undefined &&
+            (state.hydrationSeedKeys.has(key as TKey) ||
+              !equalPersistedSnapshotValues(shown, named))))) ||
+      replacesSeed(key, shown, named)
     const rowMetadata = this.syncControls.metadata?.row
     const changedRows = notice.changedRows.filter(({ key, value }) =>
       unlearned(
@@ -4251,13 +4296,23 @@ class PersistedCollectionRuntime<
    * (D6/D11), so it applies what this tab has not learned since.
    */
   private async applyLateNoticeUnsafe(txCommitted: TxCommitted): Promise<void> {
-    if (txCommitted.requiresFullReload) return
+    // This tab's own commits, published or abandoned, are not notices: a
+    // late echo names nothing this tab has to learn (D21).
+    if (txCommitted.requiresFullReload || this.isSourceEcho(txCommitted.txId))
+      return
     const unlearned = this.unlearnedEffects(txCommitted, true)
     if (unlearned)
       await this.invalidateFromCommittedTxUnsafe(
         unlearned,
         this.persistence.adapter,
       )
+  }
+
+  private isSourceEcho(txId: string): boolean {
+    return (
+      this.sourceTxIdPrefix !== undefined &&
+      txId.startsWith(this.sourceTxIdPrefix)
+    )
   }
 
   setInternalApplyListener(
@@ -4820,6 +4875,8 @@ class PersistedCollectionRuntime<
     validationRows?: Array<StoredRow<T, TKey>>,
     collectionMetadata?: Array<{ key: string; value: unknown }>,
     unreadPeerMetadata?: Map<TKey, ReadPeerMetadata<TKey>>,
+    // The accepted keys the validation read asked for; all when omitted.
+    validatedKeys?: ReadonlySet<TKey>,
   ): SyncAppliedReceipt {
     const state = this.collection?._state
     if (!state) return true
@@ -4840,7 +4897,10 @@ class PersistedCollectionRuntime<
       for (const [key, currentValue] of Array.from(
         state.acceptedSyncedEntries(),
       )) {
-        if (this.holdsHydrationSeed(key)) continue
+        // A row accepted during the read is outside it: a read without that
+        // row is no evidence of its absence.
+        if (this.holdsHydrationSeed(key) || validatedKeys?.has(key) === false)
+          continue
         const durable = validation.get(key)
         if (durable) planRow(durable, currentValue)
         else edits.push({ deleteKey: key })
@@ -5251,6 +5311,7 @@ class PersistedCollectionRuntime<
       !transaction.truncate &&
       transaction.operations.length === 0 &&
       transaction.rowMetadataWrites.size === 0 &&
+      !transaction.storedRowMetadataWrites?.size &&
       transaction.collectionMetadataWrites.size === 0
     ) {
       return
@@ -5441,7 +5502,12 @@ class PersistedCollectionRuntime<
           ? { ...transaction.sourceProgress, seedMerged: true }
           : transaction.sourceProgress,
       mutations,
-      rowMetadataMutations: toMetadataMutations(transaction.rowMetadataWrites),
+      rowMetadataMutations: toMetadataMutations(
+        new Map([
+          ...(transaction.storedRowMetadataWrites ?? []),
+          ...transaction.rowMetadataWrites,
+        ]),
+      ),
       collectionMetadataMutations: toMetadataMutations(
         transaction.collectionMetadataWrites,
       ),
@@ -5964,7 +6030,6 @@ class PersistedCollectionRuntime<
         // Reloaded rows and the later position-only read are separate
         // cuts. Zero is the conservative public version in the new epoch.
         this.publicRowVersion = 0
-        this.startupRowVersion = 0
         this.sourceCommitsBeyondGap.clear()
         this.resetTermFence = this.latestTerm
       }
@@ -6095,15 +6160,19 @@ class PersistedCollectionRuntime<
       )
         return
       if (lifecycleGeneration !== this.lifecycleGeneration) return
-      if (txCommitted.latestRowVersion <= this.publicRowVersion)
-        return this.applyLateNoticeUnsafe(txCommitted)
     }
 
+    // The stream reaches this notice even when its recovery has already
+    // published its rows. A fallback reload sets no stream position, so a
+    // position left behind would make each later notice in the term a gap,
+    // and each gap recovery reacquires every active demand.
     this.observeStreamPosition(
       txCommitted.term,
       txCommitted.seq,
       txCommitted.latestRowVersion,
     )
+    if (txCommitted.latestRowVersion <= this.publicRowVersion)
+      return this.applyLateNoticeUnsafe(txCommitted)
 
     await this.invalidateFromCommittedTxUnsafe(
       txCommitted,
@@ -6191,12 +6260,9 @@ class PersistedCollectionRuntime<
         if (!deltas) {
           // Once the pull covers the trigger, carry its named writes into
           // the read. Replay can distinguish later writes to those keys.
-          const isSourceEcho =
-            this.sourceTxIdPrefix !== undefined &&
-            trigger.txId.startsWith(this.sourceTxIdPrefix)
           const namedTrigger =
             !trigger.requiresFullReload &&
-            !isSourceEcho &&
+            !this.isSourceEcho(trigger.txId) &&
             trigger.latestRowVersion <= pullResponse.latestRowVersion
               ? trigger
               : undefined
@@ -6216,11 +6282,7 @@ class PersistedCollectionRuntime<
             // tab's own commits, published or abandoned, are not notices.
             for (const delta of deltas) {
               if (lifecycleGeneration !== this.lifecycleGeneration) return
-              if (
-                delta.latestRowVersion <= this.startupRowVersion ||
-                this.sourceCommitsBeyondGap.has(delta.txId)
-              )
-                continue
+              if (this.sourceCommitsBeyondGap.has(delta.txId)) continue
               const unlearned = this.unlearnedEffects(
                 {
                   type: `tx:committed`,
@@ -6443,58 +6505,67 @@ class PersistedCollectionRuntime<
     adapter: HydrationPersistenceAdapter,
     continuesHydrationCycle = false,
   ): Promise<void> {
-    // The notice and each replay delta were admitted for a bound Collection.
-    const collection = this.collection!
     const lifecycleGeneration = this.lifecycleGeneration
+    const readsStorage = this.targetedNoticeReadsStorage(txCommitted)
+    // A storage read is a hydration cycle, so it waits for a reserved commit.
+    // Wait before learning the notice's writes: the retry replays the
+    // journal, which skips effects this tab has already learned.
+    if (readsStorage && !continuesHydrationCycle && !this.scopedRecovery)
+      this.throwIfReservedCommitOpen()
     this.noteNamedPeerWrites(txCommitted)
     if (this.scopedRecovery) {
       this.refreshScopedSubsets()
       return
     }
-
-    const reloadActiveSubsets = (skipUnchangedReplace = false) =>
-      this.runInHydrationScope(
-        (scopedAdapter) =>
-          this.reloadActiveSubsetsUnsafe(
-            scopedAdapter,
-            lifecycleGeneration,
-            skipUnchangedReplace,
-            /* restoreResetBaseline */ false,
-            /* replayDemand */ false,
-            continuesHydrationCycle,
-            txCommitted.rowMetadataMutations?.length
-              ? { mutations: txCommitted.rowMetadataMutations }
-              : undefined,
-          ),
-        adapter,
-      )
-
-    const changedKeyCount =
-      txCommitted.changedRows.length + txCommitted.deletedKeys.length
-    if (changedKeyCount > TARGETED_INVALIDATION_KEY_LIMIT) {
-      await reloadActiveSubsets()
+    if (!readsStorage) {
+      await this.applyTargetedInvalidationUnsafe(txCommitted)
       return
     }
-
-    const hasPaginatedSubset = Array.from(this.activeSubsets.values()).some(
-      (opt) => opt.limit != null || opt.offset != null || opt.cursor != null,
+    await this.runInHydrationScope(
+      (scopedAdapter) =>
+        this.reloadActiveSubsetsUnsafe(
+          scopedAdapter,
+          lifecycleGeneration,
+          /* skipUnchangedReplace */ false,
+          /* restoreResetBaseline */ false,
+          /* replayDemand */ false,
+          continuesHydrationCycle,
+          txCommitted.rowMetadataMutations?.length
+            ? { mutations: txCommitted.rowMetadataMutations }
+            : undefined,
+        ),
+      adapter,
     )
+  }
 
-    // A targeted envelope separates changed rows from deleted keys and omits
-    // insert/update identity. A same-key insert replaces the durable row,
-    // while an update merges omitted fields. The public row cannot decide
-    // which operation produced a changed value. A previously unseen key also
-    // has no public baseline with which to complete a source patch. Read the
-    // durable result whenever that ambiguity affects a public row or demand.
+  /**
+   * Whether a targeted notice needs the durable result of its rows. A
+   * targeted envelope separates changed rows from deleted keys and omits
+   * insert/update identity. A same-key insert replaces the durable row,
+   * while an update merges omitted fields. The public row cannot decide
+   * which operation produced a changed value. A previously unseen key also
+   * has no public baseline with which to complete a source patch. Read the
+   * durable result whenever that ambiguity affects a public row or demand,
+   * when the notice names too many keys, or when a paginated subset is
+   * active (targeted invalidation for paginated subsets is deferred).
+   */
+  private targetedNoticeReadsStorage(
+    txCommitted: TargetedTxInvalidation,
+  ): boolean {
+    // The notice and each replay delta were admitted for a bound Collection.
+    const collection = this.collection!
+    const changedKeyCount =
+      txCommitted.changedRows.length + txCommitted.deletedKeys.length
+    if (changedKeyCount > TARGETED_INVALIDATION_KEY_LIMIT) return true
     const changedKeys = new Set(txCommitted.changedRows.map((row) => row.key))
-    const hasRepeatedChange =
-      changedKeys.size !== txCommitted.changedRows.length
-    const hasChangedAndDeletedKey = txCommitted.deletedKeys.some((key) =>
-      changedKeys.has(key),
+    if (
+      changedKeys.size !== txCommitted.changedRows.length ||
+      txCommitted.deletedKeys.some((key) => changedKeys.has(key))
     )
+      return true
     // Active on-demand queries need the durable result of every changed
     // row. Otherwise only previously seen or differing held rows need it.
-    const needsChangedRowRead =
+    if (
       (this.syncMode === `on-demand` &&
         this.activeSubsets.size > 0 &&
         txCommitted.changedRows.length > 0) ||
@@ -6503,19 +6574,14 @@ class PersistedCollectionRuntime<
         const held = collection._state.getAcceptedSyncedRow(key as TKey)
         return held !== undefined && !equalPersistedSnapshotValues(held, value)
       })
-    if (hasRepeatedChange || hasChangedAndDeletedKey || needsChangedRowRead) {
-      await reloadActiveSubsets()
-      return
-    }
-
-    if (!hasPaginatedSubset || changedKeyCount === 0) {
-      await this.applyTargetedInvalidationUnsafe(txCommitted)
-      return
-    }
-
-    // Has paginated subsets — fall back to full reload.
-    // Targeted invalidation for paginated subsets is deferred to a future iteration.
-    await reloadActiveSubsets()
+    )
+      return true
+    return (
+      changedKeyCount > 0 &&
+      Array.from(this.activeSubsets.values()).some(
+        (opt) => opt.limit != null || opt.offset != null || opt.cursor != null,
+      )
+    )
   }
 
   /**
@@ -6878,6 +6944,7 @@ class PersistedCollectionRuntime<
                 durableSnapshot.rows as Array<StoredRow<T, TKey>>,
                 collectionMetadata,
                 unreadPeerMetadata,
+                new Set(outsideDemandKeys),
               ),
         )
       }
@@ -7312,6 +7379,18 @@ function createWrappedSyncConfig<
           }
         return row
       }
+      // The row a committing transaction lands on: the committed transactions
+      // it follows, or else core. Enclosing open transactions apply after it.
+      const rowBeneathCommit = (key: TKey) => {
+        let row: { present: boolean } | undefined
+        for (const transaction of pendingPublicationTransactions) {
+          if (transaction.truncate) row = { present: false }
+          row = transaction.stagedRows.get(key) ?? row
+        }
+        return row
+          ? row.present
+          : params.collection._state.hasAcceptedSyncedRow(key)
+      }
       // Row metadata lives with its row (decision 23): the source's view holds
       // a row when its staged writes leave one, or else core does.
       const sourceHasRow = (
@@ -7360,10 +7439,19 @@ function createWrappedSyncConfig<
           ...transactionStack,
         ])
           if (!transaction.handedToCollection)
-            for (const [key, set] of transaction.metadataOverRowBeneath)
-              if (sourceHasRow(key, { transaction }))
+            for (const [key, set] of transaction.metadataOverRowBeneath) {
+              // A row this tab has not loaded may still be in storage, where
+              // the set lands (2026-12-11). A row this run has taken out of
+              // the view is missing, and the set never happened.
+              if (
+                sourceHasRow(key, { transaction }) ||
+                transaction.stagedRows.get(key)?.present === true ||
+                (stagedRow(key, { transaction }) === undefined &&
+                  !runtime.hasRunTouchedRow(key))
+              )
                 transaction.rowMetadataWrites.set(key, set)
-              else transaction.rowMetadataWrites.delete(key)
+              else dropRowMetadataSet(transaction.rowMetadataWrites, key, set)
+            }
       }
       // An insert equal to a row a source wrote in this run, this tab's or a
       // peer's, keeps its metadata (the row-metadata rules of 2026-10-05 and
@@ -7965,26 +8053,27 @@ function createWrappedSyncConfig<
                 // A staged row goes missing only by a staged delete, which
                 // clears its metadata, or a truncate, which hides it; a set
                 // that lands on a missing row is dropped (decision 23).
+                // A tab reads a row's metadata only for a row in its view
+                // (2026-12-10), even when storage holds the row.
                 get: (key: TKey) =>
-                  readStagedMetadata(
-                    key,
-                    (transaction) => transaction.rowMetadataWrites,
-                    true,
-                    () => params.metadata!.row.get(key),
-                  ),
+                  sourceHasRow(key)
+                    ? readStagedMetadata(
+                        key,
+                        (transaction) => transaction.rowMetadataWrites,
+                        true,
+                        () => params.metadata!.row.get(key),
+                      )
+                    : undefined,
                 set: (key: TKey, value: unknown) => {
                   const openTransaction = getOpenTransaction()
-                  if (
-                    openTransaction &&
-                    !startupState.cleanedUp &&
-                    !(
-                      openTransaction.terminalFailure ?? getTerminalFailure()
-                    ) &&
-                    !sourceHasRow(key)
-                  )
-                    throw new MissingSyncRowError(key, params.collection.id)
                   openTransaction?.implicitMetadata.delete(key)
-                  const write = { type: `set` as const, value }
+                  const previous = openTransaction?.rowMetadataWrites.get(key)
+                  const write = {
+                    type: `set` as const,
+                    value,
+                    beneath:
+                      previous?.type === `set` ? previous.beneath : previous,
+                  }
                   updateMetadataWrite(
                     key,
                     write,
@@ -8132,11 +8221,29 @@ function createWrappedSyncConfig<
             return abortPublicationTransaction(openTransaction, error)
           }
           bindToCurrentHydration(openTransaction)
+          // A transaction applies its rows, then its metadata, so a set lands
+          // on the row it leaves or the row beneath it. Any other set goes
+          // only to storage (2026-12-11, maintainer decision 2026-12-17).
+          const storedRowMetadataWrites = new Map<TKey, MetadataWrite>()
+          for (const [key, write] of openTransaction.rowMetadataWrites) {
+            if (write.type !== `set`) continue
+            const staged = openTransaction.stagedRows.get(key)
+            if (
+              staged
+                ? staged.present
+                : !openTransaction.truncate && rowBeneathCommit(key)
+            )
+              continue
+            storedRowMetadataWrites.set(key, write)
+            dropRowMetadataSet(openTransaction.rowMetadataWrites, key, write)
+            openTransaction.metadataOverRowBeneath.delete(key)
+          }
           const transaction = {
             operations: openTransaction.operations,
             partialUpdateOperationIndexes:
               openTransaction.partialUpdateOperationIndexes,
             rowMetadataWrites: openTransaction.rowMetadataWrites,
+            storedRowMetadataWrites,
             collectionMetadataWrites: openTransaction.collectionMetadataWrites,
             hydrationSequence: openTransaction.hydrationSequence,
             truncate: openTransaction.truncate,

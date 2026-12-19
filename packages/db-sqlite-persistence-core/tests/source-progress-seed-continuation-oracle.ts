@@ -21,7 +21,7 @@
 import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { withReceivingDiagnostics } from '../../db/tests/receiving-diagnostics'
-import type { Observation } from '../../db/tests/oracle-property'
+import type { Calibration, Observation } from '../../db/tests/oracle-property'
 
 const timings = [`before-restore`, `after-startup`] as const
 const seeds = [`none`, `equal`, `different`] as const
@@ -171,14 +171,195 @@ export function checkSeedContinuation(
   return pass
 }
 
+type SeedContinuationCalibration = Calibration<
+  SeedContinuationHistory,
+  SeedContinuationHistory
+>
+
+/**
+ * Replace the recorded continued-source result, or report that the wrong
+ * answer does not apply when the clean result lacks the stated premise.
+ */
+const alterResult =
+  (
+    change: (
+      result: SeedContinuationResult,
+      history: SeedContinuationHistory,
+    ) => SeedContinuationResult | undefined,
+  ) =>
+  (trace: ReadonlyArray<Observation>, history: SeedContinuationHistory) => {
+    const result = trace[0]?.value as SeedContinuationResult | undefined
+    const wrong = result && change(result, history)
+    return wrong && [{ ...trace[0]!, value: wrong }, ...trace.slice(1)]
+  }
+
+const seedRowFields = [`id`, `a`, `b`] as const
+
+/**
+ * Checker controls for a receiver whose driver is cheap enough to run each
+ * one cleanly. Each wrong answer edits the receiver's own recorded result at
+ * one cut, and its clean premise is the result the receiver actually reached:
+ * a corruption that finds no number to stringify, or no replacement branch,
+ * does not apply and fails the calibration instead of passing vacuously.
+ */
+export const seedContinuationReceivingCalibrations: ReadonlyArray<SeedContinuationCalibration> =
+  [
+    // Rows compare with strict equality. A string of the same digits at the
+    // restore cut or in the durable successor is a different runtime value.
+    ...(
+      [
+        [`before a`, `seed and predecessor response reached`],
+        [
+          `after id`,
+          `source token certifies complete provider materialization`,
+        ],
+        [`after a`, `source token certifies complete provider materialization`],
+        [
+          `after b`,
+          `accepted source continuation applies its change and token`,
+        ],
+      ] as const
+    ).map(([cut, law]): SeedContinuationCalibration => ({
+      name: `the seed ${cut} cut keeps its runtime value type`,
+      law,
+      history: {
+        constructed: state({ timing: `before-restore`, seed: `none` }),
+      },
+      corrupt: alterResult((result) => {
+        if (cut === `before a`)
+          return typeof result.before.row?.a === `number`
+            ? {
+                ...result,
+                before: {
+                  ...result.before,
+                  row: {
+                    ...result.before.row,
+                    a: String(result.before.row.a) as unknown as number,
+                  },
+                },
+              }
+            : undefined
+        const field = cut === `after id` ? `id` : cut === `after a` ? `a` : `b`
+        const row = result.after.rows[0]
+        return row && typeof row[field] === `number`
+          ? {
+              ...result,
+              after: {
+                ...result.after,
+                rows: [
+                  {
+                    ...row,
+                    [field]: String(row[field]) as unknown as number,
+                  },
+                ],
+              },
+            }
+          : undefined
+      }),
+    })),
+    // D17's partial merge is checked at both public and durable locations.
+    // Both receivers keep an equal or different seed's tuple incompatible,
+    // and the none seed's compatible, so the durable half of the applied-row
+    // law is judged here beside an incompatible tuple for every seed. A wrong
+    // b fails first: the successor did not apply the authored change.
+    ...seeds.flatMap((seed) =>
+      seedRowFields.flatMap((field) =>
+        ([`durable`, `public`] as const)
+          .filter((location) => location === `durable` || seed !== `none`)
+          .map((location): SeedContinuationCalibration => ({
+            name: `a ${seed} seed's partial merge cannot leave a wrong ${location} ${field}`,
+            law:
+              location === `durable` && field === `b`
+                ? `accepted source continuation applies its change and token`
+                : `applied source write agrees with public and durable rows`,
+            history: {
+              constructed: state({ timing: `before-restore`, seed }),
+            },
+            corrupt: alterResult((result) => {
+              const row =
+                location === `durable`
+                  ? result.after.rows[0]
+                  : result.after.publicRow
+              if (result.continuation !== `partial` || !row) return undefined
+              const changed = { ...row, [field]: (row[field] ?? 0) + 1 }
+              return {
+                ...result,
+                after: {
+                  ...result.after,
+                  ...(location === `durable`
+                    ? { compatible: false, rows: [changed] }
+                    : { publicRow: changed }),
+                },
+              }
+            }),
+          })),
+      ),
+    ),
+    // No receiver reaches an incompatible predecessor: hydration never
+    // changes the durable tuple that readSourceProgress judges. This control
+    // therefore turns a real partial continuation into the replacement branch
+    // the law states. An incompatible predecessor receives the complete
+    // provider row, and that durable row does not excuse a partial public row.
+    {
+      name: `an authoritative seed replacement cannot leave the partial public row`,
+      law: `applied source write agrees with public and durable rows`,
+      history: {
+        constructed: state({ timing: `after-startup`, seed: `different` }),
+      },
+      corrupt: alterResult((result, history) => {
+        const expected = seedContinuationModel(history)
+        return result.continuation === `partial`
+          ? {
+              ...result,
+              continuation: `replacement`,
+              before: { ...result.before, compatible: false },
+              after: {
+                ...result.after,
+                compatible: true,
+                rows: [expected.complete],
+                publicRow: expected.partial,
+              },
+            }
+          : undefined
+      }),
+    },
+    // Receiving cleanup that fails after the observation was recorded is a
+    // secondary diagnostic. It cannot replace the product violation the
+    // completed observation already shows.
+    {
+      name: `a secondary cleanup failure keeps a certified retained seed primary`,
+      law: `source token certifies complete provider materialization`,
+      history: {
+        constructed: state({ timing: `before-restore`, seed: `different` }),
+      },
+      corrupt: alterResult((result, history) => ({
+        ...result,
+        cleanupErrors: [`secondary directory removal`],
+        after: {
+          ...result.after,
+          compatible: true,
+          rows: [
+            {
+              ...seedContinuationModel(history).seed,
+              b: seedContinuationModel(history).complete.b,
+            },
+          ],
+        },
+      })),
+    },
+  ]
+
 export function registerSeedContinuationProperty({
   id,
   owns,
   driver,
+  calibrations = [],
 }: {
   id: string
   owns: ReadonlyArray<string>
   driver: SeedContinuationDriver
+  /** Receiver-specific checker controls, run beside the shared ones. */
+  calibrations?: ReadonlyArray<SeedContinuationCalibration>
 }) {
   oracleProperty({
     id,
@@ -327,6 +508,7 @@ export function registerSeedContinuationProperty({
             },
           })),
       },
+      ...calibrations,
     ],
     // Preserve eight histories even when each real host performs cold setup.
     // Source completion still has its separate 2s receiving checkpoint.

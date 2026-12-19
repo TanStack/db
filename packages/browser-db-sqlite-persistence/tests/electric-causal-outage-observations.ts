@@ -3,6 +3,7 @@ import { deferred } from '../../electric-db-collection/tests/sdk-http'
 import type { HealthProblem } from '@tanstack/db'
 import type {
   CausalOutageCut,
+  CausalOutageFault,
   CausalOutageHealthEvent,
   CausalOutageHistory,
   CausalOutageReceipt,
@@ -14,7 +15,10 @@ import type {
  * Host-local identity and original-receipt recorder. Its error objects and rows
  * are authored inputs; it computes no expected health or recovery outcome.
  */
-export function createCausalOutageObservations(history: CausalOutageHistory) {
+export function createCausalOutageObservations(
+  history: CausalOutageHistory,
+  fault?: CausalOutageFault,
+) {
   const initial: CausalOutageRow = {
     id: history.key,
     label: `initial:${history.label}`,
@@ -44,6 +48,7 @@ export function createCausalOutageObservations(history: CausalOutageHistory) {
   const fetchValues: Partial<Record<`A` | `B`, { value: unknown }>> = {}
   const failuresRejected = { A: 0, B: 0 }
   let receiptOrdinal = 0
+  let duplicated = false
   const receiptLog: NonNullable<CausalOutageCut[`receipts`]> = []
   const registered = {
     baseline: deferred<void>(),
@@ -86,7 +91,10 @@ export function createCausalOutageObservations(history: CausalOutageHistory) {
       failuresRejected[outage]++
       fetchValues[outage] ??= { value }
     },
-    receipt: (original: Receipt, written: ReadonlyArray<CausalOutageRow>) => {
+    receipt: function receipt(
+      original: Receipt,
+      written: ReadonlyArray<CausalOutageRow>,
+    ) {
       const id = ++receiptOrdinal
       const response = written.some(({ label }) => label === recovery.label)
         ? `U2`
@@ -129,6 +137,15 @@ export function createCausalOutageObservations(history: CausalOutageHistory) {
       if (response && !receipts[response]) {
         receipts[response] = { original, recorded }
         registered[response].resolve()
+      }
+      // The duplicate fault delivers U1's held batch again, already applied.
+      if (
+        fault === `duplicate held receipt` &&
+        response === `U1` &&
+        !duplicated
+      ) {
+        duplicated = true
+        receipt(Promise.resolve(), written)
       }
     },
     registered: (response: `baseline` | `U1` | `U2`) =>

@@ -72,6 +72,17 @@ export const cancellationProfiles: ReadonlyArray<Profile> = (
         successor: `none` as const,
       })),
     ),
+    // An abandoned held truncate followed by an accepted truncate in one
+    // session: the replacement's truncate is deferred before handoff and
+    // abandoned, and the queued truncate still applies (D21, D6).
+    {
+      ...ordinaryBase,
+      path,
+      role,
+      effect: `replace` as const,
+      guarded: true,
+      successor: `truncate` as const,
+    },
     ...(path === `full`
       ? [true, false].map((guarded) => ({
           ...ordinaryBase,
@@ -290,6 +301,66 @@ export function registerGuardedCancellation({
         repeats: 1,
       }),
   )!
+  const replacedThenTruncated = constructed.find(
+    (c) =>
+      c.name ===
+      cancellationName({
+        ...cancellationProfiles[0]!,
+        phase: `after-durable`,
+        effect: `replace`,
+        successor: `truncate`,
+        value: 0,
+        repeats: 1,
+      }),
+  )!
+  /** A wrong cut list for the deciding prefix; the comparison owns its order. */
+  const cutListFaults: ReadonlyArray<{
+    name: string
+    history: string
+    mutate: (cuts: CancellationResult[`cuts`]) => void
+  }> = [
+    {
+      name: `a missing deciding cut`,
+      history: dependent.name,
+      mutate: (cuts) => void cuts.splice(2, 1),
+    },
+    {
+      name: `a repeated deciding cut`,
+      history: dependent.name,
+      mutate: (cuts) =>
+        void cuts.splice(2, 0, { ...structuredClone(cuts[2]!) }),
+    },
+    {
+      name: `reordered deciding cuts`,
+      history: dependent.name,
+      mutate: (cuts) => {
+        ;[cuts[1], cuts[2]] = [cuts[2]!, cuts[1]!]
+      },
+    },
+    {
+      name: `an unknown cut after the deciding prefix`,
+      history: dependent.name,
+      mutate: (cuts) =>
+        void cuts.push({
+          ...structuredClone(cuts[cuts.length - 1]!),
+          checkpoint: `unknown cut` as never,
+        }),
+    },
+    {
+      name: `a restore after a crash`,
+      history: dependent.name,
+      mutate: (cuts) =>
+        void cuts.push({
+          ...structuredClone(cuts[cuts.length - 1]!),
+          checkpoint: `row-and-token restored`,
+        }),
+    },
+    {
+      name: `a missing restore cut`,
+      history: clean.name,
+      mutate: (cuts) => void cuts.pop(),
+    },
+  ]
   oracleProperty({
     id: property,
     owns,
@@ -402,6 +473,24 @@ export function registerGuardedCancellation({
           })
         },
       })),
+      ...cutListFaults.map(({ name, history, mutate }) => ({
+        name: `the observation cuts reject ${name}`,
+        history: { constructed: history },
+        law: `cancellation observation cuts`,
+        corrupt: corrupt((result) => mutate(result.cuts)),
+      })),
+      {
+        name: `an accepted truncate after an abandoned held truncate applies`,
+        history: { constructed: replacedThenTruncated.name },
+        law: `consumers see whole applied transactions only (collection.base)`,
+        corrupt: corrupt((result) => {
+          const final = result.cuts.find(
+            (cut) => cut.checkpoint === `source settled`,
+          )!
+          const baseline = result.cuts[0]!
+          final.source.base = structuredClone(baseline.source.base)
+        }),
+      },
       {
         name: `the accepted control needs actual core acceptance`,
         history: { constructed: accepted.name },

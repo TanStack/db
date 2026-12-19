@@ -17,17 +17,19 @@ import type {
  * A later body/read failure travels beside the finite prefix instead of
  * preventing the shared comparison from seeing it. No expected frame lives here.
  */
+type CausalOutageReceivingHost = {
+  publicSnapshot: () => Omit<
+    CausalOutageCut,
+    `phase` | `healthEvents` | `durableRows`
+  >
+  healthSnapshot: () => CausalOutageHealthEvent
+  subscribeHealth: (record: () => void) => () => void
+  readDurable: () => Promise<Array<CausalOutageRow>>
+  afterRead?: (phase: CausalOutagePhase) => void | Promise<void>
+}
+
 export async function recordCausalOutageBody(
-  host: {
-    publicSnapshot: () => Omit<
-      CausalOutageCut,
-      `phase` | `healthEvents` | `durableRows`
-    >
-    healthSnapshot: () => CausalOutageHealthEvent
-    subscribeHealth: (record: () => void) => () => void
-    readDurable: () => Promise<Array<CausalOutageRow>>
-    afterRead?: (phase: CausalOutagePhase) => void | Promise<void>
-  },
+  host: CausalOutageReceivingHost,
   body: (sample: (phase: CausalOutagePhase) => Promise<void>) => Promise<void>,
 ): Promise<CausalOutageRecording> {
   const phases: Array<CausalOutagePhase> = [
@@ -102,15 +104,48 @@ export function causalOutageFaultHooks(
     afterOutage: () => {
       if (transient) transientHealth()
     },
-    afterRead: (phase: CausalOutagePhase) => {
-      if (
-        phase === `U2 applied` &&
-        (fault === `later observation failure` ||
-          fault === `transient health then later observation failure`)
-      )
-        throw new Error(
-          `Authored causal outage receiving failure after final durable read`,
-        )
+    // The receiver's own faults wrap the host's real durable read and health
+    // subscription; the first durable read is outage A's.
+    host: (host: CausalOutageReceivingHost): CausalOutageReceivingHost => {
+      let reads = 0
+      return {
+        ...host,
+        afterRead: (phase: CausalOutagePhase) => {
+          if (
+            phase === `U2 applied` &&
+            (fault === `later observation failure` ||
+              fault === `transient health then later observation failure`)
+          )
+            throw new Error(
+              `Authored causal outage receiving failure after final durable read`,
+            )
+        },
+        readDurable: async () => {
+          if (
+            reads++ === 0 &&
+            (fault === `durable read failure at outage A` ||
+              fault ===
+                `durable read failure at outage A then unsubscribe failure`)
+          )
+            throw new Error(
+              `Authored causal outage durable read failure at outage A`,
+            )
+          return host.readDurable()
+        },
+        subscribeHealth: (record) => {
+          const stop = host.subscribeHealth(record)
+          return fault === `unsubscribe failure` ||
+            fault ===
+              `durable read failure at outage A then unsubscribe failure`
+            ? () => {
+                stop()
+                throw new Error(
+                  `Authored causal outage health unsubscribe failure`,
+                )
+              }
+            : stop
+        },
+      }
     },
     restoreClock: () => {
       if (transient) Date.now = originalNow

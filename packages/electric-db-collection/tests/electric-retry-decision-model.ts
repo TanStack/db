@@ -110,11 +110,11 @@ export function retryStepIsLegal(model: RetryModel, step: RetryStep): boolean {
   if (step.kind === `hold-acceptance`)
     return !model.acceptanceArmed && !model.ready && !model.committed
   if (step.kind === `decide`) return model.deciding !== undefined
-  // A stopped stream delivers nothing more. A second up-to-date while the
-  // first snapshot's acceptance is pending is outside this grammar.
-  if (model.stopped)
-    return step.kind === `release` || (step.kind === `demand` && !model.aborted)
+  // Only a held optimistic write can be released, also after the stream
+  // stopped. A stopped stream delivers nothing more. A second up-to-date
+  // while the first snapshot's acceptance is pending is outside this grammar.
   if (step.kind === `release`) return model.held
+  if (model.stopped) return step.kind === `demand` && !model.aborted
   // A failed or aborted Collection refuses new optimistic writes.
   if (model.failed !== undefined || model.aborted) return false
   if (step.kind === `hold`) return !model.held && !model.ready

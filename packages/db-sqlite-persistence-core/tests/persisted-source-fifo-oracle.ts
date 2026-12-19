@@ -919,6 +919,10 @@ export function registerSourceClaimBoundaryOracle({
  * the calling turn, before durability: a later abort cannot revoke acceptance.
  * An optimistic hold delays ordinary publication, while preserving acceptance.
  * Truncate applies at once beneath optimism (optimistic-history-oracle.ts).
+ * A dependent suffix reads the accepted transaction's row metadata before
+ * the abort and writes a row from it. Acceptance makes the predecessor part
+ * of the source log, so the abort cannot reject the suffix either: both
+ * apply in commit order, and the metadata becomes durable with its row.
  * Authority: README Source replay ordering; the primary persisted owner above.
  * This adds the previously absent commit-return cut to the FIFO owner. The
  * independent map transformation has no mutex, cache claim or renewal branches.
@@ -941,7 +945,11 @@ export function registerSourcePublicationOracle({
   const states = operations.flatMap((operation) =>
     [false, true].map((held) => `${operation}:${held ? `held` : `visible`}`),
   )
-  states.push(`post-commit-abort`, `post-commit-live`)
+  states.push(
+    `post-commit-abort`,
+    `post-commit-live`,
+    `dependent-suffix:post-commit-abort`,
+  )
   const required = new WeakMap<
     SourcePublicationHistory,
     ReadonlyArray<string>
@@ -951,6 +959,7 @@ export function registerSourcePublicationOracle({
     held: fc.boolean(),
     abort: fc.boolean(),
     title: fc.string({ maxLength: 12 }),
+    suffix: fc.boolean(),
   })
   const constructed = [
     ...operations.flatMap((operation) =>
@@ -988,6 +997,32 @@ export function registerSourcePublicationOracle({
         },
       })),
     ),
+    // The accepted predecessor is held behind optimism when its signal
+    // aborts, so neither it nor the suffix that read its metadata has
+    // reached the public view yet.
+    ...Array.from({ length: 2 }, (_, i) => ({
+      name: `dependent-suffix:post-commit-abort construction ${i + 1}`,
+      enters: [
+        `dependent-suffix:post-commit-abort`,
+        `post-commit-abort`,
+        `update:held`,
+      ],
+      build: (h: SourcePublicationHistory) => {
+        const built = {
+          ...h,
+          operation: `update` as const,
+          held: true,
+          abort: true,
+          suffix: true,
+        }
+        required.set(built, [
+          `dependent-suffix:post-commit-abort`,
+          `post-commit-abort`,
+          `update:held`,
+        ])
+        return built
+      },
+    })),
   ]
   const drive =
     (fault?: SourcePublicationFault) =>
@@ -1010,8 +1045,8 @@ export function registerSourcePublicationOracle({
     owns,
     law: {
       statement: `An idle source without a cache claim enters core synchronously. Its accepted transaction survives a later abort and becomes durable; ordinary writes wait behind optimism, while truncate applies beneath it.`,
-      authority: `README.md Source replay ordering and sync-present durability; persisted-oracle.test.ts accepted source transaction contract.`,
-      limits: `Eager idle writer, one source transaction after startup, CRUD/truncate, optional local optimistic hold and post-commit abort. No queued predecessor, cache claim or concurrent storage read.`,
+      authority: `README.md Source replay ordering and sync-present durability; persisted-oracle.test.ts accepted source transaction contract; decision 21 (a persisted Collection accepts a source transaction when it hands it to core) in 2026-10-22-sync-metadata-session.md.`,
+      limits: `Eager idle writer, one source transaction after startup, CRUD/truncate, optional local optimistic hold and post-commit abort, and an optional suffix that reads the transaction's row metadata on one key before the abort. No queued unaccepted predecessor, cache claim or concurrent storage read.`,
     },
     histories: {
       arbitrary,
@@ -1033,21 +1068,36 @@ export function registerSourcePublicationOracle({
         const id = h.operation === `insert` ? `new` : `shared`
         source.set(id, { id, title: h.title })
       }
-      const final = [...source.values()].sort((a, b) =>
-        a.id.localeCompare(b.id),
-      )
+      const sorted = (rows: Iterable<Todo>) =>
+        [...rows].sort((a, b) => a.id.localeCompare(b.id))
+      const predecessor = sorted(source.values())
+      // The suffix reads `shared`'s metadata, which the predecessor set only
+      // while `shared` stayed in its view. A tab reads no metadata for a row
+      // it lacks in view (2026-12-10).
+      const setsMetadata =
+        h.suffix && (h.operation === `insert` || h.operation === `update`)
+      if (h.suffix)
+        source.set(`dependent`, {
+          id: `dependent`,
+          title: setsMetadata ? h.title : `missing`,
+        })
+      const final = sorted(source.values())
+      const withLocal = (rows: Array<Todo>) =>
+        sorted([...rows, { id: `local`, title: `optimistic` }])
       const immediate = h.held
-        ? [
-            ...(h.operation === `truncate` ? final : before),
-            { id: `local`, title: `optimistic` },
-          ].sort((a, b) => a.id.localeCompare(b.id))
-        : final
+        ? withLocal(h.operation === `truncate` ? predecessor : before)
+        : predecessor
+      // The suffix commits behind the predecessor's pending durable write, so
+      // the idle-entry law gives no time for its visibility; the abort cut
+      // excludes its row, and only its settlement and final rows are judged.
       return {
         afterCommit: immediate,
         afterAbort: immediate,
         final,
         durable: final,
         outcome: `fulfilled`,
+        ...(h.suffix ? { suffixOutcome: `fulfilled` } : {}),
+        ...(setsMetadata ? { durableMetadata: { owner: h.title } } : {}),
         status: `ready`,
         cleanupErrors: [],
         browserErrors: [],
@@ -1133,6 +1183,29 @@ export function registerSourcePublicationOracle({
         law: `synchronous source acceptance`,
         history: { constructed: `insert:visible construction 1` },
         driver: drive(`corrupt-commit-then-read-fails`),
+      },
+      {
+        name: `an accepted predecessor's abort cannot reject the suffix that read it`,
+        law: `source publication result`,
+        history: {
+          constructed: `dependent-suffix:post-commit-abort construction 1`,
+        },
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `result`) return entry
+            const value = entry.value as SourcePublicationObservation
+            const drop = (rows: Array<Todo> | null) =>
+              rows?.filter(({ id }) => id !== `dependent`) ?? null
+            return {
+              ...entry,
+              value: {
+                ...value,
+                suffixOutcome: `AbortError`,
+                final: drop(value.final),
+                durable: drop(value.durable),
+              },
+            }
+          }),
       },
       {
         name: `accepted held commit cannot reject after a later abort`,

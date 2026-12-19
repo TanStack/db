@@ -6,6 +6,7 @@ import { retainOracleCleanupObservation } from '../../db/tests/oracle-cleanup'
 import {
   registerSeedContinuationProperty,
   seedContinuationModel,
+  seedContinuationReceivingCalibrations,
 } from '../../db-sqlite-persistence-core/tests/source-progress-seed-continuation-oracle'
 import { recordElectricSeedContinuation } from './electric-seed-continuation-sdk-driver'
 import { registerElectricPrefixAuthority } from './electric-prefix-authority-oracle'
@@ -37,6 +38,7 @@ registerSeedContinuationProperty({
       [() => rm(directory, { recursive: true, force: true })],
     )
   },
+  calibrations: seedContinuationReceivingCalibrations,
 })
 
 registerElectricPrefixAuthority(
