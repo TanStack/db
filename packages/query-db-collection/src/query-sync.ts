@@ -1125,6 +1125,7 @@ export function startQuerySync(
     >,
     signal?: AbortSignal,
     validatedItems?: Array<any>,
+    remoteFetchStart?: number,
   ): true | Promise<void> => {
     const hashedQueryKey = hashKey(queryKey)
 
@@ -1154,11 +1155,12 @@ export function startQuerySync(
       : getHydratedOwnedRowsForQueryBaseline(hashedQueryKey)
     const currentQuery = findCachedQuery(queryKey)
     const cachedRemoteFetchStart =
-      currentQuery !== undefined &&
+      remoteFetchStart ??
+      (currentQuery !== undefined &&
       queryCollectionSuccessfulFetchData.get(currentQuery) ===
         currentQuery.state.data
         ? queryCollectionSuccessfulFetchStarts.get(currentQuery)
-        : undefined
+        : undefined)
     if (isEager) {
       // A later complete fetch also settles same-run ownerless direct rows.
       // Restored ownerless rows are included in the hydrated baseline above.
@@ -1781,60 +1783,28 @@ export function startQuerySync(
               fetchStart,
               hashedQueryKey,
             )
-            // Subscribe before the cache update, so its notification
-            // cannot be missed.
-            let unsubscribe = () => {}
-            const notified = new Promise<void>((resolve) => {
-              unsubscribe = current.subscribe(() => resolve())
-            })
-            const before = getResult(current)
-            try {
-              fetchStartGenerations.set(
-                hashedQueryKey,
-                directWriteGeneration[0],
-              )
-              const patched = updateCacheDataForKey(queryKey, merged)
-              if (!patched) {
-                // A derived select has no inverse into its response. Apply
-                // the merged rows directly while leaving its cache envelope
-                // intact and marked against later stale replay.
-                enqueueResultApplication(
-                  hashedQueryKey,
-                  result,
-                  (signal, token) =>
-                    advancedRuntime && needsPersistedBaseline(hashedQueryKey)
-                      ? reconcileSuccessfulResult(
-                          queryKey,
-                          result,
-                          token,
-                          signal,
-                          merged,
-                          fetchStart,
-                        )
-                      : applySuccessfulResult(
-                          queryKey,
-                          result,
-                          token,
-                          undefined,
-                          signal,
-                          merged,
-                        ),
-                )
-                const application =
-                  getResultApplicationSettlement(hashedQueryKey)
-                if (application !== true) await application
-                return getResult(current)
-              }
-              // Rows equal to the cache leave the current result unchanged,
-              // so no notification follows. Handle it now: it is no longer
-              // stale.
-              if (getResult(current) === before) handleQueryResult(before)
-              else await notified
-            } finally {
-              unsubscribe()
-            }
-            // Let the handler classify the merged result first.
-            await new Promise<void>((resolve) => queueMicrotask(resolve))
+            fetchStartGenerations.set(hashedQueryKey, directWriteGeneration[0])
+            updateCacheDataForKey(queryKey, merged)
+            enqueueResultApplication(hashedQueryKey, result, (signal, token) =>
+              advancedRuntime && needsPersistedBaseline(hashedQueryKey)
+                ? reconcileSuccessfulResult(
+                    queryKey,
+                    result,
+                    token,
+                    signal,
+                    merged,
+                    fetchStart,
+                  )
+                : applySuccessfulResult(
+                    queryKey,
+                    result,
+                    token,
+                    undefined,
+                    signal,
+                    merged,
+                    fetchStart,
+                  ),
+            )
             const application = getResultApplicationSettlement(hashedQueryKey)
             if (application !== true) await application
             return getResult(current)
