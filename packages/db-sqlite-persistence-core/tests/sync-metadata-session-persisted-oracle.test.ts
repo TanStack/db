@@ -383,6 +383,33 @@ const sessionProductionPaths: Array<{
       `duplicate source insert`,
       `store hold`,
     ],
+    // A random campaign's counterexample (campaign seed 164443750, path
+    // 174:3:0:0:16:23:28:28:36:37:25:25:25:25), shrunk. A store hold keeps
+    // the first commit's durable step open, so the wrapper has not handed
+    // the inner transaction, whose update writes row 2, to the Collection
+    // when the `DbClient` seed of row 2 arrives. The seed is older than that
+    // update (decision 4); the update keeps metadata, so the seed's metadata
+    // governs row 2 once settlement cancels the enclosing insert, as it does
+    // without the hold.
+    fixed: [
+      {
+        name: `a seed's metadata beneath a held inner update of its row`,
+        history: [
+          { type: `begin` },
+          { type: `upsert`, key: 1, metadata: false },
+          { type: `hold`, store: true },
+          { type: `commit` },
+          { type: `begin` },
+          { type: `upsert`, key: 2, metadata: false },
+          { type: `begin` },
+          { type: `upsert`, key: 2, metadata: false },
+          { type: `upsert`, key: 1, metadata: false },
+          { type: `commit` },
+          { type: `begin` },
+          { type: `seed`, key: 2, narrow: false },
+        ],
+      },
+    ],
   },
 ]
 

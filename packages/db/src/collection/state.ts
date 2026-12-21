@@ -1380,7 +1380,17 @@ export class CollectionStateManager<
         for (const [key, metadataWrite] of transaction.rowMetadataWrites) {
           // Row metadata lives with its row: a set that applies after the
           // row's delete never happened, so a later seed still supplies it.
-          if (metadataWrite.type === `set` && !this.syncedData.has(key))
+          // A seed is older than every source write (decision 4), so its
+          // metadata lies beneath a committed write that a wrapping sync has
+          // not handed over yet and that brings the row.
+          if (
+            metadataWrite.type === `set` &&
+            !this.syncedData.has(key) &&
+            !(
+              transaction.preserveHydrationSeedKeys?.has(key) &&
+              this.isDeferredSyncKey(key)
+            )
+          )
             continue
           if (!(
             transaction.preserveHydrationMetadata?.get(key) ??

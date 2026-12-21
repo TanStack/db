@@ -12666,6 +12666,33 @@ Branch repairs found by the December 17 re-runs:
   at `run` ("the retained journal named N"). GREEN: 115/115, and the whole
   Electron session file passes 1,449/1,449. Mutant: the old fixed size 0 is the
   RED run; the property's own check rejects a recovery that names no journal.
+- A seed's metadata beneath a held inner update of its row
+  (`sync-metadata-session.persisted-nested-seeds`, CI random campaign seed
+  164443750, path `174:3:0:0:16:23:28:28:36:37:25:25:25:25`; it also fails
+  with the production source of `dd4814b56`). A store hold keeps the wrapper
+  from handing an inner transaction, whose update writes row 2, to the
+  Collection. A `DbClient` seed of row 2 then arrives: core rejects the seed's
+  row (a committed write the wrapper defers wrote it) and applies its
+  metadata at once, where row 2 is still missing, so decision 23 dropped it.
+  The seed is older than every source write (decision 4) and the update keeps
+  metadata, so the model, and production without the hold, keep the seed's
+  metadata once settlement cancels the enclosing insert (`begin upsert(1)
+  hold(store) commit begin upsert(2) begin upsert(2) upsert(1) commit begin
+  seed(2)`: expected `{"2":{"s":11}}`, actual absent). Core now keeps a
+  seed's metadata set on a missing row whose key a wrapping sync's deferred
+  transaction writes (`state.ts`, the applied row metadata loop). RED: the
+  shrunk history, kept as `histories.fixed`, fails on the parent. GREEN:
+  `sync-metadata-session-persisted-oracle.test.ts` and the missing-row oracle
+  pass 445/445; all 84 core files pass (12,990 tests); the db session and
+  hydration-authority owners pass 301/301. Mutant: the original drop fails the
+  fixed history. Open: two narrower mutants survive every owner. Keeping any
+  seed metadata on a missing row shows only when a later source update brings
+  the row back without naming its metadata, and the session grammars issue an
+  update only for a row in the source's view. Keeping any set on a deferred
+  key's missing row needs the wrapper to hand core a set on a missing row,
+  and the wrapper sends such sets only to storage. Owner: this property;
+  needed witness: a history in which a source updates a row its view lacks,
+  if that is a legal source write.
 
 - Persisted sets on rows the view lacks (maintainer decision 2026-12-17,
   stated in the `law.authority` of
