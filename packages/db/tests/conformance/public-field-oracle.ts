@@ -10,9 +10,28 @@
  * selection, and accepted nested destinations. It bounds values to strings and
  * own undefined, and does not judge arbitrary descriptors or notification-only
  * changes. A version field makes every stage a distinct source update.
+ *
+ * Two rules hold for every history below, by maintainer decision (Kyle
+ * Mathews, 2026-12-18). First, a row that the framework already handed to the
+ * user must stay unchanged after later source writes: each stage retains the
+ * rows it selected and every later stage rechecks them against what they were
+ * when published. A binding that publishes live rows (Solid's stable store
+ * rows, accepted design S2 of 2026-10-30) is judged by the live form of this
+ * rule instead: each row it handed out follows the current selected row while
+ * its query stays mounted. Second, the oracle explores the input space as far as it
+ * can: overlap operations also run in chains, where a later stage applies a
+ * different operation or destination to the same source row than an earlier
+ * stage did.
  */
 import { expect } from 'vitest'
-import { expectRowSnapshot } from './row-snapshot-oracle'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../oracle-assertion-adapter'
+import { oracleProperty } from '../oracle-property'
+import { expectRowSnapshot, withResultRows } from './row-snapshot-oracle'
 import { ScenarioLifetime } from './scenario-lifetime'
 import type {
   LiveQueryDriver,
@@ -66,6 +85,7 @@ export type PublicFieldRow = {
   version: number
   payload: Record<PropertyKey, string | undefined>
 }
+// Stage 0 is the first row; stages 1 to 4 are four full source writes.
 export const fieldStages = [0, 1, 2, 3, 4] as const
 // Stage 0/3 omits the key; stage 2 owns undefined. Those are different facts.
 function fields(cell: PublicFieldCell, version: number) {
@@ -91,6 +111,9 @@ export function expectedSelectedPublicField(
   cell: PublicFieldCell,
   version: number,
 ) {
+  // The `payload` destination is not a destination history of this oracle
+  // (see publicFieldDestinationCells). Core's includes oracle selects it, so
+  // this branch serves that caller.
   if (cell.destination === `payload`) return expectedPublicField(cell, version)
   const base = { id: 10, parentGroup: 1, version }
   return cell.destination === `toString`
@@ -108,121 +131,144 @@ export function expectedSelectedPublicField(
  * Only the new nested-destination cells need an additional receiving path here;
  * the snapshot owner already covers ordinary source-field preservation. After
  * each full source write, compare the complete selected row at the native host
- * cut. A mismatch on one cell must not suppress other cells or later stages.
+ * cut. A mismatch at one stage must not suppress the later stages.
+ *
+ * Judged at every stage, each as its own comparison: the source rows the
+ * binding borrowed (current and every earlier stage's, so a binding cannot
+ * write through into them), the selected row, and every earlier stage's
+ * selected row, which the binding already published (maintainer decision, Kyle
+ * Mathews, 2026-12-18). A published row keeps what it showed when published;
+ * a binding that publishes live rows (Solid's stable store rows) instead
+ * keeps each published row following the current selected row. The first
+ * source row is a premise instead: it is
+ * checked before the query mounts, where no binding has touched it, and a
+ * mismatch there is a driver error, not a violation.
  */
-export async function runPublicFieldHistories(
+export const publicFieldDestinationCells = publicFieldCells.filter(
+  (cell) => cell.destination !== `payload`,
+)
+async function runPublicFieldDestinationHistory(
   driver: LiveQueryDriver,
   input: `callback` | `config`,
-) {
-  const cases = publicFieldCells.filter(
-    (cell) => cell.destination !== `payload`,
-  )
-  // Each cell counts once at each checkpoint, even when a stage rereads it.
-  const historiesByState = new Map(
-    [input, `toString`, `wrapper.toString`, ...fieldStages.map(String)].map(
-      (state) => [state, new Set<PublicFieldCell>()] as const,
-    ),
-  )
-  const failures: Array<Error> = []
-  for (const cell of cases) {
-    const enter = (state: string) => {
-      const histories = historiesByState.get(state)
-      if (!histories)
-        throw new Error(`Undeclared public-field checkpoint: ${state}`)
-      histories.add(cell)
-    }
-    const resources = new ScenarioLifetime()
-    try {
-      await resources.run(async () => {
-        const sourceRow = (version: number) => ({
-          ...expectedPublicField(cell, version),
-          id: `a`,
-        })
-        const source = driver.makeSource([sourceRow(0)], undefined, {
-          rowUpdateMode: `full`,
-        })
-        let handle: LiveQueryHandle | undefined
-        try {
-          const build: QueryBuild = (q) =>
-            q
-              .from({ row: source.collection })
-              .select(({ row }: { row: PublicFieldRow }) => ({
-                id: row.id,
-                parentGroup: row.parentGroup,
-                version: row.version,
-                ...(cell.destination === `wrapper.toString`
-                  ? { wrapper: { toString: { ...row.payload } } }
-                  : { [cell.destination]: { ...row.payload } }),
-              }))
-          handle =
-            input === `config` ? driver.mountConfig(build) : driver.mount(build)
-          enter(input)
-          enter(cell.destination)
-          for (const version of fieldStages) {
-            if (version > 0)
-              await handle.apply(() => source.update(sourceRow(version)))
-            await handle.flush()
-            expectRowSnapshot(
-              source.collection.get(`a`),
-              sourceRow(version),
-              `source admitted fields`,
-            )
-            enter(String(version))
-            try {
-              const rows = handle.current().data as ReadonlyArray<unknown>
-              expect(rows, `complete framework result`).toHaveLength(1)
-              expectRowSnapshot(
-                rows[0],
-                { ...expectedSelectedPublicField(cell, version), id: `a` },
-                `framework selected fields`,
-              )
-            } catch (cause) {
-              failures.push(
-                new Error(
-                  `${input}/${String(cell.key)}/${cell.destination}/stage ${version}`,
-                  { cause },
-                ),
-              )
-            }
-          }
-        } finally {
-          resources.defer(() => handle?.unmount())
-          resources.defer(() => handle?.collection()?.cleanup())
-          resources.defer(() => source.collection.cleanup())
-        }
-      })
-    } catch (cause) {
-      failures.push(
-        new Error(`${input}/${String(cell.key)}/${cell.destination}`, {
-          cause,
-        }),
-      )
-    }
+  cell: PublicFieldCell,
+): Promise<ReadonlyArray<string>> {
+  // Each history enters its input, its destination and every stage.
+  const declared = [input, cell.destination, ...fieldStages.map(String)]
+  const entered = new Set<string>()
+  const enter = (state: string) => {
+    if (!declared.includes(state))
+      throw new Error(`Undeclared public-field checkpoint: ${state}`)
+    entered.add(state)
   }
+  const failures: Array<Error> = []
+  const resources = new ScenarioLifetime()
+  await resources.run(async () => {
+    const sourceRow = (version: number) => ({
+      ...expectedPublicField(cell, version),
+      id: `a`,
+    })
+    const selectedRow = (version: number) => ({
+      ...expectedSelectedPublicField(cell, version),
+      id: `a`,
+    })
+    const source = driver.makeSource([sourceRow(0)], undefined, {
+      rowUpdateMode: `full`,
+    })
+    let handle: LiveQueryHandle | undefined
+    try {
+      // Premise: the Collection admitted what the oracle wrote. No binding is
+      // mounted yet, so a mismatch here cannot be a binding's fault.
+      await source.collection.preload()
+      expectRowSnapshot(
+        source.collection.get(`a`),
+        sourceRow(0),
+        `source admitted fields before mount`,
+      )
+      const build: QueryBuild = (q) =>
+        q
+          .from({ row: source.collection })
+          .select(({ row }: { row: PublicFieldRow }) => ({
+            id: row.id,
+            parentGroup: row.parentGroup,
+            version: row.version,
+            ...(cell.destination === `wrapper.toString`
+              ? { wrapper: { toString: { ...row.payload } } }
+              : { [cell.destination]: { ...row.payload } }),
+          }))
+      handle =
+        input === `config` ? driver.mountConfig(build) : driver.mount(build)
+      enter(input)
+      enter(cell.destination)
+      // What each stage borrowed and published, kept for every later stage.
+      const borrowed: Array<{ version: number; row: unknown }> = []
+      const published: Array<{ version: number; row: unknown }> = []
+      for (const version of fieldStages) {
+        if (version > 0)
+          await handle.apply(() => source.update(sourceRow(version)))
+        await handle.flush()
+        enter(String(version))
+        const judge = (label: string, compare: () => void) => {
+          try {
+            oracleAssertion(label, compare)
+          } catch (cause) {
+            failures.push(
+              new Error(
+                `${input}/${String(cell.key)}/${cell.destination}/stage ${version}/${label}`,
+                { cause },
+              ),
+            )
+          }
+        }
+        let rows: ReadonlyArray<unknown> = []
+        try {
+          rows = handle.current().data as ReadonlyArray<unknown>
+        } catch (cause) {
+          failures.push(
+            new Error(
+              `${input}/${String(cell.key)}/${cell.destination}/stage ${version}/read`,
+              { cause },
+            ),
+          )
+        }
+        borrowed.push({ version, row: source.collection.get(`a`) })
+        if (rows.length === 1) published.push({ version, row: rows[0] })
+        judge(`borrowed source rows`, () => {
+          for (const prior of borrowed)
+            expectRowSnapshot(
+              prior.row,
+              sourceRow(prior.version),
+              `source admitted fields of stage ${prior.version}`,
+            )
+        })
+        judge(`framework selected fields`, () => {
+          expect(rows, `complete framework result`).toHaveLength(1)
+          expectRowSnapshot(
+            rows[0],
+            selectedRow(version),
+            `framework selected fields`,
+          )
+        })
+        judge(`published rows`, () => {
+          for (const prior of published)
+            expectRowSnapshot(
+              prior.row,
+              selectedRow(driver.publishesLiveRows ? version : prior.version),
+              driver.publishesLiveRows
+                ? `live published row of stage ${prior.version} follows stage ${version}`
+                : `published row of stage ${prior.version}`,
+            )
+        })
+      }
+    } finally {
+      resources.defer(() => handle?.unmount())
+      resources.defer(() => handle?.collection()?.cleanup())
+      resources.defer(() => source.collection.cleanup())
+    }
+  })
   if (failures.length)
     throw new AggregateError(failures, `Selected source fields were lost`)
-  expect(
-    Object.fromEntries(
-      [...historiesByState].map(([state, histories]) => [
-        state,
-        histories.size,
-      ]),
-    ),
-  ).toEqual({
-    [input]: 12,
-    toString: 6,
-    'wrapper.toString': 6,
-    ...Object.fromEntries(fieldStages.map((stage) => [String(stage), 12])),
-  })
-  await runPublicFieldOverlapHistories({
-    name: `framework.${driver.name}.${input}`,
-    makeSource: driver.makeSource,
-    mount(build) {
-      const handle =
-        input === `config` ? driver.mountConfig(build) : driver.mount(build)
-      return { ...handle, read: () => handle.current().data }
-    },
-  })
+  expect([...entered].sort()).toEqual([...declared].sort())
+  return declared
 }
 
 /**
@@ -296,7 +342,65 @@ export const publicFieldOverlapCells = [
 export const publicFieldOverlapFunctionalCells = publicFieldOverlapCells
   .filter((cell) => cell.operation === `nested-spread`)
   .map((cell): PublicFieldOverlapCell => ({ ...cell, operation: `functional` }))
+// Stage 0 is the first row; stages 1 and 2 are two full source writes.
 export const overlapStages = [0, 1, 2] as const
+
+/**
+ * Chained operations. Every cell above applies one operation at one
+ * destination at all three stages. A chain applies a different operation or
+ * destination at each stage to the same source row `a`: stage k writes the
+ * source row that its own cell describes, then mounts a new query that applies
+ * that cell's operation. The earlier stage's query is unmounted first. What
+ * stays behind is the borrowed source row and the rows that query published,
+ * so a later operation that writes through a shared target can damage both.
+ *
+ * Choice of grammar. All sequences of three cells from the thirty overlap
+ * cells would be 27 000 histories. A chain needs only the interaction of two
+ * operations, so the grammar takes eight vertices that matter and, for each
+ * unordered pair of them, the chain `u, v, u`. It crosses each ordered pair
+ * once as a transition from stage 0 to 1 and once from stage 1 to 2, and the
+ * return to `u` shows that nothing of `v` stays behind. The vertices are the
+ * two kinds of operation that can reach a borrowed container, a dotted write
+ * (`dotted-field`) and a nested replacement (`nested-spread`), at each of
+ * the three destinations, and the two array length operations, one at an
+ * inherited-name destination each. Together they change the source row's
+ * target between an object and an array. Their source descriptor is the
+ * configurable one: the nonconfigurable descriptor varies only the premise of
+ * a single stage and stays in the single-operation cells.
+ */
+const publicFieldChainVertex = (
+  destination: PublicFieldOverlapCell[`destination`],
+  operation: PublicFieldOverlapCell[`operation`],
+): PublicFieldOverlapCell =>
+  publicFieldOverlapCells.find(
+    (cell) =>
+      cell.destination === destination &&
+      cell.operation === operation &&
+      cell.descriptor !== `nonconfigurable`,
+  )!
+export const publicFieldChainVertices: ReadonlyArray<PublicFieldOverlapCell> = [
+  ...publicFieldOverlapGrammar.destinations.flatMap((destination) =>
+    [`dotted-field`, `nested-spread`].map((operation) =>
+      publicFieldChainVertex(
+        destination,
+        operation as PublicFieldOverlapCell[`operation`],
+      ),
+    ),
+  ),
+  publicFieldChainVertex(`toString`, `dotted-array-length`),
+  publicFieldChainVertex(`wrapper.toString`, `dotted-subclass-length`),
+]
+export type PublicFieldOverlapChain = readonly [
+  PublicFieldOverlapCell,
+  PublicFieldOverlapCell,
+  PublicFieldOverlapCell,
+]
+export const publicFieldOverlapChains: ReadonlyArray<PublicFieldOverlapChain> =
+  publicFieldChainVertices.flatMap((first, index) =>
+    publicFieldChainVertices
+      .slice(index + 1)
+      .map((second): PublicFieldOverlapChain => [first, second, first]),
+  )
 type OverlapTarget = { value: string | number | undefined; sourceOnly: string }
 class OverlapValues extends Array<number> {
   total(): number {
@@ -479,6 +583,8 @@ export type PublicFieldOverlapHost = {
   > & {
     read: () => unknown
   }
+  /** Published rows are live rows (see `LiveQueryDriver.publishesLiveRows`). */
+  liveRows?: boolean
 }
 
 /**
@@ -489,17 +595,46 @@ export type PublicFieldOverlapHost = {
  * a recorded observation: the comparison requires readable complete rows. A
  * failed mount is retried after each source update so every scalar stage enters
  * the actual receiving path. It is not discarded as a provider failure.
+ *
+ * Five checkpoints per stage: `result` (the selected row), `source` (the
+ * borrowed row now), `retained` (every borrowed row of an earlier stage),
+ * `published` (every row an earlier stage's query selected, which the user may
+ * still hold; maintainer decision, Kyle Mathews, 2026-12-18: it keeps what it
+ * showed, or, from a host that publishes live rows, follows the current
+ * selected row while its query stays mounted; a live row of an unmounted
+ * query has no promised value) and
+ * `descriptor`. The `descriptor` checkpoint reads the descriptor of the
+ * borrowed target after the query ran. Row facts do not include descriptors,
+ * so it is the only place where a binding that redefines the borrowed value
+ * (for example makes it non-writable) is seen. Where the binding left the row
+ * alone it only confirms the premise that the oracle installed, so a pass
+ * there is not evidence about production: the reach it declares is a
+ * premise, and the calibration that redefines the target is its judged case.
  */
-export async function runPublicFieldOverlapCell(
+export function runPublicFieldOverlapCell(
   host: PublicFieldOverlapHost,
   cell: PublicFieldOverlapCell,
 ) {
-  const label = `${host.name}/${cell.destination}/${cell.operation}/${cell.descriptor}`
+  return runPublicFieldOverlapStages(host, [cell, cell, cell])
+}
+
+// A chain has a cell for each stage. When the cell stays the same from one
+// stage to the next the one mounted query stays and takes the write; when it
+// changes, the query that applied the old cell is unmounted and a new query
+// applies the next cell to the source row the stage writes.
+export async function runPublicFieldOverlapStages(
+  host: PublicFieldOverlapHost,
+  cells: PublicFieldOverlapChain,
+) {
+  const label = cells.every((cell) => cell === cells[0])
+    ? `${host.name}/${cells[0].destination}/${cells[0].operation}/${cells[0].descriptor}`
+    : `${host.name}/chain/${cells.map((cell) => `${cell.destination}:${cell.operation}`).join(`>`)}`
   const runtimeFailures: Array<{ stage: number; error: unknown }> = []
   const states = overlapStages.flatMap((stage) => [
     `${stage}:result`,
     `${stage}:source`,
     `${stage}:retained`,
+    `${stage}:published`,
     `${stage}:descriptor`,
   ])
   const observedStates = new Set<string>()
@@ -509,7 +644,7 @@ export async function runPublicFieldOverlapCell(
       throw new Error(`${label}: undeclared checkpoint ${checkpoint}`)
     observedStates.add(checkpoint)
     try {
-      compare()
+      oracleAssertion(checkpoint, compare)
     } catch (cause) {
       failures.push(new Error(`${label}/${checkpoint}`, { cause }))
     }
@@ -517,7 +652,7 @@ export async function runPublicFieldOverlapCell(
   const resources = new ScenarioLifetime()
   await resources.run(async () => {
     const source = host.makeSource(
-      [publicFieldOverlapSource(cell, 0)],
+      [publicFieldOverlapSource(cells[0], 0)],
       undefined,
       { rowUpdateMode: `full` },
     )
@@ -526,10 +661,22 @@ export async function runPublicFieldOverlapCell(
       await source.collection.preload()
       expectRowSnapshot(
         source.collection.get(`a`),
-        expectedPublicFieldOverlapSource(0, cell),
+        expectedPublicFieldOverlapSource(0, cells[0]),
         `${label}: admitted before mount`,
       )
-      const retained = [{ actual: source.collection.get(`a`), version: 0 }]
+      const retained = [
+        { actual: source.collection.get(`a`), version: 0, cell: cells[0] },
+      ]
+      // Rows that a stage's query selected: the user may still hold them.
+      const published: Array<{
+        actual: unknown
+        version: number
+        cell: PublicFieldOverlapCell
+        query: number
+      }> = []
+      // Counts mounted queries, so a live row is judged only while its own
+      // query is still mounted.
+      let query = 0
       const admitted = source.collection.get(`a`) as PublicFieldOverlapRow
       expect(admitted.payload, `${label}: shared source target`).toBe(
         admitted.toString,
@@ -538,8 +685,17 @@ export async function runPublicFieldOverlapCell(
         admitted.wrapper.toString,
       )
       for (const version of overlapStages) {
+        const cell = cells[version]
         const runtimeErrors: Array<unknown> = []
         if (version > 0) {
+          // The previous query applied another cell: it must not see a row
+          // written for this one.
+          if (handle && cell !== cells[version - 1]) {
+            const retired = handle
+            handle = undefined
+            retired.unmount()
+            resources.defer(() => retired.collection()?.cleanup())
+          }
           try {
             const write = () => {
               source.update(publicFieldOverlapSource(cell, version))
@@ -549,10 +705,15 @@ export async function runPublicFieldOverlapCell(
           } catch (error) {
             runtimeErrors.push(error)
           }
-          retained.push({ actual: source.collection.get(`a`), version })
+          retained.push({
+            actual: source.collection.get(`a`),
+            version,
+            cell,
+          })
         }
         if (!handle) {
           try {
+            query++
             handle = host.mount(buildPublicFieldOverlap(source, cell))
           } catch (error) {
             runtimeErrors.push(error)
@@ -569,6 +730,8 @@ export async function runPublicFieldOverlapCell(
         } catch (error) {
           runtimeErrors.push(error)
         }
+        if (Array.isArray(rows) && rows.length === 1)
+          published.push({ actual: rows[0], version, cell, query })
         runtimeFailures.push(
           ...runtimeErrors.map((error) => ({ stage: version, error })),
         )
@@ -584,20 +747,43 @@ export async function runPublicFieldOverlapCell(
             `${label}: selected row`,
           )
         })
-        check(`${version}:source`, () =>
+        check(`${version}:source`, () => {
+          const current = source.collection.get(`a`) as PublicFieldOverlapRow
           expectRowSnapshot(
-            source.collection.get(`a`),
+            current,
             expectedPublicFieldOverlapSource(version, cell),
             `${label}: current source`,
-          ),
-        )
+          )
+          // The three paths still name one target after the query ran.
+          expect(current.payload, `${label}: shared source target`).toBe(
+            current.toString,
+          )
+          expect(current.payload, `${label}: deeper shared source target`).toBe(
+            current.wrapper.toString,
+          )
+        })
         check(`${version}:retained`, () => {
           for (const prior of retained)
             expectRowSnapshot(
               prior.actual,
-              expectedPublicFieldOverlapSource(prior.version, cell),
+              expectedPublicFieldOverlapSource(prior.version, prior.cell),
               `${label}: retained source ${prior.version}`,
             )
+        })
+        check(`${version}:published`, () => {
+          for (const prior of published)
+            if (!host.liveRows)
+              expectRowSnapshot(
+                prior.actual,
+                expectedSelectedPublicFieldOverlap(prior.cell, prior.version),
+                `${label}: published row of stage ${prior.version}`,
+              )
+            else if (prior.query === query)
+              expectRowSnapshot(
+                prior.actual,
+                expectedSelectedPublicFieldOverlap(cell, version),
+                `${label}: live published row of stage ${prior.version} follows stage ${version}`,
+              )
         })
         check(`${version}:descriptor`, () => {
           const current = source.collection.get(`a`) as PublicFieldOverlapRow
@@ -645,7 +831,7 @@ export async function runPublicFieldOverlapCell(
         JSON.stringify({
           oracle: `public-field-overlap`,
           host: host.name,
-          cell,
+          cells,
           reach: Object.fromEntries(
             states.map((state) => [state, Number(observedStates.has(state))]),
           ),
@@ -670,25 +856,343 @@ export async function runPublicFieldOverlapCell(
       )
   })
 }
-export async function runPublicFieldOverlapHistories(
-  host: PublicFieldOverlapHost,
-) {
-  const failures: Array<Error> = []
-  for (const cell of publicFieldOverlapCells) {
-    try {
-      await runPublicFieldOverlapCell(host, cell)
-    } catch (cause) {
-      failures.push(
-        new Error(`${cell.destination}/${cell.operation}/${cell.descriptor}`, {
-          cause,
-        }),
-      )
-    }
+const LAW = `public field destinations`
+
+// Each destination cell, each overlap cell and each overlap chain is one
+// enumerated history for each input form. A cell can hold a symbol key, which is not history data, so
+// a history names its cell by index and resolution finds the cell again.
+type PublicFieldHistory = {
+  input: `callback` | `config`
+  family: `destination` | `overlap` | `chain`
+  index: number
+}
+const publicFieldHistoryName = ({
+  input,
+  family,
+  index,
+}: PublicFieldHistory) => {
+  if (family === `destination`) {
+    const cell = publicFieldDestinationCells[index]!
+    return `${input}/${String(cell.key)}/${cell.location}/${cell.selection}/${cell.destination}`
   }
-  if (failures.length)
-    throw new AggregateError(failures, `${host.name}: overlapping projections`)
+  if (family === `chain`)
+    return `${input}/chain/${publicFieldOverlapChains[index]!.map((cell) => `${cell.destination}:${cell.operation}`).join(`>`)}`
+  const cell = publicFieldOverlapCells[index]!
+  return `${input}/overlap/${cell.destination}/${cell.operation}/${cell.descriptor}`
+}
+
+// The framework host of the overlap grammar: the driver's own source, mount,
+// flush and current rows for one input form.
+function overlapHost(
+  driver: LiveQueryDriver,
+  input: `callback` | `config`,
+): PublicFieldOverlapHost {
+  return {
+    name: `framework.${driver.name}.${input}`,
+    makeSource: driver.makeSource,
+    liveRows: driver.publishesLiveRows === true,
+    mount(build) {
+      const handle =
+        input === `config` ? driver.mountConfig(build) : driver.mount(build)
+      return { ...handle, read: () => handle.current().data }
+    },
+  }
+}
+
+async function runPublicFieldHistory(
+  driver: LiveQueryDriver,
+  { input, family, index }: PublicFieldHistory,
+): Promise<ReadonlyArray<string>> {
+  if (family === `destination`)
+    return runPublicFieldDestinationHistory(
+      driver,
+      input,
+      publicFieldDestinationCells[index]!,
+    )
+  if (family === `chain`) {
+    await runPublicFieldOverlapStages(
+      overlapHost(driver, input),
+      publicFieldOverlapChains[index]!,
+    )
+    return [input, `chain`]
+  }
+  await runPublicFieldOverlapCell(
+    overlapHost(driver, input),
+    publicFieldOverlapCells[index]!,
+  )
+  return [input, `overlap`]
+}
+
+export function registerPublicFieldOracle(
+  driver: LiveQueryDriver,
+  // The framework hook this driver mounts.
+  { owns }: { owns: ReadonlyArray<string> },
+): void {
+  const histories = ([`callback`, `config`] as const).flatMap((input) => [
+    ...publicFieldDestinationCells.map((_, index): PublicFieldHistory => ({
+      input,
+      family: `destination`,
+      index,
+    })),
+    ...publicFieldOverlapCells.map((_, index): PublicFieldHistory => ({
+      input,
+      family: `overlap`,
+      index,
+    })),
+    ...publicFieldOverlapChains.map((_, index): PublicFieldHistory => ({
+      input,
+      family: `chain`,
+      index,
+    })),
+  ])
+  const named = (history: PublicFieldHistory) => ({
+    enumerated: publicFieldHistoryName(history),
+  })
+  // Wrong answers for the calibrations, each through the real production path
+  // of the driver under test. Each one leaves every other observation correct.
+  // A mutant is built for each run, and `makeReplace` once for each mounted
+  // query, so state lives between the stages of one history and nowhere else.
+  const replacingRows =
+    (
+      makeReplace: () => (row: Record<string, unknown>) => object,
+    ): (() => LiveQueryDriver) =>
+    () => {
+      const each = (handle: LiveQueryHandle) => {
+        const replace = makeReplace()
+        return withResultRows(handle, (row) =>
+          replace(row as Record<string, unknown>),
+        )
+      }
+      return {
+        ...driver,
+        mount: (build) => each(driver.mount(build)),
+        mountConfig: (build) => each(driver.mountConfig(build)),
+      }
+    }
+  // A binding that acts on every borrowed source row each time a query it
+  // mounted settles. `from` is the number of queries mounted before the first
+  // one that acts, so a chain's later query can be the only one that does.
+  const touchingSource =
+    (
+      touch: (row: PublicFieldOverlapRow) => void,
+      from = 0,
+    ): (() => LiveQueryDriver) =>
+    () => {
+      let source: Pick<SourceHandle, `collection`> | undefined
+      let mounts = 0
+      return {
+        ...driver,
+        makeSource: (rows, collectionId, options) => {
+          const made = driver.makeSource(rows, collectionId, options)
+          source = made
+          return made
+        },
+        mount: (build) => {
+          const handle = driver.mount(build)
+          const acts = mounts++ >= from
+          return {
+            ...handle,
+            flush: async () => {
+              await handle.flush()
+              if (acts)
+                for (const row of source!.collection.values())
+                  touch(row as PublicFieldOverlapRow)
+            },
+          }
+        },
+      }
+    }
+  const calibration = (
+    name: string,
+    history: PublicFieldHistory,
+    makeMutant: () => LiveQueryDriver,
+  ) => ({
+    name,
+    law: LAW,
+    history: named(history),
+    driver: (
+      plan: { history: PublicFieldHistory },
+      observe: (checkpoint: string, value: unknown) => void,
+    ) =>
+      recordAssertionJudgment(LAW, plan, observe, async () => {
+        await runPublicFieldHistory(makeMutant(), plan.history)
+      }),
+  })
+  const destinationHistory = (
+    input: `callback` | `config`,
+    destination: PublicFieldCell[`destination`],
+  ): PublicFieldHistory => ({
+    input,
+    family: `destination`,
+    index: publicFieldDestinationCells.findIndex(
+      (cell) => cell.key === `ordinary` && cell.destination === destination,
+    ),
+  })
+  const overlapHistory = (
+    destination: PublicFieldOverlapCell[`destination`],
+    operation: PublicFieldOverlapCell[`operation`],
+  ): PublicFieldHistory => ({
+    input: `callback`,
+    family: `overlap`,
+    index: publicFieldOverlapCells.findIndex(
+      (cell) =>
+        cell.destination === destination &&
+        cell.operation === operation &&
+        cell.descriptor !== `nonconfigurable`,
+    ),
+  })
+  const toStringFields = (row: Record<string, unknown>) =>
+    Reflect.get(row, `toString`) as Record<PropertyKey, unknown>
+  const id = driver.name.replace(/\W+/g, `-`).replace(/-$/, ``)
+  oracleProperty({
+    id: `framework.${id}.public-field`,
+    owns,
+    law: {
+      statement: `For every source key in the public-field grammar (including __proto__, constructor, prototype, toString and a symbol) and each callback or config input, a nested source spread keeps the enumerable own fields it selects as data at an accepted inherited-name destination (toString, wrapper.toString) at the first row (stage 0) and after each of four full source writes (stages 1 to 4); and for every overlap cell and every chain of overlap cells (a different operation or destination at each stage, applied to the same source row), a nested object literal replaces the field an earlier spread supplied, a dotted alias changes only its path and keeps its siblings, and neither projection writes through a borrowed source object; and for every history, a row that an earlier stage already handed to the framework stays what it was when published after each later source write, or, from a binding that publishes live rows, follows the current selected row while its query stays mounted.`,
+      authority: `docs/guides/live-queries.md "Include all user fields" and the Select contract; packages/db/src/query/live/ARCHITECTURE.md public-boundary preservation and pure composition laws; maintainer decision, Kyle Mathews, 2026-12-18: a row already handed to the framework must stay unchanged after later source writes (or, from a binding that publishes live rows, follow the current selected row while its query stays mounted: Solid's stable store rows, accepted design S2 in docs/contributing/oracle-reviews/2026-10-30-solid-native-store-review.md), and the oracle explores the input space as far as it can, so overlap operations also run in chains.`,
+      limits: `String values and own undefined, field stages 0 to 4 (the first row and four full source writes) and overlap stages 0 to 2 (the first row and two full source writes); chains are the 28 sequences u, v, u over eight vertices (a dotted write and a nested replacement at each of three destinations, and two array length operations), with a configurable source descriptor, not every sequence of three cells, and the destination grammar does not chain; arbitrary descriptors, descriptor identity, notification-only changes and unsafe authored alias paths are not judged. The descriptor checkpoint is a premise unless a binding redefined the borrowed value.`,
+    },
+    histories: {
+      enumerated: histories,
+      states: [
+        `callback`,
+        `config`,
+        `toString`,
+        `wrapper.toString`,
+        ...fieldStages.map(String),
+        `overlap`,
+        `chain`,
+      ],
+    },
+    label: publicFieldHistoryName,
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(LAW, plan, observe, async () => {
+        for (const state of await runPublicFieldHistory(driver, plan.history))
+          observe(`reach`, state)
+      }),
+    check: forwardAssertionJudgment,
+    calibrations: [
+      // A detached copy is a legal snapshot row, so only a binding that
+      // publishes live rows is wrong to hand one out.
+      ...(driver.publishesLiveRows === true
+        ? [
+            calibration(
+              `a live-row binding hands out rows that stop following the source`,
+              destinationHistory(`callback`, `toString`),
+              replacingRows(() => (row) => ({ ...row })),
+            ),
+          ]
+        : []),
+      calibration(
+        `a binding drops the fields at the toString destination`,
+        destinationHistory(`callback`, `toString`),
+        replacingRows(() => (row) => ({ ...row, toString: undefined })),
+      ),
+      calibration(
+        `a binding drops the fields at the toString destination of a config input`,
+        destinationHistory(`config`, `toString`),
+        replacingRows(() => (row) => ({ ...row, toString: undefined })),
+      ),
+      calibration(
+        `a dotted alias drops its siblings`,
+        overlapHistory(`wrapper.toString`, `dotted-field`),
+        replacingRows(() => (row) => {
+          const wrapper = row.wrapper as Record<string, unknown> | undefined
+          return wrapper
+            ? { ...row, wrapper: { toString: wrapper.toString } }
+            : row
+        }),
+      ),
+      calibration(
+        `a binding keeps the full length of a borrowed array`,
+        overlapHistory(`toString`, `dotted-array-length`),
+        replacingRows(() => (row) => ({ ...row, toString: [0, 0, 0] })),
+      ),
+      calibration(
+        `a binding replaces a borrowed array subclass with a plain array`,
+        overlapHistory(`wrapper.toString`, `dotted-subclass-length`),
+        replacingRows(() => (row) => {
+          const wrapper = row.wrapper as { toString: Array<number> }
+          return {
+            ...row,
+            wrapper: { ...wrapper, toString: Array.from(wrapper.toString) },
+          }
+        }),
+      ),
+      calibration(
+        `a binding writes through into the borrowed source row`,
+        overlapHistory(`payload`, `dotted-field`),
+        touchingSource((row) =>
+          Reflect.set(row.payload as object, `value`, `written`),
+        ),
+      ),
+      calibration(
+        `a binding redefines the borrowed value as non-writable`,
+        overlapHistory(`payload`, `nested-spread`),
+        touchingSource((row) =>
+          Object.defineProperty(row.payload, `value`, { writable: false }),
+        ),
+      ),
+      calibration(
+        `a binding keeps a field of the previous stage once the source dropped the key`,
+        destinationHistory(`callback`, `toString`),
+        replacingRows(() => {
+          let previous: Record<PropertyKey, unknown> = {}
+          return (row) => {
+            previous = { ...previous, ...toStringFields(row) }
+            return { ...row, toString: previous }
+          }
+        }),
+      ),
+      calibration(
+        `a binding drops an own undefined field`,
+        destinationHistory(`callback`, `toString`),
+        replacingRows(() => (row) => ({
+          ...row,
+          toString: Object.fromEntries(
+            Object.entries(toStringFields(row)).filter(
+              ([, value]) => value !== undefined,
+            ),
+          ),
+        })),
+      ),
+      calibration(
+        `a binding changes a row it published at an earlier stage`,
+        destinationHistory(`callback`, `toString`),
+        replacingRows(() => {
+          const earlier: Array<Record<string, unknown>> = []
+          return (row) => {
+            for (const published of earlier) published.version = row.version
+            const next = { ...row }
+            earlier.push(next)
+            return next
+          }
+        }),
+      ),
+      calibration(
+        `a binding that mounts the second query of a chain writes through into the borrowed source row`,
+        {
+          input: `callback`,
+          family: `chain`,
+          index: publicFieldOverlapChains.findIndex(
+            ([first, second]) =>
+              first.destination === `payload` &&
+              first.operation === `dotted-field` &&
+              second.destination === `payload` &&
+              second.operation === `nested-spread`,
+          ),
+        },
+        touchingSource(
+          (row) => Reflect.set(row.payload as object, `value`, `written`),
+          1,
+        ),
+      ),
+    ],
+  })
 }
 
 // Owns no production entry in packages/db: this module checks the public
-// observations that each framework driver passes it, so the framework packages
-// that run it own the entries it judges.
+// observations that each framework driver passes it, so each framework's
+// conformance oracle file passes the hook it judges as `owns`.

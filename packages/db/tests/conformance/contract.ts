@@ -2,11 +2,22 @@
  * Cross-adapter live-query conformance harness — shared contract.
  *
  * A framework hook is a scheduler-specific view of one live-query contract.
- * The shared suite owns the semantic laws: rows, order, keyed state, readiness,
- * errors, enablement, recompilation, and teardown. Each adapter owns only the
- * bridge from its native scheduler into the small `LiveQueryDriver` language.
- * Running one shared scenario through every bridge separates engine semantics
- * from React, Preact, Vue, Solid, Angular, and Svelte timing.
+ * The shared conformance oracles in this directory own the semantic laws:
+ * rows, order, keyed state, readiness, errors, enablement, recompilation, and
+ * teardown. Each adapter owns only the bridge from its native scheduler into
+ * the small `LiveQueryDriver` language, and each framework's conformance
+ * oracle file registers every oracle with it. Running one shared history
+ * through every bridge separates engine semantics from React, Preact, Vue,
+ * Solid, Angular, and Svelte timing.
+ *
+ * Lifecycle law (PR #2172; decision by Kyle Mathews, GitHub KyleAMathews,
+ * 2026-10-15). Ownership follows the input, not the framework. A live-query
+ * projection that an adapter creates from a callback or config is
+ * recomputable, so the adapter gives it a 1 ms retention window; once
+ * unmount, replacement, or disabling removes its last subscriber, that
+ * projection must retire. A supplied Collection, or a config with an explicit
+ * `gcTime`, remains caller-owned, and the adapter keeps its retention policy.
+ * binding-retention-oracle.ts enforces this law.
  *
  * Realm safety: the driver — not the scenarios — creates source collections and
  * supplies query operators, both imported from the *adapter's* copy of
@@ -15,7 +26,7 @@
  * `instanceof CollectionImpl` mismatch. Scenarios never import `@tanstack/db`.
  *
  * The model is observational rather than a second hook implementation. Each
- * scenario states a source history and the exact normalized result that must be
+ * oracle states a source history and the exact normalized result that must be
  * visible after the driver's documented flush cut. Result helpers read raw
  * fields and selected rows; they do not repair malformed adapter output.
  *
@@ -395,6 +406,15 @@ export interface LiveQueryDriver {
   wrapSnapshotValue?: <T extends object>(value: T) => T
   /** Local-only sources return actual transactions; host proxies enter initially. */
   snapshotSourceUsesDraft?: boolean
+  /**
+   * The binding publishes live data rows: a `data` row it handed out keeps
+   * following the current source row while its query stays mounted (Solid's
+   * stable store rows, accepted design S2 of 2026-10-30). Other bindings'
+   * data rows, and every binding's keyed `state` rows, keep the value they had
+   * when published. Both are judged (maintainer decision, Kyle Mathews,
+   * 2026-12-18).
+   */
+  publishesLiveRows?: boolean
   /** Create an on-demand source that lags behind its settled subset (keyed by `id`). */
   makeLaggingSource: <T extends { id: string }>() => LaggingSourceHandle<T>
   /**
