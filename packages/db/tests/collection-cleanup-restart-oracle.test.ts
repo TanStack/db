@@ -1554,11 +1554,7 @@ function checkConsumerRestart(law: string) {
         (observation) => observation.checkpoint === checkpoint,
       )
       if (!observed)
-        return violation(
-          checkpoint,
-          `the driver did not reach this cut`,
-          law,
-        )
+        return violation(checkpoint, `the driver did not reach this cut`, law)
       const owed = expected[checkpoint]
       const actual = observed.value as ConsumerRestartCut
       if (checkpoint === `restart`) {
