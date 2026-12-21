@@ -53,7 +53,10 @@
  * field and a negated comparison or empty membership on one, a negated
  * empty computed list on one (FALSE, not UNKNOWN, where `metadata` is null,
  * so the negation selects those Users), a member comparison compared with
- * false, a lone equality on a field that holds null, and an ordered window. Number comparisons and memberships also
+ * false, a lone equality on a field that holds null, an ordered window,
+ * and one over a filter on a JSON member whose first rows with that JSON
+ * field are not the window (an adapter that sends only the column's test
+ * must not send the limit with it). Number comparisons and memberships also
  * reach two members of the Users' JSON `metadata` (`metadata.score`,
  * `metadata.level`), which are null where `metadata` is. The 43 persisted-host regressions are fixed
  * histories of the same grammar. The model (predicates-model-oracle.ts)
@@ -392,6 +395,7 @@ const states = [
   `negated comparison on a JSON member`,
   `negated empty dynamic list on a JSON member`,
   `comparison of a JSON-member comparison`,
+  `window cut by a JSON-member filter`,
   `lone equality on a nullable field`,
   `nested boolean logic`,
   `ordered window`,
@@ -563,6 +567,30 @@ function reachedStates(
     )
   )
     reached.push(`comparison of a JSON-member comparison`)
+  // An ordered window over a filter on a JSON member, where the first rows
+  // in order whose JSON field holds a value are not the window: a backend
+  // asked only for those rows, under the query's limit, cuts rows that the
+  // query still selects.
+  const memberColumns = all.flatMap((p) =>
+    `field` in p && p.field.includes(`.`) ? [jsonFieldOf(p.field)] : [],
+  )
+  if (
+    fixture !== undefined &&
+    history.order?.limit != null &&
+    memberColumns.length > 0
+  ) {
+    const holding = fixture.filter((row) =>
+      memberColumns.every((column) => fieldOf(row, column) !== null),
+    )
+    const cut = expectedPredicateRows(
+      { ...history, wheres: [] },
+      holding,
+    ).filter(([, row]) =>
+      history.wheres.every((p) => evaluate(p, row, fixture) === true),
+    )
+    if (cut.length !== (expected.rows?.length ?? 0))
+      reached.push(`window cut by a JSON-member filter`)
+  }
   // A history whose only filter is one equality: the shape an adapter sends
   // to its backend most directly, here on a field that holds null.
   const [only] = history.wheres
@@ -863,6 +891,24 @@ const constructed = [
           ],
         },
       ],
+    }),
+  },
+  {
+    // User i has a score of 10 * i when i % 5 is 0 or 1, so four Users score
+    // 900 or more; by name, in either direction, the first three Users with
+    // metadata are other Users.
+    name: `window cut by a JSON-member filter`,
+    enters: [`window cut by a JSON-member filter`, `ordered window`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      table: `users`,
+      wheres: [
+        { kind: `compare`, op: `gte`, field: `metadata.score`, value: 900 },
+      ],
+      order: {
+        field: `name`,
+        direction: base.order?.direction ?? `asc`,
+        limit: 3,
+      },
     }),
   },
   {

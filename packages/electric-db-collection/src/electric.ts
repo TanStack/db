@@ -648,6 +648,28 @@ const waitForDemandOrAbort = <TResult>(
 }
 
 /**
+ * A subset snapshot response that leaves a live stream where it is.
+ * `ShapeStream.requestSnapshot` (@electric-sql/client through 1.5.28) aborts
+ * the stream's live request and then moves the stream to the snapshot's
+ * offset. That is right for a stream with no position yet (`now`), but a
+ * live stream skips every change between its position and the snapshot's:
+ * a delete in that gap never arrives, and the collection keeps the row. With
+ * the stream's own offset in the response, the stream resumes where it was,
+ * and the client's snapshot tracker drops the changes that the snapshot
+ * already holds. Every offset but `now` is a position, `-1` included.
+ * A failed response stays as the provider sent it: the client throws on it
+ * before it reads an offset, and its error keeps the provider's headers. The
+ * client reads only the body and headers of a successful one, so the copy
+ * is a 200.
+ */
+function keepLiveOffset(response: Response, offset: string): Response {
+  if (!response.ok || offset === `now`) return response
+  const headers = new Headers(response.headers)
+  headers.set(`electric-offset`, offset)
+  return new Response(response.body, { headers })
+}
+
+/**
  * Creates a deduplicated loadSubset handler for progressive/on-demand modes
  * Returns null for eager mode, or a DeduplicatedLoadSubset instance for other modes.
  * Handles fetching snapshots in progressive mode during buffering phase,
@@ -2063,7 +2085,7 @@ function createElectricSync<T extends Row<unknown>>(
       // demand, not to the source (glossary, request error). The client's
       // catch-up prefetches carry one, and count (maintainer decision
       // 2026-11-02).
-      fetchClient: async (input, init) => {
+      fetchClient: async (input, init): Promise<Response> => {
         const attempt = init?.signal
         try {
           // A fetch that throws before it returns is a failed attempt too.
@@ -2071,7 +2093,7 @@ function createElectricSync<T extends Row<unknown>>(
             input,
             init,
           )
-          if (!attempt) return response
+          if (!attempt) return keepLiveOffset(response, stream.lastOffset)
           if (response.ok || response.status === 409) failedAttempts = 0
           else {
             // Not `Object.fromEntries`: a DOM lib without iterable Headers

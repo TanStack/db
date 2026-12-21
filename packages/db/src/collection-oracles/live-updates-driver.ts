@@ -22,7 +22,7 @@
  * waits can outlast the default `gcTime`. The driver imports nothing from
  * the oracle framework, so the WebView witness runs it too.
  */
-import { createLiveQueryCollection } from '../index.js'
+import { createLiveQueryCollection, eq } from '../index.js'
 import { encodeRow, expressionOf } from './predicates-driver.js'
 import {
   expectedPredicateRows,
@@ -204,6 +204,55 @@ export async function observeLiveUpdates(
         const row = live.get(write.owned)!
         await config.mutations.deleteUser(row.id)
         live.delete(write.owned)
+      }
+      const written = history.writes[index]!
+      if (
+        (write.kind === `update` || write.kind === `delete`) &&
+        written.kind !== `insert` &&
+        written.loadAfter === true
+      ) {
+        // Once the eager collection shows the write, the backend's change
+        // feed carries it, and the other collections may not have it yet.
+        // Then, in the same turn, load another subset of the same
+        // collection: on demand, a load that no earlier load covers. No row
+        // has this id.
+        const id = ids[write.owned]!
+        const shown = live.get(write.owned)
+        const shows = () => {
+          const row = eager.users.get(id as never) as object | undefined
+          return shown === undefined
+            ? row === undefined
+            : row !== undefined && sameValue(encodeUser(row), encodeUser(shown))
+        }
+        const load = () => {
+          const other = createLiveQueryCollection({
+            query: (q) =>
+              q
+                .from({ user: source })
+                .where(({ user }) =>
+                  eq(
+                    (user as unknown as Row).id!,
+                    ownedId(history, `load ${index}`),
+                  ),
+                ),
+            gcTime: Infinity,
+          })
+          releases.push(() => other.cleanup())
+          return other.preload()
+        }
+        await new Promise<void>((resolve, reject) => {
+          const start = () => {
+            watch.unsubscribe()
+            clearTimeout(timer)
+            load().then(resolve, reject)
+          }
+          // A write the eager collection never shows is judged at settle.
+          const timer = setTimeout(start, 10_000)
+          const watch = eager.users.subscribeChanges(() => {
+            if (shows()) start()
+          })
+          if (shows()) start()
+        })
       }
       await settle(index + 1)
     }

@@ -39,11 +39,16 @@
  * filters (most of them age comparisons, the rest of the predicates
  * grammar), and one to six writes. A write
  * inserts an owned User with generated values, or updates or deletes an
- * owned User by index (skipped when none exists). Constructed histories
+ * owned User by index (skipped when none exists). An update or delete may
+ * also load another subset of the same collection as soon as the backend
+ * accepts it, before the change reaches the collection (a filter on an id
+ * no row holds, so the load returns nothing and repairs nothing): the
+ * change must still arrive. Constructed histories
  * enter the states the law turns on: a row that enters the filter, a row
  * that leaves it, an update within it, an insert outside it, a delete of a
- * selected row, several writes in a row, and a write after
- * `unsubscribe()` that the query would report. The persisted hosts'
+ * selected row, several writes in a row, a write after `unsubscribe()`
+ * that the query would report, and an on-demand load right after a write
+ * that takes a selected row out. The persisted hosts'
  * regression is a fixed history of the same grammar. The model
  * (live-updates-model-oracle.ts) computes the rows after each write; the
  * driver (live-updates-driver.ts) writes and observes; the shared judgment
@@ -158,18 +163,26 @@ const writeArbitrary: fc.Arbitrary<LiveWrite> = fc.oneof(
     weight: 2,
   },
   {
-    arbitrary: fc.record({
-      kind: fc.constant(`update` as const),
-      target: fc.integer({ min: 0, max: 3 }),
-      values: updateValues,
-    }),
+    arbitrary: fc.record(
+      {
+        kind: fc.constant(`update` as const),
+        target: fc.integer({ min: 0, max: 3 }),
+        values: updateValues,
+        loadAfter: fc.constant(true as const),
+      },
+      { requiredKeys: [`kind`, `target`, `values`] },
+    ),
     weight: 4,
   },
   {
-    arbitrary: fc.record({
-      kind: fc.constant(`delete` as const),
-      target: fc.integer({ min: 0, max: 3 }),
-    }),
+    arbitrary: fc.record(
+      {
+        kind: fc.constant(`delete` as const),
+        target: fc.integer({ min: 0, max: 3 }),
+        loadAfter: fc.constant(true as const),
+      },
+      { requiredKeys: [`kind`, `target`] },
+    ),
     weight: 1,
   },
 )
@@ -195,6 +208,7 @@ const states = [
   `delete of a selected row`,
   `several writes`,
   `write after unsubscribe`,
+  `load right after a write`,
 ] as const
 
 interface Expected {
@@ -258,6 +272,19 @@ function reachedStates(
     }
     if (write.kind === `delete` && before !== undefined)
       reached.add(`delete of a selected row`)
+    // An on-demand load issued while the write that changes a selected row
+    // is still on its way to the collection: the load must not let the
+    // collection skip that change.
+    const source = history.writes[index]!
+    if (
+      history.mode === `onDemand` &&
+      history.wheres.length > 0 &&
+      (source.kind === `update` || source.kind === `delete`) &&
+      source.loadAfter === true &&
+      before !== undefined &&
+      (after === undefined || !sameValue(before, after))
+    )
+      reached.add(`load right after a write`)
   }
   if (writes.filter((write) => write.kind !== `skip`).length >= 3)
     reached.add(`several writes`)
@@ -364,6 +391,27 @@ const constructed = [
     }),
   },
   {
+    // The selected row leaves, by a delete or an update, and another
+    // subset loads before the change reaches the on-demand collection.
+    name: `load right after a write`,
+    enters: [`load right after a write`],
+    build: (base: LiveUpdatesHistory): LiveUpdatesHistory => ({
+      mode: `onDemand`,
+      wheres: [ageAtLeast40],
+      // Three tries: the change races its delivery to the collection.
+      writes: [
+        { kind: `insert`, values: { ...baseValues(base), age: 80 } },
+        { kind: `update`, target: 0, values: { age: 20 }, loadAfter: true },
+        { kind: `update`, target: 0, values: { age: 70 } },
+        { kind: `update`, target: 0, values: { age: 30 }, loadAfter: true },
+        { kind: `update`, target: 0, values: { age: 60 } },
+        base.writes.length % 2 === 0
+          ? { kind: `delete`, target: 0, loadAfter: true }
+          : { kind: `update`, target: 0, values: { age: 10 }, loadAfter: true },
+      ],
+    }),
+  },
+  {
     // Fixture Users aged 40 or more exist, so the query holds a row to copy.
     name: `write after unsubscribe`,
     enters: [`write after unsubscribe`],
@@ -430,6 +478,20 @@ const calibrationsFor = (getConfig: GetCollectionOracleConfig) => [
     name: `a deleted row kept`,
     law: liveUpdatesLaw.statement,
     history: { constructed: `delete of a selected row` },
+    corrupt: (trace: ReadonlyArray<Observation>) => {
+      const before = valueAt(trace, settledCheckpoint(1)) as Settled
+      return replace(settledCheckpoint(2), (value) => ({
+        ...(value as Settled),
+        rows: before.rows,
+      }))(trace)
+    },
+  },
+  {
+    // A load that lets the collection skip the change written before it:
+    // the row that left stays.
+    name: `a change skipped by a load`,
+    law: liveUpdatesLaw.statement,
+    history: { constructed: `load right after a write` },
     corrupt: (trace: ReadonlyArray<Observation>) => {
       const before = valueAt(trace, settledCheckpoint(1)) as Settled
       return replace(settledCheckpoint(2), (value) => ({

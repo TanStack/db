@@ -35,11 +35,21 @@ export interface OwnedUserValues {
   email?: boolean
 }
 
+/**
+ * `target` is an index modulo the owned Users that exist at the write.
+ * `loadAfter` loads another subset of the same collection as soon as the
+ * backend accepts the write, before the write reaches the collection: a
+ * load changes no public row, so the model is the same.
+ */
 export type LiveWrite =
   | { kind: `insert`; values: Required<OwnedUserValues> }
-  /** `target` is an index modulo the owned Users that exist at the write. */
-  | { kind: `update`; target: number; values: OwnedUserValues }
-  | { kind: `delete`; target: number }
+  | {
+      kind: `update`
+      target: number
+      values: OwnedUserValues
+      loadAfter?: true
+    }
+  | { kind: `delete`; target: number; loadAfter?: true }
 
 export interface LiveUpdatesHistory {
   mode: `eager` | `onDemand`
