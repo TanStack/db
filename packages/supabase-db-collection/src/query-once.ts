@@ -86,8 +86,18 @@ async function executeServerAggregate(
   entries.forEach(([alias, { name }], index) => {
     // A null sum has no non-null value, so its average has none either.
     const value = row![`a${index}`] ?? undefined
-    result[alias] =
-      name === 'avg' && value !== undefined ? value / row![`b${index}`]! : value
+    if (name !== 'avg' || value === undefined) {
+      result[alias] = value
+      return
+    }
+    // A sum of values counts at least one; any other count is a provider
+    // that contradicts itself.
+    const counted = row![`b${index}`]
+    if (!counted)
+      throw new Error(
+        `experimental_queryOnce: PostgREST returned a sum without its count`,
+      )
+    result[alias] = value / counted
   })
   return ir.singleResult ? result : [result]
 }
@@ -111,8 +121,9 @@ const FILTER_ONLY_CLAUSES = new Set(['from', 'where'])
 
 /**
  * The aggregates whose PostgREST result maps exactly onto TanStack DB's. A
- * `min` or `max` would compare text by the database collation and a null as
- * nothing, where TanStack DB compares JavaScript values and a null as 0.
+ * `min` or `max` would compare text by the database collation, where
+ * TanStack DB compares UTF-16 code units, and mixed kinds by the column type,
+ * where TanStack DB uses its sorting order.
  */
 const SERVER_AGGREGATES = new Set(['count', 'sum', 'avg'])
 

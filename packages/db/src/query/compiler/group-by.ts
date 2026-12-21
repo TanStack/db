@@ -1,7 +1,6 @@
 import {
   filter,
   groupBy,
-  groupByOperators,
   map,
   serializeValue,
 } from '@tanstack/db-ivm'
@@ -359,7 +358,7 @@ export function processGroupBy(
     aggregates[alias] = getAggregateFunction(aggExpr)
     const name = aggExpr.name.toLowerCase()
     if (name === `min` || name === `max`) {
-      exactInputs.push(minMaxInput(compileExpression(aggExpr.args[0]!)))
+      exactInputs.push(aggregateInput(compileExpression(aggExpr.args[0]!)))
     }
   }
 
@@ -624,7 +623,7 @@ type AggregateInput = (entry: [string, NamespacedRow]) => unknown
 
 /** The value an aggregate reads: its argument's own value, which a min or max
  * also keys exactly (see `exactInputs` in `processGroupBy`). */
-function minMaxInput(
+function aggregateInput(
   compiledExpr: (row: NamespacedRow) => unknown,
 ): AggregateInput {
   return ([, namespacedRow]) => compiledExpr(namespacedRow)
@@ -633,8 +632,8 @@ function minMaxInput(
 /** A max (`asc`) or min (`desc`) is the value that sorts last in that order
  * with nulls first, as a default `orderBy` sorts. Null and undefined win only
  * when a group has no other value, as SQL's max() and min() skip NULL. Strings
- * compare by code unit, the comparator's default and SQLite's BINARY
- * collation. */
+ * compare by UTF-16 code unit, the comparator's default, which is SQLite's
+ * BINARY order for text below U+10000. */
 function extremeAggregate(input: AggregateInput, direction: OrderByDirection) {
   const compare = makeComparator({ direction, nulls: `first` })
   return {
@@ -673,15 +672,21 @@ function totalAggregate(input: AggregateInput, average: boolean) {
  */
 function getAggregateFunction(aggExpr: Aggregate) {
   // Every aggregate reads its argument's own value.
-  const input = minMaxInput(compileExpression(aggExpr.args[0]!))
+  const input = aggregateInput(compileExpression(aggExpr.args[0]!))
 
   switch (aggExpr.name.toLowerCase()) {
     case `sum`:
       return totalAggregate(input, false)
     case `count`:
-      // Read the operator here: a top-level read counts as a side effect and
-      // would keep it in bundles that never aggregate.
-      return groupByOperators.count(input)
+      // A count adds one for each value that is neither null nor undefined.
+      return {
+        preMap: (entry: [string, NamespacedRow]) => +(input(entry) != null),
+        reduce: (values: Array<[number, number]>) =>
+          values.reduce(
+            (total, [counted, multiplicity]) => total + counted * multiplicity,
+            0,
+          ),
+      }
     case `avg`:
       return totalAggregate(input, true)
     case `min`:

@@ -3062,9 +3062,9 @@ avg(order.amount)
 ```
 
 `sum` and `avg` skip `null` and `undefined`, as SQL does: `avg` divides by the
-number of other values, so `avg` of `null` and `2` is `2`. They read a boolean
-as `0` or `1` and a bigint as a number. A group with no other value gives
-`undefined`.
+number of other values, so `avg` of `null` and `2` is `2`. A group with no
+other value gives `undefined`, so over a field that can be `null` or
+`undefined` the result type is `number | undefined`.
 
 #### `min(value)`, `max(value)`
 Find minimum and maximum values:
@@ -3075,9 +3075,10 @@ max(order.amount)
 
 `min` and `max` skip `null` and `undefined`, as SQL does. They compare the
 other values in the [sorting order](./sorting.md#mixed-kinds-in-local-queries),
-with strings in code-unit order, as SQLite's default collation compares them.
-The result is always one of the group's values: a string is not converted to a
-number, and `NaN` sorts after every other number. A group with no other value
+with strings in UTF-16 code-unit order, which matches SQLite's default
+collation for text below U+10000. When the group holds a value, the result is
+one of them: a string is not converted to a number, and `NaN` sorts after
+every other number. A group with no other value
 gives `undefined`.
 
 ### Function Composition

@@ -99,8 +99,8 @@ results across these paths.
    [SQLite's storage-class order](https://www.sqlite.org/datatype3.html#sort_order).
    The same rule puts `[2]` before `["1"]`.
 
-The `min` and `max` aggregates use this order, with strings in code-unit
-order, and skip `null` and `undefined` (see
+The `min` and `max` aggregates use this order, with strings in UTF-16
+code-unit order, and skip `null` and `undefined` (see
 [aggregate functions](./live-queries.md#minvalue-maxvalue)).
 
 Storage can need an order where a query has no portable content order.
