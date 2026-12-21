@@ -361,7 +361,9 @@ export interface ControllableHandle<P> extends LiveQueryHandle {
  *
  * Each adapter implements this driver through its real public hook. `flush`
  * defines the observation cut after framework updates and core sync settle.
- * The runtime suite observes public result data, state, and status. Framework
+ * The conformance oracles (`oracleProperty` registrations under
+ * `packages/db/tests/conformance/`, registered by each framework's
+ * `conformance-oracle` test file) observe public result data, state, and status. Framework
  * type inference and framework scheduler internals are outside this contract.
  * The result-shape oracle also reads raw data at parameterObservationCut via
  * setParam's observation callback. Shape follows the current query there;
@@ -517,8 +519,8 @@ export interface LiveQueryDriver {
   /**
    * Whether the binding compares query identity to decide when to compile
    * again (see the opening query-identity law). The driver declares the
-   * adapter's documented policy for the inputs it mounts; the suite does not
-   * infer it from observed output. Svelte compares identity for client-backed queries; the driver declares
+   * adapter's documented policy for the inputs it mounts; the conformance
+   * oracles do not infer it from observed output. Svelte compares identity for client-backed queries; the driver declares
    * this per input mode rather than per framework.
    */
   comparesQueryIdentity: boolean
