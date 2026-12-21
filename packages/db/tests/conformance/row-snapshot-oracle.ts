@@ -17,15 +17,21 @@
  * key.
  *
  * Source facts are captured before framework admission. Aliases and accessors
- * describe production inputs. The hook output has no identity promise: it may
- * be a live proxy or a detached copy that drops sharing. The virtual keys
- * ($key, $origin, $synced, $collectionId, $hasPendingWrites) are not user
- * values; the hook adds them to its output, so no comparison reads them.
- * The optimistic-history owner covers other settlement schedules. Limits here:
- * one or two keys, three updates per key (a fourth and fifth after inserts and
- * deletes), the value grammar below, and settled or held-handler cuts. Core's
- * normalization policy, arbitrary cycles, hidden symbols and callback
- * atomicity are not judged.
+ * describe production inputs. The hook output has no identity promise: a hook
+ * may copy or detach the containers of its output, and the output's sharing is
+ * free. Its published rows keep the value rule above and nothing more: only a
+ * driver with `publishesLiveRows` may hand out data rows that follow the
+ * source; every other published row, and every keyed state row, keeps its
+ * value. The four virtual keys ($key, $origin, $collectionId,
+ * $hasPendingWrites) are not user values (maintainer decision of 2026-12-18,
+ * D4); the hook adds them to its output, and every comparison of a source row
+ * leaves them out at the root. A hook that writes a virtual key onto a
+ * borrowed source row is therefore not observed. The optimistic-history owner
+ * covers other settlement schedules. Limits here: one or two keys, three
+ * updates per key (a fourth and fifth after inserts and deletes), the value
+ * grammar below, and settled or held-handler cuts. Core's normalization
+ * policy, arbitrary cycles, hidden symbols and callback atomicity are not
+ * judged.
  */
 import { expect } from 'vitest'
 import {
@@ -38,6 +44,7 @@ import { oracleProperty } from '../oracle-property'
 import { ScenarioLifetime } from './scenario-lifetime'
 import { selectedRow, selectedRowKeys } from './result-laws'
 import type {
+  ConformanceResult,
   LiveQueryDriver,
   LiveQueryHandle,
   QueryBuild,
@@ -120,10 +127,21 @@ function snapshot(shape: Shape, value: number): SnapshotRow {
         writable: true,
         configurable: true,
       })
-  if (shape === `array`)
-    config = Array.from({ length: value % 3 }, (_, index) => ({
-      value: value + index,
-    }))
+  // An array is a user value with more than its elements. Beside `value % 3`
+  // objects it holds an `undefined` element (an own index), a hole (no own
+  // index, so an `undefined` stand-in is wrong), another element after the
+  // hole, and an own property that is not an index. The source admits every
+  // one of them as given at the initial row and at a settled sync write.
+  if (shape === `array`) {
+    const items: Array<unknown> = Array.from(
+      { length: value % 3 },
+      (_, index) => ({ value: value + index }),
+    )
+    items.push(undefined)
+    items.length += 1
+    items.push({ value })
+    config = Object.assign(items, { label: `array ${value}` })
+  }
   if (shape === `introduced` && value === 0) config = null
   if (shape === `null-prototype`)
     config = Object.assign(Object.create(null) as Payload, payload)
@@ -140,12 +158,16 @@ function snapshot(shape: Shape, value: number): SnapshotRow {
     values.push(value, value + 1)
     config = values
   }
-  // Date and class-instance values are user values with no plain-container
-  // form: the Date keeps its time and the instance its prototype and fields.
+  // Date, class-instance and primitive values are user values with no
+  // plain-container form: the Date keeps its time, the instance its prototype
+  // and fields, and the numbers and BigInt keep exactly the value they had
+  // (negative zero and NaN are not their lookalikes `0` and `null`).
   if (shape === `user-values`)
     config = {
       when: new Date(1000 * (value + 1)),
       box: new UserBox(value),
+      numbers: [-0, NaN, value],
+      big: BigInt(value),
       payload,
     }
   const row: SnapshotRow = {
@@ -167,14 +189,16 @@ function snapshot(shape: Shape, value: number): SnapshotRow {
   return row
 }
 
-// Bounded exhaustive grammar. Four families of cells, each cell one
-// enumerated history:
-//   base      every shape crosses the three mounted input forms, both write
-//             paths and one or two keys. Three versions split, merge and
-//             split aliases, introduce nested objects, and remove root
-//             fields.
-//   find-one  every shape and both write paths, one or two keys, read through
-//             a `findOne` query of key `a`.
+// Bounded exhaustive grammar. Three families of cells, each cell one
+// enumerated history, and every family crosses all four input forms (callback,
+// config object, supplied Collection, `findOne`; maintainer decision, Kyle
+// Mathews, 2026-12-18, D1: the oracle explores the whole input space):
+//   base      every shape crosses the input forms, both write paths and one or
+//             two keys. Three versions split, merge and split aliases,
+//             introduce nested objects, and remove root fields. A `findOne`
+//             query of key `a` shows only that key: the other key's rows and
+//             writes stay in the source and out of the result, and its result
+//             is `undefined` once `a` leaves.
 //   shared    two keys whose later writes carry containers that the source
 //             already admitted: one key's container reaches the other key in
 //             the same version, a key keeps its previous container, and a key
@@ -182,11 +206,12 @@ function snapshot(shape: Shape, value: number): SnapshotRow {
 //             Immutable updates may share unchanged subtrees, so these are
 //             legal source histories.
 //   members   two keys, then an insert of a new key and a delete of an
-//             existing key, then another update of every live key.
+//             existing key, then another update of every live key. Under
+//             `findOne` the insert changes nothing that the result shows, and
+//             the delete of `a` empties it, so every history is legal for every
+//             input form.
 // Absent-key writes are illegal and excluded. Only a driver with a real store
-// supplies the store-proxy premise. The shared and members families cross the
-// callback and supplied-Collection inputs only: the config input form changes
-// how the hook receives its query, not how it borrows rows.
+// supplies the store-proxy premise.
 export type SnapshotHistory = {
   input: SnapshotInput
   writes: SnapshotWrites
@@ -231,12 +256,11 @@ function snapshotHistories(
       ),
     )
   const fresh = { later: `fresh`, membership: false } as const
-  const twoKeys = [`callback`, `collection`] as const
+  const inputs = [`callback`, `config`, `collection`, `find-one`] as const
   return [
-    ...cells([`callback`, `config`, `collection`], [false, true], fresh),
-    ...cells([`find-one`], [false, true], fresh),
-    ...cells(twoKeys, [true], { later: `shared`, membership: false }),
-    ...cells(twoKeys, [true], { later: `fresh`, membership: true }),
+    ...cells(inputs, [false, true], fresh),
+    ...cells(inputs, [true], { later: `shared`, membership: false }),
+    ...cells(inputs, [true], { later: `fresh`, membership: true }),
   ]
 }
 
@@ -256,6 +280,13 @@ function snapshotHistories(
 // source has no promised value. Keyed state rows are snapshot rows for every
 // binding: Solid publishes a new state row for each change and leaves the
 // earlier one as it was.
+// The user values that a shape's initial row holds beyond plain fields.
+// `admittedStates` credits each one from the rows the source actually holds.
+const userValueStates: Partial<Record<Shape, ReadonlyArray<string>>> = {
+  array: [`array-hole`, `array-undefined-element`, `array-own-property`],
+  'user-values': [`negative-zero`, `nan`, `bigint-field`],
+}
+
 function requiredStates(
   driver: LiveQueryDriver,
   history: SnapshotHistory,
@@ -276,6 +307,8 @@ function requiredStates(
     `retained-change-value`,
     `retained-previousValue`,
     ...(history.writes === `optimistic` || draft ? [`retained-original`] : []),
+    // The source admits these user values at its initial row, as given.
+    ...(userValueStates[history.shape] ?? []),
     `later-object-admission`,
     `root-delete-representation`,
     `nested-own-undefined`,
@@ -339,10 +372,13 @@ function sourceRow(
  * Facts are immutable trees of keys and scalar leaves, separate from
  * production containers. A Date is its time. A container is its prototype and
  * its own fields: an ordinary or null-prototype object, a class instance, or
- * an array, whose prototype keeps the existing method premise. Any other
- * non-plain object (a Map, a function, a RegExp) is an opaque leaf held by
- * reference. Hidden host symbols are outside the selected-value boundary at
- * every level.
+ * an array, whose prototype keeps the existing method premise. An array's own
+ * fields are its `length`, an own key for each element that exists (a hole has
+ * none, an `undefined` element has one) and every own property that is not an
+ * index. A leaf is compared by `Object.is`-style equality, so negative zero
+ * is not zero and NaN is NaN; a BigInt is its value. Any other non-plain
+ * object (a Map, a function, a RegExp) is an opaque leaf held by reference.
+ * Hidden host symbols are outside the selected-value boundary at every level.
  */
 type Fact =
   | { kind: `leaf`; value: unknown }
@@ -439,6 +475,45 @@ function expectHeld(actual: unknown, wanted: Held, label: string): void {
   }
 }
 
+/**
+ * The user values that a source row actually holds, found by looking at the
+ * row and not at the write that carried it: a hole, an `undefined` element, an
+ * own property of an array that is not an index, negative zero, NaN and a
+ * BigInt. The reach of these states is what the source admitted.
+ */
+function admittedStates(row: unknown): ReadonlySet<string> {
+  const found = new Set<string>()
+  const walk = (
+    node: unknown,
+    above: ReadonlySet<object>,
+    keys?: Array<PropertyKey>,
+  ) => {
+    if (typeof node === `bigint`) found.add(`bigint-field`)
+    else if (typeof node === `number`) {
+      if (Object.is(node, -0)) found.add(`negative-zero`)
+      if (Number.isNaN(node)) found.add(`nan`)
+    } else if (typeof node === `object` && node !== null && !above.has(node)) {
+      const next = new Set([...above, node])
+      const own = keys ?? fieldKeys(node)
+      if (Array.isArray(node)) {
+        for (let index = 0; index < node.length; index++)
+          if (!Object.hasOwn(node, index)) found.add(`array-hole`)
+          else if (node[index] === undefined)
+            found.add(`array-undefined-element`)
+        if (own.some((key) => !/^(?:0|[1-9]\d*|length)$/.test(String(key))))
+          found.add(`array-own-property`)
+      }
+      for (const key of own) walk(Reflect.get(node, key), next)
+    }
+  }
+  walk(
+    row,
+    new Set(),
+    typeof row === `object` && row !== null ? selectedRowKeys(row) : [],
+  )
+  return found
+}
+
 // A value the source handed out, the facts it had when admitted, and the
 // objects it held then.
 type Retained = {
@@ -460,6 +535,14 @@ const retain = (label: string, actual: unknown, expected: Fact): Retained => ({
 // one, and a class instance keeps its class.
 function expectFact(actual: Fact, expected: Fact, label: string): void {
   expect(actual.kind, label).toBe(expected.kind)
+  if (actual.kind === `leaf` && expected.kind === `leaf`) {
+    // A primitive is exactly its value (`Object.is`: negative zero is not zero,
+    // NaN is NaN). An opaque object leaf compares as before.
+    if (typeof expected.value === `object` && expected.value !== null)
+      expect(actual, label).toEqual(expected)
+    else expect(actual.value, label).toBe(expected.value)
+    return
+  }
   if (actual.kind !== `container` || expected.kind !== `container`) {
     expect(actual, label).toEqual(expected)
     return
@@ -500,7 +583,9 @@ export function expectRowSnapshot(
 }
 
 type Cut = {
-  handle: LiveQueryHandle
+  // What the binding shows at this cut. The caller reads it, so that a fault in
+  // reading the result surface is a driver error and not a snapshot violation.
+  result: ConformanceResult
   source: SourceHandle<SnapshotRow>
   // What the source admitted for each current key, and the objects it holds.
   expected: ReadonlyMap<string, Fact>
@@ -516,15 +601,29 @@ type Cut = {
   findOne: boolean
 }
 
-// Compares every observation of one cut and returns the checkpoints it
-// reached. The current data rows, the keyed `state` rows, the current source
-// rows, each retained value and each earlier published row all hold what the
-// source admitted. An earlier published row holds what it showed when
-// published, or, for a live row, what the source now holds for its key.
+// Compares every observation of one cut, in this order, and returns the
+// checkpoints it reached. The current source rows, the current data rows, the
+// keyed `state` rows, each retained value and each earlier published row all
+// hold what the source admitted. An earlier published row holds what it showed
+// when published, or, for a live row, what the source now holds for its key.
+// The first comparison that fails is the violation's difference.
 function expectSnapshots(cut: Cut): ReadonlyArray<string> {
-  const { handle, source, expected, currentHeld, retained, published } = cut
+  const { result, source, expected, currentHeld, retained, published } = cut
   const reached: Array<string> = []
-  const result = handle.current()
+  // The source's own rows come first. A framework result that borrows a
+  // nested object of a source row shows damage to it too, so a comparison of
+  // the result alone would name the framework for a fault of the source or of
+  // a write through the borrowed value. A correct detached framework result
+  // cannot excuse damage to the value it borrowed either. Check the current
+  // source at this cut. A retained value can also reveal such damage when it
+  // is the object the source holds; this check alone reaches a source whose
+  // `get` returns another object.
+  for (const [id, wanted] of expected) {
+    const current = source.collection.get(id)
+    expectFact(rowFacts(current), wanted, `current source row ${id}`)
+    expectHeld(current, currentHeld.get(id)!, `current source row ${id}`)
+    reached.push(...admittedStates(current))
+  }
   const shown = new Map(
     [...expected].filter(([id]) => !cut.findOne || id === `a`),
   )
@@ -556,15 +655,6 @@ function expectSnapshots(cut: Cut): ReadonlyArray<string> {
       `keyed state row ${String(key)}`,
     )
   reached.push(`keyed-state-row`)
-  // A correct detached framework result cannot excuse damage to the value it
-  // borrowed. Check the current source at this cut. A retained value can also
-  // reveal such damage when it is the object the source holds; this check
-  // alone reaches a source whose `get` returns another object.
-  for (const [id, wanted] of expected) {
-    const current = source.collection.get(id)
-    expectFact(rowFacts(current), wanted, `current source row ${id}`)
-    expectHeld(current, currentHeld.get(id)!, `current source row ${id}`)
-  }
   for (const saved of retained) {
     expectFact(rowFacts(saved.actual), saved.expected, saved.label)
     expectHeld(saved.actual, saved.held, saved.label)
@@ -584,17 +674,24 @@ function expectSnapshots(cut: Cut): ReadonlyArray<string> {
     else continue
     reached.push(`published-row`)
   }
+  // Each object is recorded once, under the first path that showed it. A
+  // keyed state row is a snapshot row for every binding, so it has its own
+  // name: a comparison that fails for it names the keyed state path.
   const known = new Set(published.map((earlier) => earlier.actual))
-  for (const [id, shownRow, live] of [
-    ...rows.map((row) => [row.id, row, cut.liveRows] as const),
-    ...[...state!].map(([key, row]) => [String(key), row, false] as const),
+  for (const [id, shownRow, kind] of [
+    ...rows.map(
+      (row) => [row.id, row, cut.liveRows ? `live row` : `row`] as const,
+    ),
+    ...[...state!].map(
+      ([key, row]) => [String(key), row, `keyed state row`] as const,
+    ),
   ])
     if (!known.has(shownRow)) {
       known.add(shownRow)
       published.push({
         id,
-        live,
-        label: `earlier published ${live ? `live row` : `row`} ${id}`,
+        live: kind === `live row`,
+        label: `earlier published ${kind} ${id}`,
         actual: shownRow,
         expected: rowFacts(shownRow),
         held: [],
@@ -617,17 +714,21 @@ export async function runRowSnapshotHistory(
   }
   const resources = new ScenarioLifetime()
   const draft = driver.snapshotSourceUsesDraft === true
-  // A failed comparison in the body is a violation of the row snapshot
-  // law; a production or cleanup error stays a driver error.
+  // Only the comparisons of `check` are the row snapshot law's: a failed one
+  // is a violation of it. Everything else stays a driver error: a production
+  // or cleanup error, a premise that the source or the grammar owes (a shared
+  // container admitted, an original returned, a symbol admitted, a reference
+  // reused) and a fault in reading the binding's result surface.
   await resources.run(() =>
-    oracleAssertion(LAW, async () => {
+    (async () => {
       const expected = new Map<string, Fact>()
       const currentHeld = new Map<string, Held>()
       const retained: Array<Retained> = []
       const published: Array<Retained & { id: string; live: boolean }> = []
       const check = () => {
-        for (const state of expectSnapshots({
-          handle: handle!,
+        const result = handle!.current()
+        const cut: Cut = {
+          result,
           source,
           expected,
           currentHeld,
@@ -635,7 +736,8 @@ export async function runRowSnapshotHistory(
           published,
           liveRows: driver.publishesLiveRows === true,
           findOne: history.input === `find-one`,
-        }))
+        }
+        for (const state of oracleAssertion(LAW, () => expectSnapshots(cut)))
           enter(state)
         enter(`current-source-row`)
       }
@@ -949,7 +1051,7 @@ export async function runRowSnapshotHistory(
         resources.defer(() => handle?.collection()?.cleanup())
         resources.defer(() => source.collection.cleanup())
       }
-    }),
+    })(),
   )
   // Every history enters exactly the checkpoints its premise declares.
   expect([...entered].sort()).toEqual([...declared].sort())
@@ -1251,199 +1353,476 @@ function damagingDeletedRows(driver: LiveQueryDriver): LiveQueryDriver {
   }
 }
 
-// An equal container: same prototype, same own fields, another object.
+// A source whose `get` hands out an equal copy of each initial row before the
+// binding mounts, and damages those copies once the binding has settled. The
+// oracle retains that copy as the initial row. The source's own rows, its
+// change messages, its originals and the binding's rows stay intact, so only
+// the comparison of the retained initial row can reject it.
+function damagingInitialCopies(driver: LiveQueryDriver): LiveQueryDriver {
+  const copies: Array<Record<string, unknown>> = []
+  let mounted = false
+  return {
+    ...driver,
+    makeSource: (rows, collectionId, options) => {
+      const source = driver.makeSource(rows, collectionId, options)
+      const get: (key: unknown) => unknown = source.collection.get.bind(
+        source.collection,
+      )
+      Reflect.defineProperty(source.collection, `get`, {
+        configurable: true,
+        value: (key: unknown) => {
+          const row = get(key) as Record<string, unknown> | undefined
+          if (mounted || !row) return row
+          const copy = { ...row }
+          copies.push(copy)
+          return copy
+        },
+      })
+      return source
+    },
+    mount: (build) => {
+      mounted = true
+      const handle = driver.mount(build)
+      return {
+        ...handle,
+        flush: async () => {
+          await handle.flush()
+          for (const copy of copies.splice(0)) copy.damaged = true
+        },
+      }
+    },
+  }
+}
+// A source whose first change subscriber, the oracle's, receives an equal copy
+// of each change value in place of the object that the Collection stores, and
+// whose copies are damaged once the binding has settled. The binding and every
+// other reader see the real rows, so only the comparison of the retained
+// change value can reject it.
+function damagingChangeValueCopies(driver: LiveQueryDriver): LiveQueryDriver {
+  const copies: Array<Record<string, unknown>> = []
+  return {
+    ...driver,
+    makeSource: (rows, collectionId, options) => {
+      const source = driver.makeSource(rows, collectionId, options)
+      const subscribe = source.collection.subscribeChanges.bind(
+        source.collection,
+      )
+      let first = true
+      Reflect.defineProperty(source.collection, `subscribeChanges`, {
+        configurable: true,
+        value: (callback: (changes: Array<any>) => void, config?: object) => {
+          if (!first) return subscribe(callback, config)
+          first = false
+          return subscribe(
+            (changes: Array<any>) =>
+              callback(
+                changes.map((change) => {
+                  if (change.type === `delete`) return change
+                  const copy = { ...change.value } as Record<string, unknown>
+                  copies.push(copy)
+                  return { ...change, value: copy }
+                }),
+              ),
+            config,
+          )
+        },
+      })
+      return source
+    },
+    mount: (build) => {
+      const handle = driver.mount(build)
+      return {
+        ...handle,
+        flush: async () => {
+          await handle.flush()
+          for (const copy of copies.splice(0)) copy.damaged = true
+        },
+      }
+    },
+  }
+}
+// A binding that publishes a new keyed state row at every read and damages the
+// state rows it published at earlier reads. Its data rows and its current
+// state rows are correct, and a state row is no data row, so only the
+// comparison of an earlier published keyed state row can reject it. It runs on
+// a binding that publishes live data rows too: a keyed state row is a snapshot
+// row for every binding.
+function mutatingEarlierStateRows(driver: LiveQueryDriver): LiveQueryDriver {
+  return {
+    ...driver,
+    mount: (build) => {
+      const handle = driver.mount(build)
+      const earlier = new Set<object>()
+      return {
+        ...handle,
+        current: () => {
+          const result = handle.current()
+          const state = new Map(
+            [...result.state!].map(([key, row]) => [key, { ...row }]),
+          )
+          for (const row of earlier) Reflect.set(row, `value`, -1)
+          for (const row of state.values()) earlier.add(row)
+          return { ...result, state }
+        },
+      }
+    },
+  }
+}
+// An optimistic action whose transaction returns a damaged copy of each held
+// mutation's original. The Collection's rows and the binding stay intact, so
+// only the comparison of the held original can reject it.
+function damagingHeldOriginals(driver: LiveQueryDriver): LiveQueryDriver {
+  return {
+    ...driver,
+    ops: {
+      ...driver.ops,
+      createOptimisticAction: (config) => {
+        const action = driver.ops.createOptimisticAction(config)
+        return (variables) => {
+          const transaction = action(variables)
+          return {
+            when: (state) => transaction.when(state),
+            mutations: transaction.mutations.map((mutation) => ({
+              ...mutation,
+              original: {
+                ...(mutation.original as object),
+                config: `damaged original`,
+              },
+            })),
+          }
+        }
+      },
+    },
+  }
+}
+
+// An equal container: same prototype, same own fields, another object. An
+// array keeps its length, its holes and its own properties.
 function equalClone(container: unknown): unknown {
   if (typeof container !== `object` || container === null) return container
-  return Array.isArray(container)
-    ? [...container]
-    : Object.assign(Object.create(Object.getPrototypeOf(container)), container)
+  if (!Array.isArray(container))
+    return Object.assign(
+      Object.create(Object.getPrototypeOf(container)),
+      container,
+    )
+  const clone = new Array<unknown>(container.length)
+  for (const key of Object.keys(container))
+    Reflect.set(clone, key, Reflect.get(container, key))
+  return clone
+}
+
+type RowSnapshotMutant = {
+  name: string
+  history: SnapshotHistory
+  // The comparison of the check that rejects this mutant, as the label that
+  // its failure message carries. It is the first comparison that fails, so a
+  // mutant that two comparisons could reject names the earlier one.
+  difference: string | RegExp
+  // Builds the mutant afresh, so that no run starts with the state of another.
+  mutant: () => LiveQueryDriver
 }
 
 /** The wrong answers that the check must reject, each with its history. */
 export function rowSnapshotMutants(
   driver: LiveQueryDriver,
-): Array<{ name: string; history: SnapshotHistory; mutant: LiveQueryDriver }> {
+  writes: ReadonlyArray<SnapshotWrites>,
+): Array<RowSnapshotMutant> {
   const object = cell({})
   const last = (value: unknown) => Reflect.get(Object(value), `value`) === 3
   return [
     {
       name: `a binding shows a stale value`,
       history: object,
-      mutant: replacingRows(driver, (row) => ({ ...row, value: -1 })),
+      difference: `current framework row`,
+      mutant: () => replacingRows(driver, (row) => ({ ...row, value: -1 })),
     },
     {
       name: `a binding adds an undefined field`,
       history: object,
-      mutant: replacingRows(driver, (row) => ({
-        ...row,
-        unexpected: undefined,
-      })),
+      difference: `current framework row`,
+      mutant: () =>
+        replacingRows(driver, (row) => ({
+          ...row,
+          unexpected: undefined,
+        })),
     },
     {
       name: `a binding drops an explicitly undefined nested field`,
       history: object,
-      mutant: replacingRows(driver, (row) => {
-        const extra = row.extra as Payload | undefined
-        return extra ? { ...row, extra: { value: extra.value } } : row
-      }),
+      difference: `current framework row`,
+      mutant: () =>
+        replacingRows(driver, (row) => {
+          const extra = row.extra as Payload | undefined
+          return extra ? { ...row, extra: { value: extra.value } } : row
+        }),
     },
     {
       name: `a binding loses the source array subclass's methods`,
       history: cell({ shape: `array-subclass` }),
-      mutant: replacingRows(driver, (row) => ({
-        ...row,
-        config: [...(row.config as Array<number>)],
-      })),
+      difference: `current framework row`,
+      mutant: () =>
+        replacingRows(driver, (row) => ({
+          ...row,
+          config: [...(row.config as Array<number>)],
+        })),
+    },
+    // An array is a user value with more than its elements. A copy that reads
+    // it back as a dense list of elements turns each hole into an `undefined`
+    // element, and a copy that rebuilds the elements alone loses the property.
+    {
+      name: `a binding densifies the holes of a borrowed array`,
+      history: cell({ shape: `array` }),
+      difference: `current framework row`,
+      mutant: () =>
+        replacingRows(driver, (row) => ({
+          ...row,
+          config: Array.from(row.config as Array<unknown>),
+        })),
+    },
+    {
+      name: `a binding drops the own property of a borrowed array`,
+      history: cell({ shape: `array` }),
+      difference: `current framework row`,
+      mutant: () =>
+        replacingRows(driver, (row) => {
+          const items = row.config as Array<unknown>
+          const copy = new Array<unknown>(items.length)
+          for (const key of Object.keys(items))
+            if (/^(?:0|[1-9]\d*)$/.test(key))
+              copy[Number(key)] = items[Number(key)]
+          return { ...row, config: copy }
+        }),
+    },
+    // A number leaf is exactly its value and a BigInt is not a Number.
+    {
+      name: `a binding turns negative zero into zero`,
+      history: cell({ shape: `user-values` }),
+      difference: `current framework row`,
+      mutant: () =>
+        replacingRows(driver, (row) => {
+          const config = row.config as { numbers: Array<number> }
+          return {
+            ...row,
+            config: {
+              ...config,
+              numbers: config.numbers.map((n) => (n === 0 ? 0 : n)),
+            },
+          }
+        }),
+    },
+    {
+      name: `a binding turns NaN into null`,
+      history: cell({ shape: `user-values` }),
+      difference: `current framework row`,
+      mutant: () =>
+        replacingRows(driver, (row) => {
+          const config = row.config as { numbers: Array<number> }
+          return {
+            ...row,
+            config: {
+              ...config,
+              numbers: config.numbers.map((n) => (Number.isNaN(n) ? null : n)),
+            },
+          }
+        }),
+    },
+    {
+      name: `a binding turns a BigInt into a Number`,
+      history: cell({ shape: `user-values` }),
+      difference: `current framework row`,
+      mutant: () =>
+        replacingRows(driver, (row) => {
+          const config = row.config as { big: bigint }
+          return { ...row, config: { ...config, big: Number(config.big) } }
+        }),
     },
     {
       name: `a binding writes into a borrowed source row`,
       history: object,
-      mutant: writingIntoSource(driver, (row) => {
-        row.written = true
-      }),
+      difference: `current source row`,
+      mutant: () =>
+        writingIntoSource(driver, (row) => {
+          row.written = true
+        }),
     },
     // The damaged row is the object that the last change message carried, so
     // the retained change value rejects it as well as the current-source
-    // comparison. Only the calibration that returns a damaged copy of the
-    // current row isolates the current-source comparison.
+    // comparison. The current source row is compared first. Only the
+    // calibration that returns a damaged copy of the current row isolates the
+    // current-source comparison.
     {
       name: `a source damages its last admitted row`,
       history: object,
-      mutant: changingSource(driver, (source, next) => {
-        const result = source.update(next)
-        if (last(next))
-          Reflect.set(source.collection.get(next.id) as object, `damaged`, true)
-        return result
-      }),
+      difference: `current source row`,
+      mutant: () =>
+        changingSource(driver, (source, next) => {
+          const result = source.update(next)
+          if (last(next))
+            Reflect.set(
+              source.collection.get(next.id) as object,
+              `damaged`,
+              true,
+            )
+          return result
+        }),
     },
-    // A local source returns its transaction's originals. These two keep
-    // the current rows and previous values correct, so only the originals
-    // themselves can reveal them.
+    // A local source returns its transaction's originals. This one keeps the
+    // current rows and previous values correct, so only the originals
+    // themselves can reveal it. A source that returns no original breaks the
+    // premise that a local source owes (`retained-original` is entered), and a
+    // premise is no violation of this law.
     {
       name: `a local source returns a damaged original`,
       history: object,
-      mutant: changingSource(
-        driver,
-        (source, next) => {
-          const original = {
-            ...(source.collection.get(next.id) as object),
-            config: `damaged original`,
-          }
-          source.update(next)
-          return { mutations: [{ original }] }
-        },
-        { snapshotSourceUsesDraft: true },
-      ),
-    },
-    {
-      name: `a local source returns no original`,
-      history: object,
-      mutant: changingSource(
-        driver,
-        (source, next) => {
-          source.update(next)
-          return { mutations: [] }
-        },
-        { snapshotSourceUsesDraft: true },
-      ),
+      difference: `local mutation.original`,
+      mutant: () =>
+        changingSource(
+          driver,
+          (source, next) => {
+            const original = {
+              ...(source.collection.get(next.id) as object),
+              config: `damaged original`,
+            }
+            source.update(next)
+            return { mutations: [{ original }] }
+          },
+          { snapshotSourceUsesDraft: true },
+        ),
     },
     // Each of the next mutants damages one kind of retained value or one
     // observation, and leaves every other one correct.
     {
       name: `a source damages only a previous value`,
       history: object,
-      mutant: damagingPreviousValues(driver, (previous) => {
-        previous.damaged = true
-      }),
+      difference: `previousValue`,
+      mutant: () =>
+        damagingPreviousValues(driver, (previous) => {
+          previous.damaged = true
+        }),
     },
     // An equal clone leaves every value as it was, so only the objects that
     // a retained or current source value holds can reject these two.
     {
       name: `a source swaps a container of a previous value for an equal clone`,
       history: object,
-      mutant: damagingPreviousValues(driver, (previous) => {
-        previous.config = equalClone(previous.config)
-      }),
+      difference: `previousValue`,
+      mutant: () =>
+        damagingPreviousValues(driver, (previous) => {
+          previous.config = equalClone(previous.config)
+        }),
     },
     {
       name: `a source returns a current row that holds an equal clone`,
       history: object,
-      mutant: returningDamagedCurrentRow(driver, (row) => ({
-        ...row,
-        config: equalClone(row.config),
-      })),
+      difference: `current source row`,
+      mutant: () =>
+        returningDamagedCurrentRow(driver, (row) => ({
+          ...row,
+          config: equalClone(row.config),
+        })),
     },
     {
       name: `a source damages a nested object of its last admitted row`,
       history: object,
-      mutant: changingSource(driver, (source, next) => {
-        const result = source.update(next)
-        if (last(next))
-          Reflect.set(
-            Reflect.get(source.collection.get(next.id), `config`) as object,
-            `damaged`,
-            true,
-          )
-        return result
-      }),
+      difference: `current source row`,
+      mutant: () =>
+        changingSource(driver, (source, next) => {
+          const result = source.update(next)
+          if (last(next))
+            Reflect.set(
+              Reflect.get(source.collection.get(next.id), `config`) as object,
+              `damaged`,
+              true,
+            )
+          return result
+        }),
     },
     {
       name: `a source returns a damaged copy of its current row`,
       history: object,
-      mutant: returningDamagedCurrentRow(driver, (row) => ({
-        ...row,
-        damaged: true,
-      })),
+      difference: `current source row`,
+      mutant: () =>
+        returningDamagedCurrentRow(driver, (row) => ({
+          ...row,
+          damaged: true,
+        })),
+    },
+    // Each of these damages one retained value that no other reader holds.
+    {
+      name: `a source damages only the copy of its initial row that it returned`,
+      history: object,
+      difference: `initial Collection.get`,
+      mutant: () => damagingInitialCopies(driver),
+    },
+    {
+      name: `a source damages only the copy of a change value that it delivered`,
+      history: object,
+      difference: `change.value`,
+      mutant: () => damagingChangeValueCopies(driver),
     },
     {
       name: `a binding damages a Date that the source admitted`,
       history: cell({ shape: `user-values` }),
-      mutant: writingIntoSource(driver, (row) => {
-        const when: unknown = Reflect.get(Object(row.config), `when`)
-        if (when instanceof Date) when.setTime(0)
-      }),
+      difference: `current source row`,
+      mutant: () =>
+        writingIntoSource(driver, (row) => {
+          const when: unknown = Reflect.get(Object(row.config), `when`)
+          if (when instanceof Date) when.setTime(0)
+        }),
     },
     {
       name: `a binding swaps a borrowed container for an equal clone`,
       history: object,
-      mutant: writingIntoSource(driver, (row) => {
-        row.config = equalClone(row.config)
-      }),
+      difference: `current source row`,
+      mutant: () =>
+        writingIntoSource(driver, (row) => {
+          row.config = equalClone(row.config)
+        }),
     },
     {
       name: `a binding splits a shared nested object into equal copies`,
       history: cell({ shape: `aliases` }),
-      mutant: writingIntoSource(driver, (row) => {
-        const config = row.config as { left: unknown; right: unknown }
-        if (config.left === config.right)
-          config.right = equalClone(config.right)
-      }),
+      difference: `current source row`,
+      mutant: () =>
+        writingIntoSource(driver, (row) => {
+          const config = row.config as { left: unknown; right: unknown }
+          if (config.left === config.right)
+            config.right = equalClone(config.right)
+        }),
     },
     {
       name: `a binding caches a copy by container object across rows`,
       history: cell({ peers: true }),
-      mutant: cachingCopies(driver, false),
+      difference: `complete current keys`,
+      mutant: () => cachingCopies(driver, false),
     },
     {
+      // A binding that publishes live rows is already wrong at the first
+      // detached copy, so its earlier live row fails before the current rows.
       name: `a binding caches a copy by container object across versions`,
       history: cell({ peers: true, later: `shared` }),
-      mutant: cachingCopies(driver, true),
+      difference: /^(?:current framework row|earlier published live row)/,
+      mutant: () => cachingCopies(driver, true),
     },
     {
       name: `a binding turns a null-prototype container into an ordinary one`,
       history: cell({ shape: `null-prototype` }),
-      mutant: replacingRows(driver, (row) => ({
-        ...row,
-        config: { ...(row.config as object) },
-      })),
+      difference: `current framework row`,
+      mutant: () =>
+        replacingRows(driver, (row) => ({
+          ...row,
+          config: { ...(row.config as object) },
+        })),
     },
     {
       name: `a binding turns a class instance into a plain object`,
       history: cell({ shape: `user-values` }),
-      mutant: replacingRows(driver, (row) => {
-        const config = row.config as { box: object }
-        return { ...row, config: { ...config, box: { ...config.box } } }
-      }),
+      difference: `current framework row`,
+      mutant: () =>
+        replacingRows(driver, (row) => {
+          const config = row.config as { box: object }
+          return { ...row, config: { ...config, box: { ...config.box } } }
+        }),
     },
     // A snapshot row must keep its value; a live row must keep following
     // the source, so a detached copy is wrong only for a live binding.
@@ -1451,35 +1830,58 @@ export function rowSnapshotMutants(
       ? {
           name: `a live-row binding hands out rows that stop following the source`,
           history: object,
-          mutant: replacingRows(driver, (row) => ({ ...row })),
+          difference: `earlier published live row`,
+          mutant: () => replacingRows(driver, (row) => ({ ...row })),
         }
       : {
           name: `a binding damages a row it published at an earlier cut`,
           history: object,
-          mutant: mutatingEarlierRows(driver),
+          difference: `earlier published row`,
+          mutant: () => mutatingEarlierRows(driver),
         },
+    {
+      name: `a binding damages a keyed state row it published at an earlier cut`,
+      history: object,
+      difference: `earlier published keyed state row`,
+      mutant: () => mutatingEarlierStateRows(driver),
+    },
     {
       name: `a binding shows a stale keyed state row`,
       history: object,
-      mutant: {
+      difference: `keyed state row`,
+      mutant: () => ({
         ...driver,
         mount: (build) =>
           withResultState(driver.mount(build), (row) => ({
             ...row,
             value: -1,
           })),
-      },
+      }),
     },
     {
       name: `a binding keeps a deleted row in its result`,
       history: cell({ peers: true, membership: true }),
-      mutant: keepingDeletedRows(driver),
+      difference: `complete current result`,
+      mutant: () => keepingDeletedRows(driver),
     },
     {
       name: `a source damages the value of a delete change`,
       history: cell({ peers: true, membership: true }),
-      mutant: damagingDeletedRows(driver),
+      difference: `deleted change.value`,
+      mutant: () => damagingDeletedRows(driver),
     },
+    // A held optimistic edit has its own original. A source with no held path
+    // (a local-only source writes settled) has no such history.
+    ...(writes.includes(`optimistic`)
+      ? [
+          {
+            name: `an optimistic action returns a damaged original`,
+            history: cell({ writes: `optimistic` }),
+            difference: `mutation.original before`,
+            mutant: () => damagingHeldOriginals(driver),
+          },
+        ]
+      : []),
   ]
 }
 
@@ -1502,13 +1904,17 @@ export function registerRowSnapshotOracle(
 ): void {
   const histories = snapshotHistories(driver, writes)
   const id = driver.name.replace(/\W+/g, `-`).replace(/-$/, ``)
+  // The statement names the write paths that this registration runs.
+  const paths = writes
+    .map((path) => (path === `sync` ? `settled sync` : `held optimistic`))
+    .join(` or `)
   oracleProperty({
     id: `framework.${id}.row-snapshot`,
     owns,
     law: {
-      statement: `For every value shape in the grammar, one or two keys, each input form (callback, config, supplied Collection, findOne), each write path (settled sync or held optimistic), later writes that share containers across keys and versions, and inserted and deleted keys, framework materialization leaves borrowed Collection values intact: current and retained source rows, admitted change values (a deleted row's too), previous values and mutation originals keep their complete user values (own fields, Date times, class-instance and container prototypes) and keep holding the same container objects at the same paths with the same sharing; rows and keyed state rows that the binding published earlier keep their values, except that the data rows of a binding that publishes live rows follow the current source row of their key; and the binding's current rows and keyed state rows follow the current source rows.`,
+      statement: `For every value shape in the grammar (own fields, Date times, class instances, container prototypes, arrays with holes, undefined elements and own properties, negative zero, NaN, BigInt), one or two keys, each input form (callback, config, supplied Collection, findOne), each write path (${paths}), later writes that share containers across keys and versions, and inserted and deleted keys, framework materialization leaves borrowed Collection values intact: current and retained source rows, admitted change values (a deleted row's too), previous values and mutation originals keep their complete user values (own fields, Date times, class-instance and container prototypes) and keep holding the same container objects at the same paths with the same sharing; rows and keyed state rows that the binding published earlier keep their values, except that the data rows of a binding that publishes live rows follow the current source row of their key; and the binding's current rows and keyed state rows follow the current source rows.`,
       authority: `docs/guides/mutations.md immutable updates and PendingMutation.original; ChangeMessage.previousValue's previous row; packages/db/tests/conformance/contract.ts result law; maintainer decision, Kyle Mathews, 2026-12-18: object identity and sharing in borrowed values are user values a hook must not change (the virtual keys are not user values, and hook output identity stays free); maintainer decision, Kyle Mathews, 2026-12-18: a row already handed to the framework stays unchanged after later source writes, and a live row of a binding that publishes live rows (Solid's stable store rows, accepted design S2 in docs/contributing/oracle-reviews/2026-10-30-solid-native-store-review.md) follows the current source row instead.`,
-      limits: `One or two keys, three updates per key (a further update after inserts and deletes) and the value grammar of this module, at settled or held-handler cuts. Hook output identity and sharing are free. Core's normalization policy, arbitrary cycles, hidden symbols and callback atomicity are not judged; other settlement schedules belong to the optimistic-history owner.`,
+      limits: `One or two keys, three updates per key (a further update after inserts and deletes) and the value grammar of this module, at settled or held-handler cuts. Hook output identity and sharing are free. Core's normalization policy, arbitrary cycles, hidden symbols and callback atomicity are not judged; other settlement schedules belong to the optimistic-history owner. A live row whose key has left the source has no promised value, so the check skips it. The virtual keys are filtered at the root of every source row: a hook that writes one onto a borrowed source row is not observed (the virtual keys are not user values). Premises that the source owes (a returned original, an admitted symbol, a shared container, a reused reference) are checked outside the law; a source that breaks one is a driver error.`,
     },
     histories: {
       enumerated: histories,
@@ -1527,17 +1933,18 @@ export function registerRowSnapshotOracle(
           observe(`reach`, state)
       }),
     check: forwardAssertionJudgment,
-    calibrations: rowSnapshotMutants(driver).map(
-      ({ name, history, mutant }) => ({
+    calibrations: rowSnapshotMutants(driver, writes).map(
+      ({ name, history, difference, mutant }) => ({
         name,
         law: LAW,
+        difference,
         history: { enumerated: historyName(history) },
         driver: (
           plan: { history: SnapshotHistory },
           observe: (checkpoint: string, value: unknown) => void,
         ) =>
           recordAssertionJudgment(LAW, plan, observe, async () => {
-            await runRowSnapshotHistory(mutant, plan.history)
+            await runRowSnapshotHistory(mutant(), plan.history)
           }),
       }),
     ),
