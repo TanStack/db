@@ -480,12 +480,21 @@ export function registerIndexingConfigOracle(
           mountConfig: (build, opts) => {
             const error = realRejection(real, build, opts)
             const built = real.mountConfig(build, { autoIndex: `off` })
+            // Released once, at the first flush; later flushes and the
+            // unmount find nothing left to release.
+            let released = false
+            const release = () => {
+              if (released) return
+              released = true
+              built.unmount()
+            }
             return {
               ...built,
               flush: () => {
-                built.unmount()
+                release()
                 return Promise.reject(error)
               },
+              unmount: release,
             }
           },
         })),
@@ -618,15 +627,22 @@ function deferringReaderHook(
 }
 
 // The error the real hook raises for a bad config, for a calibration hook that
-// raises it at another moment.
+// raises it at another moment. Like the history's mount, this reads the
+// Collection: a hook with lazy signals (Angular) raises it at that first read.
+// The handle is released before the framework's next tick, so no effect of it
+// runs or reports the error again.
 function realRejection(
   real: LiveQueryDriver,
   ...[build, opts]: Parameters<LiveQueryDriver[`mountConfig`]>
 ): unknown {
+  let handle: LiveQueryHandle | undefined
   try {
-    real.mountConfig(build, opts).unmount()
+    handle = real.mountConfig(build, opts)
+    handle.collection()
   } catch (caught) {
     return caught
+  } finally {
+    handle?.unmount()
   }
   throw new Error(`the real hook admitted a bad indexing config`)
 }
@@ -652,17 +668,34 @@ function mutantDriver(
 }
 
 // A bad config's rejection leaves a window in which a hook that scheduled work
-// before it threw can still add a reader of the source. There is no handle to
-// flush, so the driver's own scheduler is flushed through a handle that reads
-// no source (a disabled query), and one task turn passes after it, which lets
-// a microtask, a framework effect or a timer of 0 ms run. This is a premise of
+// before it threw can still add a reader of the source. The driver's own
+// scheduler is flushed, and one task turn passes after it, which lets a
+// microtask, a framework effect or a timer of 0 ms run. This is a premise of
 // the reader comparison: it only gives deferred work time to appear.
-async function letDeferredWorkRun(driver: LiveQueryDriver): Promise<void> {
-  const idle = driver.mountDisabled()
-  try {
-    await idle.flush()
-  } finally {
-    idle.unmount()
+//
+// When the hook's mount threw, there is no handle, so the flush goes through a
+// handle that reads no source (a disabled query). A hook whose mount returned
+// a handle and threw at the first read of its Collection (Angular's
+// `injectLiveQuery` returns lazy signals) is flushed through that handle. Its
+// framework may report the same rejection again on that flush (Angular hands
+// the effect's cached error to its ErrorHandler); that one error object is
+// the rejection already judged, and any other error stays a driver error.
+async function letDeferredWorkRun(
+  driver: LiveQueryDriver,
+  handle: LiveQueryHandle | undefined,
+  rejection: unknown,
+): Promise<void> {
+  if (handle) {
+    await handle.flush().catch((error: unknown) => {
+      if (error !== rejection) throw error
+    })
+  } else {
+    const idle = driver.mountDisabled()
+    try {
+      await idle.flush()
+    } finally {
+      idle.unmount()
+    }
   }
   await new Promise((resolve) => setTimeout(resolve, 0))
 }
@@ -746,7 +779,7 @@ async function runIndexingConfigHistory(
         admission.rejected = true
         admission.error = caught
       }
-      await letDeferredWorkRun(driver)
+      await letDeferredWorkRun(driver, handle, admission.error)
       law(() => expectIndexingAdmission(admission, settings))
       law(() =>
         expect(stage, `the stage that rejects a bad config`).toBe(`mount`),
