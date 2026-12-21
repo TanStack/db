@@ -888,6 +888,7 @@ export async function runPublicFieldOverlapStages(
           query: (typeof mounted)[number]
           rows: unknown
           state: ReadonlyMap<unknown, unknown> | undefined
+          readError: unknown
         }> = []
         for (const mountedQuery of mounted) {
           try {
@@ -897,13 +898,15 @@ export async function runPublicFieldOverlapStages(
           }
           let rows: unknown
           let state: ReadonlyMap<unknown, unknown> | undefined
+          let readError: unknown
           try {
             rows = mountedQuery.handle.read()
             state = mountedQuery.handle.readState?.()
           } catch (error) {
+            readError = error
             runtimeErrors.push(error)
           }
-          reads.push({ query: mountedQuery, rows, state })
+          reads.push({ query: mountedQuery, rows, state, readError })
           const selected = expectedSelectedPublicFieldOverlap(
             mountedQuery.cell,
             version,
@@ -936,7 +939,21 @@ export async function runPublicFieldOverlapStages(
           expect(reads, `${label}: a mounted query`).not.toHaveLength(0)
           return 0
         })
-        for (const { query: read, rows, state } of reads) {
+        for (const { query: read, rows, state, readError } of reads) {
+          // A read that threw has no rows to compare. It fails under its own
+          // detail, so no calibration that names a row comparison of this
+          // query can be satisfied by a read failure.
+          if (readError !== undefined) {
+            check(
+              `${version}:result`,
+              () => {
+                expect(readError, `${label}: query reads`).toBeUndefined()
+                return 0
+              },
+              `query ${read.number} read`,
+            )
+            continue
+          }
           const selected = expectedSelectedPublicFieldOverlap(
             read.cell,
             version,
@@ -1476,7 +1493,7 @@ export function registerPublicFieldOracle(
             ? { ...row, wrapper: { toString: wrapper.toString } }
             : row
         }),
-        /\d:result\/query 1/,
+        /\d:result\/query 1(?! read)/,
       ),
       calibration(
         `a dotted alias drops its siblings in its keyed state rows`,
@@ -1496,7 +1513,7 @@ export function registerPublicFieldOracle(
         `a binding keeps the full length of a borrowed array`,
         overlapHistory(`toString`, `dotted-array-length`),
         replacingRows(() => (row) => ({ ...row, toString: [0, 0, 0] })),
-        /\d:result\/query 1/,
+        /\d:result\/query 1(?! read)/,
       ),
       calibration(
         `a binding replaces a borrowed array subclass with a plain array`,
@@ -1508,7 +1525,7 @@ export function registerPublicFieldOracle(
             wrapper: { ...wrapper, toString: Array.from(wrapper.toString) },
           }
         }),
-        /\d:result\/query 1/,
+        /\d:result\/query 1(?! read)/,
       ),
       calibration(
         `a binding writes through into the borrowed source row`,
@@ -1641,7 +1658,7 @@ export function registerPublicFieldOracle(
           ),
         },
         damagingEarlierQueries((row) => ({ ...row, version: -1 })),
-        /1:result\/query 1\b/,
+        /1:result\/query 1(?! read)\b/,
       ),
       calibration(
         `a binding that mounts the second query of a kept chain writes through into the borrowed source row`,
@@ -1671,7 +1688,7 @@ export function registerPublicFieldOracle(
               `a binding drops the fields of a functional selection at the toString destination`,
               overlapHistory(`toString`, `functional`),
               replacingRows(() => (row) => ({ ...row, toString: undefined })),
-              /\d:result\/query 1/,
+              /\d:result\/query 1(?! read)/,
             ),
           ]),
     ],

@@ -674,10 +674,19 @@ function expectSnapshots(cut: Cut): ReadonlyArray<string> {
     else continue
     reached.push(`published-row`)
   }
-  // Each object is recorded once, under the first path that showed it. A
-  // keyed state row is a snapshot row for every binding, so it has its own
-  // name: a comparison that fails for it names the keyed state path.
-  const known = new Set(published.map((earlier) => earlier.actual))
+  // Each object is recorded once per rule, under the first path that showed
+  // it. A keyed state row is a snapshot row for every binding, so it has its
+  // own name: a comparison that fails for it names the keyed state path. A
+  // live-row binding that shows one object as a data row and as a keyed state
+  // row owes both rules for it, so live and snapshot records stay apart.
+  const known = {
+    live: new Set(
+      published.filter((e) => e.live).map((earlier) => earlier.actual),
+    ),
+    snapshot: new Set(
+      published.filter((e) => !e.live).map((earlier) => earlier.actual),
+    ),
+  }
   for (const [id, shownRow, kind] of [
     ...rows.map(
       (row) => [row.id, row, cut.liveRows ? `live row` : `row`] as const,
@@ -685,18 +694,21 @@ function expectSnapshots(cut: Cut): ReadonlyArray<string> {
     ...[...state!].map(
       ([key, row]) => [String(key), row, `keyed state row`] as const,
     ),
-  ])
-    if (!known.has(shownRow)) {
-      known.add(shownRow)
+  ]) {
+    const live = kind === `live row`
+    const seen = live ? known.live : known.snapshot
+    if (!seen.has(shownRow)) {
+      seen.add(shownRow)
       published.push({
         id,
-        live: kind === `live row`,
+        live,
         label: `earlier published ${kind} ${id}`,
         actual: shownRow,
         expected: rowFacts(shownRow),
         held: [],
       })
     }
+  }
   return reached
 }
 
@@ -1839,6 +1851,43 @@ export function rowSnapshotMutants(
           difference: `earlier published row`,
           mutant: () => mutatingEarlierRows(driver),
         },
+    // A live-row binding that shows its live data rows as its keyed state
+    // rows: the data rows follow the source as they may, but an earlier
+    // keyed state row then changes too, which only the snapshot comparison of
+    // an earlier published keyed state row rejects.
+    ...(driver.publishesLiveRows === true
+      ? [
+          {
+            name: `a live-row binding shows its live data rows as its keyed state rows`,
+            history: object,
+            difference: `earlier published keyed state row`,
+            mutant: () => ({
+              ...driver,
+              mount: (build: Parameters<LiveQueryDriver[`mount`]>[0]) => {
+                const handle = driver.mount(build)
+                return {
+                  ...handle,
+                  current: () => {
+                    const result = handle.current()
+                    const rows = result.data as ReadonlyArray<{ id: unknown }>
+                    return {
+                      ...result,
+                      state: new Map(
+                        [...result.state!].map(([key, row]) => [
+                          key,
+                          rows.find(
+                            (data) => String(data.id) === String(key),
+                          ) ?? row,
+                        ]),
+                      ),
+                    }
+                  },
+                }
+              },
+            }),
+          },
+        ]
+      : []),
     {
       name: `a binding damages a keyed state row it published at an earlier cut`,
       history: object,

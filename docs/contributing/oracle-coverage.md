@@ -8184,7 +8184,7 @@ row, and a damaged local original. (A local source that returns no original
 fails only a source premise, so it is no longer a calibration of this law; the
 premise stays.) Calibrations that only one comparison rejects cover the
 retained initial row, a change value, an earlier published keyed `state` row
-(Solid too) and the held `mutation.original`. Others densify array holes, drop
+(Solid too) and the held `mutation.original`. On Solid, a binding that shows its live data rows as its keyed state rows is rejected too, because a keyed state row keeps the snapshot rule even when it is the same object as a live data row. Others densify array holes, drop
 an array's own property, and turn -0 into 0, NaN into null or a BigInt into a
 number. The others damage only a `previousValue`, a nested
 source object, a Date or a deleted row; cache copies by container across rows
@@ -8300,7 +8300,7 @@ query over a target of the other kind (a dotted value written into an array, a
 length written into an object) has no stated result and is not run. The
 twelve functional overlap cells run for the bindings that compare no query
 identity (Vue, Solid, Svelte, Angular); React and Preact reject them with
-`UnhashableQueryIRError`. Fourteen to sixteen calibrations per driver, each
+`UnhashableQueryIRError`. Nineteen to twenty-one calibrations per driver, each
 naming the comparison that rejects it, cover both inputs, array cells,
 write-through, a redefined descriptor, a stale key, a dropped own-undefined
 field, a changed published row or keyed state row, keyed state rows that drop
