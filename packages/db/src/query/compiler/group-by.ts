@@ -1,9 +1,4 @@
-import {
-  filter,
-  groupBy,
-  map,
-  serializeValue,
-} from '@tanstack/db-ivm'
+import { filter, groupBy, map, serializeValue } from '@tanstack/db-ivm'
 import {
   ConditionalSelect,
   Func,
