@@ -9,6 +9,7 @@ import {
   diamondReaderFirstState,
   driver,
   historyArb,
+  inTransactionSeededState,
   model,
   readerFirstStates,
   withReaderFirstOpening,
@@ -95,14 +96,13 @@ transactions of up to four writes. The joined reader has two more paths, the
 client's deferred start: inside the first transaction's `mutate()` callback,
 before its writes, or inside a change publication of another Collection,
 before the transactions. On these paths the client's binding builds the
-reader with `createLiveQueryCollection`. A reader that starts inside the
-first transaction starts over empty sources. Over existing rows, such a
-reader owes what it owes outside a transaction: the rows when it was
-created, then one batch for the transaction (decision by Kyle Mathews,
-GitHub KyleAMathews, 2026-12-10). An Effect does that. A subscriber shows
-only the rows after the write, a known defect (#2547), and this model counts
-every batch inside the first transaction toward it, so it cannot judge that
-start yet. A write sets or deletes one
+reader with `createLiveQueryCollection`. Over existing rows, a reader that starts
+inside the first transaction owes what it owes outside a transaction: the rows
+when it was created, then one batch for the transaction (decision by Kyle
+Mathews, GitHub KyleAMathews, 2026-12-10; #2547). The driver observes the
+`start` checkpoint immediately after creating both readers inside `tx.mutate()`
+and before the transaction's writes, so both a subscriber and an Effect must
+emit the rows present at creation and then emit the transaction's single batch. A write sets or deletes one
 of two keys; the driver turns it into an insert, update, or delete from the
 history alone. One set of constructed histories opens with B's write before
 A's in a chain, once for each path that built `inner`, and once in a
@@ -142,13 +142,14 @@ describe(`live-query dependency publication`, () => {
     law: {
       statement: `After each optimistic transaction, a live-query Collection or Effect that reads another live-query Collection has published at most one change batch, exactly one when its rows changed, and its rows equal the full join of its source Collections' rows, however each live-query Collection was built.`,
       authority: `The scheduler's single-batch promise (#628), graph turn step 7 of src/query/live/ARCHITECTURE.md, the glossary's atomic publication, and the source-health law that a live-query Collection's behavior does not depend on how it was built.`,
-      limits: `One optimistic transaction that never commits, checked after each transaction's mutate() call, over two ready local source Collections that may hold rows when readers start before the transactions, two keys, a full join through one level of live-query nesting (chain or diamond), the four public construction paths (a wrapper that builds a new sync object without the options' symbol keys is outside them, decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-10), and a reader started before the transactions or by the client's deferred start inside a transaction or a change publication; includes, pooled live queries, and sync transactions are outside it. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no transaction deletes one source's key beside a write that sets it on the other source, a separate join defect that the known-defects witness keeps open.`,
+      limits: `One optimistic transaction that never commits, checked after each transaction's mutate() call, over two ready local source Collections that may hold rows when readers start before the transactions or inside the first transaction (before its writes, #2547), two keys, a full join through one level of live-query nesting (chain or diamond), the four public construction paths (a wrapper that builds a new sync object without the options' symbol keys is outside them, decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-10), and a reader started before the transactions or by the client's deferred start inside a transaction or a change publication; includes, pooled live queries, and sync transactions are outside it. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no transaction deletes one source's key beside a write that sets it on the other source, a separate join defect that the known-defects witness keeps open.`,
     },
     owns: [
       `src/query/live/collection-registry.ts`,
       `src/query/live/graph-scheduler.ts`,
       `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.scheduleGraphRun`,
       `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.getSyncConfig`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.subscribeToAllCollections`,
     ],
     histories: {
       arbitrary: historyArb,
@@ -158,6 +159,7 @@ describe(`live-query dependency publication`, () => {
         ...Object.values(readerFirstStates),
         diamondReaderFirstState,
         ...Object.values(deferredStartStates),
+        inTransactionSeededState,
       ],
       constructed: [
         ...constructions.map((inner) => ({
@@ -180,21 +182,30 @@ describe(`live-query dependency publication`, () => {
         ...deferredStarts.map((joined) => ({
           name: `joined reader started by ${joined}, inner client`,
           enters: [deferredStartStates[joined]],
-          // Before the transactions, a source row that the deferred inner
-          // query must load when it starts. Inside the first transaction,
-          // the grammar starts over empty sources.
+          // A source row that the deferred inner query loads when it starts.
           build: (generated: History): History => ({
             ...generated,
             inner: `client`,
             joined,
             seed:
-              joined === `preload-in-transaction`
-                ? []
-                : generated.seed.length > 0
-                  ? generated.seed
-                  : [{ source: `A`, key: 1, value: 0 }],
+              generated.seed.length > 0
+                ? generated.seed
+                : [{ source: `A`, key: 1, value: 0 }],
           }),
         })),
+        {
+          name: `joined reader started in a transaction over seeded sources, inner standalone`,
+          enters: [inTransactionSeededState],
+          build: (generated: History): History => ({
+            ...generated,
+            inner: `standalone`,
+            joined: `preload-in-transaction`,
+            seed:
+              generated.seed.length > 0
+                ? generated.seed
+                : [{ source: `A`, key: 1, value: 0 }],
+          }),
+        },
       ],
     },
     model,
