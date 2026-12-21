@@ -22,7 +22,8 @@
  *
  * - empty and all-null inputs, where SQL aggregates return `null` or `0`;
  * - columns the collection reads through `parse`, which PostgREST never sees;
- * - `min`/`max`, which TanStack DB computes with JavaScript comparisons;
+ * - `min`/`max`, which TanStack DB computes in its sorting order, so text
+ *   compares by code unit where Postgres uses its collation;
  * - `limit`, `offset`, and `findOne` on the single aggregate row, including
  *   PostgreSQL null counts: unlimited LIMIT and zero OFFSET;
  * - a filter PostgREST cannot express, such as `eq(upper(label), 'A')`;
@@ -39,8 +40,7 @@
  * Limits:
  *
  * - one table;
- * - the aggregates `count`, `sum`, `avg`, `min`, and `max`, with `min` and
- *   `max` only over columns that hold no text (see ORDERABLE_COLUMNS);
+ * - the aggregates `count`, `sum`, `avg`, `min`, and `max`;
  * - small integers and decimals that doubles represent exactly, so the
  *   comparison is exact and does not round averages;
  * - no grouped, joined, or computed queries. Those take TanStack DB's path on
@@ -100,12 +100,6 @@ const COLUMNS = [
   `amount`,
 ] as const
 export type Column = (typeof COLUMNS)[number]
-// TanStack DB orders a null as 0 in `min` and `max`, and JavaScript compares
-// text with 0 inconsistently (`'a' < 0` and `0 < 'a'` are both false), so its
-// result over a text column with nulls depends on row order. That is a
-// @tanstack/db defect recorded in docs/contributing/oracle-coverage.md, so
-// `min` and `max` are generated only over columns that hold no text.
-const ORDERABLE_COLUMNS = COLUMNS.filter((column) => column !== `label`)
 const CONVERTED_COLUMNS: ReadonlyArray<Column> = [
   `recorded_at`,
   `big_count`,
@@ -205,7 +199,7 @@ const aggregate: fc.Arbitrary<Aggregate> = fc.oneof(
     weight: 1,
     arbitrary: fc.record({
       fn: fc.constantFrom(`min` as const, `max` as const),
-      column: fc.constantFrom(...ORDERABLE_COLUMNS),
+      column: fc.constantFrom(...COLUMNS),
     }),
   },
   {

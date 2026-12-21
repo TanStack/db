@@ -14,7 +14,7 @@ import {
 } from '../ir.js'
 import { isRefProxy } from '../builder/ref-proxy-identity.js'
 import { deepEquals, isTemporal } from '../../utils.js'
-import { normalizedKey } from '../../utils/comparison.js'
+import { makeComparator, normalizedKey } from '../../utils/comparison.js'
 import {
   AggregateFunctionNotInSelectError,
   NonAggregateExpressionNotInGroupByError,
@@ -45,6 +45,7 @@ import type {
   BasicExpression,
   GroupBy,
   Having,
+  OrderByDirection,
   Select,
   SelectValueExpression,
 } from '../ir.js'
@@ -619,22 +620,51 @@ function expressionsEqual(expr1: any, expr2: any): boolean {
   }
 }
 
-/** The value a min or max compares: strings, numbers, Dates, and bigints keep
- * their type, and anything else becomes a number. */
+type AggregateInput = (entry: [string, NamespacedRow]) => unknown
+
+/** The value an aggregate reads: its argument's own value, which a min or max
+ * also keys exactly (see `exactInputs` in `processGroupBy`). */
 function minMaxInput(
   compiledExpr: (row: NamespacedRow) => unknown,
-): (entry: [string, NamespacedRow]) => string | number | bigint | Date {
-  return ([, namespacedRow]) => {
-    const value = compiledExpr(namespacedRow)
-    if (
-      typeof value === `number` ||
-      typeof value === `string` ||
-      typeof value === `bigint` ||
-      value instanceof Date
-    ) {
-      return value
-    }
-    return value != null ? Number(value) : 0
+): AggregateInput {
+  return ([, namespacedRow]) => compiledExpr(namespacedRow)
+}
+
+/** A max (`asc`) or min (`desc`) is the value that sorts last in that order
+ * with nulls first, as a default `orderBy` sorts. Null and undefined win only
+ * when a group has no other value, as SQL's max() and min() skip NULL. Strings
+ * compare by code unit, the comparator's default and SQLite's BINARY
+ * collation. */
+function extremeAggregate(input: AggregateInput, direction: OrderByDirection) {
+  const compare = makeComparator({ direction, nulls: `first` })
+  return {
+    preMap: input,
+    reduce: (values: Array<[unknown, number]>) => {
+      let extreme: unknown
+      for (const [value] of values) {
+        if (compare(value, extreme) > 0) extreme = value
+      }
+      return extreme
+    },
+  }
+}
+
+/** A sum or average skips null and undefined, as SQL does, and reads every
+ * other value as a number. A group with no other value gives undefined. */
+function totalAggregate(input: AggregateInput, average: boolean) {
+  return {
+    preMap: input,
+    reduce: (values: Array<[unknown, number]>) => {
+      let total = 0
+      let count = 0
+      for (const [value, multiplicity] of values) {
+        if (value != null) {
+          total += Number(value) * multiplicity
+          count += multiplicity
+        }
+      }
+      return count === 0 ? undefined : average ? total / count : total
+    },
   }
 }
 
@@ -642,42 +672,22 @@ function minMaxInput(
  * Helper function to get an aggregate function based on the Agg expression
  */
 function getAggregateFunction(aggExpr: Aggregate) {
-  // Pre-compile the value extractor expression
-  const compiledExpr = compileExpression(aggExpr.args[0]!)
+  // Every aggregate reads its argument's own value.
+  const input = minMaxInput(compileExpression(aggExpr.args[0]!))
 
-  // Create a value extractor function for the expression to aggregate
-  const valueExtractor = ([, namespacedRow]: [string, NamespacedRow]) => {
-    const value = compiledExpr(namespacedRow)
-    // Ensure we return a number for numeric aggregate functions
-    if (typeof value === `number`) {
-      return value
-    }
-    return value != null ? Number(value) : 0
-  }
-
-  const valueExtractorForMinMax = minMaxInput(compiledExpr)
-
-  // Create a raw value extractor function for the expression to aggregate
-  const rawValueExtractor = ([, namespacedRow]: [string, NamespacedRow]) => {
-    return compiledExpr(namespacedRow)
-  }
-
-  // Read the operators here: a top-level destructure counts as a side
-  // effect and would keep them in bundles that never aggregate.
-  const { sum, count, avg, min, max } = groupByOperators
-
-  // Return the appropriate aggregate function
   switch (aggExpr.name.toLowerCase()) {
     case `sum`:
-      return sum(valueExtractor)
+      return totalAggregate(input, false)
     case `count`:
-      return count(rawValueExtractor)
+      // Read the operator here: a top-level read counts as a side effect and
+      // would keep it in bundles that never aggregate.
+      return groupByOperators.count(input)
     case `avg`:
-      return avg(valueExtractor)
+      return totalAggregate(input, true)
     case `min`:
-      return min(valueExtractorForMinMax)
+      return extremeAggregate(input, `desc`)
     case `max`:
-      return max(valueExtractorForMinMax)
+      return extremeAggregate(input, `asc`)
     default:
       throw new UnsupportedAggregateFunctionError(aggExpr.name)
   }

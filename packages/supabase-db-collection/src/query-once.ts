@@ -48,12 +48,12 @@ type ServerAggregate = SerializedExpression & { type: 'agg' }
  * rows, with these rules (see `getAggregateFunction` in @tanstack/db):
  *
  * - no matching rows give no result row, where SQL gives one;
- * - `count` counts the non-null values, as SQL does;
- * - `sum` adds a null as 0, so an all-null column sums to 0, not null;
- * - `avg` divides that sum by the number of matching rows, nulls included.
+ * - `count`, `sum`, and `avg` skip nulls, as SQL does, and a `sum` or `avg`
+ *   with no other value is `undefined` where SQL gives null;
+ * - `avg` is a double, where PostgreSQL's average of integers is a numeric.
  *
  * So the request also counts the matching rows, and asks for each average as
- * a sum.
+ * a sum and a count of its non-null values, which it divides here.
  */
 async function executeServerAggregate(
   supabase: SupabaseClient,
@@ -67,8 +67,12 @@ async function executeServerAggregate(
     a: { type: 'agg', name: 'count', args: [] },
   }
   entries.forEach(([, aggregate], index) => {
-    select[`a${index}`] =
-      aggregate.name === 'avg' ? { ...aggregate, name: 'sum' } : aggregate
+    if (aggregate.name === 'avg') {
+      select[`a${index}`] = { ...aggregate, name: 'sum' }
+      select[`b${index}`] = { ...aggregate, name: 'count' }
+    } else {
+      select[`a${index}`] = aggregate
+    }
   })
   const [row] = (await executeQuery(supabase, {
     from: ir.from,
@@ -76,18 +80,14 @@ async function executeServerAggregate(
     select,
   })) as Array<Record<string, number | null>>
   // An aggregate select always answers with one row.
-  const rows = row!.a ?? 0
-  if (rows === 0) return ir.singleResult ? undefined : []
+  if (!row!.a) return ir.singleResult ? undefined : []
 
-  const result: Record<string, number | null> = {}
+  const result: Record<string, number | undefined> = {}
   entries.forEach(([alias, { name }], index) => {
-    const value = row![`a${index}`] ?? null
+    // A null sum has no non-null value, so its average has none either.
+    const value = row![`a${index}`] ?? undefined
     result[alias] =
-      name === 'count'
-        ? value
-        : name === 'sum'
-          ? (value ?? 0)
-          : (value ?? 0) / rows
+      name === 'avg' && value !== undefined ? value / row![`b${index}`]! : value
   })
   return ir.singleResult ? result : [result]
 }

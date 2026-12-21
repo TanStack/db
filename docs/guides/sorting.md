@@ -99,6 +99,10 @@ results across these paths.
    [SQLite's storage-class order](https://www.sqlite.org/datatype3.html#sort_order).
    The same rule puts `[2]` before `["1"]`.
 
+The `min` and `max` aggregates use this order, with strings in code-unit
+order, and skip `null` and `undefined` (see
+[aggregate functions](./live-queries.md#minvalue-maxvalue)).
+
 Storage can need an order where a query has no portable content order.
 A scan can order binary values by runtime identity. An index can order their
 contents. Two incompatible Temporal types can throw in a scan even though an
