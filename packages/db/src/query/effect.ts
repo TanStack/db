@@ -735,8 +735,11 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
 
       const lazyCallbacks = this.lazySourcesCallbacks[sourceId]
       if (lazyCallbacks) {
-        lazyCallbacks.setDemand = (plan: LazyDemandPlan, keys: Set<unknown>) =>
-          this.setDemand(subscription, plan, keys)
+        lazyCallbacks.setDemand = (
+          plan: LazyDemandPlan,
+          keys: ReadonlySet<unknown>,
+        ) => this.setDemand(subscription, plan, keys)
+        lazyCallbacks.readonlyKeys = true
         for (const plan of lazyCallbacks.plans ?? []) {
           if (plan.initialKeys.size > 0) {
             lazyCallbacks.setDemand(plan, plan.initialKeys)
@@ -945,7 +948,7 @@ class EffectPipelineRunner<TRow extends object, TKey extends string | number> {
   private setDemand(
     subscription: CollectionSubscription,
     plan: LazyDemandPlan,
-    keys: Set<unknown>,
+    keys: ReadonlySet<unknown>,
   ): void {
     const demand = (this.demand ??= new plan.SubsetDemandController())
     const update = demand.setDemand(subscription, plan, keys)

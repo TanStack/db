@@ -29,7 +29,6 @@ import {
   ConditionalSelect,
   IncludesSubquery,
   PropRef,
-  Value as ValClass,
   collectCollectionSources,
   collectPropRefs,
   getFromSources,
@@ -50,15 +49,15 @@ import {
   INCLUDES_ROUTING,
   ROW_METADATA,
   attachRouteMetadataToResult,
-  getNamespacedRouteMetadata,
-  getRoutedScalarMetadata,
+  getRouteMetadata,
   getSourceMetadata,
   isPublicContainer,
   stripInternalCallbackMetadata,
   stripInternalRouteMetadata,
+  unwrapRoutedValue,
   wrapInputRow,
 } from './route-metadata.js'
-import { processSelect } from './select.js'
+import { compileSelect, processSelect, unwrapValue } from './select.js'
 import type { RowMetadata } from './route-metadata.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
 import type { IncludesRuntime } from '../live/includes-runtime.js'
@@ -493,7 +492,6 @@ function compileQueryInternal(
     pipeline = parentRuntime.compiler.filterByParentCorrelation(
       pipeline,
       childCorrelationField,
-      mainSource,
     )
   }
 
@@ -586,57 +584,30 @@ function compileQueryInternal(
   )
   const sourceAliases = [...sourceBindings.keys()]
   const unionRows = query.from.type === `unionAll`
-  // Process the SELECT clause early - always create $selected
-  // This eliminates duplication and allows for DISTINCT implementation
+  // Each projection evaluates against the original namespace, then adds
+  // $selected for DISTINCT and ORDER BY. Aggregates project per group.
   if (query.fnSelect) {
-    // Handle functional select - apply the function to transform the row
-    pipeline = pipeline.pipe(
-      map(([key, namespacedRow]) => {
-        const callbackRow = stripInternalCallbackMetadata(
-          namespacedRow,
-        ) as NamespacedRow
-        const selectResults = query.fnSelect!(callbackRow)
-        validateFnSelectResult(selectResults)
-        let selected = selectResults
-        const routing = (namespacedRow as any)[INCLUDES_ROUTING]
-        if (routing && isPublicContainer(selectResults)) {
-          selected = copySelectedRow(selectResults)
-          selected[INCLUDES_ROUTING] = routing
-        }
-        return [
-          key,
-          {
-            ...namespacedRow,
-            $selected: selected,
-          },
-        ]
-      }),
-    )
+    pipeline = processSelect(pipeline, (row) => {
+      const selected = query.fnSelect!(
+        stripInternalCallbackMetadata(row) as NamespacedRow,
+      )
+      validateFnSelectResult(selected)
+      const routing = (row as Record<PropertyKey, unknown>)[INCLUDES_ROUTING]
+      if (!routing || !isPublicContainer(selected)) return selected
+      const result = copySelectedRow(selected)
+      result[INCLUDES_ROUTING] = routing
+      return result
+    })
   } else if (query.select) {
-    // An aggregate query computes its select values from each group, so it
-    // does not project rows first.
-    if (!selectHasAggregates && !(query.groupBy && query.groupBy.length > 0))
-      pipeline = processSelect(pipeline, query.select, allInputs)
+    if (!selectHasAggregates && !query.groupBy?.length)
+      pipeline = processSelect(pipeline, compileSelect(query.select))
   } else {
-    // If no SELECT clause, create $selected with the main table data
-    pipeline = pipeline.pipe(
-      map(([key, namespacedRow]) => {
-        const routedScalar = getRoutedScalarMetadata(namespacedRow)
-        const selectResults =
-          isUnionFrom && routedScalar
-            ? routedScalar.value
-            : !isUnionFrom && !query.join && !query.groupBy
-              ? namespacedRow[mainSource]
-              : namespacedRow
-
-        return [
-          key,
-          {
-            ...namespacedRow,
-            $selected: selectResults,
-          },
-        ] as [string, typeof namespacedRow & { $selected: any }]
-      }),
+    pipeline = processSelect(pipeline, (row) =>
+      isUnionFrom
+        ? unwrapRoutedValue(row)
+        : query.join || query.groupBy
+          ? row
+          : row[mainSource],
     )
   }
 
@@ -736,23 +707,20 @@ function compileQueryInternal(
   // batches each key's retractions before its insertions (topKBatch), and
   // materialized relations reduce by public key, so other queries keep their
   // compiled rows.
-  if (!selectHasAggregates && query.distinct) {
-    pipeline = canonicalizeSelectedRows(
-      pipeline,
-      query,
-      mainSource,
-      parentKeyStream !== undefined,
-    )
-  }
-
-  // Process the DISTINCT clause if it exists
   if (query.distinct) {
+    if (!selectHasAggregates)
+      pipeline = canonicalizeSelectedRows(
+        pipeline,
+        query,
+        parentKeyStream !== undefined,
+      )
+
     pipeline = pipeline.pipe(distinct(([_key, row]) => row.$selected))
   }
 
   const metadataSource = query.select
     ? getWholeRowSourceAliases(query.select)
-    : query.from.type === `unionAll`
+    : unionRows
       ? undefined
       : query.join
         ? []
@@ -795,9 +763,7 @@ function compileQueryInternal(
         ? attachVirtualPropsToSelected(selectedValue, metadata)
         : selectedValue,
     )
-    const route = parentKeyStream
-      ? getNamespacedRouteMetadata(row, mainSource)
-      : undefined
+    const route = parentKeyStream ? getRouteMetadata(row) : undefined
     return [
       key,
       [
@@ -833,10 +799,7 @@ function compileQueryInternal(
       parentKeyStream &&
       parentRuntime &&
       (resultLimit !== undefined || query.offset !== undefined)
-        ? parentRuntime.compiler.buildIncludesGroupKeyFn(
-            mainSource,
-            valueIdentity,
-          )
+        ? parentRuntime.compiler.buildIncludesGroupKeyFn(valueIdentity)
         : undefined
 
     const ordered = processOrderBy(
@@ -927,16 +890,13 @@ function bindSourceInputs(
 function canonicalizeSelectedRows(
   pipeline: NamespacedAndKeyedStream,
   query: QueryIR,
-  mainSource: string,
   isIncludedRelation: boolean,
 ): NamespacedAndKeyedStream {
   const compiledOrder = (query.orderBy ?? []).map(({ expression }) =>
     compileExpression(expression),
   )
   const signature = (row: any) => {
-    const route = isIncludedRelation
-      ? getNamespacedRouteMetadata(row, mainSource)
-      : undefined
+    const route = isIncludedRelation ? getRouteMetadata(row) : undefined
     return {
       value: row.$selected,
       routing: row.$selected?.[INCLUDES_ROUTING],
@@ -1358,7 +1318,7 @@ function processUnionAll(
           branchKey,
           metadata != null && isPublicContainer(routedRow)
             ? Object.assign(copySelectedRow(routedRow), {
-                [ROW_METADATA]: metadata ?? null,
+                [ROW_METADATA]: metadata,
               })
             : routedRow,
         ] as [string, Record<string, any>]
@@ -1407,12 +1367,6 @@ function encodeKeyForUnionBranch(key: unknown): string {
       ? String(key)
       : JSON.stringify(key)
   return `${type}:${value}`
-}
-
-// Only compiler-created Value instances are wrappers; user rows may have
-// ordinary `type` and `value` fields with the same shape.
-function unwrapValue(value: any): any {
-  return value instanceof ValClass ? value.value : value
 }
 
 // A nullish spread contributes no properties. Keep source order so the last

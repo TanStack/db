@@ -4,12 +4,31 @@
  * packages/db/tests/conformance/; this file supplies Vue's conformance
  * driver and the hook those oracles judge.
  */
+import { registerBindingRowsOracle } from '../../db/tests/conformance/binding-rows-oracle'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
+import { registerQueryIdentityOracle } from '../../db/tests/conformance/query-identity-oracle'
+import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
+import { registerStatusOracle } from '../../db/tests/conformance/status-oracle'
 import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
-import { vueDriver } from './conformance-driver'
+import {
+  mountDependencyListControllable,
+  vueDriver,
+} from './conformance-driver'
 
 registerBindingRetentionOracle(vueDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerPoolingOracle(vueDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerStatusOracle(vueDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerBindingRowsOracle(vueDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerQueryIdentityOracle(vueDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 registerResultShapeOracle(vueDriver, {
@@ -18,3 +37,14 @@ registerResultShapeOracle(vueDriver, {
 registerWindowHistoryOracle(vueDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
+
+// The query callback reads its parameter untracked, so only the hook's
+// dependency list carries each change.
+registerQueryIdentityOracle(
+  {
+    ...vueDriver,
+    name: `vue (dependency list)`,
+    mountControllable: mountDependencyListControllable,
+  },
+  { owns: [`src/useLiveQuery.ts#useLiveQuery`], changes: `dependency list` },
+)

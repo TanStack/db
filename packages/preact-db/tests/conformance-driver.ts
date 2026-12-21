@@ -70,6 +70,27 @@ function makeHandle(hook: MountedHook<any>): LiveQueryHandle {
         health: r?.health,
       })
     },
+    rows() {
+      return {
+        data: hook.result.current?.data,
+        state: hook.result.current?.state,
+        collection: hook.result.current?.collection,
+      }
+    },
+    statusSurface() {
+      return {
+        status: hook.result.current?.status,
+        isEnabled: hook.result.current?.isEnabled,
+        isLoading: hook.result.current?.isLoading,
+        isReady: hook.result.current?.isReady,
+        isIdle: hook.result.current?.isIdle,
+        isLoadingError: hook.result.current?.isLoadingError,
+        isCrashed: hook.result.current?.isCrashed,
+        isCleanedUp: hook.result.current?.isCleanedUp,
+        isSyncError: hook.result.current?.isSyncError,
+        health: hook.result.current?.health,
+      }
+    },
     flush: settle,
     async apply(fn: () => void) {
       await act(async () => {
@@ -113,13 +134,14 @@ function mountControllable<P>(
   const published = createPublicationLog()
   const hook = renderHook(
     ({ param }: { param: P }) =>
-      opts?.pool !== undefined || opts?.gcTime !== undefined
+      opts !== undefined && Object.keys(opts).length > 0
         ? // The config form derives identity from the query on each render.
           useLiveQuery({ ...opts, query: (q: any) => build(q, param) })
         : useLiveQuery((q: any) => build(q, param)),
     {
       initialProps: { param: initial },
-      onCommit: (result) => published.record(result.data, result.state),
+      onCommit: (result) =>
+        published.record(result.data, result.state, result.status),
     },
   )
   const handle = makeHandle(hook)
@@ -127,8 +149,10 @@ function mountControllable<P>(
     ...handle,
     publications: published.values,
     statePublications: published.stateValues,
-    async setParam(param: P, observe?: () => void) {
+    statusPublications: published.statusValues,
+    async setParam(param: P, observe?: () => void, observeNow?: () => void) {
       hook.rerender({ param })
+      observeNow?.()
       observe?.()
       await settle()
     },
@@ -151,7 +175,8 @@ function mountKeyedControllable<P>(
       } as any),
     {
       initialProps: { param: initial },
-      onCommit: (result) => published.record(result.data, result.state),
+      onCommit: (result) =>
+        published.record(result.data, result.state, result.status),
     },
   )
   const handle = makeHandle(hook)
@@ -159,8 +184,10 @@ function mountKeyedControllable<P>(
     ...handle,
     publications: published.values,
     statePublications: published.stateValues,
-    async setParam(param: P, observe?: () => void) {
+    statusPublications: published.statusValues,
+    async setParam(param: P, observe?: () => void, observeNow?: () => void) {
       hook.rerender({ param })
+      observeNow?.()
       observe?.()
       await settle()
     },
@@ -170,6 +197,7 @@ function mountKeyedControllable<P>(
 export const preactDriver: LiveQueryDriver = {
   name: `preact`,
   parameterObservationCut: `committed synchronous rerender`,
+  synchronousReads: false,
   // Each render re-runs the query input and compares its identity.
   comparesQueryIdentity: true,
   disabledRepresentation: `absent`,

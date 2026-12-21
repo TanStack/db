@@ -1,6 +1,5 @@
 import { sameRowValue } from '../utils'
 import { SortedMap } from '../SortedMap'
-import { enrichRowWithVirtualProps } from '../virtual-props.js'
 import {
   DuplicateTransactionIdError,
   SyncQueueInvariantError,
@@ -37,13 +36,9 @@ type PendingSyncOperation<
   /** A partial update admitted against a row must not become an upsert. */
 }
 
-type PendingSyncedKeyState<T extends object> = {
-  exists: boolean
-  value: T | undefined
-}
-
 type PendingSyncedProjection<T extends object, TKey extends string | number> = {
-  states: Map<TKey, PendingSyncedKeyState<T>>
+  /** A row replaces its baseline; null deletes it; a missing key keeps it. */
+  states: Map<TKey, T | null>
   truncated: boolean
   /** Keys a queued source operation writes; seeds do not count. */
   sourceKeys: Set<TKey>
@@ -233,9 +228,6 @@ export class CollectionStateManager<
     TKey,
     {
       row: TOutput
-      hasPendingWrites: boolean
-      origin: VirtualOrigin
-      collectionId: string
       enriched: WithVirtualProps<TOutput, TKey>
     }
   >()
@@ -329,6 +321,7 @@ export class CollectionStateManager<
     keys: Iterable<TKey>,
   ): Map<TKey, VirtualOrigin> {
     const rowOrigins = new Map<TKey, VirtualOrigin>()
+    if (this.rowOrigins.size === 0) return rowOrigins
 
     for (const key of keys) {
       const origin = this.rowOrigins.get(key)
@@ -343,6 +336,7 @@ export class CollectionStateManager<
   private enrichWithVirtualPropsSnapshot(
     row: TOutput,
     virtualProps: VirtualRowProps<TKey>,
+    retain = true,
   ): WithVirtualProps<TOutput, TKey> {
     const existingRow = row as Partial<WithVirtualProps<TOutput, TKey>>
     const hasPendingWrites =
@@ -355,9 +349,9 @@ export class CollectionStateManager<
     if (
       cached &&
       cached.row === row &&
-      cached.hasPendingWrites === hasPendingWrites &&
-      cached.origin === origin &&
-      cached.collectionId === collectionId
+      cached.enriched.$hasPendingWrites === hasPendingWrites &&
+      cached.enriched.$origin === origin &&
+      cached.enriched.$collectionId === collectionId
     ) {
       return cached.enriched
     }
@@ -370,13 +364,7 @@ export class CollectionStateManager<
       $collectionId: collectionId,
     } as WithVirtualProps<TOutput, TKey>
 
-    this.virtualPropsCache.set(resolvedKey, {
-      row,
-      hasPendingWrites,
-      origin,
-      collectionId,
-      enriched,
-    })
+    if (retain) this.virtualPropsCache.set(resolvedKey, { row, enriched })
 
     return enriched
   }
@@ -489,13 +477,7 @@ export class CollectionStateManager<
    * Check if a key exists in the collection (virtual derived state)
    */
   public has(key: TKey): boolean {
-    const { optimisticDeletes, optimisticUpserts, syncedData } = this
-    // Check if optimistically deleted
-    if (optimisticDeletes.has(key)) {
-      return false
-    }
-
-    return optimisticUpserts.has(key) || syncedData.has(key)
+    return this.get(key) !== undefined
   }
 
   /**
@@ -511,9 +493,8 @@ export class CollectionStateManager<
     }
     // Yield keys from upserts that were not already in synced data.
     for (const key of optimisticUpserts.keys()) {
-      if (!syncedData.has(key) && !optimisticDeletes.has(key)) {
-        // The optimisticDeletes check is technically redundant if inserts/updates always remove from deletes,
-        // but it's safer to keep it.
+      if (!syncedData.has(key)) {
+        // Overlay writes keep upserts and deletes disjoint.
         yield key
       }
     }
@@ -751,7 +732,7 @@ export class CollectionStateManager<
   private calculateSize(): number {
     let size = this.syncedData.size
     for (const key of this.optimisticDeletes) {
-      if (this.syncedData.has(key) && !this.optimisticUpserts.has(key)) size--
+      if (this.syncedData.has(key)) size--
     }
     for (const key of this.optimisticUpserts.keys()) {
       if (!this.syncedData.has(key)) size++
@@ -785,31 +766,23 @@ export class CollectionStateManager<
       })
       const nextVirtualProps = this.getVirtualPropsSnapshotForState(key)
 
-      if (previousValue !== undefined && currentValue === undefined) {
-        events.push({
-          type: `delete`,
-          key,
-          value: previousValue,
-          __virtualProps: {
-            value: previousVirtualProps,
-          },
-        })
-      } else if (previousValue === undefined && currentValue !== undefined) {
-        events.push({
-          type: `insert`,
-          key,
-          value: currentValue,
-          __virtualProps: {
-            value: nextVirtualProps,
-          },
-        })
+      if (previousValue === undefined || currentValue === undefined) {
+        if (previousValue !== currentValue) {
+          const inserted = previousValue === undefined
+          events.push({
+            type: inserted ? `insert` : `delete`,
+            key,
+            value: (currentValue ?? previousValue)!,
+            __virtualProps: {
+              value: inserted ? nextVirtualProps : previousVirtualProps,
+            },
+          })
+        }
       } else if (
-        previousValue !== undefined &&
-        currentValue !== undefined &&
-        (!sameRowValue(previousValue, currentValue) ||
-          previousVirtualProps.$origin !== nextVirtualProps.$origin ||
-          previousVirtualProps.$hasPendingWrites !==
-            nextVirtualProps.$hasPendingWrites)
+        !sameRowValue(previousValue, currentValue) ||
+        previousVirtualProps.$origin !== nextVirtualProps.$origin ||
+        previousVirtualProps.$hasPendingWrites !==
+          nextVirtualProps.$hasPendingWrites
       ) {
         events.push({
           type: `update`,
@@ -848,17 +821,16 @@ export class CollectionStateManager<
     this.appliedAdapterKeys ??= new Map<TKey, boolean>()
   }
 
-  private getProjectedSyncedKeyState(
+  private getProjectedSyncedRow(
     projection: PendingSyncedProjection<TOutput, TKey>,
     key: TKey,
-  ): PendingSyncedKeyState<TOutput> {
+  ): TOutput | undefined {
     const state = projection.states.get(key)
-    if (state !== undefined) return state
-    if (projection.truncated) return { exists: false, value: undefined }
-    return {
-      exists: this.syncedData.has(key),
-      value: this.syncedData.get(key),
-    }
+    return state !== undefined
+      ? (state ?? undefined)
+      : projection.truncated
+        ? undefined
+        : this.syncedData.get(key)
   }
 
   /**
@@ -867,14 +839,15 @@ export class CollectionStateManager<
    * read this rather than `syncedData`.
    */
   getAcceptedSyncedRow(key: TKey): TOutput | undefined {
-    return this.getProjectedSyncedKeyState(this.pendingSyncedProjection, key)
-      .value
+    return this.getProjectedSyncedRow(this.pendingSyncedProjection, key)
   }
 
   /** Whether the source's own view holds the row: accepted and open writes. */
   hasAcceptedSyncedRow(key: TKey): boolean {
-    return this.getProjectedSyncedKeyState(this.pendingSyncedProjection, key)
-      .exists
+    return (
+      this.getProjectedSyncedRow(this.pendingSyncedProjection, key) !==
+      undefined
+    )
   }
 
   /**
@@ -943,7 +916,7 @@ export class CollectionStateManager<
       }
     }
     for (const [key, state] of states) {
-      if (state.exists) yield [key, state.value!]
+      if (state !== null) yield [key, state]
     }
   }
 
@@ -952,15 +925,15 @@ export class CollectionStateManager<
     key: TKey,
     value: TOutput,
   ): PendingInsertDisposition {
-    const current = this.getProjectedSyncedKeyState(projection, key)
-    if (!current.exists) return `insert`
+    const current = this.getProjectedSyncedRow(projection, key)
+    if (current === undefined) return `insert`
     // A seed is older than every source write, so an insert replaces a row
     // that only a seed supplied. Over a row the source wrote, it is judged
     // like any insert, holds and seeds notwithstanding.
     if (this.hydrationSeedKeys.has(key) && !projection.sourceKeys.has(key))
       return `insert`
     // An equal re-insert has the same row value: -0 and 0 differ (FID-1).
-    if (current.value !== undefined && sameRowValue(current.value, value)) {
+    if (sameRowValue(current, value)) {
       return `update`
     }
     return `duplicate`
@@ -996,16 +969,16 @@ export class CollectionStateManager<
   ): void {
     const key = operation.key as TKey
     if (operation.type === `delete`) {
-      projection.states.set(key, { exists: false, value: undefined })
+      projection.states.set(key, null)
     } else if (this.mergesOverRow(operation)) {
-      const current = this.getProjectedSyncedKeyState(projection, key)
+      const current = this.getProjectedSyncedRow(projection, key)
       projection.states.set(key, {
-        exists: true,
         // Spread defines own fields; assignment would run a `__proto__` setter.
-        value: { ...current.value, ...operation.value },
+        ...current,
+        ...operation.value,
       })
     } else {
-      projection.states.set(key, { exists: true, value: operation.value })
+      projection.states.set(key, operation.value)
     }
   }
 
@@ -1091,7 +1064,7 @@ export class CollectionStateManager<
       const landsOnMissingRow = new Set<TKey>()
       const checkExplicitAt = (position: number) => {
         for (const key of explicitAt.get(position) ?? [])
-          if (!this.getProjectedSyncedKeyState(projection, key).exists)
+          if (this.getProjectedSyncedRow(projection, key) === undefined)
             landsOnMissingRow.add(key)
       }
 
@@ -1166,21 +1139,17 @@ export class CollectionStateManager<
   commitPendingTransactions = () => {
     if (this.isDrainingSyncTransactions) return
     this.isDrainingSyncTransactions = true
-    let failed = false
-    let firstError: unknown
+    let failure: { error: unknown } | undefined
     try {
-      let result: { processed: boolean; failure?: { error: unknown } }
+      let result: boolean | { error: unknown }
       do {
         result = this.commitNextPendingTransactionBatch()
-        if (result.failure && !failed) {
-          failed = true
-          firstError = result.failure.error
-        }
-      } while (result.processed)
+        if (typeof result === `object`) failure ??= result
+      } while (result)
     } finally {
       this.isDrainingSyncTransactions = false
     }
-    if (failed) throw firstError
+    if (failure) throw failure.error
   }
 
   hasPersistingTransaction(): boolean {
@@ -1190,10 +1159,9 @@ export class CollectionStateManager<
     return false
   }
 
-  private commitNextPendingTransactionBatch(): {
-    processed: boolean
-    failure?: { error: unknown }
-  } {
+  // A boolean reports progress without allocating on a healthy drain. An
+  // error wrapper preserves a thrown undefined while the remaining queue drains.
+  private commitNextPendingTransactionBatch(): boolean | { error: unknown } {
     const syncRunGeneration = this.syncRunGeneration
     const hasPersistingTransaction = this.hasPersistingTransaction()
 
@@ -1222,7 +1190,7 @@ export class CollectionStateManager<
     }
 
     if (committedSyncedTransactions.length === 0) {
-      return { processed: false }
+      return false
     }
 
     // A persisting transaction holds sync transactions until it settles. A
@@ -1249,6 +1217,8 @@ export class CollectionStateManager<
 
       // First collect all keys that will be affected by sync operations
       const changedKeys = new Set<TKey>()
+      const trackFirstSyncOps =
+        this.size > 0 || this.preSyncVisibleState.size > 0
       const firstSyncOperations = new Map<
         TKey,
         OptimisticChangeMessage<TOutput>
@@ -1257,7 +1227,7 @@ export class CollectionStateManager<
         for (const operation of transaction.operations) {
           const key = operation.key as TKey
           changedKeys.add(key)
-          if (!firstSyncOperations.has(key))
+          if (trackFirstSyncOps && !firstSyncOperations.has(key))
             firstSyncOperations.set(key, operation)
         }
         for (const [key] of transaction.rowMetadataWrites) {
@@ -1275,10 +1245,12 @@ export class CollectionStateManager<
       if (currentVisibleState.size === 0) {
         // No pre-captured state, capture it now for pure sync operations
         currentVisibleState = new Map<TKey, TOutput | undefined>()
-        for (const key of changedKeys) {
-          const currentValue = this.get(key)
-          if (currentValue !== undefined) {
-            currentVisibleState.set(key, currentValue)
+        if (this.size > 0) {
+          for (const key of changedKeys) {
+            const currentValue = this.get(key)
+            if (currentValue !== undefined) {
+              currentVisibleState.set(key, currentValue)
+            }
           }
         }
       }
@@ -1370,7 +1342,8 @@ export class CollectionStateManager<
 
           // A sync source may reuse a live-reading row object, making an
           // enriched snapshot cached for an earlier publication stale.
-          this.virtualPropsCache.delete(key)
+          if (this.virtualPropsCache.size > 0)
+            this.virtualPropsCache.delete(key)
 
           if (operation.type === `delete`) {
             this.syncedData.delete(key, deferOrder)
@@ -1390,7 +1363,8 @@ export class CollectionStateManager<
           // deferred transaction on the key still holds its settled row.
           this.pendingLocalChanges.delete(key)
           this.pendingLocalOrigins.delete(key)
-          if (!this.isDeferredSyncKey(key)) this.heldOptimisticRows.delete(key)
+          if (this.heldOptimisticRows.size > 0 && !this.isDeferredSyncKey(key))
+            this.heldOptimisticRows.delete(key)
           if (!transaction.preserveHydrationSeedKeys?.has(key)) {
             this.hydrationSeedKeys.delete(key)
             this.hydratedKeys.delete(key)
@@ -1508,13 +1482,13 @@ export class CollectionStateManager<
             optimisticUpserts: previousOptimisticUpserts,
             optimisticDeletes: previousOptimisticDeletes,
           })
+        // Previous-row events can be discarded after rollback, so their
+        // snapshots must not repopulate the current-row read cache.
         const withPreviousVirtualProps = (value: TOutput) =>
-          enrichRowWithVirtualProps(
+          this.enrichWithVirtualPropsSnapshot(
             value,
-            key,
-            this.collection.id,
-            () => previousVirtualProps.$hasPendingWrites,
-            () => previousVirtualProps.$origin,
+            previousVirtualProps,
+            false,
           )
 
         if (newVisibleValue === undefined) {
@@ -1597,10 +1571,10 @@ export class CollectionStateManager<
       for (const transaction of committedSyncedTransactions) {
         transaction.applied.resolve()
       }
-      return { processed: true, failure }
+      return failure ?? true
     }
 
-    return { processed: false }
+    return false
   }
 
   /**
@@ -1675,15 +1649,12 @@ export class CollectionStateManager<
       }
     }
 
-    // Mark keys as about to be synced to suppress intermediate events from recomputeOptimisticState
-    for (const key of syncedKeys) {
-      this.recentlySyncedKeys.add(key)
-    }
-
     // Only capture current visible state for keys that will be affected by sync operations
     // This is much more efficient than capturing the entire collection state
     // Only capture keys that haven't been captured yet to preserve earlier captures
     for (const key of syncedKeys) {
+      // Suppress intermediate events from recomputeOptimisticState.
+      this.recentlySyncedKeys.add(key)
       if (!this.preSyncVisibleState.has(key)) {
         const currentValue = this.get(key)
         this.preSyncVisibleState.set(key, currentValue)

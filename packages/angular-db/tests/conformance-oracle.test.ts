@@ -4,14 +4,30 @@
  * packages/db/tests/conformance/; this file supplies Angular's conformance
  * driver and the hook those oracles judge.
  */
+import { registerBindingRowsOracle } from '../../db/tests/conformance/binding-rows-oracle'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
+import { registerQueryIdentityOracle } from '../../db/tests/conformance/query-identity-oracle'
+import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
 import { registerResultShapeOracle } from '../../db/tests/conformance/result-shape-oracle'
+import { registerStatusOracle } from '../../db/tests/conformance/status-oracle'
 import { registerWindowHistoryOracle } from '../../db/tests/conformance/window-history-oracle'
 import { angularDriver, installAngularTestBed } from './conformance-driver'
 
 installAngularTestBed()
 
 registerBindingRetentionOracle(angularDriver, {
+  owns: [`src/index.ts#injectLiveQuery`],
+})
+registerPoolingOracle(angularDriver, {
+  owns: [`src/index.ts#injectLiveQuery`],
+})
+registerStatusOracle(angularDriver, {
+  owns: [`src/index.ts#injectLiveQuery`],
+})
+registerBindingRowsOracle(angularDriver, {
+  owns: [`src/index.ts#injectLiveQuery`],
+})
+registerQueryIdentityOracle(angularDriver, {
   owns: [`src/index.ts#injectLiveQuery`],
 })
 registerResultShapeOracle(angularDriver, {

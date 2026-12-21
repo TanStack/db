@@ -19,6 +19,7 @@ import {
   oracleProperty,
   pass,
 } from '../../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../../db/tests/oracle-config.js'
 import {
   checkTopKComparisons,
   topKRecorder,
@@ -1818,7 +1819,8 @@ describe.each([
       : []),
   ])
   oracleProperty<SupportHistory, Array<unknown>>({
-    id: `ivm.topk-support-window`,
+    // One law per operator, each with its own cell id.
+    id: oracleCellId(`ivm.topk-support-window`, name),
     law: {
       statement: `Select positive typed-key support at every input and window-move cut, with unit indexed output and the reported selected size; an ordinary four-argument native hook call returns its selected-row changes immediately.`,
       authority: `The existing top-K support/window contract; SetSizeCallback's documented leading-window-prefix promise; db-ivm CHANGELOG #957 row-key tie-breaking; the established same-type Date value-order law in comparison-laws-oracle.ts; the four-argument immediate super-call promise in 2026-12-01-topk-main-integration.md; decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-07: option access schedules, exact comparator-call constants and minimal delta encoding are implementation choices.`,
@@ -3407,7 +3409,9 @@ for (const receiver of [
             ? `ivm.topk-negative-window-array`
             : receiver.name === `grouped`
               ? `ivm.topk-negative-window-grouped`
-              : `ivm.topk-negative-window-orderBy`
+              : // Both ordered receivers register this law, so each has
+                // its own cell id.
+                oracleCellId(`ivm.topk-negative-window-orderBy`, receiver.name)
         oracleProperty<PgWindowHistory, Array<unknown>>({
           ...registration,
           check: checkPgWindowComparisons,
@@ -3426,7 +3430,8 @@ for (const receiver of [
         oracleProperty<PgWindowHistory, Array<unknown>>({
           ...registration,
           check: checkPgWindowComparisons,
-          id: `ivm.topk-numeric-window`,
+          // One law per receiver and profile, each with its own cell id.
+          id: oracleCellId(`ivm.topk-numeric-window`, receiver.name, profile),
           owns: [
             `src/normalize-window-count.ts#normalizeWindowCount`,
             `src/operators/topKWithFractionalIndex.ts#topKWithFractionalIndex`,

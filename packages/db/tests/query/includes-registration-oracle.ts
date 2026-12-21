@@ -1,6 +1,10 @@
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe } from 'vitest'
-import { isGeneratedOracleCampaign, oracleProperty } from '../oracle-config.js'
+import {
+  isGeneratedOracleCampaign,
+  oracleCellId,
+  oracleProperty,
+} from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -43,10 +47,19 @@ export function registerIncludesProperty<THistory extends Array<unknown>>(
   }
   // Earlier campaigns supplied examples outside their bounded arbitrary.
   // Retain those exact inputs as finite replays of the same helper. The
-  // generated source and its full run budget remain unchanged.
-  const sources: Array<GeneratedHistories<THistory> | ReadonlyArray<THistory>> =
-    [generated]
-  if (campaign.examples?.length) sources.push(campaign.examples)
+  // generated source and its full run budget remain unchanged. A fixed
+  // history must be one the arbitrary can shrink back, so the examples are an
+  // enumerated registration of their own. An oracleProperty id names one law
+  // in its file, so that registration's id is the `retained` cell id.
+  const sources: Array<{
+    id: string
+    histories: GeneratedHistories<THistory> | ReadonlyArray<THistory>
+  }> = [{ id: campaign.property, histories: generated }]
+  if (campaign.examples?.length)
+    sources.push({
+      id: oracleCellId(campaign.property, `retained`),
+      histories: campaign.examples,
+    })
   describe(statement, () => {
     beforeEach(({ task }) => {
       if (!isGeneratedOracleCampaign(task.name)) return
@@ -57,9 +70,9 @@ export function registerIncludesProperty<THistory extends Array<unknown>>(
       if (isGeneratedOracleCampaign(task.name) && !campaignFailed)
         campaign.afterCampaign?.()
     })
-    for (const histories of sources)
+    for (const { id, histories } of sources)
       oracleProperty({
-        id: campaign.property,
+        id,
         law: {
           statement,
           authority: `The existing independent includes judgments and the live-query materialization architecture cited by the calling owner.`,
