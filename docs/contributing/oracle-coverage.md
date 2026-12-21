@@ -2576,9 +2576,9 @@ The [hook indexing handoff owner](https://github.com/TanStack/db/blob/main/packa
 receives the nine configurations through the real React, Preact, Vue, Solid,
 Svelte, and Angular drivers after their settled flush cuts, as
 `framework.<driver>.indexing-config` (law `hook output indexing`), one
-enumerated history per configuration. Each configuration with an unset option
-also runs with that key omitted from the config object, not only set to
-`undefined`: 14 histories per driver. Once a downstream query filters the
+enumerated history per configuration. Each unset option is independently set
+to `undefined` or left out of the config object, so the cell with both options
+unset has four spellings: 16 histories per driver. Once a downstream query filters the
 output, eager mode with a constructor has exactly one automatic index, of that
 constructor, on the filtered field; when it appears before that is free
 (maintainer decisions, Kyle Mathews, 2026-12-18). A manual index of the
@@ -2586,12 +2586,19 @@ configured class is checked whenever a constructor is set, and the source's
 settings and index count must not change. A bad config (eager without a
 constructor) must throw from the hook's mount, before the hook builds
 anything, and leave nothing reading the source (maintainer decision, Kyle
-Mathews, 2026-12-21). Eleven calibrations reject a hook that drops both
-options, only the constructor or only the mode, swaps Basic and BTree, admits
-eager mode without a constructor, indexes another field, reads an omitted mode
-as eager, indexes the source, changes the source's settings, rejects a bad
-config only at the first flush, or leaves a live query reading the source when
-it rejects.
+Mathews, 2026-12-21). The readers are read after the driver's scheduler is
+flushed and one task turn has passed, so a reader that the hook defers to a
+microtask or a 0 ms timer is seen; Angular's lazy signals throw at the first
+read of the hook's Collection, which the mount stage includes. Only the law's
+comparisons are marked as violations; the downstream rows and the result
+surface are premises. Fifteen calibrations, each naming the comparison that
+rejects it, reject a hook that drops both options, only the constructor or
+only the mode, swaps Basic and BTree, admits eager mode without a constructor,
+indexes another field, reads an omitted mode as eager, indexes the source,
+changes the source's settings, misreads a config whose only key is an
+undefined `autoIndex` or an undefined `defaultIndexType`, rejects a bad config
+only at the first flush, or leaves a live query reading the source when it
+rejects, at once or deferred to a microtask or a timer.
 It judges output
 config and downstream automatic/manual index creation. It does not judge
 rendering before flush or reactive adapters' option updates. Its
@@ -8132,19 +8139,22 @@ Each framework's conformance oracle file registers it as
 isolation`, whose enumerated histories are the cells of the grammar. Ten
 common shapes (including Date and class-instance field values) cross one/two
 keys, callback/config/supplied Collection/`findOne` inputs, and
-sync/optimistic writes. Forty further two-key histories make later writes
+sync/optimistic writes. The array shape holds an `undefined` element, a hole
+and an own non-index property, and the user-value shape holds -0, NaN and a
+BigInt; leaves compare with `Object.is`. Two-key histories make later writes
 share containers within a version, across versions of one key, and across
-keys; forty more insert one key and delete another. That gives 240 histories
-per common driver (React, Preact, Vue, Svelte, Angular). Solid adds native
-stores for 264 histories, plus 132 real local-only histories
-(`solid-local-only`, sync writes only). React registers once, through its one
+keys, and others insert one key and delete another, each for all four inputs.
+That gives 320 histories per common driver (React, Preact, Vue, Svelte,
+Angular). Solid adds native stores for 352 histories, plus 176 real local-only
+histories (`solid-local-only`, sync writes only; its statement names only that
+write path). React registers once, through its one
 derived-identity production path. Actual mutable sharing is asserted before
 crediting cross-row alias reach, and later-sharing reach is credited only for
 sources that keep the containers they were given. The later-object shape
 starts at null and gets no mutable-alias credit. Three updates per key
 distinguish initial and later admissions, alias split/merge, hidden string
 data, inherited-name shadows, and own-undefined/omission. The grammar holds
-1,596 histories across seven registrations.
+2,128 histories across seven registrations.
 
 Every history enters exactly the checkpoints its premise declares, and the
 enumerated reach test requires each declared state. The shared comparison
@@ -8161,13 +8171,22 @@ design S2, 2026-10-30): each must instead follow the current source row of its
 key, and Solid's keyed state rows, which it replaces on each change, keep the
 snapshot rule. Optimistic handlers also have a held cut; the held edit of the
 `store-proxy` shape assigns only the scalar, because Core's draft copier turns
-a Solid store into a self-referencing copy (#2625). Twenty-four calibrations per
-common driver run mutant drivers through the real path, and each is rejected
-under the law. The original eight are a stale value, an added undefined field,
-a dropped explicitly undefined nested field, a lost array-subclass method, a
-binding that writes into a borrowed source row, damage confined to the last
-admitted source row, a damaged local original, and a local source that
-returns no original. The new ones damage only a `previousValue`, a nested
+a Solid store into a self-referencing copy (#2625). This narrowing is an
+allowance of the maintainer (Kyle Mathews, 2026-12-21, D8 in the review
+record) until Core's copier is fixed in its own pull request. Only the law's
+comparisons are marked as violations; source premises and the result surface
+are driver errors. Thirty-two calibrations per common driver run mutant
+drivers through the real path, and each names the comparison that rejects it.
+The original ones are a stale value, an added undefined field, a dropped
+explicitly undefined nested field, a lost array-subclass method, a binding that
+writes into a borrowed source row, damage confined to the last admitted source
+row, and a damaged local original. (A local source that returns no original
+fails only a source premise, so it is no longer a calibration of this law; the
+premise stays.) Calibrations that only one comparison rejects cover the
+retained initial row, a change value, an earlier published keyed `state` row
+(Solid too) and the held `mutation.original`. Others densify array holes, drop
+an array's own property, and turn -0 into 0, NaN into null or a BigInt into a
+number. The others damage only a `previousValue`, a nested
 source object, a Date or a deleted row; cache copies by container across rows
 or versions; swap a borrowed container for an equal clone or split a shared
 one; give a previous value or the current source row an equal clone of one of
@@ -8251,11 +8270,13 @@ merge/destination designs fail intended own-field assertions. Real framework
 callback/config receivers reuse the same models and comparison for twelve
 new destination cells per input, registered as
 `framework.<driver>.public-field` (law `public field destinations`), one
-enumerated history per input and cell. Six registrations supply 144
-histories / 720 comparisons. Every stage also rechecks the source rows that
-earlier stages borrowed and the rows they published: a published row keeps its
-value (maintainer decision, Kyle Mathews, 2026-12-18), and Solid's live store
-rows instead follow the current selected row. Core creates own enumerable data fields
+enumerated history per input and cell. Every stage judges the data rows and
+the keyed `state` rows, and rechecks the source rows that earlier stages
+borrowed and the rows they published: a published row keeps its value
+(maintainer decision, Kyle Mathews, 2026-12-18), and Solid's live store data
+rows instead follow the current selected row; keyed state rows keep the
+snapshot rule for every binding. A checkpoint is reached only when it compared
+at least one row. Core creates own enumerable data fields
 and own destination containers; unsafe authored alias paths retain rejection.
 The final [review record](oracle-reviews/2026-10-30-solid-native-store-review.md)
 records RED, GREEN, mutant classifications, reviewer outcomes, and exact code.
@@ -8272,10 +8293,19 @@ framework registrations supply another 360 overlap histories and 1,080 result
 cuts, thirty cells per input, plus 28 chains per input (336 histories), where
 successive stages apply different operations or destinations to the same
 source row through a newly mounted query. Each stage also rechecks the rows
-that earlier stages published while their query is still mounted. Eleven
-calibrations (twelve on Solid) cover both inputs, array cells, write-through,
-a redefined descriptor, a stale key, a dropped own-undefined field, a changed
-published row and a chain-only write-through. All compare
+that earlier stages published while their query is still mounted. Thirty-two
+kept chains per driver leave every earlier query mounted beside the next one,
+for the 16 pairs of vertices whose source rows hold one kind of target; a kept
+query over a target of the other kind (a dotted value written into an array, a
+length written into an object) has no stated result and is not run. The
+twelve functional overlap cells run for the bindings that compare no query
+identity (Vue, Solid, Svelte, Angular); React and Preact reject them with
+`UnhashableQueryIRError`. Fourteen to sixteen calibrations per driver, each
+naming the comparison that rejects it, cover both inputs, array cells,
+write-through, a redefined descriptor, a stale key, a dropped own-undefined
+field, a changed published row or keyed state row, keyed state rows that drop
+fields, a chain-only write-through, an earlier kept query damaged by a later
+mount, and the functional cells. All compare
 current and retained source rows and require the actual source descriptor at all
 three stages. Existing 819 and 1,200 observations and the earlier receiving
 histories remain. Unkeyed functional projections are not legal derived-identity

@@ -11,18 +11,20 @@ Its enumerated histories are the cells of its grammar.
 
 | Owner | Law | Histories per common driver |
 | --- | --- | --- |
-| `framework.<driver>.indexing-config` | hook output indexing | 14 configurations |
-| `framework.<driver>.row-snapshot` | row snapshot isolation | 240 (Solid 264; `solid-local-only` 132) |
-| `framework.<driver>.public-field` | public field destinations | 24 destination cells, 60 overlap cells and 56 chains |
+| `framework.<driver>.indexing-config` | hook output indexing | 16 configurations |
+| `framework.<driver>.row-snapshot` | row snapshot isolation | 320 (Solid 352; `solid-local-only` 176) |
+| `framework.<driver>.public-field` | public field destinations | 24 destination cells, 60 overlap cells, 56 chains and 32 kept chains; Vue, Solid, Svelte and Angular add 12 functional overlap cells |
 
 - The comparisons stay where they were. `oracleAssertion` from
   `oracle-assertion-adapter.ts` marks them, so a mismatch is a violation of
   the property's law, and a production or cleanup error stays a driver
   error. `window-history-oracle.ts` uses the same adapter.
 - Each history checks that it entered exactly the checkpoints that its
-  premise declares. This keeps the exact reach counts that the old runners
-  checked over the whole grammar. The enumerated reach test also requires
-  every declared state.
+  premise declares, so no history takes credit for a checkpoint that another
+  history reached. The enumerated reach test requires every declared state at
+  least once. The old runners also checked how many cases reached each state
+  over the whole grammar; that count is not kept, so a grammar that dropped
+  some cells of a state and kept others would still pass the reach test.
 - One history per grammar cell keeps the framework's determinism test small:
   it reruns at most eight evenly spaced histories. With one history per input
   and write path, the determinism test reran the whole grammar, which took
@@ -70,6 +72,10 @@ than the checks. The maintainer decided (Kyle Mathews, 2026-12-18):
   comes from the mount; the source has no reader after it). The check reads
   the stage that throws and the source's `subscribers` list, which names live
   queries, Effects and subscriptions.
+- D8 (Kyle Mathews, 2026-12-21). The held optimistic edit of the
+  `store-proxy` shape keeps assigning only the scalar in this pull request,
+  as an allowance for issue #2625 (see Limits). Core's copier gets its fix in
+  a separate pull request, oracle first.
 - A manual `createIndex` with no constructor (error 207) gets no law of its
   own. A hook that invented a default constructor already fails the check of
   the output's `defaultIndexType`, so no caller can tell the two readings
@@ -99,40 +105,74 @@ New histories and checks:
   query. Every stage rechecks the rows that earlier stages borrowed and
   published. The first source row is a premise, checked before mount.
 
+## Review round (2026-12-21)
+
+Three reviews from three model families (GPT-5.6-Terra, Kimi K3, Claude
+Sonnet 5.5) found no production defect. They found places where a check was
+weaker than its law, which this round closes:
+
+- indexing-config: each unset option is independently present or omitted
+  (14 to 16 histories); the readers of the source are read after the driver's
+  scheduler has flushed and one task turn has passed; only the law's
+  comparisons are marked as violations.
+- row-snapshot: the sharing and membership families cross all four inputs
+  (240 to 320 histories per common driver); arrays with holes, `undefined`
+  elements and own non-index properties, and -0, NaN and BigInt values; leaves
+  compare with `Object.is`; only the law's comparisons are marked, so source
+  premises and the result surface stay driver errors; the statement names only
+  the write paths a registration runs.
+- public-field: keyed `state` rows are judged at every checkpoint; 32 kept
+  chains leave earlier queries mounted; the functional overlap cells run for
+  the bindings that compare no query identity; a checkpoint is reached only
+  when it compared a row.
+- Every calibration names, as its `difference`, the comparison that must
+  reject it. Disabling a comparison failed exactly the calibrations that name
+  it, for every comparison of indexing-config and public-field and for the
+  retained-initial and change-value comparisons of row-snapshot.
+- Stale references to the deleted `suite.ts` in `pooling-oracle.ts`,
+  `status-oracle.ts` and `contract.ts` now name the commit that removed each
+  scenario or the oracle that owns it.
+
 ## Calibrations
 
 Each calibration runs a mutant driver through the real production path, and
-the check must reject it under the named law.
+the check must reject it under the named law, at the comparison that its
+`difference` names.
 
 | Owner | Count | Calibrations |
 | --- | --- | --- |
-| indexing-config | 11 | a hook drops the indexing options; drops only the constructor; drops only the mode; swaps the Basic and BTree constructors; admits eager mode without a constructor; indexes another field than the filtered one; reads an omitted mode as eager; creates an index on the source; changes the source's indexing settings; rejects a bad config only at the first flush; leaves a live query reading the source when it rejects a bad config |
-| row-snapshot | 24 | the eight earlier ones (a stale value; an added undefined field; a dropped explicitly undefined nested field; a lost array-subclass method; a binding that writes into a borrowed source row; damage confined to the last admitted source row; a damaged local original; a local source that returns no original), and a source that damages only a previous value, swaps a container of a previous value for an equal clone, returns a current row that holds an equal clone, damages a nested object of its last admitted row, returns a damaged copy of its current row, or damages the value of a delete change; a binding that damages an admitted Date, swaps a borrowed container for an equal clone, splits a shared nested object, caches a copy by container across rows or across versions, turns a null-prototype container into an ordinary one, turns a class instance into a plain object, shows a stale keyed state row, keeps a deleted row, or damages a row it published at an earlier cut (on Solid: hands out rows that stop following the source) |
-| public-field | 11 (Solid 12) | a binding drops the fields at the toString destination, for a callback and for a config input; a dotted alias drops its siblings; a binding keeps the full length of a borrowed array; replaces a borrowed array subclass with a plain array; writes through into the borrowed source row; redefines the borrowed value as non-writable; keeps a field of the previous stage after the source dropped the key; drops an own undefined field; changes a row it published at an earlier stage; writes through only when it mounts the second query of a chain; on Solid, hands out rows that stop following the source |
+| indexing-config | 15 | a hook drops the indexing options; drops only the constructor; drops only the mode; swaps the Basic and BTree constructors; admits eager mode without a constructor; indexes another field than the filtered one; reads an omitted mode as eager; creates an index on the source; changes the source's indexing settings; reads a config whose only key is an undefined `autoIndex` as eager; reads a lone undefined `defaultIndexType` as a constructor; rejects a bad config only at the first flush; leaves a live query reading the source when it rejects a bad config, at once, after a microtask, or after a 0 ms timer |
+| row-snapshot | 32 | the earlier ones (a stale value; an added undefined field; a dropped explicitly undefined nested field; a lost array-subclass method; a binding that writes into a borrowed source row; damage confined to the last admitted source row; a damaged local original), a source whose retained initial row or first change values are damaged copies, a binding that damages an earlier published keyed `state` row (Solid too), an optimistic action whose `mutation.original` is damaged, a binding that densifies array holes, drops an array's own property, or turns -0 into 0, NaN into null or a BigInt into a number, and a source that damages only a previous value, swaps a container of a previous value for an equal clone, returns a current row that holds an equal clone, damages a nested object of its last admitted row, returns a damaged copy of its current row, or damages the value of a delete change; a binding that damages an admitted Date, swaps a borrowed container for an equal clone, splits a shared nested object, caches a copy by container across rows or across versions, turns a null-prototype container into an ordinary one, turns a class instance into a plain object, shows a stale keyed state row, keeps a deleted row, or damages a row it published at an earlier cut (on Solid: hands out rows that stop following the source) |
+| public-field | 14 to 16 | the earlier eleven (a binding drops the fields at the toString destination, for a callback and for a config input; a dotted alias drops its siblings; keeps the full length of a borrowed array; replaces a borrowed array subclass with a plain array; writes through into the borrowed source row; redefines the borrowed value as non-writable; keeps a field of the previous stage after the source dropped the key; drops an own undefined field; changes a row it published at an earlier stage; writes through only when it mounts the second query of a chain), keyed `state` rows only that drop those fields or a changed earlier keyed state row, an earlier kept query damaged by a later mount, a kept chain's second query that writes through, a functional cell (where it runs), and on Solid, rows that stop following the source |
 
 The row-snapshot calibrations replace the checker examples of the deleted
-`row-snapshot-calibration.test.ts`. Its two cleanup-order examples judged the
+`row-snapshot-calibration.test.ts`; the array grammar now generates the holes
+and `undefined` elements that its hole examples judged. A local source that
+returns no original fails only a source premise, so it is no longer a
+calibration of the hook law; that premise check stays. Its two cleanup-order examples judged the
 old aggregate runner, which no longer exists; `ScenarioLifetime` keeps its
 own examples in `conformance-scenario-lifetime.test.ts`.
 
 ## Results on production
 
 No production code changed. All three properties pass in every framework,
-with their reach, calibration and determinism tests. One command per package
-ran `vitest run <conformance oracle file> -t "row-snapshot|public-field|indexing-config"`:
+with their reach, calibration and determinism tests. Each package ran
+`vitest run <conformance oracle file> -t <property> --maxWorkers=2` on the
+reviewed branch:
 
-| Package | Tests | Duration |
-| --- | --- | --- |
-| React | 444 | 16.3 s |
-| Preact | 444 | 15.7 s |
-| Vue | 444 | 58.2 s |
-| Svelte | 444 | 57.7 s |
-| Angular | 444 | 240.0 s |
-| Solid (row-snapshot and public-field, with `solid-local-only`) | 602 | 91.7 s |
+| Package | indexing-config | row-snapshot | public-field |
+| --- | --- | --- | --- |
+| React | 33 | 354 | 193 |
+| Preact | 33 | 354 | 193 |
+| Vue | 33 | 354 | 206 |
+| Svelte | 33 | 354 | 206 |
+| Angular | 33 | 354 | 206 |
+| Solid | 33 | 595 (with `solid-local-only`) | 207 |
 
-Solid's `indexing-config` registration passed 25 tests in a separate run. After D7, `indexing-config` passed 27 tests in each of the six frameworks, and React's Suspense indexing receiver, which shares the admission check, passed 583. Core's `includes-context-transport.grammar` owner
-(`packages/db/tests/query/includes-context-transport-oracle.test.ts`) passed
-251 tests.
+React's Suspense indexing receiver, which shares the admission check, passed
+583. Core's `includes-context-transport.grammar` owner
+(`packages/db/tests/query/includes-context-transport-oracle.test.ts`), which
+shares the overlap runner, passed 251.
 
 ## Mutants
 
@@ -164,8 +204,12 @@ mutant at a time. The framework mutants changed
 
 ## Limits
 
-- Sharing and membership histories are not crossed with the config input.
-  Each history has at most one insert and one delete.
+- Each row-snapshot history has at most one insert and one delete. A live
+  row of a binding that publishes live rows (Solid) whose key left the source
+  has no promised value and is not judged. A hook that writes a virtual key
+  (`$key`, `$origin`, `$collectionId`, `$hasPendingWrites`) onto a borrowed
+  source row is not observed, because the virtual keys are not user values
+  (D4).
 - Hook output identity is not judged (D4). Cycles in source values are not
   judged. Map and RegExp values stay by-reference leaves.
 - The held optimistic edit of the `store-proxy` shape assigns only the
@@ -175,7 +219,22 @@ mutant at a time. The framework mutants changed
   the copy holds `Symbol(solid-proxy)` that points to itself. A scratch probe
   showed this for the held optimistic `get`, `mutation.modified`, the
   local-only draft `get`, and the settled sync `get`. A plain object has no
-  cycle. Issue #2625 records it.
-- A rejected config is judged at mount and by the source's readers. Work
-  that a hook does without a reader of the source, such as an unused object,
-  is not observed.
+  cycle. Issue #2625 records it. D8 (Kyle Mathews, 2026-12-21): this pull
+  request keeps the scalar-only held edit as an allowance, and Core's copier
+  gets its fix in a separate pull request, oracle first.
+- A rejected config is judged at mount and by the source's readers, after
+  the driver's scheduler has flushed and one task turn has passed. Work that
+  a hook does without a reader of the source, such as an unused object, and a
+  reader added later than that wait are not observed. On Angular the hook's
+  effect hands the same rejection to the ErrorHandler at the next tick; the
+  same error object is accepted there.
+- Kept public-field chains run only for pairs of vertices whose source rows
+  hold one kind of target. A kept query whose dotted value meets an array
+  target, or whose length operation meets an object target, has no stated
+  result: on Vue, the 24 such histories keep an array where the model expects
+  an object. That projection rule is an open question, not a promise.
+- Core's optimistic draft drops an own non-index property of an array (a
+  scratch probe through the Vue hook: a sync write keeps `label`, a
+  `collection.update` draft does not). Core's normalization is outside the
+  row-snapshot law, whose facts come from what the source admitted, so it is
+  recorded here and not judged.
