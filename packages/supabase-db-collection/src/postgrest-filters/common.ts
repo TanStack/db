@@ -148,10 +148,17 @@ function renderComparison(
     )
       return null
     const member = memberComparison(left, options)
-    if (member !== undefined)
-      return member?.operator === 'in'
-        ? { ...member, operator: 'not.in' }
+    if (member !== undefined) {
+      if (member?.operator === 'in') return { ...member, operator: 'not.in' }
+      // A list the query computes can be empty where the column is null:
+      // the membership is FALSE there, so the negation selects the row and
+      // no test of the column holds it.
+      return left.type === 'func' &&
+        left.name === 'in' &&
+        left.args[1]?.type !== 'val'
+        ? null
         : member
+    }
     // An empty IN is FALSE for every row, null included, as in SQL, so
     // PostgREST's NOT IN () selects every row, as TanStack's does.
     const inner = renderComparison(left, quoteScalars, options)

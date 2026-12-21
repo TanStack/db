@@ -93,20 +93,26 @@ function validateRequest(options: LoadSubsetOptions): void {
       (unary.has(expression.name) && expression.args.length === 1) ||
       (binary.has(expression.name) && expression.args.length === 2) ||
       expression.name === `and` ||
-      expression.name === `or`
+      expression.name === `or` ||
+      (expression.name === `coalesce` && expression.args.length > 0)
     ))
       throw new Error(
         `Unsupported Query test-backend expression: ${expression.name}`,
       )
     // Walk all branches before evaluating rows, including empty datasets and
     // branches whose truth value would otherwise short-circuit evaluation.
+    // A list is a literal array, or an expression that computes one per
+    // row, such as `coalesce(row.list, [])`.
     if (expression.name === `in` || expression.name === `inArray`) {
       const right = expression.args[1]!
-      if (right.type !== `val` || !Array.isArray(right.value))
+      if (right.type === `val` && !Array.isArray(right.value))
         throw new Error(`Unsupported Query test-backend IN operand`)
       walk(expression.args[0]!)
       walk(right, true)
-    } else expression.args.forEach((arg) => walk(arg))
+    } else
+      expression.args.forEach((arg) =>
+        walk(arg, expression.name === `coalesce` && allowList),
+      )
   }
   if (options.where) walk(options.where)
   for (const clause of options.orderBy ?? []) {
@@ -526,6 +532,9 @@ function evaluateFunction(name: string, args: Array<any>): any {
       if (items.includes(value)) return true
       return items.some((entry) => entry == null) ? null : false
     }
+    // SQL's COALESCE: the first argument that is not null.
+    case `coalesce`:
+      return args.find((value) => value != null) ?? null
     case `isNull`:
       return args[0] === null
     case `isNotNull`:

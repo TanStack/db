@@ -37,8 +37,12 @@
  * `where` filters (two times in five, one focused filter: a negated
  * comparison over a nullable field, or a `like` on the names) built from
  * comparisons, `like`/`ilike` (with or without
- * `lower()`), `inArray`, `isNull`, `not`, `and`, and `or`, and an optional
- * order and limit. Their values are written against the fixture (a string
+ * `lower()`), `inArray`, `isNull`, `not`, `and`, `or`, and a filter compared
+ * with a boolean (`eq(eq(user.age, 30), false)`), and an optional order and
+ * limit. On a JSON member, `inArray` also takes a list that the query
+ * computes, `coalesce(user.metadata.allowed, [...])`: no fixture row holds
+ * that member, so the list is the fallback on every row, yet an adapter
+ * cannot read it as a literal. Their values are written against the fixture (a string
  * template and index, a date offset from a fixture row), so they select some
  * rows, all, or none. Constructed histories enter the states the law turns
  * on: no row selected, a negated comparison over a null field, a bigint
@@ -46,8 +50,10 @@
  * newline, an empty `inArray`, nested boolean
  * logic, an empty `inArray` over a field that holds null, a negated
  * membership whose list holds null, an equality on a member of a JSON
- * field and a negated comparison or empty membership on one, a lone
- * equality on a field that holds null, and an ordered window. Number comparisons and memberships also
+ * field and a negated comparison or empty membership on one, a negated
+ * empty computed list on one (FALSE, not UNKNOWN, where `metadata` is null,
+ * so the negation selects those Users), a member comparison compared with
+ * false, a lone equality on a field that holds null, and an ordered window. Number comparisons and memberships also
  * reach two members of the Users' JSON `metadata` (`metadata.score`,
  * `metadata.level`), which are null where `metadata` is. The 43 persisted-host regressions are fixed
  * histories of the same grammar. The model (predicates-model-oracle.ts)
@@ -177,6 +183,9 @@ const shapes: Record<FixtureTable, TableShape> = {
   },
 }
 
+/** A JSON member that no fixture row holds: `coalesce` falls back on it. */
+const dynamicList = `metadata.allowed`
+
 /** A membership list item, now and then null (SQL's `= ANY` with a NULL). */
 const withNull = <T>(item: fc.Arbitrary<T>): fc.Arbitrary<T | null> =>
   fc.oneof(
@@ -202,6 +211,20 @@ function leafArbitrary(table: FixtureTable): fc.Arbitrary<Predicate> {
         values: fc.array(withNull(values), { maxLength: 3 }),
       }),
     )
+    // A list that the query computes, on a JSON member: where the JSON field
+    // is null the member is UNKNOWN, but an empty list still makes the
+    // membership FALSE, so its negation selects that row.
+    if (field.includes(`.`))
+      leaves.push(
+        fc.record({
+          kind: fc.constant(`inList` as const),
+          field: fc.constant(field),
+          list: fc.constant(dynamicList),
+          fallback: fc.array(withNull(values as fc.Arbitrary<number>), {
+            maxLength: 3,
+          }),
+        }),
+      )
   }
   for (const field of shape.booleans)
     leaves.push(
@@ -264,6 +287,12 @@ export function predicateArbitrary(
       { maxDepth: 2, depthIdentifier: `predicate-${table}` },
       { arbitrary: leaf, weight: 4 },
       fc.record({ kind: fc.constant(`not` as const), arg: tie(`predicate`) }),
+      // A filter used as a value: `eq(eq(user.age, 30), false)`.
+      fc.record({
+        kind: fc.constant(`truth` as const),
+        arg: leaf,
+        value: fc.boolean(),
+      }),
       fc.record({
         kind: fc.constantFrom(`and` as const, `or` as const),
         args: fc.array(tie(`predicate`), { minLength: 2, maxLength: 3 }),
@@ -361,10 +390,15 @@ const states = [
   `negated membership with a null item`,
   `equality on a JSON member`,
   `negated comparison on a JSON member`,
+  `negated empty dynamic list on a JSON member`,
+  `comparison of a JSON-member comparison`,
   `lone equality on a nullable field`,
   `nested boolean logic`,
   `ordered window`,
 ] as const
+
+/** The JSON field that holds a member (`metadata` for `metadata.score`). */
+const jsonFieldOf = (member: string) => member.slice(0, member.indexOf(`.`))
 
 /** The leaves under an odd number of negations, where SQL's rules matter. */
 function negatedLeaves(
@@ -503,6 +537,32 @@ function reachedStates(
     )
   )
     reached.push(`negated comparison on a JSON member`)
+  // A negated empty dynamic list over a selected row whose JSON field is
+  // null: there the membership is FALSE, not UNKNOWN, so NOT selects the row.
+  if (
+    negatedLeaves(history.wheres).some(
+      (p) =>
+        p.kind === `inList` &&
+        p.fallback.length === 0 &&
+        expected.rows?.some(([, row]) => row[jsonFieldOf(p.field)] === null),
+    )
+  )
+    reached.push(`negated empty dynamic list on a JSON member`)
+  // A JSON-member comparison compared with a boolean, over a selected row
+  // where the comparison is FALSE: the row's JSON field holds a value, and
+  // the comparison's own truth, not the field's, decides the row.
+  if (
+    all.some(
+      (p) =>
+        p.kind === `truth` &&
+        `field` in p.arg &&
+        p.arg.field.includes(`.`) &&
+        expected.rows?.some(
+          ([, row]) => evaluate(p.arg, row, fixture ?? []) === false,
+        ),
+    )
+  )
+    reached.push(`comparison of a JSON-member comparison`)
   // A history whose only filter is one equality: the shape an adapter sends
   // to its backend most directly, here on a field that holds null.
   const [only] = history.wheres
@@ -711,6 +771,60 @@ const constructed = [
       order: base.table === `users` ? base.order : null,
     }),
   })),
+  {
+    // SQL: NULL = ANY(COALESCE(NULL, '{}')) is FALSE, so NOT selects the
+    // Users without metadata too. No limit, so a selected row without
+    // metadata stays in the window.
+    name: `negated empty dynamic list on a JSON member`,
+    enters: [`negated empty dynamic list on a JSON member`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      table: `users`,
+      wheres: [
+        {
+          kind: `not`,
+          arg: {
+            kind: `inList`,
+            field:
+              base.wheres.length % 2 === 0
+                ? `metadata.score`
+                : `metadata.level`,
+            list: dynamicList,
+            fallback: [],
+          },
+        },
+      ],
+      order:
+        base.table === `users` && base.order !== null
+          ? { ...base.order, limit: null }
+          : null,
+    }),
+  },
+  {
+    // `eq(eq(metadata.score, 50), false)` selects the Users whose score is
+    // held and differs from 50; without metadata the inner comparison is
+    // UNKNOWN, and so is the outer one.
+    name: `comparison of a JSON-member comparison`,
+    enters: [`comparison of a JSON-member comparison`],
+    build: (base: PredicateHistory): PredicateHistory => ({
+      table: `users`,
+      wheres: [
+        {
+          kind: `truth`,
+          arg: {
+            kind: `compare`,
+            op: `eq`,
+            field: `metadata.score`,
+            value: [50, 60, 100][base.wheres.length % 3]!,
+          },
+          value: false,
+        },
+      ],
+      order:
+        base.table === `users` && base.order !== null
+          ? { ...base.order, limit: null }
+          : null,
+    }),
+  },
   {
     name: `lone equality on a nullable field`,
     enters: [`lone equality on a nullable field`],
@@ -977,6 +1091,30 @@ const calibrations = [
         .filter((row) => row.age !== 31)
         .slice(0, 3)
         .map((row): [string, EncodedRow] => [row.id as string, row])
+    }),
+  },
+  {
+    // A membership read as UNKNOWN wherever the JSON field is null, as a
+    // test of the field in its place reads it: the negation then leaves the
+    // Users without metadata out.
+    name: `a negated dynamic list that drops the rows without the JSON field`,
+    law: predicatesLaw.statement,
+    history: { constructed: `negated empty dynamic list on a JSON member` },
+    corrupt: corruptRows((rows) => {
+      const kept = rows.filter(([, row]) => row.metadata !== null)
+      return kept.length === rows.length ? undefined : kept
+    }),
+  },
+  {
+    // The inner comparison replaced by a test of its JSON field: compared
+    // with false, the test keeps only the Users without metadata, whose
+    // comparison is UNKNOWN, so no row is selected.
+    name: `a compared comparison read as a test of its JSON field`,
+    law: predicatesLaw.statement,
+    history: { constructed: `comparison of a JSON-member comparison` },
+    corrupt: corruptRows((rows) => {
+      const kept = rows.filter(([, row]) => row.metadata === null)
+      return kept.length === rows.length ? undefined : kept
     }),
   },
   {

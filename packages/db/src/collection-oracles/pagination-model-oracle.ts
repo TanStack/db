@@ -345,7 +345,11 @@ function valueOf(expression: EncodedExpression, row: EncodedRow): unknown {
       return (value as { date: number }).date
     return value
   }
-  const [arg] = expression.args.map((a) => valueOf(a, row))
+  const values = expression.args.map((a) => valueOf(a, row))
+  // SQL's COALESCE: the first argument that is not null.
+  if (expression.fn === `coalesce`)
+    return values.find((value) => value !== null && value !== undefined) ?? null
+  const [arg] = values
   if (expression.fn === `lower` || expression.fn === `upper`) {
     if (typeof arg !== `string`) return null
     return expression.fn === `lower` ? arg.toLowerCase() : arg.toUpperCase()

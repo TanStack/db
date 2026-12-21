@@ -58,7 +58,24 @@ export type Predicate =
       field: string
       values: Array<number | bigint | StringValue | null>
     }
+  | {
+      /**
+       * `inArray(field, coalesce(list, fallback))`: a list that the query
+       * computes per row. `list` names a JSON member that no fixture row
+       * holds, so on every row the list is `fallback`, yet it is no literal.
+       */
+      kind: `inList`
+      field: string
+      list: string
+      fallback: Array<number | null>
+    }
   | { kind: `isNull`; field: string }
+  | {
+      /** `eq(arg, value)`: a filter compared with a boolean, as a value. */
+      kind: `truth`
+      arg: Predicate
+      value: boolean
+    }
   | { kind: `not`; arg: Predicate }
   | { kind: `and` | `or`; args: Array<Predicate> }
 
@@ -201,6 +218,19 @@ export function likeMatches(value: string, pattern: string): boolean {
   return new RegExp(`^${source}$`, unicodeFlags).test(value)
 }
 
+/**
+ * SQL's `value = ANY(items)`: an empty list is FALSE, even for a null value
+ * (Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17); a null value
+ * is otherwise UNKNOWN; and a null item turns a non-match into UNKNOWN, as
+ * `1 = ANY('{2,NULL}')`.
+ */
+function membership(value: unknown, items: ReadonlyArray<unknown>): Truth {
+  if (items.length === 0) return false
+  if (value === null || value === undefined) return null
+  if (items.includes(value)) return true
+  return items.includes(null) ? null : false
+}
+
 export function evaluate(
   predicate: Predicate,
   row: EncodedRow,
@@ -222,22 +252,27 @@ export function evaluate(
         ? likeMatches(value, pattern)
         : likeMatches(value.toLowerCase(), pattern.toLowerCase())
     }
-    case `in`: {
-      if (predicate.values.length === 0) return false
-      const value = fieldOf(row, predicate.field)
-      if (value === null || value === undefined) return null
-      if (
-        predicate.values.some(
-          (candidate) =>
-            candidate !== null && comparableOf(candidate, rows) === value,
-        )
+    case `in`:
+      return membership(
+        fieldOf(row, predicate.field),
+        predicate.values.map((candidate) =>
+          candidate === null ? null : comparableOf(candidate, rows),
+        ),
       )
-        return true
-      // A null item turns a non-match into UNKNOWN, as `1 = ANY('{2,NULL}')`.
-      return predicate.values.includes(null) ? null : false
-    }
+    // SQL's COALESCE: the first argument that is not null, and a member that
+    // the JSON object does not hold reads as null, as `metadata->'x'` does.
+    case `inList`:
+      return membership(
+        fieldOf(row, predicate.field),
+        (fieldOf(row, predicate.list) ?? predicate.fallback) as Array<unknown>,
+      )
     case `isNull`:
       return fieldOf(row, predicate.field) === null
+    // SQL's `=` on booleans: UNKNOWN compared with anything is UNKNOWN.
+    case `truth`: {
+      const inner = evaluate(predicate.arg, row, rows)
+      return inner === null ? null : inner === predicate.value
+    }
     case `not`: {
       const inner = evaluate(predicate.arg, row, rows)
       return inner === null ? null : !inner

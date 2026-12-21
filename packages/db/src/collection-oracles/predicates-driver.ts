@@ -10,6 +10,7 @@
  */
 import {
   and,
+  coalesce,
   createLiveQueryCollection,
   eq,
   gt,
@@ -155,8 +156,15 @@ export function expressionOf(
           value === null ? null : valueOf(value, rows),
         ) as never,
       )
+    case `inList`:
+      return inArray(
+        refOf(row, predicate.field),
+        coalesce(refOf(row, predicate.list), predicate.fallback) as never,
+      )
     case `isNull`:
       return isNull(refOf(row, predicate.field))
+    case `truth`:
+      return eq(expressionOf(predicate.arg, row, rows), predicate.value)
     case `not`:
       return not(expressionOf(predicate.arg, row, rows))
     case `and`:

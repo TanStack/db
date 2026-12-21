@@ -97,59 +97,82 @@ const memberComparisons = new Set([
 const isNullOf = (column: string) =>
   new IR.Func(`isNull`, [new IR.PropRef([column])])
 const notOf = (arg: IR.BasicExpression) => new IR.Func(`not`, [arg])
+const noRow = (column: string) =>
+  new IR.Func(`and`, [isNullOf(column), notOf(isNullOf(column))])
+const everyRow = (column: string) =>
+  new IR.Func(`or`, [isNullOf(column), notOf(isNullOf(column))])
+
+/** The JSON column of the first member reference (`metadata.score`) in `exp`. */
+function memberColumn(exp: IR.BasicExpression<unknown>): string | undefined {
+  if (exp.type === `ref`) return exp.path.length > 1 ? exp.path[0] : undefined
+  if (exp.type !== `func`) return undefined
+  for (const arg of exp.args) {
+    const column = memberColumn(arg)
+    if (column !== undefined) return column
+  }
+  return undefined
+}
 
 /**
- * The filter with each comparison on a JSON member (`metadata.score`)
+ * The filter with each part that reads a JSON member (`metadata.score`)
  * replaced by a test of its column that Electric can run, and whether the
- * result is still the query's filter. Such a comparison is UNKNOWN when the
- * column is null, so it is TRUE or FALSE only on rows where the column holds
- * a value: outside a negation it becomes `column IS NOT NULL`, and under one
- * `column IS NULL`, which the negation turns into the same test. Either way
- * the filter selects every row the query's filter selects. An empty `in` is
- * FALSE on every row, as SQL's `= ANY('{}')` is, so it stays exact.
+ * result is still the query's filter. The rewrite passes through `and`,
+ * `or`, and `not` only, keeping track of negation, so the result selects
+ * every row the query's filter selects:
+ *
+ * - A comparison of a member with a value is UNKNOWN where the column is
+ *   null, so it is TRUE or FALSE only where the column holds a value:
+ *   outside a negation it becomes `column IS NOT NULL`, and under one
+ *   `column IS NULL`, which the negation turns into the same test.
+ * - An empty literal `in` is FALSE on every row, as SQL's `= ANY('{}')` is,
+ *   so it stays exact. A list the query computes can be empty on a row
+ *   whose column is null, and then the membership is FALSE there, not
+ *   UNKNOWN: under a negation it restricts nothing.
+ * - Any other part that reads a member, such as `eq(eq(member, 5), false)`,
+ *   is not a member comparison, so it restricts nothing.
  */
 function restrictToColumns(
   exp: IR.BasicExpression<unknown>,
   negated = false,
 ): { expression: IR.BasicExpression<unknown>; exact: boolean } {
-  if (exp.type !== `func`) return { expression: exp, exact: true }
+  const column = memberColumn(exp)
+  if (exp.type !== `func` || column === undefined)
+    return { expression: exp, exact: true }
+  if (exp.name === `and` || exp.name === `or` || exp.name === `not`) {
+    const args = exp.args.map((arg) =>
+      restrictToColumns(arg, exp.name === `not` ? !negated : negated),
+    )
+    return {
+      expression: new IR.Func(
+        exp.name,
+        args.map((arg) => arg.expression),
+      ),
+      exact: args.every((arg) => arg.exact),
+    }
+  }
+  // `column` is the subject's when the subject is a member: it comes first.
   const [subject, list] = exp.args
-  if (
+  const comparison =
     memberComparisons.has(exp.name) &&
     subject?.type === `ref` &&
     subject.path.length > 1
-  ) {
-    const column = subject.path[0]!
-    if (
-      exp.name === `in` &&
-      list?.type === `val` &&
-      Array.isArray(list.value) &&
-      list.value.length === 0
-    )
-      return {
-        expression: new IR.Func(`and`, [
-          isNullOf(column),
-          notOf(isNullOf(column)),
-        ]),
-        exact: true,
-      }
+  const computedList = exp.name === `in` && list?.type !== `val`
+  // FALSE under a negation and TRUE outside one: no row is left out.
+  if (!comparison || (computedList && negated))
     return {
-      expression: negated ? isNullOf(column) : notOf(isNullOf(column)),
+      expression: negated ? noRow(column) : everyRow(column),
       exact: false,
     }
-  }
-  const args = exp.args.map((arg) =>
-    restrictToColumns(arg, exp.name === `not` ? !negated : negated),
+  if (
+    exp.name === `in` &&
+    list?.type === `val` &&
+    Array.isArray(list.value) &&
+    list.value.length === 0
   )
-  // Only a filter with a member comparison below changes.
-  if (args.every((arg, i) => arg.expression === exp.args[i]))
-    return { expression: exp, exact: true }
+    return { expression: noRow(column), exact: true }
   return {
-    expression: new IR.Func(
-      exp.name,
-      args.map((arg) => arg.expression),
-    ),
-    exact: args.every((arg) => arg.exact),
+    expression: negated ? isNullOf(column) : notOf(isNullOf(column)),
+    exact: false,
   }
 }
 
