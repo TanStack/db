@@ -303,9 +303,7 @@ async function runHistory(h: Scenario, corruptPeer = false) {
         load.receipts.push(receipt)
     if (appliesInCommit) {
       if (receipt !== true)
-        failures.push(
-          new Error(`an unheld commit returned a pending receipt`),
-        )
+        failures.push(new Error(`an unheld commit returned a pending receipt`))
     } else if (receipt === true) model.apply(id)
     else
       void receipt.then(
@@ -851,7 +849,11 @@ function checkComposition(
       const observed = trace.find((entry) => entry.checkpoint === name)
       if (name !== checkpoint && !(`raw` in owed)) continue
       if (!observed)
-        return violation(name, `the driver did not reach this cut`, compositionLaw)
+        return violation(
+          name,
+          `the driver did not reach this cut`,
+          compositionLaw,
+        )
       const value =
         name === checkpoint ? owed : { raw: (owed as { raw: unknown }).raw }
       const verdict = differs(name, compositionLaw, observed.value, value)
