@@ -1280,7 +1280,9 @@ export function registerPublicFieldOracle(
   // A binding that damages the rows of every query but the last one mounted,
   // from the moment a later query is mounted beside it.
   const damagingEarlierQueries =
-    (damage: (row: Record<string, unknown>) => object): (() => LiveQueryDriver) =>
+    (
+      damage: (row: Record<string, unknown>) => object,
+    ): (() => LiveQueryDriver) =>
     () => {
       let mounts = 0
       const wrap =
@@ -1450,13 +1452,19 @@ export function registerPublicFieldOracle(
       calibration(
         `a binding drops the fields at the toString destination of its keyed state rows`,
         destinationHistory(`callback`, `toString`),
-        replacingRows(() => (row) => ({ ...row, toString: undefined }), `state`),
+        replacingRows(
+          () => (row) => ({ ...row, toString: undefined }),
+          `state`,
+        ),
         /stage \d\/framework keyed state rows/,
       ),
       calibration(
         `a binding drops the fields at the toString destination of its keyed state rows of a config input`,
         destinationHistory(`config`, `toString`),
-        replacingRows(() => (row) => ({ ...row, toString: undefined }), `state`),
+        replacingRows(
+          () => (row) => ({ ...row, toString: undefined }),
+          `state`,
+        ),
         /stage \d\/framework keyed state rows/,
       ),
       calibration(
