@@ -875,7 +875,9 @@ oracleProperty<ScopedPeer, unknown>({
     storageScopes:
       kind === `recovery starts while notice waits for its scope` ? 2 : 0,
     cacheReads: 0,
-    metadata: undefined,
+    // The notice's payload is not applied: neither its row nor its metadata
+    // reaches the view.
+    peer: { row: undefined, metadata: undefined },
     status: `ready`,
     source: { row: { id: `live`, title: `Live ${rank}` }, metadata: { rank } },
   }),
@@ -945,10 +947,15 @@ oracleProperty<ScopedPeer, unknown>({
           ? { requiresFullReload: true }
           : {
               requiresFullReload: false,
-              changedRows: [],
+              // The peer names a row with its metadata (decision 23: metadata
+              // exists only with its row), so applying the payload would
+              // show both.
+              changedRows: [
+                { key: `peer`, value: { id: `peer`, title: `Peer ${rank}` } },
+              ],
               deletedKeys: [],
               rowMetadataMutations: [
-                { type: `set`, key: `ghost`, value: { rank } },
+                { type: `set`, key: `peer`, value: { rank } },
               ],
             }),
       })
@@ -976,7 +983,10 @@ oracleProperty<ScopedPeer, unknown>({
           .map(({ refetch }) => refetch),
         storageScopes,
         cacheReads: cacheReads() - beforeRead,
-        metadata: source.metadata?.row.get(`ghost`),
+        peer: {
+          row: collection.base.get(`peer`),
+          metadata: source.metadata?.row.get(`peer`),
+        },
         status: collection.status,
       }
       resumeRecovery.resolve()
@@ -1984,7 +1994,7 @@ oracleProperty<RotationReply, unknown>({
   law: {
     statement: `After scoped recovery starts or a claim expires, a reply for that claim publishes no retired metadata and leaves the Collection usable under its replacement claim.`,
     authority: `Persisted cache claim and sync run invalidation in the project glossary, and the cache rotation contract in the oracle coverage map.`,
-    limits: `One managed on-demand Collection with a controlled coordinator and storage. An explicit rotation can make the old storage scope reject. An expired claim rejects renewal and the previous cache has a rowless named metadata reply. The provider supplies no further remote rows during rotation.`,
+    limits: `One managed on-demand Collection with a controlled coordinator and storage. An explicit rotation can make the old storage scope reject. An expired claim rejects renewal, and its reply names metadata for a row that the previous cache stores. The provider supplies no further remote rows during rotation.`,
   },
   owns: [`src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`],
   histories: {
@@ -2064,9 +2074,12 @@ oracleProperty<RotationReply, unknown>({
             latestRowVersion: 2,
             changedRows: expires ? [] : [{ key: retired.id, value: retired }],
             deletedKeys: [],
-            rowMetadataMutations: expires
-              ? [{ type: `set` as const, key: retired.id, value: { rank } }]
-              : [],
+            // The reply names metadata for the retired row, which it carries
+            // or the old cache stores (decision 23: metadata exists only with
+            // its row).
+            rowMetadataMutations: [
+              { type: `set` as const, key: retired.id, value: { rank } },
+            ],
             collectionMetadataMutations: [],
           },
         ],
@@ -2094,6 +2107,8 @@ oracleProperty<RotationReply, unknown>({
     try {
       await collection.stateWhenReady()
       await collection._sync.loadSubset({})
+      // The missed commit stored the retired row in the old cache.
+      if (expires) adapter.rows.set(retired.id, retired)
       coordinator.emit({
         type: `tx:committed`,
         term: 1,

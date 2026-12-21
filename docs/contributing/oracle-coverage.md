@@ -12841,9 +12841,23 @@ Open, not migrated (each keeps its failing check; no narrowing was made):
   clear`); and a peer naming metadata for a row only this tab's seed holds
   (`named-metadata-alongside-row-reload`).
 - `persistence.scoped-notice-refreshes-demand` and
-  `persistence.gap-reply-during-cache-rotation` still author rowless `ghost`
-  metadata and pass vacuously (decision 23 owes `undefined`); they need legal
-  equivalents.
+  `persistence.gap-reply-during-cache-rotation` authored rowless metadata,
+  which decision 23 forbids. Their histories are now legal. The scoped notice
+  names a peer row with its metadata, and the driver observes both. The
+  rotation's detailed reply carries the retired row with its metadata. The
+  expired claim's reply names metadata for a row that the old cache stores.
+  Mutants: applying a notice's payload during scoped recovery (calling
+  `applyTargetedInvalidationUnsafe` before `refreshScopedSubsets`) passes the
+  old scoped-notice histories (14/14) and fails 4 of 14 new units, which
+  receive the peer row and `{ rank }`. Applying a reply after its claim fails
+  renewal (dropping the renewal check in `recoverFromSeqGapUnsafe`) fails 4
+  of 17 rotation units. Applying a reply after scoped recovery starts fails
+  8 of 17, as both did before. GREEN: the file passes 443/443. Limits: rotation
+  hides the old cache, so the retired metadata is not in view at the
+  rotation checkpoint. A mutant whose failed renewal schedules recovery and
+  still applies the reply passes, because the rotation hides what it applied;
+  the check does not observe the publication between the reply and the
+  rotation.
 - `persistence.gap-fallback-retains-demand` (state `owner moved`): the heap
   exhaustion is closed in production. After an unreplayable gap, the fallback
   reload sets no stream position, and `processCommittedTxUnsafe` sent the
