@@ -60,7 +60,8 @@ const targetReadBoundExcess = (
   const owedPerAttempt = Number(rowsOwed) + Number(metadataOwed)
   const rowReads = reads.rowSnapshots + reads.pages
   const storageReads = rowReads + reads.metadataSnapshots + reads.metadata
-  if (!rowsOwed && rowReads > 0) return `the notice read rows where none are owed`
+  if (!rowsOwed && rowReads > 0)
+    return `the notice read rows where none are owed`
   if (rowsOwed && rowReads === 0) return `the notice did not read its owed rows`
   if (
     rowReads > attempts * Number(rowsOwed) ||
@@ -74,7 +75,7 @@ oracleProperty<TargetNotice, HeldTargetExpected>({
   id: `persistence.targeted-notice-for-held-row`,
   law: {
     statement: `A targeted notice whose row differs from a held accepted row must publish the complete durable row after the hold ends, after at least one durable row read. An equal hint reads no rows. An unseen row can enter active demand with every durable field even if its notice names only a patch. Retired demand leaves unseen rows unobserved and reads no rows for them. An eager receiver with a complete baseline can apply a contiguous, complete insert without a row read. A read attempt makes at most the reads it owes plus one metadata-only certificate read, and without a moved certificate the notice does not repeat its read.`,
-    authority: `Sync metadata session decisions D11, D15, and D18. The persisted row is the authority for the complete effect of a targeted hint. Maintainer decision 2026-12-17: the storage read sequence is an implementation choice and read counts are not a public guarantee; the oracle checks only that no rows are read where none are owed and that a reload repeats at most once per moved certificate.`,
+    authority: `Sync metadata session decisions D11, D15, and D18. The persisted row is the authority for the complete effect of a targeted hint. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: the storage read sequence is an implementation choice and read counts are not a public guarantee; the oracle checks only that no rows are read where none are owed and that a reload repeats at most once per moved certificate.`,
     limits: `One eager or on-demand receiver with an unbounded request and one contiguous peer notice. The held cases queue one source insert behind a local edit. The unseen row cases exercise active or retired demand and a sparse update hint. No durable write lands during a read, so no history moves a certificate. The read bound does not distinguish which kind of row-bearing or metadata-only read the receiver uses.`,
   },
   owns: [

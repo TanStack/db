@@ -2352,7 +2352,7 @@ oracleProperty<BaselineHandoff, unknown>({
   id: `persistence.failed-read-recovery-during-reload`,
   law: {
     statement: `A queued partial source update can recover its missing fields and metadata after a failed subset read. Reload during the handoff aborts the retired source receipt, preserves other accepted writes and publishes none of the aborted data. An accepted metadata set for a stored row outside the view stays in storage across the reload, shows no metadata while the row is outside the view, and does not land on the row a later seed supplies. A prior run's deleted seed leaves no authority over a new cached row.`,
-    authority: `Sync metadata session decisions D4, D9, D12 and D21, and project glossary (sync run invalidation and reload). Decision D23 (2026-12-08): row metadata exists only with its row. Maintainer decision 2026-12-10: "its row" means the row in this tab's view, for reads, so a tab reads no metadata for a row it lacks in view. Maintainer decision 2026-12-11: a sync metadata.row.set is legal when the row is in view or, for a persisted collection, in durable storage. Maintainer decision 2026-12-17: a persisted set applies to the row its own transaction leaves or to the stored row, never lands on a row that a seed or peer supplies afterward, and such a set goes only to storage.`,
+    authority: `Sync metadata session decisions D4, D9, D12 and D21, and project glossary (sync run invalidation and reload). Decision D23 (2026-12-08): row metadata exists only with its row. Maintainer decision 2026-12-10: "its row" means the row in this tab's view, for reads, so a tab reads no metadata for a row it lacks in view. Maintainer decision 2026-12-11: a sync metadata.row.set is legal when the row is in view or, for a persisted collection, in durable storage. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: a persisted set applies to the row its own transaction leaves or to the stored row, never lands on a row that a seed or peer supplies afterward, and such a set goes only to storage.`,
     limits: `One controlled durable row and a failed bounded subset read. Reload occurs before the failed read or reentrantly in the Collection's getKey callback during the handoff to core.`,
   },
   owns: [`src/persisted.ts#PersistedCollectionRuntime.seedBaselineMetadata`],
@@ -2749,7 +2749,8 @@ const positionReadBoundExcess = (
   const rowReads = reads.filter((read) => read === `snapshot with rows`).length
   const storageReads = reads.filter((read) => read !== `replay suffix`).length
   const replayReads = reads.length - storageReads
-  if (!rowsOwed && rowReads > 0) return `the reload read rows where none are owed`
+  if (!rowsOwed && rowReads > 0)
+    return `the reload read rows where none are owed`
   if (rowsOwed && rowReads === 0) return `the reload did not read its owed rows`
   if (rowReads > attempts || storageReads > attempts * (owedPerAttempt + 1))
     return `the reload repeated more often than its certificate moved`
@@ -2788,7 +2789,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
   id: `persistence.gap-trigger-across-provider-positions`,
   law: {
     statement: `A keys-only gap keeps the metadata that a delivered notice names for a held row until a later durable delete of that row supersedes it. The suffix settles that named key through the position the read observed: an unrelated write in the suffix leaves it, and a write after that position does not reach it. The receiver shows no metadata for a row it does not hold, whether a delivered notice or an undelivered write names that row. A row previously accepted outside active demand stays visible until a durable delete, and the active read wins if that row enters demand after validation. A bounded filtered read and an unconfirmed seed outside a filter do not require full validation. A validation snapshot renews the provider usage of active indexes. The reload reads no rows where none are owed: only a validation of accepted rows outside active demand, or of accepted rows without demand, owes a row-bearing read. Each read attempt makes at most the reads it owes, rows where owed and a position, plus one metadata-only certificate read, and the reload repeats at most once for each later durable write that moves the certificate during its read. Ask the provider for available replay, once, when the read sees a later position. The receiver stays ready and its source can commit.`,
-    authority: `PersistenceAdapter capability contract, the Chromium OPFS reload work contract, and the Collection's applied receipt. Sync metadata session decision D11: a peer's write in this run is a source write. Decision D23 (2026-12-08, which retires decision 16): row metadata exists only with its row; metadata.row.get(k) is undefined while row k is missing; a receiving tab applies a peer's row metadata only to rows it holds, and a row it does not hold gets its metadata from storage when it is loaded. Maintainer decision 2026-12-10: a tab reads no metadata for a row it lacks in view. Maintainer decision 2026-12-17: the storage read sequence is an implementation choice and read counts are not a public guarantee; the oracle checks only that no rows are read where none are owed and that a reload repeats at most once per moved certificate.`,
+    authority: `PersistenceAdapter capability contract, the Chromium OPFS reload work contract, and the Collection's applied receipt. Sync metadata session decision D11: a peer's write in this run is a source write. Decision D23 (2026-12-08, which retires decision 16): row metadata exists only with its row; metadata.row.get(k) is undefined while row k is missing; a receiving tab applies a peer's row metadata only to rows it holds, and a row it does not hold gets its metadata from storage when it is loaded. Maintainer decision 2026-12-10: a tab reads no metadata for a row it lacks in view. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: the storage read sequence is an implementation choice and read counts are not a public guarantee; the oracle checks only that no rows are read where none are owed and that a reload repeats at most once per moved certificate.`,
     limits: `Controlled on-demand provider, a complete or filtered validation, and one later delete. The managed provider needs an explicit request to materialize rows. An accepted row outside the active predicate can be deleted before validation or enter demand after validation. Replay can supply a complete suffix, provide only partial information, or include another write after the active read. The write after the read sets the held named row's metadata, because a write to a row the read saw deleted has no observable metadata (decision 23); that history deletes the unrelated row in its suffix. The paginated histories compare their demanded row and provider work. Row retention outside that page stays outside their comparison. The read bound does not distinguish the stream position operation from a metadata-only snapshot, and it does not count subset page reads.`,
   },
   owns: [
@@ -3188,10 +3189,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
               new IR.PropRef([`id`]),
               new IR.Value(signal.id),
             ]),
-            new IR.Func(`eq`, [
-              new IR.PropRef([`id`]),
-              new IR.Value(named.id),
-            ]),
+            new IR.Func(`eq`, [new IR.PropRef([`id`]), new IR.Value(named.id)]),
             new IR.Func(`eq`, [
               new IR.PropRef([`title`]),
               new IR.Value(enteredTitle),

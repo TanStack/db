@@ -89,7 +89,7 @@ oracleProperty<History, Expected>({
   id: `sync-metadata-session.sqlite-buffered-source-after-silent-peer`,
   law: {
     statement: `The applied receipt and public row wait for the buffered partial update. After a failed read, recovery publishes the row with its durable metadata or abandons the update without undoing the peer edit. A canceled source write cannot prevent a later seed from replacing a stored seed. A peer edit that recovery read is a source write, so a later seed cannot replace it.`,
-    authority: `SyncConfig.commit and sync metadata session decisions D4, D9, D11, D18 and D21. Maintainer decision 2026-12-17 ("B"): a peer's write of this run is a source write even when its notice is lost, so once this tab reads it from storage a later DbClient seed cannot replace it; stored objects from before the run stay seeds (D9), and an unread peer write stays hidden.`,
+    authority: `SyncConfig.commit and sync metadata session decisions D4, D9, D11, D18 and D21. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17 ("B"): a peer's write of this run is a source write even when its notice is lost, so once this tab reads it from storage a later DbClient seed cannot replace it; stored objects from before the run stay seeds (D9), and an unread peer write stays hidden.`,
     limits: `One Node SQLite database, two coordinators and one cached row. The peer commits before the held read and its notice is dropped at the receiver.`,
   },
   owns: [

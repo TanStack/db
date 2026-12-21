@@ -209,12 +209,14 @@ const storedSetCases = [
   {
     name: `stored row not in view: the set lands in storage`,
     path: storedUnloadedPath,
-    createDriver: () => createPersistedDriver(true, true, false, true, false, true, false),
+    createDriver: () =>
+      createPersistedDriver(true, true, false, true, false, true, false),
   },
   {
     name: `row in neither view nor storage: the set writes nothing`,
     path: unstoredPath,
-    createDriver: () => createPersistedDriver(true, false, false, true, false, true, true),
+    createDriver: () =>
+      createPersistedDriver(true, false, false, true, false, true, true),
   },
 ]
 const storedSetStates = storedSetCases.map(({ name }) => name)
@@ -231,7 +233,10 @@ function storedSetBatch(repeats: number): Array<{
     createDriver,
     history: [
       { type: `begin` },
-      ...Array.from({ length: repeats }, (): SessionAction => ({ type: `rowSet`, key: 1 })),
+      ...Array.from({ length: repeats }, (): SessionAction => ({
+        type: `rowSet`,
+        key: 1,
+      })),
       { type: `commit` },
     ],
   }))
@@ -243,7 +248,7 @@ oracleProperty<number, Array<StoredSetOwedRun>, StoredSetBatch>({
   id: `sync-metadata-session.persisted-stored-row-metadata-set`,
   law: {
     statement: `A persisted collection accepts a sync metadata set on a row its view lacks. A transaction applies its rows, then its metadata, so the set lands on the row its own transaction leaves, or on the row beneath it. Otherwise it lands in durable storage when storage holds the row and writes nothing when it does not; it never lands on a row that a seed or peer supplies afterward, and the source view reads no metadata for a row it lacks. Without persistence the set is rejected (MissingSyncRowError), which the other owners check.`,
-    authority: `Maintainer decision of 2026-12-11 (a set is legal when the row is in this tab's view or, for a persisted collection, in durable storage), decision 23 (metadata exists only with its row), the maintainer decision of 2026-12-10 (a tab that lacks the row in view reads no metadata for it), and the maintainer decision of 2026-12-17: a persisted set applies to the row its own transaction leaves, or to the stored row, and never lands on a row that a seed or peer supplies afterward; such a set goes only to storage.`,
+    authority: `Maintainer decision of 2026-12-11 (a set is legal when the row is in this tab's view or, for a persisted collection, in durable storage), decision 23 (metadata exists only with its row), the maintainer decision of 2026-12-10 (a tab that lacks the row in view reads no metadata for it), and decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: a persisted set applies to the row its own transaction leaves, or to the stored row, and never lands on a row that a seed or peer supplies afterward; such a set goes only to storage.`,
     limits: `The on-demand persisted grammar with no demand loaded, over the in-memory persisted adapter; one sync run with a single transaction of repeated sets. The SQLite receiver, a later load of the stored row, and a set followed by a peer notice are outside it.`,
   },
   owns: [`src/persisted.ts`],
