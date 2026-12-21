@@ -1815,10 +1815,12 @@ class PersistedCollectionRuntime<
   private keysKnownSincePeerWrites = new Map<TKey, `metadata` | `both`>()
   // Judges the open source transactions' inserts again after an internal
   // write lands rows ahead of them, on the keys it wrote (every key after a
-  // truncate, as undefined).
+  // truncate, as undefined, except the seeds a reset's truncate keeps).
   private internalApplyListener:
-    ((keys: Iterable<TKey> | undefined) => void) | undefined
+    | ((keys: Iterable<TKey> | undefined, kept?: ReadonlySet<TKey>) => void)
+    | undefined
   private internalApplyKeys: Set<TKey> | undefined
+  private internalApplyKeptKeys: ReadonlySet<TKey> | undefined
   private appliedReceiptSequence = 0
   private peerNoticeReceipt:
     { sequence: number; receipt: Promise<void> } | undefined
@@ -2133,8 +2135,15 @@ class PersistedCollectionRuntime<
         ? (signal) => {
             const transaction =
               this.collection?._state.pendingSyncedTransactions.at(-1)
-            if (transaction?.truncate) this.internalApplyKeys = undefined
-            else
+            if (transaction?.truncate) {
+              this.internalApplyKeys = undefined
+              // A reset's truncate keeps the seeds this tab holds, rows
+              // included (decision 20), so an insert over one keeps the kind
+              // it had: a later seed alone does not change it (decision 10).
+              if (transaction.sourceTruncate)
+                this.internalApplyKeptKeys =
+                  transaction.preserveHydrationSeedKeys
+            } else
               for (const operation of transaction?.operations ?? [])
                 this.internalApplyKeys?.add(operation.key as TKey)
             return this.trackAppliedReceipt(commit(signal))
@@ -4316,7 +4325,9 @@ class PersistedCollectionRuntime<
   }
 
   setInternalApplyListener(
-    listener: ((keys: Iterable<TKey> | undefined) => void) | undefined,
+    listener:
+      | ((keys: Iterable<TKey> | undefined, kept?: ReadonlySet<TKey>) => void)
+      | undefined,
   ): void {
     this.internalApplyListener = listener
   }
@@ -4498,13 +4509,19 @@ class PersistedCollectionRuntime<
   }
 
   private withInternalApply<TResult>(task: () => TResult): TResult {
-    if (this.internalApplyDepth++ === 0) this.internalApplyKeys = new Set()
+    if (this.internalApplyDepth++ === 0) {
+      this.internalApplyKeys = new Set()
+      this.internalApplyKeptKeys = undefined
+    }
     try {
       return task()
     } finally {
       this.internalApplyDepth--
       if (this.internalApplyDepth === 0)
-        this.internalApplyListener?.(this.internalApplyKeys)
+        this.internalApplyListener?.(
+          this.internalApplyKeys,
+          this.internalApplyKeptKeys,
+        )
     }
   }
 
@@ -7408,15 +7425,18 @@ function createWrappedSyncConfig<
       // the enclosing transaction stays valid, but whether its insert clears
       // metadata follows the row it now lands on, as in core.
       // Only the keys that landed ahead are judged again; without keys, as
-      // after a truncate, every key is.
-      const rejudgeEnclosing = (written?: Iterable<TKey>) => {
+      // after a truncate, every key is but the seeds the truncate kept.
+      const rejudgeEnclosing = (
+        written?: Iterable<TKey>,
+        kept?: ReadonlySet<TKey>,
+      ) => {
         for (const transaction of transactionStack) {
           const keys = written ?? transaction.implicitMetadata.keys()
           // An insert without metadata clears it unless it now re-inserts;
           // when every one re-inserts, the write before them stands.
           for (const key of keys) {
             const implicit = transaction.implicitMetadata.get(key)
-            if (!implicit) continue
+            if (!implicit || kept?.has(key)) continue
             const clears = implicit.inserts.some(
               (insert) =>
                 !isEqualReinsert(key, insert.value, {

@@ -12240,6 +12240,21 @@ Branch repairs found by the December 17 re-runs:
   `multi-tab-electric-oracle.test.ts` passes 732/732. Mutant: removing the
   wait fails both units at the same step. Limits: eager tabs only; the
   on-demand reserved path is not generated here.
+- A reset over a held seed beneath an open re-insert
+  (`sync-metadata-session.persisted-peers-on-demand`, random campaign seed
+  -1865235257, path `1:2:0:0:5:11:14:19:20:21:12:12:12:12:12:12:12`, which
+  also fails on the parent of this repair). A peer's reset truncates and keeps
+  the seeds this tab holds (decision 20), but the truncate re-judged every
+  open insert, so the open re-insert over the kept seed became an insert and
+  cleared the seed's metadata (`begin upsert(1) reinsert(1) seed(1)
+  peer(1,reset)`: expected `{"1":{"s":3}}`, actual absent). A reset's
+  truncate now passes the seeds it keeps, and the re-judge skips them
+  (decision 10: a later seed alone does not change an open insert's kind).
+  RED: the history, kept as `histories.fixed`, fails on the parent. GREEN:
+  the oracle file passes 413/413; core, browser, Electric and Electron pass
+  13,383, 2,309, 2,765 and 335 tests. Mutant: skipping the re-judge on every
+  truncate fails the second fixed history, a reset that truncates the open
+  re-insert's row (`{"2":{"s":4}}` where the row is absent).
 
 - Persisted sets on rows the view lacks (maintainer decision 2026-12-17,
   stated in the `law.authority` of

@@ -312,6 +312,61 @@ const sessionProductionPaths: Array<{
       `reset that rewrites its rows`,
       `peer write during a hold`,
     ],
+    // A random campaign's counterexample (campaign seed -1865235257, path
+    // 1:2:0:0:5:11:14:19:20:21:12:12:12:12:12:12:12). It fails at its fifth
+    // action; the rest keeps it within the grammar's history lengths. The
+    // open update merges over the cached row 1 and the re-insert equals it,
+    // so it keeps metadata. A later `DbClient` seed still holds row 1: the
+    // open writes have not committed. A reset keeps that seed and its row
+    // (decision 20), and a later seed alone does not change the open
+    // re-insert's kind (decision 10), so the seed's metadata survives the
+    // reset.
+    fixed: [
+      {
+        name: `a reset keeps a held seed's metadata beneath an open re-insert`,
+        history: [
+          { type: `begin` },
+          { type: `upsert`, key: 1, metadata: false },
+          { type: `reinsert`, key: 1, metadata: false },
+          { type: `seed`, key: 1, narrow: false },
+          { type: `peer`, key: 1, notice: `reset`, rewrites: true },
+          { type: `collectionSet`, key: `cursor` },
+          { type: `seed`, key: 1, narrow: false, bare: true },
+          { type: `truncate` },
+          { type: `begin` },
+          { type: `truncate` },
+          { type: `hold`, store: false },
+          { type: `hold`, store: false },
+          { type: `reinsert`, key: 1, metadata: false },
+          { type: `release` },
+          { type: `collectionSet`, key: `cursor` },
+          { type: `peer`, key: 1, notice: `row`, keepsValue: true },
+          { type: `commit` },
+        ],
+      },
+      // The exemption covers only the seeds the reset keeps. Here the reset
+      // truncates row 2, so the open re-insert lands on no row: it is an
+      // insert and clears the set before it. Collection metadata writes pad
+      // the history to the grammar's lengths.
+      {
+        name: `a reset re-judges an open re-insert of a row it truncates`,
+        history: [
+          { type: `begin` },
+          { type: `upsert`, key: 2, metadata: true },
+          { type: `commit` },
+          { type: `begin` },
+          { type: `rowSet`, key: 2 },
+          { type: `reinsert`, key: 2, metadata: false },
+          { type: `peer`, key: 1, notice: `reset` },
+          { type: `collectionSet`, key: `cursor` },
+          { type: `collectionSet`, key: `cursor` },
+          { type: `collectionSet`, key: `cursor` },
+          { type: `collectionSet`, key: `cursor` },
+          { type: `collectionSet`, key: `cursor` },
+          { type: `commit` },
+        ],
+      },
+    ],
   },
   // A seed's metadata still governs a row whose metadata an accepted
   // re-insert kept, here also when the re-insert committed ahead of the
