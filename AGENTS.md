@@ -116,6 +116,9 @@ watch --log <path> --pid <n>`, which blocks until a line to act on
 - Typecheck each oracle file after you edit it (Vitest strips types without
   checking them).
 - Oracle files: `packages/*/tests/**/*oracle*.test.ts`. Gap check: `pnpm gap-report --package <package-dir> --source <package-relative-source-list> --seed <seed>`.
+  In the background: `pnpm exec oracle-gaps start --env-prefix TANSTACK_DB_ORACLE --package <package-dir> --source <package-relative-source-list> --seed <seed>`,
+  then `pnpm exec oracle-gaps watch --log <path> --pid <n>` and `pnpm exec oracle-gaps stop --pid <n>`.
+  Do not use `pnpm gap-report start`: the subcommand must come first.
 
 <!-- END @tanstack/oracles -->
 
