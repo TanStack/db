@@ -15,7 +15,8 @@
  *
  * - empty and all-null inputs, where SQL aggregates return `null` or `0`;
  * - columns the collection reads through `parse`, which PostgREST never sees;
- * - `min`/`max`, which TanStack DB computes with JavaScript comparisons;
+ * - `min`/`max`, which TanStack DB computes in its sorting order, so text
+ *   compares by code unit where Postgres uses its collation;
  * - `limit`, `offset`, and `findOne` on the single aggregate row;
  * - a filter PostgREST cannot express, such as `eq(upper(label), 'A')`;
  * - a filter-only subquery source, whose `where` is pushed down too.
@@ -24,8 +25,7 @@
  *
  * - one local Supabase stack (PostgREST with `db_aggregates_enabled`) and one
  *   table;
- * - the aggregates `count`, `sum`, `avg`, `min`, and `max`, with `min` and
- *   `max` only over columns that hold no text (see ORDERABLE_COLUMNS);
+ * - the aggregates `count`, `sum`, `avg`, `min`, and `max`;
  * - small integers and decimals that doubles represent exactly, so the
  *   comparison is exact and does not round averages;
  * - no grouped, joined, or computed queries. Those take TanStack DB's path on
@@ -79,7 +79,7 @@ registerQueryOnceAggregateOracle({
     `src/query-once.ts#experimental_queryOnce`,
     `src/db.ts#createSupabaseConfig`,
   ],
-  limits: `Select aliases only, one local PostgREST table, no text min/max or grouped aggregates.`,
+  limits: `Select aliases only, one local PostgREST table, no grouped aggregates.`,
   receiver,
   timeout: 300_000,
 })
