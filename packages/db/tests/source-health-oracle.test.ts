@@ -5473,15 +5473,15 @@ function settleWindow(
 // at every step, also while a reload's or a truncate's replay is in flight or
 // after it fails. The driver answers its own subset requests at once, with
 // no rows, and keeps them out of the model: it observes, it asks for nothing.
-// `boundary.owns` tells the loader which requests are the subscriber's.
+// `boundary.claims` tells the loader which requests are the subscriber's.
 function watchDirectly(
   collection: Collection<Row, number>,
-  boundary: { owns: (options: LoadSubsetOptions) => boolean },
+  boundary: { claims: (options: LoadSubsetOptions) => boolean },
 ) {
   const rows = new Map<number, number>()
   const current: { subscription?: unknown } = {}
   // Its requests during subscribeChanges() come before it returns.
-  boundary.owns = (options) =>
+  boundary.claims = (options) =>
     current.subscription === undefined ||
     options.subscription === current.subscription
   current.subscription = collection.subscribeChanges(
@@ -5573,7 +5573,7 @@ async function runDemandHistory(
   let run = 0
   let failures = 0
   let params!: SyncParams
-  const boundary = { owns: (_options: LoadSubsetOptions) => false }
+  const boundary = { claims: (_options: LoadSubsetOptions) => false }
   const source = createCollection<Row, number>({
     id: `health-demand-${Math.random().toString(36).slice(2)}`,
     getKey: (row) => row.id,
@@ -5588,7 +5588,7 @@ async function runDemandHistory(
         next.markReady()
         return {
           loadSubset: (options: LoadSubsetOptions) => {
-            if (boundary.owns(options)) return true
+            if (boundary.claims(options)) return true
             const serial = ++serials
             const deferred = createDeferred<void>()
             loads.push({ serial, deferred, signal: options.signal })
@@ -6667,7 +6667,7 @@ async function runLazyHistory(
   let childParams!: SyncParams
   let forgetServed = () => {}
   let heldReady: (() => void) | undefined
-  const boundary = { owns: (_options: LoadSubsetOptions) => false }
+  const boundary = { claims: (_options: LoadSubsetOptions) => false }
   let querySubscription: unknown
   // Each failed or thrown load's cause, by serial: every failure has its
   // own message, so the node's message names the failure it shows.
@@ -6719,7 +6719,7 @@ async function runLazyHistory(
             querySubscription ??= options.subscription
             if (
               options.subscription !== querySubscription ||
-              boundary.owns(options)
+              boundary.claims(options)
             )
               return true
             const keys = requestedKeys(options)
@@ -6803,7 +6803,7 @@ async function runLazyHistory(
           unloadSubset: (options: LoadSubsetOptions) => {
             if (
               options.subscription !== querySubscription ||
-              boundary.owns(options)
+              boundary.claims(options)
             )
               return
             acquisitionEvents.push({
