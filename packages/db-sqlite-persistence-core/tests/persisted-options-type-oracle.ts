@@ -626,7 +626,11 @@ const utilityProperties = {
  * without the fixed shapes.
  * Fixed and fresh-seed campaigns use the identical grammar, budget, and check.
  */
-export function registerPersistedOptionsTypeOracle(receiver: Receiver): void {
+export function registerPersistedOptionsTypeOracle(
+  receiver: Receiver,
+  /** The caller's production entry, forwarded to oracleProperty. */
+  { owns }: { owns: ReadonlyArray<string> },
+): void {
   const propertyName = typeProperties[receiver]
   const timeout = 120_000 * readOracleRunConfig().multiplier
   const compile = createCompiler(receiver)
@@ -792,6 +796,7 @@ export function registerPersistedOptionsTypeOracle(receiver: Receiver): void {
   }
   oracleProperty({
     id: propertyName,
+    owns,
     law: {
       statement: `Persistence wrapping preserves each generated caller's public row, input, key, utility, and option types.`,
       authority: `SQLite persistence, schemas, and VirtualRowProps contracts stated above.`,
@@ -821,6 +826,7 @@ export function registerPersistedOptionsTypeOracle(receiver: Receiver): void {
   })
   oracleProperty({
     id: fixedTypeProperties[receiver],
+    owns,
     law: {
       statement: `Persistence wrapping preserves the retained consumer regression shapes through the same independent compiler judgment.`,
       authority: `The public persistence, schema, and virtual-row contracts stated above.`,
@@ -879,6 +885,8 @@ const utilityAdmissionArbitrary = fc.record({
 export function registerPersistedUtilityAdmissionOracle(
   receiver: Receiver,
   construct: typeof persistedCollectionOptions,
+  /** The caller's production entry, forwarded to oracleProperty. */
+  { owns }: { owns: ReadonlyArray<string> },
 ): void {
   const propertyName = utilityProperties[receiver]
   const admissionStates = [
@@ -1057,6 +1065,7 @@ export function registerPersistedUtilityAdmissionOracle(
   }
   oracleProperty({
     id: propertyName,
+    owns,
     law: {
       statement: `Local persistence rejects every reserved caller utility name before resolution, while admitted options preserve the caller utilities.`,
       authority: `The maintainer's reserved-utility admission rule and public wrapper contract stated above.`,

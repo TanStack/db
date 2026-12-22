@@ -152,6 +152,7 @@ async function receiveCommand(history, observe) {
 // enumeration supplies stable exact-case titles, data checks, and determinism.
 oracleProperty({
   id: 'scripts.publish-command',
+  owns: [`scripts/publish-packages.mjs#publishDuringRc`],
   law: {
     statement:
       'Release versioning and publication refine the independent ledger at every original observation cut.',

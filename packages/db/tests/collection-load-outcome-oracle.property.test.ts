@@ -18,22 +18,28 @@
  * writes distinguish failed publication from empty-source handling; later
  * writes distinguish failed authority from a temporary delay. Limits: one
  * source/consumer, no initial-load equivalence, reentry or real backend claim.
+ *
+ * ```ts
+ * source._sync.loadSubset(request)                // → throws or rejects with the same error: both are one failed load
+ * direct.pendingTruncateReplacement              // → a Promise while the truncate replacement is pending, else undefined
+ * graph.utils.setWindow({ limit })               // → true, or a Promise that settles when the window's load settles
+ * ```
  */
-import { IR, createCollection, createLiveQueryCollection } from '@tanstack/db'
 import fc from 'fast-check'
 import { expect } from 'vitest'
+import { IR, createCollection, createLiveQueryCollection } from '@tanstack/db'
+import { withTestCleanup } from '../../convex-db-collection/tests/helpers'
+import { lazyOracleBaseRuns } from '../../convex-db-collection/tests/lazy-paging-campaign'
+import { expectedLazyRows } from '../../convex-db-collection/tests/lazy-paging-model-oracle'
+import { LazyVersionModel } from '../../convex-db-collection/tests/lazy-paging-version-model-oracle'
+import { oracleProperty } from './oracle-property'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import { withTestCleanup } from './helpers'
-import { lazyOracleBaseRuns } from './lazy-paging-campaign'
-import { expectedLazyRows } from './lazy-paging-model-oracle'
-import { LazyVersionModel } from './lazy-paging-version-model-oracle'
-import type { LazyRow } from './lazy-paging-model-oracle'
+} from './oracle-assertion-adapter'
+import type { LazyRow } from '../../convex-db-collection/tests/lazy-paging-model-oracle'
 import type { LoadSubsetOptions, SyncConfig } from '@tanstack/db'
 
 type AssertionHistory<T> = T extends fc.Arbitrary<infer H> ? H : never
@@ -172,7 +178,7 @@ async function receive(
     await drain()
     if (failures.length) throw failures[0]
     oracleAssertion(
-      `lazy-paging-load-outcome-oracle.property.test.ts:168:toEqual`,
+      `collection-load-outcome-oracle.property.test.ts:168:toEqual`,
       () => expect(read(), `load outcome law at ${name}`).toEqual(expected),
     )
     trace.push({
@@ -204,13 +210,13 @@ async function receive(
         ? graph.utils.setWindow({ limit: h.count + 1 })
         : direct.pendingTruncateReplacement
       oracleAssertion(
-        `lazy-paging-load-outcome-oracle.property.test.ts:197:toBeInstanceOf`,
+        `collection-load-outcome-oracle.property.test.ts:197:toBeInstanceOf`,
         () => expect(waiter).toBeInstanceOf(Promise),
       )
       const result = Promise.allSettled([waiter])
       const observedResult = await result
       oracleAssertion(
-        `lazy-paging-load-outcome-oracle.property.test.ts:199:toEqual`,
+        `collection-load-outcome-oracle.property.test.ts:199:toEqual`,
         () =>
           expect(
             observedResult,
@@ -218,16 +224,16 @@ async function receive(
           ).toEqual([{ status: `rejected`, reason: failure }]),
       )
       oracleAssertion(
-        `lazy-paging-load-outcome-oracle.property.test.ts:203:toBeGreaterThan`,
+        `collection-load-outcome-oracle.property.test.ts:203:toBeGreaterThan`,
         () => expect(failedCalls).toBeGreaterThan(0),
       )
       if (!graph) {
         oracleAssertion(
-          `lazy-paging-load-outcome-oracle.property.test.ts:205:toEqual`,
+          `collection-load-outcome-oracle.property.test.ts:205:toEqual`,
           () => expect(errors).toEqual([failure]),
         )
         oracleAssertion(
-          `lazy-paging-load-outcome-oracle.property.test.ts:206:toBe`,
+          `collection-load-outcome-oracle.property.test.ts:206:toBe`,
           () => expect(direct.lastError).toBe(failure),
         )
       }
@@ -253,7 +259,7 @@ async function receive(
     () => source.cleanup(),
   )
   oracleAssertion(
-    `lazy-paging-load-outcome-oracle.property.test.ts:229:toBe`,
+    `collection-load-outcome-oracle.property.test.ts:229:toBe`,
     () =>
       expect(resources.size, `load outcome law: leaked adapter resources`).toBe(
         0,
@@ -274,7 +280,7 @@ async function convex_load_outcomeJudgment(
     const thrown = await receive(h, `throw`, consumer)
     const rejected = await receive(h, `reject`, consumer)
     oracleAssertion(
-      `lazy-paging-load-outcome-oracle.property.test.ts:242:toEqual`,
+      `collection-load-outcome-oracle.property.test.ts:242:toEqual`,
       () => expect(rejected, `throw/rejection metamorphic law`).toEqual(thrown),
     )
     reach.reach(`${consumer}-equivalence`)
@@ -285,6 +291,11 @@ async function convex_load_outcomeJudgment(
 
 oracleProperty({
   id: `convex.load-outcome`,
+  owns: [
+    'src/collection/sync.ts#CollectionSyncManager.loadSubset',
+    'src/collection/sync.ts#CollectionSyncManager.callLoadSubset',
+    'src/collection/subscription.ts#CollectionSubscription.pendingTruncateReplacement',
+  ],
   law: {
     statement: `gives throw and rejection the same public replay failure and recovery`,
     authority: `docs/collections/convex-collection.md; the existing model and contract stated above and named in docs/contributing/oracle-coverage.md.`,

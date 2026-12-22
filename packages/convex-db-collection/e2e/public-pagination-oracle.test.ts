@@ -252,6 +252,12 @@ async function mirrorThroughReconnect({
 }
 
 oracleProperty({
+  owns: [
+    `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+    `src/options.ts#createConvexOptions`,
+    `src/pagination.ts#subscribePages`,
+    `src/subscription.ts#subscribeQuery`,
+  ],
   id: `convex.public-pagination`,
   law: {
     statement: `A paginated Collection over the public pagination app mirrors the append-only ledger, in reverse insertion order with the query's author predicate and text transformation, through live writes and a real reconnect; every observation is a complete ledger revision.`,

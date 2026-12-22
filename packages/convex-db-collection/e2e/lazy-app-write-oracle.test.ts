@@ -541,6 +541,10 @@ async function convex_lazy_appJudgment(
 
 oracleProperty({
   id: `convex.lazy-app`,
+  owns: [
+    `src/options.ts#createConvexOptions`,
+    `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+  ],
   law: {
     statement: `receives app confirmations and atomic rejection on both sides during lazy acquisition`,
     authority: `docs/collections/convex-collection.md; the existing model and contract stated above and named in docs/contributing/oracle-coverage.md.`,

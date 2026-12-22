@@ -18,20 +18,26 @@
  * is distinct from cancellation. After all environment holds are released, a
  * named quiescent comparison detects a stranded attempt. No finite test claims
  * termination of an arbitrary nonquiescent execution.
+ *
+ * ```ts
+ * source._sync.loadSubset({ limit: 98 })         // → true for a cached request that needs no new batch
+ * source._sync.loadSubset(request)               // → a promise that settles after every establishing receipt, shared attempts included
+ * controls.commit()                              // → the receipt of one accepted batch, which each establishing attempt holds
+ * ```
  */
-import { createCollection, createTransaction } from '@tanstack/db'
 import fc from 'fast-check'
 import { expect } from 'vitest'
+import { createCollection, createTransaction } from '@tanstack/db'
+import { withTestCleanup } from '../../convex-db-collection/tests/helpers'
+import { LazyReceiptModel } from '../../convex-db-collection/tests/lazy-paging-receipt-model'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import { rejectsAs } from '../../db/tests/calibration-rejection'
-import { withTestCleanup } from './helpers'
-import { LazyReceiptModel } from './lazy-paging-receipt-model'
+} from './oracle-assertion-adapter'
+import { oracleProperty } from './oracle-property'
+import { rejectsAs } from './calibration-rejection'
 import type {
   LoadSubsetOptions,
   SyncAppliedReceipt,
@@ -199,7 +205,7 @@ async function receiptHistory(
   }
   const accept = (id: string, values: Array<string>, owners: Array<number>) => {
     oracleAssertion(
-      `lazy-paging-receipt-oracle.property.test.ts:195:toBe`,
+      `collection-load-receipt-oracle.property.test.ts:195:toBe`,
       () =>
         expect(
           values.every((fact) => available.has(fact) || fact === `peer`),
@@ -224,7 +230,7 @@ async function receiptHistory(
       try {
         for (const fact of values)
           oracleAssertion(
-            `lazy-paging-receipt-oracle.property.test.ts:216:toBe`,
+            `collection-load-receipt-oracle.property.test.ts:216:toBe`,
             () =>
               expect(
                 source.base.get(fact)?.text,
@@ -255,7 +261,7 @@ async function receiptHistory(
       await turns()
       if (errors.length) throw errors[0]
       oracleAssertion(
-        `lazy-paging-receipt-oracle.property.test.ts:243:toBeUndefined`,
+        `collection-load-receipt-oracle.property.test.ts:243:toBeUndefined`,
         () =>
           expect(a.outcome, `success without source response`).toBeUndefined(),
       )
@@ -265,7 +271,7 @@ async function receiptHistory(
           await turns()
           if (errors.length) throw errors[0]
           oracleAssertion(
-            `lazy-paging-receipt-oracle.property.test.ts:249:toBeUndefined`,
+            `collection-load-receipt-oracle.property.test.ts:249:toBeUndefined`,
             () =>
               expect(
                 a.outcome,
@@ -296,7 +302,7 @@ async function receiptHistory(
       await turns()
       if (errors.length) throw errors[0]
       oracleAssertion(
-        `lazy-paging-receipt-oracle.property.test.ts:276:toBe`,
+        `collection-load-receipt-oracle.property.test.ts:276:toBe`,
         () =>
           expect(
             peer.outcome,
@@ -305,7 +311,7 @@ async function receiptHistory(
       )
       if (h.batches > 1) {
         oracleAssertion(
-          `lazy-paging-receipt-oracle.property.test.ts:281:toBeUndefined`,
+          `collection-load-receipt-oracle.property.test.ts:281:toBeUndefined`,
           () =>
             expect(
               shared.outcome,
@@ -314,7 +320,7 @@ async function receiptHistory(
         )
         if (!h.cancel)
           oracleAssertion(
-            `lazy-paging-receipt-oracle.property.test.ts:286:toBeUndefined`,
+            `collection-load-receipt-oracle.property.test.ts:286:toBeUndefined`,
             () =>
               expect(
                 a.outcome,
@@ -322,7 +328,7 @@ async function receiptHistory(
               ).toBeUndefined(),
           )
         oracleAssertion(
-          `lazy-paging-receipt-oracle.property.test.ts:290:toBe`,
+          `collection-load-receipt-oracle.property.test.ts:290:toBe`,
           () =>
             expect(
               accepted.slice(2).every((batch) => batch.receipt !== true),
@@ -336,11 +342,11 @@ async function receiptHistory(
       await turns()
       if (errors.length) throw errors[0]
       oracleAssertion(
-        `lazy-paging-receipt-oracle.property.test.ts:300:toBe`,
+        `collection-load-receipt-oracle.property.test.ts:300:toBe`,
         () => expect(shared.outcome).toBe(`success`),
       )
       oracleAssertion(
-        `lazy-paging-receipt-oracle.property.test.ts:301:toBe`,
+        `collection-load-receipt-oracle.property.test.ts:301:toBe`,
         () => expect(a.outcome).toBe(h.cancel ? `canceled` : `success`),
       )
       // Identical facts are already visible, but a newly establishing receipt
@@ -355,14 +361,14 @@ async function receiptHistory(
         source.insert({ id: `second-overlay`, text: `overlay` }),
       )
       oracleAssertion(
-        `lazy-paging-receipt-oracle.property.test.ts:313:toBe`,
+        `collection-load-receipt-oracle.property.test.ts:313:toBe`,
         () => expect(accept(`same-facts`, [facts[0]!], [5])).not.toBe(true),
       )
       same.done.resolve()
       await turns()
       if (errors.length) throw errors[0]
       oracleAssertion(
-        `lazy-paging-receipt-oracle.property.test.ts:317:toBeUndefined`,
+        `collection-load-receipt-oracle.property.test.ts:317:toBeUndefined`,
         () =>
           expect(
             same.outcome,
@@ -374,7 +380,7 @@ async function receiptHistory(
       await turns()
       if (errors.length) throw errors[0]
       oracleAssertion(
-        `lazy-paging-receipt-oracle.property.test.ts:325:toBe`,
+        `collection-load-receipt-oracle.property.test.ts:325:toBe`,
         () => expect(same.outcome).toBe(`success`),
       )
       // Cached success owes no new receipt: the same authored facts already apply.
@@ -384,7 +390,7 @@ async function receiptHistory(
       if (errors.length) throw errors[0]
       model.complete()
       oracleAssertion(
-        `lazy-paging-receipt-oracle.property.test.ts:332:toBe`,
+        `collection-load-receipt-oracle.property.test.ts:332:toBe`,
         () => expect(cached.outcome).toBe(`success`),
       )
       for (const key of [96, 97]) {
@@ -397,7 +403,7 @@ async function receiptHistory(
         await turns()
         if (errors.length) throw errors[0]
         oracleAssertion(
-          `lazy-paging-receipt-oracle.property.test.ts:342:toBe`,
+          `collection-load-receipt-oracle.property.test.ts:342:toBe`,
           () => expect(synchronous.outcome).toBe(`success`),
         )
       }
@@ -405,12 +411,12 @@ async function receiptHistory(
       await turns()
       if (errors.length) throw errors[0]
       oracleAssertion(
-        `lazy-paging-receipt-oracle.property.test.ts:347:toBe`,
+        `collection-load-receipt-oracle.property.test.ts:347:toBe`,
         () => expect(rejected.outcome).toBe(`rejected`),
       )
       model.acquire(`true`, facts)
       oracleAssertion(
-        `lazy-paging-receipt-oracle.property.test.ts:349:toBe`,
+        `collection-load-receipt-oracle.property.test.ts:349:toBe`,
         () => expect(source._sync.loadSubset({ limit: 98 })).toBe(true),
       )
       model.observe(`true`, `success`)
@@ -418,7 +424,7 @@ async function receiptHistory(
       const throwing = { limit: 99 }
       // Core normalizes a synchronous adapter throw into a rejected load.
       await oracleAssertion(
-        `lazy-paging-receipt-oracle.property.test.ts:354:toThrow`,
+        `collection-load-receipt-oracle.property.test.ts:354:toThrow`,
         () =>
           expect(source._sync.loadSubset(throwing)).rejects.toThrow(
             `authored throw`,
@@ -464,6 +470,12 @@ async function convex_lazy_exact_receiptJudgment(
 
 oracleProperty({
   id: `convex.lazy-exact-receipt`,
+  owns: [
+    'src/collection/sync.ts#CollectionSyncManager.loadSubset',
+    'src/collection/sync.ts#CollectionSyncManager.callLoadSubset',
+    'src/collection/sync.ts#CollectionSyncManager.enterSync',
+    'src/sync-receipt.ts#withAcceptedReceipt',
+  ],
   law: {
     statement: `checks exact shared receipt obligations independently of response partition`,
     authority: `docs/collections/convex-collection.md; the existing model and contract stated above and named in docs/contributing/oracle-coverage.md.`,
@@ -539,7 +551,7 @@ oracleProperty({
     ) =>
       recordAssertionJudgment(`convex.lazy-exact-receipt`, plan, observe, () =>
         rejectsAs(
-          `lazy-paging-receipt-oracle.property.test.ts:434:toThrow`,
+          `collection-load-receipt-oracle.property.test.ts:434:toThrow`,
           () =>
             receiptHistory(
               { ...plan.history, cancel: fault === `prompt-cancel` },

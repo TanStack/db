@@ -99,7 +99,7 @@ type Plan = {
 }
 type CellOptions = Omit<
   OraclePropertyOptions<DistinctBucketRecipe, ReadonlyArray<string>, Plan>,
-  `id` | `histories`
+  `id` | `histories` | `owns`
 > & {
   histories: Omit<
     GeneratedHistories<DistinctBucketRecipe>,
