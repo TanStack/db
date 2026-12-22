@@ -322,16 +322,10 @@ function buildQuery(
             : base.orderBy(({ issue }) => issue.createdAt, `desc`).limit(50)
 
         if (scenario.selectKind === `spread`) {
-          return ordered.select(({ issue, author }) => {
-            const i = issue as Issue | undefined
-            const a = author as User | undefined
-            return {
-              id: i?.id ?? -(a?.id ?? 0),
-              title: i?.title ?? null,
-              body: i?.body ?? null,
-              authorName: a?.name ?? null,
-            }
-          })
+          return ordered.select(({ issue, author }) => ({
+            ...issue,
+            authorName: author.name,
+          }))
         }
         if (scenario.selectKind === `nested`) {
           return ordered.select(({ issue, author }) => {
@@ -538,10 +532,20 @@ async function measureAtScale(
       .filter((id): id is number => id !== undefined && issueById.has(id)),
   )
 
+  // Users referenced by visible rows, as author or assignee. Updating one of
+  // them would change a visible row, so outside targets must avoid them.
+  const visibleUserIds = new Set(
+    [...visibleSet].flatMap((id) => {
+      const r = issueById.get(id)!
+      return [r.authorId, r.assigneeId]
+    }),
+  )
   const targetIssueIds: Array<number> =
     scenario.targetScope === `outOfWindow`
       ? issuesData
-          .filter((r) => !visibleSet.has(r.id))
+          .filter(
+            (r) => !visibleSet.has(r.id) && !visibleUserIds.has(r.authorId),
+          )
           .slice(0, scenario.batchSize)
           .map((r) => r.id)
       : visibleSet.size > 0
@@ -971,13 +975,34 @@ async function main() {
   const seed = getNumArg(`seed`, 20261214)
   const smallN = getNumArg(`small`, 500)
   const largeN = getNumArg(`large`, 5_000)
+  if (!(largeN > smallN)) throw new Error(`--large must exceed --small`)
+  // The cliff thresholds were calibrated as ratios at a tenfold size increase.
+  // Comparing growth exponents, log(ratio) / log(largeN / smallN), keeps them
+  // valid for any pair: linear growth is 1, quadratic growth is 2.
+  const sizeLog = Math.log(largeN / smallN)
+  const exponent = (ratio: number): number => Math.log(ratio) / sizeLog
+  const CLIFF = {
+    write: Math.log10(4.5),
+    hydrate: Math.log10(18),
+    outOfWindow: Math.log10(3.5),
+  }
 
   const hasGc = typeof (globalThis as { gc?: () => void }).gc === `function`
   const inspector = new Session()
   inspector.connect()
   await inspector.post(`HeapProfiler.enable`)
 
-  const sampled = fc.sample(scenarioArb, { seed, numRuns })
+  // groupBy and distinct results carry no issue ids, and every issue of a
+  // groupBy feeds an aggregate, so neither shape has outside-window issues.
+  const sampled = fc
+    .sample(scenarioArb, { seed, numRuns })
+    .filter(
+      (s) =>
+        !(
+          s.targetScope === `outOfWindow` &&
+          (s.queryKind === `groupBy` || s.queryKind === `distinct`)
+        ),
+    )
   const seen = new Set<string>()
   const unique = sampled.filter((s) => {
     const k = formatScenario(s)
@@ -1028,13 +1053,13 @@ async function main() {
     }
 
     const flags: Array<string> = []
-    if (writeRatio > 4.5 && large.writeMs >= 0.4) {
+    if (exponent(writeRatio) > CLIFF.write && large.writeMs >= 0.4) {
       flags.push(`WRITE_CLIFF(${writeRatio.toFixed(1)}×)`)
     }
-    if (allocRatio > 4.5 && large.allocBytesPerOp >= 64 * 1024) {
+    if (exponent(allocRatio) > CLIFF.write && large.allocBytesPerOp >= 64 * 1024) {
       flags.push(`ALLOC_CLIFF(${allocRatio.toFixed(1)}×)`)
     }
-    if (hydrateRatio > 18 && large.hydrateMs >= 15) {
+    if (exponent(hydrateRatio) > CLIFF.hydrate && large.hydrateMs >= 15) {
       flags.push(`HYDRATE_CLIFF(${hydrateRatio.toFixed(1)}×)`)
     }
     if (hasGc && large.leakBytesPerCycle >= 16 * 1024) {
@@ -1054,7 +1079,7 @@ async function main() {
       s.targetScope === `outOfWindow` &&
       s.mutationKind !== `insert` &&
       large.writeMs >= 0.4 &&
-      writeRatio > 3.5
+      exponent(writeRatio) > CLIFF.outOfWindow
     ) {
       flags.push(`OUT_OF_WINDOW(${writeRatio.toFixed(1)}×)`)
     }
