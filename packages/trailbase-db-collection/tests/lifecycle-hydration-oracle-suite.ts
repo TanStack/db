@@ -1,4 +1,18 @@
 /**
+ * This oracle owns the cleanup promise of a persisted TrailBase Collection,
+ * `createCollection(persistedCollectionOptions({ ...trailBaseCollectionOptions(config), persistence }))`,
+ * checked on its rows, durable rows and status when retired work resumes, at
+ * replacement readiness and after a later event. It owns
+ * `src/trailbase.ts#trailBaseCollectionOptions` and
+ * `../db-sqlite-persistence-core/src/persisted.ts#persistedCollectionOptions`.
+ *
+ * ```ts
+ * collection.cleanup() // → no rows, and the durable rows stay
+ *                      // → a late list or persisted hydration from the retired sync run changes no later observation
+ * collection.preload() // → after cleanup, exactly the replacement run's complete result
+ *                      // → a later event of the replacement run still applies
+ * ```
+ *
  * Campaign registration for the primary lifecycle owner's persisted receiver.
  * The independent row law and comparison stay in lifecycle-hydration-oracle;
  * this module supplies generated reach and framework registration only. Both
