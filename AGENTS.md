@@ -117,7 +117,8 @@ watch --log <path> --pid <n>`, which blocks until a line to act on
   checking them).
 - Oracle files: `packages/*/tests/**/*oracle*.test.ts`. Gap check: `pnpm gap-report --package <package-dir> --source <package-relative-source-list> --seed <seed>`.
   In the background: `pnpm exec oracle-gaps start --env-prefix TANSTACK_DB_ORACLE --package <package-dir> --source <package-relative-source-list> --seed <seed>`,
-  then `pnpm exec oracle-gaps watch --log <path> --pid <n>` and `pnpm exec oracle-gaps stop --pid <n>`.
+  Wait with `pnpm exec oracle-gaps watch --log <path> --pid <n>`, again after each line it returns, until `done`.
+  Use `pnpm exec oracle-gaps stop --pid <n>` only to cancel a run early.
   Do not use `pnpm gap-report start`: the subcommand must come first.
 
 <!-- END @tanstack/oracles -->
