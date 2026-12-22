@@ -1,4 +1,18 @@
 /**
+ * This oracle owns a paginated Convex Collection's promise over the public
+ * convex-demos pagination app: it mirrors the ledger of successful sends,
+ * checked at its `select` boundary and on every change callback. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+ * `src/options.ts#createConvexOptions`, `src/pagination.ts#subscribePages` and
+ * `src/subscription.ts#subscribeQuery`.
+ *
+ * ```ts
+ * createCollection(convexPaginatedCollectionOptions({ query: api.messages.list, pageSize: 3 })).preload() // → every sent message, newest first
+ * writer.mutation(send, message)                                                                          // → every observation is a complete ledger revision
+ *                                                                                                         // → the previous complete result, while the client is disconnected
+ *                                                                                                         // → the complete ledger, after reconnect
+ * ```
+ *
  * Receiving oracle for the actual public get-convex/convex-demos pagination app
  * at 2fac21e360bfcceae6065096f1b81480bd8c6fd5, deployed unchanged at runtime by
  * public-pagination-setup.ts. Its messages:list orders newest first;
