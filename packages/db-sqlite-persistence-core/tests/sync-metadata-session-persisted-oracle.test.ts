@@ -5,10 +5,10 @@
  * `src/persisted.ts`.
  *
  * ```ts
- * metadata.row.get(key) inside persistedCollectionOptions({ sync }) // → what the same read gives on a bare Collection
- * a later explicit metadata write after an implicit durable keep    // → repairs the durable metadata
- * collection.cleanup(), then the next run's failed local read       // → recovers durable row metadata; the first run's seed cannot prevent it
- * a successor that used a queued metadata value whose writer aborts // → rejects; a passive read or a replacing write leaves it independent
+ * metadata.row.get(key) inside persistedCollectionOptions({ sync })                                // → what the same read gives on a bare Collection
+ * begin(); metadata.row.set(key, m); commit(), after an implicit keep reached storage              // → repairs the durable metadata
+ * collection.cleanup(), then the next run's failed local read                                      // → recovers durable row metadata; the first run's seed cannot prevent it
+ * commit() of a write that read metadata.collection.get(key) or list(key) queued by commit(signal) // → rejects when that signal aborts; a passive read or a replacing write leaves it independent
  * ```
  *
  * The persisted wrapper is a second production path for the sync metadata

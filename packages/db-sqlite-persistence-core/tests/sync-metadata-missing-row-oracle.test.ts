@@ -6,12 +6,15 @@
  * `src/persisted.ts`, and `src/sqlite-core-adapter.ts` on the SQLite receiver.
  *
  * ```ts
- * an update that recreates the row after an inner delete commits first // → keeps the row's metadata without storing it
- * a named metadata-free peer update                                    // → keeps that metadata
- * a named metadata write                                               // → replaces it
- * write({ type: 'delete', key }) or truncate() from the source         // → clears it
+ * begin(); write({ type: 'update', value }); begin(); write({ type: 'delete', key }); metadata.row.set(key, m); commit(); commit() // → the outer update keeps the row's metadata without storing it
+ * peer.begin(); peer.write({ type: 'update', value }); peer.commit() // → keeps that metadata
+ * peer.begin(); peer.metadata.row.set(key, m); peer.commit()         // → replaces it
+ * write({ type: 'delete', key }) or truncate() from the source       // → clears it
  * ```
  *
+ * On the SQLite receiver, `peer` is the sync source of a second Collection on
+ * the same database, and its commit reaches this one as a named notice; the
+ * persisted receiver emits the same named notice from its coordinator harness.
  * Both receivers use the session oracle's D16/D9/D18 model and comparison.
  * A nested delete leaves source metadata for a missing durable row. The outer
  * update recreates only its row unless it explicitly writes metadata. Reads

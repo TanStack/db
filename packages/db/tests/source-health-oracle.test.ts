@@ -15,7 +15,9 @@
  * params.reportError(error)           // → collection.health.failureReason is set; status and rows unchanged, after readiness
  * params.reportHealthy()              // → collection.health.failureReason is null
  * liveQuery.health                    // → one node for itself and one per source alias, in query order
- * liveQuery.status                    // → 'crashed' when a source crashes; every other source problem stays on that source's node
+ * liveQuery.status                    // → 'error' when a source fails its first load, before the query is ready
+ *                                     // → 'crashed' when a source crashes
+ *                                     // → unchanged by every other source problem, after the query is ready; it stays on that source's node
  * ```
  *
  * A Collection answers two questions on two separate axes:

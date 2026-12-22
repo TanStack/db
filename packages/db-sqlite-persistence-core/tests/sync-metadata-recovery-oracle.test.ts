@@ -8,11 +8,11 @@
  * `src/broadcast-coordinator.ts#BroadcastCollectionCoordinator.applyLocalMutationsOnce`.
  *
  * ```ts
- * a recovery interrupted by a seed, a peer write, or cleanup  // → reads and durable metadata equal the session model at every cut
- * write({ type: 'update', value: partial }) after a failed read // → recovers unobserved durable metadata, unless the update writes its own
- * a peer notice with a named metadata write                   // → subscribers see the named metadata with the changed row
- * a peer's row delete, then an explicit set                    // → earlier metadata cleared; the set is visible only in this sync run
- * collection.cleanup() during a row-key callback               // → the pending storage application retires; both runs settle without a provider error
+ * commit() with its recovery held, then client.hydrate(...), a peer source's commit(), or collection.cleanup() // → reads and durable metadata equal the session model at every cut
+ * write({ type: 'update', value: partial }) after a failed read        // → recovers unobserved durable metadata, unless the update writes its own
+ * a peer coordinator commit that names a row metadata write            // → subscribers see the named metadata with the changed row
+ * a peer coordinator commit that deletes a row, then sets its metadata // → earlier metadata cleared; the set is visible only in this sync run
+ * collection.cleanup() during a row-key callback                       // → the pending storage application retires; both runs settle without a provider error
  * ```
  *
  * Seven more oracles follow the first, each with its own comment: unknown

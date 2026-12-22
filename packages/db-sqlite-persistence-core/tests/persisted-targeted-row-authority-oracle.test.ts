@@ -5,11 +5,11 @@
  * `src/persisted.ts#PersistedCollectionRuntime.invalidateFromTargetedTxUnsafe`.
  *
  * ```ts
- * a targeted notice whose row differs from a held accepted row // → the complete durable row, after the hold ends
- * a targeted notice whose hint equals the held row             // → no new row read
- * a sparse notice for an unseen row under active demand        // → the row enters with every durable field
- * a notice for an unseen row after its demand retired          // → the row stays unobserved; no read starts
- * a contiguous notice with only named deletes, next read held  // → the deletes publish before that read
+ * peer targeted notice for a row accepted while collection.insert(other) persists, hint differs // → the complete durable row, after that insert settles
+ * the same notice, hint equal to the accepted row                                               // → no new row read
+ * peer targeted notice with a patch of an unseen row, while its page is loaded                  // → the row enters with every durable field
+ * peer targeted notice for an unseen row, after its page was unloaded                           // → the row stays unobserved; no read starts
+ * peer contiguous notice with only named deletes, the next adapter read held                    // → the deletes publish before that read
  * ```
  *
  * Two oracles follow, each with its own comment: targeted notices for held or

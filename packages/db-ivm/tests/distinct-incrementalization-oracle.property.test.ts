@@ -4,9 +4,10 @@
  * `src/operators/distinct.ts#distinct`.
  *
  * ```ts
- * input.pipe(distinct((row) => row.value)) // → one unit row for each selected value with positive support
- * input.sendData(batch); graph.run()        // → the weighted difference of the full recomputations before and after
- * input.sendData(batch); graph.run()        // → the same output whether the batch arrives whole or one unit at a time
+ * input.pipe(distinct(([, value]) => value)) // → one unit row for each selected value with positive support
+ * input.pipe(distinct())                     // → the same, with the whole [key, value] row as the selected value
+ * input.sendData(batch); graph.run()         // → the weighted difference of the full recomputations before and after
+ * input.sendData(batch); graph.run()         // → the same output whether the batch arrives whole or one unit at a time
  * ```
  *
  * Distinct obeys incremental/full-recompute equivalence across real digest

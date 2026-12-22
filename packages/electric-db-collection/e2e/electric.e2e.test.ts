@@ -1,4 +1,23 @@
 /**
+ * This file receives the shared moves oracle on the Electric adapter: a
+ * Collection over a shape whose WHERE clause has a subquery holds the posts of
+ * active users, checked on its entries and change callbacks after each authored
+ * step, in eager, on-demand and progressive sync. It owns
+ * `src/electric.ts#createElectricSync` and `src/tag-index.ts`.
+ *
+ * ```ts
+ * createCollection(electricCollectionOptions({ shapeOptions: { params: { where: `"userId" IN (SELECT id FROM users WHERE "isActive" = true)` } }, syncMode }))
+ * collection.entries()               // → exactly the owned posts whose user is active, each under its own key
+ * UPDATE users SET "isActive" = true  // → that user's posts move in
+ * UPDATE users SET "isActive" = false // → that user's posts move out, and a later snapshot does not re-include them
+ * collection.subscribeChanges(cb)     // → its change callbacks reconstruct its rows
+ * ```
+ *
+ * `db-collection-e2e/src/suites/moves-oracle.suite.ts` states the full law,
+ * its histories and its comparison. This receiver supplies real PostgreSQL and
+ * Electric, and creates the users and posts tables that the suite's histories
+ * write. The file's other suites are not part of this oracle.
+ *
  * Electric Collection E2E Tests
  *
  * end-to-end tests using actual Postgres + Electric sync

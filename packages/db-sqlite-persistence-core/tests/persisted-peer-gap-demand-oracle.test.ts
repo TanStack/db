@@ -5,9 +5,9 @@
  * `src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`.
  *
  * ```ts
- * unreplayable gap, owner retained  // → the follower restores the last durable row
- * unreplayable gap, owner moved     // → reacquires the retained demand with the elected owner and shows its next row
- * unreplayable gap, demand retired  // → starts no remote acquisition
+ * coordinator notice past an unreplayable seq gap, this tab still the owner // → the follower restores the last durable row
+ * the same notice, after the coordinator elected another owner              // → reacquires the loaded page with the elected owner and shows its next row
+ * the same notice, after the page's demand retired                          // → starts no remote acquisition
  * ```
  *
  * A follower that loses its source owner retains its demand. A gap with no

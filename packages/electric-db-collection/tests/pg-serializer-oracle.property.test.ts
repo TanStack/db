@@ -6,21 +6,23 @@
  * It owns `src/pg-serializer.ts#serialize`.
  *
  * ```ts
- * serialize('a,b')            // → 'a,b', unchanged
- * serialize(42)               // → '42', which strict numeric parsing reads back as 42
- * serialize(true)             // → 'true'
- * serialize(null)             // → ''
- * serialize(new Date(0))      // → '1970-01-01T00:00:00.000Z'
- * serialize([1, null, 'a"b']) // → '{1,NULL,"a\\"b"}', every element in order
+ * serialize('a,b')                       // → 'a,b', unchanged
+ * serialize(42)                          // → '42', which strict numeric parsing reads back as 42
+ * serialize(true)                        // → 'true'
+ * serialize(null)                        // → the same text on every call
+ * serialize(new Date(0))                 // → '1970-01-01T00:00:00.000Z'
+ * serialize([1, null, undefined, 'a"b']) // → array text that decodes to [1, null, null, 'a"b']: every element in order, null and undefined both NULL
  * ```
  *
  * Established scalar output examples in pg-serializer.test.ts and PostgreSQL's
  * array text grammar supply the contract; this file extends those examples to
  * generated values. Scalars have direct laws: strings pass through, finite
  * numbers round-trip through strict numeric parsing, booleans use PostgreSQL
- * tokens, nullish values become empty text, and Dates produce valid ISO
- * strings. Flat arrays preserve every element, type, position, quote, slash,
- * comma, brace, and null marker.
+ * tokens, and Dates produce valid ISO strings. Here `null` is checked only
+ * for determinism; `pg-serializer.nullish-empty` in pg-serializer.test.ts
+ * checks that nullish values become empty text. Flat arrays preserve every
+ * element, type, position, quote, slash, comma, brace, and null marker, and
+ * both `null` and `undefined` elements become `NULL`.
  *
  * The decoder in `pg-serializer-finite-decoder.ts` is an independent parser for
  * this finite output dialect, not PostgreSQL or a copy of the serializer.

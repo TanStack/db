@@ -6,10 +6,10 @@
  * and `src/sqlite-core-adapter.ts` on the SQLite receiver.
  *
  * ```ts
- * an inner equal re-insert over a seed, inside an uncommitted insert // → keeps the metadata in this tab without making it durable
- * cross updates and equal re-inserts, then a named notice or reload  // → tab-local and durable metadata stay distinct
- * commits buffered during a storage read hold                        // → metadata kept through application, abandonment, and failed-load recovery
- * a named notice after an unknown notice                             // → newer seed metadata kept for the keys it names
+ * client.hydrate(seed); begin(); write({ type: 'insert', value }); begin(); write({ type: 'insert', value }); commit() // → the equal inner re-insert keeps the metadata in this tab without making it durable
+ * write({ type: 'update' }) and equal write({ type: 'insert' }) across keys, then a peer's named or full-reload notice // → tab-local and durable metadata stay distinct
+ * commit() while the adapter's storage read is held // → metadata kept through application, abandonment, and failed-load recovery
+ * a peer's named notice after a full-reload notice  // → newer seed metadata kept for the keys it names
  * ```
  *
  * Both receiving drivers run the same generated properties. The shared

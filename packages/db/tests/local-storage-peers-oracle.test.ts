@@ -8,7 +8,8 @@
  *   // → the stored rows are this write applied to the current snapshot, keeping other tabs' rows
  *   // → B, in the same tab, shows the stored rows once it settles
  *   // → C, in another tab, shows the changed row once its storage event arrives
- * A.utils.clearStorage() // → once it settles, each same-tab peer shows the stored rows and its own pending optimistic rows
+ * A.utils.clearStorage() // → once it settles, each same-tab peer shows the stored rows
+ *                        // → a peer with a pending optimistic write shows that row, and for every other key either the stored value or a value it could show when the write began, until the write settles
  * C.reload()             // → shows the stored rows, even when no storage event arrived
  * ```
  *
@@ -527,8 +528,8 @@ const describeAction = (action: Action) => {
 oracleProperty({
   id: `local-storage.peers`,
   law: {
-    statement: `Collections sharing a LocalStorage key agree with storage: stored rows follow each write applied to the current snapshot; same-tab peers show stored rows once a write or clearStorage() settles, except their own pending optimistic rows; a write makes every Collection in its tab read storage; another tab shows a row the first tab changed once its storage event arrives.`,
-    authority: `LocalStorage guide, "Synchronization" (same-tab peers, pending optimistic rows, clearStorage, preserved peer rows, storage events); glossary "accepted sync transaction" (held while an optimistic transaction persists); maintainer decision D43, 2026-11-02 (a write reads storage for its tab)`,
+    statement: `Collections sharing a LocalStorage key agree with storage: stored rows follow each write applied to the current snapshot; same-tab peers show stored rows once a write or clearStorage() settles, except that a Collection with a pending optimistic write shows that row and, for every other key, may show a value it could show when the write began until the write settles; a write makes every Collection in its tab read storage; another tab shows a row the first tab changed once its storage event arrives; reload() makes its Collection show the stored rows, even when no storage event arrived.`,
+    authority: `LocalStorage guide, "Synchronization" (same-tab peers, pending optimistic rows, clearStorage, preserved peer rows, storage events); glossary "accepted sync transaction" (held while an optimistic transaction persists); maintainer decision D43, 2026-11-02 (a write reads storage for its tab); coverage map, LocalStorage reload witnesses (reload() shows the durable rows)`,
     limits: `Up to three actions; numeric values; one held write by A; automatic, manual, handler, and custom-parser write paths and clearStorage() from any Collection; only C reloads; no write races, startup errors, storage faults, or cleanup.`,
   },
   owns: [`src/local-storage.ts`],

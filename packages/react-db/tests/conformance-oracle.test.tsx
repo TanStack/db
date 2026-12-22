@@ -6,7 +6,6 @@
  *
  * ```ts
  * useLiveQuery((q) => q.from({ row: source }))  // → the rows, order, status and result shape the shared contract states after each step
- * useLiveQuery(query, [dep])                    // → the same results, through the dependency-list form
  * useLiveQuery(pageQuery)                       // → moves the window and keeps its live-query Collection, when only the outer limit or offset changes
  * useLiveSuspenseQuery(pageQuery)               // → the same page law, with or without a DbClient
  * ```

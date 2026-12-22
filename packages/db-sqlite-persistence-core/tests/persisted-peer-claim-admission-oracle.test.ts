@@ -5,10 +5,10 @@
  * `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`.
  *
  * ```ts
- * peer reload whose claim expires during its read  // → publishes no rows, and its failure does not fail the Collection
- * peer reload while a rotation starts in renewal   // → publishes no rows, as after an expiry
- * commit() under the new claim                     // → accepted, and the Collection is ready with its row
- * peer reload read rejects under a live claim      // → the Collection crashes, managed or unmanaged
+ * peer full-reload notice whose claim expires during its read             // → publishes no rows, and its failure does not fail the Collection
+ * metadata.persistence.startScopedRecovery() during that reload's renewal // → publishes no rows, as after an expiry
+ * begin(); write({ type: 'insert', value }); whenSyncAccepted(commit())   // → accepted under the new claim, and the Collection is ready with its row
+ * peer full-reload notice whose adapter read rejects under a live claim   // → the Collection crashes, managed or unmanaged
  * ```
  *
  * The same failed database read has two meanings. Under a retired claim it

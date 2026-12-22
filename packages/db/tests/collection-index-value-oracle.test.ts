@@ -8,10 +8,10 @@
  * ```ts
  * collection.createIndex((row) => row.value)                                 // → getIndexMetadata() signatures are equal exactly when the literals share a class
  * collection.createIndex(expr, { name: 'rank' })                             // → metadata for 'rank' and an index:added event
- *                                                                            // → throws before installation, when the index lacks its runtime
+ *                                                                            // → installs nothing: no handle, no metadata and no index:added event, when the index lacks its runtime
  * collection.removeIndex(index)                                              // → an index:removed event, and no metadata left
  * subscription.requestLimitedSnapshot({ orderBy, limit: 1, minValues: [b] }) // → loadSubset receives a cursor at b
- *                                                                            // → never drops b: throws before delivery and acquisition, when the reader lacks the cursor capability
+ *                                                                            // → a cursor at b, or a throw before delivery and acquisition, when the reader lacks the cursor capability
  * ```
  *
  * Signatures must distinguish the literal meanings that metadata snapshots
@@ -146,7 +146,7 @@ oracleProperty({
   id: 'collection-index.runtime-metadata',
   law: {
     statement:
-      'An installed index has metadata and publishes corresponding add and remove events, including a reader returned by a constructor.',
+      'An installed index has metadata and publishes corresponding add and remove events, including a reader returned by a constructor; an index constructor missing its runtime installs nothing.',
     authority:
       'Collection createIndex, getIndexMetadata, index:added and index:removed; persistence bootstraps from those observations.',
     limits:

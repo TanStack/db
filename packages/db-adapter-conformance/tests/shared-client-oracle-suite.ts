@@ -9,8 +9,9 @@
  * createCollection(powerSyncCollectionOptions({ client, table, streams }))   // → status 'crashed' with its primary failure, when a listener, subscription value or lease wait throws
  *                                                                           // → every resource it acquired released once, a ready peer untouched
  * collection.cleanup(); collection.cleanup()                                // → each of its resources released once; the peer keeps its rows
- * two Collections on one table                                              // → each shows the complete synced table, healthy-peer changes included
- * one Collection's cleanup                                                  // → the survivor keeps receiving later checkpoints
+ * createCollection(powerSyncCollectionOptions({ client, table, streams }))   // twice, on one client and table
+ *                                                                           // → each shows the complete synced table, healthy-peer changes included
+ * await first.cleanup()                                                     // → the survivor keeps receiving later checkpoints
  * ```
  *
  * Same-table composition uses one independent judgment in Node and Chromium.

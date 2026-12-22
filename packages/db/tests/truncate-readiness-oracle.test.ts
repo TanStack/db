@@ -1,14 +1,15 @@
 /**
  * This oracle owns the status a sync truncate's replacement gives a
  * Collection, checked at every status publication and after the commit. It
- * owns `src/collection/sync.ts`.
+ * owns `src/collection/sync.ts`, and the `markReady()` and `fail()` of
+ * `src/collection/lifecycle.ts`.
  *
  * ```ts
- * truncate(); commit()                                 // → collection.status 'ready'
- * truncate({ markReady: false }); commit()             // → collection.status unchanged
- * truncate({ markReady: false }); truncate(); commit() // → 'ready': the transaction's last truncate decides
- * fail(error); truncate(); commit()                    // → collection.status stays 'error', and the replacement rows apply
- * truncate(); commit()                                 // → queues behind the current publication, and the final replacement's intent decides the next status, when called inside a change subscriber
+ * begin(); truncate(); commit()                                 // → collection.status 'ready', when the sync run has not failed
+ * begin(); truncate({ markReady: false }); commit()             // → collection.status unchanged
+ * begin(); truncate({ markReady: false }); truncate(); commit() // → 'ready': the transaction's last truncate decides, when the sync run has not failed
+ * fail(error); begin(); truncate(); commit()                    // → status stays 'error' at every publication, the commit returns, and the replacement rows apply, when fail() came before the first ready
+ * begin(); truncate(); commit()                                 // → queues behind the current publication, and the final replacement's intent decides the next status, when called inside a change subscriber
  * ```
  *
  * Replacement rows and readiness are independent sync observations. A truncate
@@ -23,13 +24,15 @@
  * optimistic transaction. Checks run inside public notifications as well as
  * after commit, so transient false readiness cannot hide behind a later status.
  *
- * An initial error is final for its sync attempt: after the run's `fail()`,
- * its `markReady()` does nothing, so a replacement that promises readiness
- * still applies its rows, its commit returns, and the Collection stays at
- * `error`, at every publication and after a later replacement too. Only a
- * restart begins a new attempt. Decision by Kyle Mathews (GitHub
- * KyleAMathews), 2026-10-27: after the initial error, the run's markReady()
- * does nothing.
+ * A loading error is final for its sync run: after a `fail()` before the first
+ * ready, the run's `markReady()` does nothing, so a replacement that promises
+ * readiness still applies its rows, its commit returns, and the Collection
+ * stays at `error`, at every publication of that replacement and of a later
+ * one. Only `reload()` starts a new sync run. Authority: the glossary's
+ * "loading error" ("It is final for its sync run: `markReady()` afterward does
+ * nothing"), and `fail(error)` in the collection options guide's sync
+ * lifecycle ("a later `markReady()` or `fail()` does nothing, and a write you
+ * still make applies to the Collection. Only `reload()` starts a new run").
  */
 import { expect } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
@@ -75,13 +78,15 @@ function expectedLaterStatus(status: Cell[`status`]) {
   return status === `error` ? `error` : `ready`
 }
 
-// The check: every publication, and the committed status, follow the model.
+// The check: every publication of one replacement, and the status after its
+// commit, follow the model. `checkpoint` names the replacement.
 function expectReplacementStatus(
+  checkpoint: string,
   committed: string,
   observed: ReadonlyArray<string>,
   expectedStatus: string,
 ): void {
-  oracleAssertion(`replacement status`, () => {
+  oracleAssertion(checkpoint, () => {
     expect(committed).toBe(expectedStatus)
     expect(
       observed.filter((value) => value !== expectedStatus),
@@ -97,19 +102,31 @@ function expectReentrantStatuses(
   statuses: ReadonlyArray<string>,
   last: Intent,
 ): void {
-  expect(committed).toBe(last === false ? 'loading' : 'ready')
-  expect(statuses).toEqual(last === false ? [] : ['ready'])
+  oracleAssertion(`reentrant batch status`, () => {
+    expect(committed).toBe(last === false ? 'loading' : 'ready')
+    expect(statuses).toEqual(last === false ? [] : ['ready'])
+  })
+}
+
+// A calibration's wrong answer: a `fail` that does not end the sync run, or a
+// corrupted reading of the later publications or of the replacement rows.
+// Production supplies every value when a field is absent.
+type Wrong = {
+  fail?: (sync: Sync, error: Error) => void
+  laterPublications?: (statuses: Array<string>) => Array<string>
+  replacementRows?: (rows: Array<Row>) => Array<Row>
 }
 
 // The replacement-readiness case: it drives production and compares each cut
-// with the model above. `fail` ends the sync run for an `error` cell; a
-// calibration passes a wrong one. The driver reports `initial-error` only when
-// production shows that status before the replacement.
+// with the model above. `fail` ends the sync run for an `error` cell. The
+// driver reports `initial-error` only when production shows that status
+// before the replacement.
 async function runReplacementCell(
   { status, held, first, last }: Cell,
   observe: (checkpoint: string, value: unknown) => void,
-  fail: (sync: Sync, error: Error) => void = (sync, error) => sync.fail(error),
+  wrong: Wrong = {},
 ): Promise<void> {
+  const fail = wrong.fail ?? ((sync: Sync, error: Error) => sync.fail(error))
   let sync!: Sync
   const finish = createDeferred<void>()
   const c = createCollection<Row, number>({
@@ -163,12 +180,25 @@ async function runReplacementCell(
       )
     }
     const expectedStatus = expectedReplacementStatus(status, last)
-    expectReplacementStatus(c.status, observed, expectedStatus)
-    expect(
+    expectReplacementStatus(
+      `replacement status`,
+      c.status,
+      observed,
+      expectedStatus,
+    )
+    // The replacement's rows apply in every cell, after a loading error too.
+    const rows = (wrong.replacementRows ?? ((value) => value))(
       [...c.base.values()].map((row) => ({ id: row.id, value: row.value })),
-    ).toEqual([{ id: 3, value: 'replacement' }])
+    )
+    oracleAssertion(`replacement rows`, () =>
+      expect(rows).toEqual([{ id: 3, value: 'replacement' }]),
+    )
     await receipt
-    if (held) expect(c.get(9)?.value).toBe('optimistic')
+    const optimisticValue = c.get(9)?.value
+    if (held)
+      oracleAssertion(`held optimistic row`, () =>
+        expect(optimisticValue).toBe('optimistic'),
+      )
     finish.resolve()
     await optimistic?.when(`settled`)
     const settled = c.status
@@ -176,14 +206,21 @@ async function runReplacementCell(
       expect(settled).toBe(expectedStatus),
     )
     // A later independent ordinary replacement is ready, unless the run failed.
+    observed.length = 0
     sync.begin()
     sync.truncate()
     sync.commit()
-    const later = c.status
-    oracleAssertion(`later replacement status`, () =>
-      expect(later).toBe(expectedLaterStatus(status)),
+    const laterPublications = (wrong.laterPublications ?? ((value) => value))([
+      ...observed,
+    ])
+    expectReplacementStatus(
+      `later replacement status`,
+      c.status,
+      laterPublications,
+      expectedLaterStatus(status),
     )
-    expect(c.size).toBe(0)
+    const laterSize = c.size
+    oracleAssertion(`later replacement rows`, () => expect(laterSize).toBe(0))
   } finally {
     finish.resolve()
     stop.unsubscribe()
@@ -191,51 +228,80 @@ async function runReplacementCell(
   }
 }
 
+// One judged run of a cell, with an optional wrong answer for a calibration.
+function replacementJudgment(
+  plan: Cell,
+  observe: (checkpoint: string, value: unknown) => void,
+  wrong?: Wrong,
+): Promise<void> {
+  return recordAssertionJudgment(
+    `truncate-readiness.replacement-intent`,
+    plan,
+    observe,
+    () => runReplacementCell(plan, observe, wrong),
+  )
+}
+
+// The failed run with default intents and no held write: each calibration
+// corrupts one reading of it.
+const failedRunCell = cells.findIndex(
+  (cell) =>
+    cell.status === `error` &&
+    !cell.held &&
+    cell.first === undefined &&
+    cell.last === undefined,
+)
+
 // What this oracle owns: the gap report judges how a truncate's replacement
-// rows set the Collection's readiness, in the sync path of sync.ts, by this
-// file's tests.
+// rows set the Collection's readiness, in the sync path of sync.ts, and the
+// lifecycle guards that make a loading error final, by this file's tests.
 oracleProperty<Cell, Verdict>({
   id: `truncate-readiness.replacement-intent`,
   law: {
-    statement: `A truncate's replacement makes the Collection ready unless its final authored intent is markReady:false, which keeps the current status, at every publication and after commit. After the sync run's initial fail(), every replacement still applies its rows, its commit returns, and the Collection stays at error.`,
-    authority: `Sync truncate readiness contract stated above, the core boundary required by the IndexedDB retirement model; decision by Kyle Mathews (GitHub KyleAMathews), 2026-10-27: after the initial error, the run's markReady() does nothing.`,
-    limits: `Initial loading, ready, or failed (error) status, every pair of two truncate intents in one transaction, and an optional held optimistic transaction. No restart or reload after the failure.`,
+    statement: `A truncate's replacement makes the Collection ready unless its final authored intent is markReady:false, which keeps the current status, at every publication and after commit. After a fail() before the first ready, every replacement still applies its rows, its commit returns, and the Collection stays at error at every publication of that replacement and of a later one.`,
+    authority: `Sync truncate readiness contract stated above, the core boundary required by the IndexedDB retirement model; the glossary's loading error ("markReady() afterward does nothing") and fail(error) in the collection options guide's sync lifecycle.`,
+    limits: `Initial loading, ready, or failed (error) status, every pair of two truncate intents in one transaction, an optional held optimistic transaction, and one later ordinary replacement. No reload after the failure, and no fail() after the first ready.`,
   },
-  owns: [`src/collection/sync.ts`],
+  owns: [
+    `src/collection/sync.ts`,
+    `src/collection/lifecycle.ts#CollectionLifecycleManager.markReady`,
+    `src/collection/lifecycle.ts#CollectionLifecycleManager.fail`,
+  ],
   histories: { enumerated: cells, states: [`initial-error`] },
   label: (cell) =>
     `replacement readiness follows the final authored intent: ${JSON.stringify(cell)}`,
   model: recordedAssertionJudgment,
-  driver: (plan, observe) =>
-    recordAssertionJudgment(
-      `truncate-readiness.replacement-intent`,
-      plan,
-      observe,
-      () => runReplacementCell(plan, observe),
-    ),
+  driver: (plan, observe) => replacementJudgment(plan, observe),
   check: forwardAssertionJudgment,
   calibrations: [
     {
-      // The wrong design: the failure does not end the attempt, so a
-      // ready-promising replacement recovers readiness.
-      name: `a replacement that recovers readiness after the initial error`,
-      history: {
-        enumerated: cells.findIndex(
-          (cell) =>
-            cell.status === `error` &&
-            !cell.held &&
-            cell.first === undefined &&
-            cell.last === undefined,
-        ),
-      },
+      // A wrong observation: the error cell's run never fails, so the
+      // replacement reads `ready` where the model owes `error`.
+      name: `an error cell whose run never failed reads ready`,
+      history: { enumerated: failedRunCell },
       law: `truncate-readiness.replacement-intent`,
       driver: (plan, observe) =>
-        recordAssertionJudgment(
-          `truncate-readiness.replacement-intent`,
-          plan,
-          observe,
-          () => runReplacementCell(plan, observe, () => {}),
-        ),
+        replacementJudgment(plan, observe, { fail: () => {} }),
+    },
+    {
+      // After a genuine fail(), a later replacement publishes `ready` once.
+      name: `a failed run's later replacement publishes ready`,
+      history: { enumerated: failedRunCell },
+      law: `truncate-readiness.replacement-intent`,
+      driver: (plan, observe) =>
+        replacementJudgment(plan, observe, {
+          laterPublications: (statuses) => [...statuses, `ready`],
+        }),
+    },
+    {
+      // After a genuine fail(), the replacement keeps the rows it replaced.
+      name: `a failed run's replacement keeps the old rows`,
+      history: { enumerated: failedRunCell },
+      law: `truncate-readiness.replacement-intent`,
+      driver: (plan, observe) =>
+        replacementJudgment(plan, observe, {
+          replacementRows: () => [{ id: 1, value: `initial` }],
+        }),
     },
   ],
 })
@@ -289,7 +355,8 @@ async function runReentrantPair({
     await Promise.all(receipts)
     expect(entered).toBe(true)
     expectReentrantStatuses(c.status, statuses, last)
-    expect([...c.keys()]).toEqual([3])
+    const keys = [...c.keys()]
+    oracleAssertion(`reentrant batch rows`, () => expect(keys).toEqual([3]))
   } finally {
     subscription.unsubscribe()
     await c.cleanup()

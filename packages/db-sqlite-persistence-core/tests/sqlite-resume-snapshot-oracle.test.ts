@@ -6,11 +6,11 @@
  * `src/sqlite-core-adapter.ts`.
  *
  * ```ts
- * adapter.rotateCacheGeneration(...); adapter.releaseCacheGenerationClaim(id) // → retired storage remains exactly while a live claim or the current head reaches it
- * adapter.loadResumeSnapshot(managedTarget, { includeRows, rowKeys })          // → the requested rows and metadata while the in-transaction claim is live; rejects once it has expired
- * the same read, with a later live peer claim                                 // → the peer keeps the same durable rows and metadata
- * a resume token after a discontinuity                                        // → invalid until an authoritative replacement restores the lineage
- * local-only startup over a managed persisted baseline                        // → keeps that baseline
+ * adapter.rotateCacheGeneration(...); adapter.releaseCacheGenerationClaim(id)            // → retired storage remains exactly while a live claim or the current head reaches it
+ * adapter.loadResumeSnapshot(managedTarget, { includeRows, rowKeys })                    // → the requested rows and metadata while the in-transaction claim is live; rejects once it has expired
+ * adapter.claimCacheGeneration(id), a later peer claim taken before that read            // → the peer keeps the same durable rows and metadata
+ * adapter.applyCommittedTx(target, { sourceProgress: { key, previous }, ... })           // → loadResumeSnapshot(target).sourceProgressCompatible false from a previous that breaks the lineage until a truncate replaces it
+ * createCollection(persistedCollectionOptions({ id, getKey, persistence: { adapter } })) // → keeps the managed persisted baseline at local-only startup
  * ```
  *
  * Each `oracleProperty` below carries its own comment: retained generations

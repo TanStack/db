@@ -8,7 +8,8 @@
  * db.close() // or a version upgrade, or deleteDatabase(name)
  * // → each admitted native write keeps its native outcome: its caller, publications and disk follow commit or abort, in native FIFO order
  * // → sync work accepted before the close publishes before caller settlement and survives the close
- * // → a natively committed write is confirmed, durable and restored
+ * // → a natively committed write is confirmed and on disk, read while an upgrade or deletion is still blocked
+ * // → after an explicit close, a fresh Collection restores a natively committed write
  * // → each closed Collection stays `crashed` at every later status event and caller checkpoint
  * ```
  *

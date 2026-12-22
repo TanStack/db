@@ -9,11 +9,11 @@
  * `loadHydratedSubset` in `src/persisted.ts`.
  *
  * ```ts
- * await collection.cleanup(); await collection.preload() // → the new durable rows, without waiting for work a retired peer notice started
- * source.write({ type: 'insert', value }); source.commit() // → commits without waiting for provider work a retired replay starts
- * a peer notice delivered after cleanup or reattachment   // → starts no replay; the replacement subscription still receives notices
- * a reconciliation read fails for the live run and claim  // → the Collection crashes; a retired read settles and starts no further reads
- * the same demand acquired again after a retired reload   // → waits for its own fresh storage read
+ * await collection.cleanup(); await collection.preload()                           // → the new durable rows, without waiting for work a retired peer notice started
+ * source.begin(); source.write({ type: 'insert', value }); source.commit()         // → commits without waiting for provider work a retired replay starts
+ * a peer's coordinator notice delivered after collection.cleanup() or reattachment // → starts no replay; the replacement subscription still receives notices
+ * the adapter's reconciliation read rejects for the live run and claim             // → the Collection crashes; a retired read settles and starts no further reads
+ * the same page loaded again after collection.reload() retired a peer reload       // → waits for its own fresh storage read
  * ```
  *
  * Cleanup and reload retire the old sync run. A replacement run can preload
