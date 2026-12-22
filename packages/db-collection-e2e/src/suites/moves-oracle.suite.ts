@@ -88,8 +88,8 @@ function assertOwnedPosts(actual: Array<CapturedPost>, expected: Array<Post>) {
 // output.
 //
 // The suite judges the collection adapter that its consuming package runs it
-// against (electric.e2e.test.ts). That consumer passes its own production
-// entries as `owns`, which the suite forwards unchanged.
+// against (electric-moves-oracle.e2e.test.ts). That consumer passes its own
+// production entries as `owns`, which the suite forwards unchanged.
 const movesLaw = {
   statement: `A Collection over a shape whose WHERE clause has a subquery holds exactly the history's owned posts whose owning user is active in its authored row and activity commands, each under its own key, and its change callbacks reconstruct its rows.`,
   authority: `Electric shape subqueries: a row moves into or out of \`"userId" IN (SELECT id FROM users WHERE "isActive" = true)\` when its parent's activity changes; the change-notification law of notification-laws-oracle.ts.`,

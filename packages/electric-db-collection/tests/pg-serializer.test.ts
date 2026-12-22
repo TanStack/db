@@ -1,29 +1,9 @@
-/**
- * One oracle registration lives in this file beside ordinary serializer tests:
- * `pg-serializer.nullish-empty`, which checks that `serialize` returns the
- * empty string for each nullish value. It owns
- * `src/pg-serializer.ts#serialize`.
- *
- * ```ts
- * serialize(null)      // → ''
- * serialize(undefined) // → ''
- * ```
- *
- * The registration runs through `serializerProp` from
- * `pg-serializer-property-oracle.ts`, with that module's comparison, 100
- * generated inputs and seed 20260930. Its generator draws only `null` and
- * `undefined`, and the check is the empty string itself. The file's other
- * tests are not part of this oracle. Limits: top-level `null` and `undefined`
- * only; no PostgreSQL acceptance or Electric provider casting claim.
- */
-import { fc } from '@fast-check/vitest'
 import { describe, expect, it } from 'vitest'
 import { serialize } from '../src/pg-serializer'
 import {
   parseFiniteArray,
   parseFiniteNumber,
 } from './pg-serializer-finite-decoder'
-import { serializerProp } from './pg-serializer-property-support'
 
 describe(`pg-serializer`, () => {
   describe(`serialize`, () => {
@@ -150,16 +130,6 @@ describe(`pg-serializer`, () => {
 })
 
 describe(`pg-serializer property-based tests`, () => {
-  describe(`null/undefined serialization`, () => {
-    serializerProp(
-      `pg-serializer.nullish-empty`,
-      [fc.constantFrom(null, undefined)],
-      { owns: [`src/pg-serializer.ts#serialize`] },
-    )(`null and undefined both serialize to empty string`, (val) => {
-      expect(serialize(val)).toBe(``)
-    })
-  })
-
   describe(`date serialization`, () => {
     it.each([
       [new Date(`0000-01-01T00:00:00.000Z`), `0000-01-01T00:00:00.000Z`],

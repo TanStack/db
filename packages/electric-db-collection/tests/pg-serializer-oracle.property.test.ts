@@ -9,7 +9,7 @@
  * serialize('a,b')                       // → 'a,b', unchanged
  * serialize(42)                          // → '42', which strict numeric parsing reads back as 42
  * serialize(true)                        // → 'true'
- * serialize(null)                        // → the same text on every call
+ * serialize(null)                        // → '', and the same for serialize(undefined)
  * serialize(new Date(0))                 // → '1970-01-01T00:00:00.000Z'
  * serialize([1, null, undefined, 'a"b']) // → array text that decodes to [1, null, null, 'a"b']: every element in order, null and undefined both NULL
  * ```
@@ -18,11 +18,10 @@
  * array text grammar supply the contract; this file extends those examples to
  * generated values. Scalars have direct laws: strings pass through, finite
  * numbers round-trip through strict numeric parsing, booleans use PostgreSQL
- * tokens, and Dates produce valid ISO strings. Here `null` is checked only
- * for determinism; `pg-serializer.nullish-empty` in pg-serializer.test.ts
- * checks that nullish values become empty text. Flat arrays preserve every
- * element, type, position, quote, slash, comma, brace, and null marker, and
- * both `null` and `undefined` elements become `NULL`.
+ * tokens, nullish values become empty text, and Dates produce valid ISO
+ * strings. Flat arrays preserve every element, type, position, quote, slash,
+ * comma, brace, and null marker, and both `null` and `undefined` elements
+ * become `NULL`.
  *
  * The decoder in `pg-serializer-finite-decoder.ts` is an independent parser for
  * this finite output dialect, not PostgreSQL or a copy of the serializer.
@@ -74,6 +73,16 @@ type ArrayControl = { name: string; input: Array<FiniteArrayValue | undefined> }
 // pnpm exec oracle-replay packages/electric-db-collection/tests/pg-serializer-oracle.property.test.ts -t '<printed pattern>'
 
 describe(`pg-serializer property-based tests`, () => {
+  describe(`null/undefined serialization`, () => {
+    serializerProp(
+      `pg-serializer.nullish-empty`,
+      [fc.constantFrom(null, undefined)],
+      { owns: [`src/pg-serializer.ts#serialize`] },
+    )(`null and undefined both serialize to empty string`, (val) => {
+      expect(serialize(val)).toBe(``)
+    })
+  })
+
   describe(`string serialization`, () => {
     serializerProp(`pg-serializer.string-passthrough`, [fc.string()], {
       owns: [`src/pg-serializer.ts#serialize`],

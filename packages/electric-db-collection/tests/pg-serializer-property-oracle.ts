@@ -13,10 +13,10 @@
  * serialize([1, null, undefined, 'a"b']) // → array text that decodes to [1, null, null, 'a"b']: every element in order, null and undefined both NULL
  * ```
  *
- * `pg-serializer-oracle.property.test.ts` states the scalar output laws and
- * the history grammar, `pg-serializer.test.ts` registers the nullish-empty
- * law, and `pg-serializer-finite-decoder.ts` holds the
- * independent finite-array decoder. Each `serializerProp` call registers one
+ * `pg-serializer-oracle.property.test.ts` states the scalar output laws, the
+ * nullish-empty law and the history grammar, and
+ * `pg-serializer-finite-decoder.ts` holds the independent finite-array
+ * decoder. Each `serializerProp` call registers one
  * named law with that file's comparison, 100 generated inputs and seed
  * 20260930. Limits: the supported scalar and flat finite-array domains; no
  * PostgreSQL acceptance or Electric provider casting claim.
