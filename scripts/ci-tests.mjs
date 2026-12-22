@@ -62,6 +62,11 @@ const receiver = (file, part) => ({
   file,
   part,
 })
+// TrailBase's Chromium receiver is the only file in its own config, so the
+// config's entry without a file runs it.
+const trailBaseReceiver = {
+  config: `packages/trailbase-db-collection/vitest.browser-oracles.config.ts`,
+}
 const powersync = `@tanstack/powersync-db-collection`
 const direct = `@tanstack/powersync-direct-db-collection`
 const electric = `@tanstack/electric-db-collection`
@@ -228,7 +233,7 @@ const packageJobs = {
       `other`,
     ), // 168
     receiver(`tests/native-browser-context-oracle.test.ts`), // 136
-    receiver(`tests/trailbase-eager-live-source-oracle.test.ts`), // 106
+    trailBaseReceiver, // 106
     receiver(`e2e/powersync-direct-subsets-oracle.browser.test.ts`), // 99
     receiver(`e2e/powersync-direct-decode-oracle.browser.test.ts`), // 92
   ],
@@ -376,10 +381,7 @@ for (const entry of entries.filter((candidate) => candidate.file)) {
 // one of them alone outlasts a shard's other files. They run in their own
 // group, db-3, and the two file shards run every other test file, so the
 // groups run each DB test file exactly once.
-const dbTypeOracles = [
-  `tests/query/virtual-row-fields-types-oracle.test.ts`,
-  `tests/mutation-handler-types-oracle.test.ts`,
-]
+const dbTypeOracles = [`tests/query/virtual-row-fields-types-oracle.test.ts`]
 
 // A listed file that no longer exists would leave db-3 short while its
 // renamed successor fell back into a file shard, so every run checks them.

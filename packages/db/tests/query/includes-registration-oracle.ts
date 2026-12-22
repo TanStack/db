@@ -18,7 +18,7 @@ export type IncludesCampaign<THistory extends ReadonlyArray<unknown>> = {
   fixedSeed: number
   examples?: ReadonlyArray<THistory>
   /** The calling owner's production code, forwarded unchanged to oracleProperty. */
-  owns?: ReadonlyArray<string>
+  owns: ReadonlyArray<string>
   /**
    * Wrong answers for the generated campaign, forwarded unchanged to its
    * oracleProperty. A mutant driver receives the same `{ history }` plan, and

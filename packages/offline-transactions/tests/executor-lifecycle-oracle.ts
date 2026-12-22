@@ -341,6 +341,7 @@ const lifecycleStates = [
   `stale report`,
 ]
 oracleProperty<LifecycleHistory, ReturnType<typeof lifecycleModel>>({
+  owns: [`src/OfflineExecutor.ts`],
   id: `offline.executor-coordination-lifecycle`,
   law: {
     statement: `Disposal releases acquired coordination resources; optional callbacks remain optional and report actual leadership changes only before disposal.`,
@@ -576,6 +577,7 @@ const barrierStates = [
   `retired callback`,
 ]
 oracleProperty<BarrierHistory, ReturnType<typeof barrierModel>>({
+  owns: [`src/OfflineExecutor.ts`],
   id: `offline.executor-connectivity-barrier`,
   law: {
     statement: `A reconnect batch protects pending writes with a public refresh barrier and unblocks refreshes after completion. Older completion cannot remove a newer pending barrier; callbacks after disposal cannot block refreshes again. A settled promise and a null field both leave refreshes unblocked.`,

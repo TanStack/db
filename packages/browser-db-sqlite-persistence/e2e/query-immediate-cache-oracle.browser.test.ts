@@ -41,6 +41,7 @@ const options = immediateEagerMaterializationOptions(async (h, id, observe) => {
   deliverQueryHistory(result, observe)
 }, 'chromium')
 oracleProperty({
+  owns: ['../query-db-collection/src/query.ts#queryCollectionOptions'],
   ...options,
   id: 'query.immediate-eager-materialization.chromium-opfs',
   check: (h, trace, expected) => options.check(h, trace, expected),

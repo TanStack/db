@@ -85,6 +85,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { failureLine, loadFailureLine } from './lint-load-failure.mjs'
 import {
+  lawBlockPendingConfig,
   oracleLintSettings,
   registrationExceptionConfig,
 } from './oracle-lint-settings.mjs'
@@ -454,6 +455,7 @@ function createLinter() {
         ...oraclePlugin.configs.recommended,
         files: [`**/*.ts`, `**/*.tsx`, `**/*.js`, `**/*.mjs`, `**/*.jsx`],
       },
+      lawBlockPendingConfig,
       // The reviewed exception list; check-registration-exceptions.mjs keeps
       // each file's count exact.
       registrationExceptionConfig,

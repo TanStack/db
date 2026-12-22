@@ -793,6 +793,7 @@ const RELEASE_COMMENTS_LAW =
   'Each contributing PR and linked issue of the exact published version receives one aggregated notification; lookup and comment-check failures warn without suppressing unrelated notifications.'
 oracleProperty({
   id: `scripts.release-comments`,
+  owns: [`scripts/comment-on-release.ts`],
   law: {
     statement: RELEASE_COMMENTS_LAW,
     authority:

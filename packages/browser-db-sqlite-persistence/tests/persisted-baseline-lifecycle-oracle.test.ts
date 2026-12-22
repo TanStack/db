@@ -25,6 +25,10 @@ for (const { adapter, config } of [
     adapter: `rxdb`,
     config: {
       property: `adapter-conformance.persisted-baseline-lifecycle.rxdb.chromium-opfs`,
+      owns: [
+        `src/browser-persistence.ts`,
+        `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`,
+      ],
       defaultRuns: 24,
       streamFailure: true,
     },
@@ -33,6 +37,10 @@ for (const { adapter, config } of [
     adapter: `powersync`,
     config: {
       property: `adapter-conformance.persisted-baseline-lifecycle.powersync.chromium-opfs`,
+      owns: [
+        `src/browser-persistence.ts`,
+        `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`,
+      ],
       defaultRuns: 24,
       streamFailure: false,
     },

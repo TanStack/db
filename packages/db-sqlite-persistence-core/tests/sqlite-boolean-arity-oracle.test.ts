@@ -832,6 +832,7 @@ oracleProperty({
 
 oracleProperty({
   id: `sqlite-persistence.boolean-arity`,
+  owns: ['src/sqlite-core-adapter.ts#loadSubset'],
   law: {
     statement: `The retained independent SQLite model judges the existing legal histories at every original observation checkpoint.`,
     authority: `The existing contract and authority stated beside this oracle's model.`,
@@ -848,6 +849,7 @@ oracleProperty({
 })
 oracleProperty({
   id: `sqlite-persistence.boolean-arity-fixed`,
+  owns: ['src/sqlite-core-adapter.ts#loadSubset'],
   law: {
     statement: `The retained independent SQLite model judges the existing legal histories at every original observation checkpoint.`,
     authority: `The existing contract and authority stated beside this oracle's model.`,

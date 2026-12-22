@@ -41,6 +41,7 @@ const options = persistedDirectOwnershipOptions(async (h, id, observe) => {
   deliverQueryHistory(result, observe)
 }, 'chromium-opfs')
 oracleProperty({
+  owns: ['../query-db-collection/src/query.ts#queryCollectionOptions'],
   ...options,
   id: 'query.persisted-direct-ownership.chromium-opfs',
   check: (h, trace, expected) => options.check(h, trace, expected),

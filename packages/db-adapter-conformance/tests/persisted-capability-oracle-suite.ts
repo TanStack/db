@@ -14,7 +14,7 @@ export function registerCapabilityConformance(
   name: string,
   adapter: PersistedStartupAdapter<PersistedStartupHistory>,
   /** The receiving adapter's production entry, forwarded to oracleProperty. */
-  { owns }: { owns?: ReadonlyArray<string> } = {},
+  { owns }: { owns: ReadonlyArray<string> },
 ) {
   for (const host of [`controlled`, `node-sqlite`] as const)
     oracleProperty({

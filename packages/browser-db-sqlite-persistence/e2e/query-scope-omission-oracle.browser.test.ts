@@ -42,6 +42,7 @@ const receive: Parameters<typeof options>[0] = async (h, id, observe) => {
 }
 const property = options(receive, 'chromium-opfs')
 oracleProperty({
+  owns: ['../query-db-collection/src/query.ts#queryCollectionOptions'],
   ...property,
   check: (h, trace, expected) => property.check(h, trace, expected),
 })
