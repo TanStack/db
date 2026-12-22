@@ -451,12 +451,10 @@ export function processJoins(
               string,
               { key: unknown; delta: number }
             >()
-            for (const [joinKey, info] of touchedBefore) {
-              const current = demandWeights.get(joinKey)
-              const isPositive = current !== undefined && current.weight > 0
-              if (info.wasPositive === isPositive) continue
-              const key = isPositive ? current.key : info.key
-              const step = isPositive ? 1 : -1
+            // A tuple's live instance moves when its representative changes
+            // while it stays positive, so the raw-instance counts and the
+            // demanded Set follow the instance that the tuple now holds.
+            const moveInstance = (key: unknown, step: 1 | -1) => {
               const nextInstanceCount =
                 (liveKeyInstanceCounts.get(key) ?? 0) + step
               if (nextInstanceCount > 0) {
@@ -470,6 +468,17 @@ export function processJoins(
               const pending = canonicalDeltas.get(canonical)
               if (pending) pending.delta += step
               else canonicalDeltas.set(canonical, { key, delta: step })
+            }
+            for (const [joinKey, info] of touchedBefore) {
+              const current = demandWeights.get(joinKey)
+              const wasKey = info.wasPositive ? info.key : undefined
+              const nowKey =
+                current !== undefined && current.weight > 0
+                  ? current.key
+                  : undefined
+              if (wasKey === nowKey) continue
+              if (wasKey !== undefined) moveInstance(wasKey, -1)
+              if (nowKey !== undefined) moveInstance(nowKey, 1)
             }
 
             let added: Array<unknown> | undefined

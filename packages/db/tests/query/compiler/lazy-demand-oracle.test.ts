@@ -31,6 +31,7 @@ import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { describe, expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { createCollection } from '../../../src/collection/index.js'
+import { CollectionSubscription } from '../../../src/collection/subscription.js'
 import { BTreeIndex } from '../../../src/indexes/btree-index.js'
 import { compileQuery } from '../../../src/query/compiler/index.js'
 import { createEffect } from '../../../src/query/effect.js'
@@ -55,6 +56,7 @@ import type { LazyCollectionCallbacks } from '../../../src/query/compiler/joins.
 import type { Observation, Verdict } from '../../oracle-config.js'
 
 type Row = { id: number; key: string | null; rev: number }
+type DateRow = { id: number; key: Date; rev: number }
 type DemandStep =
   | { kind: `upsert`; id: number; key: string | null }
   | { kind: `delete`; id: number }
@@ -368,6 +370,203 @@ describe(`compiled lazy demand oracle`, () => {
     ],
   })
 
+  // Date join keys are compared by value, but each row holds its own instance.
+  // An update that replaces the instance with an equal timestamp is a real
+  // change (`-old,+new` in one message), so demand must follow the live key
+  // by value after the last row with that timestamp leaves.
+  type DateDemandStep =
+    | { kind: `put`; id: number; day: number }
+    | { kind: `retime`; id: number }
+    | { kind: `delete`; id: number }
+  type DateHistory = {
+    joinType: `left` | `right`
+    steps: Array<DateDemandStep>
+  }
+  const dateEpoch = 1_700_000_000_000
+  const dateStepArb: fc.Arbitrary<DateDemandStep> = fc.oneof(
+    fc.record({
+      kind: fc.constant(`put` as const),
+      id: fc.integer({ min: 1, max: 3 }),
+      day: fc.integer({ min: 0, max: 2 }),
+    }),
+    fc.record({
+      kind: fc.constant(`retime` as const),
+      id: fc.integer({ min: 1, max: 3 }),
+    }),
+    fc.record({
+      kind: fc.constant(`delete` as const),
+      id: fc.integer({ min: 1, max: 3 }),
+    }),
+  )
+  // The reviewed release history: a key is retimed to a new instance, then its
+  // last row is deleted, and no demand may remain.
+  const retimedThenRetired: Array<DateDemandStep> = [
+    { kind: `put`, id: 1, day: 0 },
+    { kind: `retime`, id: 1 },
+    { kind: `delete`, id: 1 },
+  ]
+
+  async function runDateDemandHistory(
+    history: DateHistory,
+    observe: (checkpoint: string, value: unknown) => void,
+    options: { extraDemandKey?: boolean } = {},
+  ): Promise<void> {
+    const source = (id: string) =>
+      createCollection<Record<string, unknown>>({
+        id,
+        getKey: ({ id: key }) => Number(key),
+        sync: { sync: () => {} },
+      })
+    const left = source(`oracle-date-demand-left`)
+    const right = source(`oracle-date-demand-right`)
+    return withOracleCleanup(() => {
+      const graph = new D2()
+      const leftInput = graph.newInput<[number, DateRow]>()
+      const rightInput = graph.newInput<[number, DateRow]>()
+      const callbacks: Record<string, LazyCollectionCallbacks> = {}
+      const lazySources = new Set<string>()
+      const { pipeline } = compileQuery(
+        {
+          from: new CollectionRef(left, `left`),
+          join: [
+            {
+              type: history.joinType,
+              from: new CollectionRef(right, `right`),
+              on: new Func(`eq`, [
+                new PropRef([`left`, `key`]),
+                new PropRef([`right`, `key`]),
+              ]),
+            },
+          ],
+        },
+        { left: leftInput, right: rightInput },
+        { [left.id]: left, [right.id]: right },
+        {},
+        callbacks,
+        lazySources,
+        {},
+        () => {},
+      )
+      let lastObserved: Array<Date> | undefined
+      for (const state of Object.values(callbacks)) {
+        state.setDemand = (_plan, keys) => {
+          lastObserved = [...keys] as Array<Date>
+          if (options.extraDemandKey)
+            lastObserved.push(new Date(dateEpoch + 99_000))
+        }
+      }
+      pipeline.pipe(output(() => {}))
+      graph.finalize()
+
+      const input = history.joinType === `right` ? rightInput : leftInput
+      const model = new Map<number, DateRow>()
+      const retimed = new Set<number>()
+      let rev = 0
+      const dayName = (key: Date) => `t${key.getTime()}`
+
+      for (const step of history.steps) {
+        const batch: Array<[[number, DateRow], number]> = []
+        const existing = model.get(step.id)
+        if (step.kind === `put`) {
+          if (existing) batch.push([[existing.id, existing], -1])
+          const next: DateRow = {
+            id: step.id,
+            key: new Date(dateEpoch + step.day * 1000),
+            rev: ++rev,
+          }
+          model.set(step.id, next)
+          retimed.delete(step.id)
+          batch.push([[next.id, next], 1])
+        } else if (step.kind === `retime`) {
+          if (!existing) continue
+          // A distinct instance of the same timestamp.
+          const next: DateRow = {
+            id: existing.id,
+            key: new Date(existing.key.getTime()),
+            rev: ++rev,
+          }
+          model.set(existing.id, next)
+          retimed.add(existing.id)
+          batch.push([[existing.id, existing], -1], [[next.id, next], 1])
+        } else {
+          if (!existing) continue
+          model.delete(step.id)
+          batch.push([[existing.id, existing], -1])
+          if (retimed.delete(step.id))
+            reachDateState(`retimed key retired`)
+        }
+        lastObserved = undefined
+        input.sendData(batch)
+        graph.run()
+        const expected = new Set<string>()
+        for (const row of model.values()) expected.add(dayName(row.key))
+        oracleAssertion(`compiled-demand.date-keys`, () => {
+          expect(lastObserved).toBeDefined()
+          expect(new Set((lastObserved ?? []).map(dayName))).toEqual(expected)
+        })
+      }
+    }, [() => left.cleanup(), () => right.cleanup()])
+  }
+  // Reach is observed by the driver; the model never reads it.
+  let reachDateState: (state: string) => void = () => {}
+
+  oracleProperty<DateHistory, Verdict, DateHistory>({
+    id: `lazy-demand.compiled-presence-date-keys`,
+    law: {
+      statement: `Public compileQuery setDemand callbacks observe the exact active non-null join keys across single- and multi-delta batches even when the callback mutates its received Set.`,
+      authority: `compileQuery public LazyCollectionCallbacks.setDemand contract in packages/db/src/query/compiler/joins.ts; Date keys compare by value as in packages/db/src/query/live/ARCHITECTURE.md "Identity" (equality tokens).`,
+      limits: `Single-column left and right equi-joins on Date keys with three timestamps and up to three rows; each row holds its own Date instance. Covers value-equal instance replacement, not compound keys.`,
+    },
+    owns: [`src/query/compiler/joins.ts`],
+    histories: {
+      arbitrary: fc.record({
+        joinType: fc.constantFrom<`left` | `right`>(`left`, `right`),
+        steps: fc.array(dateStepArb, { minLength: 1, maxLength: 16 }),
+      }),
+      runs: 60,
+      fixedSeeds: [20261216],
+      fixed: [
+        {
+          name: `retimed key retired leaves no demand`,
+          history: { joinType: `left`, steps: retimedThenRetired },
+        },
+      ],
+      states: [`retimed key retired`],
+      constructed: [
+        {
+          name: `retime a generated key then retire it`,
+          enters: [`retimed key retired`],
+          build: (generated): DateHistory => ({
+            joinType: generated.joinType,
+            steps: [...generated.steps, ...retimedThenRetired],
+          }),
+        },
+      ],
+    },
+    resolve: (history) => history,
+    model: recordedAssertionJudgment,
+    driver: (history, observe) => {
+      reachDateState = (state) => observe(`reach`, state)
+      return recordAssertionJudgment(`compiled lazy demand`, history, observe, () =>
+        runDateDemandHistory(history, observe),
+      )
+    },
+    check: forwardAssertionJudgment,
+    calibrations: [
+      {
+        name: `a callback reports a demand key no row holds`,
+        history: {
+          constructed: `retime a generated key then retire it`,
+        },
+        law: `compiled lazy demand`,
+        driver: (history, observe) =>
+          recordAssertionJudgment(`compiled lazy demand`, history, observe, () =>
+            runDateDemandHistory(history, observe, { extraDemandKey: true }),
+          ),
+      },
+    ],
+  })
+
   oracleProperty<History, Verdict, Plan>({
     id: `lazy-demand.optional-handler`,
     owns: [`src/query/compiler/joins.ts`],
@@ -463,6 +662,8 @@ describe(`compiled lazy demand oracle`, () => {
     snapshotCalls: number
     snapshotRows: number
     setIterations: number
+    // Joined keys that the snapshot requests named, sorted and unique.
+    requestedKeys: Array<number>
     rows: Array<{ id: number; title: string; authorName: string | null }>
   }
   type CompoundObservation = {
@@ -475,6 +676,8 @@ describe(`compiled lazy demand oracle`, () => {
     maxSnapshotCalls: number
     maxSnapshotRows: number
     maxSetIterations: number
+    // The keys that a finite snapshot must request: exactly the newly demanded ones.
+    newKeys: Array<number> | null
     rows: Array<{ id: number; title: string; authorName: string | null }>
   }
   type EagerModelResult = {
@@ -566,15 +769,17 @@ describe(`compiled lazy demand oracle`, () => {
         }
         const afterKeys = new Set<number>()
         for (const issue of issues.values()) afterKeys.add(issue.authorId)
-        let addedCount = 0
+        const newKeys: Array<number> = []
         for (const key of afterKeys) {
-          if (!beforeKeys.has(key)) addedCount++
+          if (!beforeKeys.has(key)) newKeys.push(key)
         }
+        newKeys.sort((a, b) => a - b)
         expectedSteps.push({
           kind: step.kind,
-          maxSnapshotCalls: addedCount > 0 ? 1 : 0,
-          maxSnapshotRows: addedCount,
+          maxSnapshotCalls: newKeys.length > 0 ? 1 : 0,
+          maxSnapshotRows: newKeys.length,
           maxSetIterations: Math.max(16, step.indices.length * 6),
+          newKeys,
           rows: projectAll(),
         })
       } else if (step.kind === `nonKeyUpdate`) {
@@ -588,6 +793,7 @@ describe(`compiled lazy demand oracle`, () => {
           maxSnapshotCalls: 0,
           maxSnapshotRows: 0,
           maxSetIterations: 16,
+          newKeys: [],
           rows: projectAll(),
         })
       } else if (step.kind === `delete`) {
@@ -601,6 +807,7 @@ describe(`compiled lazy demand oracle`, () => {
           maxSnapshotCalls: 0,
           maxSnapshotRows: 0,
           maxSetIterations: 16,
+          newKeys: [],
           rows: projectAll(),
         })
       } else {
@@ -609,6 +816,7 @@ describe(`compiled lazy demand oracle`, () => {
           maxSnapshotCalls: Number.POSITIVE_INFINITY,
           maxSnapshotRows: Number.POSITIVE_INFINITY,
           maxSetIterations: Number.POSITIVE_INFINITY,
+          newKeys: null,
           rows: projectAll(),
         })
       }
@@ -804,9 +1012,36 @@ describe(`compiled lazy demand oracle`, () => {
 
     let snapshotCalls = 0
     let snapshotRows = 0
+    let requestedKeys: Array<number> = []
+    // Demand requests reach the joined Collection's subscription, which may
+    // return before it reads any row, so the requests are observed at that
+    // boundary: every request names its keys in an `in` predicate.
+    const origRequestSnapshot = CollectionSubscription.prototype.requestSnapshot
+    CollectionSubscription.prototype.requestSnapshot = function (
+      this: CollectionSubscription,
+      opts,
+    ) {
+      // A demand request for the joined key is an `in` predicate on the
+      // joined `id` column; the issues side carries no such predicate.
+      const where = opts?.where as
+        | {
+            name?: string
+            args?: Array<{ path?: ReadonlyArray<string>; value?: unknown }>
+          }
+        | undefined
+      if (
+        where?.name === `in` &&
+        where.args?.[0]?.path?.length === 1 &&
+        where.args[0].path[0] === `id` &&
+        Array.isArray(where.args[1]?.value)
+      ) {
+        snapshotCalls++
+        requestedKeys.push(...(where.args[1].value as Array<number>))
+      }
+      return origRequestSnapshot.call(this, opts)
+    }
     const origSnapshot = users.currentStateAsChanges.bind(users)
     users.currentStateAsChanges = (opts) => {
-      snapshotCalls++
       const res = origSnapshot(opts)
       snapshotRows += res?.length ?? 0
       return res
@@ -832,14 +1067,19 @@ describe(`compiled lazy demand oracle`, () => {
         const step = plan.steps[stepIndex]!
         snapshotCalls = 0
         snapshotRows = 0
+        requestedKeys = []
         let setIterations = 0
         const largeSetThreshold = Math.floor(plan.rowCount / 2)
-        const origSetIter = Set.prototype[Symbol.iterator]
-        Set.prototype[Symbol.iterator] = function countSetIter(
-          this: Set<unknown>,
-        ) {
-          const inner = origSetIter.call(this)
-          if (this.size < largeSetThreshold) return inner
+        // Every traversal of a large demand Set counts, whichever Set method
+        // starts it: iteration, values(), keys(), entries(), or forEach().
+        const origSetMethods = {
+          iterator: Set.prototype[Symbol.iterator],
+          values: Set.prototype.values,
+          keys: Set.prototype.keys,
+          entries: Set.prototype.entries,
+          forEach: Set.prototype.forEach,
+        }
+        const countIterator = (inner: IterableIterator<unknown>) => {
           const next = inner.next.bind(inner)
           inner.next = () => {
             const res = next()
@@ -847,6 +1087,40 @@ describe(`compiled lazy demand oracle`, () => {
             return res
           }
           return inner
+        }
+        type SetIteratorMethod = (this: Set<unknown>) => IterableIterator<unknown>
+        const patchIterator = (
+          original: SetIteratorMethod,
+        ): SetIteratorMethod =>
+          function countedSetIterator(this: Set<unknown>) {
+            const inner = original.call(this)
+            return this.size < largeSetThreshold ? inner : countIterator(inner)
+          }
+        Set.prototype[Symbol.iterator] = patchIterator(
+          origSetMethods.iterator,
+        ) as typeof Set.prototype.values
+        Set.prototype.values = patchIterator(
+          origSetMethods.values,
+        ) as typeof Set.prototype.values
+        Set.prototype.keys = patchIterator(
+          origSetMethods.keys,
+        ) as typeof Set.prototype.values
+        Set.prototype.entries = patchIterator(
+          origSetMethods.entries,
+        ) as unknown as typeof Set.prototype.entries
+        Set.prototype.forEach = function countedForEach(
+          this: Set<unknown>,
+          callback: (value: unknown, key: unknown, set: Set<unknown>) => void,
+          thisArg?: unknown,
+        ) {
+          const large = this.size >= largeSetThreshold
+          return origSetMethods.forEach.call(
+            this,
+            (value: unknown, key: unknown, set: Set<unknown>) => {
+              if (large) setIterations++
+              callback.call(thisArg, value, key, set)
+            },
+          )
         }
         try {
           if (step.kind === `keyUpdate`) {
@@ -912,7 +1186,11 @@ describe(`compiled lazy demand oracle`, () => {
             }
           }
         } finally {
-          Set.prototype[Symbol.iterator] = origSetIter
+          Set.prototype[Symbol.iterator] = origSetMethods.iterator
+          Set.prototype.values = origSetMethods.values
+          Set.prototype.keys = origSetMethods.keys
+          Set.prototype.entries = origSetMethods.entries
+          Set.prototype.forEach = origSetMethods.forEach
         }
 
         observe(`step`, {
@@ -921,6 +1199,7 @@ describe(`compiled lazy demand oracle`, () => {
           snapshotCalls,
           snapshotRows,
           setIterations,
+          requestedKeys: [...new Set(requestedKeys)].sort((a, b) => a - b),
           rows: readReceiverRows(),
         } satisfies EagerStepObservation)
       }
@@ -1043,6 +1322,7 @@ describe(`compiled lazy demand oracle`, () => {
         }
       }
     } finally {
+      CollectionSubscription.prototype.requestSnapshot = origRequestSnapshot
       await Promise.all([
         liveQuery?.cleanup(),
         effect?.dispose(),
@@ -1084,6 +1364,15 @@ describe(`compiled lazy demand oracle`, () => {
           `expected at most ${exp.maxSnapshotCalls} joined snapshot call(s) on ${exp.kind}, observed ${actual.snapshotCalls}`,
           `eager join delta work`,
         )
+      }
+      if (exp.newKeys !== null) {
+        const requestedDiff = differs(
+          `step[${i}].requestedKeys`,
+          `eager join delta work`,
+          actual.requestedKeys,
+          exp.newKeys,
+        )
+        if (requestedDiff) return requestedDiff
       }
       if (actual.snapshotRows > exp.maxSnapshotRows) {
         return violation(
@@ -1205,6 +1494,49 @@ describe(`compiled lazy demand oracle`, () => {
     driver: driveEagerJoinDelta,
     check: checkEagerJoinDelta,
     calibrations: [
+      {
+        name: `rejects a snapshot that requests a key nobody demands`,
+        history: {
+          constructed: `preloaded live-query batch keyUpdate, nonKeyUpdate, delete, reload, and shared-date delete`,
+        },
+        law: `eager join delta work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `step` &&
+            (entry.value as EagerStepObservation).stepIndex === 0
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as EagerStepObservation),
+                    requestedKeys: [
+                      ...(entry.value as EagerStepObservation).requestedKeys,
+                      999,
+                    ],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a snapshot that requests the wrong key`,
+        history: {
+          constructed: `preloaded live-query batch keyUpdate, nonKeyUpdate, delete, reload, and shared-date delete`,
+        },
+        law: `eager join delta work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `step` &&
+            (entry.value as EagerStepObservation).stepIndex === 0
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as EagerStepObservation),
+                    requestedKeys: [999],
+                  },
+                }
+              : entry,
+          ),
+      },
       {
         name: `rejects corrupted joined output row`,
         history: {
@@ -1527,10 +1859,17 @@ describe(`compiled lazy demand oracle`, () => {
       | `effect-move-grow-empty`
       | `failed-key-then-move`
       | `deferred-eager-resume`
+      | `deferred-on-demand-resume`
     keyOffset: number
   }
 
   type OnDemandMutableObservation = {
+    // Provider requests that reached the on-demand child before preload().
+    // Only the deferred-on-demand scenario observes it.
+    loadsBeforePreload?: number
+    // The keyFail rejections that the adapter returned before the move to B.
+    rejectionsBeforeMove: number
+    rowsAfterPreload: Array<{ id: number; childName: string | null }>
     rowsAfterMove: Array<{ id: number; childName: string | null }>
     rowsAfterEmpty: Array<{ id: number; childName: string | null }>
     activeLeasesAfterMove: Array<string>
@@ -1557,6 +1896,7 @@ describe(`compiled lazy demand oracle`, () => {
           `effect-move-grow-empty`,
           `failed-key-then-move`,
           `deferred-eager-resume`,
+          `deferred-on-demand-resume`,
         ),
         keyOffset: fc.integer({ min: 1, max: 30 }),
       }),
@@ -1567,6 +1907,7 @@ describe(`compiled lazy demand oracle`, () => {
         `effect-move-grow-empty`,
         `failed-key-then-move`,
         `deferred-eager-resume`,
+        `deferred-on-demand-resume`,
       ],
       constructed: [
         {
@@ -1594,6 +1935,14 @@ describe(`compiled lazy demand oracle`, () => {
           }),
         },
         {
+          name: `deferred on-demand join resumes on preload and sees the key move`,
+          enters: [`deferred-on-demand-resume`],
+          build: (base): OnDemandMutableHistory => ({
+            ...base,
+            scenario: `deferred-on-demand-resume`,
+          }),
+        },
+        {
           name: `deferred eager join resumes and sees subsequent key move`,
           enters: [`deferred-eager-resume`],
           build: (base): OnDemandMutableHistory => ({
@@ -1604,10 +1953,27 @@ describe(`compiled lazy demand oracle`, () => {
       ],
     },
     model: (history): OnDemandMutableObservation => {
+      const keyA = `a-${history.keyOffset}`
       const keyB = `b-${history.keyOffset}`
       const keyC = `c-${history.keyOffset}`
+      // Before the move, the initial preload shows the row for keyA.
+      const initialRows = [{ id: 1, childName: `child-${keyA}` }]
+      if (history.scenario === `deferred-on-demand-resume`) {
+        // Deferred demand starts no provider work; preload resumes it.
+        return {
+          loadsBeforePreload: 0,
+          rejectionsBeforeMove: 0,
+          rowsAfterPreload: initialRows,
+          rowsAfterMove: [{ id: 1, childName: `child-${keyB}` }],
+          rowsAfterEmpty: [],
+          activeLeasesAfterMove: [keyB],
+          activeLeasesAfterEmpty: [],
+        }
+      }
       if (history.scenario === `deferred-eager-resume`) {
         return {
+          rejectionsBeforeMove: 0,
+          rowsAfterPreload: initialRows,
           rowsAfterMove: [{ id: 1, childName: `child-${keyB}` }],
           rowsAfterEmpty: [],
           activeLeasesAfterMove: [],
@@ -1615,6 +1981,10 @@ describe(`compiled lazy demand oracle`, () => {
         }
       }
       return {
+        // A failed key acquisition is rejected once, before the B/C move.
+        rejectionsBeforeMove:
+          history.scenario === `failed-key-then-move` ? 1 : 0,
+        rowsAfterPreload: initialRows,
         rowsAfterMove: [
           { id: 1, childName: `child-${keyB}` },
           { id: 2, childName: `child-${keyC}` },
@@ -1695,6 +2065,9 @@ describe(`compiled lazy demand oracle`, () => {
           childSync.markReady()
           await preload
           await flushMicrotasks()
+          const rowsAfterPreload = live.toArray
+            .map((r) => ({ id: r.id, childName: r.childName ?? null }))
+            .sort((a, b) => a.id - b.id)
 
           parents.utils.begin()
           parents.utils.write({
@@ -1721,6 +2094,8 @@ describe(`compiled lazy demand oracle`, () => {
 
           observe(`reach`, `deferred-eager-resume`)
           observe(`result`, {
+            rejectionsBeforeMove: 0,
+            rowsAfterPreload,
             rowsAfterMove,
             rowsAfterEmpty,
             activeLeasesAfterMove: [],
@@ -1734,8 +2109,120 @@ describe(`compiled lazy demand oracle`, () => {
         return
       }
 
+      if (history.scenario === `deferred-on-demand-resume`) {
+        // A live query started without a subscriber or preload defers its
+        // on-demand acquisition: the child adapter sees no request until the
+        // preload resumes it.
+        const parents = makeEagerCollection<ParentRow>(
+          `def-od-p-${history.keyOffset}`,
+          (r) => r.id,
+        )
+        const deferredLeases = new Set<string>()
+        let providerRequests = 0
+        const children = createCollection<ChildRow, string>({
+          id: `def-od-c-${history.keyOffset}`,
+          getKey: (r) => r.id,
+          syncMode: `on-demand`,
+          autoIndex: `eager`,
+          defaultIndexType: BTreeIndex,
+          sync: {
+            sync: (ops) => {
+              ops.markReady()
+              return {
+                loadSubset: (opts) => {
+                  providerRequests++
+                  const ks = extractKeys(opts.where)
+                  for (const k of ks) deferredLeases.add(k)
+                  ops.begin()
+                  for (const k of ks)
+                    ops.write({
+                      type: `insert`,
+                      value: { id: k, name: `child-${k}` },
+                    })
+                  ops.commit()
+                  return true
+                },
+                unloadSubset: (opts) => {
+                  for (const k of extractKeys(opts.where))
+                    deferredLeases.delete(k)
+                },
+              }
+            },
+          },
+        })
+        const live = createLiveQueryCollection({
+          startSync: true,
+          query: (q) =>
+            q
+              .from({ p: parents })
+              .leftJoin({ c: children }, ({ p, c }) => eq(p.childKey, c.id))
+              .select(({ p, c }) => ({ id: p.id, childName: c.name })),
+        })
+        const readDeferredRows = () =>
+          live.toArray
+            .map((r) => ({ id: r.id, childName: r.childName ?? null }))
+            .sort((a, b) => a.id - b.id)
+        try {
+          parents.utils.begin()
+          parents.utils.write({
+            type: `insert`,
+            value: { id: 1, childKey: keyA },
+          })
+          parents.utils.commit()
+          parents.utils.markReady()
+          await flushMicrotasks()
+          const loadsBeforePreload = providerRequests
+
+          // The observation is taken at a microtask checkpoint, not when the
+          // preload settles, so a resume that never starts fails the check
+          // instead of hanging the run.
+          const preloading = live.preload()
+          void preloading.catch(() => undefined)
+          await flushMicrotasks()
+          const rowsAfterPreload = readDeferredRows()
+
+          parents.utils.begin()
+          parents.utils.write({
+            type: `update`,
+            value: { id: 1, childKey: keyB },
+          })
+          parents.utils.commit()
+          await flushMicrotasks()
+          const rowsAfterMove = readDeferredRows()
+          const activeLeasesAfterMove = [...deferredLeases].sort()
+
+          parents.utils.begin()
+          parents.utils.write({
+            type: `delete`,
+            value: { id: 1, childKey: keyB },
+          })
+          parents.utils.commit()
+          await flushMicrotasks()
+          const rowsAfterEmpty = readDeferredRows()
+          const activeLeasesAfterEmpty = [...deferredLeases].sort()
+
+          if (loadsBeforePreload === 0)
+            observe(`reach`, `deferred-on-demand-resume`)
+          observe(`result`, {
+            loadsBeforePreload,
+            rejectionsBeforeMove: 0,
+            rowsAfterPreload,
+            rowsAfterMove,
+            rowsAfterEmpty,
+            activeLeasesAfterMove,
+            activeLeasesAfterEmpty,
+          } satisfies OnDemandMutableObservation)
+        } finally {
+          await live.cleanup()
+          await parents.cleanup()
+          await children.cleanup()
+        }
+        return
+      }
+
       const activeLeases = new Set<string>()
       const keyFail = `fail-${history.keyOffset}`
+      let keyFailRejections = 0
       let failOnce = history.scenario === `failed-key-then-move`
       const children = createCollection<ChildRow, string>({
         id: `od-mut-c-${history.scenario}-${history.keyOffset}`,
@@ -1751,6 +2238,7 @@ describe(`compiled lazy demand oracle`, () => {
                 const ks = extractKeys(opts.where)
                 if (failOnce && ks.includes(keyFail)) {
                   failOnce = false
+                  keyFailRejections++
                   return Promise.reject(new Error(`failed ${keyFail}`))
                 }
                 for (const k of ks) activeLeases.add(k)
@@ -1843,6 +2331,7 @@ describe(`compiled lazy demand oracle`, () => {
           await live.preload()
         }
         await flushMicrotasks()
+        const rowsAfterPreload = readRows()
 
         if (history.scenario === `failed-key-then-move`) {
           // Move to a key whose loadSubset rejects after initial readiness,
@@ -1856,6 +2345,7 @@ describe(`compiled lazy demand oracle`, () => {
           await flushMicrotasks()
         }
 
+        const rejectionsBeforeMove = keyFailRejections
         // Move row 1 to keyB and grow with row 2 -> keyC.
         parents.utils.begin()
         parents.utils.write({
@@ -1890,6 +2380,8 @@ describe(`compiled lazy demand oracle`, () => {
 
         observe(`reach`, history.scenario)
         observe(`result`, {
+          rejectionsBeforeMove,
+          rowsAfterPreload,
           rowsAfterMove,
           rowsAfterEmpty,
           activeLeasesAfterMove,
