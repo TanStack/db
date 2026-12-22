@@ -831,6 +831,8 @@ describe(`buildCursor properties`, () => {
     | `selective-eq`
     | `reversed-eq`
     | `and-mixed`
+    | `and-selective-first`
+    | `and-value-first`
     | `null-eq-3vl`
     | `null-in-3vl`
     | `empty-in`
@@ -885,6 +887,8 @@ describe(`buildCursor properties`, () => {
       `selective-eq`,
       `reversed-eq`,
       `and-mixed`,
+      `and-selective-first`,
+      `and-value-first`,
       `null-eq-3vl`,
       `null-in-3vl`,
       `empty-in`,
@@ -994,6 +998,8 @@ describe(`buildCursor properties`, () => {
         case `reversed-eq`:
           return item.authorId === firstTarget
         case `and-mixed`:
+        case `and-selective-first`:
+        case `and-value-first`:
           return item.status === `open` && item.authorId === firstTarget
         case `null-eq-3vl`:
         case `empty-in`:
@@ -1021,7 +1027,9 @@ describe(`buildCursor properties`, () => {
       (plan.predicateKind === `selective-in` ||
         plan.predicateKind === `selective-eq` ||
         plan.predicateKind === `reversed-eq` ||
-        plan.predicateKind === `and-mixed`) &&
+        plan.predicateKind === `and-mixed` ||
+        plan.predicateKind === `and-selective-first` ||
+        plan.predicateKind === `and-value-first`) &&
       !plan.autoEager
     const maxGetReads =
       plan.predicateKind === `high-match-small-limit`
@@ -1169,6 +1177,21 @@ describe(`buildCursor properties`, () => {
             new Func(`eq`, [new PropRef([`status`]), new Value(`open`)]),
             new Func(`eq`, [new PropRef([`authorId`]), new Value(firstTarget)]),
           ])
+        // The selective conjunct is the first argument, so a walk that skips
+        // the first argument reads every row.
+        case `and-selective-first`:
+          return new Func(`and`, [
+            new Func(`eq`, [new PropRef([`authorId`]), new Value(firstTarget)]),
+            new Func(`eq`, [new PropRef([`status`]), new Value(`open`)]),
+          ])
+        // A literal conjunct precedes the selective one: the walk must step
+        // past a non-reference operand to reach the indexed equality.
+        case `and-value-first`:
+          return new Func(`and`, [
+            new Value(true),
+            new Func(`eq`, [new PropRef([`authorId`]), new Value(firstTarget)]),
+            new Func(`eq`, [new PropRef([`status`]), new Value(`open`)]),
+          ])
         case `null-eq-3vl`:
           return new Func(`eq`, [new PropRef([`authorId`]), new Value(null)])
         case `null-in-3vl`:
@@ -1297,6 +1320,10 @@ describe(`buildCursor properties`, () => {
         observe(`reach`, `selective inArray ordered snapshot`)
       } else if (plan.predicateKind === `and-mixed`) {
         observe(`reach`, `and-conjunct selective snapshot`)
+      } else if (plan.predicateKind === `and-selective-first`) {
+        observe(`reach`, `and-selective-first snapshot`)
+      } else if (plan.predicateKind === `and-value-first`) {
+        observe(`reach`, `and-value-first snapshot`)
       } else if (
         plan.predicateKind === `null-eq-3vl` ||
         plan.predicateKind === `null-in-3vl`
@@ -1413,6 +1440,8 @@ describe(`buildCursor properties`, () => {
       states: [
         `selective inArray ordered snapshot`,
         `and-conjunct selective snapshot`,
+        `and-selective-first snapshot`,
+        `and-value-first snapshot`,
         `nullish 3VL ordered snapshot`,
         `reversed BTree non-selective zero-copy`,
         `high-match small-limit order index wins`,
@@ -1437,6 +1466,26 @@ describe(`buildCursor properties`, () => {
           build: (base): SelectiveSnapshotPlan => ({
             ...base,
             predicateKind: `and-mixed`,
+            limit: 25,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `and-conjunct with selective authorId before non-selective status`,
+          enters: [`and-selective-first snapshot`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `and-selective-first`,
+            limit: 25,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `and-conjunct with a literal before the selective authorId`,
+          enters: [`and-value-first snapshot`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `and-value-first`,
             limit: 25,
             autoEager: false,
           }),
