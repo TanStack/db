@@ -5510,14 +5510,19 @@ oracleProperty({
   law: {
     statement: `For every ordered snapshot whose custom collation deletes a row of the Collection during currentStateAsChanges, the snapshot returns the ordered answer of the Collection after the delete or throws CollectionChangedDuringSnapshotError, and never returns a change whose row is missing; a snapshot whose collation deleted no row returns the answer before it.`,
     authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a snapshot whose comparator deletes a row mid-read throws, and does not return { key, value: undefined }. StringCollationConfig: custom comparators must remain deterministic and immutable. cursor.filtered-bounded-scan: the snapshot is the ordered prefix of the visible rows.`,
-    limits: `One to six rows with distinct one-letter names, ascending or descending, limits 1 to 4 or none; the collation deletes one synced row in an open optimistic transaction or by a sync commit, alone or with 600 deletes of absent keys, at its first, second or third call, on an unindexed scan, a BTreeIndex built before the read with the collation, or the eager index the first read builds. Inserts and updates by the collation, a WHERE, other optimistic rows, a subscription's snapshot request and the index's state after the read are outside.`,
+    limits: `One to six rows with distinct one-letter names, ascending or descending, limits 1 to 4 or none; the collation deletes one synced row in an open optimistic transaction or by a sync commit, alone or with 600 deletes of absent keys, at its first, second or third call, on an unindexed scan, a BTreeIndex built before the read with the collation, or the eager index the first read builds. Inserts and updates by the collation, a WHERE, other optimistic rows, a subscription's snapshot request and the index's state after the read are outside. A read through a BTreeIndex built before it runs no collation (its take walks the leaves), so that route is generated but has no required reach (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-22: a collation only sorts; detection is owed where a read can be overtaken).`,
   },
   owns: [`src/collection/change-events.ts#currentStateAsChanges`],
   histories: {
     arbitrary: deletingCase,
     runs: 100,
     fixedSeeds: [24910015],
-    states: Object.values(deletingStates),
+    // An index read is generated but has no required reach: a BTree take
+    // walks its leaves without calling the collation, so no delete can
+    // overtake it (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-22).
+    states: Object.values(deletingStates).filter(
+      (state) => state !== deletingStates.index,
+    ),
     constructed: [
       {
         name: `a bounded scan deletes its first row`,
@@ -5530,12 +5535,6 @@ oracleProperty({
         enters: [deletingStates.unbounded],
         build: (history): DeletingCase =>
           deleteAt(history, { route: `scan`, limit: undefined }),
-      },
-      {
-        name: `an index read deletes its first row`,
-        enters: [deletingStates.index],
-        build: (history): DeletingCase =>
-          deleteAt(history, { route: `index`, limit: 2 }),
       },
       {
         name: `an eager first read deletes its first row`,
@@ -5622,7 +5621,7 @@ oracleProperty({
     {
       name: `returns the answer before the delete`,
       law: deletingLaw,
-      history: { constructed: `an index read deletes its first row` },
+      history: { constructed: `an eager first read deletes its first row` },
       corrupt: (trace, history) =>
         trace.map((entry) =>
           entry.checkpoint === `snapshot returned`
