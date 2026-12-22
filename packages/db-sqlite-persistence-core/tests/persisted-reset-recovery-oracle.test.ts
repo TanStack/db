@@ -1,3 +1,19 @@
+/**
+ * This oracle owns a persisted Collection's promise that a completed schema
+ * reset cannot strand the source's next commit, checked on that commit's
+ * receipt and the row the Collection shows. It owns
+ * `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe` and
+ * `src/persisted.ts#PersistedCollectionRuntime.truncateAndReloadUnsafe`.
+ *
+ * ```ts
+ * begin(); truncate(); write(row); commit() // → applied and shown, when scoped recovery starts in an eager reset's publication
+ *                                           // → applied and shown, when scoped recovery starts after the reset read
+ * ```
+ *
+ * The source can switch to private recovery from a reset's eager publication.
+ * An earlier peer read has already retired and must not keep a later source
+ * commit queued behind the reset's intentionally skipped public reread.
+ */
 import { fc } from '@fast-check/vitest'
 import { createCollection } from '@tanstack/db'
 import { persistedCollectionOptions } from '../src'
@@ -10,9 +26,7 @@ import {
   flushAsyncWork,
 } from './persisted-support'
 import type { Todo, TodoSyncParams } from './persisted-support'
-// The source can switch to private recovery from a reset's eager publication.
-// An earlier peer read has already retired and must not keep a later source
-// commit queued behind the reset's intentionally skipped public reread.
+
 const resetScopeCuts = [
   `recovery from the reset publication`,
   `recovery after the reset read`,
