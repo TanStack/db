@@ -1251,6 +1251,9 @@ type SharedDagHistory = {
   leafB: number
   kind: `object` | `array`
   mode: `general` | `row`
+  // `second-copy` gives the right side's top node two distinct partners for
+  // one shared left child: a shallow copy of the child sits beside the child.
+  partner: `symmetric` | `second-copy`
 }
 
 type SharedDagObservation = {
@@ -1265,6 +1268,7 @@ const sharedDagStates = [
   `array-dag`,
   `general`,
   `row`,
+  `second-partner`,
 ] as const
 
 const sharedDagArbitrary: fc.Arbitrary<SharedDagHistory> = fc.record({
@@ -1273,6 +1277,7 @@ const sharedDagArbitrary: fc.Arbitrary<SharedDagHistory> = fc.record({
   leafB: fc.integer({ min: 0, max: 3 }),
   kind: fc.constantFrom(`object`, `array`),
   mode: fc.constantFrom(`general`, `row`),
+  partner: fc.constantFrom(`symmetric`, `second-copy`),
 })
 
 function buildCountedDag(
@@ -1280,13 +1285,15 @@ function buildCountedDag(
   leaf: number,
   kind: `object` | `array`,
   onEdgeRead: () => void,
+  partner: SharedDagHistory[`partner`],
 ): unknown {
-  let node: object = kind === `object` ? { leaf } : [leaf]
-  for (let level = 0; level < depth; level++) {
-    const child = node
+  // Each counted node remembers its two children, so a copy can share them
+  // without reading the original through the counting Proxy.
+  const children = new WeakMap<object, [unknown, unknown]>()
+  const wrap = (pair: [unknown, unknown]): object => {
     const raw: object =
-      kind === `object` ? { a: child, b: child } : [child, child]
-    node = new Proxy(raw, {
+      kind === `object` ? { a: pair[0], b: pair[1] } : [pair[0], pair[1]]
+    const node = new Proxy(raw, {
       get(target, prop, receiver) {
         if (
           (kind === `object` && (prop === `a` || prop === `b`)) ||
@@ -1297,6 +1304,20 @@ function buildCountedDag(
         return Reflect.get(target, prop, receiver)
       },
     })
+    children.set(node, pair)
+    return node
+  }
+  let node: object = kind === `object` ? { leaf } : [leaf]
+  for (let level = 0; level < depth; level++) {
+    const child = node
+    const top = level === depth - 1
+    // The top node's first edge gets a fresh copy of the child, so the same
+    // left child pairs with two distinct right nodes that share grandchildren.
+    const first =
+      partner === `second-copy` && top
+        ? wrap(children.get(child) as [unknown, unknown])
+        : child
+    node = wrap([first, child])
   }
   return node
 }
@@ -1307,7 +1328,7 @@ describe(`shared-reference DAG comparison work`, () => {
     law: {
       statement: `For every freshly allocated binary DAG of depth D (object or array), deepEquals and sameRowValue return the leaf equality result while reading child edges O(D) times rather than O(2^D).`,
       authority: `AGENTS.md Algorithm Efficiency rule and src/utils.ts deepEquals / sameRowValue contract.`,
-      limits: `Bounds child-edge reads on acyclic shared-reference binary DAGs of depth 4..12; cyclic graphs remain covered by the ring and Set laws above.`,
+      limits: `Bounds child-edge reads on acyclic shared-reference binary DAGs of depth 4..12, both symmetric and with one top-level shallow copy that gives a shared child a second right partner; cyclic graphs remain covered by the ring and Set laws above. Reads that mutate the value being compared (for example a getter that changes a sibling) are outside the contract; comparison reads must be side-effect free (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-22).`,
     },
     owns: [`src/utils.ts#deepEqualsInternal`],
     histories: {
@@ -1324,6 +1345,7 @@ describe(`shared-reference DAG comparison work`, () => {
             leafB: base.leafA,
             kind: `object`,
             mode: `general`,
+            partner: `symmetric`,
           }),
         },
         {
@@ -1334,6 +1356,7 @@ describe(`shared-reference DAG comparison work`, () => {
             leafB: (base.leafA + 1) % 4,
             kind: `object`,
             mode: `row`,
+            partner: `symmetric`,
           }),
         },
         {
@@ -1344,6 +1367,7 @@ describe(`shared-reference DAG comparison work`, () => {
             leafB: base.leafA,
             kind: `array`,
             mode: `row`,
+            partner: `symmetric`,
           }),
         },
         {
@@ -1354,6 +1378,29 @@ describe(`shared-reference DAG comparison work`, () => {
             leafB: (base.leafA + 1) % 4,
             kind: `array`,
             mode: `general`,
+            partner: `symmetric`,
+          }),
+        },
+        {
+          name: `second-partner object DAG`,
+          enters: [`second-partner`, `object-dag`, `general`],
+          build: (base) => ({
+            ...base,
+            leafB: base.leafA,
+            kind: `object`,
+            mode: `general`,
+            partner: `second-copy`,
+          }),
+        },
+        {
+          name: `second-partner array DAG`,
+          enters: [`second-partner`, `array-dag`, `row`],
+          build: (base) => ({
+            ...base,
+            leafB: base.leafA,
+            kind: `array`,
+            mode: `row`,
+            partner: `second-copy`,
           }),
         },
       ],
@@ -1372,6 +1419,9 @@ describe(`shared-reference DAG comparison work`, () => {
       observe(`reach`, history.kind === `object` ? `object-dag` : `array-dag`)
       observe(`reach`, history.mode)
       let edgeReads = 0
+      if (history.partner === `second-copy`) {
+        observe(`reach`, `second-partner`)
+      }
       const left = buildCountedDag(
         history.depth,
         history.leafA,
@@ -1379,6 +1429,7 @@ describe(`shared-reference DAG comparison work`, () => {
         () => {
           edgeReads++
         },
+        `symmetric`,
       )
       const right = buildCountedDag(
         history.depth,
@@ -1387,6 +1438,7 @@ describe(`shared-reference DAG comparison work`, () => {
         () => {
           edgeReads++
         },
+        history.partner,
       )
       const equal =
         history.mode === `row`
@@ -1494,7 +1546,7 @@ describe(`shared-reference DAG comparison work`, () => {
     law: {
       statement: `For every cyclic graph sharing references across operands (including pairs first proven via an inactive identical-reference shortcut and later revisited under an active conflicting ancestor binding) and every WeakSet operand with enumerable properties, deepEquals and sameRowValue preserve exact unmemoized cycle semantics and never mutate caller WeakSet contents.`,
       authority: `src/utils.ts deepEquals / sameRowValue cycle and immutability contract.`,
-      limits: `Covers cross-operand shared cycles revisiting a pair under conflicting ancestor bindings, plus WeakSet instances carrying enumerable fields.`,
+      limits: `Covers cross-operand shared cycles revisiting a pair under conflicting ancestor bindings, plus WeakSet instances carrying enumerable fields. Reads that mutate the value being compared (for example a getter that changes a sibling) are outside the contract; comparison reads must be side-effect free (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-22).`,
     },
     owns: [`src/utils.ts#deepEqualsInternal`],
     histories: {

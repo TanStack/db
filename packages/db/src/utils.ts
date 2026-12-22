@@ -29,6 +29,8 @@ export type DurationFields = Record<(typeof durationFields)[number], number>
  * Deep equality function that compares two values recursively
  * Handles primitives, objects, arrays, Date, RegExp, Map, Set, TypedArrays, and Temporal objects
  * Plain records can compare by keys with keyed class instances and records from other realms.
+ * Reads must be side-effect free: a getter that changes the compared values
+ * while they are read is outside the contract.
  *
  * @param a - First value to compare
  * @param b - Second value to compare
@@ -98,59 +100,122 @@ export const ROW = 4
 const PUBLICATION = 8
 
 // Private subclass so multi-partner memo slots can never be confused with (or
-// mutate) a caller-supplied WeakSet operand.
-class PartnerWeakSet extends WeakSet<object> {}
+// mutate) a caller-supplied WeakMap operand.
+class PartnerLows extends WeakMap<object, number> {}
+
+// A proven pair stores its `low`: the smallest first-visit number of any left
+// object in its subtree. Most DAG nodes have one partner, so the slot holds
+// that partner directly and promotes to PartnerLows for a second partner.
+type ProofSlot = { partner: object; low: number } | PartnerLows
 
 interface DeepEqualsMemo {
-  // Most DAG nodes match a single partner, so store it directly and promote to
-  // a PartnerWeakSet only when the same `a` proves equal to a second distinct `b`.
-  equal: WeakMap<object, object | PartnerWeakSet>
-  // All left-hand objects already entered (or matched via `a === b`) earlier in
-  // this comparison. If any currently active ancestor in `visited` was already
-  // in `seenObjects` when entered (`activeRevisited > 0`), memo lookup is
-  // skipped because a previously proven subtree could hit that active binding.
-  seenObjects: WeakSet<object>
-  activeRevisited: number
+  equal: WeakMap<object, ProofSlot>
+  // Number of each left object at its first visit in this comparison, in
+  // order. Every object in a proof's subtree was first visited before the proof
+  // was recorded, so no such object has a number above that proof's `low`.
+  firstVisit: WeakMap<object, number>
+  clock: number
+  // The open comparisons, innermost last: the lowest first-visit number seen
+  // so far in each subtree. The bottom entry is the whole comparison.
+  lows: Array<number>
+  // Open re-entries (a left object already visited earlier, now active), as a
+  // running maximum of their first-visit numbers. A proof whose `low` is at or
+  // below this maximum may contain an active re-entry, so it is not reused.
+  reentryMax: Array<number>
   cycleHits: number
 }
 
 function createDeepEqualsMemo(): DeepEqualsMemo {
   return {
     equal: new WeakMap(),
-    seenObjects: new WeakSet(),
-    activeRevisited: 0,
+    firstVisit: new WeakMap(),
+    clock: 0,
+    lows: [Infinity],
+    reentryMax: [],
     cycleHits: 0,
   }
 }
 
+function lowerMemoLow(memo: DeepEqualsMemo, low: number): void {
+  const top = memo.lows.length - 1
+  if (low < memo.lows[top]!) memo.lows[top] = low
+}
+
+function reentryCeiling(memo: DeepEqualsMemo): number {
+  return memo.reentryMax[memo.reentryMax.length - 1] ?? -Infinity
+}
+
+// Numbers `a` on its first visit and counts it in the open subtree.
+function noteMemoObject(memo: DeepEqualsMemo, a: object): number {
+  let number = memo.firstVisit.get(a)
+  if (number === undefined) {
+    number = ++memo.clock
+    memo.firstVisit.set(a, number)
+  }
+  lowerMemoLow(memo, number)
+  return number
+}
+
 function enterMemoObject(memo: DeepEqualsMemo, a: object): boolean {
-  const wasSeen = memo.seenObjects.has(a)
-  if (wasSeen) memo.activeRevisited++
-  else memo.seenObjects.add(a)
+  const wasSeen = memo.firstVisit.has(a)
+  const number = noteMemoObject(memo, a)
+  memo.lows.push(number)
+  if (wasSeen) {
+    memo.reentryMax.push(Math.max(number, reentryCeiling(memo)))
+  }
   return wasSeen
 }
 
-function leaveMemoObject(memo: DeepEqualsMemo, wasSeen: boolean): void {
-  if (wasSeen) memo.activeRevisited--
+// Closes the innermost comparison and returns its subtree's `low`.
+function leaveMemoObject(memo: DeepEqualsMemo, wasSeen: boolean): number {
+  const low = memo.lows.pop()!
+  if (wasSeen) memo.reentryMax.pop()
+  lowerMemoLow(memo, low)
+  return low
 }
 
-function hasProvenEqual(memo: DeepEqualsMemo, a: object, b: object): boolean {
-  const entry = memo.equal.get(a)
-  if (entry === undefined) return false
-  return entry === b || (entry instanceof PartnerWeakSet && entry.has(b))
+function provenLow(
+  memo: DeepEqualsMemo,
+  a: object,
+  b: object,
+): number | undefined {
+  const slot = memo.equal.get(a)
+  if (slot === undefined) return undefined
+  if (slot instanceof PartnerLows) return slot.get(b)
+  return slot.partner === b ? slot.low : undefined
 }
 
-function recordProvenEqual(memo: DeepEqualsMemo, a: object, b: object): void {
-  const entry = memo.equal.get(a)
-  if (entry === undefined || entry === b) {
-    memo.equal.set(a, b)
-    return
+// Reuses a proof unless an open re-entry may lie in its subtree.
+function reusableProof(
+  memo: DeepEqualsMemo,
+  a: object,
+  b: object,
+): boolean {
+  const low = provenLow(memo, a, b)
+  if (low === undefined || reentryCeiling(memo) >= low) return false
+  lowerMemoLow(memo, low)
+  return true
+}
+
+function recordProvenEqual(
+  memo: DeepEqualsMemo,
+  a: object,
+  b: object,
+  low: number,
+): void {
+  const slot = memo.equal.get(a)
+  if (slot === undefined) {
+    memo.equal.set(a, { partner: b, low })
+  } else if (slot instanceof PartnerLows) {
+    slot.set(b, low)
+  } else if (slot.partner === b) {
+    slot.low = low
+  } else {
+    const lows = new PartnerLows()
+    lows.set(slot.partner, slot.low)
+    lows.set(b, low)
+    memo.equal.set(a, lows)
   }
-  if (entry instanceof PartnerWeakSet) {
-    entry.add(b)
-    return
-  }
-  memo.equal.set(a, new PartnerWeakSet([entry, b]))
 }
 
 /**
@@ -173,7 +238,7 @@ export function deepEqualsInternal(
   // mark a cycle hit so enclosing subtrees are not memoized as cycle-free.
   if ((!(mode & ROW) && a === b) || Object.is(a, b)) {
     if (memo && typeof a === `object` && a !== null) {
-      memo.seenObjects.add(a)
+      noteMemoObject(memo, a)
       if (visited?.has(a)) {
         memo.cycleHits++
       }
@@ -207,8 +272,7 @@ export function deepEqualsInternal(
   // assumption, keeping shared-reference DAG comparisons O(V + E). Skip reuse
   // whenever an active ancestor was already seen earlier in this comparison so
   // cached subtrees cannot bypass a conflicting active cycle binding.
-  if (memo && memo.activeRevisited === 0 && hasProvenEqual(memo, a, b))
-    return true
+  if (memo && reusableProof(memo, a, b)) return true
 
   // Handle Date objects
   if (a instanceof Date) {
@@ -249,10 +313,10 @@ export function deepEqualsInternal(
           deepEqualsInternal(val, b.get(key), mode, visited, memo),
     )
 
-    leaveMemoObject(memo, wasSeen)
+    const low = leaveMemoObject(memo, wasSeen)
     visited.delete(a)
     if (result && visited.size > 0 && memo.cycleHits === hitsBefore)
-      recordProvenEqual(memo, a, b)
+      recordProvenEqual(memo, a, b, low)
     return result
   }
   // Symmetric check: if b is Map but a is not, they're not equal
@@ -274,20 +338,20 @@ export function deepEqualsInternal(
     if (draft) {
       // A draft compares contents in order, as it compares arrays.
       const result = deepEqualsInternal(aValues, bValues, mode, visited, memo)
-      leaveMemoObject(memo, wasSeen)
+      const low = leaveMemoObject(memo, wasSeen)
       visited.delete(a)
       if (result && visited.size > 0 && memo.cycleHits === hitsBefore)
-        recordProvenEqual(memo, a, b)
+        recordProvenEqual(memo, a, b, low)
       return result
     }
 
     // Simple comparison for primitive values
     if (aValues.every((val) => typeof val !== `object`)) {
-      leaveMemoObject(memo, wasSeen)
+      const low = leaveMemoObject(memo, wasSeen)
       visited.delete(a)
       const result = aValues.every((val) => b.has(val))
       if (result && visited.size > 0 && memo.cycleHits === hitsBefore)
-        recordProvenEqual(memo, a, b)
+        recordProvenEqual(memo, a, b, low)
       return result
     }
 
@@ -297,10 +361,10 @@ export function deepEqualsInternal(
         deepEqualsInternal(value, bValues[index], mode, visited, memo),
       )
     ) {
-      leaveMemoObject(memo, wasSeen)
+      const low = leaveMemoObject(memo, wasSeen)
       visited.delete(a)
       if (visited.size > 0 && memo.cycleHits === hitsBefore)
-        recordProvenEqual(memo, a, b)
+        recordProvenEqual(memo, a, b, low)
       return true
     }
 
@@ -331,10 +395,10 @@ export function deepEqualsInternal(
       })
     }
     const result = aValues.every((_, index) => match(index, new Set()))
-    leaveMemoObject(memo, wasSeen)
+    const low = leaveMemoObject(memo, wasSeen)
     visited.delete(a)
     if (result && visited.size > 0 && memo.cycleHits === hitsBefore)
-      recordProvenEqual(memo, a, b)
+      recordProvenEqual(memo, a, b, low)
     return result
   }
   // Symmetric check: if b is Set but a is not, they're not equal
@@ -405,10 +469,10 @@ export function deepEqualsInternal(
         break
       }
     }
-    leaveMemoObject(memo, wasSeen)
+    const low = leaveMemoObject(memo, wasSeen)
     visited.delete(a)
     if (result && visited.size > 0 && memo.cycleHits === hitsBefore)
-      recordProvenEqual(memo, a, b)
+      recordProvenEqual(memo, a, b, low)
     return result
   }
   // Handle objects
@@ -465,10 +529,10 @@ export function deepEqualsInternal(
     }
   }
   if (registered) {
-    leaveMemoObject(memo!, wasSeen)
+    const low = leaveMemoObject(memo!, wasSeen)
     visited!.delete(a)
     if (result && visited!.size > 0 && memo!.cycleHits === hitsBefore)
-      recordProvenEqual(memo!, a, b)
+      recordProvenEqual(memo!, a, b, low)
   }
   return result
 }
