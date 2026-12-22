@@ -76,22 +76,31 @@ export function serveElectronHistories(start: StartHistory): void {
   void app.whenReady().then(async () => {
     const lines = createInterface({ input: process.stdin })
     let running = false
-    // Input ends during a history only when the parent is gone.
+    // The parent ends input after the last history; input that ends during a
+    // history means the parent is gone. Every finished history has released
+    // its handlers, database and windows, so the server exits at once.
     process.stdin.once(`end`, () => {
-      if (running) app.exit(1)
+      console.error(`served history input ended (running: ${running})`)
+      app.exit(running ? 1 : 0)
     })
-    for await (const line of lines) {
-      if (!line.trim()) continue
-      const { id, ...request } = JSON.parse(line) as ServedHistoryRequest & {
-        id: number
+    try {
+      for await (const line of lines) {
+        if (!line.trim()) continue
+        const { id, ...request } = JSON.parse(line) as ServedHistoryRequest & {
+          id: number
+        }
+        historyCount++
+        running = true
+        await new Promise<void>((finish) => start(request, finish))
+        await closeHistoryWindows()
+        running = false
+        process.stdout.write(`${servedHistoryDonePrefix}${id}\n`)
       }
-      historyCount++
-      running = true
-      await new Promise<void>((finish) => start(request, finish))
-      await closeHistoryWindows()
-      running = false
-      process.stdout.write(`${servedHistoryDonePrefix}${id}\n`)
+    } catch (error) {
+      console.error(`served history loop failed:`, error)
+      app.exit(1)
+      return
     }
-    app.quit()
+    app.exit(0)
   })
 }

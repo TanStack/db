@@ -9,7 +9,7 @@
  * the next history starts a new server. A non-zero exit at close, or a
  * process group that outlives it, fails the closing hook.
  */
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -90,12 +90,16 @@ async function stopServer(server: Server, graceMs = 0): Promise<void> {
   server.child.stdin?.end()
   const pid = server.child.pid
   if (pid === undefined) return
-  // A served app quits when its input ends; wait for that before signals.
-  if (graceMs > 0)
+  // A served app exits when its input ends; wait for that before signals.
+  if (graceMs > 0) {
     await Promise.race([
       server.exited,
       new Promise<void>((resolve) => setTimeout(resolve, graceMs)),
     ])
+    // `exit` is set when the root exits.
+    if (server.exit === undefined && process.platform !== `win32`)
+      server.stderr += `\nprocesses at close: ${execFileSync(`ps`, [`-o`, `pid,stat,etime,command`, `-g`, String(pid)]).toString()}`
+  }
   const target = process.platform === `win32` ? pid : -pid
   const alive = () => {
     try {
