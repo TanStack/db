@@ -6988,8 +6988,17 @@ async function runLazyHistory(
     // Collection state promises key order without a compare option (the
     // SortedMap oracle's opening contract). Provider delivery order can differ
     // after reacquisition; sort only the independently recorded expected keys.
+    // A dependent cleanup ends the observed query and its subscription, so no
+    // held demand is reacquired. A cleanup from a subscription's status
+    // listener leaves no replacement armed (its witness), until a later
+    // request arms one (`sync-next`). Otherwise the surviving subscription
+    // reacquires every held key the provider still holds.
+    const rearmed =
+      !dependents &&
+      (at !== `subscription-status` ||
+        steps.some((step) => step.kind === `sync-next`))
     const expectedFreshRows = [
-      ...[...model.demand.held]
+      ...(rearmed ? [...model.demand.held] : [])
         .filter((key) => !model.gone.has(key))
         .map((key) => key * 10),
       99,
