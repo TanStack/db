@@ -12891,8 +12891,10 @@ Open, not migrated (each keeps its failing check; no narrowing was made):
   flush publishes the moved window before the move's chain reaches its fixed
   point (ARCHITECTURE "Atomic window publication"). Owner: the ordered-work
   oracle with `collection-config-builder.ts` (`trackOrderedLoadPromise` and
-  flush gating). Needed witness: this history as a `histories.fixed` entry
-  once production is repaired.
+  flush gating). Tracked in #2563, the same early-publication class under
+  `ordered-work.eager-indexed-window`; this seed is recorded there. Needed
+  witness: this history as a `histories.fixed` entry once production is
+  repaired.
 
 - Law questions left passing, recorded in their limits: a peer's named clear of
   a row this tab does not hold, followed by a lost later set, keeps the clear
