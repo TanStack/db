@@ -6554,9 +6554,11 @@ to the following owners:
 - The [Collection index-value owner](https://github.com/TanStack/db/blob/main/packages/db/tests/collection-index-value-oracle.test.ts)
   distinguishes native literals from ordinary tagged records, nested mixtures,
   and the escape envelope while preserving equivalent key orders (BOUNDARY-005).
-  Plain and null-prototype own-tag records have isolated metadata snapshots
-  (BOUNDARY-004/HISTORY-004). The old implementation fails these public metadata
-  observations. Custom-prototype impersonators are outside this owner's native
+  The old implementation fails these public metadata observations. Isolated
+  metadata snapshots for plain and null-prototype own-tag records
+  (BOUNDARY-004/HISTORY-004), and native-literal retention, are in
+  `packages/db/tests/collection-index-value.test.ts` (fixed tests; no oracle
+  owner (tracked in #2264)). Custom-prototype impersonators are outside this owner's native
   contract; the typed-value owner separately checks rejection and rollback of an
   invalid native brand at SQLite persistence.
 - The Node expression-index owner now covers ordinary/native-mixed NUL lists,
@@ -6900,7 +6902,8 @@ records the subsequent calibration and closes the stored-field/type cleanup.
 policy's row, caller, admission, read-authority, accepted-work and error-status
 laws. `deletion-queue.test.ts` (fixed tests; no oracle owner (tracked in #2264)) holds administrative receipt authority across
 delete/recreate/delete. `packages/db/tests/truncate-readiness-oracle.test.ts`
-owns replacement publication with explicit readiness preservation. Their models
+owns replacement publication with explicit readiness preservation, and a failed
+first load that stays at `error` under any replacement. Their models
 remain structurally independent of production connection listeners and caches.
 See the [loss audit](oracle-reviews/2026-10-06-indexeddb-tla-refinement.md) for every
 formal transition/invariant, recovered distinctions, fault calibration and bounds.

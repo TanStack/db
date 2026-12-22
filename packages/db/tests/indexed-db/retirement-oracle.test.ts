@@ -1,4 +1,17 @@
 /**
+ * This oracle owns what closing an IndexedDB connection does to the Collections
+ * and writes on it, checked on callers' promises, statuses, public rows,
+ * publications, and disk. It owns `createCollection`, `deleteDatabase`,
+ * `createIndexedDB`, `indexedDBCollectionOptions`, and `createTransaction`.
+ *
+ * ```ts
+ * db.close() // or a version upgrade, or deleteDatabase(name)
+ * // → each admitted native write keeps its native outcome: its caller, publications and disk follow commit or abort, in native FIFO order
+ * // → sync work accepted before the close publishes before caller settlement and survives the close
+ * // → a natively committed write is confirmed, durable and restored
+ * // → each closed Collection stays `crashed` at every later status event and caller checkpoint
+ * ```
+ *
  * Connection closure ends read/admission authority, not native transactions or
  * accepted sync obligations. This is the production refinement owner for the
  * finish policy in review-evidence/deletion-tla/retirement_oracle.tla.
@@ -7,7 +20,7 @@
  * native outcome commits. Each operation owns a different Collection on one
  * shared descriptor. Its local confirmation describes its own write; it need
  * not observe another Collection after closure. Disk follows native FIFO
- * admission. A closed Collection stays errored at every status event and caller
+ * admission. A closed Collection stays `crashed` at every status event and caller
  * checkpoint. Ordinary scenario tests for the remaining cases are in
  * retirement.test.ts.
  *
@@ -291,7 +304,7 @@ const acceptedCells = reasons.flatMap((reason) =>
 oracleProperty({
   id: `indexeddb.retirement-accepted-publication`,
   law: {
-    statement: `Sync work accepted before closure publishes before caller settlement and survives closure, while the closed Collection stays errored.`,
+    statement: `Sync work accepted before closure publishes before caller settlement and survives closure, while the closed Collection stays crashed.`,
     authority: `The finish policy of review-evidence/deletion-tla/retirement_oracle.tla and the IndexedDB connection-closure contract stated above`,
     limits: `Insert, update and delete accepted by a manual handler, for each of the three close reasons.`,
   },

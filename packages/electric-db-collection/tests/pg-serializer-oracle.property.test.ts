@@ -1,3 +1,50 @@
+/**
+ * # Does PostgreSQL text serialization preserve the supported value domain?
+ *
+ * This oracle owns `serialize`'s promise for the supported scalar and flat
+ * finite-array values, checked on the text that `serialize(value)` returns.
+ * It owns `src/pg-serializer.ts#serialize`.
+ *
+ * ```ts
+ * serialize('a,b')            // → 'a,b', unchanged
+ * serialize(42)               // → '42', which strict numeric parsing reads back as 42
+ * serialize(true)             // → 'true'
+ * serialize(null)             // → ''
+ * serialize(new Date(0))      // → '1970-01-01T00:00:00.000Z'
+ * serialize([1, null, 'a"b']) // → '{1,NULL,"a\\"b"}', every element in order
+ * ```
+ *
+ * Established scalar output examples in pg-serializer.test.ts and PostgreSQL's
+ * array text grammar supply the contract; this file extends those examples to
+ * generated values. Scalars have direct laws: strings pass through, finite
+ * numbers round-trip through strict numeric parsing, booleans use PostgreSQL
+ * tokens, nullish values become empty text, and Dates produce valid ISO
+ * strings. Flat arrays preserve every element, type, position, quote, slash,
+ * comma, brace, and null marker.
+ *
+ * The decoder in `pg-serializer-finite-decoder.ts` is an independent parser for
+ * this finite output dialect, not PostgreSQL or a copy of the serializer.
+ * Generated values compare decoded output with the input. Each input is a
+ * one-call history: the driver calls production serialize(), and the refinement
+ * check observes its complete returned text when that call returns.
+ * Corrupt-output controls and shrink/replay checks prove the parser and
+ * properties reject omissions and malformed tokens. This does not establish
+ * Electric's provider casting or server acceptance; the real-provider SQL
+ * suites own that boundary.
+ *
+ * The one-call input grammar varies scalar kind and value, and flat array
+ * length (0–10 for numeric, boolean, and mixed arrays; 0–5 for text and
+ * nullish arrays), element kind, element order, nullish presence, and quoted
+ * text containing delimiters, quotes, backslashes, or whitespace. The named
+ * controls below reconstruct empty, singleton, repeated, mixed, and escaped
+ * arrays. Removing an element, reversing distinct elements, replacing a NULL
+ * token with quoted text, or losing an escape changes the observed value, so
+ * each corresponding axis contributes to the law. Bounded Date inputs run
+ * from years 0000 through 9999; finite doubles exclude negative zero because
+ * JavaScript's number-to-string conversion loses its sign. Nested arrays,
+ * nonfinite numbers, unsupported objects, and provider casts are outside this
+ * flat finite-value model. Malformed array text is a nearby rejected output.
+ */
 import { describe, expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { serialize } from '../src/pg-serializer'
@@ -23,40 +70,6 @@ type ArrayControl = { name: string; input: Array<FiniteArrayValue | undefined> }
 // TANSTACK_DB_ORACLE_SEED=1 TANSTACK_DB_ORACLE_PATH=0 \
 // TANSTACK_DB_ORACLE_PROPERTY=pg-serializer.mixed-array-contents \
 // pnpm exec oracle-replay packages/electric-db-collection/tests/pg-serializer-oracle.property.test.ts -t '<printed pattern>'
-
-/**
- * # Does PostgreSQL text serialization preserve the supported value domain?
- *
- * Established scalar output examples in pg-serializer.test.ts and PostgreSQL's
- * array text grammar supply the contract; this file extends those examples to
- * generated values. Scalars have direct laws: strings pass through, finite
- * numbers round-trip through strict numeric parsing, booleans use PostgreSQL
- * tokens, nullish values become empty text, and Dates produce valid ISO
- * strings. Flat arrays preserve every element, type, position, quote, slash,
- * comma, brace, and null marker.
- *
- * The decoder below is an independent parser for this finite output dialect,
- * not PostgreSQL or a copy of the serializer. Generated values compare decoded
- * output with the input. Each input is a one-call history: the driver calls
- * production serialize(), and the refinement check observes its complete
- * returned text when that call returns. Corrupt-output controls and
- * shrink/replay checks prove the parser and properties reject omissions and
- * malformed tokens. This does not establish Electric's provider casting or
- * server acceptance; the real-provider SQL suites own that boundary.
- *
- * The one-call input grammar varies scalar kind and value, and flat array
- * length (0–10 for numeric, boolean, and mixed arrays; 0–5 for text and
- * nullish arrays), element kind, element order, nullish presence, and quoted
- * text containing delimiters, quotes, backslashes, or whitespace. The named
- * controls below reconstruct empty, singleton, repeated, mixed, and escaped
- * arrays. Removing an element, reversing distinct elements, replacing a NULL
- * token with quoted text, or losing an escape changes the observed value, so
- * each corresponding axis contributes to the law. Bounded Date inputs run
- * from years 0000 through 9999; finite doubles exclude negative zero because
- * JavaScript's number-to-string conversion loses its sign. Nested arrays,
- * nonfinite numbers, unsupported objects, and provider casts are outside this
- * flat finite-value model. Malformed array text is a nearby rejected output.
- */
 
 describe(`pg-serializer property-based tests`, () => {
   describe(`string serialization`, () => {
