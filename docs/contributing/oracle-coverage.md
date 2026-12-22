@@ -10454,6 +10454,26 @@ and the same-runner fault injection retain the primary mismatch, cleanup error,
 and resource release. These repeated holds are controlled-ShapeStream coverage, with no new installed-SDK or persistence-host
 claim. See the [repair evidence](oracle-reviews/2026-12-01-electric-retry-driver.md).
 
+The same driver also receives `electric.retry-release-after-stop`: a held
+optimistic transaction, a first snapshot committed while its acceptance is
+held, one stop (an external abort, a client give-up, a synchronous give-up, a
+throwing `onError`, an error without `onError`, or an asynchronous give-up),
+the release, and then an acceptance that stays pending, resolves, or rejects.
+Full-log, eager and changes-only sources cross each stop, and each stop has a
+declared state and a constructed builder. Its law, approved by Kyle Mathews
+(KyleAMathews) on 2026-12-22: "Releasing an optimistic transaction after the
+stream stopped applies the committed snapshot's rows and settles its waiting
+demands; the held acceptance still decides readiness." Six bound calibrations remove those
+observations. The grammar of `electric.retry-decision` admitted a `release`
+with no held transaction after such a stop, which no client can produce, and
+its driver then threw a `TypeError` (#2548: seeds -1494622338, through an
+abort, and 356168707, through an error without `onError`). About 1 in 1,700
+generated histories (115 of 200,000 sampled) held that step. Its filter now
+admits a release only while a transaction is held, stopped or not. It drew the
+legal release after a stop in 29 of the same 200,000 histories, so the focused
+property supplies that reach. Production and the reference model are
+unchanged.
+
 Limits: no persisted resume or held commit receipt in the eager lane; no
 real Electric server; without an app `onError`, the driver detects a
 give-up from the adapter's log, so an adapter that stops logging times out

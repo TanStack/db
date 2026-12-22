@@ -3979,8 +3979,13 @@ describe(`Electric adapter laws`, () => {
         trace.subscriber([{ headers: { control: `must-refetch` } }])
         await turn()
       }
+      // The step that stopped the stream after its first snapshot was
+      // committed, named for the reach of a release after the stop.
+      let stoppedBy: string | undefined
       for (const [index, step] of history.steps.entries()) {
         const tag = `e${index}`
+        const releasesAfterStop = step.kind === `release` && model.stopped
+        const wasStopped = model.stopped
         switch (step.kind) {
           case `demand`: {
             const slot = settlements.push(`pending`) - 1
@@ -4072,6 +4077,13 @@ describe(`Electric adapter laws`, () => {
           }
         }
         applyRetryModel(model, step, history.hasOnError, tag)
+        if (!wasStopped && model.stopped)
+          stoppedBy =
+            step.kind === `decide`
+              ? `async-give-up`
+              : step.kind === `error`
+                ? `error:${step.decision}`
+                : step.kind
         await turn()
         await turn()
         lateWaits = startUnmetWaits(trace.collection.utils)
@@ -4088,6 +4100,10 @@ describe(`Electric adapter laws`, () => {
         ) {
           recordState?.(`renewed optimistic hold:${history.wait}`)
         }
+        // The released transaction settled and the step's observation
+        // matched the model after the stream had stopped.
+        if (releasesAfterStop && transaction?.state === `completed`)
+          recordState?.(`release after stop:${stoppedBy}`)
       }
       await trace.collection.cleanup()
       persistence?.resolve()
@@ -4526,6 +4542,157 @@ describe(`Electric adapter laws`, () => {
         trace.filter(
           ({ checkpoint, value }) =>
             checkpoint !== `reach` || value !== retryHoldState(wait),
+        ),
+    })),
+    timeout: 60_000,
+  })
+
+  // A held optimistic transaction can outlive the stream. The first
+  // snapshot commits while its acceptance is held and the transaction still
+  // persists, then a final failure or an external abort stops the stream
+  // (the model's `stopped`: a post-ready failure once accepted, READY-9).
+  // Releasing the transaction then applies the committed rows and settles
+  // the waiting demand, and a later acceptance still decides readiness.
+  // The original campaign's filter once admitted a release with no held
+  // transaction after such a stop, which no client can produce; it drew the
+  // legal release after a stop in about 1 of 7,000 histories. This grammar
+  // names each way to stop, so every one is reached.
+  type RetryReleaseAfterStop = (typeof retryReleaseStops)[number]
+  const retryReleaseStops = [
+    `abort`,
+    `client-give-up`,
+    `error:sync-give-up`,
+    `error:throw`,
+    // Without `onError`, any provider error is final.
+    `error:sync-retry`,
+    `async-give-up`,
+  ] as const
+  type RetryReleaseHistory = {
+    // A progressive snapshot's truncate makes it ready at once, so it never
+    // commits with a held acceptance and has no stop to release after.
+    wait: `full-log` | `eager` | `changes-only`
+    stop: RetryReleaseAfterStop
+    hasOnError: boolean
+    cleanupOnError: boolean
+    settle: `none` | `accept` | `accept-fails`
+  }
+  const retryReleaseState = (stop: RetryReleaseAfterStop) =>
+    `release after stop:${stop}`
+  const retryStopSteps = (stop: RetryReleaseAfterStop): Array<RetryStep> =>
+    stop === `abort` || stop === `client-give-up`
+      ? [{ kind: stop }]
+      : stop === `async-give-up`
+        ? [{ kind: `error`, decision: `async-give-up` }, { kind: `decide` }]
+        : [
+            {
+              kind: `error`,
+              decision: stop.slice(`error:`.length) as RetryDecision,
+            },
+          ]
+  oracleProperty<
+    RetryReleaseHistory,
+    ReturnType<typeof recordedAssertionJudgment>,
+    { history: RetryHistory; stop: RetryReleaseAfterStop }
+  >({
+    model: recordedAssertionJudgment,
+    id: `electric.retry-release-after-stop`,
+    law: {
+      statement: `Releasing an optimistic transaction after the stream stopped applies the committed snapshot's rows and settles its waiting demands; the held acceptance still decides readiness.`,
+      authority: `The accepted sync transaction and applied settlement contracts in docs/contributing/glossary.md, READY-9 and HEALTH-1 in this file's retry-decision model, the maintainer decision of 2026-11-02 that an aborted stream no longer syncs, and this statement as approved by Kyle Mathews (KyleAMathews) on 2026-12-22.`,
+      limits: `One held transaction released after one stop, in full-log, eager and changes-only controlled ShapeStream sources, with the acceptance left pending, accepted or failed after the release; no real-provider or native-persistence claim.`,
+    },
+    owns: [`src/electric.ts#electricCollectionOptions`],
+    histories: {
+      arbitrary: fc.record({
+        wait: fc.constantFrom(
+          `full-log` as const,
+          `eager` as const,
+          `changes-only` as const,
+        ),
+        stop: fc.constantFrom(...retryReleaseStops),
+        hasOnError: fc.boolean(),
+        cleanupOnError: fc.boolean(),
+        settle: fc.constantFrom(
+          `none` as const,
+          `accept` as const,
+          `accept-fails` as const,
+        ),
+      }),
+      runs: 30,
+      fixedSeeds: [42_731],
+      states: retryReleaseStops.map(retryReleaseState),
+      constructed: retryReleaseStops.map((stop) => ({
+        name: retryReleaseState(stop),
+        enters: [retryReleaseState(stop)],
+        build: (generated) => ({ ...generated, stop }),
+      })),
+    },
+    resolve: ({ wait, stop, hasOnError, cleanupOnError, settle }) => {
+      const history: RetryHistory = {
+        wait,
+        // An asynchronous give-up needs `onError`; a retried error stops
+        // the stream only without one.
+        hasOnError:
+          stop === `async-give-up`
+            ? true
+            : stop === `error:sync-retry`
+              ? false
+              : hasOnError,
+        cleanupOnError,
+        steps: [
+          ...(wait === `full-log` ? [{ kind: `demand` as const }] : []),
+          { kind: `hold` },
+          { kind: `hold-acceptance` },
+          { kind: `up-to-date` },
+          ...retryStopSteps(stop),
+          { kind: `release` },
+          ...(settle === `none` ? [] : [{ kind: settle }]),
+        ],
+      }
+      // The grammar builds only histories the client can produce.
+      const model = createRetryModel(wait, cleanupOnError)
+      for (const [index, step] of history.steps.entries()) {
+        if (!retryStepIsLegal(model, step))
+          throw new Error(
+            `illegal retry step ${JSON.stringify(step)} at ${index}`,
+          )
+        applyRetryModel(model, step, history.hasOnError, `e${index}`)
+      }
+      return { history, stop }
+    },
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `electric.retry-release-after-stop`,
+        plan,
+        observe,
+        () =>
+          oracleAssertion(`electric.retry-release-after-stop`, () =>
+            checkRetryHistory(plan.history, (state) => observe(`reach`, state)),
+          ),
+      ),
+    // Every generated input owes its stop's reach. Preserve a product
+    // mismatch before checking for a missing state.
+    check: (plan, trace, judgment) => {
+      if (judgment.kind !== `pass`) return judgment
+      const required = retryReleaseState(plan.stop)
+      return trace.some(
+        ({ checkpoint, value }) => checkpoint === `reach` && value === required,
+      )
+        ? judgment
+        : violation(
+            `constructed states`,
+            `missing ${required}`,
+            `constructed reach`,
+          )
+    },
+    calibrations: retryReleaseStops.map((stop) => ({
+      name: `omits ${retryReleaseState(stop)}`,
+      history: { constructed: retryReleaseState(stop) },
+      law: `constructed reach`,
+      corrupt: (trace) =>
+        trace.filter(
+          ({ checkpoint, value }) =>
+            checkpoint !== `reach` || value !== retryReleaseState(stop),
         ),
     })),
     timeout: 60_000,
