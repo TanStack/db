@@ -98,7 +98,7 @@ if (mutation.startsWith(`utility-`)) {
       contents: `import { registerPersistedUtilityAdmissionOracle } from ${JSON.stringify(resolve(root, ownerPath))};
         import { persistedCollectionOptions } from ${JSON.stringify(resolve(packageRoot, `src/index.ts`))};
         import { callbacks } from 'vitest';
-        registerPersistedUtilityAdmissionOracle('core', persistedCollectionOptions);
+        registerPersistedUtilityAdmissionOracle('core', persistedCollectionOptions, { owns: ['src/persisted.ts#persistedCollectionOptions'] });
         for (const { fn } of callbacks) await fn();`,
       resolveDir: root,
       loader: `ts`,
@@ -389,7 +389,7 @@ if (process.env.ORACLE_COMPILER_WORK === `1`) {
   )
 }
 source += `${nativeRegistration ? `\nimport { callbacks } from 'vitest';\nimport { oracleRuns } from ${JSON.stringify(resolve(root, `packages/db/tests/oracle-config.ts`))};` : ``}
-registerPersistedOptionsTypeOracle(${JSON.stringify(receiver)});
+registerPersistedOptionsTypeOracle(${JSON.stringify(receiver)}, { owns: [${JSON.stringify(receiver === `browser` ? `src/index.ts` : `src/persisted.ts#persistedCollectionOptions`)}] });
 const selected = ${nativeRegistration ? `callbacks.filter(({name}) => process.env.TANSTACK_DB_ORACLE_PATH === undefined ? name.startsWith('fixed seed 2259:') : name === process.env.TANSTACK_DB_ORACLE_UNIT)` : `callbacks.filter(({name}) => name.endsWith('(replay)') || name.endsWith('(fixed)'))`};
 if (selected.length === 0) throw new Error('Missing calibration campaign');
 if (process.env.ORACLE_REGISTRATION_ONLY === '1') {

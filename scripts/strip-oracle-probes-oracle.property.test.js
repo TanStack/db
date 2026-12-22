@@ -629,6 +629,7 @@ class ProgramWithRegressionMembership extends fc.Arbitrary {
 
 oracleProperty({
   id: PROPERTY,
+  owns: [`scripts/strip-oracle-probes.mjs#stripOracleProbes`],
   law: {
     statement: `Probe stripping retains production behavior and no guard or probe references, or refuses a program whose promised result cannot be kept.`,
     authority: `Maintainer decision 2026-11-09; @tanstack/eslint-plugin-oracles probe-form contract.`,

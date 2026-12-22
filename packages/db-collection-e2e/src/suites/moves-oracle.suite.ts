@@ -72,11 +72,9 @@ function assertOwnedPosts(actual: Array<CapturedPost>, expected: Array<Post>) {
 // independent model; it does not read the provider's subquery parser or
 // output.
 //
-// Owns no production entry. The suite judges the collection adapter that its
-// consuming package runs it against (electric.e2e.test.ts), but that consumer
-// declares no `owns` either, so the gap report counts none of this suite's
-// kills. The coverage map records this as a follow-up under
-// "Shared e2e suites".
+// The suite judges the collection adapter that its consuming package runs it
+// against (electric.e2e.test.ts). That consumer passes its own production
+// entries as `owns`, which the suite forwards unchanged.
 const movesLaw = {
   statement: `A Collection over a shape whose WHERE clause has a subquery holds exactly the history's owned posts whose owning user is active in its authored row and activity commands, each under its own key, and its change callbacks reconstruct its rows.`,
   authority: `Electric shape subqueries: a row moves into or out of \`"userId" IN (SELECT id FROM users WHERE "isActive" = true)\` when its parent's activity changes; the change-notification law of notification-laws-oracle.ts.`,
@@ -103,7 +101,11 @@ interface MoveHistory {
   observe: (collection: MoveCollection) => () => void
 }
 
-export function createMovesTestSuite(getConfig: () => Promise<TagsTestConfig>) {
+export function createMovesTestSuite(
+  getConfig: () => Promise<TagsTestConfig>,
+  /** The consuming adapter's production entries, forwarded to oracleProperty. */
+  { owns }: { owns: ReadonlyArray<string> },
+) {
   describe(`Moves Suite`, () => {
     let usersTable: string
     let postsTable: string
@@ -1050,6 +1052,7 @@ export function createMovesTestSuite(getConfig: () => Promise<TagsTestConfig>) {
         )
         oracleProperty({
           id: movesPropertyIds[syncMode],
+          owns,
           law: movesLaw,
           histories: moveHistories.map(({ name }) => name),
           label: (name) => name,

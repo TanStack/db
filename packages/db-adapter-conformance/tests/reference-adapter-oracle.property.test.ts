@@ -113,6 +113,7 @@ describe(`eager live-source oracle campaigns`, () => {
       [`relabels-inserts`, `PUB-2 (change events)`],
     ]
     oracleProperty({
+      owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
       id: property,
       ...eagerLiveSourceOracle(driver),
       check: checkEagerLiveSourceObservations,
@@ -171,6 +172,7 @@ describe(`eager live-source oracle campaigns`, () => {
       { kind: `snapshot`, rows: [] },
     ]
     oracleProperty({
+      owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
       id: `${property}.prompt-restart`,
       ...eagerLiveSourceOracle(driver),
       law: {
@@ -197,6 +199,7 @@ describe(`eager live-source oracle campaigns`, () => {
   // batch's distinct keys must fail at its publication checkpoint.
   const perChange = referenceDriver(undefined, { perChange: true })
   oracleProperty({
+    owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
     id: `${property}.per-change`,
     ...eagerLiveSourceOracle(perChange),
     check: checkEagerLiveSourceObservations,
@@ -232,6 +235,7 @@ describe(`eager live-source oracle campaigns`, () => {
     [`wraps-loading-failure`, `READY-4 (health error cause)`],
   ]
   oracleProperty({
+    owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
     id: `${property}.outage`,
     ...eagerLiveSourceOracle(thresholdDriver),
     check: checkEagerLiveSourceObservations,
@@ -590,11 +594,13 @@ describe(`eager live-source oracle campaigns`, () => {
 
   describe(`eager live-source grammar controls`, () => {
     oracleProperty({
+      owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
       id: `${property}.reconstruction`,
       ...grammarControlCases(`reconstructs `),
       check: forwardAssertionJudgment,
     })
     oracleProperty({
+      owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
       id: `${property}.exclusion`,
       ...grammarControlCases(`excludes `),
       check: forwardAssertionJudgment,
@@ -614,6 +620,7 @@ describe(`eager live-source oracle campaigns`, () => {
     const states = retained === undefined ? [] : [retained]
     const source = eagerLiveSourceHistories(driver, states)
     oracleProperty({
+      owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
       id: `${property}.ablation.${name}`,
       ...eagerLiveSourceOracle(driver),
       histories: {

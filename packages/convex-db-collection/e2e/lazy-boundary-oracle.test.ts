@@ -631,6 +631,13 @@ async function convex_boundaryJudgment(
 }
 
 oracleProperty({
+  owns: [
+    `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+    `src/options.ts#createConvexOptions`,
+    `src/pagination.ts#subscribePages`,
+    `src/pagination-demand.ts#paginationDemand`,
+    `src/subscription.ts#subscribeQuery`,
+  ],
   id: `convex.boundary`,
   law: {
     statement: `receives partial windows, query failure and abandoned receipts through both SDKs`,

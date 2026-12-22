@@ -944,6 +944,7 @@ const SETTINGS_TEXT = [
   `export const oracleLintSettings = { oracles: { envPrefix: 'UNIT_TEST_RATCHET_ORACLE', implementationModules: [], replayWitnessModules: [], nonTestPackages: [] } }`,
   `export const registrationExceptions = []`,
   `export const registrationExceptionConfig = { name: 'none', files: ['**/__none__'], rules: {} }`,
+  `export const lawBlockPendingConfig = { name: 'law-block-off', rules: { 'oracle/law-block': 'off' } }`,
   ``,
 ].join(`\n`)
 

@@ -226,7 +226,10 @@ export type DirectOwnershipReceiver = (
 export function persistedDirectOwnershipOptions(
   receive: DirectOwnershipReceiver,
   receiver: string,
-): OraclePropertyOptions<DirectOwnershipHistory, Array<OwnedDirectRow>> {
+): Omit<
+  OraclePropertyOptions<DirectOwnershipHistory, Array<OwnedDirectRow>>,
+  `owns`
+> {
   const obligations = new WeakMap<
     DirectOwnershipHistory,
     ReadonlyArray<string>

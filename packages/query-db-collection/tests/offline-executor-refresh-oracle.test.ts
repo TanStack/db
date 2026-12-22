@@ -29,6 +29,7 @@ const queryBarrierStates = [
   `query refresh settled`,
 ]
 oracleProperty<BarrierHistory, ReturnType<typeof barrierModel>>({
+  owns: [`src/query.ts#queryCollectionOptions`],
   id: `offline.executor-connectivity-query-db`,
   law: {
     statement: `A real QueryDB refetch that receives stale data during restored durable replay remains pending while provider work is held, then fulfills with fresh rows after provider settlement and acknowledged outbox cleanup.`,

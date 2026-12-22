@@ -47,7 +47,7 @@ const policy = {
 type Plan = { worlds: DistinctHistory; requiredStates: ReadonlyArray<string> }
 type CellOptions = Omit<
   OraclePropertyOptions<DistinctRecipe, ReadonlyArray<string>, Plan>,
-  `id` | `histories`
+  `id` | `histories` | `owns`
 > & {
   histories: Omit<GeneratedHistories<DistinctRecipe>, `runs` | `fixedSeeds`>
 }
