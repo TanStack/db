@@ -18,6 +18,8 @@ const config = defineConfig({
       // Vitest still type-checks them through the project's tsc run.
       exclude: [
         `tests/collection-public-snapshot-persisted-oracle.test.ts`,
+        `tests/source-prefix-contract-oracle.test.ts`,
+        `tests/persisted-row-shape-oracle.test.ts`,
         `tests/atomic-subset-reload-node-oracle.test.ts`,
         `tests/eager-reload-peer-publication-oracle.test.ts`,
         `tests/scoped-recovery-peer-publication-oracle.test.ts`,
