@@ -39,7 +39,13 @@ import {
   or,
   sum,
 } from '../../src/query/builder/functions.js'
-import { CollectionRef, Func, PropRef } from '../../src/query/ir.js'
+import {
+  CollectionRef,
+  Func,
+  PropRef,
+  QueryRef,
+  Value,
+} from '../../src/query/ir.js'
 import { mockSyncCollectionOptions, stripVirtualProps } from '../utils.js'
 import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import {
@@ -58,7 +64,7 @@ import {
   teams,
 } from './optimizer-semantics-support.js'
 import type { Member, Row, Team } from './optimizer-semantics-support.js'
-import type { QueryIR, Where } from '../../src/query/ir.js'
+import type { BasicExpression, QueryIR, Where } from '../../src/query/ir.js'
 
 describe('optimizer aggregate semantics', () => {
   const aggregateShapes = [
@@ -622,7 +628,21 @@ describe(`optimizer residual convergence`, () => {
     ids: Array<number>
   }
 
-  oracleProperty<DeepStackSpec, DeepStackObs>({
+  // Where the optimizer put the deep OR of the joined QueryRef history: the
+  // outer WHERE and the QueryRef's own WHERE, as optimizeQuery returns them.
+  type DeepStackPlanObs =
+    | { threw: true }
+    | { outerWhere: number; innerWhere: number; innerIsOr: boolean }
+
+  type DeepStackExpected = DeepStackObs & { plan?: DeepStackPlanObs }
+
+  const isOrExpression = (where: Where | undefined): boolean => {
+    const expr =
+      where !== undefined && `expression` in where ? where.expression : where
+    return expr?.type === `func` && expr.name === `or`
+  }
+
+  oracleProperty<DeepStackSpec, DeepStackExpected>({
     id: `optimizer-semantics.deep-and-stack-safety`,
     law: {
       statement: `Deep left-nested AND and OR chains (up to 4,000 terms with decisive true, false, and null/UNKNOWN operands, including pushdown through a joined QueryRef) and empty AND pairs optimize and compile without overflowing the JavaScript call stack or throwing optimizer errors and publish the exact rows matching the independent 3VL model.`,
@@ -649,12 +669,18 @@ describe(`optimizer residual convergence`, () => {
           ? `pushes ${spec.depth} nested OR terms through joined QueryRef without stack overflow`
           : `optimizes two empty AND clauses as identity true without throwing`,
     resolve: (spec) => spec,
-    model: (spec): DeepStackObs => {
+    model: (spec): DeepStackExpected => {
       if (spec.kind === `empty-and-pair`) {
         return { threw: false, ids: [1, 2, 3, 4] }
       }
       if (spec.kind === `queryref-join-or`) {
-        return { threw: false, ids: [1, 4] }
+        // Pushdown moves the whole OR into the QueryRef, so the outer WHERE is
+        // empty and the QueryRef holds one OR clause.
+        return {
+          threw: false,
+          ids: [1, 4],
+          plan: { outerWhere: 0, innerWhere: 1, innerIsOr: true },
+        }
       }
       return {
         threw: false,
@@ -723,6 +749,52 @@ describe(`optimizer residual convergence`, () => {
             },
           },
         })
+        // The same joined shape as the live query, optimized directly, so the
+        // plan records where the optimizer placed the deep OR.
+        const eqS = (n: number) =>
+          new Func(`eq`, [new PropRef([`s`, `v`]), new Value(n)])
+        const deepOr = Array.from({ length: plan.depth }).reduce<
+          BasicExpression<boolean>
+        >((expr) => new Func(`or`, [expr, eqS(-1)]), eqS(999))
+        const planOr = new Func(`or`, [deepOr, eqS(1)])
+        try {
+          const { optimizedQuery } = optimizeQuery({
+            from: new QueryRef(
+              {
+                from: new CollectionRef(col as never, `r`),
+                select: {
+                  id: new PropRef([`r`, `id`]),
+                  v: new PropRef([`r`, `v`]),
+                },
+              },
+              `s`,
+            ),
+            join: [
+              {
+                from: new CollectionRef(right as never, `j`),
+                type: `inner`,
+                on: new Func(`eq`, [
+                  new PropRef([`s`, `id`]),
+                  new PropRef([`j`, `id`]),
+                ]),
+              },
+            ],
+            where: [planOr],
+            select: { id: new PropRef([`s`, `id`]) },
+          })
+          const inner =
+            optimizedQuery.from.type === `queryRef`
+              ? (optimizedQuery.from.query.where ?? [])
+              : []
+          observe(`plan`, {
+            outerWhere: optimizedQuery.where?.length ?? 0,
+            innerWhere: inner.length,
+            innerIsOr: isOrExpression(inner[0]),
+          } satisfies DeepStackPlanObs)
+        } catch {
+          observe(`plan`, { threw: true } satisfies DeepStackPlanObs)
+        }
+
         let threw = false
         let ids: Array<number> = []
         let q: ReturnType<typeof createLiveQueryCollection> | undefined
@@ -799,16 +871,52 @@ describe(`optimizer residual convergence`, () => {
           `deep predicate stack safety`,
         )
       }
+      const { plan: expectedPlan, ...expectedRows } = expected
+      if (expectedPlan === undefined) {
+        return (
+          differs(
+            `result`,
+            `deep predicate stack safety`,
+            entry.value,
+            expectedRows,
+          ) ?? pass
+        )
+      }
+      const planEntry = trace.find((e) => e.checkpoint === `plan`)
+      if (!planEntry) {
+        return violation(`plan`, `missing plan`, `deep predicate stack safety`)
+      }
       return (
         differs(
           `result`,
           `deep predicate stack safety`,
           entry.value,
-          expected,
-        ) ?? pass
+          expectedRows,
+        ) ??
+        differs(
+          `plan`,
+          `deep predicate stack safety`,
+          planEntry.value,
+          expectedPlan,
+        ) ??
+        pass
       )
     },
     calibrations: [
+      {
+        name: `rejects a deep OR left in the outer WHERE of the joined QueryRef`,
+        history: { enumerated: 4 },
+        law: `deep predicate stack safety`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `plan`
+              ? {
+                  ...entry,
+                  value: { outerWhere: 1, innerWhere: 0, innerIsOr: false },
+                }
+              : entry,
+          ),
+      },
       {
         name: `rejects stack overflow on joined QueryRef 4000-deep OR pushdown`,
         history: { enumerated: 4 },
