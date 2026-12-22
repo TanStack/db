@@ -70,7 +70,7 @@ export function registerEagerReloadConformance(
       id: string,
       mutateReplacement: boolean,
     ) => Promise<EagerReloadObservation>
-  } = {},
+  },
 ) {
   let sequence = 0
   // Each construction keeps the generated coordinates that its premise does
@@ -394,7 +394,7 @@ export function registerEagerGateFailureConformance(
       history: EagerGateHistory,
       id: string,
     ) => Promise<EagerGateObservation>
-  } = {},
+  },
 ) {
   type History = EagerGateHistory
   type Raw = EagerGateObservation
