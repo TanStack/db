@@ -520,11 +520,12 @@ function serializePersistedRowValue(value: unknown): string {
 
 /**
  * The shape storage gives a row: the codec round trip that a write and a later
- * read apply. An adapter that reaches this storage through another process
- * supplies it as its `durableRowShape`.
+ * read apply, through the JSON text that storage holds between them. An
+ * adapter that reaches this storage through another process supplies it as
+ * its `durableRowShape`.
  */
 export function persistedRowShape<TRow>(row: TRow): TRow {
-  return decodePersistedJsonValue(encodePersistedJsonValue(row)) as TRow
+  return deserializePersistedRowValue<TRow>(serializePersistedRowValue(row))
 }
 
 function deserializePersistedRowValue<T>(value: string): T {
