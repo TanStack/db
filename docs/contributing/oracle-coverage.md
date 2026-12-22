@@ -12639,6 +12639,33 @@ Branch repairs found by the December 17 re-runs:
   13,383, 2,309, 2,765 and 335 tests. Mutant: skipping the re-judge on every
   truncate fails the second fixed history, a reset that truncates the open
   re-insert's row (`{"2":{"s":4}}` where the row is absent).
+- A stale schema descriptor's writes on Electron
+  (`sync-metadata-session.electron-schema-factory` and
+  `electron-schema-local-mutation`, which the Node and OPFS hosts pass). A
+  transaction and a local mutation carry the originating adapter's
+  `schemaVersion`, so the writing adapter refuses them once a newer-schema
+  resolution replaced that descriptor. The Electron renderer's resolved adapter
+  had no `schemaVersion`, and the shared `ElectronCollectionCoordinator` writes
+  through the newest resolution's adapter, so a stale Collection's source write
+  and optimistic insert or update reached current-schema storage
+  (`{"expected":"refuses","actual":{"kind":"fulfilled"}}`). The renderer
+  adapter now names its resolution's schema. RED: the two receivers fail 24 of
+  255 units on the unchanged renderer. GREEN: 255/255. Mutant: a renderer that
+  names the next schema (`schemaVersion + 1`) fails 13 of 20
+  local-mutation units with the durability error on same-schema writes.
+- The Electron session-grammar host's retained journal
+  (`sync-metadata-session.electron-coherent-late-journal`). Every shared
+  grammar request names its journal size in `reloadThreshold`, which the Node
+  and OPFS hosts give their adapters. The Electron main process instead
+  derived the size from two request families that no request sends any more,
+  so every grammar history ran at 0 and recovered by reload: the late journal
+  never named N (76 failing units), and the delayed-notice "journal
+  available" and "informed recovery" variants judged a host without a
+  journal. The main process now applies the request's `reloadThreshold`. This
+  is a receiver repair; production does not change. RED: 76 of 115 units fail
+  at `run` ("the retained journal named N"). GREEN: 115/115, and the whole
+  Electron session file passes 1,449/1,449. Mutant: the old fixed size 0 is the
+  RED run; the property's own check rejects a recovery that names no journal.
 
 - Persisted sets on rows the view lacks (maintainer decision 2026-12-17,
   stated in the `law.authority` of

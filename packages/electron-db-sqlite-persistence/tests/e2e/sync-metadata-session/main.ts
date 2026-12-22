@@ -17,25 +17,15 @@ let window: BrowserWindow | undefined
 const filename = process.env.ATOMIC_RELOAD_DATABASE!
 const metadataScenario = JSON.parse(process.env.ATOMIC_RELOAD_HISTORY!) as {
   family?: string
-  noJournal?: boolean
-  informedRecovery?: boolean
-  lateNamedJournal?: `set` | `clear`
-  delivery?: string
+  reloadThreshold?: number
 }
+// A shared session grammar request names its retained journal's size, as the
+// Node and OPFS hosts apply it to their adapters; the cleanup-lineage and
+// recreation histories always reload.
 const pullSinceReloadThreshold =
-  metadataScenario.family === `metadata-peer-truncate`
-    ? metadataScenario.delivery === `gap`
-      ? 0
-      : undefined
-    : metadataScenario.family === `metadata-delayed-notice`
-      ? metadataScenario.lateNamedJournal
-        ? 2
-        : metadataScenario.informedRecovery
-          ? 4
-          : metadataScenario.noJournal
-            ? 0
-            : undefined
-      : 0
+  metadataScenario.family === `session-grammar`
+    ? metadataScenario.reloadThreshold
+    : 0
 for (const role of [`reader`, `peer`]) {
   const database = new DatabaseSync(filename)
   const { driver, dispose } = createMetadataSQLiteDriver(database)
