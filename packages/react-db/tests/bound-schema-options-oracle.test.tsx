@@ -1,4 +1,16 @@
 /**
+ * This oracle owns how React's ordinary and Suspense hooks bind an inline
+ * mutation `schema`, checked on committed hook data and on Collection entries
+ * before `update` returns. It owns `src/useLiveQuery.ts#useLiveQuery` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * useLiveQuery({ query, getKey, schema })  // → keeps that schema until query identity changes
+ * result.collection.update(key, draft)     // → while held, rows and handler payloads are schema-transformed
+ *                                          // → after settlement, rows are the authored source rows
+ * source.utils.write({ type: `update`, value }) // → the published row stays raw
+ * ```
+ *
  * React ordinary and ready-source Suspense hooks receive the shared mutation
  * schema law. Native act establishes committed hook data; the shared recorder
  * also captures Collection entries before update returns. Each finite case
