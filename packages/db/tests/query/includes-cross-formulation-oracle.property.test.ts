@@ -1,6 +1,14 @@
+import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import { Temporal } from 'temporal-polyfill'
+import { PropRef } from '../../src/query/ir.js'
+import {
+  createParentContext,
+  createValueIdentity,
+} from '../../src/query/equality-value-identity.js'
+import { INCLUDES_PUBLIC_KEY } from '../../src/query/compiler/route-metadata.js'
+import { includesCompiler } from '../../src/query/compiler/includes-compiler.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -21,7 +29,7 @@ import {
   queryOnce,
   toArray,
 } from '../../src/query/index.js'
-import { oracleProperty } from '../oracle-config.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import { flushPromises } from '../utils.js'
 import { registerIncludesProperty } from './includes-registration-oracle.js'
 import {
@@ -45,12 +53,12 @@ import {
   normalizeNested,
   withCleanup,
 } from './includes-cross-formulation-support.js'
+import type { InputRow, LoadSubsetOptions } from '../../src/types.js'
 import type {
   CrossFormulationAction,
   CrossFormulationScenario,
 } from './includes-cross-formulation-model-oracle.js'
 import type { Collection } from '../../src/collection/index.js'
-import type { LoadSubsetOptions } from '../../src/types.js'
 import type { ControlledCollection } from './includes-oracle-helpers.js'
 import type {
   ChildRow,
@@ -829,6 +837,247 @@ function judgeOrderedWindowCase({
 }
 
 const orderedWindowLaw = `A nested include's ordered child window matches the recomputed windowed model through root and child moves.`
+
+// Enumerate both sides independently. Zero is a valid key and one gives a
+// distinct non-null key. Moving through zero and back tests both retraction
+// and admission even for a pair that never matched at startup.
+const lookupKeys = [null, undefined, 0, 1]
+type LookupRow = { id: number; lookup: number | null | undefined }
+const correlationHistories = lookupKeys.flatMap((parent) =>
+  lookupKeys.flatMap((child) =>
+    (['preloaded', 'parent first', 'child first'] as const).map((order) => ({
+      parent,
+      child,
+      order,
+    })),
+  ),
+)
+
+oracleProperty({
+  id: 'includes-cross-formulation.nullish-correlation',
+  law: {
+    statement:
+      'A correlated equality includes a child only when both keys are present and equal, independent of when the query subscribed.',
+    authority:
+      'docs/guides/live-queries.md (join equality) and the cross-formulation equivalence contract above.',
+    limits:
+      'One direct toArray equality over eager indexed sources, observed after preload and committed source changes.',
+  },
+  owns: ['src/query/compiler/includes-compiler.ts#filterMainInputByParentKeys'],
+  histories: {
+    enumerated: correlationHistories,
+    states: ['preloaded', 'parent first', 'child first'],
+  },
+  label: ({ parent, child, order }) => `${order}: ${parent} / ${child}`,
+  model({ parent, child }) {
+    // Recompute the complete nested result. A non-match keeps the parent.
+    const rows = (left: LookupRow['lookup'], right: LookupRow['lookup']) => [
+      {
+        id: 1,
+        children: left != null && right != null && left === right ? [2] : [],
+      },
+    ]
+    return [
+      rows(parent, child),
+      rows(0, child),
+      rows(0, 0),
+      rows(parent, 0),
+      rows(parent, child),
+    ]
+  },
+  async driver({ parent, child, order }, observe) {
+    const parentRow = { id: 1, lookup: parent }
+    const childRow = { id: 2, lookup: child }
+    const parents = createControlledCollection<LookupRow>(
+      'parents',
+      order === 'preloaded' ? [parentRow] : [],
+    )
+    const children = createControlledCollection<LookupRow>(
+      'children',
+      order === 'preloaded' ? [childRow] : [],
+    )
+    try {
+      const query = createLiveQueryCollection((q) =>
+        q.from({ p: parents.collection }).select(({ p }) => ({
+          id: p.id,
+          children: toArray(
+            q
+              .from({ c: children.collection })
+              .where(({ c }) => eq(c.lookup, p.lookup)),
+          ),
+        })),
+      )
+      const capture = () =>
+        observe(
+          'rows',
+          query.toArray.map((row) => ({
+            id: row.id,
+            children: row.children.map((item) => item.id),
+          })),
+        )
+      await withCleanup(async () => {
+        await query.preload()
+        if (order === 'parent first') {
+          parents.write('insert', parentRow)
+          children.write('insert', childRow)
+        } else if (order === 'child first') {
+          children.write('insert', childRow)
+          parents.write('insert', parentRow)
+        }
+        observe('reach', order)
+        capture()
+        parents.write('update', { ...parentRow, lookup: 0 })
+        capture()
+        children.write('update', { ...childRow, lookup: 0 })
+        capture()
+        parents.write('update', parentRow)
+        capture()
+        children.write('update', childRow)
+        capture()
+      }, [
+        () => query.cleanup(),
+        () => parents.collection.cleanup(),
+        () => children.collection.cleanup(),
+      ])
+    } catch (error) {
+      // Every history is legal. A failed query cannot supply the required rows.
+      observe('failure', String(error))
+    }
+  },
+  check(_history, trace, expected) {
+    const failure = trace.find((entry) => entry.checkpoint === 'failure')
+    if (failure)
+      return violation(
+        'query failed',
+        String(failure.value),
+        'correlation equality',
+      )
+    const actual = trace
+      .filter((entry) => entry.checkpoint === 'rows')
+      .map((entry) => entry.value)
+    return (
+      differs('nested results', 'correlation equality', actual, expected) ??
+      pass
+    )
+  },
+  calibrations: [
+    {
+      name: 'rejects matching two nulls after subscription',
+      history: { enumerated: 1 },
+      law: 'correlation equality',
+      corrupt: (trace) =>
+        trace.map((entry, index) =>
+          index === trace.findIndex((item) => item.checkpoint === 'rows')
+            ? { ...entry, value: [{ id: 1, children: [2] }] }
+            : entry,
+        ),
+    },
+  ],
+})
+
+// The array result hides the contribution keys used by downstream operators.
+// At the compiler boundary, each child/context pair needs its own identity,
+// while the same child keeps its public key across contexts. Compare counts
+// and public keys without prescribing an encoding for the internal identity.
+oracleProperty({
+  id: 'includes-cross-formulation.correlation-identity',
+  law: {
+    statement:
+      'Each matching child contributes once per distinct parent context with its source key, regardless of shared parent support.',
+    authority:
+      'Live-query materialization architecture, Route-context transport and Weighted relations and public keys.',
+    limits:
+      'Direct compiler input with one shared key, one or two children and contexts, and one or two parents per context.',
+  },
+  owns: ['src/query/compiler/includes-compiler.ts#filterMainInputByParentKeys'],
+  histories: [1, 2].flatMap((children) =>
+    [1, 2].flatMap((contexts) =>
+      [1, 2].map((support) => ({ children, contexts, support })),
+    ),
+  ),
+  label: ({ children, contexts, support }) =>
+    `${children} children, ${contexts} contexts, support ${support}`,
+  model({ children, contexts, support }) {
+    const snapshot = (activeContexts: number) => ({
+      distinct: children * activeContexts,
+      publicKeys: Array.from({ length: children }, (_, i) =>
+        Array<number>(activeContexts).fill(i + 1),
+      ).flat(),
+    })
+    // Removing one parent retires its context only if it was the last owner.
+    return [
+      snapshot(contexts),
+      snapshot(support === 1 ? contexts - 1 : contexts),
+    ]
+  },
+  driver({ children, contexts, support }, observe) {
+    const graph = new D2()
+    const rows = graph.newInput<InputRow>()
+    const routes = graph.newInput<InputRow>()
+    const active = new Map<unknown, unknown>()
+    includesCompiler
+      .filterMainInputByParentKeys(
+        rows,
+        new PropRef(['child', 'lookup']),
+        routes,
+        createValueIdentity(),
+      )
+      .pipe(
+        output((message) => {
+          for (const [[key, row], weight] of message.getInner()) {
+            if (weight === 1 && !active.has(key))
+              active.set(key, Reflect.get(row, INCLUDES_PUBLIC_KEY))
+            else if (weight === -1 && active.has(key)) active.delete(key)
+            else observe('unexpected weight', weight)
+          }
+        }),
+      )
+    graph.finalize()
+    const capture = () => {
+      graph.run()
+      observe('contributions', {
+        distinct: active.size,
+        publicKeys: [...active.values()].sort(),
+      })
+    }
+    const parents = Array.from({ length: contexts }, (_, i) => ({
+      ...createParentContext({ i }, i),
+    }))
+    rows.sendData(
+      new MultiSet<InputRow>(
+        Array.from({ length: children }, (_, i) => [[i + 1, { lookup: 0 }], 1]),
+      ),
+    )
+    routes.sendData(
+      new MultiSet<InputRow>(parents.map((parent) => [[0, parent], support])),
+    )
+    capture()
+    routes.sendData(new MultiSet<InputRow>([[[0, parents[0]!], -1]]))
+    capture()
+  },
+  check(_history, trace, expected) {
+    return (
+      differs(
+        'contributions',
+        'route identity',
+        trace.map((entry) => entry.value),
+        expected,
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      name: 'rejects a shared internal key for distinct contributions',
+      history: { enumerated: 7 },
+      law: 'route identity',
+      corrupt: (trace) =>
+        trace.map((entry) => ({
+          ...entry,
+          value: { distinct: 1, publicKeys: [1, 1, 2, 2] },
+        })),
+    },
+  ],
+})
 
 describe(`includes cross-formulation oracle`, () => {
   // The next three properties have fixed route-transition histories. Their

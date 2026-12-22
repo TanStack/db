@@ -227,12 +227,15 @@ function filterMainInputByParentKeys(
   )
 
   const equalityParentKeys = parentKeyStream.pipe(
+    // A nullish key cannot satisfy eq, even when both sides have the same token.
+    filter(([correlationValue]) => correlationValue != null),
     map(([correlationValue, parentContext]: [unknown, unknown]) => [
       valueIdentity.serializeEquality(correlationValue),
       parentContext,
     ]),
     reduce((values: Array<[unknown, number]>) =>
-      values.map(([value, multiplicity]) => [value, multiplicity > 0 ? 1 : 0]),
+      // One route per context while at least one parent still supports it.
+      values.map(([value, multiplicity]) => [value, multiplicity >= 1 ? 1 : 0]),
     ),
   )
 
