@@ -662,10 +662,11 @@ describe(`optimizer residual convergence`, () => {
       { kind: `direct` as const, op: `and` as const, depth: 4000 },
       { kind: `direct` as const, op: `or` as const, depth: 50 },
       { kind: `direct` as const, op: `or` as const, depth: 4000 },
-      { kind: `ordered-and` as const, depth: 50 },
-      { kind: `ordered-and` as const, depth: 4000 },
       { kind: `queryref-join-or` as const, depth: 4000 },
       { kind: `empty-and-pair` as const },
+      // Appended so the calibrations' enumerated indices stay stable.
+      { kind: `ordered-and` as const, depth: 50 },
+      { kind: `ordered-and` as const, depth: 4000 },
     ],
     label: (spec) =>
       spec.kind === `ordered-and`
