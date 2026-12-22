@@ -1,4 +1,3 @@
-import { compareKeys } from '@tanstack/db-ivm'
 import { sameRowValue } from '../utils'
 import { SortedMap } from '../SortedMap'
 import {
@@ -28,18 +27,6 @@ import type { CollectionChangesManager } from './changes'
 import type { CollectionIndexesManager } from './indexes'
 import type { CollectionEventsManager } from './events'
 import type { Deferred } from '../deferred'
-
-/**
- * Replay order of transactions: creation time, then transaction id. A full
- * replay sorts by it (SortedMap breaks a creation-time tie by key), so the
- * incremental pick must use it too.
- */
-function compareReplayOrder(
-  a: Transaction<any>,
-  b: Transaction<any>,
-): number {
-  return a.compareCreatedAt(b) || compareKeys(a.id, b.id)
-}
 
 type PendingSyncOperation<
   T extends object,
@@ -798,7 +785,7 @@ export class CollectionStateManager<
       (transaction.state === `pending` || transaction.state === `persisting`) &&
       !this.discardedTransactions.has(transaction) &&
       (!this.newestActiveTransaction ||
-        compareReplayOrder(transaction, this.newestActiveTransaction) > 0)
+        transaction.compareCreatedAt(this.newestActiveTransaction) > 0)
     ) {
       this.newestActiveTransaction = transaction
     }
