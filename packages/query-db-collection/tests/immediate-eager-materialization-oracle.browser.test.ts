@@ -1,14 +1,14 @@
 /** Real Chromium receives the same synchronous eager materialization judgment. */
 import { afterAll, beforeAll } from 'vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
-import { immediateEagerMaterializationOptions } from '../../query-db-collection/tests/immediate-eager-materialization-oracle'
 import {
   captureBrowserHistory,
   startAdapterChromium,
-} from '../tests/adapter-chromium-host'
-import { deliverQueryHistory } from './query-ownership-browser-support'
-import type { QueryReceivingResult } from './query-ownership-browser-support'
-import type { ImmediateMaterializationHistory } from '../../query-db-collection/tests/immediate-eager-materialization-oracle'
+} from '../../browser-db-sqlite-persistence/tests/adapter-chromium-host'
+import { deliverQueryHistory } from '../../browser-db-sqlite-persistence/e2e/query-ownership-browser-support'
+import { immediateEagerMaterializationOptions } from './immediate-eager-materialization-oracle'
+import type { QueryReceivingResult } from '../../browser-db-sqlite-persistence/e2e/query-ownership-browser-support'
+import type { ImmediateMaterializationHistory } from './immediate-eager-materialization-oracle'
 
 let browser: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
 beforeAll(async () => {
@@ -41,7 +41,7 @@ const options = immediateEagerMaterializationOptions(async (h, id, observe) => {
   deliverQueryHistory(result, observe)
 }, 'chromium')
 oracleProperty({
-  owns: ['../query-db-collection/src/query.ts#queryCollectionOptions'],
+  owns: ['src/query.ts#queryCollectionOptions'],
   ...options,
   id: 'query.immediate-eager-materialization.chromium-opfs',
   check: (h, trace, expected) => options.check(h, trace, expected),

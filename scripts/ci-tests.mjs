@@ -67,6 +67,10 @@ const receiver = (file, part) => ({
 const trailBaseReceiver = {
   config: `packages/trailbase-db-collection/vitest.browser-oracles.config.ts`,
 }
+// Query's Chromium receiver is likewise the only file in its own config.
+const queryReceiver = {
+  config: `packages/query-db-collection/vitest.browser-oracles.config.ts`,
+}
 const powersync = `@tanstack/powersync-db-collection`
 const direct = `@tanstack/powersync-direct-db-collection`
 const electric = `@tanstack/electric-db-collection`
@@ -247,7 +251,7 @@ const packageJobs = {
     receiver(`e2e/powersync-direct-startup-oracle.browser.test.ts`), // 23
     receiver(`tests/opfs-fixture-cleanup.test.ts`), // 17
     receiver(`tests/trailbase-browser-fidelity.test.ts`), // 6
-    receiver(`e2e/query-immediate-cache-oracle.browser.test.ts`), // 3
+    queryReceiver, // 3
   ],
   'adapter-browser-3': [
     receiver(`e2e/persisted-source-fifo-oracle.browser.test.ts`, `random`), // 695

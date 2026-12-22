@@ -25,10 +25,6 @@ for (const { adapter, config } of [
     adapter: `rxdb`,
     config: {
       property: `adapter-conformance.persisted-baseline-lifecycle.rxdb.chromium-opfs`,
-      owns: [
-        `src/browser-persistence.ts`,
-        `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`,
-      ],
       defaultRuns: 24,
       streamFailure: true,
     },
@@ -37,38 +33,42 @@ for (const { adapter, config } of [
     adapter: `powersync`,
     config: {
       property: `adapter-conformance.persisted-baseline-lifecycle.powersync.chromium-opfs`,
-      owns: [
-        `src/browser-persistence.ts`,
-        `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`,
-      ],
       defaultRuns: 24,
       streamFailure: false,
     },
   },
 ] as const) {
-  registerBaselineLifecycle(config, (history, id) =>
-    captureBrowserHistory(host!, () =>
-      host!.page.evaluate(
-        async ({ adapter: name, history: h, id: key, candidate }) => {
-          const receive = (
-            window as unknown as {
-              runBaselineLifecycle: (
-                adapter: typeof name,
-                history: typeof h,
-                id: string,
-                candidate: boolean,
-              ) => Promise<BaselineLifecycleObservation>
-            }
-          ).runBaselineLifecycle
-          return receive(name, h, key, candidate)
-        },
-        {
-          adapter,
-          history,
-          id,
-          candidate: process.env.TANSTACK_DB_BASELINE_EXPECT_HYDRATE !== `0`,
-        },
+  registerBaselineLifecycle(
+    {
+      ...config,
+      owns: [
+        `src/browser-persistence.ts`,
+        `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`,
+      ],
+    },
+    (history, id) =>
+      captureBrowserHistory(host!, () =>
+        host!.page.evaluate(
+          async ({ adapter: name, history: h, id: key, candidate }) => {
+            const receive = (
+              window as unknown as {
+                runBaselineLifecycle: (
+                  adapter: typeof name,
+                  history: typeof h,
+                  id: string,
+                  candidate: boolean,
+                ) => Promise<BaselineLifecycleObservation>
+              }
+            ).runBaselineLifecycle
+            return receive(name, h, key, candidate)
+          },
+          {
+            adapter,
+            history,
+            id,
+            candidate: process.env.TANSTACK_DB_BASELINE_EXPECT_HYDRATE !== `0`,
+          },
+        ),
       ),
-    ),
   )
 }

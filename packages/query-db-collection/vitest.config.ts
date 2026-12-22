@@ -2,7 +2,8 @@ import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
   test: {
-    exclude: [`e2e/**`, `**/node_modules/**`],
+    // The Chromium receivers run under vitest.browser-oracles.config.ts.
+    exclude: [`e2e/**`, `**/node_modules/**`, `**/*-oracle.browser.test.ts`],
     typecheck: {
       enabled: true,
       include: [`tests/**/*.test.ts`],
@@ -29,6 +30,8 @@ export default defineConfig({
         `tests/optimistic-ordered-refetch-oracle.test.ts`,
         `tests/refetch-ordered-prefix-oracle.test.ts`,
         `tests/mutation-handler-types-oracle.test.ts`,
+        // The Chromium receiver runs under vitest.browser-oracles.config.ts.
+        `tests/*-oracle.browser.test.ts`,
       ],
     },
   },
