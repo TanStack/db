@@ -1,5 +1,27 @@
 // @vitest-environment node
-/** The Node suite and Chromium share one grammar, model and comparison. */
+/**
+ * This oracle owns, for six sync adapters in Chromium over worker/OPFS
+ * storage, the promise that an exact ordered demand which settled online with
+ * durable rows can settle from those rows after storage close and reopen, and
+ * that no other demand earns that coverage. It owns the options factory of
+ * the Query, Electric, PowerSync, TrailBase, Convex and Supabase adapters and
+ * the core `persisted.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(({ row }) => row.rank).limit(2)).preload()
+ *   // → after reopen, fulfills from the saved rows when its own wait passes or its upstream fails, if that exact demand settled online with durable rows
+ *   // → gets no such coverage from an overlapping, unfinished, failed or never-requested earlier demand
+ *   // → a source change applies to the restored rows and to SQLite
+ *   // → after a value update the window stays covered; after a change in window membership it is not covered on the next restore, until it settles online again
+ * ```
+ *
+ * The Node suite and Chromium share one grammar, model and comparison.
+ * `db-adapter-conformance/tests/persisted-demand-receiving-oracle-suite.ts`
+ * states the law and its limits, and the primary persisted demand coverage
+ * model owns the expected readiness and rows. This receiver adds each actual
+ * adapter SDK in Chromium over controlled provider input and closed and
+ * reopened worker/OPFS storage.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { registerPersistedDemandReceiving } from '../../db-adapter-conformance/tests/persisted-demand-receiving-oracle-suite'
 import {

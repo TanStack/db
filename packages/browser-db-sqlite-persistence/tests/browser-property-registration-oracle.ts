@@ -1,3 +1,18 @@
+/**
+ * This module owns no product law: it registers the Browser coordinator
+ * owners' existing generated campaigns through `oracleProperty`. Each
+ * registration takes the `owns` list its caller passes, unchanged.
+ *
+ * ```ts
+ * registerBrowserProperty(arbitrary, { id, owns, runs, fixedSeed }, statement, judge) // → one oracleProperty with that id, owns list, run budget and seed
+ * registerBrowserProperty(arbitrary, { id, owns, runs, fixedSeed, examples }, statement, judge) // → also replays the examples under the `retained` cell id
+ * ```
+ *
+ * The caller's judge keeps its independent model and comparisons at its
+ * original checkpoints; the law statement, authority and limits stay the
+ * caller's. This module adds no coverage. It also keeps the former
+ * package-specific replay spellings working through `browserReplayAlias`.
+ */
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe } from 'vitest'
 import {
