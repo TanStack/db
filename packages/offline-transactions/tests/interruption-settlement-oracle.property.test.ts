@@ -1,30 +1,22 @@
-import fc from 'fast-check'
-import { vi } from 'vitest'
-import { NonRetriableError } from '../src/types'
-import {
-  differs,
-  oracleProperty,
-  pass,
-  scheduleFrom,
-  violation,
-  withinTurns,
-} from '../../db/tests/oracle-property'
-import { FakeStorageAdapter, createTestOfflineEnvironment } from './harness'
-import {
-  captureUnhandledRejections,
-  cleanupOfflineOracle,
-} from './oracle-lifecycle'
-import type { Observation } from '../../db/tests/oracle-property'
-import type { OnlineDetector } from '../src/types'
-import type { TestItem } from './harness'
-import './interruption-handoff-oracle'
-import './settled-id-window-oracle'
-import './executor-api-oracle'
-import './executor-lifecycle-oracle'
-
 /**
  * # Does an interruption at any point keep each offline transaction's
  * settlement and durable ownership?
+ *
+ * This oracle owns the commit pipeline's behavior under one interruption at
+ * any point, checked on outbox writes, provider calls, commit results and
+ * stored keys at commit, and the outbox after recovery. It owns
+ * `src/OfflineExecutor.ts`, including `startOfflineExecutor` and
+ * `OfflineExecutor`'s `createOfflineTransaction`, `createOfflineAction`,
+ * `waitForTransactionCompletion`, `resolveTransaction`, `rejectTransaction`,
+ * `registerRestorationTransaction` and `dispose`.
+ *
+ * ```ts
+ * tx.commit()  // → rejects with NonRetriableError and never reaches the provider, when it was not durably admitted
+ *              // → no provider call between the interruption and recovery
+ *              // → reaches the provider exactly once across both executors, in commit order
+ *              // → settles with its provider outcome after leadership returns or the detector goes online
+ *              // → fulfils only once its outbox row is gone; the outbox is empty after recovery
+ * ```
  *
  * Contract and source: the README and the settlement and leadership oracles.
  * Leadership loss, disposal, and going offline fence new provider work; issued
@@ -90,6 +82,29 @@ import './executor-lifecycle-oracle'
  * generated: exactly-once execution across independent leaders is not
  * promised.
  */
+import fc from 'fast-check'
+import { vi } from 'vitest'
+import { NonRetriableError } from '../src/types'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  scheduleFrom,
+  violation,
+  withinTurns,
+} from '../../db/tests/oracle-property'
+import { FakeStorageAdapter, createTestOfflineEnvironment } from './harness'
+import {
+  captureUnhandledRejections,
+  cleanupOfflineOracle,
+} from './oracle-lifecycle'
+import type { Observation } from '../../db/tests/oracle-property'
+import type { OnlineDetector } from '../src/types'
+import type { TestItem } from './harness'
+import './interruption-handoff-oracle'
+import './settled-id-window-oracle'
+import './executor-api-oracle'
+import './executor-lifecycle-oracle'
 
 // ---------------------------------------------------------------------------
 // History

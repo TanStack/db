@@ -1,20 +1,17 @@
-import { afterEach, beforeEach, expect, vi } from 'vitest'
-import { NonRetriableError } from '../src/types'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import { FakeStorageAdapter, createTestOfflineEnvironment } from './harness'
-import {
-  atOracleCheckpoint,
-  cleanupOfflineOracle,
-  useControlledClock,
-} from './oracle-lifecycle'
-
 /**
  * # May a false browser online hint strand a visible tab's durable work?
+ *
+ * This oracle owns an elected web executor's attempt of persisted work under a
+ * false browser online hint, checked on the provider calls, the outbox and the
+ * commit promise at the hidden and visible cuts. It owns `OfflineExecutor`'s
+ * `getOnlineDetector`, `createOfflineTransaction` and `peekOutbox`.
+ *
+ * ```ts
+ * executor.createOfflineTransaction({ mutationFnName }).commit() // → no provider call, one outbox row, commit pending, when the tab is hidden and navigator.onLine is false
+ * document.dispatchEvent(new Event('visibilitychange'))          // → one provider call with the row's idempotencyKey, when the tab is now visible
+ * executor.getOnlineDetector().notifyOnline()                    // → the same one provider call, when the tab is now visible
+ * executor.peekOutbox()                                          // → [], and the commit fulfilled, after the provider succeeds
+ * ```
  *
  * Contract: an elected web executor may attempt persisted work when its tab is
  * visible, even if the browser's connectivity hint is false. A hidden tab with
@@ -42,6 +39,21 @@ import {
  * macrotask turns real), so a checkpoint that a retry backoff would end
  * fails at its virtual bound at once.
  */
+import { afterEach, beforeEach, expect, vi } from 'vitest'
+import { NonRetriableError } from '../src/types'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import { FakeStorageAdapter, createTestOfflineEnvironment } from './harness'
+import {
+  atOracleCheckpoint,
+  cleanupOfflineOracle,
+  useControlledClock,
+} from './oracle-lifecycle'
+
 function expectedAt(phase: `hidden` | `visible`): {
   providerCalls: number
   outboxEntries: number

@@ -1,67 +1,18 @@
-import { isDeepStrictEqual } from 'node:util'
-import fc from 'fast-check'
-import { vi } from 'vitest'
-import { KeyScheduler } from '../src/executor/KeyScheduler'
-import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
-import { BASE_TIME, createTransaction } from './key-scheduler-support'
-import type { Observation } from '../../db/tests/oracle-property'
-import type { OfflineTransaction } from '../src/types'
-
-type Command =
-  | {
-      type: `schedule`
-      slot: number
-      createdAt: number
-      delay: number
-      payload: number
-    }
-  | { type: `getNext` }
-  | { type: `start` }
-  | { type: `complete` }
-  | { type: `fail` }
-  | { type: `retry`; delay: number; payload: number }
-  | { type: `retryRemoved`; delay: number; payload: number }
-  | { type: `release` }
-  | { type: `bulkUpdate`; payload: number; reset: boolean }
-  | { type: `remove`; ids: Array<string> }
-  | { type: `advance`; duration: number }
-  | { type: `clear` }
-
-type LedgerEntry = {
-  transaction: OfflineTransaction
-  sequence: number
-}
-
-type Model = {
-  now: number
-  nextSequence: number
-  pending: Array<LedgerEntry>
-  activeId?: string
-  retryableId?: string
-}
-
-// retryableId is the driver-only failed transaction awaiting its retry update;
-// it is not scheduler state. sequence records the insertion-order tie breaker
-// for equal creation times without relying on the runtime sort implementation.
-
-type Snapshot = {
-  next?: {
-    id: string
-    payload: unknown
-  }
-  pending: Array<{
-    id: string
-    createdAt: number
-    nextAttemptAt: number
-    retryCount: number
-    payload: unknown
-  }>
-  pendingCount: number
-  runningCount: number
-}
-
 /**
  * # Which offline transaction may run next?
+ *
+ * This oracle owns `KeyScheduler`'s single serial FIFO queue, checked after
+ * every scheduler call on the next eligible transaction, the ordered pending
+ * records, the counts, and what `schedule` and a removal return. It owns
+ * `src/executor/KeyScheduler.ts`.
+ *
+ * ```ts
+ * scheduler.schedule(tx)                    // → false, when tx.id is already pending
+ * scheduler.getNext()                       // → the oldest pending transaction by createdAt, then scheduling order, once its nextAttemptAt passed
+ *                                           // → undefined, while a transaction runs or the FIFO head is delayed
+ * scheduler.removePendingTransactions(ids)  // → the requested pending IDs other than the active one
+ * scheduler.clear()                         // → no pending or running work, and the scheduler accepts new work
+ * ```
  *
  * Contract and source: the established KeyScheduler FIFO tests and
  * TransactionExecutor calling order require one globally serial queue. Equal
@@ -145,6 +96,67 @@ type Snapshot = {
  * reset reaches every record. Keeping the first record on a duplicate schedule
  * awaits a maintainer decision.
  */
+import { isDeepStrictEqual } from 'node:util'
+import fc from 'fast-check'
+import { vi } from 'vitest'
+import { KeyScheduler } from '../src/executor/KeyScheduler'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import { BASE_TIME, createTransaction } from './key-scheduler-support'
+import type { Observation } from '../../db/tests/oracle-property'
+import type { OfflineTransaction } from '../src/types'
+
+type Command =
+  | {
+      type: `schedule`
+      slot: number
+      createdAt: number
+      delay: number
+      payload: number
+    }
+  | { type: `getNext` }
+  | { type: `start` }
+  | { type: `complete` }
+  | { type: `fail` }
+  | { type: `retry`; delay: number; payload: number }
+  | { type: `retryRemoved`; delay: number; payload: number }
+  | { type: `release` }
+  | { type: `bulkUpdate`; payload: number; reset: boolean }
+  | { type: `remove`; ids: Array<string> }
+  | { type: `advance`; duration: number }
+  | { type: `clear` }
+
+type LedgerEntry = {
+  transaction: OfflineTransaction
+  sequence: number
+}
+
+type Model = {
+  now: number
+  nextSequence: number
+  pending: Array<LedgerEntry>
+  activeId?: string
+  retryableId?: string
+}
+
+// retryableId is the driver-only failed transaction awaiting its retry update;
+// it is not scheduler state. sequence records the insertion-order tie breaker
+// for equal creation times without relying on the runtime sort implementation.
+
+type Snapshot = {
+  next?: {
+    id: string
+    payload: unknown
+  }
+  pending: Array<{
+    id: string
+    createdAt: number
+    nextAttemptAt: number
+    retryCount: number
+    payload: unknown
+  }>
+  pendingCount: number
+  runningCount: number
+}
 
 // Seven slots `tx-0` to `tx-6`, and slot 7 for `missing`, the ID that replay
 // snapshots name without the scheduler holding it. Production has no pending
