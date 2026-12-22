@@ -38,6 +38,7 @@
  */
 import { createClient } from '@supabase/supabase-js'
 import {
+  avg,
   createCollection,
   localOnlyCollectionOptions,
   queryOnce,
@@ -52,6 +53,7 @@ import {
   buildQuery,
   conversions,
   expectSameOutcome,
+  makeRowsCollection,
   projectToAliases,
   registerQueryOnceAggregateOracle,
   seedRows,
@@ -572,7 +574,7 @@ registerQueryOnceAggregateOracle({
     `src/query-once.ts#experimental_queryOnce`,
     `src/db.ts#createSupabaseConfig`,
   ],
-  limits: `Select aliases only, one controlled PostgREST table with SQL semantics for its filters and aggregates and a two-row response cap, no text min/max or grouped aggregates, no real collation.`,
+  limits: `Select aliases only, one controlled PostgREST table with SQL semantics for its filters and aggregates and a two-row response cap, no grouped aggregates, no real collation.`,
   receiver: controlledReceiver,
 })
 
@@ -746,6 +748,131 @@ oracleProperty({
         trace.map((entry) =>
           entry.checkpoint === `settled`
             ? { ...entry, value: { ...(entry.value as object), requests: 1 } }
+            : entry,
+        ),
+    },
+  ],
+})
+
+// ── A contradictory aggregate row ───────────────────────────────────
+//
+// The server path reads an average as a sum and the count of the values it
+// added. A non-null sum means at least one value, so a row whose count is
+// missing, zero, or null beside it contradicts itself: the provider broke
+// its contract. AGENTS.md ("Separate Valid Edge Cases from Contract
+// Contradictions") requires rejecting at the boundary, not publishing the
+// NaN or Infinity that dividing by it gives. This PostgREST double answers
+// every aggregate select with such a row, so it judges only that rejection.
+
+const FAULTS = [`missing count`, `zero count`, `null count`] as const
+type Fault = (typeof FAULTS)[number]
+const contradictionHistory = fc.record({
+  fault: fc.constantFrom(...FAULTS),
+  column: fc.constantFrom(`id` as const, `score` as const),
+  rows: fc.integer({ min: 1, max: 4 }),
+  sum: fc.integer({ min: -6, max: 6 }),
+})
+type ContradictionHistory =
+  typeof contradictionHistory extends fc.Arbitrary<infer T> ? T : never
+
+const contradictoryRow = ({ fault, rows, sum }: ContradictionHistory) => ({
+  a: rows,
+  a0: sum,
+  ...(fault === `missing count`
+    ? {}
+    : { b0: fault === `zero count` ? 0 : null }),
+})
+
+oracleProperty({
+  id: `supabase.query-once-aggregate.contradiction`,
+  owns: [`src/query-once.ts#experimental_queryOnce`],
+  law: {
+    statement: `For every server aggregate response in which an average's sum is not null but the count of its values is missing, zero, or null, experimental_queryOnce rejects.`,
+    authority: `AGENTS.md, "Separate Valid Edge Cases from Contract Contradictions": a contradictory collaborator signal is an invariant violation, rejected at the boundary.`,
+    limits: `One avg over a plain column of an on-demand collection, answered by a PostgREST double that returns only the contradictory row; a contradiction in count or sum alone is not generated.`,
+  },
+  histories: {
+    arbitrary: contradictionHistory,
+    runs: 20,
+    fixedSeeds: [20261221],
+    states: [...FAULTS],
+    constructed: FAULTS.map((fault) => ({
+      name: fault,
+      enters: [fault],
+      build: (history: ContradictionHistory) => ({ ...history, fault }),
+    })),
+  },
+  model: () => ({ rejects: true }),
+  driver: async (history, observe) => {
+    observe(`reach`, history.fault satisfies Fault)
+    const { collection, supabase } = makeRowsCollection(
+      {
+        seed: () => Promise.resolve(),
+        client: () => ({
+          supabase: createClient(`http://localhost:54321`, `test-key`, {
+            auth: {
+              persistSession: false,
+              storageKey: `supabase-contradiction-${serial++}`,
+            },
+            global: {
+              fetch: (input) => {
+                const url = new URL(
+                  input instanceof Request ? input.url : String(input),
+                )
+                const aggregate = /\.(sum|count)\(\)/.test(
+                  url.searchParams.get(`select`) ?? ``,
+                )
+                return Promise.resolve(
+                  Response.json(aggregate ? [contradictoryRow(history)] : []),
+                )
+              },
+            },
+          }),
+          requests: [],
+        }),
+      },
+      `on-demand`,
+    )
+    try {
+      const outcome = await settle(() =>
+        experimental_queryOnce(
+          (q) =>
+            q
+              .from({ row: collection })
+              .select(({ row }) => ({ mean: avg(row[history.column]) })),
+          supabase,
+        ),
+      )
+      observe(`settled`, { ok: outcome.ok })
+    } finally {
+      await collection.cleanup()
+    }
+  },
+  check: (_history, trace) => {
+    const result = trace.find(({ checkpoint }) => checkpoint === `settled`)
+    if (!result)
+      return violation(
+        `settled`,
+        `missing query outcome`,
+        `contradiction rejects`,
+      )
+    return (result.value as { ok: boolean }).ok
+      ? violation(
+          `settled`,
+          `the query fulfilled with a contradictory average`,
+          `contradiction rejects`,
+        )
+      : pass
+  },
+  calibrations: [
+    {
+      name: `a fulfilled contradictory average is rejected`,
+      history: { constructed: `zero count` },
+      law: `contradiction rejects`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `settled`
+            ? { ...entry, value: { ok: true } }
             : entry,
         ),
     },

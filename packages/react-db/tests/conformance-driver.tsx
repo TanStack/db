@@ -3,10 +3,10 @@
  *
  * Everything realm-sensitive — collection creation and query operators — is
  * imported here (React package's `@tanstack/db`) and handed to the shared
- * scenarios, so instances match what this package's `useLiveQuery` expects.
+ * oracles, so instances match what this package's `useLiveQuery` expects.
  *
- * It states no expected results: the ordinary conformance suite and the
- * conformance oracles judge what it records.
+ * It states no expected results: the conformance oracles judge what it
+ * records.
  */
 import { act, renderHook } from '@testing-library/react'
 import { Suspense, useLayoutEffect } from 'react'

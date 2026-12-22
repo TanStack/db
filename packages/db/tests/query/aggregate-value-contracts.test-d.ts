@@ -1,35 +1,25 @@
 import { describe, expectTypeOf, test } from 'vitest'
 import { createLiveQueryCollection } from '../../src/query/index.js'
 import { createCollection } from '../../src/collection/index.js'
-import {
-  add,
-  avg,
-  coalesce,
-  count,
-  eq,
-  max,
-  min,
-  sum,
-} from '../../src/query/builder/functions.js'
+import { avg, max, min, sum } from '../../src/query/builder/functions.js'
 import { mockSyncCollectionOptions } from '../utils.js'
-import type { Aggregate, BasicExpression } from '../../src/query/ir.js'
+import type { Aggregate } from '../../src/query/ir.js'
 import type { RefProxy } from '../../src/query/builder/ref-proxy.js'
 import type { RefLeaf } from '../../src/query/builder/types.js'
-import type { OutputWithVirtual } from '../utils.js'
 
 /**
- * Which values may cross the public aggregate-builder boundary, and which
- * result type does each accepted value produce?
+ * Which values may cross the public aggregate-builder boundary?
  *
  * Contract and laws:
- * - `sum` and `avg` accept numeric values, expressions, and query refs. They
- *   return `Aggregate<number>` because the runtime reduces them to numbers.
- * - `min` and `max` accept number, string, bigint, or Date domains. Their
- *   result preserves the accepted value domain.
+ * - `sum` and `avg` accept numeric values, expressions, and query refs.
+ * - `min` and `max` accept number, string, bigint, or Date domains.
  * - A nullable wrapper remains valid when its non-nullish domain is valid.
  *   A null-only wrapper and `unknown` have no aggregate value domain.
- * - A generic helper constrained to a supported domain must forward its value
- *   through the same public overloads without widening or failing inference.
+ *
+ * The result type of each accepted call, and generic forwarders, belong to
+ * the aggregate result-type oracle (`aggregate-types-oracle.test.ts`) since
+ * the 2026-12-21 decision that an aggregate over a nullable argument may
+ * publish `undefined`.
  *
  * Production path and observation cut:
  * Calls go through the exported overloads in `query/builder/functions.ts`,
@@ -49,8 +39,6 @@ import type { OutputWithVirtual } from '../utils.js'
  * individually orderable domains such as `number | string`. Mixed-domain
  * ordering remains outside the settled contract.
  */
-type BrandedAmount = number & { readonly __brand: `amount` }
-
 type AggregateRow = {
   id: number
   group: string
@@ -75,72 +63,7 @@ const rows = createCollection(
   }),
 )
 
-const details = createCollection(
-  mockSyncCollectionOptions<{
-    id: number
-    rowId: number
-    amount: BrandedAmount
-  }>({
-    id: `aggregate-value-contract-details`,
-    getKey: (row) => row.id,
-    initialData: [],
-  }),
-)
-
 describe(`aggregate value contracts`, () => {
-  test(`numeric and orderable aggregates expose their runtime result domains`, () => {
-    const result = createLiveQueryCollection({
-      query: (q) =>
-        q
-          .from({ row: rows })
-          .groupBy(({ row }) => row.group)
-          .select(({ row }) => {
-            expectTypeOf(count(row.maybeAmount)).toEqualTypeOf<
-              Aggregate<number>
-            >()
-            expectTypeOf(sum(row.amount)).toEqualTypeOf<Aggregate<number>>()
-            expectTypeOf(avg(row.amount)).toEqualTypeOf<Aggregate<number>>()
-            expectTypeOf(sum(row.maybeAmount)).toEqualTypeOf<
-              Aggregate<number>
-            >()
-            expectTypeOf(avg(row.maybeAmount)).toEqualTypeOf<
-              Aggregate<number>
-            >()
-            expectTypeOf(min(row.label)).toEqualTypeOf<Aggregate<string>>()
-            expectTypeOf(max(row.createdAt)).toEqualTypeOf<Aggregate<Date>>()
-            expectTypeOf(min(row.sequence)).toEqualTypeOf<Aggregate<bigint>>()
-
-            return {
-              group: row.group,
-              count: count(row.maybeAmount),
-              total: sum(row.amount),
-              average: avg(row.amount),
-              maybeTotal: sum(row.maybeAmount),
-              maybeAverage: avg(row.maybeAmount),
-              firstLabel: min(row.label),
-              latest: max(row.createdAt),
-              firstSequence: min(row.sequence),
-            }
-          }),
-    })
-
-    expectTypeOf(result.toArray).toMatchTypeOf<
-      Array<
-        OutputWithVirtual<{
-          group: string
-          count: number
-          total: number
-          average: number
-          maybeTotal: number
-          maybeAverage: number
-          firstLabel: string
-          latest: Date
-          firstSequence: bigint
-        }>
-      >
-    >()
-  })
-
   test(`rejects values outside each aggregate's documented domain`, () => {
     const loose = undefined as unknown as RefLeaf<any>
     const unknownValue = undefined as unknown as RefLeaf<unknown>
@@ -173,88 +96,6 @@ describe(`aggregate value contracts`, () => {
           // @ts-expect-error null alone has no orderable value domain
           nullMinimum: min(null),
         })),
-    })
-  })
-
-  test(`supported generic wrappers compose without widening their domains`, () => {
-    const sumNumber = <T extends number>(value: T) => sum(value)
-    const sumNumericRef = <T extends RefLeaf<number | null | undefined>>(
-      value: T,
-    ) => sum(value)
-    const avgNumericExpression = <
-      T extends BasicExpression<number | null | undefined>,
-    >(
-      value: T,
-    ) => avg(value)
-    const maxOrderableValue = <T extends number | string | bigint | Date>(
-      value: T,
-    ) => max(value)
-
-    const branded = 1 as BrandedAmount
-    const nullableBrandedRef = undefined as unknown as RefLeaf<
-      BrandedAmount | null | undefined,
-      true
-    >
-    expectTypeOf(sumNumber(branded)).toEqualTypeOf<Aggregate<number>>()
-    expectTypeOf(sum(1)).toEqualTypeOf<Aggregate<number>>()
-    expectTypeOf(avg(1)).toEqualTypeOf<Aggregate<number>>()
-    expectTypeOf(sumNumericRef(nullableBrandedRef)).toEqualTypeOf<
-      Aggregate<number>
-    >()
-    expectTypeOf(avgNumericExpression(add(1, 2))).toEqualTypeOf<
-      Aggregate<number>
-    >()
-    expectTypeOf(sum(coalesce(nullableBrandedRef, 0))).toEqualTypeOf<
-      Aggregate<number>
-    >()
-    expectTypeOf(maxOrderableValue(new Date())).toEqualTypeOf<Aggregate<Date>>()
-
-    type BroadExpressionLike =
-      | Aggregate
-      | BasicExpression
-      | RefProxy<any>
-      | RefLeaf<any>
-      | string
-      | number
-      | boolean
-      | bigint
-      | Date
-      | null
-      | undefined
-      | Array<unknown>
-
-    const unsupportedBroadForwarder = <T extends BroadExpressionLike>(
-      value: T,
-    ) => {
-      // @ts-expect-error an unconstrained expression may not be numeric
-      sum(value)
-      // @ts-expect-error an unconstrained expression may not be numeric
-      avg(value)
-      // @ts-expect-error an unconstrained expression may not be orderable
-      min(value)
-      // @ts-expect-error an unconstrained expression may not be orderable
-      max(value)
-    }
-
-    expectTypeOf(unsupportedBroadForwarder).toBeFunction()
-  })
-
-  test(`left-join nullable branded refs remain valid numeric inputs`, () => {
-    createLiveQueryCollection({
-      query: (q) =>
-        q
-          .from({ row: rows })
-          .leftJoin({ detail: details }, ({ row, detail }) =>
-            eq(row.id, detail.rowId),
-          )
-          .groupBy(({ row }) => row.group)
-          .select(({ row, detail }) => {
-            expectTypeOf(sum(detail.amount)).toEqualTypeOf<Aggregate<number>>()
-            return {
-              group: row.group,
-              total: sum(detail.amount),
-            }
-          }),
     })
   })
 })

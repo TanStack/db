@@ -6,8 +6,8 @@
  * the root. Reads happen after `flushSync()`. Realm-sensitive pieces come from
  * Svelte's `@tanstack/db`.
  *
- * It states no expected results: the ordinary conformance suite and the
- * conformance oracles judge what it records.
+ * It states no expected results: the conformance oracles judge what it
+ * records.
  */
 import {
   BTreeIndex,

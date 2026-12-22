@@ -183,7 +183,14 @@ function captureSubset(
     return invalid()
   let cursor: LoadSubsetOptions[`cursor`]
   if (raw.cursor !== undefined) {
-    const value = record(raw.cursor, [`whereFrom`, `whereCurrent`, `lastKey`])
+    // `boundary` is the leading order value that both expressions are built
+    // from. A server that translates the expressions may ignore it.
+    const value = record(raw.cursor, [
+      `whereFrom`,
+      `whereCurrent`,
+      `lastKey`,
+      `boundary`,
+    ])
     if (value.lastKey !== undefined && !numeric(value.lastKey)) return invalid()
     cursor = {
       whereFrom: expression(value.whereFrom, `boolean`),

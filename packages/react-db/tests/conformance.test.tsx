@@ -1,11 +1,7 @@
 /**
- * React run of the shared live-query conformance suite: the ordinary
- * scenarios that have not moved into conformance oracles yet, and React's
- * first-commit publication examples. The driver lives in
- * conformance-driver.tsx; conformance-oracle.test.tsx registers the
- * conformance oracles with the same drivers.
- *
- * All registered scenarios must pass; the driver has no whole-test waivers.
+ * Ordinary React examples that stay beside the shared conformance oracles.
+ * The driver lives in conformance-driver.tsx; conformance-oracle.test.tsx
+ * registers every conformance oracle with it.
  */
 import { renderHook } from '@testing-library/react'
 import { useLayoutEffect } from 'react'
@@ -13,12 +9,7 @@ import { createCollection } from '@tanstack/db'
 import { expect, it } from 'vitest'
 import { mockSyncCollectionOptions } from '../../db/tests/utils'
 import { useLiveQuery } from '../src/useLiveQuery'
-import { runSuite } from '../../db/tests/conformance/suite'
-import {
-  makeHandle,
-  reactDependencyListDriver,
-  reactDriver,
-} from './conformance-driver'
+import { makeHandle } from './conformance-driver'
 import type { ConformanceResult } from '../../db/tests/conformance/contract'
 
 let sourceSeq = 0
@@ -37,8 +28,6 @@ function makeSource<T extends { id: string }>(initialData: ReadonlyArray<T>) {
   }
 }
 
-runSuite(reactDriver)
-runSuite(reactDependencyListDriver)
 it(`publishes a synchronous ordered limit in the first layout commit`, async () => {
   const source = makeSource([
     { id: `1`, rank: 1 },

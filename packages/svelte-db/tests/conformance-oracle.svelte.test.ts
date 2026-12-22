@@ -24,6 +24,9 @@
 import { DbClient } from '@tanstack/db'
 import { afterAll } from 'vitest'
 import { registerBindingRowsOracle } from '../../db/tests/conformance/binding-rows-oracle'
+import { registerIndexingConfigOracle } from '../../db/tests/conformance/indexing-config-oracle'
+import { registerPublicFieldOracle } from '../../db/tests/conformance/public-field-oracle'
+import { registerRowSnapshotOracle } from '../../db/tests/conformance/row-snapshot-oracle'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
 import {
   registerQueryIdentityOracle,
@@ -52,6 +55,15 @@ registerStatusOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
 registerBindingRowsOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerIndexingConfigOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerRowSnapshotOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerPublicFieldOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
 registerQueryIdentityOracle(svelteDriver, {
