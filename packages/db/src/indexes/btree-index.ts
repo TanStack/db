@@ -225,7 +225,7 @@ export class BTreeIndex<
     reversed: boolean,
   ): Array<TKey> {
     const result: Array<TKey> = []
-    if (n <= 0) return result
+    if (!(n > 0)) return result
     this.orderedEntries.forEachFrom(from, reversed, (_sortKey, group) => {
       if (group.keys.size === 1) {
         const key = group.representativeKey
