@@ -7,13 +7,13 @@ import {
 } from '../query/builder/ref-proxy.js'
 import { codedMessage, devBuild } from '../error-message.js'
 import { getBuilderFromConfig } from '../query/live/collection-registry.js'
-import { equalityConjunct, equalityKey } from '../query/equality-conjunct.js'
+import { equalityConjunct, equalityValue } from '../query/equality-conjunct.js'
 import { getPropRefPropertyPath } from '../query/ir.js'
 import { CollectionSubscription } from './subscription.js'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type { ChangeMessage, SubscribeChangesOptions } from '../types'
 import type { BasicExpression } from '../query/ir.js'
-import type { EqualityConjunct } from '../query/equality-conjunct.js'
+import type { EqualityValue } from '../query/equality-conjunct.js'
 import type { CollectionLifecycleManager } from './lifecycle.js'
 import type { CollectionSyncManager } from './sync.js'
 import type { CollectionEventsManager } from './events.js'
@@ -28,17 +28,17 @@ export type PublicationDeferral = {
 
 type EqualityRouteGroup = {
   path: Array<string>
-  buckets: Map<string, Set<CollectionSubscription>>
+  buckets: Map<EqualityValue, Set<CollectionSubscription>>
 }
 
 type SubscriptionRouteEntry = {
   pathKey?: string
-  literalKey?: string
+  value?: EqualityValue
 }
 
 function extractLeadingEqualityConjunct(
   expr: BasicExpression<boolean> | undefined,
-): EqualityConjunct | undefined {
+): ReturnType<typeof equalityConjunct> {
   if (!expr || expr.type !== `func`) return undefined
   if (expr.name === `eq`) {
     const literal =
@@ -68,7 +68,7 @@ function extractLeadingEqualityConjunct(
 function readPlainEqualityKey(
   row: Record<string, unknown>,
   path: Array<string>,
-): { safe: true; key: string | undefined } | { safe: false } {
+): { safe: true; key: EqualityValue | undefined } | { safe: false } {
   let current: unknown = row
   for (const segment of path) {
     if (current === null || typeof current !== `object`) {
@@ -89,7 +89,7 @@ function readPlainEqualityKey(
     }
   }
   try {
-    return { safe: true, key: equalityKey(current) }
+    return { safe: true, key: equalityValue(current) }
   } catch {
     return { safe: true, key: undefined }
   }
@@ -355,15 +355,15 @@ export class CollectionChangesManager<
       group = { path: conjunct.path, buckets: new Map() }
       this.equalityRoutes.set(pathKey, group)
     }
-    let bucket = group.buckets.get(conjunct.literalKey)
+    let bucket = group.buckets.get(conjunct.value)
     if (!bucket) {
       bucket = new Set()
-      group.buckets.set(conjunct.literalKey, bucket)
+      group.buckets.set(conjunct.value, bucket)
     }
     bucket.add(subscription)
     this.subscriptionRoutes.set(subscription, {
       pathKey,
-      literalKey: conjunct.literalKey,
+      value: conjunct.value,
     })
   }
 
@@ -378,10 +378,10 @@ export class CollectionChangesManager<
       return
     }
     const group = this.equalityRoutes.get(entry.pathKey)
-    const bucket = group?.buckets.get(entry.literalKey!)
+    const bucket = group?.buckets.get(entry.value!)
     if (bucket) {
       bucket.delete(subscription)
-      if (bucket.size === 0) group!.buckets.delete(entry.literalKey!)
+      if (bucket.size === 0) group!.buckets.delete(entry.value!)
       if (group!.buckets.size === 0) this.equalityRoutes.delete(entry.pathKey)
     }
   }
@@ -468,7 +468,7 @@ export class CollectionChangesManager<
               routedUnsafe = true
               break
             }
-            const addBucket = (key: string | undefined) => {
+            const addBucket = (key: EqualityValue | undefined) => {
               if (key === undefined) return
               const subs = buckets.get(key)
               if (!subs) return
@@ -516,7 +516,7 @@ export class CollectionChangesManager<
               routedUnsafe = true
               break
             }
-            const collect = (key: string | undefined) => {
+            const collect = (key: EqualityValue | undefined) => {
               if (key === undefined) return
               const subs = buckets.get(key)
               if (!subs) return

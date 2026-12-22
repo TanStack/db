@@ -85,6 +85,7 @@ import {
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
+  rethrowOracleFailure,
 } from './oracle-assertion-adapter.js'
 import {
   FRESH_OBJECT,
@@ -200,11 +201,15 @@ function applyOperation(
   original: Row,
   operation: Operation,
   drafts: Array<Row>,
+  assigned?: Array<object>,
 ) {
   switch (operation.kind) {
-    case `set`:
-      draft[operation.field] = domainValue(operation.value)
+    case `set`: {
+      const value = domainValue(operation.value)
+      draft[operation.field] = value
+      if (value && typeof value === `object`) assigned?.push(value)
       break
+    }
     case `define`:
       Object.defineProperty(draft, operation.field, {
         value: domainValue(operation.value),
@@ -522,6 +527,7 @@ class CallbackError extends Error {}
 
 function runHistory(history: History): void {
   const originals = history.rows.map(buildRow)
+  const assigned: Array<object> = []
   // A revert reads the row the tracker was given.
   const run = (rows: Array<Row>) => (drafts: Array<Row> | Row) => {
     const list = Array.isArray(drafts) ? drafts : [drafts]
@@ -529,7 +535,7 @@ function runHistory(history: History): void {
     list.forEach((draft, index) => {
       for (const operation of history.operations[index]!) {
         if (applied++ === history.throwAfter) throw new CallbackError()
-        applyOperation(draft, rows[index]!, operation, list)
+        applyOperation(draft, rows[index]!, operation, list, assigned)
       }
     })
     if (applied === history.throwAfter) throw new CallbackError()
@@ -586,7 +592,20 @@ function runHistory(history: History): void {
   oracleAssertion(`flat rows take the flat path`, () =>
     expect(flat, `flat rows take the flat path`).toBeDefined(),
   )
-  const proxy = track.proxy()
+  // The model completed this callback. A rejected draft has no patch
+  // and must fail the comparison at the same checkpoint.
+  let proxy: ReturnType<typeof track.proxy>
+  try {
+    proxy = track.proxy()
+  } catch (error) {
+    rethrowOracleFailure(error)
+    return oracleAssertion(`proxy returns a patch`, () => {
+      expect.fail(`Expected a patch, got ${String(error)}`)
+    })
+  }
+  // The model retains the values at return. A later edit through the
+  // caller's object must leave both patches at that same value.
+  for (const value of assigned) Reflect.set(value, `nested`, 2)
   oracleAssertion(`flat vs model`, () =>
     expect(normalize(flat), `flat vs model`).toStrictEqual(normalize(model)),
   )
@@ -600,6 +619,8 @@ describe(`flat change tracking oracle`, () => {
   // back, so one enumerated property replays them through the same helper.
   oracleProperty({
     id: `flat-change-tracking.pinned`,
+    // Primitive writes cannot change a sibling through a nested alias.
+    work: { ratio: 1 },
     law: {
       statement: `Flat and proxy trackers agree with the independent authored field-difference model, including signed zero, deletion, reversion, descriptor effects, stored drafts and callback rejection.`,
       authority: `src/proxy.ts draft/change-set contract and the 2026-10-29 signed-zero maintainer decision`,
@@ -628,6 +649,7 @@ describe(`flat change tracking oracle`, () => {
 
   oracleProperty({
     id: property,
+    work: { ratio: 1 },
     law: {
       statement: `Flat and proxy trackers agree with the independent authored field-difference model, including signed zero, deletion, reversion, descriptor effects, stored drafts and callback rejection.`,
       authority: `src/proxy.ts draft/change-set contract and the 2026-10-29 signed-zero maintainer decision`,
@@ -653,6 +675,95 @@ describe(`flat change tracking oracle`, () => {
         plan,
         observe,
         () => runHistory(plan.history),
+      ),
+    check: forwardAssertionJudgment,
+  })
+
+  // Store a self-linked draft before or after defining a field on the
+  // receiving row. Neither order can add a copy between the two links.
+  const cycle = fc.record({
+    source: rowArbitrary,
+    receiver: rowArbitrary,
+    link: fieldArbitrary,
+    enumerable: fc.boolean(),
+    defineFirst: fc.boolean(),
+  })
+  oracleProperty({
+    id: `flat-change-tracking.stored-cycle`,
+    work: { ratio: 1 },
+    law: {
+      statement: `For every stored draft with a self link, both trackers preserve that cycle when another row stores the draft.`,
+      authority: `The stored-draft and cycle rules of flat-change-tracking.equivalence above.`,
+      limits: `Two flat rows, one link and one accessor on the receiving row. Both trackers return detached patches.`,
+    },
+    owns: [
+      `src/proxy.ts#withFlatChangeTracking`,
+      `src/proxy.ts#withArrayChangeTracking`,
+    ],
+    histories: {
+      arbitrary: cycle,
+      states: [`define before storing`, `define after storing`],
+      constructed: [true, false].map((defineFirst) => {
+        const name = defineFirst
+          ? `define before storing`
+          : `define after storing`
+        return {
+          name,
+          enters: [name],
+          build: (
+            base: typeof cycle extends fc.Arbitrary<infer T> ? T : never,
+          ) => ({
+            ...base,
+            defineFirst,
+          }),
+        }
+      }),
+      fixed: [
+        {
+          name: `a hidden getter precedes the stored cycle`,
+          history: {
+            source: plainRow([``, ``, Number.NaN], true),
+            receiver: plainRow([-0, MISSING, MISSING]),
+            link: `a`,
+            enumerable: false,
+            defineFirst: true,
+          },
+        },
+      ],
+      runs: 200,
+      fixedSeeds: [44502101],
+    },
+    resolve: ({ source, receiver, link, enumerable, defineFirst }): History => {
+      const define: Operation = {
+        kind: `define-getter`,
+        field: `a`,
+        value: 0,
+        enumerable,
+      }
+      const store: Operation = { kind: `store-draft`, field: `d`, row: 0 }
+      const assign: Operation = { kind: `set`, field: `b`, value: FRESH_OBJECT }
+      return {
+        rows: [source, receiver],
+        operations: [
+          [{ kind: `store-draft`, field: link, row: 0 }],
+          defineFirst ? [define, store, assign] : [store, define, assign],
+        ],
+        single: false,
+        throwAfter: undefined,
+      }
+    },
+    reached: ({ operations }) => [
+      operations[1]![0]!.kind === `define-getter`
+        ? `define before storing`
+        : `define after storing`,
+    ],
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `flat change tracking equivalence`,
+        plan,
+        observe,
+        () => runHistory(plan),
       ),
     check: forwardAssertionJudgment,
   })

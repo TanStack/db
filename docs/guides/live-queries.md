@@ -882,7 +882,7 @@ For a complete reference of all available functions, see the [Expression Functio
 Comparisons follow SQL/PostgreSQL conventions rather than raw JavaScript:
 
 - **`null` / `undefined` use three-valued logic.** Any comparison involving `null` or `undefined` evaluates to `UNKNOWN`, so the row is not matched. For example `eq(user.score, null)` matches nothing — use a dedicated null check (e.g. `isUndefined`) to match missing values.
-- **`NaN` follows PostgreSQL float semantics.** `NaN` is treated as equal to itself and greater than every other (non-null) value. So `eq(row.value, NaN)` matches `NaN` rows, `gt(row.value, x)` includes `NaN`, and ordering by such a field places `NaN` last. (Invalid `Date` values, whose timestamp is `NaN`, behave the same way.) This differs from JavaScript, where `NaN === NaN` is `false`, and matches how PostgreSQL orders and indexes floating-point values.
+- **`NaN` follows PostgreSQL float semantics.** `eq(row.value, NaN)` matches `NaN` rows. In ascending numeric order, `NaN` follows even `Infinity`. An invalid Date behaves like `NaN`. See [comparing values](./sorting.md#comparing-values) for direction and null placement.
 
 ## Select
 
@@ -1966,27 +1966,14 @@ const uniqueValues = createLiveQueryCollection((q) =>
 
 Use `orderBy`, `limit`, and `offset` to control the order and pagination of your results. Ordering is performed incrementally for optimal performance.
 
-For ordered on-demand pagination, each sort expression must have one supported
-non-nullish value type across its source domain. Null and undefined may
-accompany that type. For example, keep an ID column consistently numeric or
-consistently textual; numeric `2` and textual `"2"` in the same sort column are
-unsupported. String values use the configured string collation, including its
-tie behavior. This requirement does not change fully loaded local queries.
-Collection keys may still mix numeric and string values; this restriction
-applies to the authored sort expressions.
+The [sorting law](./sorting.md) explains null placement, string collation,
+mixed kinds and ties. If every term ties, a scan and an index can return
+different rows at a limit. Add a unique final term for repeatable pages.
 
-The resolved sort comparison must also be consistent across the declared
-source domain, as in SQL sorting. Comparison-zero defines sort equivalence;
-strict comparison is transitive; and exactly one of less, equal or greater
-holds for every non-nullish pair.
-Two sort-equivalent values must compare with the same sign against any third
-value in either argument position. This applies to configured string collation
-and existing recursive comparison of supported Array values. It does not make
-sort equivalence the same as `eq`, adopt SQL's type/coercion rules, broaden
-supported value types, or change fully loaded local queries. No runtime scan,
-new rejection or automatic fallback is required. See the
-[SQL ordering decision](../contributing/oracle-reviews/2026-12-02-sql-sort-consistency.md)
-for the authority and bounded examples.
+For [ordered on-demand pagination](./sorting.md#ordered-on-demand-pagination),
+use one supported non-nullish value type per sort expression across the source.
+Null and undefined may accompany that type. Collection keys may still mix
+numbers and strings.
 
 ### Method Signatures
 
@@ -2021,6 +2008,20 @@ const sortedUsers = createLiveQueryCollection((q) =>
     }))
 )
 ```
+
+### Array-Valued Sort Fields
+
+Array-valued fields use the first-difference ordering rule of
+[PostgreSQL native arrays](https://www.postgresql.org/docs/current/functions-array.html).
+Compare corresponding elements in order, using the configured element comparison.
+The first unequal pair decides the result; later elements are not compared.
+If every compared pair is equal, the shorter array comes first in ascending order.
+For example, `[1, 9]` comes before `[2]`, and `[1]` comes before `[1, 9]`.
+Descending order reverses these results.
+
+This adopts the array ordering rule within TanStack DB's existing value domains
+and comparison options. It does not adopt PostgreSQL array dimensions or lower
+bounds. Equal arrays require comparing every element.
 
 ### Multiple Column Ordering
 

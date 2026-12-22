@@ -524,11 +524,16 @@ export class CollectionSubscriber<
     // 17). Each request error it changes is still announced on its own (see
     // the coverage map).
     const decide = (errors: Array<Error> = []) => {
+      const succeeded = errors.length === 0
       if (errors.length > 0)
         this.collectionConfigBuilder.failReplay(this.sourceId, errors)
-      else this.collectionConfigBuilder.settleReplayedRequests(this.sourceId)
-      this.collectionConfigBuilder.settleRootLoad(this.sourceId)
-      this.demand?.clearRequestErrors()
+      this.demand?.settleReplay(
+        this.collectionConfigBuilder.subscriptions[this.sourceId]!,
+        succeeded,
+      )
+      if (succeeded)
+        this.collectionConfigBuilder.settleReplayedRequests(this.sourceId)
+      else this.collectionConfigBuilder.settleRootLoad(this.sourceId)
     }
     return {
       start: (retired) => onStart?.(retired),

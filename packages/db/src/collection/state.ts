@@ -348,6 +348,7 @@ export class CollectionStateManager<
   private enrichWithVirtualPropsSnapshot(
     row: TOutput,
     virtualProps: VirtualRowProps<TKey>,
+    retain = true,
   ): WithVirtualProps<TOutput, TKey> {
     const existingRow = row as Partial<WithVirtualProps<TOutput, TKey>>
     const hasPendingWrites =
@@ -375,10 +376,7 @@ export class CollectionStateManager<
       $collectionId: collectionId,
     } as WithVirtualProps<TOutput, TKey>
 
-    this.virtualPropsCache.set(resolvedKey, {
-      row,
-      enriched,
-    })
+    if (retain) this.virtualPropsCache.set(resolvedKey, { row, enriched })
 
     return enriched
   }
@@ -1560,8 +1558,14 @@ export class CollectionStateManager<
             optimisticUpserts: previousOptimisticUpserts,
             optimisticDeletes: previousOptimisticDeletes,
           })
+        // Previous-row events can be discarded after rollback, so their
+        // snapshots must not repopulate the current-row read cache.
         const withPreviousVirtualProps = (value: TOutput) =>
-          this.enrichWithVirtualPropsSnapshot(value, previousVirtualProps)
+          this.enrichWithVirtualPropsSnapshot(
+            value,
+            previousVirtualProps,
+            false,
+          )
 
         if (newVisibleValue === undefined) {
           events.push({

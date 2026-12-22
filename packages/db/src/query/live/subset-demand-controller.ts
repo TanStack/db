@@ -64,11 +64,22 @@ export class SubsetDemandController {
    * A truncate's or a reload's replay was judged: its verdict decides every
    * request error of the demand it replayed. Its success clears them, and
    * its failure replaces them with the replay's own failures, which the
-   * query reports for the replay.
+   * query reports for the replay. Success also establishes coverage for every
+   * retained segment, including an acquisition whose earlier load failed.
    */
-  clearRequestErrors(): void {
-    for (const [planId, state] of this.states)
+  settleReplay(subscription: CollectionSubscription, succeeded: boolean): void {
+    // Only demand held at the verdict belongs to this replay. Outcome and
+    // release callbacks can synchronously create new, still-pending demand.
+    for (const [planId, state] of [...this.states]) {
+      for (const segment of state.segments) {
+        if (succeeded) {
+          segment.state = `settled`
+          if (segment.replaces)
+            this.finishReplacement(subscription, planId, segment)
+        } else if (segment.state === `pending`) segment.state = `failed`
+      }
       for (const key of state.keys.keys()) this.onKeyOutcome?.(planId, key)
+    }
   }
 
   /**
@@ -185,11 +196,10 @@ export class SubsetDemandController {
     // Law 9: a demand change is one step. Start its new demand before it
     // releases the retired segments, and release them together, so an open
     // replay keeps the new demand and is judged once, after the whole change.
-    const release = () => releaseSegments(subscription, retired)
 
     if (nextKeys.size === 0) {
       this.states.delete(plan.id)
-      release()
+      releaseSegments(subscription, retired)
       return { changed: true, empty: true, ready: true }
     }
 
@@ -253,7 +263,7 @@ export class SubsetDemandController {
         }
       }
     } finally {
-      release()
+      releaseSegments(subscription, retired)
     }
     if (this.states.get(plan.id) !== state) {
       return { changed: false, empty: false, ready: true }
@@ -431,10 +441,7 @@ function startSegment(
       const settle = (failure?: {
         error: unknown
       }): Promise<void> | undefined => {
-        if (options.signal?.aborted)
-          return replayed(subscription).then(() => {
-            segment.state = `settled`
-          })
+        if (options.signal?.aborted) return replayed(subscription)
         segment.state = failure ? `failed` : `settled`
         if (subscription.pendingTruncateReplacement) return undefined
         const error = failure && normalizeError(failure.error)

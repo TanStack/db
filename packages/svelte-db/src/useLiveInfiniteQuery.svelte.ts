@@ -167,6 +167,9 @@ export function useLiveInfiniteQuery<TContext extends Context>(
     get isSyncError() {
       return snapshot.isSyncError
     },
+    get isEnabled() {
+      return snapshot.isEnabled as EnabledLiveQueryReturn<TContext>[`isEnabled`]
+    },
     get pages() {
       return snapshot.pages as Array<Array<InferResultType<TContext>[number]>>
     },
