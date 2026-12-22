@@ -52,7 +52,7 @@
  *   to. The change in the unmount's turn runs inside `setParam`'s
  *   `observeNow`, before the framework flushes (before Angular's tick).
  *
- * The authority is the lifecycle law in suite.ts and PR #2172 (decision by
+ * The authority is the lifecycle law in contract.ts and PR #2172 (decision by
  * Kyle Mathews, GitHub KyleAMathews, 2026-10-15): "an adapter-created
  * projection uses the 1 ms default; an explicit gcTime remains under caller
  * control; a supplied collection remains under caller control", observed
@@ -2036,7 +2036,7 @@ export function registerBindingRetentionOracle(
       owns,
       law: {
         statement: laws[law].statement,
-        authority: `packages/db/tests/conformance/suite.ts lifecycle law; decision by Kyle Mathews (GitHub KyleAMathews), 2026-10-15, PR #2172 (closes #2164); CollectionConfig.gcTime documentation (packages/db/src/types.ts); docs/guides/live-queries.md gcTime option (5 s default)${laws[law].authority}`,
+        authority: `packages/db/tests/conformance/contract.ts lifecycle law; decision by Kyle Mathews (GitHub KyleAMathews), 2026-10-15, PR #2172 (closes #2164); CollectionConfig.gcTime documentation (packages/db/src/types.ts); docs/guides/live-queries.md gcTime option (5 s default)${laws[law].authority}`,
         limits: `One source Collection of up to three rows; caller gcTime a whole 1 to 150 ms or 0, -1, Infinity, NaN, and a supplied Collection may use createLiveQueryCollection's 5 s default; controllable bindings filter by a parameter without a window, pooled or not, and are the only form re-rendered with an unchanged input (query identity owns the rest). A disabling policy, or a delay of 300 ms or more, is observed for 300 ms only. Retirement is judged 500 ms after the delay ends, the removed scenarios' bound for core's idle cleanup. No history preloads a Collection or holds a transaction on it: the Collection GC retention oracle owns those holds. Every exposed Collection has started its sync. React and Preact cannot re-render an unmounted hook, so their no-publication result is frozen and release carries the subscription evidence; every other driver changes each controllable binding's input once after unmount, before the writes, and a Collection it might build then is seen only through the result; with atUnmount, those drivers also change the first controllable binding's input and unmount every binding inside the change's observeNow, before the framework flushes it (Angular's setParam ticks only after that callback, so its effects also come after the unmount), and React and Preact do not run it; each result is read once after the writes, so a publish retracted within the write turn is not seen. Before its first flush a binding may or may not expose its Collection, and it owes survival only for a Collection that had a subscriber before release. Query identity, windows, pool sharing, DbClient and Suspense stay with their existing owners.`,
       },
       histories: retentionHistories,

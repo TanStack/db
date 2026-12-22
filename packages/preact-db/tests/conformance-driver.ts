@@ -1,10 +1,10 @@
 /**
- * Preact driver for the shared live-query conformance suite.
+ * Preact driver for the shared live-query conformance oracles.
  * This module is the production driver; it states no expected results.
  *
  * Everything realm-sensitive — collection creation and query operators — is
  * imported here (Preact package's `@tanstack/db`) and handed to the shared
- * scenarios, so instances match what this package's `useLiveQuery` expects.
+ * oracles, so instances match what this package's `useLiveQuery` expects.
  *
  * Observation cut: `render-probe.ts` records the hook result at each Preact
  * commit. `flush` is one `act` around a macrotask, so framework updates and
