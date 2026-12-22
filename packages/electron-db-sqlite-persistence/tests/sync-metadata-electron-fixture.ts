@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { build } from 'esbuild'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
+import { serveElectronFixture } from './atomic-subset-reload-electron-driver'
+import { createElectronHistoryServer } from './electron-history-server'
 
 export async function createMetadataElectronFixture({
   fixtureName = `sync-metadata-session`,
@@ -48,7 +50,17 @@ export async function createMetadataElectronFixture({
       join(output, `preload.cjs`),
     )
     copyFileSync(join(existingFixture, `page.html`), join(output, `page.html`))
-    return { output, close }
+    // One Electron process serves the file's histories (served-history.ts).
+    const server = createElectronHistoryServer(output)
+    const unserve = serveElectronFixture(output, server)
+    return {
+      output,
+      close: () =>
+        withOracleCleanup(() => {
+          unserve()
+          return server.close()
+        }, [close]),
+    }
   } catch (error) {
     return withOracleCleanup(() => {
       throw error

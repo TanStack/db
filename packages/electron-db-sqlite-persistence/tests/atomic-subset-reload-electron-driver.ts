@@ -34,6 +34,60 @@ export function receiveAtomicSubsetReloadElectron(
   )
 }
 
+/**
+ * The result that a receiving fixture's main process wrote, with the main
+ * process's cleanup errors and the parent's own added to the renderer's.
+ */
+export function decodeElectronResult<
+  TResult extends { cleanupErrors?: ReadonlyArray<string> },
+>(serialized: Buffer, parentErrors: ReadonlyArray<string>): TResult {
+  const envelope = deserialize(serialized) as {
+    result: TResult | { failedBeforeCheckpoint: string }
+    cleanupErrors: Array<string>
+  }
+  if (`failedBeforeCheckpoint` in envelope.result) {
+    const failure = new Error(String(envelope.result.failedBeforeCheckpoint))
+    throw envelope.cleanupErrors.length
+      ? new AggregateError(
+          envelope.cleanupErrors.map((message) => new Error(message)),
+          failure.message,
+          { cause: failure },
+        )
+      : failure
+  }
+  return {
+    ...envelope.result,
+    cleanupErrors: [
+      ...(envelope.result.cleanupErrors ?? []),
+      ...envelope.cleanupErrors,
+      ...parentErrors,
+    ],
+  }
+}
+
+type ServedReceiver = {
+  receive: <TResult extends { cleanupErrors?: ReadonlyArray<string> }>(
+    history: unknown,
+    timeoutMs?: number,
+  ) => Promise<TResult>
+}
+const servedReceivers = new Map<string, ServedReceiver>()
+
+/**
+ * Routes the histories of a fixture's bundle to one served Electron process
+ * (`electron-history-server.ts`) until the returned function removes it.
+ * `TANSTACK_DB_ELECTRON_PER_HISTORY_LAUNCH=1` keeps one launch per history.
+ */
+export function serveElectronFixture(
+  output: string,
+  receiver: ServedReceiver,
+): () => void {
+  if (process.env.TANSTACK_DB_ELECTRON_PER_HISTORY_LAUNCH === `1`)
+    return () => {}
+  servedReceivers.set(output, receiver)
+  return () => servedReceivers.delete(output)
+}
+
 export async function receiveElectronScenario<
   TResult extends { cleanupErrors?: ReadonlyArray<string> },
 >(
@@ -47,6 +101,15 @@ export async function receiveElectronScenario<
     timeoutMs?: number
   } = {},
 ): Promise<TResult> {
+  const served = servedReceivers.get(output)
+  // Process-fault controls judge this per-history launch itself.
+  if (
+    served &&
+    !dependencies.spawnProcess &&
+    !dependencies.createDirectory &&
+    !dependencies.removeDirectory
+  )
+    return served.receive<TResult>(history, dependencies.timeoutMs)
   const directory =
     dependencies.createDirectory?.() ??
     mkdtempSync(join(tmpdir(), `atomic-subset-electron-db-`))
@@ -139,32 +202,14 @@ export async function receiveElectronScenario<
                 `base64`,
               )
             }
-            const envelope = deserialize(serialized) as {
-              result: TResult | { failedBeforeCheckpoint: string }
-              cleanupErrors: Array<string>
-            }
-            if (`failedBeforeCheckpoint` in envelope.result) {
-              const failure = new Error(
-                String(envelope.result.failedBeforeCheckpoint),
-              )
-              throw envelope.cleanupErrors.length
-                ? new AggregateError(
-                    envelope.cleanupErrors.map((message) => new Error(message)),
-                    failure.message,
-                    { cause: failure },
-                  )
-                : failure
-            }
-            resolveResult({
-              ...envelope.result,
-              cleanupErrors: [
-                ...(envelope.result.cleanupErrors ?? []),
-                ...envelope.cleanupErrors,
-                ...(code === 0
+            resolveResult(
+              decodeElectronResult<TResult>(
+                serialized,
+                code === 0
                   ? []
-                  : [`Electron exited ${code}: ${stderr.slice(-2_000)}`]),
-              ],
-            })
+                  : [`Electron exited ${code}: ${stderr.slice(-2_000)}`],
+              ),
+            )
           } catch (error) {
             reject(error)
           }

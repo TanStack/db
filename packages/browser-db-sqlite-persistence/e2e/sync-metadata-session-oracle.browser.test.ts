@@ -17,6 +17,7 @@ beforeAll(async () => {
   host = await startAdapterChromium({
     entry: `/packages/browser-db-sqlite-persistence/e2e/sync-metadata-session.opfs.html`,
     ready: `runSessionGrammarOPFS`,
+    prebuilt: process.env.TANSTACK_DB_CHROMIUM_DEV_PAGES !== `1`,
   })
 }, 120_000)
 afterAll(async () => {
