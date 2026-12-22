@@ -1,4 +1,17 @@
 /**
+ * This oracle owns `experimental_queryOnce`'s promise that routing a query to
+ * PostgREST does not change its answer, checked on the settled result and on
+ * the requests the installed Supabase client sent. It owns the production
+ * entries that each receiver passes as `owns`.
+ *
+ * ```ts
+ * experimental_queryOnce((q) => q.from({ row }).select(({ row }) => ({ total: sum(row.amount) })), supabase)
+ *   // → the same result as queryOnce(query) over the same table state
+ *   // → computed in one PostgREST request, when the query is aggregate-only and its filters push down
+ * experimental_queryOnce(query, supabase)
+ *   // → computed by TanStack DB's queryOnce, with no aggregate request, when the query is not aggregate-only
+ * ```
+ *
  * Server-aggregate oracle for `experimental_queryOnce`.
  *
  * Law: for every query it accepts, `experimental_queryOnce(query, supabase)`

@@ -1,4 +1,19 @@
 /**
+ * This oracle owns `experimental_queryOnce`'s server-aggregate promise and the
+ * filtered ordered-window promise over a controlled PostgREST with SQL
+ * semantics, checked on the settled results and the requests the client
+ * sent. It owns `src/query-once.ts#experimental_queryOnce`,
+ * `src/db.ts#createSupabaseConfig` and `src/functions.ts#supabaseQueryFn`.
+ *
+ * ```ts
+ * experimental_queryOnce((q) => q.from({ row }).select(({ row }) => ({ total: sum(row.amount) })), supabase)
+ *   // → the same result as queryOnce(query) over the same table state
+ *   // → computed in one PostgREST request, when the query is aggregate-only and its filters push down
+ *   // → core queryOnce's result with no PostgREST request, when the collection is not one this package created
+ * createLiveQueryCollection((q) => q.from({ row }).where(predicate).orderBy(({ row }) => row.score).limit(n))
+ *   // → once settled, the first n matching parsed rows, in the query's order
+ * ```
+ *
  * Controlled Node receiver for the `experimental_queryOnce` server-aggregate
  * oracle in ./query-once-aggregate-oracle.ts. That module states the laws,
  * the history grammar, the model, and the comparison.
