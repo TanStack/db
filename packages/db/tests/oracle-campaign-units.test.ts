@@ -26,6 +26,11 @@ describe(`generated campaign units`, () => {
   })
   oracleProperty({
     id: `oracle-campaign-units.contract`,
+    owns: [
+      `tests/oracle-config.ts#isFixedOracleCampaign`,
+      `tests/oracle-config.ts#isGeneratedOracleCampaign`,
+      `tests/oracle-config.ts#assertGeneratedCampaignUnits`,
+    ],
     law: {
       statement: `A generated property registers a random campaign and a fixed-seed campaign that the reach hooks recognize.`,
       authority: `The campaign units of the pinned @tanstack/oracles, on which every reach hook in this repository depends.`,

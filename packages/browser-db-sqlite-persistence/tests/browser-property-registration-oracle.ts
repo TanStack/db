@@ -16,7 +16,7 @@ import type { GeneratedHistories } from '../../db/tests/oracle-config'
 type BrowserCampaign<THistory> = {
   id: string
   // The caller's owns list, forwarded unchanged to oracleProperty.
-  owns?: ReadonlyArray<string>
+  owns: ReadonlyArray<string>
   runs: number
   fixedSeed: number
   examples?: ReadonlyArray<THistory>

@@ -63,14 +63,14 @@ export function registerEagerReloadConformance(
     replacement = `snapshot`,
     receive,
   }: {
-    owns?: ReadonlyArray<string>
+    owns: ReadonlyArray<string>
     replacement?: `snapshot` | `truncate` | `sweep` | `snapshot-and-sweep`
     receive?: (
       history: EagerReloadHistory,
       id: string,
       mutateReplacement: boolean,
     ) => Promise<EagerReloadObservation>
-  } = {},
+  },
 ) {
   let sequence = 0
   // Each construction keeps the generated coordinates that its premise does
@@ -385,7 +385,7 @@ export function registerEagerGateFailureConformance(
     receive,
     entries = [`fresh`, `reload`, `shared`],
   }: {
-    owns?: ReadonlyArray<string>
+    owns: ReadonlyArray<string>
     // A shared entry means this new request receives the provider's current
     // terminal failure. Independent providers and cached errors that await a
     // fresh verdict do not satisfy that premise; their owners judge those paths.
@@ -394,7 +394,7 @@ export function registerEagerGateFailureConformance(
       history: EagerGateHistory,
       id: string,
     ) => Promise<EagerGateObservation>
-  } = {},
+  },
 ) {
   type History = EagerGateHistory
   type Raw = EagerGateObservation

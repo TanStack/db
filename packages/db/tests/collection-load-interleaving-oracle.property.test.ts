@@ -14,20 +14,26 @@
  * peer-only batch. Random legal suffixes explore neighboring orders.
  * Limits: six stable disjoint facts, two shared callers, one independent peer,
  * finite responses/batches, and no cleanup abandonment in this receiver.
+ *
+ * ```ts
+ * source._sync.loadSubset({ limit, signal })                        // → a promise that settles after every establishing receipt, or rejects once its signal aborts
+ * operations.commit()                                               // → true when applied at once, else a receipt that carries its acceptance moment
+ * createTransaction({ mutationFn }).mutate(() => source.insert(row)) // → holds an accepted receipt's application until the transaction settles
+ * ```
  */
-import { createCollection, createTransaction } from '@tanstack/db'
 import fc from 'fast-check'
 import { expect } from 'vitest'
+import { createCollection, createTransaction } from '@tanstack/db'
+import { withTestCleanup } from '../../convex-db-collection/tests/helpers'
+import { LazyReceiptModel } from '../../convex-db-collection/tests/lazy-paging-receipt-model'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import { rejectsAs } from '../../db/tests/calibration-rejection'
-import { withTestCleanup } from './helpers'
-import { LazyReceiptModel } from './lazy-paging-receipt-model'
+} from './oracle-assertion-adapter'
+import { oracleProperty } from './oracle-property'
+import { rejectsAs } from './calibration-rejection'
 import type { SyncAppliedReceipt, SyncConfig } from '@tanstack/db'
 
 type AssertionHistory<T> = T extends fc.Arbitrary<infer H> ? H : never
@@ -177,7 +183,7 @@ async function runInterleaving(
     const application = () => {
       try {
         oracleAssertion(
-          `lazy-paging-interleaving-oracle.property.test.ts:173:toBe`,
+          `collection-load-interleaving-oracle.property.test.ts:173:toBe`,
           () =>
             expect(
               values.every((fact) => source.base.has(fact)),
@@ -217,7 +223,7 @@ async function runInterleaving(
     // Independent provider facts also constrain the applied source base.
     for (const row of source.base.values())
       oracleAssertion(
-        `lazy-paging-interleaving-oracle.property.test.ts:209:toBe`,
+        `collection-load-interleaving-oracle.property.test.ts:209:toBe`,
         () =>
           expect(
             row.id === `peer` || available.has(row.id),
@@ -333,15 +339,15 @@ async function runInterleaving(
       await drain()
       checkpoint()
       oracleAssertion(
-        `lazy-paging-interleaving-oracle.property.test.ts:321:toBe`,
+        `collection-load-interleaving-oracle.property.test.ts:321:toBe`,
         () => expect(outcomes.get(`a`)).toBe(`canceled`),
       )
       oracleAssertion(
-        `lazy-paging-interleaving-oracle.property.test.ts:322:toBe`,
+        `collection-load-interleaving-oracle.property.test.ts:322:toBe`,
         () => expect(outcomes.get(`c`)).toBe(`success`),
       )
       oracleAssertion(
-        `lazy-paging-interleaving-oracle.property.test.ts:323:toBe`,
+        `collection-load-interleaving-oracle.property.test.ts:323:toBe`,
         () => expect(outcomes.get(`peer`)).toBe(`success`),
       )
       model.complete()
@@ -403,7 +409,7 @@ async function convex_lazy_interleavingJudgment(
     `abort-with-only-inflight-work`,
   ] as const) {
     oracleAssertion(
-      `lazy-paging-interleaving-oracle.property.test.ts:380:toBe`,
+      `collection-load-interleaving-oracle.property.test.ts:380:toBe`,
       () => expect(observed.has(state) || early.has(state)).toBe(true),
     )
     reach.reach(state)
@@ -412,6 +418,12 @@ async function convex_lazy_interleavingJudgment(
 
 oracleProperty({
   id: `convex.lazy-interleaving`,
+  owns: [
+    'src/collection/sync.ts#CollectionSyncManager.loadSubset',
+    'src/collection/sync.ts#CollectionSyncManager.callLoadSubset',
+    'src/collection/sync.ts#CollectionSyncManager.enterSync',
+    'src/sync-receipt.ts#withAcceptedReceipt',
+  ],
   law: {
     statement: `generates legal response/receipt/application/cancellation interleavings`,
     authority: `docs/collections/convex-collection.md; the existing model and contract stated above and named in docs/contributing/oracle-coverage.md.`,
@@ -491,7 +503,7 @@ oracleProperty({
     ) =>
       recordAssertionJudgment(`convex.lazy-interleaving`, plan, observe, () =>
         rejectsAs(
-          `lazy-paging-interleaving-oracle.property.test.ts:414:toThrow`,
+          `collection-load-interleaving-oracle.property.test.ts:414:toThrow`,
           () => runInterleaving({ ...plan.history, constructive: true }, fault),
           (failure) =>
             expect(() => {

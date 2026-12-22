@@ -133,9 +133,11 @@ describe(`pg-serializer`, () => {
 
 describe(`pg-serializer property-based tests`, () => {
   describe(`null/undefined serialization`, () => {
-    serializerProp(`pg-serializer.nullish-empty`, [
-      fc.constantFrom(null, undefined),
-    ])(`null and undefined both serialize to empty string`, (val) => {
+    serializerProp(
+      `pg-serializer.nullish-empty`,
+      [fc.constantFrom(null, undefined)],
+      { owns: [`src/pg-serializer.ts#serialize`] },
+    )(`null and undefined both serialize to empty string`, (val) => {
       expect(serialize(val)).toBe(``)
     })
   })
