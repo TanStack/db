@@ -33,6 +33,10 @@ describe('chromium-opfs', () => {
     await browser?.close()
   }, 120000)
   oracleProperty({
+    owns: [
+      'src/browser-persistence.ts',
+      'src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase',
+    ],
     id: 'query.persisted-rejected-write-cutoff.chromium-opfs',
     law: {
       statement:

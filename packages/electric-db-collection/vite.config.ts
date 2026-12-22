@@ -22,6 +22,7 @@ const config = defineConfig({
         `tests/electric-descriptor-isolation-oracle.test.ts`,
         `tests/electric-sdk-delivery-oracle.property.test.ts`,
         `tests/electric-snapshot-offset-oracle.property.test.ts`,
+        `tests/mutation-handler-types-oracle.test.ts`,
         `tests/cross-adapter-*.property.test.ts`,
       ],
     },

@@ -130,6 +130,7 @@ describe(`BrowserCollectionCoordinator`, () => {
         }),
         {
           id: 'browser-coordinator.mutation-delivery',
+          owns: [`src/browser-coordinator.ts`],
           runs: 12,
           fixedSeed: 1868,
         },
@@ -244,6 +245,7 @@ describe(`BrowserCollectionCoordinator`, () => {
         ),
         {
           id: 'browser-coordinator.adapter-routing',
+          owns: [`src/browser-coordinator.ts`],
           runs: 18,
           fixedSeed: 1868,
         },
@@ -363,7 +365,12 @@ describe(`BrowserCollectionCoordinator`, () => {
             `retry-delay`,
           ),
         }),
-        { id: 'browser-coordinator.disposal', runs: 18, fixedSeed: 1868 },
+        {
+          id: 'browser-coordinator.disposal',
+          owns: [`src/browser-coordinator.ts`],
+          runs: 18,
+          fixedSeed: 1868,
+        },
         `makes disposal terminal across generated RPC kinds and lifecycle phases`,
         async (history) => {
           vi.useFakeTimers()
@@ -488,6 +495,7 @@ describe(`BrowserCollectionCoordinator`, () => {
         ),
         {
           id: 'browser-coordinator.collection-release',
+          owns: [`src/browser-coordinator.ts`],
           runs: 12,
           fixedSeed: 1868,
         },
@@ -571,6 +579,7 @@ describe(`BrowserCollectionCoordinator`, () => {
         }),
         {
           id: 'browser-coordinator.retry-retention',
+          owns: [`src/browser-coordinator.ts`],
           runs: 12,
           fixedSeed: 1868,
         },

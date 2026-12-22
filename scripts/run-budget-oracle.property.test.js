@@ -753,6 +753,10 @@ const budgetOracle = {
 oracleProperty({
   ...budgetOracle,
   id: PROPERTY,
+  owns: [
+    `scripts/check-oracle-run-counts.mjs`,
+    `scripts/lint-load-failure.mjs`,
+  ],
   histories: {
     arbitrary: programArbitrary([`inline`, `imported`]),
     runs: BASE_RUNS,
@@ -763,6 +767,10 @@ oracleProperty({
 oracleProperty({
   ...budgetOracle,
   id: `scripts.run-budget-reexported`,
+  owns: [
+    `scripts/check-oracle-run-counts.mjs`,
+    `scripts/lint-load-failure.mjs`,
+  ],
   histories: {
     arbitrary: programArbitrary([`reexported`]),
     runs: BASE_RUNS,
@@ -773,6 +781,10 @@ oracleProperty({
 oracleProperty({
   ...budgetOracle,
   id: `scripts.run-budget-every-source`,
+  owns: [
+    `scripts/check-oracle-run-counts.mjs`,
+    `scripts/lint-load-failure.mjs`,
+  ],
   histories: {
     arbitrary: programArbitrary(ALL),
     runs: BASE_RUNS,
@@ -783,6 +795,10 @@ oracleProperty({
 oracleProperty({
   ...budgetOracle,
   id: `scripts.run-budget-support-only`,
+  owns: [
+    `scripts/check-oracle-run-counts.mjs`,
+    `scripts/lint-load-failure.mjs`,
+  ],
   histories: {
     arbitrary: programArbitrary([`imported`, `reexported`], true),
     runs: BASE_RUNS,

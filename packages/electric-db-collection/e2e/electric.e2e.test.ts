@@ -46,5 +46,7 @@ describe(`Electric Collection E2E Tests`, () => {
   createMutationsTestSuite(getConfig)
   createLiveUpdatesUnitTestSuite(getConfig)
   createProgressiveTestSuite(getConfig)
-  createMovesTestSuite(getConfig as any)
+  createMovesTestSuite(getConfig as any, {
+    owns: [`src/electric.ts#createElectricSync`, `src/tag-index.ts`],
+  })
 })
