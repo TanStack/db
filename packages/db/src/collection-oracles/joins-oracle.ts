@@ -52,7 +52,13 @@
  * Limits: one fixture's value distribution; joins only on the fixture's
  * foreign keys and only by equality; the composite key's format is not
  * judged, only its distinctness; owned rows are written before the query
- * starts, and no oracle judges a join's response to later writes; order uses
+ * starts, and no oracle judges a join's response to later writes; the law
+ * promises delivery to the collection a history reads, so the driver waits
+ * until each on-demand source the history reads holds the owned rows, and
+ * until every on-demand collection drops them before the next history (an
+ * on-demand preload served from an already-covered subset reflects the
+ * collection's current rows; whether it should also reflect backend writes
+ * made outside the collection is an open question, not a promise); order uses
  * one field with lexical strings; Comments are never
  * written; the adapter's requests are not observed.
  * A cache-backed adapter may resolve `preload()` of a reacquired subset with
@@ -92,7 +98,7 @@ import type { GetCollectionOracleConfig } from './types.js'
 const joinsLaw = {
   statement: `For every generated join history, when preload() resolves, the query's public rows are exactly the model's join of the captured fixture rows and the history's owned rows: inner keeps each matching pair, left (the default) adds each unmatched left row with the right side absent, and right and full add the mirror rows; filters on any side use three-valued logic with an absent side undefined; each row has a distinct key and every present side is its source row unchanged, with no field outside its schema but the live-query virtual properties; an ordered window holds at each position a row of the rank the model puts there.`,
   authority: `TanStack DB live-query guide, "Joins" ("Joins default to left"), "isUndefined(value), isNull(value)", "Comparison semantics", and the $key note that joined rows have a composite key per pair; collection options creator guide, "Sync Implementation": a successful loadSubset awaits every commit receipt that establishes its result; live-query guide, "Virtual properties"; Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a public row carries no field outside its schema but the live-query virtual properties; Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: the backend accepts a Post whose User does not exist, and delivers each owned write to the eager collections within ten seconds.`,
-  limits: `One fixture's value distribution; equality joins on the fixture's foreign keys; the composite key's format is not judged, only its distinctness; owned rows are written before the query starts; one order field with lexical strings; Comments are never written; the adapter's requests are not observed. A cache-backed adapter may resolve preload() of a reacquired subset with the rows it cached when the subset was released, until its refetch lands, so the consumer drops released subsets before each history.`,
+  limits: `One fixture's value distribution; equality joins on the fixture's foreign keys; the composite key's format is not judged, only its distinctness; owned rows are written before the query starts, and the law promises delivery to the collection a history reads, so the driver waits until each on-demand collection it reads holds the owned rows, and until every on-demand collection drops them before the next history; an on-demand preload served from an already-covered subset reflects the collection's current rows, and whether it should also reflect backend writes made outside the collection is an open question, not a promise; one order field with lexical strings; Comments are never written; the adapter's requests are not observed. A cache-backed adapter may resolve preload() of a reacquired subset with the rows it cached when the subset was released, until its refetch lands, so the consumer drops released subsets before each history.`,
 }
 
 // The history grammar.

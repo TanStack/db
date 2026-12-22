@@ -2,11 +2,15 @@
  * The production driver of `joinsOracle`. It keeps the adapter's eager
  * Users and Posts observed, inserts the history's owned rows through the
  * consumer's `mutations`, and waits until the eager collections hold them,
- * so the backend has them before the join loads. Then it builds the join
- * with the public query API, awaits `preload()`, and records the query's
- * `[key, row]` entries with every present side encoded. It records the
- * fixture and the owned rows, the input the model reads. Finally it deletes
- * the owned rows and waits until the eager collections drop them. A
+ * so the backend has them before the join loads. An on-demand collection
+ * reads its own stream, and a preload that an earlier subset covers shows
+ * its current rows, so the driver also waits until each on-demand source
+ * the history reads holds the owned rows (owned-delivery.ts). Then it builds
+ * the join with the public query API, awaits `preload()`, and records the
+ * query's `[key, row]` entries with every present side encoded. It records
+ * the fixture and the owned rows, the input the model reads. Finally it
+ * deletes the owned rows and waits until the eager and the on-demand
+ * collections drop them, so the next history starts from the fixture. A
  * production error, or owned rows that never arrive, is recorded as
  * `error`. The driver imports nothing from the oracle framework, so the
  * WebView witness runs it too.
@@ -22,6 +26,7 @@ import {
 } from './predicates-driver.js'
 import { appliedFilters, commentFields } from './joins-model-oracle.js'
 import { ownedId } from './owned-ids.js'
+import { untilDropped, watchOwned } from './owned-delivery.js'
 import type { Collection } from '../collection/index.js'
 import type { BasicExpression } from '../query/ir.js'
 import type { Row } from './predicates-driver.js'
@@ -206,6 +211,11 @@ export async function observeJoinQuery(
   const { eager } = config.collections
   const owned = ownedRows(history, seed.users)
   const cleanups: Array<() => Promise<void>> = []
+  const watches: Array<Collection<Record<string, unknown>>> = []
+  const onDemand = (table: `users` | `posts`) =>
+    config.collections.onDemand[table] as unknown as Collection<
+      Record<string, unknown>
+    >
   let query: ReturnType<typeof createLiveQueryCollection> | undefined
   try {
     // Eager mode can pause at zero subscribers: keep both sources observed
@@ -224,6 +234,10 @@ export async function observeJoinQuery(
           () => !eager.users.has(user.id),
           `an owned User was not removed`,
         )
+        if (!(await untilDropped(onDemand(`users`), [user.id])))
+          throw new Error(
+            `an owned User was not removed from the on-demand collection`,
+          )
       })
     for (const post of owned.posts)
       cleanups.push(async () => {
@@ -232,6 +246,10 @@ export async function observeJoinQuery(
           () => !eager.posts.has(post.id),
           `an owned Post was not removed`,
         )
+        if (!(await untilDropped(onDemand(`posts`), [post.id])))
+          throw new Error(
+            `an owned Post was not removed from the on-demand collection`,
+          )
       })
     for (const user of owned.users)
       await config.mutations.insertUser(structuredClone(user))
@@ -243,6 +261,17 @@ export async function observeJoinQuery(
         owned.posts.every((post) => eager.posts.has(post.id)),
       `the owned rows did not arrive in the eager collections`,
     )
+    // The law promises the rows in the collections the history reads.
+    for (const table of [`users`, `posts`] as const) {
+      const ids = owned[table].map((row) => row.id)
+      if (history.modes[table] !== `onDemand` || ids.length === 0) continue
+      const watch = await watchOwned(onDemand(table), ids)
+      watches.push(watch)
+      await until(
+        () => ids.every((id) => watch.has(id)),
+        `the owned rows did not arrive in the on-demand collections`,
+      )
+    }
     observe(`owned`, {
       users: owned.users.map((row) => encodeRow(`users`, row)),
       posts: owned.posts.map((row) => encodeRow(`posts`, row)),
@@ -265,6 +294,7 @@ export async function observeJoinQuery(
     const releases = [
       ...cleanups.slice(2).reverse(),
       ...(query ? [() => query!.cleanup()] : []),
+      ...watches.map((watch) => () => watch.cleanup()),
       ...cleanups.slice(0, 2).reverse(),
     ]
     for (const release of releases) {

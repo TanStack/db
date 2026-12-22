@@ -59,7 +59,12 @@
  * a late delivery shows as a timeout; fixture rows are never written; writes
  * run one at a time, each settling before the next, so concurrent writes
  * and the batching of their callbacks are not judged; Posts and Comments
- * are not written.
+ * are not written. The law promises delivery to the collection a history
+ * reads, so the driver waits until every on-demand collection drops a
+ * removed owned row before the next history starts. An on-demand preload
+ * served from an already-covered subset reflects the collection's current
+ * rows; whether it should also reflect backend writes made outside the
+ * collection is an open question, not a promise.
  */
 import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '@tanstack/oracles'
@@ -91,7 +96,7 @@ import type { GetCollectionOracleConfig } from './types.js'
 const liveUpdatesLaw = {
   statement: `For every generated write history under a filtered live query with a subscribeChanges subscription that includes the initial state: (a) applying each callback's events in order to the previous callback's rows gives the rows at that callback, each event's key is its row's key, an insert is for an absent key, an update or delete for a present one, and previousValue and a deleted value are the prior row; (b) once each write settles, the public rows are exactly the fixture rows and the owned rows as the history left them, selected by the filters, with no field outside the schema but the live-query virtual properties, and the callbacks so far rebuild them; (c) after unsubscribe(), no callback runs.`,
   authority: `The persisted hosts' notification law (expectNotificationHistory), a maintainer decision recorded in the coverage map under "Shared e2e suites"; the TanStack DB live-query guide, "Where Clauses" and "Comparison semantics"; live-query guide, "Virtual properties"; Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a public row carries no field outside its schema but the live-query virtual properties; Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a write reaches the collection within ten seconds.`,
-  limits: `No public receipt shows that a remote write reached the collection, so (b) is polled until it holds or the ten seconds pass; fixture rows are never written; writes run one at a time, so concurrent writes and callback batching are not judged; Posts and Comments are not written.`,
+  limits: `No public receipt shows that a remote write reached the collection, so (b) is polled until it holds or the ten seconds pass; fixture rows are never written; writes run one at a time, so concurrent writes and callback batching are not judged; Posts and Comments are not written; the law promises delivery to the collection a history reads, so the driver waits until every on-demand collection drops a removed owned row before the next history; an on-demand preload served from an already-covered subset reflects the collection's current rows, and whether it should also reflect backend writes made outside the collection is an open question, not a promise.`,
 }
 
 // The history grammar. Writes and filters draw ages mostly from one small

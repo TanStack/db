@@ -13,7 +13,10 @@
  * waits until the query holds it, deletes it, and records how many callbacks
  * ran after `unsubscribe()`, so law (c) always meets a write it could report.
  * Every owned row is deleted before the driver returns, and a removal that
- * the eager collection never shows is recorded as `cleanup error`. Such a
+ * the eager or the on-demand collection never shows is recorded as
+ * `cleanup error`: the on-demand collection reads its own stream, and the
+ * next history may read it through a subset that an earlier load already
+ * covers (owned-delivery.ts). Such a
  * row stays in the consumer's backend, so every later history of that
  * consumer records an `error` that names it and writes nothing, instead of
  * running on a fixture that is no longer the captured one. A production
@@ -38,6 +41,7 @@ import {
   updatedUser,
 } from './live-updates-model-oracle.js'
 import { ownedId } from './owned-ids.js'
+import { untilDropped } from './owned-delivery.js'
 import { sameValue } from './pagination-model-oracle.js'
 import type { Collection } from '../collection/index.js'
 import type { Row } from './predicates-driver.js'
@@ -62,7 +66,11 @@ async function until(
   return true
 }
 
-/** Delete an owned User and wait until the eager collection drops it. */
+/**
+ * Delete an owned User and wait until the eager and the on-demand collection
+ * drop it: the on-demand one reads its own stream, and the next history may
+ * read it through a subset that an earlier load already covers.
+ */
 async function removeOwned(
   config: Awaited<ReturnType<GetCollectionOracleConfig>>,
   id: string,
@@ -70,6 +78,13 @@ async function removeOwned(
   await config.mutations.deleteUser(id)
   if (!(await until(() => !config.collections.eager.users.has(id))))
     throw new Error(`an owned User was never removed from the eager collection`)
+  const onDemand = config.collections.onDemand.users as unknown as Collection<
+    Record<string, unknown>
+  >
+  if (!(await untilDropped(onDemand, [id])))
+    throw new Error(
+      `an owned User was never removed from the on-demand collection`,
+    )
 }
 
 /** The schema fields of a public row, as a User the driver can insert. */
