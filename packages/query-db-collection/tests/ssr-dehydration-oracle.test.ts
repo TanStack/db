@@ -1,25 +1,15 @@
-import { createContext, runInContext } from 'node:vm'
-import { QueryClient, dehydrate, hydrate } from '@tanstack/query-core'
-import {
-  IR,
-  createCollection,
-  createLiveQueryCollection,
-  eq,
-} from '@tanstack/db'
-import { crossSerializeStream, getCrossReferenceHeader } from 'seroval'
-import { describe, expect } from 'vitest'
-import { queryCollectionOptions } from '../src/query.js'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import type { DehydratedState } from '@tanstack/query-core'
-import type { LoadSubsetOptions } from '@tanstack/db'
-
 /**
  * # Can an on-demand Query cache entry enter a TanStack Start SSR payload?
+ *
+ * This oracle owns the promise that a Query cache entry a Query Collection
+ * creates can enter an SSR payload, checked on the entry after `dehydrate`,
+ * Seroval's `crossSerializeStream` and Query Core's `hydrate`. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * crossSerializeStream(dehydrate(queryClient)) // → serializes, for an ordinary cached entry and an on-demand entry with any request metadata
+ * hydrate(browserClient, payload)              // → the entry holds its row, without its loadSubsetOptions
+ * ```
  *
  * A successful QueryClient cache entry must survive `dehydrate` and Seroval's
  * router stream serialization. This is the SSR boundary reported in #1950.
@@ -45,6 +35,25 @@ import type { LoadSubsetOptions } from '@tanstack/db'
  * to fixed, stateless cases. ORC-009 adds no model-only vocabulary. ORC-011 has
  * no named shared semantic fault; the plain cache control is a second path.
  */
+import { createContext, runInContext } from 'node:vm'
+import { QueryClient, dehydrate, hydrate } from '@tanstack/query-core'
+import {
+  IR,
+  createCollection,
+  createLiveQueryCollection,
+  eq,
+} from '@tanstack/db'
+import { crossSerializeStream, getCrossReferenceHeader } from 'seroval'
+import { describe, expect } from 'vitest'
+import { queryCollectionOptions } from '../src/query.js'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import type { DehydratedState } from '@tanstack/query-core'
+import type { LoadSubsetOptions } from '@tanstack/db'
 
 type Row = { id: string; category: string }
 

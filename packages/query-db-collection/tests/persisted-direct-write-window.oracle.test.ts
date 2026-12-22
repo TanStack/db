@@ -1,31 +1,18 @@
-import { describe, expect, vi } from 'vitest'
-import { DuplicateKeySyncError, createCollection } from '@tanstack/db'
-import { persistedCollectionOptions } from '../../db-sqlite-persistence-core/src'
-import { queryCollectionOptions } from '../src/query'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import { rejectsAs } from '../../db/tests/calibration-rejection'
-import {
-  checked,
-  createAdapter,
-  createStorage,
-  deferred,
-  flush,
-  heldQueryFn,
-  newQueryClient,
-  outcomeOf,
-  sortRows,
-  write,
-} from './persisted-direct-write-support'
-import type { QueryCollectionUtils } from '../src/query'
-import type { PersistenceAdapter } from '../../db-sqlite-persistence-core/src'
-import type { Op, Row, StorageKind } from './persisted-direct-write-support'
 /**
  * # Does a direct write see the commits that came before it?
+ *
+ * This oracle owns a persisted Query Collection's promise that a direct write
+ * behind a waiting source commit does what it does without persistence,
+ * checked on the write's outcome, the rows, the Query cache and the stored
+ * rows after every promise settles. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.utils.writeUpdate(row)         // → the outcome and rows of the same Collection without persistence, when a refetch waits on the apply lock
+ *                                           // → storage then holds the visible rows
+ * collection.utils.writeUpsert(row)         // → wins on its keys over a refetch that started before it; a refetch that started after it wins
+ * collection.utils.writeInsert(existingRow) // → rejects with DuplicateKeySyncError and keeps the stored row
+ * ```
  *
  * A persisted Query Collection puts each source commit behind the persistence
  * wrapper's apply lock. While another task holds that lock, a committed
@@ -99,6 +86,32 @@ import type { Op, Row, StorageKind } from './persisted-direct-write-support'
  * change. Each failure message carries both observations, so a failure keeps
  * the case that broke the law.
  */
+import { describe, expect, vi } from 'vitest'
+import { DuplicateKeySyncError, createCollection } from '@tanstack/db'
+import { persistedCollectionOptions } from '../../db-sqlite-persistence-core/src'
+import { queryCollectionOptions } from '../src/query'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import { rejectsAs } from '../../db/tests/calibration-rejection'
+import {
+  checked,
+  createAdapter,
+  createStorage,
+  deferred,
+  flush,
+  heldQueryFn,
+  newQueryClient,
+  outcomeOf,
+  sortRows,
+  write,
+} from './persisted-direct-write-support'
+import type { QueryCollectionUtils } from '../src/query'
+import type { PersistenceAdapter } from '../../db-sqlite-persistence-core/src'
+import type { Op, Row, StorageKind } from './persisted-direct-write-support'
 
 type Holder = `source-write` | `startup` | `initial-result-write`
 type KeyCase = `refetch-only` | `both`
