@@ -10759,6 +10759,13 @@ const logicalIndexWorkArb: fc.Arbitrary<LogicalIndexWorkHistory> = fc.record({
   orArms: fc.integer({ min: 2, max: 5 }),
 })
 
+/**
+ * Counts the Set and Map operations that an index-optimizer call performs.
+ * A bucket borrowed from an index is a Map, so every way of reading one counts:
+ * `has`, `add`, the iterator protocol (`for...of`, spread, `Array.from`),
+ * `keys`, `values`, `entries`, and `forEach` callbacks. A copy of a borrowed
+ * bucket therefore costs one yield per entry, whichever read it uses.
+ */
 function countSetOps<T>(fn: () => T): {
   result: T
   hasOps: number
@@ -10768,14 +10775,19 @@ function countSetOps<T>(fn: () => T): {
   let hasOps = 0
   let addOps = 0
   let yieldOps = 0
-  const origSetHas = Object.getOwnPropertyDescriptor(Set.prototype, `has`)!
-  const origMapHas = Object.getOwnPropertyDescriptor(Map.prototype, `has`)!
-  const origSetAdd = Object.getOwnPropertyDescriptor(Set.prototype, `add`)!
-  const origMapKeys = Object.getOwnPropertyDescriptor(Map.prototype, `keys`)!
-  const origSetIter = Object.getOwnPropertyDescriptor(
-    Set.prototype,
-    Symbol.iterator,
-  )!
+  const restore: Array<() => void> = []
+  const patch = (
+    target: object,
+    name: PropertyKey,
+    make: (original: (...args: Array<never>) => unknown) => unknown,
+  ) => {
+    const original = Object.getOwnPropertyDescriptor(target, name)!
+    Object.defineProperty(target, name, {
+      ...original,
+      value: make(original.value as (...args: Array<never>) => unknown),
+    })
+    restore.push(() => Object.defineProperty(target, name, original))
+  }
   const wrapIter = <U>(iter: IterableIterator<U>): IterableIterator<U> => {
     const next = iter.next.bind(iter)
     iter.next = () => {
@@ -10785,57 +10797,148 @@ function countSetOps<T>(fn: () => T): {
     }
     return iter
   }
-  Object.defineProperty(Set.prototype, `has`, {
-    ...origSetHas,
-    value: function (this: unknown, ...args: Array<unknown>) {
-      hasOps++
-      return Reflect.apply(origSetHas.value, this, args)
-    },
-  })
-  Object.defineProperty(Map.prototype, `has`, {
-    ...origMapHas,
-    value: function (this: unknown, ...args: Array<unknown>) {
-      hasOps++
-      return Reflect.apply(origMapHas.value, this, args)
-    },
-  })
-  Object.defineProperty(Set.prototype, `add`, {
-    ...origSetAdd,
-    value: function (this: unknown, ...args: Array<unknown>) {
-      addOps++
-      return Reflect.apply(origSetAdd.value, this, args)
-    },
-  })
-  Object.defineProperty(Map.prototype, `keys`, {
-    ...origMapKeys,
-    value: function (this: Map<unknown, unknown>) {
-      return wrapIter(
-        (
-          origMapKeys.value as (
-            this: Map<unknown, unknown>,
-          ) => MapIterator<unknown>
-        ).call(this),
+  for (const proto of [Map.prototype, Set.prototype]) {
+    patch(
+      proto,
+      `has`,
+      (original) =>
+        function (this: unknown, ...args: Array<unknown>) {
+          hasOps++
+          return Reflect.apply(original, this, args)
+        },
+    )
+    patch(
+      proto,
+      `forEach`,
+      (original) =>
+        function (this: unknown, cb: unknown, ...rest: Array<unknown>) {
+          const counted = (...args: Array<unknown>) => {
+            yieldOps++
+            return Reflect.apply(
+              cb as (...a: Array<unknown>) => unknown,
+              rest[0],
+              args,
+            )
+          }
+          return Reflect.apply(original, this, [counted, ...rest])
+        },
+    )
+  }
+  patch(
+    Set.prototype,
+    `add`,
+    (original) =>
+      function (this: unknown, ...args: Array<unknown>) {
+        addOps++
+        return Reflect.apply(original, this, args)
+      },
+  )
+  for (const proto of [Map.prototype, Set.prototype]) {
+    for (const name of [Symbol.iterator, `keys`, `values`, `entries`]) {
+      patch(
+        proto,
+        name,
+        (original) =>
+          function (this: object) {
+            return wrapIter(
+              Reflect.apply(original, this, []) as IterableIterator<unknown>,
+            )
+          },
       )
-    },
-  })
-  Object.defineProperty(Set.prototype, Symbol.iterator, {
-    ...origSetIter,
-    value: function (this: Set<unknown>) {
-      return wrapIter(
-        (
-          origSetIter.value as (this: Set<unknown>) => SetIterator<unknown>
-        ).call(this),
-      )
-    },
-  })
+    }
+  }
   try {
     return { result: fn(), hasOps, addOps, yieldOps }
   } finally {
-    Object.defineProperty(Set.prototype, `has`, origSetHas)
-    Object.defineProperty(Map.prototype, `has`, origMapHas)
-    Object.defineProperty(Set.prototype, `add`, origSetAdd)
-    Object.defineProperty(Map.prototype, `keys`, origMapKeys)
-    Object.defineProperty(Set.prototype, Symbol.iterator, origSetIter)
+    for (const undo of restore.reverse()) undo()
+  }
+}
+
+/**
+ * Runs one logical-index history and observes its matched keys and Set work.
+ * With `copyBroadBucket`, the mutant driver copies the borrowed broad bucket
+ * inside the counted call, as a `Array.from(bucket)` before the intersection
+ * would. The calibration uses it to show the counter sees that copy.
+ */
+async function driveLogicalIndexWork(
+  history: LogicalIndexWorkHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+  copyBroadBucket: boolean,
+): Promise<void> {
+  observe(`reach`, history.kind)
+  const col = createCollection(
+    localOnlyCollectionOptions<
+      {
+        id: number
+        broad: number
+        sel: number
+        arm: number
+      },
+      number
+    >({
+      id: `logical-idx-${history.kind}-${history.broadCount}-${history.selectiveCount}`,
+      getKey: (row) => row.id,
+      defaultIndexType: BTreeIndex,
+      autoIndex: `off`,
+    }),
+  )
+  try {
+    col.createIndex((r) => r.broad)
+    col.createIndex((r) => r.sel)
+    col.createIndex((r) => r.arm)
+    const perArm = Math.floor(history.broadCount / (history.orArms + 1))
+    const rows = Array.from({ length: history.broadCount }, (_, i) => {
+      const id = i + 1
+      const arm = Math.floor(i / perArm)
+      return {
+        id,
+        broad: 1,
+        sel: id <= history.selectiveCount ? 1 : id + 100,
+        arm,
+      }
+    })
+    col.insert(rows)
+
+    const broadEq = eq(new PropRef([`broad`]), new Value(1))
+    const selEq = eq(new PropRef([`sel`]), new Value(1))
+    const orArmExprs = Array.from({ length: history.orArms }, (_, arm) =>
+      eq(new PropRef([`arm`]), new Value(arm)),
+    )
+    const [firstOrArm, secondOrArm, ...restOrArms] = orArmExprs
+    const expr =
+      history.kind === `and-broad-first`
+        ? and(broadEq, selEq)
+        : history.kind === `and-selective-first`
+          ? and(selEq, broadEq)
+          : or(firstOrArm!, secondOrArm!, ...restOrArms)
+
+    const {
+      result,
+      hasOps: setHasOps,
+      addOps: setAddOps,
+      yieldOps,
+    } = countSetOps(() => {
+      if (copyBroadBucket) {
+        const broad = [...col.indexes.values()][0]!.lookup(`eq`, 1)
+        Array.from(broad)
+      }
+      return optimizeExpressionWithIndexes(expr, col)
+    })
+
+    const keys = [...result.matchingKeys].sort((a, b) => a - b)
+    // Mutate returned result Set and repeat lookup to verify zero internal bucket aliasing.
+    result.matchingKeys.add(-999)
+    result.matchingKeys.clear()
+    const repeatKeys = [
+      ...optimizeExpressionWithIndexes(expr, col).matchingKeys,
+    ].sort((a, b) => a - b)
+    observe(`result`, {
+      keys: JSON.stringify(keys) === JSON.stringify(repeatKeys) ? keys : [-999],
+      setHasOps: Math.max(setHasOps, yieldOps),
+      setAddOps,
+    } satisfies LogicalIndexWorkObs)
+  } finally {
+    await col.cleanup()
   }
 }
 
@@ -10913,78 +11016,7 @@ oracleProperty<
       maxSetAddOps: history.selectiveCount * 2 + 12,
     }
   },
-  driver: async (history, observe) => {
-    observe(`reach`, history.kind)
-    const col = createCollection(
-      localOnlyCollectionOptions<
-        {
-          id: number
-          broad: number
-          sel: number
-          arm: number
-        },
-        number
-      >({
-        id: `logical-idx-${history.kind}-${history.broadCount}-${history.selectiveCount}`,
-        getKey: (row) => row.id,
-        defaultIndexType: BTreeIndex,
-        autoIndex: `off`,
-      }),
-    )
-    try {
-      col.createIndex((r) => r.broad)
-      col.createIndex((r) => r.sel)
-      col.createIndex((r) => r.arm)
-      const perArm = Math.floor(history.broadCount / (history.orArms + 1))
-      const rows = Array.from({ length: history.broadCount }, (_, i) => {
-        const id = i + 1
-        const arm = Math.floor(i / perArm)
-        return {
-          id,
-          broad: 1,
-          sel: id <= history.selectiveCount ? 1 : id + 100,
-          arm,
-        }
-      })
-      col.insert(rows)
-
-      const broadEq = eq(new PropRef([`broad`]), new Value(1))
-      const selEq = eq(new PropRef([`sel`]), new Value(1))
-      const orArmExprs = Array.from({ length: history.orArms }, (_, arm) =>
-        eq(new PropRef([`arm`]), new Value(arm)),
-      )
-      const [firstOrArm, secondOrArm, ...restOrArms] = orArmExprs
-      const expr =
-        history.kind === `and-broad-first`
-          ? and(broadEq, selEq)
-          : history.kind === `and-selective-first`
-            ? and(selEq, broadEq)
-            : or(firstOrArm!, secondOrArm!, ...restOrArms)
-
-      const {
-        result,
-        hasOps: setHasOps,
-        addOps: setAddOps,
-        yieldOps,
-      } = countSetOps(() => optimizeExpressionWithIndexes(expr, col))
-
-      const keys = [...result.matchingKeys].sort((a, b) => a - b)
-      // Mutate returned result Set and repeat lookup to verify zero internal bucket aliasing.
-      result.matchingKeys.add(-999)
-      result.matchingKeys.clear()
-      const repeatKeys = [
-        ...optimizeExpressionWithIndexes(expr, col).matchingKeys,
-      ].sort((a, b) => a - b)
-      observe(`result`, {
-        keys:
-          JSON.stringify(keys) === JSON.stringify(repeatKeys) ? keys : [-999],
-        setHasOps: Math.max(setHasOps, yieldOps),
-        setAddOps,
-      } satisfies LogicalIndexWorkObs)
-    } finally {
-      await col.cleanup()
-    }
-  },
+  driver: (history, observe) => driveLogicalIndexWork(history, observe, false),
   check: (_history, trace, expected) => {
     const entry = trace.find((item) => item.checkpoint === `result`)
     if (!entry) {
@@ -11028,6 +11060,13 @@ oracleProperty<
               }
             : entry,
         ),
+    },
+    {
+      name: `rejects copying the borrowed broad bucket inside the AND work`,
+      history: { constructed: `AND with broad conjunct first` },
+      law: `logical index intersection work`,
+      driver: (history, observe) =>
+        driveLogicalIndexWork(history, observe, true),
     },
     {
       name: `rejects iterating broad bucket first in AND`,
