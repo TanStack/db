@@ -30,7 +30,7 @@ import type {
 } from '../types'
 import type { CollectionImpl } from './index.js'
 import type { KeyBucket } from '../indexes/base-index.js'
-import type { BasicExpression } from '../query/ir.js'
+import type { BasicExpression, Func } from '../query/ir.js'
 import type { WithVirtualProps } from '../virtual-props.js'
 
 /**
@@ -472,14 +472,15 @@ function selectiveEqualityKeys<
   orderByPath: ReadonlyArray<string> | undefined,
   maxKeys: number,
 ): Iterable<TKey> | undefined {
-  if (expr.type !== `func`) return undefined
-  if ((expr.name !== `eq` && expr.name !== `in`) || expr.args.length !== 2)
+  // A non-function operand has no name, so the name check below rejects it.
+  const func = expr as Func<boolean>
+  if ((func.name !== `eq` && func.name !== `in`) || func.args.length !== 2)
     return undefined
-  const [a, b] = expr.args
+  const [a, b] = func.args
   const refArg =
     a?.type === `ref`
       ? a
-      : expr.name === `eq` && b?.type === `ref`
+      : func.name === `eq` && b?.type === `ref`
         ? b
         : undefined
   const valArg = refArg === a ? b : a
@@ -500,7 +501,7 @@ function selectiveEqualityKeys<
   )
   if (!index) return undefined
   const values =
-    expr.name === `eq`
+    func.name === `eq`
       ? [valArg.value]
       : Array.isArray(valArg.value)
         ? valArg.value
