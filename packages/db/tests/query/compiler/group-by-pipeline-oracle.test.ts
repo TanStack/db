@@ -264,6 +264,10 @@ oracleProperty({
   model: modelGroupHistory,
   driver: driveGroupHistory,
   check: checkGroupHistory,
+  // A sum keeps no exact inputs: those are for min and max, which return one
+  // of their inputs. Keeping them for every aggregate gives the same groups
+  // with about 1.4 times the work, which this bound rejects.
+  work: { ratio: 1.1 },
   calibrations: (
     [`lost group`, `wrong key`, `wrong value`, `duplicate weight`] as const
   ).map((fault) => ({

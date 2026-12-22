@@ -110,7 +110,9 @@ export class CollectionIndexesManager<
       config.options,
     )
     // Validate the capability before installing the index or publishing it.
+    const checkOrder = this.state.syncedOrderCheck()
     index.build(this.state.entries())
+    checkOrder()
     this.indexes.set(indexId, index)
     this.indexRuntime ??= runtime
     this.indexMetadata.set(indexId, metadata)
