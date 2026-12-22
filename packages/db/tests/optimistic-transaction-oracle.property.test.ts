@@ -1,3 +1,44 @@
+/**
+ * # Are transaction payloads and publications whole and ordered?
+ *
+ * This oracle owns the mutation payloads a manual transaction hands its
+ * mutationFn and the publications around them, checked on the real payload,
+ * the change batches, and the settlement outcomes. It owns
+ * `src/transactions.ts` and `src/collection/mutations.ts`.
+ *
+ * ```ts
+ * tx.mutate(() => { collection.insert(row); collection.update(key, draft) })
+ * tx.commit()
+ *   // → mutationFn receives one net request per key, with exact original, modified, and changes
+ *   // → nothing for a delete then reinsert that restores the original row
+ *   // → mixed-key payloads whole and in authored order; the sync acknowledgement publishes one complete cut
+ * collection.insert(row) // → its transaction, with the validated authored fields; an invalid input throws the documented error
+ * ```
+ *
+ * A transaction may author insert, update, and delete operations in any order.
+ * Same-key operations collapse to one net request, but the request must retain
+ * every authored field and the correct original and modified snapshots.
+ * A synchronous `mutate` callback that throws contributes no lasting intent;
+ * earlier successful callbacks remain pending and a later callback can commit.
+ * Each synchronous authored operation may publish its complete draft prefix.
+ * The later mixed-key sync acknowledgement publishes one complete cut, so
+ * observers must not see a partial acknowledgement.
+ *
+ * Small finite matrices cover operation order, optimistic visibility, and
+ * resolve, reject, or rollback. Generated payloads vary values and strings.
+ * Declarative before/proposed row maps represent expected public snapshots,
+ * not Collection caches. The same-key truth table supplies net requests.
+ * Shared history helpers judge callback event semantics and promise outcomes.
+ * The driver inspects the real mutation
+ * payload and callback batches. Deliberate corruptions calibrate observations.
+ *
+ * Authority: the public manual transaction and Collection mutation contracts
+ * in docs/guides/mutations.md, with optimistic snapshot and settlement laws
+ * owned by optimistic-history-oracle.ts. This driver checks one Collection,
+ * one manual transaction, and controlled sync acknowledgements.
+ * It does not establish provider acknowledgement timing, cross-Collection
+ * transactions, or arbitrary overlapping same-key histories.
+ */
 import fc from 'fast-check'
 import { z } from 'zod'
 import { afterEach, beforeEach, describe, expect } from 'vitest'
@@ -38,33 +79,6 @@ import {
 import type { Collection } from '../src/collection/index.js'
 import type { ChangeMessage, SyncConfig } from '../src/types.js'
 import type { ReplacementRow, Row } from './optimistic-transaction-support.js'
-/**
- * # Are transaction payloads and publications whole and ordered?
- *
- * A transaction may author insert, update, and delete operations in any order.
- * Same-key operations collapse to one net request, but the request must retain
- * every authored field and the correct original and modified snapshots.
- * A synchronous `mutate` callback that throws contributes no lasting intent;
- * earlier successful callbacks remain pending and a later callback can commit.
- * Each synchronous authored operation may publish its complete draft prefix.
- * The later mixed-key sync acknowledgement publishes one complete cut, so
- * observers must not see a partial acknowledgement.
- *
- * Small finite matrices cover operation order, optimistic visibility, and
- * resolve, reject, or rollback. Generated payloads vary values and strings.
- * Declarative before/proposed row maps represent expected public snapshots,
- * not Collection caches. The same-key truth table supplies net requests.
- * Shared history helpers judge callback event semantics and promise outcomes.
- * The driver inspects the real mutation
- * payload and callback batches. Deliberate corruptions calibrate observations.
- *
- * Authority: the public manual transaction and Collection mutation contracts
- * in docs/guides/mutations.md, with optimistic snapshot and settlement laws
- * owned by optimistic-history-oracle.ts. This driver checks one Collection,
- * one manual transaction, and controlled sync acknowledgements.
- * It does not establish provider acknowledgement timing, cross-Collection
- * transactions, or arbitrary overlapping same-key histories.
- */
 
 type Operation = `insert` | `update` | `delete`
 type Scenario = {

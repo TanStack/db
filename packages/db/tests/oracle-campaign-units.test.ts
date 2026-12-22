@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the campaign-unit predicates of `tests/oracle-config.ts`,
+ * checked on the test names that one real generated `oracleProperty`
+ * registers. It owns `isFixedOracleCampaign`, `isGeneratedOracleCampaign`, and
+ * `assertGeneratedCampaignUnits`.
+ *
+ * ```ts
+ * oracleProperty({ histories: { arbitrary, fixedSeeds: [1] }, ... }) // → registers `random seed: generated` and `fixed seed 1: generated`
+ * isGeneratedOracleCampaign(`random seed: generated`)                  // → true, as for each fixed-seed campaign name
+ * assertGeneratedCampaignUnits(names) // → throws when names hold no random or no fixed-seed campaign
+ * ```
+ *
  * The campaign-unit contract that the oracle files' reach hooks rely on.
  *
  * Every reach hook that counts aggregate reach runs only for the test names

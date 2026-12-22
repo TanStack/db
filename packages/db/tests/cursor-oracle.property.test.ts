@@ -1,21 +1,19 @@
-import { fc } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
-import { createCollection } from '../src/collection/index.js'
-import { PropRef, Value } from '../src/query/ir.js'
-import { buildCursor } from '../src/utils/cursor.js'
-import { oracleProperty } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import { withHistoryCleanup } from './optimistic-history-oracle.js'
-import { orderBy } from './cursor-order-terms.js'
-import { evaluateReferenceExpression } from './reference-expression-oracle.js'
-import type { Term } from './cursor-order-terms.js'
-
 /**
+ * This oracle owns the promise that a cursor denotes the strict suffix after
+ * one ordered boundary, checked on the Boolean that the expression
+ * `buildCursor` returns gives for each candidate row, and the ordered prefix
+ * that `collection.currentStateAsChanges` returns. It owns
+ * `src/utils/cursor.ts#buildCursor` and `src/collection/change-
+ * events.ts#currentStateAsChanges`.
+ *
+ * ```ts
+ * buildCursor(orderBy, [boundary])                     // → an expression true exactly for rows strictly after boundary, with direction and null placement
+ *                                                      // → the same expression each time it is built from the same input
+ * buildCursor(orderBy, [a, b])                         // → throws: composite cursor values are unsupported
+ * buildCursor([term1, term2], [boundary])              // → legal: one leading boundary value with several order terms
+ * collection.currentStateAsChanges({ orderBy, limit }) // → the stable ordered prefix, reading each row's leading order field at most once
+ * ```
+ *
  * A cursor denotes the strict suffix after one ordered boundary. The
  * `CursorExpressions.whereFrom` API contract and the ordered-continuation
  * section of `query/live/ARCHITECTURE.md` authorize the leading-column
@@ -38,6 +36,22 @@ import type { Term } from './cursor-order-terms.js'
  * It does not establish provider ordering, other value types, or a whole
  * paginated query's acquisition and publication behavior.
  */
+import { fc } from '@fast-check/vitest'
+import { describe, expect } from 'vitest'
+import { createCollection } from '../src/collection/index.js'
+import { PropRef, Value } from '../src/query/ir.js'
+import { buildCursor } from '../src/utils/cursor.js'
+import { oracleProperty } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import { withHistoryCleanup } from './optimistic-history-oracle.js'
+import { orderBy } from './cursor-order-terms.js'
+import { evaluateReferenceExpression } from './reference-expression-oracle.js'
+import type { Term } from './cursor-order-terms.js'
 
 const fixedSeed = 20260930
 

@@ -1,4 +1,19 @@
 /**
+ * This module owns LIMIT and window admission for live queries: how a count
+ * converts, when it rejects, and what a rejection leaves unchanged, checked on
+ * `live.utils.getWindow()`, the rows, status and demand after each move. It
+ * owns the live-query Collection's window path: its config builder, subscriber,
+ * ordered source loader, graph scheduler, and the Collection's subscription,
+ * sync and ordered snapshots.
+ *
+ * ```ts
+ * q.from({ row }).orderBy(...).limit(2.5)        // → initial window limit 3: ties round away from zero
+ * live.utils.setWindow({ limit: -0.4 })          // → admitted with limit 0
+ * live.utils.setWindow({ limit: Infinity })      // → throws RangeError; window, rows, demand and an admitted operation unchanged
+ * live.utils.setWindow({ offset: 1 })            // → keeps the settled limit it omits
+ * live.utils.setWindow({ limit: null })          // → unlimited, and a ready on-demand receiver acquires the remaining source
+ * ```
+ *
  * LIMIT adopts PostgreSQL numeric-to-bigint conversion before admission. Each
  * number rounds independently to the nearest integer, with ties away from zero;
  * a non-finite, negative rounded, or overflowing count rejects with RangeError.

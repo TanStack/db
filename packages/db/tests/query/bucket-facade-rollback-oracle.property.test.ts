@@ -1,34 +1,19 @@
-import fc from 'fast-check'
-import { describe, expect } from 'vitest'
-import { createCollection } from '../../src/collection/index.js'
-import { stripVirtualProps } from '../utils.js'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-  rethrowOracleFailure,
-} from '../oracle-assertion-adapter.js'
-import { oracleProperty } from '../oracle-config.js'
-import { differs, pass, violation } from '../oracle-property.js'
-import { retainOracleCleanupObservation } from '../oracle-cleanup.js'
-import {
-  BUCKETS,
-  Driver,
-  expectedRows,
-  injectFailure,
-  orderOf,
-  withCleanup,
-} from './bucket-facade-rollback-support.js'
-import type {
-  BucketKey,
-  Model,
-  ModelRow,
-  Op,
-} from './bucket-facade-rollback-support.js'
-
 /**
  * # Does a failed facade flush restore exactly what it wrote, and only that?
+ *
+ * This oracle owns the flush promise of the bucket facade adapter, checked
+ * after each flush on every facade Collection's rows, keys, change events and
+ * layout revision. It owns `src/query/live/bucket-facade-adapter.ts`,
+ * `createTransaction` and
+ * `CollectionStateManager.commitNextPendingTransactionBatch`.
+ *
+ * ```ts
+ * adapter.flush()  // → when a facade write or the root commit fails: every facade shows its rows from before the flush, with no event or layout revision
+ *                  // → on the next successful flush: each pending change is published exactly once
+ *                  // → reads the stored rows only of the facades it writes
+ *                  // → one layout revision for a facade whose shown rows changed relative order; none when its key sequence is unchanged
+ * facade.cleanup() // → throws, from outside the adapter; the facade keeps receiving the graph's writes
+ * ```
  *
  * `BucketFacadeAdapter` turns bucket-row deltas from the materialization graph
  * into stable child-facade Collections. A flush writes every pending bucket
@@ -160,6 +145,34 @@ import type {
  *   with the number of buckets. That is bookkeeping, not row work, and this
  *   owner does not measure it.
  */
+import fc from 'fast-check'
+import { describe, expect } from 'vitest'
+import { createCollection } from '../../src/collection/index.js'
+import { stripVirtualProps } from '../utils.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rethrowOracleFailure,
+} from '../oracle-assertion-adapter.js'
+import { oracleProperty } from '../oracle-config.js'
+import { differs, pass, violation } from '../oracle-property.js'
+import { retainOracleCleanupObservation } from '../oracle-cleanup.js'
+import {
+  BUCKETS,
+  Driver,
+  expectedRows,
+  injectFailure,
+  orderOf,
+  withCleanup,
+} from './bucket-facade-rollback-support.js'
+import type {
+  BucketKey,
+  Model,
+  ModelRow,
+  Op,
+} from './bucket-facade-rollback-support.js'
 
 const PROPERTY = `bucket-facade.rollback-history`
 const IDS = [1, 2, 3, 4, 5, 6] as const

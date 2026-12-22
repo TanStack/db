@@ -1,3 +1,69 @@
+/**
+ * # Does ordered acquisition do only the work its result requires?
+ *
+ * This oracle owns the work promise of ordered acquisition: an ordered live
+ * query or Effect does only the source work its result requires, checked on
+ * its rows, publications and adapter requests after each step. It owns
+ * `src/query/live/ordered-source-loader.ts`, `src/query/subset-dedupe.ts`,
+ * `src/indexes/btree-index.ts`, `createLiveQueryCollection`, `createEffect`,
+ * `compileQuery`, and the ordered snapshot and subscription code in
+ * `src/collection/`.
+ *
+ * ```ts
+ * createLiveQueryCollection(orderedQuery) // → rows equal to an independent filter, sort and window recomputation
+ *                                         // → one complete initial publication, after joined demand settles
+ *                                         // → no duplicate finite request, within the per-row request bound
+ * createEffect({ query: orderedQuery })   // → the same rows and publications as that live Collection
+ * live.utils.setWindow({ offset, limit }) // → the settled window stays public until the complete new window publishes
+ * ```
+ *
+ * Row truth and work truth are different laws. An ordered query must match an
+ * independent filter/sort/window recomputation. It must also avoid duplicate
+ * finite requests, partial initial publications, and cross-source suppression
+ * when joined loads overlap or replay.
+ * `pagination-oracle.property.test.ts` owns general ordered-window rows and
+ * publication.
+ * This file checks rows again at eager indexed and joined work cuts so a work
+ * bound cannot pass by dropping required rows.
+ * Direct LEFT-joined filters require a finite indexed root prefix, settlement
+ * of child demand before continuation, and one complete initial publication.
+ * Custom collation uses one full-source request. An underfilled unindexed
+ * prefix grows by bounded doubling while growth adds rows, then stays short
+ * when growth adds none. Both wait for joined demand before publishing an
+ * anti-join result.
+ * Demand for a separate include cannot hold the ordered root continuation.
+ * An empty joined replay still wakes held Effect deltas.
+ * An initial Effect with skipInitial waits for joined demand before it starts
+ * publishing callbacks. Only joined-source readiness rechecks that demand.
+ * If another source changes an ordered source during Effect startup, the
+ * buffered change still invalidates its settled prefix before callbacks run.
+ * A window move started during existing joined demand waits for its later root
+ * refill and publication. Joined demand cannot discard a repair continuation.
+ * A root replay that finishes during joined demand can still owe a refill.
+ * The preceding repair window stays public until that refill settles.
+ * The authority is `packages/db/src/query/live/ARCHITECTURE.md`, especially
+ * "Ordered requests, continuation, and recovery", "Atomic window publication",
+ * and the initial-readiness law. This owner checks the local, controlled
+ * adapter boundary for these laws. It does not establish provider collation,
+ * remote relation-hint evaluation, or arbitrary source scheduling.
+ *
+ * The value model is a plain sorted array. The work recorder captures normalized
+ * request shapes with and without order hints, graph schedules, publications,
+ * and errors.
+ * Live Collections and Effects receive the same scenario and must agree with
+ * each other and the model. Exhaustive small domains cover ties, eligibility,
+ * direction, and middle-row count; generated runs vary the same grammar.
+ * The driver starts a real live-query Collection or Effect over controlled
+ * source Collections. It compares complete public rows and callback-visible
+ * publications after initial preload/demand settlement and after each named
+ * mutation or repair checkpoint. Adapter requests and work counts are separate
+ * observations; they are not public rows or evidence of remote provider work.
+ *
+ * Counts are contract bounds, not timing benchmarks. They check established
+ * request and graph-scheduling behavior only where the test names that promise.
+ * These scenarios exercise local evaluation; they do not model a remote adapter
+ * applying a relation hint.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import {
@@ -139,57 +205,6 @@ import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
 import type { DateIndexedWorkObservation } from './ordered-date-work-oracle.js'
 import type { IndexedWindowMoveObservation } from './ordered-window-move-work-oracle.js'
 import type { BasicExpression } from '../../src/query/ir.js'
-
-/**
- * # Does ordered acquisition do only the work its result requires?
- *
- * Row truth and work truth are different laws. An ordered query must match an
- * independent filter/sort/window recomputation. It must also avoid duplicate
- * finite requests, partial initial publications, and cross-source suppression
- * when joined loads overlap or replay.
- * `pagination-oracle.property.test.ts` owns general ordered-window rows and
- * publication.
- * This file checks rows again at eager indexed and joined work cuts so a work
- * bound cannot pass by dropping required rows.
- * Direct LEFT-joined filters require a finite indexed root prefix, settlement
- * of child demand before continuation, and one complete initial publication.
- * Custom collation uses one full-source request. An underfilled unindexed
- * prefix grows by bounded doubling while growth adds rows, then stays short
- * when growth adds none. Both wait for joined demand before publishing an
- * anti-join result.
- * Demand for a separate include cannot hold the ordered root continuation.
- * An empty joined replay still wakes held Effect deltas.
- * An initial Effect with skipInitial waits for joined demand before it starts
- * publishing callbacks. Only joined-source readiness rechecks that demand.
- * If another source changes an ordered source during Effect startup, the
- * buffered change still invalidates its settled prefix before callbacks run.
- * A window move started during existing joined demand waits for its later root
- * refill and publication. Joined demand cannot discard a repair continuation.
- * A root replay that finishes during joined demand can still owe a refill.
- * The preceding repair window stays public until that refill settles.
- * The authority is `packages/db/src/query/live/ARCHITECTURE.md`, especially
- * "Ordered requests, continuation, and recovery", "Atomic window publication",
- * and the initial-readiness law. This owner checks the local, controlled
- * adapter boundary for these laws. It does not establish provider collation,
- * remote relation-hint evaluation, or arbitrary source scheduling.
- *
- * The value model is a plain sorted array. The work recorder captures normalized
- * request shapes with and without order hints, graph schedules, publications,
- * and errors.
- * Live Collections and Effects receive the same scenario and must agree with
- * each other and the model. Exhaustive small domains cover ties, eligibility,
- * direction, and middle-row count; generated runs vary the same grammar.
- * The driver starts a real live-query Collection or Effect over controlled
- * source Collections. It compares complete public rows and callback-visible
- * publications after initial preload/demand settlement and after each named
- * mutation or repair checkpoint. Adapter requests and work counts are separate
- * observations; they are not public rows or evidence of remote provider work.
- *
- * Counts are contract bounds, not timing benchmarks. They check established
- * request and graph-scheduling behavior only where the test names that promise.
- * These scenarios exercise local evaluation; they do not model a remote adapter
- * applying a relation hint.
- */
 
 // A joined filter's marker in the eager harness. `rowId` is the join key,
 // matched against a root row's `link`; `key` identifies the marker.

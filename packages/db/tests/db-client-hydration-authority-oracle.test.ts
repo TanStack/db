@@ -1,45 +1,21 @@
-import { isDeepStrictEqual } from 'node:util'
-import { fc } from '@fast-check/vitest'
-import { describe, expect, vi } from 'vitest'
-import {
-  DbClient,
-  DuplicateKeySyncError,
-  InvalidKeyError,
-  SyncRowReusedWithoutPreviousValueError,
-  collectionOptions,
-  syncWriteNamesWholeRow,
-} from '../src'
-import { differs, oracleProperty, pass, violation } from './oracle-property'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import {
-  adapterAction,
-  cases,
-  hydrationRows,
-  initialRows,
-  referenceRows,
-  target,
-} from './db-client-hydration-authority-model-oracle.js'
-import type { Collection, SyncConfig } from '../src'
-import type { ChangeMessage } from '../src/types'
-import type {
-  AdapterAction,
-  AdapterDecision,
-  HistoryAction,
-  HydrationOrder,
-  HydrationStage,
-  Metadata,
-  ObservedRow,
-  Row,
-  RowUpdateMode,
-  SeedRow,
-} from './db-client-hydration-authority-model-oracle.js'
-
 /**
  * # Can a hydration seed supersede applied adapter work?
+ *
+ * This oracle owns the authority of source writes over hydration seeds: a
+ * DbClient seed supplies only the row data and metadata that no surviving
+ * adapter write has written, checked on the synced store, the public rows, the
+ * change messages, and `client.dehydrate()`. It owns `DbClient.collection`,
+ * `DbClient.applyCollectionChunk`, `createAdapterAuthorityLookups`,
+ * `CollectionStateManager.mergesOverRow`, and `src/collection/sync.ts#write`.
+ *
+ * ```ts
+ * client.applyCollectionChunk({ collectionId, rows }) // → fills only objects no surviving source write has written, in either arrival order
+ *                                                     // → accepted at once while a mutation persists or a source transaction is open
+ * sync.write({ type: `insert`, value })               // → over a seed-only row, replaces it whole without a duplicate-key error
+ * sync.write({ type: `delete`, key })                 // → a later seed does not restore the key
+ * sync.truncate()                                     // → a later seed restores no key, even one seeded during publication
+ * sync.write(write)                                   // → ignored after retirement or invalidation; an invalid key or a conflicting insert throws
+ * ```
  *
  * A hydration seed sits beneath every source (adapter) write. It supplies only
  * the objects that no surviving adapter write has written, whatever the order
@@ -115,6 +91,46 @@ import type {
  * bounded `cases` grammar are in db-client-hydration-authority-model-oracle.ts,
  * which the ordinary reference tests also import.
  */
+
+import { isDeepStrictEqual } from 'node:util'
+import { fc } from '@fast-check/vitest'
+import { describe, expect, vi } from 'vitest'
+import {
+  DbClient,
+  DuplicateKeySyncError,
+  InvalidKeyError,
+  SyncRowReusedWithoutPreviousValueError,
+  collectionOptions,
+  syncWriteNamesWholeRow,
+} from '../src'
+import { differs, oracleProperty, pass, violation } from './oracle-property'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import {
+  adapterAction,
+  cases,
+  hydrationRows,
+  initialRows,
+  referenceRows,
+  target,
+} from './db-client-hydration-authority-model-oracle.js'
+import type { Collection, SyncConfig } from '../src'
+import type { ChangeMessage } from '../src/types'
+import type {
+  AdapterAction,
+  AdapterDecision,
+  HistoryAction,
+  HydrationOrder,
+  HydrationStage,
+  Metadata,
+  ObservedRow,
+  Row,
+  RowUpdateMode,
+  SeedRow,
+} from './db-client-hydration-authority-model-oracle.js'
 
 type SyncActions = Parameters<SyncConfig<Row, string>[`sync`]>[0]
 

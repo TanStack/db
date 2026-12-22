@@ -1,4 +1,17 @@
 /**
+ * This oracle owns a live query's ordered window after overlapping
+ * `setWindow` moves and a bounded replacement, checked on the public rows and
+ * window after each move settles. Its registration in
+ * `ordered-work-oracle.property.test.ts` names the owned code:
+ * `ordered-source-loader.ts`, `collection-config-builder.ts`,
+ * `subscription.ts` and `ordered-snapshots.ts`.
+ *
+ * ```ts
+ * live.preload()                                // → the first two rows of a full sort of the provider rows
+ * live.utils.setWindow({ offset: 0, limit: 2 }) // → the first two rows of a full sort of current provider truth, once it and an earlier wider move settle
+ * live.utils.setWindow({ offset: 0, limit: 3 }) // → the first three rows of a full sort of current provider truth, even when an older cursor succeeded after the replacement
+ * ```
+ *
  * A finite cursor's success after a bounded replacement cannot advance that
  * replacement's established boundary. This extends the ordered-work owner with
  * overlapping public moves and an unseen provider row that moves before the old

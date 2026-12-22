@@ -1,4 +1,17 @@
 /**
+ * This oracle owns the Work promise of an indexed direct window move, checked
+ * on the public rows, the continuation offset and the source keys the move
+ * reads when `setWindow` settles. It owns the code its caller lists:
+ * `src/query/live/ordered-source-loader.ts`, the source-prefix counts in
+ * `src/collection/` and `src/utils/index-optimization.ts`, and
+ * `ReverseIndex.read`.
+ *
+ * ```ts
+ * live.utils.setWindow({ offset, limit }) // → the independently ordered window, with no read of an unrelated installed suffix, when the source is indexed
+ *                                         // → a continuation offset that counts the complete confirmed source prefix, including the entire leading tie
+ *                                         // → that count includes a required nullish head and rows a joined filter rejects, and excludes source-rejected rows
+ * ```
+ *
  * An indexed window move counts its confirmed source prefix without reading
  * an unrelated installed suffix. The count includes the entire leading tie;
  * it is not capped at the output window. These histories extend the primary
