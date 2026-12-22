@@ -1,5 +1,5 @@
 /**
- * Solid driver for the shared live-query conformance suite.
+ * Solid driver for the shared live-query conformance oracles.
  * This module is the production driver; it states no expected results.
  *
  * Each mount runs inside a `createRoot` so `unmount` disposes via the captured
@@ -20,6 +20,7 @@ import {
   eq,
   groupKeys,
   gt,
+  localOnlyCollectionOptions,
   sum,
 } from '@tanstack/db'
 import { batch, createRenderEffect, createRoot, createSignal } from 'solid-js'
@@ -27,7 +28,10 @@ import { createStore } from 'solid-js/store'
 import { useLiveQuery } from '../src/useLiveQuery'
 import { createPublicationLog } from '../../db/tests/conformance/publication-log'
 import { conformanceSources } from '../../db/tests/conformance/source-handles'
-import { expectResultSurface } from '../../db/tests/conformance/result-laws'
+import {
+  expectResultSurface,
+  selectedRowKeys,
+} from '../../db/tests/conformance/result-laws'
 import { withScopeSetup } from '../../db/tests/conformance/scope-setup'
 import type { PooledLiveQueries } from '@tanstack/db'
 import type {
@@ -237,6 +241,7 @@ function paintedData(query: () => unknown): unknown {
 
 export const solidDriver: LiveQueryDriver = {
   name: `solid`,
+  publishesLiveRows: true,
   parameterObservationCut: `synchronous reactive propagation`,
   synchronousReads: true,
   batch,
@@ -277,4 +282,44 @@ export const solidDriver: LiveQueryDriver = {
   errorSurface: `throw`,
   limits: [],
   features: { serverSnapshot: false, suspense: true, pooledEqFilters: true },
+}
+
+// The local-only receiving path of the row snapshot oracle. Its source is a
+// real local-only Collection, whose writes pass through Core's draft boundary.
+export const solidLocalOnlyDriver: LiveQueryDriver = {
+  ...solidDriver,
+  name: `solid-local-only`,
+  snapshotSourceUsesDraft: true,
+  makeSource<T extends { id: string }>(
+    initialData: ReadonlyArray<T>,
+    collectionId?: string,
+    options?: { rowUpdateMode?: `full` },
+  ) {
+    const collection = createCollection(
+      localOnlyCollectionOptions<T>({
+        id: collectionId,
+        getKey: (row) => row.id,
+        initialData: [...initialData],
+      }),
+    )
+    return {
+      collection,
+      insert: (row: T) => {
+        collection.insert(row)
+      },
+      update: (row: T) => {
+        return collection.update(row.id, (draft) => {
+          // Local-only sync already replaces full rows. Remove omitted
+          // keys from the draft when the shared history requests it.
+          if (options?.rowUpdateMode === `full`)
+            for (const key of selectedRowKeys(draft))
+              if (!Object.hasOwn(row, key)) Reflect.deleteProperty(draft, key)
+          Object.assign(draft, row)
+        })
+      },
+      remove: (row: T) => {
+        collection.delete(row.id)
+      },
+    }
+  },
 }

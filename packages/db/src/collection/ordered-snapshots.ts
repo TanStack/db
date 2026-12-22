@@ -3,16 +3,16 @@
 // those modules import this file, so an app without indexes or ordered
 // loading does not ship it. The subscription forwards each call with a host
 // object that exposes exactly the members these functions read.
-import { and, eq } from '../query/builder/functions.js'
-import { PropRef, Value, getPropRefPropertyPath } from '../query/ir.js'
+import { and } from '../query/builder/functions.js'
+import { PropRef, getPropRefPropertyPath } from '../query/ir.js'
 import { codedMessage, devBuild } from '../error-message.js'
-import type { BasicExpression } from '../query/ir.js'
 import type { compileExpression } from '../query/compiler/evaluators.js'
 import type { IndexRuntime } from '../indexes/index-runtime.js'
 import type { createFilterFunctionFromExpression } from './change-events.js'
 import type { IndexReader } from '../indexes/base-index.js'
 import type {
   ChangeMessage,
+  CursorExpressions,
   LoadSubsetOptions,
   LoadSubsetRequestResult,
 } from '../types.js'
@@ -85,7 +85,9 @@ export function readOrderedSnapshot(
   ].filter((where) => where !== undefined)
   const snapshot = host.source.currentStateAsChanges({
     orderBy: options.orderBy,
-    limit: options.limit,
+    // The loader's prefix is offset + limit, and two valid window counts
+    // can sum past 2^63. Such a prefix holds every row.
+    limit: options.limit! < 2 ** 63 ? options.limit : undefined,
     where:
       predicates.length > 0
         ? predicates.reduce((left, right) => and(left, right))
@@ -171,34 +173,23 @@ export function requestLimitedSnapshot(
   // so if minValue is 3 then the previous snapshot may not have included all 3s
   // e.g. if it was offset 0 and limit 3 it would only have loaded the first 3
   //      so we load all rows equal to minValue first, to be sure we don't skip any duplicate values
-  let keys: Array<string | number> = []
+  let keys: Array<string | number>
   if (hasMinValue) {
-    // First, get all items with the same FIRST COLUMN value as minValue
-    // This provides wide bounds for the local index
-    const { expression } = orderBy[0]!
-    const allRowsWithMinValue = host.source.currentStateAsChanges({
-      where: eq(expression, new Value(minValueForIndex)),
-    })
+    // First, the rows that tie minValue in the FIRST COLUMN's order. The
+    // index's comparator decides a tie, not WHERE equality: `2n` ties `2`
+    // in the order, so `eq` would leave it behind the cursor.
+    keys = [
+      ...index.rangeQuery({ from: minValueForIndex, to: minValueForIndex }),
+    ].filter(filterFn)
 
-    if (allRowsWithMinValue) {
-      const keysWithMinValue = allRowsWithMinValue
-        .map((change) => change.key)
-        .filter(filterFn)
-
-      // Add items with the minValue first without spreading large arrays onto
-      // the JS call stack.
-      for (const key of keysWithMinValue) keys.push(key)
-
-      // Then get items greater than minValue
-      const keysGreaterThanMin = index.take(
-        limit - keys.length,
-        minValueForIndex!,
-        filterFn,
-      )
-      for (const key of keysGreaterThanMin) keys.push(key)
-    } else {
-      keys = index.take(limit, minValueForIndex!, filterFn)
-    }
+    // Then get items greater than minValue, without spreading a large array
+    // onto the JS call stack.
+    for (const key of index.take(
+      limit - keys.length,
+      minValueForIndex!,
+      filterFn,
+    ))
+      keys.push(key)
   } else {
     // No min value provided, start from the beginning
     keys = index.takeFromStart(limit, filterFn)
@@ -249,12 +240,7 @@ export function requestLimitedSnapshot(
   // so the sync layer can choose cursor-based or offset-based pagination.
   // A local key is not an authoritative provider cursor: sparse source rows
   // and callback reentry can leave lower-ranked provider rows unseen.
-  let cursorExpressions:
-    | {
-        whereFrom: BasicExpression<boolean>
-        whereCurrent: BasicExpression<boolean>
-      }
-    | undefined
+  let cursorExpressions: CursorExpressions | undefined
 
   if (whereFromCursor && minValues) {
     const whereCurrentCursor = indexRuntime?.buildCursorCurrent(
@@ -265,6 +251,7 @@ export function requestLimitedSnapshot(
       cursorExpressions = {
         whereFrom: whereFromCursor,
         whereCurrent: whereCurrentCursor,
+        boundary: minValue,
       }
     }
   }

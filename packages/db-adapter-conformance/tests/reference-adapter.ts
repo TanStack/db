@@ -114,6 +114,18 @@ export type ReferenceMutant =
   | `loses-negative-zero`
   /** FID-1: a live change stores a typed boolean field as a number. */
   | `typed-booleans-as-numbers`
+  /** ROW-READ: a loaded row holds a nested object whose getter throws. */
+  | `unreadable-getter`
+  /** ROW-READ: a loaded row holds a revoked Proxy. */
+  | `unreadable-proxy`
+  /** ROW-READ: a loaded row holds a revoked Proxy of a function. */
+  | `unreadable-callable-proxy`
+  /** ROW-READ: a loaded row holds a getter that throws a value without a string form. */
+  | `unreadable-unprintable`
+  /** ROW-READ: a row's nested getter starts to throw just before its delete. */
+  | `unreadable-before-delete`
+  /** ROW-READ: a row's nested getter starts to throw once an update replaces it. */
+  | `unreadable-before-update`
   /** PUB-4: a rejected delivery commits the rows written before the failure. */
   | `commits-malformed-prefix`
   /** PUB-4: a duplicate key is skipped and the delivery applies. */
@@ -218,8 +230,87 @@ function storedRow(
   row: ConformanceRow,
   path: `load` | `change`,
   mutant: ReferenceMutant | undefined,
+  // The ids whose rows the adapter is about to delete.
+  deleting: ReadonlySet<number> = new Set(),
+  // unreadable-before-update: each id's stored generation and field count.
+  generations: Map<number, { generation: number; fields: number }> = new Map(),
 ): ConformanceRow {
   const { value } = row
+  // Each unreadable mutant keeps every field the other laws read, so only
+  // the read walk can see it. The unreadable part is nested: core reads a
+  // row's top-level fields itself, so a top-level getter that throws comes
+  // out of the adapter's own write or commit before any checkpoint.
+  if (mutant === `unreadable-getter` && path === `load`) {
+    return {
+      ...row,
+      meta: {
+        get detail(): string {
+          throw new Error(`row ${row.id} is gone`)
+        },
+      },
+    } as ConformanceRow
+  }
+  if (mutant === `unreadable-proxy` && path === `load`) {
+    const { proxy, revoke } = Proxy.revocable({}, {})
+    revoke()
+    return { ...row, meta: proxy } as ConformanceRow
+  }
+  if (mutant === `unreadable-callable-proxy` && path === `load`) {
+    const { proxy, revoke } = Proxy.revocable(() => undefined, {})
+    revoke()
+    return { ...row, meta: proxy } as ConformanceRow
+  }
+  if (mutant === `unreadable-unprintable` && path === `load`) {
+    return {
+      ...row,
+      meta: {
+        get detail(): string {
+          // `String(Object.create(null))` throws too.
+          throw Object.create(null)
+        },
+      },
+    } as ConformanceRow
+  }
+  if (mutant === `unreadable-before-delete`) {
+    // Readable at every checkpoint while held; only the delete's published
+    // value is read after the getter starts to throw.
+    return {
+      ...row,
+      meta: {
+        get detail(): string {
+          if (deleting.has(row.id)) throw new Error(`row ${row.id} is gone`)
+          return `held`
+        },
+      },
+    } as ConformanceRow
+  }
+  if (mutant === `unreadable-before-update`) {
+    // Readable at every checkpoint while held. The row that a live change
+    // of its id replaces throws once the new row is built, so only the
+    // update's published previous value is read after the getter starts to
+    // throw. Only a change that alters the row's number of fields replaces
+    // it this way: core's row comparison then stops at the field count and
+    // does not read the old row, which another change would make the
+    // commit throw. A load keeps its id's generation, so a reload's delete
+    // of the old row stays readable.
+    const fields = Object.keys(row).length
+    const previous = generations.get(row.id)
+    const generation =
+      path === `change` && previous && previous.fields !== fields
+        ? previous.generation + 1
+        : (previous?.generation ?? 0)
+    generations.set(row.id, { generation, fields })
+    return {
+      ...row,
+      meta: {
+        get detail(): string {
+          if (generations.get(row.id)?.generation !== generation)
+            throw new Error(`row ${row.id} was replaced`)
+          return `held`
+        },
+      },
+    } as ConformanceRow
+  }
   if (
     mutant === `dates-as-strings` &&
     path === `change` &&
@@ -334,6 +425,14 @@ function referenceCollection(
           txid: string
         }> = []
         let keys = new Set<number>()
+        // unreadable-before-delete: the ids whose delete is being written.
+        const deleting = new Set<number>()
+        // unreadable-before-update: each id's stored generation and field
+        // count.
+        const generations = new Map<
+          number,
+          { generation: number; fields: number }
+        >()
         const opened: Array<ProviderSubscription> = []
         for (const txid of applied) retired.add(txid)
         applied = new Set()
@@ -374,12 +473,20 @@ function referenceCollection(
 
         const writeChange = (change: ProviderChange) => {
           if (change.type === `upsert`) {
+            deleting.delete(change.row.id)
             write({
               type: keys.has(change.row.id) ? `update` : `insert`,
-              value: storedRow(change.row, `change`, mutant),
+              value: storedRow(
+                change.row,
+                `change`,
+                mutant,
+                deleting,
+                generations,
+              ),
             })
             keys.add(change.row.id)
           } else if (mutant !== `drops-deletes` || !ready) {
+            deleting.add(change.id)
             write({ type: `delete`, key: change.id })
             keys.delete(change.id)
           }
@@ -449,9 +556,16 @@ function referenceCollection(
                   for (const row of event.rows) {
                     if (mutant === `ignores-malformed` && written.has(row.id))
                       continue
+                    deleting.delete(row.id)
                     write({
                       type: `insert`,
-                      value: storedRow(row, `load`, mutant),
+                      value: storedRow(
+                        row,
+                        `load`,
+                        mutant,
+                        deleting,
+                        generations,
+                      ),
                     })
                     written.add(row.id)
                   }

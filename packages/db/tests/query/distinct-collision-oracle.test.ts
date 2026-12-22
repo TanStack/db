@@ -37,7 +37,7 @@ const values = distinctCollisionValues(hash)
 type Plan = { worlds: DistinctHistory; requiredStates: ReadonlyArray<string> }
 type ReceivingOptions = Omit<
   OraclePropertyOptions<DistinctRecipe, ReadonlyArray<string>, Plan>,
-  `id` | `histories`
+  `id` | `histories` | `owns`
 > & {
   histories: Omit<GeneratedHistories<DistinctRecipe>, `runs` | `fixedSeeds`>
 }

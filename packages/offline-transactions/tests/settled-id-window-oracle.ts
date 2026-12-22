@@ -159,6 +159,7 @@ const states = [
   `beyond horizon`,
 ]
 oracleProperty<History, ReturnType<typeof settledWindowModel>>({
+  owns: [`src/OfflineExecutor.ts`],
   id: `offline.settled-id-window`,
   law: {
     statement: `A late waiter rejects for one of the last 1,000 settled IDs and remains pending for an older or unknown ID.`,

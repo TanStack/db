@@ -182,6 +182,10 @@ async function receiveRoleTransitions(
 }
 
 oracleProperty({
+  owns: [
+    `src/options.ts#createConvexOptions`,
+    `src/subscription.ts#subscribeQuery`,
+  ],
   id: `convex.auth-app-roles`,
   law: {
     statement: `A rejected operation leaves the public Collection unchanged, and a permitted send or deletion reaches its rows after awaitSync accepts the source, as the independent role table predicts.`,
