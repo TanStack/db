@@ -1914,6 +1914,8 @@ between binary values; the 2026-12-09 decision orders kinds only.
   pass. Authored mutants `array-map-skips-holes`,
   `array-without-circular-guard` and `binary-keyed-by-bytes` are killed
   (`74f064e61f1e`).
+  SQLite gap run `2f6e9fb9f506`, with the core rebuilt: all 24 SQLite
+  oracle files pass, and 80 of 80 mutants on the changed lines are killed.
 
 ## Ninth review fixes (2026-12-18)
 
