@@ -1932,3 +1932,23 @@ The CodeRabbit review of `298d013f5` (6420112909) had one item.
 - **Runs:** db gap run `3d127cd7d7ed`: 26 of 26 on the changed lines, all
   126 db oracle files pass. The authored mutant
   `array-read-through-iterator` is killed (`9cbf8acd2150`).
+
+## Tenth review fixes (2026-12-22)
+
+The CodeRabbit review of `b759d19c1` (6452288695) had three items.
+
+- **R8-01:** `test:oracles` omitted
+  `tests/query/ir-stable-identity-oracle.test.ts`. CI already ran the file
+  in the whole suite. The script now lists it.
+- **R8-02:** the coverage map said that the result-type oracle covers an
+  `any` argument. It generates none, so the prose now names the ordinary
+  type test that checks `RefLeaf<any>`.
+- **R8-03:** a parked sync batch whose application throws leaves its
+  receipt pending forever, even after `cleanup()`. The same batch applied
+  at once makes `commit()` throw. A probe gives the same results on `main`
+  (`ca019739b`) and on the merge-base (`876fb8772`), so this branch did not
+  cause the hang. The 2026-12-11 decision to throw on an index removal that
+  cannot read its previous row adds one more trigger into the same path. No
+  adopted law covers an application that throws. Maintainer decision,
+  2026-12-22: an allowance for this pull request, with the fix and the law
+  question in #2637.
