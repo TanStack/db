@@ -65,6 +65,16 @@ function extractLeadingEqualityConjunct(
   return undefined
 }
 
+// Bucket keys compare as the bucket Map does (SameValueZero), so an update
+// whose routed field stays NaN, or moves between -0 and 0, reaches its bucket
+// once.
+function sameBucketKey(
+  a: EqualityValue,
+  b: EqualityValue | undefined,
+): boolean {
+  return a === b || (a !== a && b !== b)
+}
+
 function readPlainEqualityKey(
   row: Record<string, unknown>,
   path: Array<string>,
@@ -482,7 +492,10 @@ export class CollectionChangesManager<
               }
             }
             addBucket(valRes.key)
-            if (prevRes.key !== undefined && prevRes.key !== valRes.key) {
+            if (
+              prevRes.key !== undefined &&
+              !sameBucketKey(prevRes.key, valRes.key)
+            ) {
               addBucket(prevRes.key)
             }
           }
@@ -536,10 +549,10 @@ export class CollectionChangesManager<
                 for (const sub of subs) set.add(sub)
               }
             }
+            // Both keys' subscribers join a Set, so a bucket that both keys
+            // name is collected once.
             collect(valRes.key)
-            if (prevRes.key !== undefined && prevRes.key !== valRes.key) {
-              collect(prevRes.key)
-            }
+            collect(prevRes.key)
           }
           if (routedUnsafe) break
         }

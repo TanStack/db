@@ -804,13 +804,54 @@ oracleProperty<
   ],
 })
 
+// The routed bucket key of an eq(ref, literal) subscription. Equality routing
+// must treat these as the broadcast predicate does: NaN equals NaN, -0 equals
+// 0, and 1, '1', and true stay distinct.
+type RoutingPrimitive = number | string | boolean
+
+const routingPrimitive: fc.Arbitrary<RoutingPrimitive> =
+  fc.constantFrom<RoutingPrimitive>(Number.NaN, 0, -0, 1, `1`, true, `a`)
+
 type RoutingEdgeHistory = {
   scenario:
     | `deferred-same-key-reinsert`
     | `stateful-getter-single-eval`
     | `getter-subscribes-peer`
     | `throwing-date-literal`
+    | `primitive-value-updates`
   seed: number
+  // Used by `primitive-value-updates`: the subscription literal, the routed
+  // field's value at each write of one row (insert, then updates, then
+  // delete), and whether the writes publish as one deferred batch.
+  literal: RoutingPrimitive
+  values: Array<RoutingPrimitive>
+  batched: boolean
+}
+
+// Reach of the value-domain states: an update between two values that are
+// SameValueZero-equal but differ under === (NaN) or Object.is (-0 and 0),
+// while the subscription's literal names that bucket.
+function primitiveValueStates(history: RoutingEdgeHistory): Array<string> {
+  const states = [`primitive-value-updates`]
+  const sameZero = (a: RoutingPrimitive, b: RoutingPrimitive) =>
+    a === b || (a !== a && b !== b)
+  // In a batch, the literal's subscriber hears of the row only through the
+  // first update's previous value.
+  if (
+    history.batched &&
+    history.values.length > 1 &&
+    sameZero(history.values[0]!, history.literal) &&
+    history.values.slice(1).every((v) => !sameZero(v, history.literal))
+  )
+    states.push(`batched-bucket-exit`)
+  history.values.forEach((value, index) => {
+    if (index === 0) return
+    const previous = history.values[index - 1]!
+    if (!sameZero(value, history.literal) || !sameZero(previous, value)) return
+    if (value !== value) states.push(`nan-stays-nan-update`)
+    else if (!Object.is(previous, value)) states.push(`signed-zero-update`)
+  })
+  return states
 }
 
 type RoutingEdgeObs = {
@@ -839,8 +880,12 @@ oracleProperty<
         `stateful-getter-single-eval`,
         `getter-subscribes-peer`,
         `throwing-date-literal`,
+        `primitive-value-updates`,
       ),
       seed: fc.integer({ min: 1, max: 20 }),
+      literal: routingPrimitive,
+      values: fc.array(routingPrimitive, { minLength: 1, maxLength: 5 }),
+      batched: fc.boolean(),
     }),
     runs: 25,
     fixedSeeds: [20261215],
@@ -849,6 +894,10 @@ oracleProperty<
       `stateful-getter-single-eval`,
       `getter-subscribes-peer`,
       `throwing-date-literal`,
+      `primitive-value-updates`,
+      `nan-stays-nan-update`,
+      `signed-zero-update`,
+      `batched-bucket-exit`,
     ],
     constructed: [
       {
@@ -883,6 +932,37 @@ oracleProperty<
           scenario: `throwing-date-literal`,
         }),
       },
+      {
+        name: `an update keeps a NaN-routed row in the NaN bucket`,
+        enters: [`primitive-value-updates`, `nan-stays-nan-update`],
+        build: (base): RoutingEdgeHistory => ({
+          ...base,
+          scenario: `primitive-value-updates`,
+          literal: Number.NaN,
+          values: [...base.values.slice(0, 3), Number.NaN, Number.NaN],
+        }),
+      },
+      {
+        name: `a batched update moves a row out of the literal's bucket`,
+        enters: [`primitive-value-updates`, `batched-bucket-exit`],
+        build: (base): RoutingEdgeHistory => ({
+          ...base,
+          scenario: `primitive-value-updates`,
+          literal: 1,
+          values: [1, `1`, true],
+          batched: true,
+        }),
+      },
+      {
+        name: `an update moves a row between -0 and 0 in the zero bucket`,
+        enters: [`primitive-value-updates`, `signed-zero-update`],
+        build: (base): RoutingEdgeHistory => ({
+          ...base,
+          scenario: `primitive-value-updates`,
+          literal: base.seed % 2 === 0 ? 0 : -0,
+          values: [...base.values.slice(0, 3), -0, 0],
+        }),
+      },
     ],
   },
   model: () => ({ parity: true, noThrow: true, peerEvents: 0 }),
@@ -891,6 +971,8 @@ oracleProperty<
       id: number
       group?: string
       nested?: Record<string, unknown>
+      v?: RoutingPrimitive
+      write?: number
     }
     const runSide = async (
       wrapBroadcast: boolean,
@@ -966,6 +1048,56 @@ oracleProperty<
             commit()
           } finally {
             deferral.publish()
+          }
+          return { events, threw: false, peerEvents }
+        }
+
+        if (history.scenario === `primitive-value-updates`) {
+          const baseExpr = new Func(`eq`, [
+            new PropRef([`v`]),
+            new Value(history.literal),
+          ])
+          const whereExpression = wrapBroadcast
+            ? new Func(`or`, [baseExpr, new Value(false)])
+            : baseExpr
+          subs.push(
+            col.subscribeChanges(
+              (batch) => {
+                for (const c of batch) events.push(`${c.type}:${c.key}`)
+              },
+              { includeInitialState: false, whereExpression },
+            ),
+          )
+          // `write` changes every write, so an update whose routed field
+          // keeps its value still publishes.
+          const writeRow = (
+            type: `insert` | `update` | `delete`,
+            index: number,
+          ) => {
+            begin()
+            write({
+              type,
+              value: { id: 1, v: history.values[index]!, write: index },
+            })
+            commit()
+          }
+          // The insert publishes on its own; a batched history then publishes
+          // the row's updates and delete as one deferred batch, so the row can
+          // leave the literal's bucket inside a batch that repeats its key.
+          writeRow(`insert`, 0)
+          const deferral = history.batched
+            ? (
+                col as unknown as {
+                  _changes: { deferPublication: () => { publish: () => void } }
+                }
+              )._changes.deferPublication()
+            : undefined
+          try {
+            for (let index = 1; index < history.values.length; index++)
+              writeRow(`update`, index)
+            writeRow(`delete`, history.values.length - 1)
+          } finally {
+            deferral?.publish()
           }
           return { events, threw: false, peerEvents }
         }
@@ -1078,7 +1210,9 @@ oracleProperty<
 
     const routed = await runSide(false)
     const broadcast = await runSide(true)
-    observe(`reach`, history.scenario)
+    if (history.scenario === `primitive-value-updates`) {
+      for (const state of primitiveValueStates(history)) observe(`reach`, state)
+    } else observe(`reach`, history.scenario)
     observe(`result`, {
       routed: routed.events,
       broadcast: broadcast.events,
@@ -1135,6 +1269,22 @@ oracleProperty<
               }
             : entry,
         ),
+    },
+    {
+      name: `rejects a NaN-routed update delivered twice`,
+      history: {
+        constructed: `an update keeps a NaN-routed row in the NaN bucket`,
+      },
+      law: `routing edge parity`,
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `result`) return entry
+          const value = entry.value as RoutingEdgeObs
+          return {
+            ...entry,
+            value: { ...value, routed: [...value.broadcast, `update:1`] },
+          }
+        }),
     },
   ],
 })
