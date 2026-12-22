@@ -1,4 +1,22 @@
-/** Registration and campaigns for the unwrapped eager-reload receiving law. */
+/**
+ * This oracle owns a receiving adapter's promise that a complete eager result
+ * replaces its retained rows, and that a terminal initial-gate failure
+ * rejects the load, checked on the Collection before the source result
+ * enters and when the load settles. It owns the production entry that each
+ * receiving host passes as `owns`.
+ *
+ * ```ts
+ * collection.reload()  // → the previous rows stay until the new sync run delivers a complete result
+ *                      // → then that result's rows and values, with omitted keys deleted
+ *                      // → rejects and keeps the retained rows and status, when the initial gate fails terminally
+ *                      // → can succeed in a new sync run after that failure
+ * collection.preload() // → rejects, when the initial gate fails terminally
+ * ```
+ *
+ * Registration and campaigns for the unwrapped eager-reload receiving law.
+ * The reload law is stated in `eager-reload-oracle.ts`; the gate-failure
+ * law above `registerEagerGateFailureConformance` below.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
   eagerGateHistoryArb,
