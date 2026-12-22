@@ -1852,6 +1852,345 @@ const mergeInvariantsStates = [
   `overlapping-same-key`,
 ] as const
 
+// The merge model replays an authored script of public operations on plain
+// arrays. A script is the history: collection writes inside `tx.mutate`,
+// atomic `applyMutations` batches, public edits of `tx.mutations`, truncation,
+// and rollbacks. The replay uses the merge rules that the
+// `Transaction.applyMutations` JSDoc states, and it predicts the observations
+// from the replay alone. Production never supplies an expected value.
+type MergeColl = `col` | `peer`
+type MergeEntry = {
+  coll: MergeColl
+  key: number
+  type: `insert` | `update` | `delete`
+  v: number
+}
+type MergeOp =
+  | { op: `write`; tx: number; entry: MergeEntry }
+  | { op: `batch`; tx: number; entries: Array<MergeEntry> }
+  | { op: `replace`; tx: number; index: number; entry: MergeEntry }
+  | { op: `reverse`; tx: number }
+  | { op: `truncate`; coll: MergeColl }
+  | { op: `rollback`; tx: number }
+type MergeScript = {
+  ops: Array<MergeOp>
+  // `overlay` reads the Collection after the script's last write. `transaction`
+  // reads the entry the transaction holds: a script that ends in `applyMutations`
+  // has no write after it, and the law promises visibility only through the next write.
+  focus: { coll: MergeColl; key: number; read: `overlay` | `transaction` }
+  observe: MergeColl | `transactions`
+}
+type MergeReplay = {
+  txs: Map<number, { entries: Array<MergeEntry>; live: boolean }>
+  truncated: Set<MergeColl>
+  threw: boolean
+}
+
+// `Transaction.applyMutations` lists insert+update, insert+delete,
+// update+delete, update+update, delete+insert, and same-type replacement.
+// Any other pair is unhandled, so it rejects the whole batch.
+function mergeEntries(prev: MergeEntry, next: MergeEntry): MergeEntry | null {
+  switch (`${prev.type}+${next.type}`) {
+    case `insert+update`:
+      return { ...next, type: `insert` }
+    case `insert+delete`:
+      return null
+    case `update+delete`:
+    case `update+update`:
+    case `delete+delete`:
+    case `insert+insert`:
+      return next
+    case `delete+insert`:
+      return { ...next, type: `update` }
+    default:
+      throw new Error(`Unhandled mutation combination`)
+  }
+}
+
+// A batch is atomic: a rejected pair leaves the list it started from.
+// A cancelled key that is written again is appended, as a revive.
+function applyMergeBatch(
+  entries: Array<MergeEntry>,
+  batch: Array<MergeEntry>,
+): Array<MergeEntry> | `rejected` {
+  const staged = [...entries]
+  try {
+    for (const next of batch) {
+      const index = staged.findIndex(
+        (entry) => entry.coll === next.coll && entry.key === next.key,
+      )
+      if (index < 0) {
+        staged.push(next)
+        continue
+      }
+      const merged = mergeEntries(staged[index]!, next)
+      if (merged === null) staged.splice(index, 1)
+      else staged[index] = merged
+    }
+  } catch {
+    return `rejected`
+  }
+  return staged
+}
+
+function replayMergeScript(ops: Array<MergeOp>): MergeReplay {
+  const replay: MergeReplay = { txs: new Map(), truncated: new Set(), threw: false }
+  const tx = (id: number) => {
+    let entry = replay.txs.get(id)
+    if (!entry) {
+      entry = { entries: [], live: true }
+      replay.txs.set(id, entry)
+    }
+    return entry
+  }
+  const write = (id: number, batch: Array<MergeEntry>) => {
+    const entry = tx(id)
+    const next = applyMergeBatch(entry.entries, batch)
+    if (next === `rejected`) replay.threw = true
+    else entry.entries = next
+  }
+  for (const op of ops) {
+    if (op.op === `write`) write(op.tx, [op.entry])
+    else if (op.op === `batch`) write(op.tx, op.entries)
+    else if (op.op === `replace`) tx(op.tx).entries[op.index] = op.entry
+    else if (op.op === `reverse`) tx(op.tx).entries.reverse()
+    else if (op.op === `truncate`) replay.truncated.add(op.coll)
+    else tx(op.tx).live = false
+  }
+  return replay
+}
+
+// The newest live transaction that wrote the key decides its overlay. A
+// delete hides the synced row. The synced row is key 1 of `col`, until a
+// truncation removes it.
+function visibleMergeValue(
+  replay: MergeReplay,
+  seedVal: number,
+  coll: MergeColl,
+  key: number,
+): number | undefined {
+  let winner: MergeEntry | undefined
+  for (const transaction of replay.txs.values()) {
+    if (!transaction.live) continue
+    for (const entry of transaction.entries) {
+      if (entry.coll === coll && entry.key === key) winner = entry
+    }
+  }
+  if (winner) return winner.type === `delete` ? undefined : winner.v
+  const synced = coll === `col` && key === 1 && !replay.truncated.has(coll)
+  return synced ? seedVal : undefined
+}
+
+function visibleMergeRows(
+  replay: MergeReplay,
+  seedVal: number,
+  coll: MergeColl,
+): Array<[number, number]> {
+  const keys = new Set<number>()
+  if (coll === `col` && !replay.truncated.has(coll)) keys.add(1)
+  for (const transaction of replay.txs.values()) {
+    if (!transaction.live) continue
+    for (const entry of transaction.entries) {
+      if (entry.coll === coll) keys.add(entry.key)
+    }
+  }
+  const rows: Array<[number, number]> = []
+  for (const key of [...keys].sort((a, b) => a - b)) {
+    const value = visibleMergeValue(replay, seedVal, coll, key)
+    if (value !== undefined) rows.push([key, value])
+  }
+  return rows
+}
+
+// The observation of one transaction entry. A delete reports its type, and
+// any other entry reports its value.
+function mergeObservation(mutation: {
+  key: unknown
+  type: string
+  modified: unknown
+}): [number, number | string] {
+  return [
+    mutation.key as number,
+    mutation.type === `delete`
+      ? `delete`
+      : (mutation.modified as { v: number }).v,
+  ]
+}
+
+// The authored histories. Each script is the grammar's output for a kind,
+// with the seed value and batch size given by the history.
+const mergeScripts: Record<
+  MergeInvariantsHistory['kind'],
+  (history: MergeInvariantsHistory) => MergeScript
+> = {
+  'forward-bulk-cancel': (history) => {
+    const keys = Array.from({ length: history.batchSize }, (_, i) => 10 + i)
+    return {
+      ops: [
+        ...keys.map((key, i) => ({
+          op: `write` as const,
+          tx: 0,
+          entry: { coll: `col` as const, key, type: `insert` as const, v: i },
+        })),
+        ...keys.map((key) => ({
+          op: `write` as const,
+          tx: 0,
+          entry: { coll: `col` as const, key, type: `delete` as const, v: 0 },
+        })),
+      ],
+      focus: { coll: `col`, key: 10, read: `overlay` },
+      observe: `transactions`,
+    }
+  },
+  'reordered-mutations': (history) => ({
+    ops: [
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal } },
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 102, type: `insert`, v: history.seedVal } },
+      { op: `reverse`, tx: 0 },
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 101, type: `update`, v: history.seedVal + 1 } },
+    ],
+    focus: { coll: `col`, key: 101, read: `overlay` },
+    observe: `transactions`,
+  }),
+  'same-length-splice': (history) => ({
+    ops: [
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal } },
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 102, type: `insert`, v: history.seedVal } },
+      { op: `replace`, tx: 0, index: 0, entry: { coll: `col`, key: 103, type: `insert`, v: history.seedVal } },
+      { op: `batch`, tx: 0, entries: [{ coll: `col`, key: 103, type: `update`, v: history.seedVal + 10 }] },
+    ],
+    focus: { coll: `col`, key: 103, read: `transaction` },
+    observe: `transactions`,
+  }),
+  'cancel-revive-order': (history) => ({
+    ops: [
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal } },
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 102, type: `insert`, v: history.seedVal } },
+      {
+        op: `batch`,
+        tx: 0,
+        entries: [
+          { coll: `col`, key: 101, type: `delete`, v: history.seedVal },
+          { coll: `col`, key: 103, type: `insert`, v: history.seedVal + 3 },
+          { coll: `col`, key: 101, type: `insert`, v: history.seedVal + 5 },
+        ],
+      },
+    ],
+    focus: { coll: `col`, key: 101, read: `transaction` },
+    observe: `transactions`,
+  }),
+  'apply-mutations-interleave': (history) => ({
+    ops: [
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal } },
+      { op: `batch`, tx: 0, entries: [{ coll: `col`, key: 103, type: `insert`, v: history.seedVal + 3 }] },
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 102, type: `insert`, v: history.seedVal + 2 } },
+    ],
+    focus: { coll: `col`, key: 103, read: `overlay` },
+    observe: `transactions`,
+  }),
+  'reentrant-truncate-rollback': (history) => ({
+    ops: [
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 201, type: `insert`, v: history.seedVal + 1 } },
+      { op: `truncate`, coll: `col` },
+      { op: `rollback`, tx: 0 },
+      { op: `write`, tx: 1, entry: { coll: `col`, key: 202, type: `insert`, v: history.seedVal + 2 } },
+    ],
+    focus: { coll: `col`, key: 202, read: `overlay` },
+    observe: `col`,
+  }),
+  'reentrant-cross-collection-rollback': (history) => ({
+    ops: [
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 201, type: `insert`, v: history.seedVal + 1 } },
+      { op: `write`, tx: 0, entry: { coll: `peer`, key: 201, type: `insert`, v: history.seedVal + 1 } },
+      { op: `rollback`, tx: 0 },
+      { op: `write`, tx: 1, entry: { coll: `peer`, key: 202, type: `insert`, v: history.seedVal + 2 } },
+    ],
+    focus: { coll: `peer`, key: 202, read: `overlay` },
+    observe: `peer`,
+  }),
+  'rejected-merge-atomic': (history) => ({
+    ops: [
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 1, type: `delete`, v: history.seedVal } },
+      {
+        op: `batch`,
+        tx: 0,
+        entries: [
+          { coll: `col`, key: 2, type: `insert`, v: 2 },
+          { coll: `col`, key: 1, type: `update`, v: history.seedVal + 1 },
+        ],
+      },
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 3, type: `insert`, v: 3 } },
+    ],
+    focus: { coll: `col`, key: 1, read: `overlay` },
+    observe: `transactions`,
+  }),
+  'overlapping-same-key': (history) => ({
+    ops: [
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 1, type: `update`, v: history.seedVal + 10 } },
+      { op: `write`, tx: 1, entry: { coll: `col`, key: 1, type: `update`, v: history.seedVal + 20 } },
+      { op: `write`, tx: 0, entry: { coll: `col`, key: 1, type: `update`, v: history.seedVal + 11 } },
+    ],
+    focus: { coll: `col`, key: 1, read: `overlay` },
+    observe: `transactions`,
+  }),
+}
+
+// Run budgets, not answers: the work bound for the bulk cancel grows linearly
+// with its batch, and every other history keeps the shared bound.
+function mergeWorkBudget(history: MergeInvariantsHistory): number {
+  if (history.kind === `forward-bulk-cancel`) {
+    // Scale-invariant O(N) ratio vs a 10-row cancel probe in the same run
+    // (~N/10 for linear vs ~(N/10)^2 = 400x for quadratic suffix reindex).
+    return Math.ceil((history.batchSize / 10) * 2.2) + 8
+  }
+  return history.kind === `overlapping-same-key` ? 400 : 200
+}
+
+function expectedMergeObservation(
+  history: MergeInvariantsHistory,
+): {
+  payload: Array<[number, number | string]>
+  threw: boolean
+  finalValue: number | undefined
+  maxMapSetOps: number
+  maxSpliceMoves: number
+} {
+  const script = mergeScripts[history.kind](history)
+  const replay = replayMergeScript(script.ops)
+  const payload: Array<[number, number | string]> = []
+  if (script.observe === `transactions`) {
+    for (const transaction of replay.txs.values()) {
+      for (const entry of transaction.entries) {
+        payload.push(mergeObservation({ key: entry.key, type: entry.type, modified: { v: entry.v } }))
+      }
+    }
+  } else {
+    for (const [key, value] of visibleMergeRows(replay, history.seedVal, script.observe)) {
+      payload.push([key, value])
+    }
+  }
+  const { coll, key, read } = script.focus
+  let finalValue: number | undefined
+  if (read === `overlay`) {
+    finalValue = visibleMergeValue(replay, history.seedVal, coll, key)
+  } else {
+    for (const transaction of replay.txs.values()) {
+      for (const entry of transaction.entries) {
+        if (entry.coll === coll && entry.key === key) {
+          finalValue = entry.type === `delete` ? undefined : entry.v
+        }
+      }
+    }
+  }
+  return {
+    payload,
+    threw: replay.threw,
+    finalValue,
+    maxMapSetOps: mergeWorkBudget(history),
+    maxSpliceMoves: 0,
+  }
+}
+
 oracleProperty<
   MergeInvariantsHistory,
   {
@@ -1974,103 +2313,7 @@ oracleProperty<
       },
     ],
   },
-  model: (history) => {
-    if (history.kind === `forward-bulk-cancel`) {
-      return {
-        payload: [],
-        threw: false,
-        finalValue: undefined,
-        // Scale-invariant O(N) ratio vs a 10-row cancel probe in the same run
-        // (~N/10 for linear vs ~(N/10)^2 = 400x for quadratic suffix reindex).
-        maxMapSetOps: Math.ceil((history.batchSize / 10) * 2.2) + 8,
-        maxSpliceMoves: 0,
-      }
-    }
-    if (history.kind === `reordered-mutations`) {
-      return {
-        payload: [
-          [2, history.seedVal],
-          [1, history.seedVal + 1],
-        ],
-        threw: false,
-        finalValue: history.seedVal + 1,
-        maxMapSetOps: 200,
-        maxSpliceMoves: 0,
-      }
-    }
-    if (history.kind === `same-length-splice`) {
-      return {
-        payload: [
-          [3, history.seedVal + 10],
-          [2, history.seedVal],
-        ],
-        threw: false,
-        finalValue: history.seedVal + 10,
-        maxMapSetOps: 200,
-        maxSpliceMoves: 0,
-      }
-    }
-    if (history.kind === `cancel-revive-order`) {
-      return {
-        payload: [
-          [2, history.seedVal],
-          [3, history.seedVal + 3],
-          [1, history.seedVal + 5],
-        ],
-        threw: false,
-        finalValue: history.seedVal + 5,
-        maxMapSetOps: 200,
-        maxSpliceMoves: 0,
-      }
-    }
-    if (history.kind === `apply-mutations-interleave`) {
-      return {
-        payload: [
-          [101, history.seedVal],
-          [103, history.seedVal + 3],
-          [102, history.seedVal + 2],
-        ],
-        threw: false,
-        finalValue: 3,
-        maxMapSetOps: 200,
-        maxSpliceMoves: 0,
-      }
-    }
-    if (
-      history.kind === `reentrant-truncate-rollback` ||
-      history.kind === `reentrant-cross-collection-rollback`
-    ) {
-      return {
-        payload: [[202, history.seedVal + 2]],
-        threw: false,
-        finalValue: 1,
-        maxMapSetOps: 200,
-        maxSpliceMoves: 0,
-      }
-    }
-    if (history.kind === `rejected-merge-atomic`) {
-      return {
-        payload: [
-          [1, `delete`],
-          [3, `insert`],
-        ],
-        threw: true,
-        finalValue: undefined,
-        maxMapSetOps: 200,
-        maxSpliceMoves: 0,
-      }
-    }
-    return {
-      payload: [
-        [1, history.seedVal + 11],
-        [1, history.seedVal + 20],
-      ],
-      threw: false,
-      finalValue: history.seedVal + 20,
-      maxMapSetOps: 400,
-      maxSpliceMoves: 0,
-    }
-  },
+  model: (history) => expectedMergeObservation(history),
   driver: async (history, observe) => {
     let beginFn!: () => void
     let writeFn!: (
@@ -2175,7 +2418,7 @@ oracleProperty<
         }
         observe(`reach`, `forward-bulk-cancel`)
         observe(`result`, {
-          payload: tx.mutations.map((m) => [m.key as number, m.type]),
+          payload: tx.mutations.map(mergeObservation),
           threw: false,
           finalValue: col.get(10)?.v,
           mapSetOps,
@@ -2205,10 +2448,7 @@ oracleProperty<
         })
         observe(`reach`, `reordered-mutations`)
         observe(`result`, {
-          payload: tx.mutations.map((m) => [
-            (m.key as number) - 100,
-            (m.modified as { v: number }).v,
-          ]),
+          payload: tx.mutations.map(mergeObservation),
           threw: false,
           finalValue: col.get(101)?.v,
           mapSetOps: 0,
@@ -2257,13 +2497,9 @@ oracleProperty<
         ])
         observe(`reach`, `same-length-splice`)
         observe(`result`, {
-          payload: tx.mutations.map((m) => [
-            (m.key as number) - 100,
-            (m.modified as { v: number }).v,
-          ]),
+          payload: tx.mutations.map(mergeObservation),
           threw: false,
-          finalValue: (tx.mutations[0]?.modified as { v: number } | undefined)
-            ?.v,
+          finalValue: (tx.mutations.find((m) => m.key === 103)?.modified as { v: number } | undefined)?.v,
           mapSetOps: 0,
           spliceMoves: 0,
         } satisfies MergeInvariantsObs)
@@ -2322,13 +2558,9 @@ oracleProperty<
         ])
         observe(`reach`, `cancel-revive-order`)
         observe(`result`, {
-          payload: tx.mutations.map((m) => [
-            (m.key as number) - 100,
-            (m.modified as { v: number }).v,
-          ]),
+          payload: tx.mutations.map(mergeObservation),
           threw: false,
-          finalValue: (tx.mutations[2]?.modified as { v: number } | undefined)
-            ?.v,
+          finalValue: (tx.mutations.find((m) => m.key === 101)?.modified as { v: number } | undefined)?.v,
           mapSetOps: 0,
           spliceMoves: 0,
         } satisfies MergeInvariantsObs)
@@ -2365,17 +2597,11 @@ oracleProperty<
         tx.mutate(() => {
           col.insert({ id: 102, v: history.seedVal + 2 })
         })
-        const visibleCount = [101, 102, 103].filter(
-          (k) => col.get(k) !== undefined,
-        ).length
         observe(`reach`, `apply-mutations-interleave`)
         observe(`result`, {
-          payload: tx.mutations.map((m) => [
-            m.key as number,
-            (m.modified as { v: number }).v,
-          ]),
+          payload: tx.mutations.map(mergeObservation),
           threw: false,
-          finalValue: visibleCount,
+          finalValue: col.get(103)?.v,
           mapSetOps: 0,
           spliceMoves: 0,
         } satisfies MergeInvariantsObs)
@@ -2393,11 +2619,9 @@ oracleProperty<
           col.insert({ id: 201, v: history.seedVal + 1 })
         })
         let callbackRows: Array<[number, number]> = []
-        let callbackSize = -1
         const sub = col.subscribeChanges(() => {
           if (txOld.state === `failed`) {
             callbackRows = [...col.values()].map((r) => [r.id, r.v])
-            callbackSize = col.size
           }
         })
         let triggered = false
@@ -2426,7 +2650,7 @@ oracleProperty<
         observe(`result`, {
           payload: callbackRows,
           threw: false,
-          finalValue: callbackSize,
+          finalValue: col.get(202)?.v,
           mapSetOps: 0,
           spliceMoves: 0,
         } satisfies MergeInvariantsObs)
@@ -2458,13 +2682,11 @@ oracleProperty<
           peer.insert({ id: 201, v: history.seedVal + 1 })
         })
         let peerCallbackRows: Array<[number, number]> = []
-        let peerCallbackSize = -1
         let triggered = false
         const peerSub = peer.subscribeChanges(
           () => {
             if (triggered) {
               peerCallbackRows = [...peer.values()].map((r) => [r.id, r.v])
-              peerCallbackSize = peer.size
             }
           },
           { includeInitialState: true },
@@ -2495,7 +2717,7 @@ oracleProperty<
         observe(`result`, {
           payload: peerCallbackRows,
           threw: false,
-          finalValue: peerCallbackSize,
+          finalValue: peer.get(202)?.v,
           mapSetOps: 0,
           spliceMoves: 0,
         } satisfies MergeInvariantsObs)
@@ -2562,7 +2784,7 @@ oracleProperty<
         })
         observe(`reach`, `rejected-merge-atomic`)
         observe(`result`, {
-          payload: tx.mutations.map((m) => [m.key as number, m.type]),
+          payload: tx.mutations.map(mergeObservation),
           threw: threwExpected,
           finalValue: col.get(1)?.v,
           mapSetOps: 0,
@@ -2601,10 +2823,7 @@ oracleProperty<
       })
       observe(`reach`, `overlapping-same-key`)
       observe(`result`, {
-        payload: [
-          [1, (tx1.mutations[0]?.modified as { v: number }).v],
-          [1, (tx2.mutations[0]?.modified as { v: number }).v],
-        ],
+        payload: [...tx1.mutations, ...tx2.mutations].map(mergeObservation),
         threw: false,
         finalValue: col.get(1)?.v,
         mapSetOps: 0,
@@ -2715,7 +2934,7 @@ oracleProperty<
                   ...(entry.value as MergeInvariantsObs),
                   payload: [
                     [1, `delete`],
-                    [2, `insert`],
+                    [2, 2],
                   ],
                 },
               }
