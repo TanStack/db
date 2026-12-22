@@ -6648,7 +6648,6 @@ async function runLazyHistory(
   let serials = 0
   let throwNext = false
   let syncNext = false
-  const suppliedRowsByRun = new Map<number, Set<number>>()
   // The next load the query requests calls children.reload() from inside
   // the adapter's loadSubset, and the driver keeps what it returned.
   let reloadInLoad = false
@@ -6780,10 +6779,6 @@ async function runLazyHistory(
                 writtenRows.push(key * 10)
               }
               params.commit()
-              const supplied =
-                suppliedRowsByRun.get(thisRun) ?? new Set<number>()
-              for (const key of writtenRows) supplied.add(key)
-              suppliedRowsByRun.set(thisRun, supplied)
               return writtenRows
             }
             if (sync) {
@@ -6913,9 +6908,12 @@ async function runLazyHistory(
   let effect: ReturnType<typeof createEffect> | undefined
   const endWithCleanupDuringReload = async ({ at, dependents }: LazyEnding) => {
     const label = `ending ${JSON.stringify({ at, dependents })}`
-    // A surviving subscription can reacquire during fresh startup. Expected
-    // source rows come from this run's controlled provider writes, not from
-    // one notification shape or from the Collection being checked.
+    // A surviving subscription reacquires its held demand during fresh
+    // startup (ARCHITECTURE, "Cleanup, restart, and detached waiters"). The
+    // expected rows follow from the history: each key the query still holds
+    // and the provider has not removed is served once by the new run, and the
+    // fresh provider write of id 99 is the run's own row. Nothing here reads
+    // the adapter's writes.
     // The direct subscriber's view across cleanup belongs to the
     // subscription lifecycle oracle.
     watcher?.stop()
@@ -6990,9 +6988,12 @@ async function runLazyHistory(
     // Collection state promises key order without a compare option (the
     // SortedMap oracle's opening contract). Provider delivery order can differ
     // after reacquisition; sort only the independently recorded expected keys.
-    const expectedFreshRows = [...(suppliedRowsByRun.get(run) ?? []), 99].sort(
-      (left, right) => left - right,
-    )
+    const expectedFreshRows = [
+      ...[...model.demand.held]
+        .filter((key) => !model.gone.has(key))
+        .map((key) => key * 10),
+      99,
+    ].sort((left, right) => left - right)
     oracleAssertion(`runLazyHistory:5881`, () =>
       expect(
         children.toArray.map((row) => row.id),
