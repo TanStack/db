@@ -1,6 +1,19 @@
 /**
  * # Do RxDB's built-in handlers obey optimistic settlement?
  *
+ * This oracle owns the promise that an RxDB Collection's built-in insert,
+ * update and delete handlers settle their transaction by their own Promise,
+ * checked on the rows and transaction outcome before and after settlement.
+ * It owns the production entry each receiver passes as `owns`,
+ * `src/rxdb.ts#rxdbCollectionOptions`.
+ *
+ * ```ts
+ * collection.insert(row)                         // → the optimistic row overlays the source rows while the handler persists it to RxDB
+ *                                                // → the transaction completes or fails as the handler's own Promise does
+ *                                                // → the accepted RxDB write applies when optimistic state drops, also after a handler rejection
+ * collection.update(key, change) or .delete(key) // → the same three results, for the updated or deleted row
+ * ```
+ *
  * The existing optimistic-history owner supplies this judgment unchanged:
  * optimistic state overlays accepted source rows while the handler persists;
  * its own Promise decides completion or failure; an accepted source write
