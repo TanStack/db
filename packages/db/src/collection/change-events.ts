@@ -443,19 +443,37 @@ function lookupSelectiveNonOrderByKeys<
   orderByPath: ReadonlyArray<string> | undefined,
   maxKeys: number,
 ): Iterable<TKey> | undefined {
-  if (expr.type !== `func`) return undefined
-  if (expr.name === `and`) {
-    for (const arg of expr.args) {
-      const match = lookupSelectiveNonOrderByKeys(
-        arg as BasicExpression<boolean>,
-        collection,
-        orderByPath,
-        maxKeys,
-      )
-      if (match) return match
+  // Depth-first, left to right, on an explicit stack: a deep conjunction
+  // must not overflow the call stack.
+  const pending: Array<BasicExpression<boolean>> = [expr]
+  while (pending.length > 0) {
+    const node = pending.pop()!
+    if (node.type === `func` && node.name === `and`) {
+      for (let i = node.args.length - 1; i >= 0; i--)
+        pending.push(node.args[i] as BasicExpression<boolean>)
+      continue
     }
-    return undefined
+    const match = selectiveEqualityKeys(
+      node,
+      collection,
+      orderByPath,
+      maxKeys,
+    )
+    if (match) return match
   }
+  return undefined
+}
+
+function selectiveEqualityKeys<
+  T extends object,
+  TKey extends string | number,
+>(
+  expr: BasicExpression<boolean>,
+  collection: CollectionLike<T, TKey>,
+  orderByPath: ReadonlyArray<string> | undefined,
+  maxKeys: number,
+): Iterable<TKey> | undefined {
+  if (expr.type !== `func`) return undefined
   if ((expr.name !== `eq` && expr.name !== `in`) || expr.args.length !== 2)
     return undefined
   const [a, b] = expr.args

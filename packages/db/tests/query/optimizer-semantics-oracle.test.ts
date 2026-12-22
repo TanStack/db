@@ -46,6 +46,7 @@ import {
   QueryRef,
   Value,
 } from '../../src/query/ir.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { mockSyncCollectionOptions, stripVirtualProps } from '../utils.js'
 import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import {
@@ -63,8 +64,8 @@ import {
   sourceTerms,
   teams,
 } from './optimizer-semantics-support.js'
-import type { Member, Row, Team } from './optimizer-semantics-support.js'
 import type { BasicExpression, QueryIR, Where } from '../../src/query/ir.js'
+import type { Member, Row, Team } from './optimizer-semantics-support.js'
 
 describe('optimizer aggregate semantics', () => {
   const aggregateShapes = [
@@ -620,6 +621,7 @@ describe(`optimizer residual convergence`, () => {
 
   type DeepStackSpec =
     | { kind: `direct`; op: `and` | `or`; depth: number }
+    | { kind: `ordered-and`; depth: number }
     | { kind: `queryref-join-or`; depth: number }
     | { kind: `empty-and-pair` }
 
@@ -645,25 +647,30 @@ describe(`optimizer residual convergence`, () => {
   oracleProperty<DeepStackSpec, DeepStackExpected>({
     id: `optimizer-semantics.deep-and-stack-safety`,
     law: {
-      statement: `Deep left-nested AND and OR chains (up to 4,000 terms with decisive true, false, and null/UNKNOWN operands, including pushdown through a joined QueryRef) and empty AND pairs optimize and compile without overflowing the JavaScript call stack or throwing optimizer errors and publish the exact rows matching the independent 3VL model.`,
+      statement: `Deep left-nested AND and OR chains (up to 4,000 terms with decisive true, false, and null/UNKNOWN operands, including pushdown through a joined QueryRef, and an AND chain read through an ordered currentStateAsChanges with an eligible BTree order index) and empty AND pairs optimize, compile and read without overflowing the JavaScript call stack or throwing optimizer errors, and publish the exact rows matching the independent 3VL model in the requested order.`,
       authority: `AGENTS.md Algorithm Efficiency rule and src/query/optimizer.ts / evaluators.ts SQL 3VL logical contract.`,
-      limits: `Enumerated direct AND/OR chains at depths 50 and 4,000, joined QueryRef 4,000-deep OR pushdown, and direct IR empty AND pair.`,
+      limits: `Enumerated direct AND/OR chains at depths 50 and 4,000, ordered AND reads at depths 50 and 4,000 with an id BTree order index and a v BTree equality index on four rows, joined QueryRef 4,000-deep OR pushdown, and direct IR empty AND pair.`,
     },
     owns: [
       `src/query/optimizer.ts#optimizeQuery`,
       `src/query/ir.ts#collectPropRefs`,
       `src/query/compiler/evaluators.ts`,
+      `src/collection/change-events.ts`,
     ],
     histories: [
       { kind: `direct` as const, op: `and` as const, depth: 50 },
       { kind: `direct` as const, op: `and` as const, depth: 4000 },
       { kind: `direct` as const, op: `or` as const, depth: 50 },
       { kind: `direct` as const, op: `or` as const, depth: 4000 },
+      { kind: `ordered-and` as const, depth: 50 },
+      { kind: `ordered-and` as const, depth: 4000 },
       { kind: `queryref-join-or` as const, depth: 4000 },
       { kind: `empty-and-pair` as const },
     ],
     label: (spec) =>
-      spec.kind === `direct`
+      spec.kind === `ordered-and`
+        ? `reads ${spec.depth} nested AND terms in requested order through an ordered index without stack overflow`
+        : spec.kind === `direct`
         ? `optimizes ${spec.depth} nested ${spec.op.toUpperCase()} terms without stack overflow`
         : spec.kind === `queryref-join-or`
           ? `pushes ${spec.depth} nested OR terms through joined QueryRef without stack overflow`
@@ -673,6 +680,7 @@ describe(`optimizer residual convergence`, () => {
       if (spec.kind === `empty-and-pair`) {
         return { threw: false, ids: [1, 2, 3, 4] }
       }
+      if (spec.kind === `ordered-and`) return { threw: false, ids: [1] }
       if (spec.kind === `queryref-join-or`) {
         // Pushdown moves the whole OR into the QueryRef, so the outer WHERE is
         // empty and the QueryRef holds one OR clause.
@@ -723,6 +731,48 @@ describe(`optimizer residual convergence`, () => {
           if ((optimizedQuery.where?.length ?? 0) === 0) {
             ids = sourceRows.map((r) => r.id)
           }
+        } catch {
+          threw = true
+        } finally {
+          await col.cleanup()
+        }
+        observe(`result`, { threw, ids } satisfies DeepStackObs)
+        return
+      }
+
+      if (plan.kind === `ordered-and`) {
+        col.createIndex((r) => r.id, { indexType: BTreeIndex })
+        col.createIndex((r) => r.v, { indexType: BTreeIndex })
+        let threw = false
+        let ids: Array<number> = []
+        try {
+          let expr: BasicExpression<boolean> = new Func(`eq`, [
+            new PropRef([`v`]),
+            new Value(1),
+          ])
+          for (let i = 0; i < plan.depth; i++) {
+            expr = new Func(`and`, [
+              expr,
+              new Func(`gte`, [new PropRef([`id`]), new Value(0)]),
+            ])
+          }
+          const changes = col.currentStateAsChanges({
+            where: new Func(`and`, [
+              expr,
+              new Func(`eq`, [new PropRef([`keep`]), new Value(true)]),
+            ]),
+            orderBy: [
+              {
+                expression: new PropRef([`id`]),
+                compareOptions: {
+                  direction: `asc`,
+                  nulls: `first`,
+                  stringSort: `locale`,
+                },
+              },
+            ],
+          })
+          ids = changes === undefined ? [] : changes.map((change) => change.key)
         } catch {
           threw = true
         } finally {
