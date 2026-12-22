@@ -212,6 +212,10 @@ async function loadPagesThroughWrites({
 
 oracleProperty({
   id: `convex.backend-pages`,
+  owns: [
+    `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+    `src/pagination.ts#subscribePages`,
+  ],
   law: {
     statement: `A paginated Convex Collection mirrors the backend's complete task list after preload and after each insert, move, deletion and server split.`,
     authority: `The real-backend contract stated at the top of this file; docs/collections/convex-collection.md; docs/contributing/oracle-coverage.md.`,
@@ -536,6 +540,7 @@ for (const operation of [`insert`, `update`, `delete`] as const) {
   }
   oracleProperty({
     id: backendProperties[operation],
+    owns: [`src/offline.ts`],
     law: {
       statement: `Durable ${operation} restores once across known and uncertain acknowledgement histories.`,
       authority: `Existing Convex native-value and durable replay contract above; docs/contributing/oracle-coverage.md.`,

@@ -8,6 +8,10 @@ import {
 } from './persisted-options-type-oracle.js'
 
 describe(`persisted collection options keep caller contracts through the core entry`, () => {
-  registerPersistedOptionsTypeOracle(`core`)
-  registerPersistedUtilityAdmissionOracle(`core`, persistedCollectionOptions)
+  registerPersistedOptionsTypeOracle(`core`, {
+    owns: [`src/persisted.ts#persistedCollectionOptions`],
+  })
+  registerPersistedUtilityAdmissionOracle(`core`, persistedCollectionOptions, {
+    owns: [`src/persisted.ts#persistedCollectionOptions`],
+  })
 })

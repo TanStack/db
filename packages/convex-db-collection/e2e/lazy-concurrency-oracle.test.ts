@@ -586,6 +586,13 @@ async function convex_backend_concurrencyJudgment(
 }
 
 oracleProperty({
+  owns: [
+    `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+    `src/options.ts#createConvexOptions`,
+    `src/pagination.ts#subscribePages`,
+    `src/pagination-demand.ts#paginationDemand`,
+    `src/subscription.ts#subscribeQuery`,
+  ],
   id: `convex.backend-concurrency`,
   law: {
     statement: `receives receipt and version laws through both real SDKs and backend`,

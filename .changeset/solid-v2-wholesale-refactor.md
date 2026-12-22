@@ -67,6 +67,12 @@ throw: the rows stay readable, and `status`, `isLoadingError`, `isCrashed`,
 `isSyncError` and `query.health` report it. A collection that becomes ready
 and crashes in one update counts as ready.
 
+An input that is invalid when the component mounts, such as
+`autoIndex: 'eager'` without a `defaultIndexType`, throws from the
+`useLiveQuery` call itself, before anything reads the source. An input that
+becomes invalid later keeps the last result, and reading the accessor throws
+its error.
+
 ## Unchanged API
 
 `status`, `state`, `collection`, `isEnabled`, `isLoading`, `isReady`,

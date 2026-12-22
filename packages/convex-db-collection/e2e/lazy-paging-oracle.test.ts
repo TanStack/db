@@ -272,6 +272,13 @@ async function receiveLazyScopes(kind: (typeof sdks)[number]): Promise<void> {
 }
 
 oracleProperty({
+  owns: [
+    `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+    `src/options.ts#createConvexOptions`,
+    `src/pagination.ts#subscribePages`,
+    `src/pagination-demand.ts#paginationDemand`,
+    `src/subscription.ts#subscribeQuery`,
+  ],
   id: `convex.lazy-backend`,
   law: {
     statement: `An on-demand paginated Collection over real server cursors shows the lazy model's window, and its source covers the model's scope, through scope changes, deletions, moves, dense splits, native ties and a reconnect.`,

@@ -103,11 +103,17 @@ describe(`eager live-source oracle campaigns`, () => {
       [`drops-nulls`, `FID-1 (values)`],
       [`loses-negative-zero`, `FID-1 (values)`],
       [`typed-booleans-as-numbers`, `FID-1 (values)`],
+      [`unreadable-getter`, `ROW-READ (rows)`],
+      [`unreadable-proxy`, `ROW-READ (rows)`],
+      [`unreadable-callable-proxy`, `ROW-READ (rows)`],
+      [`unreadable-unprintable`, `ROW-READ (rows)`],
+      [`unreadable-before-delete`, `ROW-READ (publication)`],
       [`commits-malformed-prefix`, `PUB-4 (rows)`],
       [`ignores-malformed`, `PUB-4 (status)`],
       [`relabels-inserts`, `PUB-2 (change events)`],
     ]
     oracleProperty({
+      owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
       id: property,
       ...eagerLiveSourceOracle(driver),
       check: checkEagerLiveSourceObservations,
@@ -122,6 +128,21 @@ describe(`eager live-source oracle campaigns`, () => {
           law,
           driver: eagerLiveSourceOracleDriver(referenceDriver(name)),
         })),
+        {
+          // The live upsert of `a` drops the `note` of its loaded row, so
+          // core's row comparison stops at the key count and publishes the
+          // replaced row as `previousValue` without reading it. Where the
+          // fields before `meta` agree, that comparison reads the replaced
+          // row first and the commit throws, so this history is bound.
+          name: `unreadable-before-update`,
+          law: `ROW-READ (publication)`,
+          history: {
+            constructed: `whole rows and a complete batch, witness 1`,
+          },
+          driver: eagerLiveSourceOracleDriver(
+            referenceDriver(`unreadable-before-update`),
+          ),
+        },
         {
           name: `a constructed history with missing reach observations`,
           law: `constructed reach`,
@@ -151,6 +172,7 @@ describe(`eager live-source oracle campaigns`, () => {
       { kind: `snapshot`, rows: [] },
     ]
     oracleProperty({
+      owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
       id: `${property}.prompt-restart`,
       ...eagerLiveSourceOracle(driver),
       law: {
@@ -177,6 +199,7 @@ describe(`eager live-source oracle campaigns`, () => {
   // batch's distinct keys must fail at its publication checkpoint.
   const perChange = referenceDriver(undefined, { perChange: true })
   oracleProperty({
+    owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
     id: `${property}.per-change`,
     ...eagerLiveSourceOracle(perChange),
     check: checkEagerLiveSourceObservations,
@@ -212,6 +235,7 @@ describe(`eager live-source oracle campaigns`, () => {
     [`wraps-loading-failure`, `READY-4 (health error cause)`],
   ]
   oracleProperty({
+    owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
     id: `${property}.outage`,
     ...eagerLiveSourceOracle(thresholdDriver),
     check: checkEagerLiveSourceObservations,
@@ -570,11 +594,13 @@ describe(`eager live-source oracle campaigns`, () => {
 
   describe(`eager live-source grammar controls`, () => {
     oracleProperty({
+      owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
       id: `${property}.reconstruction`,
       ...grammarControlCases(`reconstructs `),
       check: forwardAssertionJudgment,
     })
     oracleProperty({
+      owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
       id: `${property}.exclusion`,
       ...grammarControlCases(`excludes `),
       check: forwardAssertionJudgment,
@@ -594,6 +620,7 @@ describe(`eager live-source oracle campaigns`, () => {
     const states = retained === undefined ? [] : [retained]
     const source = eagerLiveSourceHistories(driver, states)
     oracleProperty({
+      owns: [`src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`],
       id: `${property}.ablation.${name}`,
       ...eagerLiveSourceOracle(driver),
       histories: {

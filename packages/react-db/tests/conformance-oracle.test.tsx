@@ -11,6 +11,9 @@
 import { DbClient } from '@tanstack/db'
 import { afterAll } from 'vitest'
 import { registerBindingRowsOracle } from '../../db/tests/conformance/binding-rows-oracle'
+import { registerIndexingConfigOracle } from '../../db/tests/conformance/indexing-config-oracle'
+import { registerPublicFieldOracle } from '../../db/tests/conformance/public-field-oracle'
+import { registerRowSnapshotOracle } from '../../db/tests/conformance/row-snapshot-oracle'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
 import {
   registerQueryIdentityOracle,
@@ -27,8 +30,9 @@ import {
   reactDriver,
 } from './conformance-driver'
 
-// Binding retention and pooling have no historical dependency-list ids to
-// keep, so each runs once, through the hook's one production path.
+// Binding retention, pooling, status, binding rows, indexing, row snapshots
+// and public fields have no historical dependency-list ids to keep, so each
+// runs once, through the hook's one production path.
 registerBindingRetentionOracle(reactDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
@@ -39,6 +43,15 @@ registerStatusOracle(reactDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 registerBindingRowsOracle(reactDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerIndexingConfigOracle(reactDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerRowSnapshotOracle(reactDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerPublicFieldOracle(reactDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 // The query identity oracle has no historical dependency-list ids to keep,

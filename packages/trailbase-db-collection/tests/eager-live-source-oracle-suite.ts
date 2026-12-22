@@ -24,7 +24,7 @@ export function registerTrailBaseEager(
     property: string
     defaultRuns: number
     /** The receiving adapter's production entry, forwarded to oracleProperty. */
-    owns?: ReadonlyArray<string>
+    owns: ReadonlyArray<string>
     receivingPath?: string
   },
   driver: EagerLiveSourceDriver,

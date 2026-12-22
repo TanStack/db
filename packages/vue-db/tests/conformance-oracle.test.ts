@@ -5,6 +5,9 @@
  * driver and the hook those oracles judge.
  */
 import { registerBindingRowsOracle } from '../../db/tests/conformance/binding-rows-oracle'
+import { registerIndexingConfigOracle } from '../../db/tests/conformance/indexing-config-oracle'
+import { registerPublicFieldOracle } from '../../db/tests/conformance/public-field-oracle'
+import { registerRowSnapshotOracle } from '../../db/tests/conformance/row-snapshot-oracle'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
 import { registerQueryIdentityOracle } from '../../db/tests/conformance/query-identity-oracle'
 import { registerPoolingOracle } from '../../db/tests/conformance/pooling-oracle'
@@ -26,6 +29,15 @@ registerStatusOracle(vueDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 registerBindingRowsOracle(vueDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerIndexingConfigOracle(vueDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerRowSnapshotOracle(vueDriver, {
+  owns: [`src/useLiveQuery.ts#useLiveQuery`],
+})
+registerPublicFieldOracle(vueDriver, {
   owns: [`src/useLiveQuery.ts#useLiveQuery`],
 })
 registerQueryIdentityOracle(vueDriver, {

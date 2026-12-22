@@ -302,6 +302,13 @@ export function useLiveQuery(
     },
     { name: `TanstackDBCollection`, sync: true },
   )
+  // An input that is invalid when the hook mounts, such as a bad index
+  // config, throws from the hook itself, before the binding builds anything
+  // that reads a source: the caller gets the error instead of a binding it
+  // would have to release (maintainer decision, 2026-12-21). A later invalid
+  // input keeps the last result and throws from the accessor.
+  untrack(collection)
+  if (inputError) throw inputError.error
 
   type AnySnapshot = LiveQuerySnapshot<any, any>
   // A result row's view, beside the key it is in the result by.

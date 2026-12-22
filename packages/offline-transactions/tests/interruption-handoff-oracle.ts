@@ -817,6 +817,7 @@ const states = [
   ...paths.map((path) => `replaced ${path} path`),
 ]
 oracleProperty<HandoffHistory, ReturnType<typeof handoffModel>>({
+  owns: [`src/OfflineExecutor.ts`, `src/outbox/OutboxManager.ts`],
   id: `offline.disposal-handoff`,
   law: {
     statement: `Disposal preserves durable work, pending callers and optimistic state; a sequential same-runtime successor retaining the configured Collection objects settles original callers. A fresh affected Collection cannot inherit callers through an unchanged ancillary Collection.`,
@@ -1124,6 +1125,7 @@ const issuedHandoffStates = [
   `issued subscriber exception`,
 ]
 oracleProperty<HandoffHistory, ReturnType<typeof handoffModel>>({
+  owns: [`src/OfflineExecutor.ts`, `src/outbox/OutboxManager.ts`],
   id: `offline.disposal-issued-handoff`,
   law: {
     statement: `A disposed executor's issued outcome settles every pending caller on retained configured Collections, including a successor with added Collections that has not acquired leadership yet.`,
@@ -1226,6 +1228,7 @@ const reviewHandoffStates = [
   `live offline predecessor`,
 ]
 oracleProperty<HandoffHistory, ReturnType<typeof handoffModel>>({
+  owns: [`src/OfflineExecutor.ts`, `src/outbox/OutboxManager.ts`],
   id: `offline.disposal-review-boundaries`,
   law: {
     statement: `Storage deletion failure rejects callers regardless of its value; restoration subscriber errors propagate after outcome delivery without permanently blocking queued peers; an offline live predecessor receives the sole executing successor's durable outcome.`,
@@ -1375,6 +1378,7 @@ const resourceStates = [
   `settled retained Collections`,
 ]
 oracleProperty<HandoffHistory, ReturnType<typeof handoffModel>>({
+  owns: [`src/OfflineExecutor.ts`, `src/outbox/OutboxManager.ts`],
   id: `offline.disposal-handoff-resources`,
   law: {
     statement: `After disposal and settlement of every caller and restored snapshot, surviving Collections do not retain the retired executor's resources. Subscriber exceptions propagate through the processing promise after outcome delivery.`,

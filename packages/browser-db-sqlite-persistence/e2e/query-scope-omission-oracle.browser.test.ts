@@ -42,6 +42,10 @@ const receive: Parameters<typeof options>[0] = async (h, id, observe) => {
 }
 const property = options(receive, 'chromium-opfs')
 oracleProperty({
+  owns: [
+    'src/browser-persistence.ts',
+    'src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase',
+  ],
   ...property,
   check: (h, trace, expected) => property.check(h, trace, expected),
 })
