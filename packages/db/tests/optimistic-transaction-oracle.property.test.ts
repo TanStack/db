@@ -3271,21 +3271,23 @@ oracleProperty({
  * transaction created later wins. When both were created in the same
  * millisecond with the same sequence number in their scopes, the order that
  * a full replay uses decides, and this oracle does not fix which of the two
- * it is: either value is allowed. Whatever the winner, an unrelated sync
- * commit must not change it, because a replay that changes a visible row
- * without publishing it leaves subscribers with the old value.
+ * it is: either value is allowed. The first transaction may write the row
+ * again after the second one has written it. Whatever the winner, an
+ * unrelated sync commit must not change it, because a replay that changes a
+ * visible row without publishing it leaves subscribers with the old value.
  *
  * The driver freezes the clock, so the second transaction can share the
- * first one's millisecond. A DbClient-bound write moves the second
- * transaction into that client's scope, where its sequence number starts at
- * zero. Each checkpoint observes the visible row and a subscriber view folded
- * from the published events. The incremental write and the replay must agree
- * with each other and with the view.
+ * first one's millisecond. A DbClient-bound write moves each transaction into
+ * a fresh client scope, where its sequence number starts at zero. Each
+ * checkpoint observes the visible row and a subscriber view folded from the
+ * published events. Every incremental write and the replay must agree with
+ * each other and with the view.
  */
 type TieOrderHistory = {
   claimBound: boolean
   sameMillisecond: boolean
   aIdFirst: boolean
+  zWritesAgain: boolean
   seedA: number
   seedZ: number
 }
@@ -3295,18 +3297,23 @@ const tieFreeState = `tie-free baseline`
 const tieOrderCheckpoints = [
   `after z write`,
   `after a write`,
+  `after z writes again`,
   `after unrelated sync`,
 ] as const
 
 oracleProperty<
   TieOrderHistory,
-  { afterZ: number; allowedAfterA: Array<number> }
+  {
+    afterZ: number
+    allowedAfterA: Array<number>
+    allowedAfterZAgain: Array<number>
+  }
 >({
   id: `optimistic-transaction.tie-order`,
   law: {
     statement: `For every pair of pending transactions that write one row, the visible row after each write is one of their values, the later-created transaction's value when creation times differ, and an unrelated sync commit leaves the visible row and every subscriber view unchanged.`,
     authority: `Transaction creation order (Transaction.compareCreatedAt, transactions.ts) and the replay order used by recomputeOptimisticState; sorting guide, which requires a unique final term for ties.`,
-    limits: `Two pending transactions on one row, one unrelated sync write, one standalone collection and one DbClient-bound collection, with the clock frozen at one instant or advanced by one millisecond. The choice between two tied transactions is not fixed by this law.`,
+    limits: `Two pending transactions on one row, one repeated write by the first transaction, one unrelated sync write, one standalone collection and DbClient-bound collections, with the clock frozen at one instant or advanced by one millisecond. The choice between two tied transactions is not fixed by this law.`,
   },
   owns: [
     `src/collection/state.ts#CollectionStateManager.trackTransaction`,
@@ -3319,8 +3326,9 @@ oracleProperty<
       claimBound: fc.boolean(),
       sameMillisecond: fc.boolean(),
       aIdFirst: fc.boolean(),
+      zWritesAgain: fc.boolean(),
       seedA: fc.integer({ min: 1, max: 50 }),
-      seedZ: fc.integer({ min: 101, max: 150 }),
+      seedZ: fc.integer({ min: 101, max: 140 }),
     }),
     runs: 40,
     fixedSeeds: [20261222],
@@ -3337,26 +3345,42 @@ oracleProperty<
         }),
       },
       {
+        name: `the first transaction writes again after a tied second write`,
+        enters: [tieWinnerState],
+        build: (base: TieOrderHistory): TieOrderHistory => ({
+          ...base,
+          claimBound: true,
+          sameMillisecond: true,
+          aIdFirst: false,
+          zWritesAgain: true,
+        }),
+      },
+      {
         name: `a later second write has no tie`,
         enters: [tieFreeState],
         build: (base: TieOrderHistory): TieOrderHistory => ({
           ...base,
           claimBound: false,
           sameMillisecond: false,
+          zWritesAgain: false,
         }),
       },
     ],
   },
   resolve: (history) => history,
-  model: (history) => ({
-    // The later-created write wins. A tie in creation time and scope
-    // sequence leaves the winner to the replay order.
-    afterZ: history.seedZ,
-    allowedAfterA:
-      history.claimBound && history.sameMillisecond
-        ? [history.seedA, history.seedZ]
+  model: (history) => {
+    const tied = history.claimBound && history.sameMillisecond
+    const zAgain = history.seedZ + 2
+    return {
+      // The later-created write wins. A tie in creation time and scope
+      // sequence leaves the winner to the replay order.
+      afterZ: history.seedZ,
+      allowedAfterA: tied ? [history.seedA, history.seedZ] : [history.seedA],
+      allowedAfterZAgain: tied
+        ? [history.seedA, history.zWritesAgain ? zAgain : history.seedZ]
         : [history.seedA],
-  }),
+    }
+  },
   driver: async (history, observe) => {
     vi.useFakeTimers({ toFake: [`Date`] })
     vi.setSystemTime(new Date(`2026-12-22T00:00:00.000Z`))
@@ -3404,30 +3428,30 @@ oracleProperty<
       visible: std.get(1)?.v ?? null,
       view: view.get(1) ?? null,
     })
-    try {
-      // Each transaction first writes a DbClient-bound collection. That claim
-      // moves it into a fresh client scope, whose first sequence number is 0.
-      // Both scopes are fresh in every run, so the sequences tie however many
-      // histories ran before this one.
-      const boundSource = (name: string) =>
-        new DbClient().collection(
-          collectionOptions({
-            id: `tie-order-${name}-${history.seedA}-${history.seedZ}`,
-            getKey: (row: { id: number; v: number }) => row.id,
-            startSync: true,
-            autoIndex: `off`,
-            onUpdate: async () => {},
-            sync: {
-              sync: ({ begin: b, write: w, commit: c, markReady: m }) => {
-                b()
-                w({ type: `insert`, value: { id: 9, v: 0 } })
-                c()
-                m()
-                return () => {}
-              },
+    // Each transaction first writes a DbClient-bound collection. That claim
+    // moves it into a fresh client scope, whose first sequence number is 0.
+    // Both scopes are fresh in every run, so the sequences tie however many
+    // histories ran before this one.
+    const boundSource = (name: string) =>
+      new DbClient().collection(
+        collectionOptions({
+          id: `tie-order-${name}-${history.seedA}-${history.seedZ}`,
+          getKey: (row: { id: number; v: number }) => row.id,
+          startSync: true,
+          autoIndex: `off`,
+          onUpdate: async () => {},
+          sync: {
+            sync: ({ begin: b, write: w, commit: c, markReady: m }) => {
+              b()
+              w({ type: `insert`, value: { id: 9, v: 0 } })
+              c()
+              m()
+              return () => {}
             },
-          }),
-        )
+          },
+        }),
+      )
+    try {
       const z = createTransaction({
         id: `tx-m`,
         autoCommit: false,
@@ -3446,7 +3470,8 @@ oracleProperty<
       })
       observe(tieOrderCheckpoints[0], cut())
 
-      if (!history.sameMillisecond) vi.setSystemTime(new Date(`2026-12-22T00:00:00.001Z`))
+      if (!history.sameMillisecond)
+        vi.setSystemTime(new Date(`2026-12-22T00:00:00.001Z`))
       const a = createTransaction({
         id: history.aIdFirst ? `tx-a` : `tx-z`,
         autoCommit: false,
@@ -3467,16 +3492,23 @@ oracleProperty<
       })
       observe(
         `reach`,
-        a.compareCreatedAt(z) === 0
-          ? tieWinnerState
-          : tieFreeState,
+        a.compareCreatedAt(z) === 0 ? tieWinnerState : tieFreeState,
       )
       observe(tieOrderCheckpoints[1], cut())
+
+      if (history.zWritesAgain) {
+        z.mutate(() => {
+          std.update(1, (draft) => {
+            draft.v = history.seedZ + 2
+          })
+        })
+      }
+      observe(tieOrderCheckpoints[2], cut())
 
       begin()
       write({ type: `insert`, value: { id: 3, v: 0 } })
       commit()
-      observe(tieOrderCheckpoints[2], cut())
+      observe(tieOrderCheckpoints[3], cut())
     } finally {
       sub.unsubscribe()
       vi.useRealTimers()
@@ -3488,16 +3520,14 @@ oracleProperty<
       observations.find(({ checkpoint }) => checkpoint === name)?.value as
         | TieOrderCut
         | undefined
-    const afterZ = cutAt(tieOrderCheckpoints[0])
-    const afterA = cutAt(tieOrderCheckpoints[1])
-    const afterSync = cutAt(tieOrderCheckpoints[2])
-    if (!afterZ || !afterA || !afterSync)
+    const [afterZ, afterA, afterZAgain, afterSync] = tieOrderCheckpoints.map(
+      cutAt,
+    )
+    if (!afterZ || !afterA || !afterZAgain || !afterSync)
       return violation(`result.state`, `missing tie-order checkpoint`, `tie order`)
-    for (const [name, observed] of [
-      [tieOrderCheckpoints[0], afterZ],
-      [tieOrderCheckpoints[1], afterA],
-      [tieOrderCheckpoints[2], afterSync],
-    ] as const) {
+    for (const [name, observed] of tieOrderCheckpoints.map(
+      (name) => [name, cutAt(name)!] as const,
+    )) {
       if (observed.view !== observed.visible)
         return violation(
           name,
@@ -3517,10 +3547,16 @@ oracleProperty<
         `visible row ${afterA.visible} is not a value of a pending writer`,
         `tie order`,
       )
-    if (afterSync.visible !== afterA.visible)
+    if (!expected.allowedAfterZAgain.includes(afterZAgain.visible as number))
       return violation(
         tieOrderCheckpoints[2],
-        `an unrelated sync commit changed the visible row from ${afterA.visible} to ${afterSync.visible}`,
+        `visible row ${afterZAgain.visible} is not a value of a pending writer`,
+        `tie order`,
+      )
+    if (afterSync.visible !== afterZAgain.visible)
+      return violation(
+        tieOrderCheckpoints[3],
+        `an unrelated sync commit changed the visible row from ${afterZAgain.visible} to ${afterSync.visible}`,
         `tie order`,
       )
     return pass
@@ -3532,7 +3568,7 @@ oracleProperty<
       law: `tie order`,
       corrupt: (trace) =>
         trace.map((entry) =>
-          entry.checkpoint === tieOrderCheckpoints[2]
+          entry.checkpoint === tieOrderCheckpoints[3]
             ? { ...entry, value: { visible: -1, view: -1 } }
             : entry,
         ),
@@ -3637,6 +3673,14 @@ oracleProperty<RollbackAttributionHistory, Array<PublishedKeyEvent>>({
     let commit!: () => void
     let markReady!: () => void
     let truncate!: () => void
+    const peer = createCollection<{ id: number; v: number }, number>({
+      id: `rollback-attribution-peer-${history.sourceValue}`,
+      getKey: (row) => row.id,
+      startSync: true,
+      autoIndex: `off`,
+      onInsert: async () => {},
+      sync: { sync: ({ markReady }) => { markReady(); return () => {} } },
+    })
     const col = createCollection<{ id: number; v: number }, number>({
       id: `rollback-attribution-${history.site}-${history.sourceValue}`,
       getKey: (row) => row.id,
@@ -3685,8 +3729,11 @@ oracleProperty<RollbackAttributionHistory, Array<PublishedKeyEvent>>({
     void other.when(`settled`).catch(() => undefined)
     try {
       if (history.pendingOther) {
+        // The pending transaction also writes key 201 in a peer collection. A
+        // rollback must not make that write count as a local write to col.
         other.mutate(() => {
           col.insert({ id: 202, v: 20 })
+          peer.insert({ id: 201, v: 30 })
         })
       }
       const remoteInsert = () =>
