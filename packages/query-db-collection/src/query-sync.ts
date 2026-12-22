@@ -1005,20 +1005,15 @@ export function startQuerySync(
       return getResultApplicationSettlement(hashedQueryKey)
     }
 
+    // If sync has started or there are subscribers to the collection, subscribe to the query straight away
+    // This creates the main subscription that handles data updates
+    if (syncStarted || collection.subscriberCount > 0)
+      subscribeToQuery(localObserver, hashedQueryKey)
     // A pending Query fetch may have started before a private startup cache
     // rotation. Subscribe first, then join it and require another fetch if
     // its result cannot establish the replacement generation.
-    if (advancedRuntime && requiredCacheGenerationFetchStart[0] !== undefined) {
-      if (syncStarted || collection.subscriberCount > 0)
-        subscribeToQuery(localObserver, hashedQueryKey)
+    if (advancedRuntime && requiredCacheGenerationFetchStart[0] !== undefined)
       return refetchOrWaitForEnabledQuery(localObserver, hashedQueryKey)
-    }
-
-    // If sync has started or there are subscribers to the collection, subscribe to the query straight away
-    // This creates the main subscription that handles data updates
-    if (syncStarted || collection.subscriberCount > 0) {
-      subscribeToQuery(localObserver, hashedQueryKey)
-    }
 
     // Admit the main subscription before creating a waiting caller. If
     // admission throws, no orphaned readiness rejection escapes rollback.
