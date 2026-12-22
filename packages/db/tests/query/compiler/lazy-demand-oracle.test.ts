@@ -1628,13 +1628,13 @@ describe(`compiled lazy demand oracle`, () => {
 
   oracleProperty<
     LiveInstanceHistory,
-    { initialContainsBoth: boolean; afterDeleteIsLiveInstance: boolean }
+    { initialDemand: Array<number>; afterDeleteDemand: Array<number> }
   >({
     id: `lazy-demand.compound-live-instance`,
     law: {
-      statement: `Public compileQuery setDemand callbacks receive live Date key instances rather than a retired row's Date instance after one of two equal-timestamp rows is deleted across single-column and compound joins (whether secondary keys match or differ).`,
-      authority: `compileQuery public LazyCollectionCallbacks.setDemand contract in packages/db/src/query/compiler/joins.ts.`,
-      limits: `Single-column and two-column left joins with two distinct Date instances sharing the same timestamp.`,
+      statement: `Public compileQuery setDemand callbacks receive Date keys equal by value to a live contributor's key after one of two equal-timestamp rows is deleted across single-column and compound joins (whether secondary keys match or differ); which of the equal Date instances is passed is unspecified.`,
+      authority: `compileQuery public LazyCollectionCallbacks.setDemand contract in packages/db/src/query/compiler/joins.ts. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-22: demand promises the Date value only, since loadSubset sends values to a backend and object identity is not observable there.`,
+      limits: `Single-column and two-column left joins with two distinct Date instances sharing the same timestamp. Instance identity is outside the law: if app code mutates a deleted row's Date object afterwards, the demand may carry the mutated value.`,
     },
     owns: [`src/query/compiler/joins.ts`],
     histories: {
@@ -1656,7 +1656,7 @@ describe(`compiled lazy demand oracle`, () => {
       ],
       constructed: [
         {
-          name: `single-column equal-timestamp join drops retired Date instance`,
+          name: `single-column equal-timestamp join keeps the live Date value`,
           enters: [`single-date-retire`],
           build: (base): LiveInstanceHistory => ({
             ...base,
@@ -1665,7 +1665,7 @@ describe(`compiled lazy demand oracle`, () => {
           }),
         },
         {
-          name: `compound equal-secondary join drops retired Date instance`,
+          name: `compound equal-secondary join keeps the live Date value`,
           enters: [`compound-same-secondary-retire`],
           build: (base): LiveInstanceHistory => ({
             ...base,
@@ -1674,7 +1674,7 @@ describe(`compiled lazy demand oracle`, () => {
           }),
         },
         {
-          name: `deleting first equal-timestamp row keeps second live Date instance in setDemand`,
+          name: `deleting first equal-timestamp row keeps the live Date value in setDemand`,
           enters: [`compound-distinct-secondary-retire`],
           build: (base): LiveInstanceHistory => ({
             ...base,
@@ -1684,10 +1684,12 @@ describe(`compiled lazy demand oracle`, () => {
         },
       ],
     },
-    model: () => ({
-      initialContainsBoth: true,
-      afterDeleteIsLiveInstance: true,
-    }),
+    // Both rows share one timestamp, and one of them stays live, so the
+    // demand holds that one Date value before and after the delete.
+    model: (history) => {
+      const ts = 1_700_000_000_000 + history.dateOffset * 1000
+      return { initialDemand: [ts], afterDeleteDemand: [ts] }
+    },
     driver: async (history, observe) => {
       type Ev = { id: number; day: Date; tag: string }
       type Sl = { id: number; day: Date; tag: string }
@@ -1768,8 +1770,6 @@ describe(`compiled lazy demand oracle`, () => {
         const initialSet = observedSets[observedSets.length - 1]!
 
         const retiredRow = history.retireWhich === `first` ? rowA : rowB
-        const retiredDate = history.retireWhich === `first` ? dateA : dateB
-        const survivingDate = history.retireWhich === `first` ? dateB : dateA
         leftInput.sendData(new MultiSet([[[retiredRow.id, retiredRow], -1]]))
         graph.run()
         const afterSet = observedSets[observedSets.length - 1]!
@@ -1785,20 +1785,14 @@ describe(`compiled lazy demand oracle`, () => {
           )
         }
 
+        // Demand compares by value: the distinct timestamps it names.
+        const demandedTimes = (keys: Set<unknown>) =>
+          [...new Set([...keys].map((key) => (key as Date).getTime()))].sort(
+            (a, b) => a - b,
+          )
         observe(`result`, {
-          initialContainsBoth:
-            history.joinShape === `compound-distinct-secondary`
-              ? initialSet.has(dateA) && initialSet.has(dateB)
-              : initialSet.size === 1 && initialSet.has(dateA),
-          afterDeleteIsLiveInstance:
-            history.joinShape === `compound-distinct-secondary`
-              ? afterSet.size === 1 &&
-                afterSet.has(survivingDate) &&
-                !afterSet.has(retiredDate)
-              : // Single-tuple equal-value contributors retain their initial
-                // representative without emitting a transition until the last
-                // contributor leaves (tests/query/compiler/lazy-demand.test.ts).
-                afterSet.size === 1 && afterSet.has(dateA),
+          initialDemand: demandedTimes(initialSet),
+          afterDeleteDemand: demandedTimes(afterSet),
         })
       } finally {
         await left.cleanup()
@@ -1811,40 +1805,40 @@ describe(`compiled lazy demand oracle`, () => {
         return violation(
           `result`,
           `missing result`,
-          `live key instance identity`,
+          `live key demand value`,
         )
       }
       const actual = entry.value as {
-        initialContainsBoth: boolean
-        afterDeleteIsLiveInstance: boolean
+        initialDemand: Array<number>
+        afterDeleteDemand: Array<number>
       }
-      if (
-        actual.initialContainsBoth !== expected.initialContainsBoth ||
-        actual.afterDeleteIsLiveInstance !== expected.afterDeleteIsLiveInstance
-      ) {
+      if (JSON.stringify(actual) !== JSON.stringify(expected)) {
         return violation(
           `result.instances`,
           `expected ${JSON.stringify(expected)}, observed ${JSON.stringify(actual)}`,
-          `live key instance identity`,
+          `live key demand value`,
         )
       }
       return pass
     },
     calibrations: [
       {
-        name: `rejects retaining retired Date instance after deletion`,
+        name: `rejects dropping the live Date value after deletion`,
         history: {
-          constructed: `deleting first equal-timestamp row keeps second live Date instance in setDemand`,
+          constructed: `deleting first equal-timestamp row keeps the live Date value in setDemand`,
         },
-        law: `live key instance identity`,
+        law: `live key demand value`,
         corrupt: (trace) =>
           trace.map((entry) =>
             entry.checkpoint === `result`
               ? {
                   ...entry,
                   value: {
-                    initialContainsBoth: true,
-                    afterDeleteIsLiveInstance: false,
+                    ...(entry.value as {
+                      initialDemand: Array<number>
+                      afterDeleteDemand: Array<number>
+                    }),
+                    afterDeleteDemand: [],
                   },
                 }
               : entry,
