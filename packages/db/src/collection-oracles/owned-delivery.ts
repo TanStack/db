@@ -31,9 +31,7 @@ export async function watchOwned(
 ): Promise<Collection<Record<string, unknown>>> {
   const watch = createLiveQueryCollection({
     query: (q) =>
-      q
-        .from({ row: collection })
-        .where(({ row }) => inArray(row.id, [...ids])),
+      q.from({ row: collection }).where(({ row }) => inArray(row.id, [...ids])),
     gcTime: Infinity,
   }) as unknown as Collection<Record<string, unknown>>
   try {
