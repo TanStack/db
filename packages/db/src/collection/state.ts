@@ -1434,10 +1434,11 @@ export class CollectionStateManager<
             type: `truncate`,
             collection: this.collection,
           })
-          // A listener may roll back a local mutation here. The recompute is
-          // skipped during the sync commit, so rebuild local attribution from
-          // the mutations still active: a rolled-back key is no longer local.
-          this.pendingLocalChanges.clear()
+          // A listener may have rolled back a local mutation here, and the
+          // recompute is skipped during the sync commit. Drop attribution only
+          // for keys that no live mutation writes any more. A key that a source
+          // write already consumed keeps that state while its mutation is live.
+          const liveKeys = new Set<TKey>()
           for (const transaction of this.transactions.values()) {
             if (
               transaction.state === `completed` ||
@@ -1447,8 +1448,10 @@ export class CollectionStateManager<
               continue
             for (const mutation of transaction.mutations)
               if (mutation.collection === this.collection)
-                this.pendingLocalChanges.add(mutation.key as TKey)
+                liveKeys.add(mutation.key as TKey)
           }
+          for (const key of this.pendingLocalChanges)
+            if (!liveKeys.has(key)) this.pendingLocalChanges.delete(key)
         }
 
         // Attribution belongs to the whole atomic batch. A repeated write must
