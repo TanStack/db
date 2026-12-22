@@ -167,12 +167,29 @@ reviewed branch:
 | Vue | 33 | 354 | 206 |
 | Svelte | 33 | 354 | 206 |
 | Angular | 33 | 354 | 206 |
-| Solid | 33 | 595 (with `solid-local-only`) | 207 |
+| Solid | 33 | 597 (with `solid-local-only`) | 207 |
 
 React's Suspense indexing receiver, which shares the admission check, passed
 583. Core's `includes-context-transport.grammar` owner
 (`packages/db/tests/query/includes-context-transport-oracle.test.ts`), which
 shares the overlap runner, passed 251.
+
+## Gap reports
+
+Each package ran `pnpm gap-report --package packages/<package> --source <owned sources> --seed 2541 --contexts 2` on Arca, with `@tanstack/oracles` 0.0.7 built from its release commit. The "before" runs used `bbe5092a1`, the parent on `main`. The "after" runs used `e6626d3ea`, the head after the review round. The later commits change only formatting, one added check and the calibration patterns. The comparison uses stable mutant keys.
+
+| Package | Mutants | Before | After | Lost kills | New keys |
+| --- | --- | --- | --- | --- | --- |
+| Preact | 52 | 41 killed, 11 survived | same | 0 | 0 |
+| Angular | 118 | 27 killed, 91 setup errors (TanStack/oracles#430) | same | 0 | 0 |
+| Vue | 137 | 115 killed, 21 survived, 1 unreached | same | 0 | 0 |
+| Solid | 208 | 136 killed, 68 survived, 3 unreached, 1 crashed | same | 0 | 0 |
+| Svelte | 169 | 121 killed, 45 survived, 3 unreached | 121 killed, 44 survived, 3 unreached, 1 framework error | 0 | 0 |
+| React | 253 | 107 killed, 106 survived, 35 blocked, 5 crashed | same | 0 | 0 |
+
+The Svelte framework error is `useLiveQuery.svelte.ts:M24`, which deletes `unwrappedParam.startSyncImmediate()`. It survived before, and #2590 tracks it as an allowed gap. After, the determinism test of `framework.svelte.binding-retention.release` recorded two different traces of one history after unmount, so the mutant makes those rows depend on timing. That is not a kill, and #2590 records it. The "after" runs at `342fe2c06`, before the review round, gave the same counts for all six packages.
+
+The time goes to survivors. A killed mutant fails in seconds, but a survivor runs every owning oracle file to its end (React: about 6 minutes for each of its 106 survivors).
 
 ## Mutants
 
