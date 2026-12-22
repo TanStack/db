@@ -1,3 +1,40 @@
+/**
+ * # Does the Electric adapter preserve one coherent replica lifecycle?
+ *
+ * This oracle owns an Electric Collection's replica lifecycle over a
+ * controlled ShapeStream: callback publication, readiness, subset settlement,
+ * resume evidence, mutation settlement and run-scoped callbacks, checked on
+ * public and durable rows at named checkpoints. It owns
+ * `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * collection.subscribeChanges(cb)        // → one whole batch for each SDK callback cut, never part of one
+ * collection.preload()                   // → 'ready' only after the source's up-to-date is accepted
+ *                                        // → stays 'loading' while the source still tries; only a give-up fails its waits
+ * createLiveQueryCollection(q).preload() // → resolves after its subset's rows apply, on an on-demand source
+ * collection.insert(row)                 // → settles from its handler's own outcome and confirmation, whatever value it returns
+ * ```
+ *
+ * Electric delivers change messages, reset controls, offsets, handles, and
+ * snapshot availability through an SDK stream. The adapter must publish atomic
+ * callback cuts, wait for acceptance before Collection readiness and for
+ * application before subset success, persist valid resume evidence for a valid source prefix, reject unseen partial updates,
+ * and keep stale callbacks and metadata scoped to the sync run that created
+ * them.
+ *
+ * Independent Maps model rows, selected-tag membership, source commits, resume
+ * evidence, and persisted state. A controlled ShapeStream boundary supplies
+ * authored message partitions and settlement order. The production Collection,
+ * Query-backed persistence wrapper, metadata APIs, and cleanup run unchanged.
+ * Checks cover public and durable rows, exact batches, readiness, errors,
+ * metadata, waiters, stream ownership, and restart at named checkpoints.
+ *
+ * The suite retains fixed protocol histories, exhaustive contiguous
+ * partitions, fixed campaigns, random campaigns, and explicit seed/path replay
+ * for durability policies. Sensitivity checks reject missing prefix evidence.
+ * Installed-SDK HTTP delivery, PostgreSQL semantics, and live-service execution
+ * remain separate evidence.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import { afterAll, beforeEach, describe, expect, vi } from 'vitest'
@@ -2484,29 +2521,6 @@ const assertPublicationEpochHistory = async (
 
 // Each registration below says which path replays stand it aside. A path
 // replay runs only the selected property, and the sibling suites register it.
-/**
- * # Does the Electric adapter preserve one coherent replica lifecycle?
- *
- * Electric delivers change messages, reset controls, offsets, handles, and
- * snapshot availability through an SDK stream. The adapter must publish atomic
- * callback cuts, wait for acceptance before Collection readiness and for
- * application before subset success, persist valid resume evidence for a valid source prefix, reject unseen partial updates,
- * and keep stale callbacks and metadata scoped to the sync run that created
- * them.
- *
- * Independent Maps model rows, selected-tag membership, source commits, resume
- * evidence, and persisted state. A controlled ShapeStream boundary supplies
- * authored message partitions and settlement order. The production Collection,
- * Query-backed persistence wrapper, metadata APIs, and cleanup run unchanged.
- * Checks cover public and durable rows, exact batches, readiness, errors,
- * metadata, waiters, stream ownership, and restart at named checkpoints.
- *
- * The suite retains fixed protocol histories, exhaustive contiguous
- * partitions, fixed campaigns, random campaigns, and explicit seed/path replay
- * for durability policies. Sensitivity checks reject missing prefix evidence.
- * Installed-SDK HTTP delivery, PostgreSQL semantics, and live-service execution
- * remain separate evidence.
- */
 
 describe(`Electric adapter laws`, () => {
   let processGrammarRun = 0
