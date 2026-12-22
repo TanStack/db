@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the probe-stripping build plugin's promise, checked on the
+ * code that `stripOracleProbes().transform(code, id)` returns, or the error it
+ * throws, run with a probe recorder. It owns
+ * `scripts/strip-oracle-probes.mjs#stripOracleProbes`.
+ *
+ * ```ts
+ * stripOracleProbes().transform(code, `src/index.ts`) // → code that behaves as `code` does with process.env.NODE_ENV defined as "production"
+ *                                                     // → code with no runtime reference that came from a guard
+ *                                                     // → throws, and emits no changed code, for a value read of `probing`, a binding named `probing`, a guard in a `for` head, or a non-guard `probing` initializer
+ *                                                     // → throws, for an `__oracleProbe` mention outside a probe
+ * ```
+ *
  * Law (scripts.strip-oracle-probes): a build that strips the oracle state
  * probes gives the program that the production build of the source gives. For
  * every program that the probe-form rule accepts, the stripped program (1)
