@@ -27,6 +27,7 @@ import {
   createTransaction,
   eq,
   getLoadSubsetDemandKey,
+  inArray,
 } from '@tanstack/db'
 import { afterEach, vi } from 'vitest'
 import {
@@ -47,10 +48,14 @@ import {
   categorySubset,
   cleanups,
   createOwnershipFixture,
+  createOwnershipStorage,
+  createPersistedOwnershipFixture,
   createQueryClient,
+  detailOnly,
   persistedOwners,
   rows,
   runCleanups,
+  selectOwnershipRows,
   shared,
 } from './ownership-lifecycle-support.js'
 import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
@@ -1831,140 +1836,481 @@ oracleProperty<
   ],
 })
 
+// A refused on-demand subset admission rolls back only the attempt. The
+// observer that failed to subscribe is removed, and the subset keeps what it
+// held before the attempt: a persisted retention marker, row owners, stored
+// rows, and any Query data still cached. A later request for that subset
+// must fetch when no current Query data is cached, and its Collection must
+// receive the Query's later updates, also when the refused acquisition was
+// never released and the same subset is requested again. A peer subset that
+// still acquires a shared row keeps its owner through the refusal.
+//
+// The driver builds either a plain on-demand Query Collection or a persisted
+// one with the ownership fixture, then requests a detail subset through a
+// live query. A QueryCache listener throws once, on the next `observerAdded`,
+// so the new observer's subscribe throws. Each state is entered by a
+// production probe: the Query data before the refusal, the marker in storage,
+// and the shared row's owner count. The model predicts the state at every
+// checkpoint from the history alone. Calibrations replace one checkpoint with
+// a wrong value that the named law must reject.
+
+type RefusalScenario =
+  | `plain-empty`
+  | `plain-cached`
+  | `persisted-empty`
+  | `persisted-cached`
+  | `persisted-retained`
+
+type RefusalHistory = {
+  rowId: number
+  scenario: RefusalScenario
+  // A peer subset acquires the shared row and stays requested.
+  peer: boolean
+  // A stale Query refetches when an observer attaches.
+  stale: boolean
+  // Whether the refused acquisition is released before the re-request.
+  release: boolean
+}
+
+type RefusalRoll = {
+  markers: number
+  owners: { detail: number; shared: number }
+  rows: Array<string>
+}
+
+function retentionOwnerCount(value: unknown): number {
+  if (typeof value !== `object` || value === null) return 0
+  const { queryCollection } = value as { queryCollection?: unknown }
+  if (typeof queryCollection !== `object` || queryCollection === null) return 0
+  const { owners } = queryCollection as { owners?: unknown }
+  return typeof owners === `object` && owners !== null
+    ? Object.keys(owners).length
+    : 0
+}
+
+// The persisted state, or for a plain Collection only its in-memory rows.
+function refusalRoll(
+  storage: ReturnType<typeof createOwnershipStorage> | undefined,
+  collection: { toArray: ReadonlyArray<Item> },
+): RefusalRoll {
+  if (storage === undefined) {
+    return {
+      markers: 0,
+      owners: { detail: 0, shared: 0 },
+      rows: collection.toArray.map((row) => row.id).sort(),
+    }
+  }
+  const state = storage.snapshot()
+  return {
+    markers: state.collectionMetadata.size,
+    owners: {
+      detail: retentionOwnerCount(state.rowMetadata.get(`detail`)),
+      shared: retentionOwnerCount(state.rowMetadata.get(`shared`)),
+    },
+    rows: [...state.rows.keys()].map(String).sort(),
+  }
+}
+
+// Query data that holds the detail row, or undefined for any other data.
+function detailRows(data: unknown): Array<Item> | undefined {
+  return Array.isArray(data) && data.some((row: Item) => row.id === `detail`)
+    ? data
+    : undefined
+}
+
+// Lets Query Core's scheduled notifications and the Collection's application
+// run. Each turn yields once to the event loop with no delay, so the number of
+// turns, not a clock, decides what has settled.
+async function flushScheduled(): Promise<void> {
+  for (let turn = 0; turn < 10; turn++) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  }
+}
+
+// A plain on-demand Query Collection: no persisted retention, so a released
+// subset keeps only its Query data and the rows that other subsets still own.
+function createPlainOnDemandFixture(id: string) {
+  const queryClient = createQueryClient()
+  const providerRows = [shared, detailOnly]
+  const queryFn = vi.fn((context: QueryFunctionContext) =>
+    Promise.resolve(
+      selectOwnershipRows(providerRows, context.meta?.loadSubsetOptions ?? {}),
+    ),
+  )
+  const collection = createCollection(
+    queryCollectionOptions<Item>({
+      id,
+      queryClient,
+      queryFn,
+      queryKey: (opts) => [id, getLoadSubsetDemandKey(opts)],
+      getKey: (item) => item.id,
+      syncMode: `on-demand`,
+    }),
+  )
+  return { collection, queryClient, queryFn }
+}
+
 oracleProperty<
-  { rowId: number },
+  RefusalHistory,
   {
-    firstRejectedOriginal: boolean
-    retryLoaded: boolean
-    observersAfterCleanup: number
+    before: RefusalRoll
+    afterRefusal: RefusalRoll
+    afterRefusedCleanup?: RefusalRoll
+    rejected: boolean
+    reacquireFetch: boolean | `either`
+    reacquire: { retryLoaded: boolean; rows: Array<string> }
+    afterUpdate: { detailName: string | null }
+    afterCleanup: { observers: number }
   }
 >({
   id: `query-db.refused-subset-subscription-rollback`,
   law: {
-    statement: `When a Query Cache listener throws synchronously during on-demand subset observer subscription, the acquisition rejects with the original error, rolls back the partial observer registration so same-key reacquisition succeeds, and cleanup leaves zero observers attached.`,
-    authority: `packages/query-db-collection sync-run ownership and refusal rollback rules.`,
-    limits: `Single on-demand Query Collection with one-shot throwing QueryCache observerAdded listener.`,
+    statement: `When a Query Cache listener throws synchronously during on-demand subset observer subscription, the acquisition rejects with the original error, rolls back the partial observer registration so same-key reacquisition succeeds, and cleanup leaves zero observers attached. The refusal leaves the subset's persisted retention marker, row owners, stored rows, and cached Query data as they were before the attempt. A reacquisition of that subset fetches when no current Query data is cached, and its Collection receives the Query's later updates, including when the refused acquisition was not released.`,
+    authority: `packages/query-db-collection sync-run ownership and refusal rollback rules; docs/collections/query-collection.md, retained persisted ownership ("reacquiring a subset projects that Query's retained cache entry"; "a narrower scope with retained persisted ownership makes an exact-scope queryFn call to revalidate its rows and owners").`,
+    limits: `One-shot QueryCache observerAdded refusal, one detail subset of two rows, plain and persisted on-demand Query Collections, and at most one peer subset that holds the shared row. Other refused observerAdded positions, several concurrent detail subsets, and a refusal during a fetch already in flight are not generated.`,
   },
   owns: [`src/query-sync.ts`, `src/query.ts`],
   histories: {
     arbitrary: fc.record({
       rowId: fc.integer({ min: 1, max: 20 }),
+      scenario: fc.constantFrom(
+        `plain-empty`,
+        `plain-cached`,
+        `persisted-empty`,
+        `persisted-cached`,
+        `persisted-retained`,
+      ),
+      peer: fc.boolean(),
+      stale: fc.boolean(),
+      release: fc.boolean(),
     }),
     runs: 10,
     fixedSeeds: [20261215],
-    states: [`observer-added-throws-once`],
+    states: [
+      `observer-added-throws-once`,
+      `cached-subset-refused`,
+      `retained-subset-refused`,
+      `peer-owned-subset-refused`,
+    ],
     constructed: [
       {
         name: `one-shot observerAdded throw rolls back partial subset observer`,
         enters: [`observer-added-throws-once`],
-        build: (base) => ({ ...base, rowId: 1 }),
+        build: (base): RefusalHistory => ({
+          ...base,
+          rowId: 1,
+          scenario: `plain-empty`,
+          peer: false,
+          stale: false,
+          release: true,
+        }),
+      },
+      {
+        name: `cached subset refusal keeps Query data and later updates`,
+        enters: [`cached-subset-refused`],
+        build: (base): RefusalHistory => ({
+          ...base,
+          rowId: 1,
+          scenario: `plain-cached`,
+          peer: false,
+          stale: false,
+          release: true,
+        }),
+      },
+      {
+        name: `cached subset refusal kept requested keeps later updates`,
+        enters: [`cached-subset-refused`],
+        build: (base): RefusalHistory => ({
+          ...base,
+          rowId: 1,
+          scenario: `plain-cached`,
+          peer: false,
+          stale: false,
+          release: false,
+        }),
+      },
+      {
+        name: `stale plain cached subset refusal released keeps later updates`,
+        enters: [`cached-subset-refused`],
+        build: (base): RefusalHistory => ({
+          ...base,
+          rowId: 1,
+          scenario: `plain-cached`,
+          peer: false,
+          stale: true,
+          release: true,
+        }),
+      },
+      {
+        name: `stale cached subset refusal kept requested keeps later updates`,
+        enters: [`cached-subset-refused`],
+        build: (base): RefusalHistory => ({
+          ...base,
+          rowId: 1,
+          scenario: `plain-cached`,
+          peer: false,
+          stale: true,
+          release: false,
+        }),
+      },
+      {
+        name: `persisted stale cached subset refusal keeps later updates`,
+        enters: [`cached-subset-refused`],
+        build: (base): RefusalHistory => ({
+          ...base,
+          rowId: 1,
+          scenario: `persisted-cached`,
+          peer: false,
+          stale: true,
+          release: true,
+        }),
+      },
+      {
+        name: `retained subset refusal keeps persisted marker and owners`,
+        enters: [`retained-subset-refused`],
+        build: (base): RefusalHistory => ({
+          ...base,
+          rowId: 1,
+          scenario: `persisted-retained`,
+          peer: false,
+          stale: false,
+          release: true,
+        }),
+      },
+      {
+        name: `retained subset refusal kept requested keeps persisted marker`,
+        enters: [`retained-subset-refused`],
+        build: (base): RefusalHistory => ({
+          ...base,
+          rowId: 1,
+          scenario: `persisted-retained`,
+          peer: false,
+          stale: false,
+          release: false,
+        }),
+      },
+      {
+        name: `peer-owned retained subset refusal keeps the shared owner`,
+        enters: [`peer-owned-subset-refused`],
+        build: (base): RefusalHistory => ({
+          ...base,
+          rowId: 1,
+          scenario: `persisted-retained`,
+          peer: true,
+          stale: false,
+          release: true,
+        }),
       },
     ],
   },
-  model: () => ({
-    firstRejectedOriginal: true,
-    retryLoaded: true,
-    observersAfterCleanup: 0,
-  }),
+  model: (history) => {
+    const persisted = history.scenario.startsWith(`persisted`)
+    const held = history.scenario !== `plain-empty` && history.scenario !== `persisted-empty`
+    const detail = persisted && held
+    const roll: RefusalRoll = persisted
+      ? {
+          markers: held ? 1 : 0,
+          owners: {
+            detail: detail ? 1 : 0,
+            shared: (held ? 1 : 0) + (history.peer ? 1 : 0),
+          },
+          rows: [
+            ...(detail ? [`detail`] : []),
+            ...(held || history.peer ? [`shared`] : []),
+          ],
+        }
+      : {
+          markers: 0,
+          owners: { detail: 0, shared: 0 },
+          rows: history.peer ? [`shared`] : [],
+        }
+    return {
+      before: roll,
+      afterRefusal: roll,
+      afterRefusedCleanup: history.release ? roll : undefined,
+      rejected: true,
+      // Cached Query data may serve a fresh re-request; no data, or stale data, forces a fetch.
+      reacquireFetch:
+        history.scenario.endsWith(`cached`) && !history.stale ? `either` : true,
+      reacquire: { retryLoaded: true, rows: [`detail`, `shared`] },
+      afterUpdate: { detailName: `Updated` },
+      afterCleanup: { observers: 0 },
+    }
+  },
   driver: async (history, observe) => {
-    const queryClient = createQueryClient()
-    const col = createCollection(
-      queryCollectionOptions<{ id: number; v: number }, number>({
-        id: `refuse-sub-${history.rowId}`,
-        queryKey: (opts) => [
-          `refuse-sub-${history.rowId}`,
-          getLoadSubsetDemandKey(opts),
-        ],
-        queryClient,
-        syncMode: `on-demand`,
-        getKey: (row) => row.id,
-        queryFn: () => Promise.resolve([{ id: history.rowId, v: 42 }]),
-      }),
-    )
+    const id = `refuse-sub-${history.rowId}`
+    const persisted = history.scenario.startsWith(`persisted`)
+    const retained = history.scenario === `persisted-retained`
+    const holdsPrior =
+      history.scenario !== `plain-empty` && history.scenario !== `persisted-empty`
+    const storage = createOwnershipStorage()
+    const fixture = persisted
+      ? createPersistedOwnershipFixture(
+          id,
+          storage,
+          [shared, detailOnly],
+          `on-demand`,
+        )
+      : createPlainOnDemandFixture(id)
+    const { collection, queryClient, queryFn } = fixture
+    if (history.stale) {
+      queryClient.setDefaultOptions({
+        queries: {
+          gcTime: Number.POSITIVE_INFINITY,
+          retry: false,
+          staleTime: 0,
+        },
+      })
+    }
+    const cache = queryClient.getQueryCache()
+    const roll = () => refusalRoll(persisted ? storage : undefined, collection)
+    const live: Array<{ cleanup: () => Promise<void> }> = []
+    const subset = (categories: Array<string>) => {
+      const query = createLiveQueryCollection((qb) =>
+        qb
+          .from({ r: collection })
+          .where(({ r }) => inArray(r.category, categories)),
+      )
+      live.push(query)
+      return query
+    }
     const injected = new Error(`refused observerAdded`)
-    let armed = true
-    const unsubCache = queryClient.getQueryCache().subscribe((event) => {
+    let armed = false
+    const unsubscribe = cache.subscribe((event) => {
       if (armed && event.type === `observerAdded`) {
         armed = false
+        observe(`reach`, `observer-added-throws-once`)
         throw injected
       }
     })
-    const queries: Array<ReturnType<typeof createLiveQueryCollection>> = []
     try {
-      const q1 = createLiveQueryCollection((qb) =>
-        qb.from({ r: col }).where(({ r }) => eq(r.id, history.rowId)),
-      )
-      queries.push(q1)
-      let firstRejectedOriginal = false
-      try {
-        await q1.preload()
-      } catch (err) {
-        firstRejectedOriginal = err === injected
+      const peer = history.peer ? subset([`shared`]) : undefined
+      if (peer) await peer.preload()
+      if (holdsPrior) {
+        const first = subset([`shared`, `detail`])
+        await first.preload()
+        live.splice(live.indexOf(first), 1)
+        await first.cleanup()
       }
-      await q1.cleanup()
-
-      const q2 = createLiveQueryCollection((qb) =>
-        qb.from({ r: col }).where(({ r }) => eq(r.id, history.rowId)),
-      )
-      queries.push(q2)
-      let retryLoaded = false
-      try {
-        await Promise.race([
-          q2.preload(),
-          new Promise<never>((_res, rej) =>
-            setTimeout(() => rej(new Error(`retry stalled`)), 250),
-          ),
-        ])
-        retryLoaded = q2.toArray.length === 1
-      } catch {
-        retryLoaded = false
+      if (retained) {
+        for (const query of cache.findAll({ queryKey: [id] })) {
+          if (detailRows(query.state.data)) cache.remove(query)
+        }
       }
-      await q2.cleanup()
-      await col.cleanup()
+      const holdsData = cache
+        .findAll({ queryKey: [id] })
+        .some((query) => detailRows(query.state.data) !== undefined)
+      const before = roll()
+      observe(`before`, before)
+      if (holdsData) observe(`reach`, `cached-subset-refused`)
+      if (before.markers > 0 && !holdsData)
+        observe(`reach`, `retained-subset-refused`)
+      if (before.owners.shared >= 2)
+        observe(`reach`, `peer-owned-subset-refused`)
 
-      const observersAfterCleanup = queryClient
-        .getQueryCache()
-        .getAll()
-        .reduce((sum, q) => sum + q.getObserversCount(), 0)
-      observe(`reach`, `observer-added-throws-once`)
-      observe(`result`, {
-        firstRejectedOriginal,
+      armed = true
+      const refused = subset([`shared`, `detail`])
+      let rejected = false
+      try {
+        await refused.preload()
+      } catch (error) {
+        rejected = error === injected
+      }
+      observe(`rejected`, rejected)
+      observe(`afterRefusal`, roll())
+      if (history.release) {
+        await refused.cleanup()
+        observe(`afterRefusedCleanup`, roll())
+      }
+
+      // The re-request is observed through microtasks only, so no scheduled
+      // Query Core turn runs between its settlement and the later update. The
+      // race yields 'idle' when a bounded number of microtask turns pass
+      // without settlement, which is how a re-request that never fetches shows.
+      const callsBefore = queryFn.mock.calls.length
+      const retry = subset([`shared`, `detail`])
+      const retried = retry
+        .preload()
+        .then(
+          () => `loaded`,
+          () => `failed`,
+        )
+      const outcome = await Promise.race([
+        retried,
+        (async () => {
+          for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+          return `idle`
+        })(),
+      ])
+      const fetched = queryFn.mock.calls.length > callsBefore
+      observe(`reacquireFetch`, fetched)
+      const retryLoaded = outcome === `loaded`
+      observe(`reacquire`, {
         retryLoaded,
-        observersAfterCleanup,
+        rows: collection.toArray.map((row) => row.id).sort(),
+      })
+
+      if (retryLoaded) {
+        for (const query of cache.findAll({ queryKey: [id] })) {
+          const updated = detailRows(query.state.data)
+          if (updated) {
+            queryClient.setQueryData(
+              query.queryKey,
+              updated.map((row) =>
+                row.id === `detail` ? { ...row, name: `Updated` } : row,
+              ),
+            )
+          }
+        }
+        await flushScheduled()
+      }
+      observe(`afterUpdate`, {
+        detailName: collection.get(`detail`)?.name ?? null,
+      })
+
+      for (const query of live.splice(0).reverse()) await query.cleanup()
+      await collection.cleanup()
+      observe(`afterCleanup`, {
+        observers: cache
+          .getAll()
+          .reduce((sum, query) => sum + query.getObserversCount(), 0),
       })
     } finally {
-      unsubCache()
-      for (const q of queries) await q.cleanup()
-      await col.cleanup()
+      unsubscribe()
       queryClient.clear()
     }
   },
   check: (_history, trace, expected) => {
-    const entry = trace.find((e) => e.checkpoint === `result`)
-    if (!entry) {
-      return violation(
-        `result`,
-        `missing refusal observation`,
-        `subset refusal rollback`,
-      )
-    }
-    const actual = entry.value as {
-      firstRejectedOriginal: boolean
-      retryLoaded: boolean
-      observersAfterCleanup: number
-    }
-    if (
-      actual.firstRejectedOriginal !== expected.firstRejectedOriginal ||
-      actual.retryLoaded !== expected.retryLoaded ||
-      actual.observersAfterCleanup !== expected.observersAfterCleanup
-    ) {
-      return violation(
-        `result.rollback`,
-        `expected ${JSON.stringify(expected)}, observed ${JSON.stringify(actual)}`,
-        `subset refusal rollback`,
-      )
-    }
-    return pass
+    const at = (checkpoint: string): unknown =>
+      trace.find((entry) => entry.checkpoint === checkpoint)?.value
+    const rollback = `subset refusal rollback`
+    const reacquisition = `refused subset reacquisition`
+    const update = `refused subset query update`
+    return (
+      differs(`before`, rollback, at(`before`), expected.before) ??
+      differs(`rejected`, rollback, at(`rejected`), expected.rejected) ??
+      differs(`afterRefusal`, rollback, at(`afterRefusal`), expected.afterRefusal) ??
+      (expected.afterRefusedCleanup === undefined
+        ? undefined
+        : differs(
+            `afterRefusedCleanup`,
+            rollback,
+            at(`afterRefusedCleanup`),
+            expected.afterRefusedCleanup,
+          )) ??
+      (expected.reacquireFetch === `either`
+        ? undefined
+        : differs(
+            `reacquireFetch`,
+            reacquisition,
+            at(`reacquireFetch`),
+            expected.reacquireFetch,
+          )) ??
+      differs(`reacquire`, reacquisition, at(`reacquire`), expected.reacquire) ??
+      differs(`afterUpdate`, update, at(`afterUpdate`), expected.afterUpdate) ??
+      differs(`afterCleanup`, rollback, at(`afterCleanup`), expected.afterCleanup) ??
+      pass
+    )
   },
   calibrations: [
     {
@@ -1975,15 +2321,102 @@ oracleProperty<
       law: `subset refusal rollback`,
       corrupt: (trace) =>
         trace.map((entry) =>
-          entry.checkpoint === `result`
+          entry.checkpoint === `afterCleanup`
+            ? { ...entry, value: { observers: 1 } }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a retained marker that the refusal removes`,
+      history: {
+        constructed: `retained subset refusal keeps persisted marker and owners`,
+      },
+      law: `subset refusal rollback`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `afterRefusal`
             ? {
                 ...entry,
                 value: {
-                  firstRejectedOriginal: true,
-                  retryLoaded: false,
-                  observersAfterCleanup: 1,
+                  markers: 0,
+                  owners: { detail: 0, shared: 0 },
+                  rows: [],
                 },
               }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a peer owner that the refusal removes`,
+      history: {
+        constructed: `peer-owned retained subset refusal keeps the shared owner`,
+      },
+      law: `subset refusal rollback`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `afterRefusal`
+            ? {
+                ...entry,
+                value: {
+                  markers: 1,
+                  owners: { detail: 1, shared: 1 },
+                  rows: [`detail`, `shared`],
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a re-request that never fetches after a refused admission`,
+      history: {
+        constructed: `one-shot observerAdded throw rolls back partial subset observer`,
+      },
+      law: `refused subset reacquisition`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `reacquireFetch`
+            ? { ...entry, value: false }
+            : entry.checkpoint === `reacquire`
+              ? { ...entry, value: { retryLoaded: false, rows: [] } }
+              : entry,
+        ),
+    },
+    {
+      name: `rejects a cached observer that drops the later Query update`,
+      history: {
+        constructed: `cached subset refusal keeps Query data and later updates`,
+      },
+      law: `refused subset query update`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `afterUpdate`
+            ? { ...entry, value: { detailName: `Detail` } }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a released stale cached observer that drops the later Query update`,
+      history: {
+        constructed: `stale plain cached subset refusal released keeps later updates`,
+      },
+      law: `refused subset query update`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `afterUpdate`
+            ? { ...entry, value: { detailName: `Detail` } }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a kept cached observer that drops the later Query update`,
+      history: {
+        constructed: `cached subset refusal kept requested keeps later updates`,
+      },
+      law: `refused subset query update`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `afterUpdate`
+            ? { ...entry, value: { detailName: `Detail` } }
             : entry,
         ),
     },

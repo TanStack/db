@@ -1009,26 +1009,15 @@ export function startQuerySync(
     // rotation. Subscribe first, then join it and require another fetch if
     // its result cannot establish the replacement generation.
     if (advancedRuntime && requiredCacheGenerationFetchStart[0] !== undefined) {
-      if (syncStarted || collection.subscriberCount > 0) {
-        try {
-          subscribeToQuery(localObserver, hashedQueryKey)
-        } catch (error) {
-          if (isOnDemand) cleanupQueryInternal(hashedQueryKey)
-          throw error
-        }
-      }
+      if (syncStarted || collection.subscriberCount > 0)
+        subscribeToQuery(localObserver, hashedQueryKey)
       return refetchOrWaitForEnabledQuery(localObserver, hashedQueryKey)
     }
 
     // If sync has started or there are subscribers to the collection, subscribe to the query straight away
     // This creates the main subscription that handles data updates
     if (syncStarted || collection.subscriberCount > 0) {
-      try {
-        subscribeToQuery(localObserver, hashedQueryKey)
-      } catch (error) {
-        if (isOnDemand) cleanupQueryInternal(hashedQueryKey)
-        throw error
-      }
+      subscribeToQuery(localObserver, hashedQueryKey)
     }
 
     // Admit the main subscription before creating a waiting caller. If
@@ -1975,7 +1964,10 @@ export function startQuerySync(
       try {
         unsubscribeFn = observer.subscribe(applyResult)
       } catch (error) {
+        // Retire only this unadmitted observer. A retained subset keeps its
+        // persisted marker, owners, and rows.
         observer.destroy()
+        if (isOnDemand) retireObserver(hashedQueryKey, () => getQuery(observer))
         throw error
       }
       unsubscribes.set(hashedQueryKey, unsubscribeFn)
