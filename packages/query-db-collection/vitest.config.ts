@@ -29,6 +29,7 @@ export default defineConfig({
         `tests/failing-queries-oracle.test.ts`,
         `tests/optimistic-ordered-refetch-oracle.test.ts`,
         `tests/refetch-ordered-prefix-oracle.test.ts`,
+        `tests/refetch-in-flight-oracle.test.ts`,
         `tests/mutation-handler-types-oracle.test.ts`,
         // The Chromium receiver runs under vitest.browser-oracles.config.ts.
         `tests/*-oracle.browser.test.ts`,

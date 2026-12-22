@@ -1,83 +1,30 @@
 import type { Collection } from '@tanstack/db'
+import type {
+  CollectionOracleConfig,
+  OracleComment as Comment,
+  OraclePost as Post,
+  OracleUser as User,
+} from '@tanstack/db/collection-oracles'
+
+export type {
+  CollectionOracleFixture as SeedDataResult,
+  OracleComment as Comment,
+  OraclePost as Post,
+  OracleUser as User,
+} from '@tanstack/db/collection-oracles'
 
 /**
- * Test data schema types
+ * Configuration for the repository's own backend suites. It is the public
+ * collection-oracle configuration plus what the non-oracle suites use:
+ * lifecycle hooks and Electric's progressive controls.
  */
-export interface User {
-  id: string // UUID
-  name: string // For collation testing
-  email: string | null
-  age: number
-  isActive: boolean
-  createdAt: Date
-  metadata: Record<string, unknown> | null // JSON field
-  deletedAt: Date | null // Soft delete
-}
-
-export interface Post {
-  id: string
-  userId: string // FK to User
-  title: string
-  content: string | null
-  viewCount: number
-  largeViewCount: bigint // BIGINT field for testing large number serialization
-  publishedAt: Date | null
-  deletedAt: Date | null
-}
-
-export interface Comment {
-  id: string
-  postId: string // FK to Post
-  userId: string // FK to User
-  text: string
-  createdAt: Date
-  deletedAt: Date | null
-}
-
-/**
- * Seed data result
- */
-export interface SeedDataResult {
-  users: Array<User>
-  posts: Array<Post>
-  comments: Array<Comment>
-  userIds: Array<string>
-  postIds: Array<string>
-  commentIds: Array<string>
-}
-
-/**
- * Test configuration for e2e tests
- */
-export interface E2ETestConfig {
-  // Exact initial test input, detached on every read; never collection output.
-  fixture: () => SeedDataResult
-  collections: {
-    eager: {
-      users: Collection<User>
-      posts: Collection<Post>
-      comments: Collection<Comment>
-    }
-    onDemand: {
-      users: Collection<User>
-      posts: Collection<Post>
-      comments: Collection<Comment>
-    }
+export interface E2ETestConfig extends CollectionOracleConfig {
+  collections: CollectionOracleConfig[`collections`] & {
     progressive?: {
       users: Collection<User>
       posts: Collection<Post>
       comments: Collection<Comment>
     }
-  }
-
-  // Mutation helpers using collection APIs (works for both Electric and Query)
-  // Note: Requires collections to have onInsert/onUpdate/onDelete handlers configured
-  mutations?: {
-    insertUser: (user: User) => Promise<void>
-    updateUser: (id: string, updates: Partial<User>) => Promise<void>
-    deleteUser: (id: string) => Promise<void>
-    insertPost: (post: Post) => Promise<void>
-    deletePost: (id: string) => Promise<void>
   }
 
   // Helper to get txid for Electric txid tracking tests (Electric only)

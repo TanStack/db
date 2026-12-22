@@ -1769,26 +1769,51 @@ oracleProperty({
 
 /**
  * A completed scoped snapshot establishes rows and a durable continuation
- * checkpoint. The Electric guide's persisted-resume contract requires the
- * response's handle/offset, not the cursor from the preceding response.
+ * checkpoint before its demand settles. The checkpoint is the stream's
+ * position, the offset after which the stream has received every change, so a
+ * restart that resumes from it never passes a change the Collection has not
+ * received. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-21: after
+ * a subset snapshot on a stream that already has a position, the saved resume
+ * cursor is the stream's own position, so it never passes a change the
+ * Collection hasn't received. A stream with no position yet (`now`) takes the
+ * snapshot's offset. The installed client's `requestSnapshot` moves every
+ * stream to the snapshot's offset; electric-sql/electric #3871 (commit
+ * 858e13d8), which added that move, states its intent as the cold start only
+ * ("On cold start the stream's offset is still at now"), and the over-applied
+ * move is reported upstream (#4847, #4849; fixes #4850 and #4867 are open, and
+ * 1.5.28 is the latest release).
+ *
  * The independent model uses only authored HTTP positions and source rows.
- * It never reads ShapeStream state to predict durable metadata.
+ * It never reads ShapeStream state to predict durable metadata. The first
+ * launch never answers its live request, so the stream's only positions are
+ * snapshot offsets: the first snapshot finds it at `now` and gives it that
+ * snapshot's offset, and the second keeps it there.
  *
  * Each history starts changes-only. Direct and live-query consumers perform
  * two distinct demands. The cursor consumer makes two physical requests in
  * one admitted demand. Successful histories restart; rejected writes stop at
  * rejection. Each tag/consumer/empty-second-response/delivery lane runs fixed
- * and random campaigns of generated positions and payloads. Distinct demands
- * avoid deduplication. Increasing positions are legal; regressing ones are not.
- * The first load distinguishes an absent cursor, the second a stale cursor,
- * and the empty neighbor requires progress without a row write. Tagged restart
- * must quarantine cache-only rows; its reset policy is owned separately.
+ * and random campaigns of generated positions, payloads, and a provider change
+ * between the snapshots. Distinct demands avoid deduplication. Increasing
+ * positions are legal; regressing ones are not. The first load distinguishes
+ * an absent cursor; the second, an empty one too, distinguishes a cursor moved
+ * past the changes the stream has not read. The between dimension updates or
+ * deletes the first snapshot's row in the provider log after the first
+ * snapshot: an untagged restart resumes from the saved position, so its live
+ * answer carries that change, and the restart's demand must show the
+ * provider's row. The restarted Collection holds no row in memory before a
+ * demand, so the adapter applies the live change only through that demand's
+ * snapshot; the resumed request's offset is what tells the two cursors apart.
+ * Tagged restart must quarantine cache-only rows; its reset policy is owned
+ * separately.
  *
  * The real installed SDK receives controlled HTTP. Comparisons run immediately
- * after successful acquisition settlement, then after a fresh launch's demand.
- * No extra polling may repair a missing durable checkpoint after settlement.
- * This does not establish a real server's framing, native SQLite durability,
- * intermediate row/cursor atomic publication, or arbitrary provider schedules.
+ * after successful acquisition settlement, then on the restarted stream's
+ * first request, then after a fresh launch's demand. No extra polling may repair
+ * a missing durable checkpoint after settlement. This does not establish a real
+ * server's framing, native SQLite durability, intermediate row/cursor atomic
+ * publication, a live delivery in the first launch, or arbitrary provider
+ * schedules.
  */
 function expectedResumeCheckpoint(offset: number, tagged: boolean) {
   return {
@@ -1799,12 +1824,33 @@ function expectedResumeCheckpoint(offset: number, tagged: boolean) {
   }
 }
 
+// The stream's position after the authored snapshot offsets, in order, when
+// no live answer comes in between: the first gives a stream at `now` its
+// offset, and every later one leaves that position.
+const streamPosition = (snapshotOffsets: ReadonlyArray<number>): number =>
+  snapshotOffsets[0]!
+
+// The provider's row 1 after the history's change between the snapshots.
+const providerRowOne = (history: ResumeCheckpointHistory) =>
+  history.between === `delete`
+    ? undefined
+    : {
+        id: 1,
+        name: history.between === `update` ? `${history.name}'` : history.name,
+        stable: `retained`,
+      }
+
 // Virtual Collection metadata is outside this source payload law.
 function checkpointRow(row: TestRow | undefined) {
   return row && { id: row.id, name: row.name, stable: row.stable }
 }
 
-type ResumeCheckpointHistory = { base: number; gap: number; name: string }
+type ResumeCheckpointHistory = {
+  base: number
+  gap: number
+  name: string
+  between: `none` | `update` | `delete`
+}
 type ResumeCheckpointLane = {
   tagged: boolean
   consumer: `direct` | `live-query` | `cursor`
@@ -1930,6 +1976,7 @@ async function checkResumeCheckpoint(
     id: number,
     offset: number,
     empty: boolean,
+    name = history.name,
   ) => {
     const cursorFrom = consumer === `cursor` && firstLaunch && id === 2
     expect(request.url.searchParams.get(`subset__where`)).toBe(
@@ -1955,7 +2002,7 @@ async function checkResumeCheckpoint(
                   key: String(id),
                   value: {
                     id: String(id),
-                    name: history.name,
+                    name,
                     stable: `retained`,
                   },
                   headers: {
@@ -1983,6 +2030,7 @@ async function checkResumeCheckpoint(
     expect(initial.url.searchParams.get(`log`)).toBe(`changes_only`)
     let queued:
       { loading: ReturnType<typeof demand>; request: Request } | undefined
+    const snapshotOffsets: Array<number> = []
     for (const id of [1, 2]) {
       let settlement = `pending`
       const loading = queued?.loading ?? demand(id)
@@ -1995,6 +2043,7 @@ async function checkResumeCheckpoint(
         },
       )
       const offset = history.base + (id - 1) * history.gap
+      snapshotOffsets.push(offset)
       respond(
         queued?.request ??
           (await atCheckpoint(http.take(true), `checkpoint snapshot ${id}`)),
@@ -2052,7 +2101,9 @@ async function checkResumeCheckpoint(
       expect(
         fixture.metadata().get(`electric:resume`),
         `durable cursor at successful demand settlement`,
-      ).toMatchObject(expectedResumeCheckpoint(offset, tagged))
+      ).toMatchObject(
+        expectedResumeCheckpoint(streamPosition(snapshotOffsets), tagged),
+      )
       expect(checkpointRow(current.get(id))).toEqual(
         id === 2 && emptySecond
           ? undefined
@@ -2070,23 +2121,68 @@ async function checkResumeCheckpoint(
     )
     expect(resumed.url.searchParams.get(`log`)).toBe(`changes_only`)
     expect(resumed.url.searchParams.get(`offset`)).toBe(
-      tagged ? `now` : `${history.base + history.gap}_0`,
+      tagged ? `now` : `${streamPosition(snapshotOffsets)}_0`,
     )
     expect(resumed.url.searchParams.get(`handle`)).toBe(tagged ? null : `shape`)
+    const rowOne = providerRowOne(history)
+    if (history.between !== `none`) {
+      // The provider log holds the change at the offset after the first
+      // snapshot's. The live answer carries every change after the requested
+      // offset; `now` asks for none.
+      const changeOffset = history.base + 1
+      const requested = resumed.url.searchParams.get(`offset`)
+      const delivers =
+        requested !== `now` && Number(requested?.split(`_`)[0]) < changeOffset
+      const head = history.base + history.gap
+      resumed.respond(
+        new Response(
+          JSON.stringify([
+            ...(delivers
+              ? [
+                  {
+                    key: `1`,
+                    value:
+                      rowOne === undefined
+                        ? { id: `1` }
+                        : { ...rowOne, id: `1` },
+                    headers: {
+                      operation: rowOne === undefined ? `delete` : `update`,
+                      txids: [30],
+                    },
+                  },
+                ]
+              : []),
+            { headers: { control: `up-to-date` } },
+          ]),
+          {
+            headers: {
+              ...headers(head),
+              'electric-schema': JSON.stringify({
+                id: { type: `int4` },
+                name: { type: `text` },
+                stable: { type: `text` },
+              }),
+            },
+          },
+        ),
+      )
+      // The client sends its next live request only after it has processed
+      // the answer. Before a demand the restarted Collection holds no row in
+      // memory, so the adapter does not apply the change yet; the demand
+      // below must show it.
+      await atCheckpoint(http.take(), `checkpoint restarted live request`)
+    }
     const loading = demand(1)
     void loading.catch(() => undefined)
     respond(
       await atCheckpoint(http.take(true), `checkpoint restarted snapshot`),
       1,
       history.base + history.gap + 1,
-      false,
+      rowOne === undefined,
+      rowOne?.name,
     )
     await atCheckpoint(loading, `checkpoint restarted demand applied`)
-    expect(checkpointRow(current.get(1))).toEqual({
-      id: 1,
-      name: history.name,
-      stable: `retained`,
-    })
+    expect(checkpointRow(current.get(1))).toEqual(rowOne)
     expect(fixture.rows().get(1)?.value).toEqual(checkpointRow(current.get(1)))
     if (tagged)
       expect(fixture.metadata().get(`electric:resume`)).toMatchObject({
@@ -2127,12 +2223,16 @@ for (const tagged of [false, true])
         const property = `electric.sdk-resume-checkpoint.${tagged}.${consumer}.${emptySecond}.${delivery}`
         const violation = sameViolation()
         resumeViolations.push(violation)
+        // Only an untagged restart resumes from the saved cursor, and a
+        // rejected checkpoint stops before the restart.
+        const resumes = !tagged && delivery !== `reject`
+        const restartState = `change between snapshots reaches the restart`
         oracleProperty({
           id: property,
           law: {
-            statement: `Each completed SDK snapshot cursor persists before demand settlement, tagged=${tagged} consumer=${consumer} emptySecond=${emptySecond} delivery=${delivery}.`,
-            authority: `The independent authored-HTTP-position model and persisted-resume contract stated beside checkResumeCheckpoint.`,
-            limits: `The unchanged bounded two-demand, restart, cursor and durable-settlement receiving lane; no additional provider schedules or native-host claim.`,
+            statement: `Each completed SDK snapshot persists the stream's position as its resume cursor before demand settlement, so a restart receives every change after it, tagged=${tagged} consumer=${consumer} emptySecond=${emptySecond} delivery=${delivery}.`,
+            authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-21: after a subset snapshot on a stream that already has a position, the saved resume cursor is the stream's own position, so it never passes a change the Collection hasn't received; a stream with no position yet (now) takes the snapshot's offset. Supporting: electric-sql/electric #3871 (commit 858e13d8) moves the stream on cold start only by its stated intent; upstream reports #4847 and #4849.`,
+            limits: `The bounded two-demand, restart, cursor and durable-settlement receiving lane; the first launch answers no live request, so the stream's positions are snapshot offsets only; one provider change between the snapshots; no additional provider schedules or native-host claim.`,
           },
           owns: [`src/electric.ts#electricCollectionOptions`],
           histories: {
@@ -2140,10 +2240,44 @@ for (const tagged of [false, true])
               base: fc.integer({ min: 1, max: 30 }),
               gap: fc.integer({ min: 1, max: 5 }),
               name: fc.string({ minLength: 1, maxLength: 8 }),
+              between: fc.constantFrom(
+                `none` as const,
+                `update` as const,
+                `delete` as const,
+              ),
             }),
             runs: 8,
             fixedSeeds: [20261109],
+            ...(resumes
+              ? {
+                  states: [restartState],
+                  constructed: [
+                    {
+                      name: `update between snapshots, then restart`,
+                      enters: [restartState],
+                      build: (
+                        base: ResumeCheckpointHistory,
+                      ): ResumeCheckpointHistory => ({
+                        ...base,
+                        between: `update`,
+                      }),
+                    },
+                    {
+                      name: `delete between snapshots, then restart`,
+                      enters: [restartState],
+                      build: (
+                        base: ResumeCheckpointHistory,
+                      ): ResumeCheckpointHistory => ({
+                        ...base,
+                        between: `delete`,
+                      }),
+                    },
+                  ],
+                }
+              : {}),
           },
+          reached: (plan: { history: ResumeCheckpointHistory }) =>
+            resumes && plan.history.between !== `none` ? [restartState] : [],
           ...existingElectricComparison(
             property,
             (history: ResumeCheckpointHistory) =>

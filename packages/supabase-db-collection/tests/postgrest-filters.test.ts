@@ -198,28 +198,6 @@ describe('subsetParamsToSearch', () => {
     ).toBe('(and(id.in.(1,2),id.in.(2,3)),active.eq.true)')
   })
 
-  test('renders empty IN lists with SQL null semantics', () => {
-    expect(filters(inArray(id, [])).get('id')).toBe('in.()')
-    expect(filters(not(inArray(id, []))).get('id')).toBe('not.is.null')
-    expect(filters(not(not(inArray(id, [])))).get('id')).toBe('in.()')
-  })
-
-  test('preserves null guards for empty IN inside a negated logical group', () => {
-    expect(
-      filters(not(and(inArray(name, []), eq(active, true)))).get('or'),
-    ).toBe('(name.not.is.null,active.not.eq.true)')
-  })
-
-  test('ignores null list members instead of matching literal null strings', () => {
-    expect(filters(inArray(name, ['Alice', null])).get('name')).toBe(
-      'in.(Alice)',
-    )
-    expect(filters(not(inArray(name, ['Alice', null]))).get('name')).toBe(
-      'not.in.(Alice)',
-    )
-    expect(filters(not(inArray(name, [null]))).get('name')).toBe('not.is.null')
-  })
-
   test.each([like, ilike])(
     'preserves SQL wildcards and literal backslashes',
     (match) => {

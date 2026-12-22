@@ -4,13 +4,13 @@ import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll } from 'vitest'
 import { BTreeIndex, createCollection } from '@tanstack/db'
 import {
+  captureSeedData,
+  generateSeedData,
+} from '@tanstack/db/collection-oracles/fixture'
+import {
   createBrowserWASQLitePersistence,
   persistedCollectionOptions,
 } from '../src'
-import {
-  captureSeedData,
-  generateSeedData,
-} from '../../db-collection-e2e/src/fixtures/seed-data'
 import { runPersistedCollectionConformanceSuite } from '../../db-sqlite-persistence-core/tests/contracts/persisted-collection-conformance-contract'
 import { createWASQLiteTestDatabase } from '../tests/helpers/wa-sqlite-test-db'
 import type { Collection } from '@tanstack/db'

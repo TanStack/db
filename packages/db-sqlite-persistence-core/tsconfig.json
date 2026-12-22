@@ -13,6 +13,10 @@
     "jsx": "react",
     "paths": {
       "@tanstack/db": ["../db/src"],
+      "@tanstack/db/collection-oracles": ["../db/src/collection-oracles"],
+      "@tanstack/db/collection-oracles/fixture": [
+        "../db/src/collection-oracles/fixture.ts"
+      ],
       "@tanstack/db-ivm": ["../db-ivm/src"],
       "@tanstack/store": ["../store/src"]
     }

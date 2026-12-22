@@ -50,6 +50,15 @@ The `electricCollectionOptions` function accepts the following options:
 - `schema`: Schema for validating items. Any Standard Schema compatible schema
 - `sync`: Custom sync configuration
 
+### Date columns
+
+On-demand loads send a `Date` in a filter or a page cursor as a UTC
+instant (`toISOString()`). Store dates in `timestamptz` columns, and parse them
+with a `shapeOptions.parser` entry for `timestamptz`, so a row's value and a
+cursor taken from it name the same moment. A `timestamp` column without a time
+zone compares that UTC text as wall-clock time, so outside UTC a filter or a
+page boundary on it is off by the client's offset.
+
 ### Persistence Handlers
 
 Handlers are called before mutations to persist changes to your backend:

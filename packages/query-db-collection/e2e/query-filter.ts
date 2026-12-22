@@ -93,20 +93,26 @@ function validateRequest(options: LoadSubsetOptions): void {
       (unary.has(expression.name) && expression.args.length === 1) ||
       (binary.has(expression.name) && expression.args.length === 2) ||
       expression.name === `and` ||
-      expression.name === `or`
+      expression.name === `or` ||
+      (expression.name === `coalesce` && expression.args.length > 0)
     ))
       throw new Error(
         `Unsupported Query test-backend expression: ${expression.name}`,
       )
     // Walk all branches before evaluating rows, including empty datasets and
     // branches whose truth value would otherwise short-circuit evaluation.
+    // A list is a literal array, or an expression that computes one per
+    // row, such as `coalesce(row.list, [])`.
     if (expression.name === `in` || expression.name === `inArray`) {
       const right = expression.args[1]!
-      if (right.type !== `val` || !Array.isArray(right.value))
+      if (right.type === `val` && !Array.isArray(right.value))
         throw new Error(`Unsupported Query test-backend IN operand`)
       walk(expression.args[0]!)
       walk(right, true)
-    } else expression.args.forEach((arg) => walk(arg))
+    } else
+      expression.args.forEach((arg) =>
+        walk(arg, expression.name === `coalesce` && allowList),
+      )
   }
   if (options.where) walk(options.where)
   for (const clause of options.orderBy ?? []) {
@@ -188,10 +194,21 @@ export function applyPredicates<T>(
 ): Array<T> {
   if (!options) return data
   validateRequest(options)
+  // A null or undefined check reads any value, such as a JSON column; every
+  // other reference must hold a scalar this backend can compare.
+  const presenceChecks = new Set([
+    `isNull`,
+    `isNotNull`,
+    `isUndefined`,
+    `isNotUndefined`,
+  ])
   const validateReferences = (expression: IR.BasicExpression, row: T): void => {
     if (expression.type === `ref`) scalar(getFieldValue(row, expression.path))
     if (expression.type === `func`)
-      expression.args.forEach((arg) => validateReferences(arg, row))
+      expression.args.forEach((arg) => {
+        if (presenceChecks.has(expression.name) && arg.type === `ref`) return
+        validateReferences(arg, row)
+      })
   }
   for (const row of data) {
     if (options.where) validateReferences(options.where, row)
@@ -504,12 +521,20 @@ function evaluateFunction(name: string, args: Array<any>): any {
       return args[0] == null ? null : !args[0]
     case `in`:
     case `inArray`: {
-      const value = scalar(args[0])
-      if (value == null) return null
+      // SQL's `value = ANY(list)`: an empty list is FALSE, a null value is
+      // UNKNOWN, and a null item turns a non-match into UNKNOWN.
       if (!Array.isArray(args[1]))
         throw new Error(`Unsupported Query test-backend IN operand`)
-      return args[1].some((entry) => scalar(entry) === value)
+      if (args[1].length === 0) return false
+      const value = scalar(args[0])
+      if (value == null) return null
+      const items = args[1].map(scalar)
+      if (items.includes(value)) return true
+      return items.some((entry) => entry == null) ? null : false
     }
+    // SQL's COALESCE: the first argument that is not null.
+    case `coalesce`:
+      return args.find((value) => value != null) ?? null
     case `isNull`:
       return args[0] === null
     case `isNotNull`:

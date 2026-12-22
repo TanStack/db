@@ -23,6 +23,9 @@ export function subsetParamsToSearch(
     toPostgrestParams(where, {
       mergeIn: canMergeMemberships(options),
       localTextRanges: true,
+      // TanStack filters these rows again: `serverSubset` drops the limit of
+      // a read whose filter is not pushed exactly.
+      restrictMembers: true,
     }),
   )
   appendOrder(

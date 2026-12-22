@@ -1,9 +1,9 @@
 import { BTreeIndex, createCollection } from '@tanstack/db'
-import { persistedCollectionOptions } from '../../src'
 import {
   captureSeedData,
   generateSeedData,
-} from '../../../db-collection-e2e/src/fixtures/seed-data'
+} from '@tanstack/db/collection-oracles/fixture'
+import { persistedCollectionOptions } from '../../src'
 import type { Collection } from '@tanstack/db'
 import type {
   Comment,

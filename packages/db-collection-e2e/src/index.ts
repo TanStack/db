@@ -6,7 +6,10 @@
 
 export * from './types'
 export * from './fixtures/test-schema'
-export * from './fixtures/seed-data'
+export {
+  captureSeedData,
+  generateSeedData,
+} from '@tanstack/db/collection-oracles'
 export * from './utils/helpers'
 export * from './utils/assertions'
 
@@ -26,5 +29,3 @@ export { createCollationTestSuite } from './suites/collation.suite'
 export { createMutationsTestSuite } from './suites/mutations.suite'
 export { createLiveUpdatesUnitTestSuite } from './suites/live-updates.suite'
 export { createLiveUpdatesTestSuite } from './suites/live-updates-witness.suite'
-export { createProgressiveTestSuite } from './suites/progressive.suite'
-export { createMovesTestSuite } from './suites/moves-oracle.suite'

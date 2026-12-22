@@ -44,6 +44,10 @@
  *   its sub-expressions, is passed to the code line. Plain objects, such as
  *   rows, never reach it (maintainer decision, 2026-10-07). `AggregateError` messages count too. A message built only
  *   from a caller's value, such as `new Error(String(error))`, is not a site.
+ *   The collection oracles (`src/collection-oracles/`) are not library
+ *   sites: they run only in an adapter author's Vitest run, and no app
+ *   imports them (Decision by Kyle Mathews (GitHub KyleAMathews),
+ *   2026-12-18).
  * - **Console messages:** a `console` call that reports a runtime failure is a
  *   site too and is coded the same way. A developer hint is development-only:
  *   it sits inside the erasable guard's branch, or after an early `return` on
@@ -443,13 +447,19 @@ describe(`production error messages`, () => {
     // createCollection calls it behind the erasable guard, so production
     // bundles drop the whole module. The bundle check proves that erasure.
     const developmentOnlyFiles = new Set([`collection/config-errors.ts`])
+    // The collection oracles run only in an adapter author's Vitest run;
+    // no app imports `@tanstack/db/collection-oracles` (Decision by Kyle
+    // Mathews (GitHub KyleAMathews), 2026-12-18).
+    const isTestTool = (file: string) => file.startsWith(`collection-oracles/`)
 
     // Mark only the authored matcher cuts. Source reads, JSON parsing and
     // type analysis stay outside, so their failures keep the driver path.
     function expectEverySiteCoded(): void {
       oracleAssertion(`source sites: coded library text`, () =>
         expect(
-          sites.plain.filter(({ file }) => !developmentOnlyFiles.has(file)),
+          sites.plain.filter(
+            ({ file }) => !developmentOnlyFiles.has(file) && !isTestTool(file),
+          ),
         ).toEqual([]),
       )
     }

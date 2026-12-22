@@ -18,7 +18,7 @@
   "scripts": {
     "build": "vite build",
     "build:minified": "vite build --minify",
-    "test:build": "node ../../scripts/check-built-package.mjs",
+    "test:build": "node ../../scripts/check-built-package.mjs --exclude-entrypoints ./collection-oracles ./collection-oracles/fixture && node ../../scripts/check-built-package.mjs --profile esm-only --entrypoints ./collection-oracles ./collection-oracles/fixture",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
@@ -46,6 +46,22 @@
       "require": {
         "types": "./dist/cjs/index.d.cts",
         "default": "./dist/cjs/index.cjs"
+      }
+    },
+    "./collection-oracles": {
+      "import": {
+        "types": "./dist/esm/collection-oracles/index.d.ts",
+        "default": "./dist/esm/collection-oracles/index.js"
+      }
+    },
+    "./collection-oracles/fixture": {
+      "import": {
+        "types": "./dist/esm/collection-oracles/fixture.d.ts",
+        "default": "./dist/esm/collection-oracles/fixture.js"
+      },
+      "require": {
+        "types": "./dist/cjs/collection-oracles/fixture.d.cts",
+        "default": "./dist/cjs/collection-oracles/fixture.cjs"
       }
     },
     "./package.json": "./package.json"
@@ -76,8 +92,10 @@
     "@vitest/coverage-istanbul": "^5.1.2",
     "arktype": "^2.2.10",
     "fake-indexeddb": "^6.2.9",
+    "fast-check": "^4.11.0",
     "mitt": "^3.0.1",
     "superjson": "^2.2.7",
-    "temporal-polyfill": "^0.3.2"
+    "temporal-polyfill": "^0.3.2",
+    "vitest": "^5.1.2"
   }
 }

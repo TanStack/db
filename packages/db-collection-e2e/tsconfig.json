@@ -1,8 +1,6 @@
 {
   "extends": "../../tsconfig.json",
   "compilerOptions": {
-    "outDir": "./dist",
-    "rootDir": "./src",
     "module": "ESNext",
     "moduleResolution": "bundler",
     "target": "ES2022",
@@ -16,6 +14,10 @@
     "allowSyntheticDefaultImports": true,
     "paths": {
       "@tanstack/db": ["../db/src"],
+      "@tanstack/db/collection-oracles": ["../db/src/collection-oracles"],
+      "@tanstack/db/collection-oracles/fixture": [
+        "../db/src/collection-oracles/fixture.ts"
+      ],
       "@tanstack/db-ivm": ["../db-ivm/src"],
       "@tanstack/electric-db-collection": ["../electric-db-collection"],
       "@tanstack/query-db-collection": ["../query-db-collection"]

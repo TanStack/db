@@ -8,19 +8,23 @@
 import { randomUUID } from 'node:crypto'
 import { beforeAll, describe, expect, vi } from 'vitest'
 import { createCollection } from '@tanstack/db'
-import { electricCollectionOptions } from '@tanstack/electric-db-collection'
+import { electricCollectionOptions } from '../../src/index'
 import { oracleProperty } from '../../../db/tests/oracle-property'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from '../../../db/tests/oracle-assertion-adapter'
-import { waitFor } from '../utils/helpers'
-import { expectNotificationHistory } from '../utils/notification-laws-oracle'
-import type { E2ETestConfig, Post, User } from '../types'
+import { waitFor } from '../../../db-collection-e2e/src/utils/helpers'
+import { expectNotificationHistory } from '../../../db-collection-e2e/src/utils/notification-laws-oracle'
+import type {
+  E2ETestConfig,
+  Post,
+  User,
+} from '../../../db-collection-e2e/src/types'
 import type { Client } from 'pg'
 import type { Collection } from '@tanstack/db'
-import type { ElectricCollectionUtils } from '@tanstack/electric-db-collection'
+import type { ElectricCollectionUtils } from '../../src/index'
 
 interface TagsTestConfig extends E2ETestConfig {
   tagsTestSetup: {
@@ -218,7 +222,6 @@ export function createMovesTestSuite(
       run: (history: MoveHistory) => Promise<void>,
     ) {
       const mutations = config.mutations
-      if (!mutations) throw new Error('Mutations not configured')
       const userIds = new Set<string>()
       const postIds = new Set<string>()
       const activeUsers = new Map<string, boolean>()
@@ -415,10 +418,6 @@ export function createMovesTestSuite(
           {
             name: `Initial snapshot contains only posts from active users`,
             commands: async (history) => {
-              if (!config.mutations) {
-                throw new Error(`Mutations not configured`)
-              }
-
               // Insert 2 active users and 1 inactive user
               const userId1 = randomUUID()
               const userId2 = randomUUID()
@@ -537,10 +536,6 @@ export function createMovesTestSuite(
               )
               await history.ready(collection, syncMode)
 
-              if (!config.mutations) {
-                throw new Error(`Mutations not configured`)
-              }
-
               // Insert user with isActive = false
               const userId = randomUUID()
               await history.insertUser({
@@ -595,10 +590,6 @@ export function createMovesTestSuite(
               )
               await history.ready(collection, syncMode)
 
-              if (!config.mutations) {
-                throw new Error(`Mutations not configured`)
-              }
-
               // Insert user with isActive = true
               const userId = randomUUID()
               await history.insertUser({
@@ -651,10 +642,6 @@ export function createMovesTestSuite(
                 createPostsByActiveUsersCollection(syncMode),
               )
               await history.ready(collection, syncMode)
-
-              if (!config.mutations) {
-                throw new Error(`Mutations not configured`)
-              }
 
               // Insert user with isActive = true
               const userId = randomUUID()
@@ -713,10 +700,6 @@ export function createMovesTestSuite(
               )
               await history.ready(collection, syncMode)
 
-              if (!config.mutations) {
-                throw new Error(`Mutations not configured`)
-              }
-
               // Insert user with isActive = true
               const userId = randomUUID()
               await history.insertUser({
@@ -774,10 +757,6 @@ export function createMovesTestSuite(
               )
               await history.ready(collection, syncMode)
 
-              if (!config.mutations) {
-                throw new Error(`Mutations not configured`)
-              }
-
               // Insert user with isActive = true
               const userId = randomUUID()
               await history.insertUser({
@@ -827,10 +806,6 @@ export function createMovesTestSuite(
           {
             name: `Snapshot after move-out should not re-include removed rows`,
             commands: async (history) => {
-              if (!config.mutations) {
-                throw new Error(`Mutations not configured`)
-              }
-
               // Create first collection
               const collection1 = history.own(
                 createPostsByActiveUsersCollection(syncMode),
@@ -904,10 +879,6 @@ export function createMovesTestSuite(
               )
               await history.ready(collection, syncMode)
               const archiveCallbacks = history.observe(collection)
-
-              if (!config.mutations) {
-                throw new Error(`Mutations not configured`)
-              }
 
               // Insert 3 users all with isActive = true
               const userId1 = randomUUID()
