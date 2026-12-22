@@ -33,6 +33,7 @@ describe(`eager live-source conformance: Neon Realtime adapter`, () => {
   const runs = 400
   const campaignTimeoutMs = 120_000
   oracleProperty({
+    owns: [`tests/neon/vendor/collection-options.ts`],
     id: property,
     ...eagerLiveSourceOracle(driver),
     check: checkEagerLiveSourceObservations,

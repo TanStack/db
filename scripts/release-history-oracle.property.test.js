@@ -327,6 +327,11 @@ async function receiveFailure(history, observe) {
 // enumeration supplies stable exact-case titles, data checks, and determinism.
 oracleProperty({
   id: 'scripts.release-version',
+  owns: [
+    `scripts/version-packages.mjs#seedFirstCandidate`,
+    `scripts/version-packages.mjs#versionDuringRc`,
+    `scripts/version-packages.mjs#versionOnRcExit`,
+  ],
   law: {
     statement:
       'Release versioning and publication refine the independent ledger at every original observation cut.',
@@ -353,6 +358,7 @@ oracleProperty({
 // enumeration supplies stable exact-case titles, data checks, and determinism.
 oracleProperty({
   id: 'scripts.release-seed-failure',
+  owns: [`scripts/version-packages.mjs#seedFirstCandidate`],
   law: {
     statement:
       'Release versioning and publication refine the independent ledger at every original observation cut.',

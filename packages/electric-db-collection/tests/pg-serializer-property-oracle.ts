@@ -22,10 +22,10 @@ export function serializerProp<T>(
     fixed,
   }: {
     /** The production code the calling oracle file judges. */
-    owns?: ReadonlyArray<string>
+    owns: ReadonlyArray<string>
     /** Named inputs that run through the same comparison. */
     fixed?: ReadonlyArray<FixedHistory<T>>
-  } = {},
+  },
 ) {
   return (name: string, check: (value: T) => void): void => {
     if (registeredProperties.has(name)) {
