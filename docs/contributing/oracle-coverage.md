@@ -10608,6 +10608,35 @@ and the same-runner fault injection retain the primary mismatch, cleanup error,
 and resource release. These repeated holds are controlled-ShapeStream coverage, with no new installed-SDK or persistence-host
 claim. See the [repair evidence](oracle-reviews/2026-12-01-electric-retry-driver.md).
 
+The same driver also receives `electric.retry-release-after-stop`: a held
+optimistic transaction, a first snapshot committed while its acceptance is
+held, one stop, an optional full-log demand after the stop, the release, and
+then an acceptance that stays pending, resolves, or rejects. The six stops are
+an external abort, a client give-up, a synchronous give-up from `onError`, a
+throwing `onError`, an asynchronous give-up from `onError`, and a provider
+error without `onError`; the driver names each from the path that ran. Its
+law, approved by Kyle Mathews (KyleAMathews) on 2026-12-22: "Releasing an
+optimistic transaction after the stream stopped applies the committed
+snapshot's rows and settles its waiting demands; the held acceptance still
+decides readiness." Twelve declared states, each with a constructed builder
+and a bound calibration, cover each stop, each of the full-log, eager and
+changes-only sources, and each readiness outcome that the Collection's
+readiness wait shows after the last step (pending, fulfilled, rejected). They
+are reached separately, not in every combination. A mutant whose full
+snapshot resolves only for a commit that applies at once fails 24 tests at
+the law: the waiting demand rejects with the abort instead of waiting for
+the release. The grammar of `electric.retry-decision` admitted a `release`
+with no held transaction after such a stop, which no client can produce, and
+its driver then threw a `TypeError` (#2548: seeds -1494622338, through an
+abort, and 356168707, through an error without `onError`). About 1 in 1,700
+generated histories (115 of 200,000 sampled) held that step. Its legality
+filter (`retryStepIsLegal`) now admits a release only while a transaction is
+held, stopped or not; production and the model's predictions are unchanged.
+It drew the legal release after a stop in 29 of the same 200,000 histories,
+so the focused property supplies that reach. Its late-wait census now counts
+only the retry-decision campaigns' own histories. See the
+[review record](oracle-reviews/2026-12-22-electric-retry-release-after-stop.md).
+
 Limits: no persisted resume or held commit receipt in the eager lane; no
 real Electric server; without an app `onError`, the driver detects a
 give-up from the adapter's log, so an adapter that stops logging times out
