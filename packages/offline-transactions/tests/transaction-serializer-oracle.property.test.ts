@@ -1,47 +1,19 @@
-import { types as nativeTypes } from 'node:util'
-import { createCollection, createTransaction } from '@tanstack/db'
-import fc from 'fast-check'
-import { describe, expect, vi } from 'vitest'
-import { OutboxManager } from '../src/outbox/OutboxManager'
-import { TransactionSerializer } from '../src/outbox/TransactionSerializer'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import { oracleCellId } from '../../db/tests/oracle-config'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-  rejectAt,
-} from '../../db/tests/oracle-assertion-adapter'
-import { cleanupOfflineOracle } from './oracle-lifecycle'
-import { FakeStorageAdapter } from './harness'
-import {
-  DATE_MARKER_PROPERTY,
-  MUTATION_WIRE_PROPERTY,
-  VERSION_TWO_PROPERTY,
-  checkRoundtrip,
-  datePair,
-  decodeHistory,
-  encodeHistory,
-  fixedHistory,
-  leaf,
-  mutationEdits,
-  mutationTime,
-  objectWire,
-  serializerLaw,
-  tree,
-  twin,
-} from './transaction-serializer-oracle'
-import type { OfflineTransaction } from '../src/types'
-
-import type {
-  Edit,
-  HistoryValue,
-  Pair,
-  Row,
-} from './transaction-serializer-oracle'
 /**
  * # Does an offline transaction survive durable serialization exactly?
+ *
+ * This oracle owns the meaning of an offline transaction across durable
+ * serialization, checked on the wire tree and on the transaction that new
+ * Collections read back through the same registry keys. It owns
+ * `TransactionSerializer`'s `serialize` and `deserialize` and
+ * `OutboxManager`'s `add`, `getAll` and `get`.
+ *
+ * ```ts
+ * outbox.add(tx); outbox.getAll()     // → each mutation with its authored meaning, read through new Collections under the same registry keys
+ * serializer.deserialize(v2Wire)      // → the authored mutation meaning; the same for unversioned wire
+ * new OutboxManager(storage, collections, codec).add(tx) // → the codec's complete supplied operands, restored on read
+ * serializer.deserialize(malformed)   // → throws before replacing any mutation field
+ * outbox.getAll()                     // → an unreadable record fails visibly and leaves durable work unchanged
+ * ```
  *
  * Contract and source: SerializedOfflineTransaction and the offline persistence
  * contract preserve mutation meaning across process boundaries. Encoding v3
@@ -86,6 +58,48 @@ import type {
  * they do not establish behavior with a native or polyfill Temporal runtime.
  * Retained-storage checks use FakeStorageAdapter, not browser storage.
  */
+import { types as nativeTypes } from 'node:util'
+import { createCollection, createTransaction } from '@tanstack/db'
+import fc from 'fast-check'
+import { describe, expect, vi } from 'vitest'
+import { OutboxManager } from '../src/outbox/OutboxManager'
+import { TransactionSerializer } from '../src/outbox/TransactionSerializer'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import { oracleCellId } from '../../db/tests/oracle-config'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rejectAt,
+} from '../../db/tests/oracle-assertion-adapter'
+import { cleanupOfflineOracle } from './oracle-lifecycle'
+import { FakeStorageAdapter } from './harness'
+import {
+  DATE_MARKER_PROPERTY,
+  MUTATION_WIRE_PROPERTY,
+  VERSION_TWO_PROPERTY,
+  checkRoundtrip,
+  datePair,
+  decodeHistory,
+  encodeHistory,
+  fixedHistory,
+  leaf,
+  mutationEdits,
+  mutationTime,
+  objectWire,
+  serializerLaw,
+  tree,
+  twin,
+} from './transaction-serializer-oracle'
+import type { OfflineTransaction } from '../src/types'
+
+import type {
+  Edit,
+  HistoryValue,
+  Pair,
+  Row,
+} from './transaction-serializer-oracle'
 
 // A marker-shaped user object is data, not a Temporal marker: the current
 // wire escapes it once, and the restored operand is the same object.

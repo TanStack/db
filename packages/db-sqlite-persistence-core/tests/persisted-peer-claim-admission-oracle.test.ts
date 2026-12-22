@@ -1,3 +1,19 @@
+/**
+ * This oracle owns a persisted Collection's promise that a peer reload
+ * publishes only under a live cache claim, checked on the Collection's status,
+ * rows and next source receipt after the reload settles. It owns
+ * `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`.
+ *
+ * ```ts
+ * peer full-reload notice whose claim expires during its read             // → publishes no rows, and its failure does not fail the Collection
+ * metadata.persistence.startScopedRecovery() during that reload's renewal // → publishes no rows, as after an expiry
+ * begin(); write({ type: 'insert', value }); whenSyncAccepted(commit())   // → accepted under the new claim, and the Collection is ready with its row
+ * peer full-reload notice whose adapter read rejects under a live claim   // → the Collection crashes, managed or unmanaged
+ * ```
+ *
+ * The same failed database read has two meanings. Under a retired claim it
+ * belongs to the old generation. Under a live claim it is a durability fault.
+ */
 import { fc } from '@fast-check/vitest'
 import { createCollection, whenSyncAccepted } from '@tanstack/db'
 import { persistedCollectionOptions } from '../src'
@@ -11,8 +27,6 @@ import {
 } from './persisted-support'
 import type { Todo, TodoSyncParams } from './persisted-support'
 
-// The same failed database read has two meanings. Under a retired claim it
-// belongs to the old generation. Under a live claim it is a durability fault.
 const peerClaimCuts = [
   `expired read returns rows`,
   `expired read rejects`,

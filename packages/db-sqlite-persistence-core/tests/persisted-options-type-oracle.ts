@@ -1,6 +1,18 @@
 /**
  * # Persistence options preserve admitted caller contracts
  *
+ * This module owns two shared oracles of `persistedCollectionOptions`: the
+ * public types it gives a caller, judged by the compiler, and which caller
+ * utilities it admits, judged at return or throw. Each receiving test file
+ * passes its own `owns` list, such as
+ * `src/persisted.ts#persistedCollectionOptions`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ ...options, persistence }))           // → the same row, schema input, key and utility types as createCollection(options)
+ * persistedCollectionOptions({ id, getKey, utils: { acceptMutations }, persistence }) // → throws InvalidPersistedCollectionConfigError before persistence resolves, for a local Collection
+ * persistedCollectionOptions({ id, getKey, utils, sync, persistence })                // → the caller's utilities preserved, when the Collection is synced or no name is reserved
+ * ```
+ *
  * Authority: docs/guides/sqlite-persistence.md, "Add persistence to a synced
  * Collection", composes adapter options with persistedCollectionOptions and
  * createCollection. The createCollection API assigns schema input to insert,

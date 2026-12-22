@@ -1,8 +1,24 @@
-/** Receiving driver for lazy-paging-model-oracle.ts. Real server cursors,
+/**
+ * This oracle owns an on-demand paginated Convex Collection's lazy-window
+ * promise over real server cursors, checked on an ordered limited live query
+ * and on the rows its source holds. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+ * `src/options.ts#createConvexOptions`, `src/pagination.ts#subscribePages`,
+ * `src/pagination-demand.ts#paginationDemand` and
+ * `src/subscription.ts#subscribeQuery`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row: source }).orderBy(...).limit(3)).preload() // → the lazy model's window of tasks:all, with fewer source rows than the server holds
+ * live.utils.setWindow({ offset: 2, limit: 7 })                                             // → the model's window for the new scope; the source covers it
+ * writer.mutation(write, task)                                                              // → after a deletion, move, dense split, native tie or reconnect, the window again equals the model's
+ * ```
+ *
+ * Receiving driver for lazy-paging-model-oracle.ts. Real server cursors,
  * both SDK caches, fixed rank-index order, live repair and TCP loss/reconnect
  * supply the premises. The value reference is the separate unpaginated query;
  * work compares only observed responses during stable-source acquisitions.
- * Synthetic ties, held receipts and host replay are not backend claims. */
+ * Synthetic ties, held receipts and host replay are not backend claims.
+ */
 import {
   BTreeIndex,
   createCollection,

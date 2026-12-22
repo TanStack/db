@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the RC publish command's promise over registry histories,
+ * checked on every registry info and publish request it makes and on the
+ * workspace bytes after each attempt. It owns
+ * `scripts/publish-packages.mjs#publishDuringRc`.
+ *
+ * ```ts
+ * await publishDuringRc() // → publishes each public version that the registry lacks once, under latest, candidates and stable alike
+ *                         // → publishes nothing for a version that the registry already holds
+ *                         // → after a failed publish, a retry publishes only the versions still missing
+ *                         // → leaves the workspace bytes as they were, after each attempt
+ * ```
+ *
  * Candidates and stable versions must reach latest, independent of registry
  * history (maintainer decision 2026-10-29, recorded in CONTRIBUTING.md).
  * Stable minors are the maintainer's deliberate policy. The shared model states the independent

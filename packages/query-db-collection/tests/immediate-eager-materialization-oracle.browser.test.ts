@@ -1,4 +1,19 @@
-/** Real Chromium receives the same synchronous eager materialization judgment. */
+/**
+ * This oracle owns Query Collection's synchronous eager materialization in
+ * real Chromium, checked on the Collection's rows and status when
+ * `createCollection` returns. It owns `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * createCollection(queryCollectionOptions({ initialData, startSync: true })) // → its rows and status 'ready', when createCollection returns
+ *                                                                           // → the exact-key cached rows instead, when the QueryClient already holds that key
+ *                                                                           // → starts no request, when the Query is fresh and disabled
+ * ```
+ *
+ * Real Chromium receives the same synchronous eager materialization judgment.
+ * The shared module `immediate-eager-materialization-oracle.ts` states the
+ * full law, its model and its check; this receiver adds the Chromium host,
+ * which runs the Query path in the OPFS page and returns its trace.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import {

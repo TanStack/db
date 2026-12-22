@@ -1,6 +1,18 @@
 /**
  * # Optimistic histories, as one property
  *
+ * This oracle owns the rows, publications, outcomes, and receipts that
+ * generated optimistic and sync histories expose, checked at every step on the
+ * core production path. It owns `src/transactions.ts` and
+ * `src/collection/state.ts`.
+ *
+ * ```ts
+ * tx.mutate(() => collection.update(1, patch)) // → the optimistic row, visible in the same tick
+ * commit()                                     // → while a mutation persists, accepted and queued, not yet visible
+ * tx.commit()                                  // → drops its optimistic state in the publication that applies the queued sync transactions
+ * tx.when(`settled`)                           // → settles after that publication
+ * ```
+ *
  * The laws are the ones the optimistic-history module states: an optimistic
  * mutation is visible in the tick that makes it; a sync transaction committed
  * while a mutation persists is accepted and queued, and applies in the

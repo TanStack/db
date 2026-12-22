@@ -1,4 +1,20 @@
-/** Registration only: one judgment and grammar reach every receiving host. */
+/**
+ * This oracle owns a receiving adapter's promise that cleanup or reload
+ * retires a sync run's authority while its persisted-baseline completion or
+ * adapter acknowledgment is held, checked on the persisted Collection's
+ * rows, status and health after the replacement settles. It owns the
+ * production entry that each receiving host passes as `owns`.
+ *
+ * ```ts
+ * collection.cleanup() // → the held completion, released later, changes no rows, readiness or health of the next run
+ *                      // → accepted rows stay owed; each resource is released once
+ * collection.reload()  // → the replacement's complete result, whatever the retired run's held work does
+ *                      // → no unhandled rejection, when a source, receipt or stream fails
+ * ```
+ *
+ * Registration only: one judgment and grammar reach every receiving host.
+ * The law and its limits are stated in `persisted-baseline-lifecycle-oracle.ts`.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
   baselineLifecycleArbitrary,

@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the value promise of `convexMutationCodec`, checked on the
+ * mutation payloads that a fresh outbox manager restores from storage, before
+ * any provider call. It owns `src/offline.ts`.
+ *
+ * ```ts
+ * new OutboxManager(storage, collections, convexMutationCodec).add(transaction)
+ * new OutboxManager(storage, freshCollections, convexMutationCodec).get(transaction.id)
+ *   // → modified, original and changes equal the authored Convex values
+ *   // → BigInt, ArrayBuffer bytes, NaN, Infinity, -Infinity and -0 keep their type and value
+ *   // → a field that an update removes is undefined in changes
+ * ```
+ *
  * Convex values must keep their meaning through the durable outbox, including
  * integers, binary data, special floats, and removed (undefined) fields. The
  * reference is the authored native tree. An observation projection labels

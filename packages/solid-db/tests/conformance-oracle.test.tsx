@@ -1,4 +1,18 @@
 /**
+ * This oracle owns Solid's `useLiveQuery` under the shared binding laws: its
+ * rows, status, retention, pooling, query identity, result shape and window
+ * moves, checked at each settled Solid cut through the conformance driver. It
+ * owns `src/useLiveQuery.ts#useLiveQuery`.
+ *
+ * ```ts
+ * const result = useLiveQuery((q) => q.from({ items }).where(({ items }) => gt(items.age, minAge())))
+ * result()                                                 // → its live-query Collection's rows for the current minAge(), after each settled change
+ * useLiveQuery(() => null).status                          // → 'disabled', with data, state and collection undefined
+ * useLiveQuery(() => ({ query, pool: pooledLiveQueries })) // → one source subscription shared with the other pooled bindings
+ * useLiveQuery((q) => q.from({ items }).groupBy(team).select(...)) // → QueryCompilationError, then no rows
+ * dispose()                                                // → the adapter-owned Collection, with gcTime 1, has no subscriber and retires
+ * ```
+ *
  * Solid receiving driver for the shared conformance oracles. Each oracle's
  * law, history grammar, model, and check live in its shared module under
  * packages/db/tests/conformance/; this file supplies Solid's conformance

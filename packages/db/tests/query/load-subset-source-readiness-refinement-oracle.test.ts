@@ -1,3 +1,34 @@
+/**
+ * # Can an obsolete source attempt satisfy a fresh correlated demand?
+ *
+ * This oracle owns a correlated include's readiness and rows after its parent
+ * changes correlation key, checked on the live query's rows, status, preload
+ * and the child adapter's requests and releases. It owns `createCollection`,
+ * `createLiveQueryCollection` and `BTreeIndex`.
+ *
+ * ```ts
+ * write({ type: 'update', value: { id: 'parent', group: 'fresh' } }) // → the old child demand retires and a fresh one is requested
+ * loadSubset(oldOptions)  // → never marks the query ready or releases the fresh lease, resolved or rejected, before or after the fresh one
+ * live.toArray            // → the parent's children are the applied source rows of its current group, also while a request is pending
+ * live.preload()          // → resolves, and live.status is 'ready', only once the fresh request resolves
+ * ```
+ *
+ * The live-query architecture's stale-demand and initial-demand laws govern
+ * this boundary. Changing the parent correlation key retires the old child
+ * demand. The old request may resolve or reject before or after the fresh one,
+ * but it may not mark the query ready or release the fresh acquisition lease.
+ * Visible children are the applied source rows matching the current parent
+ * group, including while a request is pending. A prior child row remains in
+ * the source Collection after demand retirement but leaves the public route.
+ *
+ * The four-cell history grammar crosses old resolve/reject with old-first/
+ * fresh-first settlement. The independent model filters applied source rows by
+ * parent group and requires the fresh request for initial-query readiness.
+ * The driver uses real parent and on-demand child Collections with controlled
+ * adapter delivery. Each applied or settled cut checks public rows, readiness,
+ * request predicates, and acquisition release. These bounded fixtures do not
+ * establish arbitrary provider cancellation or framework render timing.
+ */
 import { expect } from 'vitest'
 import { BTreeIndex } from '../../src/index.js'
 import { createCollection } from '../../src/collection/index.js'
@@ -17,26 +48,6 @@ import {
 } from '../oracle-assertion-adapter.js'
 import { finishCleanup } from './load-subset-source-readiness-support.js'
 import type { LoadSubsetOptions } from '../../src/types.js'
-
-/**
- * # Can an obsolete source attempt satisfy a fresh correlated demand?
- *
- * The live-query architecture's stale-demand and initial-demand laws govern
- * this boundary. Changing the parent correlation key retires the old child
- * demand. The old request may resolve or reject before or after the fresh one,
- * but it may not mark the query ready or release the fresh acquisition lease.
- * Visible children are the applied source rows matching the current parent
- * group, including while a request is pending. A prior child row remains in
- * the source Collection after demand retirement but leaves the public route.
- *
- * The four-cell history grammar crosses old resolve/reject with old-first/
- * fresh-first settlement. The independent model filters applied source rows by
- * parent group and requires the fresh request for initial-query readiness.
- * The driver uses real parent and on-demand child Collections with controlled
- * adapter delivery. Each applied or settled cut checks public rows, readiness,
- * request predicates, and acquisition release. These bounded fixtures do not
- * establish arbitrary provider cancellation or framework render timing.
- */
 
 type Row = { id: string; group: string }
 

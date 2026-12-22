@@ -1,4 +1,16 @@
 /**
+ * This oracle owns a framework binding's result shape across query-mode
+ * changes, checked at each driver's native parameter cut and at its settled
+ * cut. It owns the hook that each framework's conformance suite passes to
+ * `registerResultShapeOracle` as `owns`.
+ *
+ * ```ts
+ * useLiveQuery((q) => q.from({ rows }))           // → data is an array
+ * useLiveQuery((q) => q.from({ rows }).findOne()) // → data is a row or undefined
+ *                                                 // → the current mode's shape at the native cut after a mode change, never the old one; rows may still be pending
+ *                                                 // → the selected values and keyed state of the source, at the settled cut
+ * ```
+ *
  * A binding projects data through its current authored query: lists expose an
  * array; findOne exposes a row or undefined (contract.ts and each adapter's
  * public result type). Changing query mode must not retain the old projection.

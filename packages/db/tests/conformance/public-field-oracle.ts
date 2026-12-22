@@ -1,4 +1,21 @@
 /**
+ * This oracle owns a binding's promise that selected source fields reach the
+ * user as data: in its data rows and keyed `state` rows, at the first row and
+ * after each full source write, and unchanged once published. Each
+ * framework's conformance oracle file registers it and owns the hook that
+ * driver mounts.
+ *
+ * ```ts
+ * useLiveQuery((q) => q.from({ row }).select(({ row }) => ({ id: row.id, toString: { ...row.payload } })))
+ *   .data[0].toString                       // → the payload's own fields, __proto__, constructor and symbol keys too
+ * select(({ row }) => ({ ...row, toString: { value: row.version } }))
+ *                                           // → toString holds only { value }; the spread field is replaced
+ * select(({ row }) => ({ ...row, [`wrapper.toString.value`]: row.version }))
+ *                                           // → only that path changes; its siblings stay
+ * source.update(row)                        // → the borrowed source row is unchanged by any projection
+ * source.update(row)                        // → a row published earlier stays as published (live data rows follow the current row)
+ * ```
+ *
  * Enumerable own source fields survive selection as data. Authority:
  * live-queries.md, "Include all user fields", and live/ARCHITECTURE.md's
  * public-boundary preservation. Accepted destinations such as `toString` name

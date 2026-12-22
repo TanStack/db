@@ -1,22 +1,18 @@
-import { describe, expect } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import { createCollection } from '../src/collection/index'
-import { localOnlyCollectionOptions } from '../src/local-only'
-import { oracleProperty, pass, violation } from './oracle-config'
-import { withOracleCleanup } from './oracle-cleanup'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter'
-import {
-  confirmEverything,
-  createOrders,
-} from './local-only-direct-write-fixture'
-import type { Handlers, Orders } from './local-only-direct-write-fixture'
-
 /**
  * # When does a local-only direct write skip the optimistic stage?
+ *
+ * This oracle owns what a write to a local-only Collection leaves, publishes,
+ * and returns, with or without the user's mutation handlers, checked on its
+ * rows, change batches, errors, and transactions. It owns
+ * `src/local-only.ts` and `CollectionMutationsManager.commitLocalOnlyDirect`.
+ *
+ * ```ts
+ * collection.insert(row)
+ *   // → the rows, batches, and errors of the confirmed optimistic path, with no transaction left
+ *   // → keeps the optimistic path, when another transaction is pending or persisting
+ *   // → confirmed when the onInsert handler resolves; rolled back with its error when it rejects
+ *   // → the accepted row survives reload, whatever the handler returns
+ * ```
  *
  * Law: a local-only Collection confirms its own writes. A direct `insert`,
  * `update`, or `delete` for an operation type without a user handler, with no
@@ -38,6 +34,22 @@ import type { Handlers, Orders } from './local-only-direct-write-fixture'
  * batch aside), throw the same error for a rejected write without publishing
  * it, and end with completed transactions and none left on the Collection.
  */
+import { describe, expect } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import { createCollection } from '../src/collection/index'
+import { localOnlyCollectionOptions } from '../src/local-only'
+import { oracleProperty, pass, violation } from './oracle-config'
+import { withOracleCleanup } from './oracle-cleanup'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter'
+import {
+  confirmEverything,
+  createOrders,
+} from './local-only-direct-write-fixture'
+import type { Handlers, Orders } from './local-only-direct-write-fixture'
 
 type Write = (orders: Orders) => unknown
 

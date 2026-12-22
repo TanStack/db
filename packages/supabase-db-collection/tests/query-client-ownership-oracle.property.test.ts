@@ -1,4 +1,21 @@
 /**
+ * This oracle owns a Supabase Collection's ownership of its table's Realtime
+ * channel on a shared QueryClient, checked on the channels the provider holds
+ * and on each Collection's rows after cleanup, a filter handoff or a
+ * replacement. It owns `src/db.ts#supabaseCollectionOptions` and
+ * `src/realtime.ts#syncTableSubscription`.
+ *
+ * ```ts
+ * left.cleanup()
+ *   // → releases only the left table's channel; the right Collection keeps its rows and later deliveries
+ *   // → a foreign QueryObserver with a matching key prefix neither retains nor reopens that channel
+ * createLiveQueryCollection((q) => q.from({ row: collection }).where(({ row }) => eq(row.id, 2)))
+ *   // → the channel extends to both active predicates; the joined channel keeps its listeners until then
+ *   // → the catch-all covers both queries, when Realtime rejects the replacement
+ * createCollection(supabaseCollectionOptions({ supabase, queryClient, realtime })) // after its predecessor's cleanup
+ *   // → uses its own client and Realtime option; the predecessor's channel stays retired
+ * ```
+ *
  * A shared QueryClient can serve two different tables. Cleaning up either
  * Collection releases its channel and leaves the other table's rows and
  * subsequent delivery intact. The two provider inputs carry the same row

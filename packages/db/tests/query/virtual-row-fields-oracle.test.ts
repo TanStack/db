@@ -1,6 +1,20 @@
 /**
  * # Which published values carry virtual row fields?
  *
+ * This oracle owns which published values carry the virtual row fields
+ * `$key`, `$origin`, `$hasPendingWrites` and `$collectionId`, checked on
+ * `live.toArray` after `preload` resolves and through later writes. It owns
+ * `createLiveQueryCollection`, `createCollection`, `hasVirtualProps` and
+ * `src/indexes/btree-index.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ todo: todos })).toArray           // → row roots with their source row's attribution and the pair's $key
+ * q.from({ todo: todos }).select(({ todo }) => ({ id: todo.id }))             // → rows with the live-query Collection's metadata
+ * q.from({ todo: todos }).select(({ todo }) => ({ tags: toArray(tagQuery) })) // → selected and nested values in their authored shape, without virtual fields
+ * q.from({ todo: todos }).select(({ todo }) => ({ ...todo, $key: 'x' }))     // → a published root whose $key is genuine; the selected name cannot replace it
+ * q.from({ a }).leftJoin({ b }, on).select(({ a, b }) => ({ ...a, ...b }))    // → metadata from the last present structured spread
+ * ```
+ *
  * Law and source: `VirtualRowProps` gives Collection and live-query row roots
  * `$hasPendingWrites`, `$origin`, `$key`, and `$collectionId`. The output contract
  * established by `includes.test.ts` keeps inline `toArray` and `materialize`

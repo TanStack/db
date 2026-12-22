@@ -1,28 +1,21 @@
-// Housekeeping transactions during a reload, as an enumerated oracleProperty.
-// Each kind is one history; the check owns every judgment the earlier
-// example test made, including each kind's reach (see "Reach" below).
-import {
-  createCollection,
-  createLiveQueryCollection,
-  eq,
-  inArray,
-} from '@tanstack/db'
-import { expect, vi } from 'vitest'
-import { QueryClient, hashKey } from '@tanstack/query-core'
-import { createDeferred } from '../../db/src/deferred.js'
-import {
-  differs,
-  oracleProperty,
-  pass,
-  violation,
-} from '../../db/tests/oracle-property'
-import { queryCollectionOptions } from '../src/query'
-import { createInMemorySyncMetadataApi } from './query-persistence-harness'
-import { createStorage } from './persisted-direct-write-support'
-import type { SyncConfigRes, SyncMetadataApi } from '@tanstack/db'
-import type { Observation, Verdict } from '../../db/tests/oracle-property'
-
 /**
+ * This oracle owns a Query Collection's promises around a reload and its
+ * persisted retention housekeeping, checked on the rows, the reload's
+ * progress, the startup outcome and the stored retention entries. It owns
+ * `src/query.ts#queryCollectionOptions`, `src/query-extensions.ts` and
+ * `src/query-sync.ts#startQuerySync`.
+ *
+ * ```ts
+ * collection.reload()  // → keeps the rows it held and stays in flight, when a housekeeping transaction commits while its Query fetch is held
+ *                      // → then ends with the rows that collection.utils.refetch() gives for the same history
+ * collection.preload() // → an eager result committed after an expiry read began stays, owned by its Query
+ *                      // → the run fails with the original cause, when startup maintenance or eager admission refuses
+ * ```
+ *
+ * Housekeeping transactions during a reload, as an enumerated oracleProperty.
+ * Each kind is one history; the check owns every judgment the earlier
+ * example test made, including each kind's reach (see "Reach" below).
+ *
  * A housekeeping transaction is not a snapshot either. Query
  * Collection's retention maintenance commits one: it removes an expired
  * persisted retention entry (`queryCollection:gc:<hash>`) that a released
@@ -88,6 +81,27 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property'
  * eager Collection has no release path: it has no `unloadSubset`, and it
  * does not clean up a Query that Query Core removes.
  */
+import {
+  createCollection,
+  createLiveQueryCollection,
+  eq,
+  inArray,
+} from '@tanstack/db'
+import { expect, vi } from 'vitest'
+import { QueryClient, hashKey } from '@tanstack/query-core'
+import { createDeferred } from '../../db/src/deferred.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property'
+import { queryCollectionOptions } from '../src/query'
+import { createInMemorySyncMetadataApi } from './query-persistence-harness'
+import { createStorage } from './persisted-direct-write-support'
+import type { SyncConfigRes, SyncMetadataApi } from '@tanstack/db'
+import type { Observation, Verdict } from '../../db/tests/oracle-property'
+
 type Row = { id: number; v: string }
 type Kind =
   | `expiry-timer`

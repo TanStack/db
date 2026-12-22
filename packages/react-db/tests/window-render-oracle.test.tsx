@@ -1,4 +1,14 @@
 /**
+ * This oracle owns how a mounted React window moves at the pre-commit cut,
+ * checked on the committed live-query Collection, its rows and provider
+ * requests. It owns `src/useLiveQuery.ts#useLiveQuery`.
+ *
+ * ```ts
+ * useLiveQuery(pageQuery)            // → the committed Collection and rows stay, and no provider rows are requested, when a page-change render is abandoned
+ *                                    // → keeps its live-query Collection, when the page change commits
+ * useLiveSuspenseQuery(replacement)  // → an exclusive output that keeps its page, when a peer finishes first
+ * ```
+ *
  * A mounted window moves at commit. React can abandon a render after the hook
  * returns, so that render cannot mutate the committed Collection or acquire
  * provider rows. This receives the shared window law at React's pre-commit cut.

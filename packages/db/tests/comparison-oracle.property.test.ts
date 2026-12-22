@@ -1,3 +1,63 @@
+/**
+ * This oracle owns the order and equality domains that queries and indexes use,
+ * checked on the value that each comparison or normalization function returns
+ * and on the rows that each sorting path returns. It owns
+ * `src/utils/comparison.ts`, and for order across kinds the ordered reads of
+ * `BTreeIndex`, `BasicIndex` and `ReverseIndex`, `currentStateAsChanges`,
+ * `processOrderBy`, the pooled view's `rowComparator` and
+ * `requestLimitedSnapshot`.
+ *
+ * ```ts
+ * defaultComparator(a, b)                         // → 0 for equal values, the opposite sign for (b, a), and a transitive order
+ * defaultComparator(NaN, 1)                       // → positive: NaN and invalid Dates share one position after finite values; null stays first
+ * ascComparator([1], [1, 0], opts)                // → negative: a shorter equal prefix comes first; otherwise the first unequal element decides
+ * makeComparator(opts)(new Date(5), 10)           // → negative: different kinds order by class, numeric kinds by value, on every sorting path
+ * makeComparator(opts, 'index')(symbolA, symbolB) // → 0 only for the same symbol; a stable sign that reverses when direction reverses
+ * normalizeValue(new Uint8Array([1, 2]))          // → one Map key for equal bytes, a distinct one for different bytes, never a user string's key
+ * ```
+ *
+ * Comparison defines the order and equality domains used by queries and
+ * indexes. The laws are reflexivity, deterministic sign, antisymmetry, and
+ * transitivity under one resolved option set. Null placement, direction, and
+ * lexical/locale string modes are independent axes. In the bounded default
+ * ascending domain below, NaN and invalid Dates share one non-finite order
+ * position and follow finite values; null remains first. The published NaN
+ * ordering change in `packages/db/CHANGELOG.md` (#1582) establishes that law
+ * for ordinary numbers and Dates in the transferred unit-test domain.
+ *
+ * Authority: `OrderByOptions` and `CompareOptions` in the query builder's
+ * option types declare these modes. The index comparator contract accepts
+ * numeric signs, including signed infinity, and rejects NaN or non-numbers.
+ *
+ * The model uses direct primitive, Date, array, and byte comparisons from the
+ * declared domain. It excludes unrelated object identities because production
+ * intentionally assigns those a creation-order ID. The non-finite model uses
+ * input tags and finite epoch-day values, rather than the production
+ * unorderable classifier. It covers number-only and Date-only sorts with
+ * optional null. The last section of this file states the order of two values
+ * of different kinds and how the index scope relates to the values scope;
+ * query and index receiving paths are not claimed.
+ * The order axioms hold for any consistent order, so the last section states
+ * which order is owed: the configured collation for two strings, the first
+ * differing element for two arrays, and identity for symbols, which follow
+ * numbers. Its models read only the generated history.
+ * A separate symbol property receives the architecture's physical index
+ * comparator law through `makeComparator(..., 'index')`. It accepts either
+ * strict orientation for distinct symbols and fixes no creation-order IDs.
+ * Equality laws separately cover normalized value classes and changed-byte
+ * controls. Comparator signs reject NaN and non-number results before
+ * reduction. Signed infinity is a valid comparator result, including for
+ * custom string collation.
+ *
+ * Binary normalization has a narrower, established contract: equal byte
+ * contents produce one Map key, different contents remain distinct, and a
+ * user string cannot alias that key. This follows the binary-ID equality fix
+ * recorded in `packages/db/CHANGELOG.md` (#779). The bounded key-size and
+ * indexed-byte checks retain the regression contract introduced with #1797;
+ * they constrain this internal utility, not a public serialized format or a
+ * universal performance bound. The 32-character margin is the existing
+ * constant-overhead budget for the sampled 0..200-byte keys.
+ */
 import { beforeAll, beforeEach, describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { Temporal } from 'temporal-polyfill'
@@ -62,49 +122,6 @@ import type { CompareOptions } from '../src/query/builder/types'
 import type { ComparisonFailure } from './comparison-failure-support'
 import type { NonFiniteInput } from './comparison-laws-oracle'
 import type { Observation } from './oracle-config.js'
-/**
- * Comparison defines the order and equality domains used by queries and
- * indexes. The laws are reflexivity, deterministic sign, antisymmetry, and
- * transitivity under one resolved option set. Null placement, direction, and
- * lexical/locale string modes are independent axes. In the bounded default
- * ascending domain below, NaN and invalid Dates share one non-finite order
- * position and follow finite values; null remains first. The published NaN
- * ordering change in `packages/db/CHANGELOG.md` (#1582) establishes that law
- * for ordinary numbers and Dates in the transferred unit-test domain.
- *
- * Authority: `OrderByOptions` and `CompareOptions` in the query builder's
- * option types declare these modes. The index comparator contract accepts
- * numeric signs, including signed infinity, and rejects NaN or non-numbers.
- *
- * The model uses direct primitive, Date, array, and byte comparisons from the
- * declared domain. It excludes unrelated object identities because production
- * intentionally assigns those a creation-order ID. The non-finite model uses
- * input tags and finite epoch-day values, rather than the production
- * unorderable classifier. It covers number-only and Date-only sorts with
- * optional null. The last section of this file states the order of two values
- * of different kinds and how the index scope relates to the values scope;
- * query and index receiving paths are not claimed.
- * The order axioms hold for any consistent order, so the last section states
- * which order is owed: the configured collation for two strings, the first
- * differing element for two arrays, and identity for symbols, which follow
- * numbers. Its models read only the generated history.
- * A separate symbol property receives the architecture's physical index
- * comparator law through `makeComparator(..., 'index')`. It accepts either
- * strict orientation for distinct symbols and fixes no creation-order IDs.
- * Equality laws separately cover normalized value classes and changed-byte
- * controls. Comparator signs reject NaN and non-number results before
- * reduction. Signed infinity is a valid comparator result, including for
- * custom string collation.
- *
- * Binary normalization has a narrower, established contract: equal byte
- * contents produce one Map key, different contents remain distinct, and a
- * user string cannot alias that key. This follows the binary-ID equality fix
- * recorded in `packages/db/CHANGELOG.md` (#779). The bounded key-size and
- * indexed-byte checks retain the regression contract introduced with #1797;
- * they constrain this internal utility, not a public serialized format or a
- * universal performance bound. The 32-character margin is the existing
- * constant-overhead budget for the sampled 0..200-byte keys.
- */
 
 const nullsLastOpts: CompareOptions = {
   direction: `asc`,

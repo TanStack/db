@@ -1,4 +1,21 @@
 /**
+ * This module states the oracle for lazy join demand across a source replay
+ * (a reload or a truncate), checked on the live query's rows, publications,
+ * health and the source's `loadSubset` requests. Its Node and Chromium
+ * receivers own `src/query/live/subset-demand-controller.ts`,
+ * `src/query/live/collection-subscriber.ts`,
+ * `CollectionConfigBuilder.setWindow`, `src/collection/lifecycle.ts` and
+ * `src/collection/health-tree.ts`.
+ *
+ * ```ts
+ * const query = createLiveQueryCollection((q) => q.from({ parent: parents }).leftJoin({ child: children }, ({ parent, child }) => eq(parent.id, child.parentId)))
+ * children.reload()                              // → once it succeeds, a parent update that changes no join key publishes the parent and starts no load
+ *                                                // → after it fails, an unchanged parent update retries the key that never loaded
+ *                                                // → once it succeeds, growth or a churn replacement loads only the uncovered keys
+ * query.utils.setWindow({ offset: 0, limit: 2 }) // → waits for lazy demand that replay recovery started; settled or retired demand does not delay it
+ * source.reload()                                // → health keeps the retired problem until the new run reports, then shows that run's failure
+ * ```
+ *
  * A successful replay covers the retained lazy demand. A later parent update
  * that changes no join key starts no acquisition (ARCHITECTURE laws 9/10/16).
  *

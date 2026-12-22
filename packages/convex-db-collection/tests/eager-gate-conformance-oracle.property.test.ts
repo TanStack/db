@@ -1,4 +1,20 @@
 /**
+ * This oracle owns a Convex Collection's eager initial-gate promise on a
+ * terminal query failure, checked on what `preload()` and `reload()` return
+ * and on the rows and status after them. It owns
+ * `src/options.ts#createConvexOptions` and `src/subscription.ts#subscribeQuery`.
+ *
+ * ```ts
+ * createCollection(convexCollectionOptions({ client, query })).preload() // → rejects, when the first server result is QueryFailed
+ * collection.reload()                                                    // → rejects and keeps the retained rows and status, when the new run's first result is QueryFailed
+ *                                                                        // → a later successful sync run makes it ready with its rows
+ * ```
+ *
+ * The full law is stated and registered by
+ * `registerEagerGateFailureConformance` in
+ * `db-adapter-conformance/tests/eager-reload-oracle-suite.ts`. This receiver
+ * runs it through both Convex SDK clients and an `onUpdate`-only wrapper.
+ *
  * Fresh QueryFailed transitions receive the shared eager initial-gate judgment
  * on preload and reload. Convex's cached-error admission decision deliberately
  * requires a new server result, so this grammar excludes a cached-only join:

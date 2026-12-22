@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the promise of each documented Electric mutation handler
+ * run through `electricCollectionOptions`, checked at every held cut of its
+ * Promise, its transaction, the Collection rows and the server ledger. It owns
+ * `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * collection.insert(row) // → the handler sends its documented API request exactly once
+ *                        // → the server holds the confirmed rows, or its initial rows when the API rejects before writing
+ *                        // → the handler's Promise, the transaction and the rows follow the mutation-confirmation model at every held cut
+ * ```
+ *
  * Exact Electric guidance handlers receive the real Electric adapter. The SDK
  * stream stays controlled: actual awaitTxId registration precedes delivery of
  * its change and up-to-date message. This supplies no live-provider evidence.

@@ -1,6 +1,21 @@
 /**
  * # Intermediate values keep authored fields until Collection publication.
  *
+ * This oracle owns what query callbacks and inline values receive before
+ * Collection publication: authored fields, not computed virtual row fields,
+ * checked on the callback's copied input and derived output at initial
+ * readiness, held mutation, settlement and later remote use. It owns
+ * `createLiveQueryCollection`, `createCollection`, `createEffect` and
+ * `compileQuery`.
+ *
+ * ```ts
+ * q.from({ nested: subquery }).fn.select(({ nested }) => derive(nested)) // → nested keeps its authored fields, collisions included, at every cut
+ * q.from({ direct: todos }).fn.select(({ direct }) => direct)            // → the source row with its genuine source metadata
+ * q.from({ r: rows }).select(() => ({ items: toArray(inline) }))         // → inline values with their authored metadata
+ *                                                                        // → a compiled Collection-valued input is rejected
+ * compileQuery(query, inputs, ..., sharedCache)                         // → the callback inputs and selected output of separate compilations, in both orders
+ * ```
+ *
  * The shared input oracle states the maintainer's source/projection/inline law.
  * This finite receiver exhausts 1,155 root histories, 1,155 wrapped child
  * histories, 825 direct child histories and 1,155 real Effect histories.

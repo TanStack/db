@@ -1,4 +1,24 @@
 // @vitest-environment node
+/**
+ * This receiver owns the persisted-baseline lifecycle promise for the RxDB and
+ * PowerSync adapters over browser persistence in real Chromium with OPFS,
+ * checked on each persisted Collection's rows, status and health after the
+ * replacement settles. It owns `src/browser-persistence.ts` and
+ * `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`.
+ *
+ * ```ts
+ * collection.cleanup() // → the held completion, released later, changes no rows, readiness or health of the next run
+ *                      // → accepted rows stay owed; each resource is released once
+ * collection.reload()  // → the replacement's complete result, whatever the retired run's held work does
+ * ```
+ *
+ * `registerBaselineLifecycle` in
+ * `db-adapter-conformance/tests/persisted-baseline-lifecycle-oracle-suite.ts`
+ * registers the shared judgment and grammar, and
+ * `persisted-baseline-lifecycle-oracle.ts` states the law and its limits.
+ * This receiver adds the host: `persisted-baseline-lifecycle.html` in actual
+ * Chromium, once for RxDB (with stream failures) and once for PowerSync.
+ */
 import { resolve } from 'node:path'
 import { afterAll, beforeAll } from 'vitest'
 import { baselineCandidatePlugins } from '../../db-adapter-conformance/tests/persisted-baseline-candidate-plugins'

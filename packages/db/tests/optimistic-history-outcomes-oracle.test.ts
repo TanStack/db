@@ -1,17 +1,17 @@
-import { describe, expect } from 'vitest'
-import fc from 'fast-check'
-import { oracleProperty, oracleReplayRequested } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import { runOptimisticHistory } from './optimistic-history-oracle.js'
-import type { OptimisticStep } from './optimistic-history-oracle.js'
-
 /**
  * # Do callers observe the exact optimistic request outcome?
+ *
+ * This oracle owns the outcome a caller observes for an optimistic request,
+ * checked on its promises and the rows, peers, and source work beside it after
+ * every action. It owns `src/transactions.ts`.
+ *
+ * ```ts
+ * tx.when(`settled`)
+ *   // → fulfills with tx only when its mutationFn succeeded
+ *   // → rejects with the mutationFn's original reason; independent peer and source work survive
+ *   // → a pending same-key manual peer of a failed edit rejects only when the rollback cascades
+ * tx.completeWithoutCommit() // → admitted once, only while pending; a repeat or other-state attempt throws
+ * ```
  *
  * Row correctness is not enough. A request may remain pending, fulfill with a
  * specific value, reject with the original reason, or roll back while an
@@ -23,6 +23,17 @@ import type { OptimisticStep } from './optimistic-history-oracle.js'
  * success, copied values, replaced errors, and missing errors are detectable,
  * and that a shrunk failure can be replayed by seed and path.
  */
+import { describe, expect } from 'vitest'
+import fc from 'fast-check'
+import { oracleProperty, oracleReplayRequested } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import { runOptimisticHistory } from './optimistic-history-oracle.js'
+import type { OptimisticStep } from './optimistic-history-oracle.js'
 
 // What this oracle owns: the gap report judges the request-outcome paths of
 // transactions (src/transactions.ts) by this file's outcome matrix, its

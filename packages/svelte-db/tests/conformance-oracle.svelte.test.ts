@@ -1,4 +1,19 @@
 /**
+ * This oracle owns Svelte's `useLiveQuery` under the shared binding laws: its
+ * rows, status, retention, pooling, query identity, result shape and window
+ * moves, checked after `flushSync()` inside `$effect.root`, also through a
+ * `DbClient` and the hook's dependency list. It owns
+ * `src/useLiveQuery.svelte.ts#useLiveQuery`.
+ *
+ * ```ts
+ * const query = useLiveQuery((q) => q.from({ items }).where(({ items }) => gt(items.age, minAge)), [() => minAge])
+ * query.data                                         // → its live-query Collection's rows for the current minAge, after each settled change
+ * useLiveQuery(() => null).status                    // → 'disabled', with data, state and collection undefined
+ * useLiveQuery({ query, pool: pooledLiveQueries })   // → one source subscription shared with the other pooled bindings
+ * useLiveQuery((q) => q.from({ items }).groupBy(team).select(...)) // → QueryCompilationError, then no rows
+ * dispose()                                          // → the adapter-owned Collection, with gcTime 1, has no subscriber and retires
+ * ```
+ *
  * Svelte receiving driver for the shared conformance oracles. Each oracle's
  * law, history grammar, model, and check live in its shared module under
  * packages/db/tests/conformance/; this file supplies Svelte's conformance

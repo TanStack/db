@@ -1,4 +1,18 @@
 /**
+ * This oracle owns a persisted Convex Collection's promise that each complete
+ * source revision, once durably accepted, is the keyed baseline for its
+ * successor while an optimistic transaction holds application. It is checked
+ * on the base rows, accepted rows and stored rows at each held receipt. Each
+ * receiver passes its `owns` list; Node SQLite owns
+ * `src/options.ts#createConvexOptions` and the core `persisted.ts`.
+ *
+ * ```ts
+ * await whenSyncAccepted(receipt)   // → accepted and stored rows equal that revision, before the next callback
+ * collection.base.values()          // → the rows from before the revisions, while an optimistic transaction is pending
+ * await tx.when('settled')          // → base rows equal the last revision; each publication is one authored revision
+ * collection.utils.getSyncError()   // → undefined
+ * ```
+ *
  * Same six-revision judgment as the controlled deferred-baseline owner, received
  * through actual SDK callbacks and storage. Public rows stay old while receipts
  * are held; accepted rows already include each predecessor before its successor.

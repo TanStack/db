@@ -1,39 +1,23 @@
-import { fc } from '@fast-check/vitest'
-import { describe, expect, vi } from 'vitest'
-import { currentStateAsChanges } from '../src/collection/change-events.js'
-import { createCollection } from '../src/collection/index.js'
-import { BTreeIndex } from '../src/indexes/btree-index.js'
-import { Func, PropRef, Value } from '../src/query/ir.js'
-import { createTransaction } from '../src/transactions.js'
-import { buildCursor } from '../src/utils/cursor.js'
-import { findIndexForField } from '../src/utils/index-optimization.js'
-import { differs, oracleProperty, pass, violation } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import { withHistoryCleanup } from './optimistic-history-oracle.js'
-import { orderBy } from './cursor-order-terms.js'
-import { evaluateReferenceExpression } from './reference-expression-oracle.js'
-import type { Collection } from '../src/collection/index.js'
-import type { CompareOptions } from '../src/query/builder/types.js'
-import type { OrderBy } from '../src/query/ir.js'
-import type {
-  CollectionConfig,
-  CurrentStateAsChangesOptions,
-  LoadSubsetOptions,
-} from '../src/types.js'
-import type { Term } from './cursor-order-terms.js'
-import type {
-  ConstructedHistory,
-  Observation,
-  ReadonlyHistory,
-  Verdict,
-} from './oracle-config.js'
-
 /**
+ * This oracle owns the promise that a cursor denotes the strict suffix after
+ * one ordered boundary, checked on the Boolean that the expression
+ * `buildCursor` returns gives for each candidate row, on the ordered prefix
+ * that `collection.currentStateAsChanges` returns, and on the cursor that a
+ * subscription sends a provider. It owns `src/utils/cursor.ts#buildCursor`,
+ * `src/collection/change-events.ts#currentStateAsChanges`,
+ * `CollectionStateManager.visitEntriesPassing` and
+ * `CollectionSubscription.requestLimitedSnapshot`.
+ *
+ * ```ts
+ * buildCursor(orderBy, [boundary])                                        // → an expression true exactly for rows strictly after boundary, with direction and null placement
+ *                                                                         // → the same expression each time it is built from the same input
+ * buildCursor(orderBy, [a, b])                                            // → throws: composite cursor values are unsupported
+ * buildCursor([term1, term2], [boundary])                                 // → legal: one leading boundary value with several order terms
+ * collection.currentStateAsChanges({ orderBy, limit })                    // → the stable ordered prefix, reading each row's leading order field at most once
+ * collection.currentStateAsChanges({ where, orderBy, limit })             // → the ordered prefix of the visible rows that pass WHERE, with or without an index; limit is a PostgreSQL window count
+ * subscription.requestLimitedSnapshot({ orderBy, limit, minValues: [v] }) // → the cursor sent to the provider carries v as its boundary
+ * ```
+ *
  * A cursor denotes the strict suffix after one ordered boundary. The
  * `CursorExpressions.whereFrom` API contract and the ordered-continuation
  * section of `query/live/ARCHITECTURE.md` authorize the leading-column
@@ -68,6 +52,40 @@ import type {
  * snapshot does when the read of an order term throws. Their prose is beside
  * them, at the end of the file.
  */
+import { fc } from '@fast-check/vitest'
+import { describe, expect, vi } from 'vitest'
+import { currentStateAsChanges } from '../src/collection/change-events.js'
+import { createCollection } from '../src/collection/index.js'
+import { BTreeIndex } from '../src/indexes/btree-index.js'
+import { Func, PropRef, Value } from '../src/query/ir.js'
+import { createTransaction } from '../src/transactions.js'
+import { buildCursor } from '../src/utils/cursor.js'
+import { findIndexForField } from '../src/utils/index-optimization.js'
+import { differs, oracleProperty, pass, violation } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import { withHistoryCleanup } from './optimistic-history-oracle.js'
+import { orderBy } from './cursor-order-terms.js'
+import { evaluateReferenceExpression } from './reference-expression-oracle.js'
+import type { Collection } from '../src/collection/index.js'
+import type { CompareOptions } from '../src/query/builder/types.js'
+import type { OrderBy } from '../src/query/ir.js'
+import type {
+  CollectionConfig,
+  CurrentStateAsChangesOptions,
+  LoadSubsetOptions,
+} from '../src/types.js'
+import type { Term } from './cursor-order-terms.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  ReadonlyHistory,
+  Verdict,
+} from './oracle-config.js'
 
 const fixedSeed = 20260930
 

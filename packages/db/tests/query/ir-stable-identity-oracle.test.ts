@@ -1,17 +1,36 @@
-// Stable query identity law: two query IRs, expression values, or demand keys
-// share an identity only when they are equivalent under the relation that the
-// checks below state. The output model, interpretOutputProgram, is a direct
-// denotation of a finite literal and wrapper grammar. The generated checker
-// and retained fixed/calibration judgments compare compiled outputs and their
-// projected identities with that same denotation.
-// The generated properties check canonical boolean forms, IN candidates as a
-// set, alias renaming, and reference-valued captures against inputs they read.
-// The demand properties keep two loadSubset demands apart exactly when they
-// ask for different data, a cursor boundary included by the sorting law's
-// ties, and give the unconstrained demand no key.
-// The production driver compiles through the public entry point, including
-// cold IR that no builder registered. Fixed scenarios and literal identities
-// live in ir-stable-identity.test.ts.
+/**
+ * This oracle owns stable query identity: when two query IRs, expression
+ * values, or demand keys share an identity, checked on the identities that
+ * `getQueryIdentity`, `getLoadSubsetDemandKey` and
+ * `getPreparedLiveQueryIdentity` return and on what `compileExpression`
+ * evaluates. It owns those functions, `createLiveQueryCollection`, the
+ * Collection, the includes runtime, and pooled live queries.
+ *
+ * ```ts
+ * compileExpression(lt(18, age))(row)                        // → the result of gt(age, 18), with the same projected identity
+ * getLoadSubsetDemandKey({ where: inArray(age, [2, 1, 2]) }) // → the key of inArray(age, [1, 2]): candidates are a set
+ * getLoadSubsetDemandKey({})                                 // → undefined: only the unconstrained demand has no key
+ * getLoadSubsetDemandKey({ ...request, cursor })             // → equal to another request's key exactly when both ask for the same data, the cursor boundary included, for boundaries of one kind
+ * getQueryIdentity(join(u, p))                               // → unchanged when the source aliases are renamed
+ * getQueryIdentity(eq(profile, capture))                     // → distinct from a separately allocated equal capture
+ * getQueryIdentity(q1) === getQueryIdentity(q2)              // → only when their projected results are Object.is-equal
+ * ```
+ *
+ * Stable query identity law: two query IRs, expression values, or demand keys
+ * share an identity only when they are equivalent under the relation that the
+ * checks below state. The output model, interpretOutputProgram, is a direct
+ * denotation of a finite literal and wrapper grammar. The generated checker
+ * and retained fixed/calibration judgments compare compiled outputs and their
+ * projected identities with that same denotation.
+ * The generated properties check canonical boolean forms, IN candidates as a
+ * set, alias renaming, and reference-valued captures against inputs they read.
+ * The demand properties keep two loadSubset demands apart exactly when they
+ * ask for different data, a cursor boundary included by the sorting law's
+ * ties, and give the unconstrained demand no key.
+ * The production driver compiles through the public entry point, including
+ * cold IR that no builder registered. Fixed scenarios and literal identities
+ * live in ir-stable-identity.test.ts.
+ */
 import { describe, expect } from 'vitest'
 import fc from 'fast-check'
 import { Temporal } from 'temporal-polyfill'

@@ -1,9 +1,16 @@
-import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
-import { oracleAssertion } from '../../db/tests/oracle-assertion-adapter'
-import { registerBrowserProperty } from './browser-property-registration-oracle'
 /**
  * # Which Browser coordinator outcomes are safe to acknowledge?
+ *
+ * This oracle owns the Browser coordinator's RPC promises, checked at adapter
+ * entry, response delivery, release and disposal. It owns
+ * `src/browser-coordinator.ts`.
+ *
+ * ```ts
+ * follower.requestApplyLocalMutations(collectionId, mutations) // → one durable mutation result, through the collection's owning adapter, when a response is lost
+ * follower.pullSince(collectionId, 0)                          // → served by the collection's owning adapter
+ * follower.dispose()                                           // → every pending and later request rejects
+ * coordinator.subscribe(collectionId, onMessage)()             // → the last release frees that collection's adapter and state
+ * ```
  *
  * RFC #1659 requires every adapter operation to use the elected owner for its
  * collection. Complete committed transactions must cross that boundary
@@ -55,6 +62,10 @@ import { registerBrowserProperty } from './browser-property-registration-oracle'
  * whose expected posts come from a written need table; an oracle owner for
  * them is tracked in TanStack/db#2264. This file keeps the generated histories.
  */
+import fc from 'fast-check'
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import { oracleAssertion } from '../../db/tests/oracle-assertion-adapter'
+import { registerBrowserProperty } from './browser-property-registration-oracle'
 
 import {
   bindTransportControls,

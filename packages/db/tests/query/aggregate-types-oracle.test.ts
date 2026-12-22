@@ -1,17 +1,24 @@
 /**
+ * This oracle owns the TypeScript result types of the aggregate builders,
+ * checked by the compiler on the aggregate and on the field a grouped select
+ * publishes. It owns `count`, `sum`, `avg`, `min` and `max` in
+ * `src/query/builder/functions.ts`.
+ *
+ * ```ts
+ * count(row.label)                 // → Aggregate<number>, whatever the field's nullability
+ * sum(row.amount)                  // → Aggregate<number>, when amount: number
+ * sum(row.maybeAmount)             // → Aggregate<number | undefined>, when maybeAmount?: number | null
+ * min(row.label)                   // → Aggregate<string | undefined>, when label: string | null
+ * sum(detail.amount)               // → Aggregate<number | undefined>, when detail is the optional side of a leftJoin
+ * sum(value)                       // → a compile error, when value: T extends a type that may lie outside the domain
+ * ```
+ *
  * The result type of an aggregate says what a grouped live query can publish
  * for it. A group whose values are all null or undefined publishes
  * `undefined` for `sum`, `avg`, `min` and `max` (the aggregate-values
  * oracle's null-group law), so their types admit `undefined` exactly when
  * the argument's type admits null or undefined. `count` always publishes a
  * number.
- *
- * ```ts
- * sum(row.amount)       // amount: number          → Aggregate<number>
- * sum(row.maybeAmount)  // maybeAmount?: number | null → Aggregate<number | undefined>
- * min(row.label)        // label: string | null    → Aggregate<string | undefined>
- * sum(detail.amount)    // detail from a leftJoin  → Aggregate<number | undefined>
- * ```
  *
  * Law (aggregate result type): for every aggregate call over a supported
  * argument, in a grouped select or on the optional side of a left join, the

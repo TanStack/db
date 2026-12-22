@@ -1,6 +1,18 @@
 /**
  * Vue public-result publication law.
  *
+ * This oracle owns what Vue's `useLiveQuery` publishes in `data` while one
+ * source change applies, checked at a synchronous Vue watcher during that
+ * transaction. It owns `src/useLiveQuery.ts#useLiveQuery`.
+ *
+ * ```ts
+ * const { data } = useLiveQuery((q) => q.from({ items: source }).select(...))
+ * watch(() => data.value, onData, { flush: `sync` })
+ * // one insert, update or delete commits on source:
+ * data.value // → the preceding rows or the final rows, never a transient []
+ * onData()   // → called once, with the final rows
+ * ```
+ *
  * Contract: One applied source change must not expose a torn `data` snapshot
  * to a synchronous Vue watcher. The source Collection has published a coherent
  * snapshot by the time its change reaches this hook. This adapter must expose

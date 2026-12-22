@@ -1,3 +1,43 @@
+/**
+ * # Does a Query DB refetch preserve an optimistic ordered departure?
+ *
+ * This oracle owns Query Collection's ordered refetch under optimistic
+ * mutations, checked on the public live-query window and callback snapshots
+ * at the immediate, held-refetch and settled cuts. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.update(key, draft) // → the window drops the row at once, when the update moves it to archive
+ * collection.insert(row)        // → the window keeps its optimistic head while persistence is held
+ * collection.utils.refetch()    // → its rows publish only after they apply behind the pending mutation
+ * tx.isPersisted.promise        // → then the window equals the backend's first two inbox rows
+ * ```
+ *
+ * The public window is the first two inbox rows by descending `at`. An
+ * optimistic move from inbox to archive removes its row synchronously, even
+ * when only the old two-row prefix is installed. A missing replacement may
+ * arrive through a bounded provider request, but its Collection write cannot
+ * become public before it applies behind the pending mutation. After the
+ * authoritative write and refill, the window matches the backend.
+ * A prewrite rejection restores the earlier row; a post-confirmation rejection
+ * preserves the server edit. Insertions keep their optimistic head while held.
+ * The mutation handler calls `utils.refetch()` after changing the provider,
+ * matching the receiving path reported in #2169. A second history adds a new
+ * provider head and invalidates the Query while persistence is held. Query DB
+ * reports shifted loaded subsets, but the resulting repair must not retract
+ * the immediate optimistic publication. Its final window follows the backend
+ * edit and the handler's source confirmation.
+ * CRUD, fulfilled void/legacy returns and rejection before/after confirmation
+ * use the same window model. Source publication may need ordered repair after
+ * handler settlement; the final cut waits for that fixed point.
+ *
+ * The reference is the plain remote row ledger and filter/sort/slice below.
+ * The real QueryClient and queryCollectionOptions adapter receive each request
+ * through their public API. The backend applies LoadSubsetOptions, while the
+ * assertions compare public live-query rows and callback snapshots at the
+ * immediate, held-refetch, and settled checkpoints. The backend evaluator is
+ * only driver wiring: it never computes the expected window.
+ */
 import { QueryClient } from '@tanstack/query-core'
 import {
   BTreeIndex,
@@ -26,34 +66,6 @@ import type { OrderedMutationHistory } from './optimistic-ordered-refetch-model-
 type ProviderPhase =
   `initial` | `optimistic` | `held-invalidation` | `handler-refetch`
 
-/**
- * # Does a Query DB refetch preserve an optimistic ordered departure?
- *
- * The public window is the first two inbox rows by descending `at`. An
- * optimistic move from inbox to archive removes its row synchronously, even
- * when only the old two-row prefix is installed. A missing replacement may
- * arrive through a bounded provider request, but its Collection write cannot
- * become public before it applies behind the pending mutation. After the
- * authoritative write and refill, the window matches the backend.
- * A prewrite rejection restores the earlier row; a post-confirmation rejection
- * preserves the server edit. Insertions keep their optimistic head while held.
- * The mutation handler calls `utils.refetch()` after changing the provider,
- * matching the receiving path reported in #2169. A second history adds a new
- * provider head and invalidates the Query while persistence is held. Query DB
- * reports shifted loaded subsets, but the resulting repair must not retract
- * the immediate optimistic publication. Its final window follows the backend
- * edit and the handler's source confirmation.
- * CRUD, fulfilled void/legacy returns and rejection before/after confirmation
- * use the same window model. Source publication may need ordered repair after
- * handler settlement; the final cut waits for that fixed point.
- *
- * The reference is the plain remote row ledger and filter/sort/slice below.
- * The real QueryClient and queryCollectionOptions adapter receive each request
- * through their public API. The backend applies LoadSubsetOptions, while the
- * assertions compare public live-query rows and callback snapshots at the
- * immediate, held-refetch, and settled checkpoints. The backend evaluator is
- * only driver wiring: it never computes the expected window.
- */
 const orderedMutationHistories: Array<OrderedMutationHistory> = (
   [`insert`, `update`, `delete`] as const
 ).flatMap((operation) =>

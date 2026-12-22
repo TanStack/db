@@ -1,21 +1,17 @@
-import { afterEach, beforeEach, expect } from 'vitest'
-import fc from 'fast-check'
-import { SortedMap } from '../src/SortedMap'
-import {
-  isGeneratedOracleCampaign,
-  oracleProperty,
-  oracleReplayRequested,
-} from './oracle-config'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter'
-import { expectMap, expectView, modelOrder } from './sorted-map-support'
-import type { ModelKey, Order, Row } from './sorted-map-support'
-
 /**
+ * This oracle owns `SortedMap`'s promise to Collection state: Map ownership of
+ * keys and ordered views, checked on size, `get`, every iterator and the
+ * comparator calls after each command. It owns `src/SortedMap.ts`.
+ *
+ * ```ts
+ * const map = new SortedMap<number, number>(compare)
+ * map.set(1, 3); map.set(1, -3) // → one key 1, with value -3
+ * map.delete(-1)                // → true when key -1 existed, else false
+ * [...map]                      // → the surviving entries in compare order, equal values in key order
+ * [...map.values()]             // → after k deferred writes over n other keys, that order in at most k * (ceil(log2 k) + ceil(log2 (n + 1)) + 2) comparator calls
+ * [...new SortedMap().keys()]   // → key order, with a NaN key once after every other number
+ * ```
+ *
  * SortedMap is the ordered map behind Collection state: synced rows, ordered
  * by the Collection's compare option or by key, and active transactions. It
  * promises what those callers use, not every Map behavior.
@@ -61,6 +57,22 @@ import type { ModelKey, Order, Row } from './sorted-map-support'
  * checking only the final values would miss stale keys, lost ties,
  * inconsistent views of the same state, and work that grows with the map.
  */
+import { afterEach, beforeEach, expect } from 'vitest'
+import fc from 'fast-check'
+import { SortedMap } from '../src/SortedMap'
+import {
+  isGeneratedOracleCampaign,
+  oracleProperty,
+  oracleReplayRequested,
+} from './oracle-config'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter'
+import { expectMap, expectView, modelOrder } from './sorted-map-support'
+import type { ModelKey, Order, Row } from './sorted-map-support'
 
 // A burst writes more keys than one small batch holds, in an order derived
 // from its seed value, so ordered restoration has many pending keys to place.

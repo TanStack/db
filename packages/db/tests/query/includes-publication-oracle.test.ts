@@ -1,32 +1,19 @@
-import { setImmediate as yieldToRunner } from 'node:timers/promises'
-import { fc } from '@fast-check/vitest'
-import { afterEach, describe, expect } from 'vitest'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../oracle-assertion-adapter.js'
-import {
-  createLiveQueryCollection,
-  eq,
-  materialize,
-} from '../../src/query/index.js'
-import { createCollection } from '../../src/collection/index.js'
-import { BasicIndex } from '../../src/indexes/basic-index.js'
-import { BTreeIndex } from '../../src/indexes/btree-index.js'
-import { createEffect } from '../../src/query/effect.js'
-import { runTrace } from '../trace-runner.js'
-import { oracleProperty } from '../oracle-config.js'
-import { withHistoryCleanup } from '../optimistic-history-oracle.js'
-import { flushPromises, withExpectedRejection } from '../utils.js'
-import { registerIncludesProperty } from './includes-registration-oracle.js'
-import { createControlledCollection } from './includes-oracle-helpers.js'
-import type { TraceDriver, TraceProjection } from '../trace-runner.js'
-import type { SyncConfig } from '../../src/types.js'
-
 /**
  * # What makes a layered publication coherent?
+ *
+ * This oracle owns coherent publication across two live-query layers, Q1 over
+ * the source Collections and Q2 over Q1, checked on each layer's installed
+ * reads, callback rows and change payloads inside every change callback and
+ * at each synchronous source checkpoint. It owns `createCollection`,
+ * `createLiveQueryCollection`, `createEffect`, and the basic and B-tree
+ * indexes.
+ *
+ * ```ts
+ * write({ type: 'update', value: child })                          // → before the write yields, Q1 and Q2 each call back with rows equal to their recomputation
+ * q1.subscribeChanges(callback)                                    // → inside callback, q1.toArray, the callback rows and the change payloads describe one complete result
+ * parents.update(id, (draft) => { draft.value = v })               // → Q1 and Q2 call back with the optimistic rows, then with the confirmed or rolled-back rows
+ * write({ type: 'update', value: { id: 1, rank: 3, value: 'A' } }) // → one layout notification and no value change, when a held repair moved row 1 behind row 2 through value B
+ * ```
  *
  * A source write can update a parent, its materialized children, and a query
  * that reads the first query. The public contract does not permit a torn row at
@@ -77,6 +64,33 @@ import type { SyncConfig } from '../../src/types.js'
  * replacement also covers unchanged group 10. These are bounded one-action
  * value campaigns, not arbitrary interleaved histories.
  */
+
+import { setImmediate as yieldToRunner } from 'node:timers/promises'
+import { fc } from '@fast-check/vitest'
+import { afterEach, describe, expect } from 'vitest'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../oracle-assertion-adapter.js'
+import {
+  createLiveQueryCollection,
+  eq,
+  materialize,
+} from '../../src/query/index.js'
+import { createCollection } from '../../src/collection/index.js'
+import { BasicIndex } from '../../src/indexes/basic-index.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { createEffect } from '../../src/query/effect.js'
+import { runTrace } from '../trace-runner.js'
+import { oracleProperty } from '../oracle-config.js'
+import { withHistoryCleanup } from '../optimistic-history-oracle.js'
+import { flushPromises, withExpectedRejection } from '../utils.js'
+import { registerIncludesProperty } from './includes-registration-oracle.js'
+import { createControlledCollection } from './includes-oracle-helpers.js'
+import type { TraceDriver, TraceProjection } from '../trace-runner.js'
+import type { SyncConfig } from '../../src/types.js'
 
 type ParentRow = {
   id: number

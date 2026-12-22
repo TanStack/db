@@ -1,4 +1,14 @@
 /**
+ * This oracle owns the window that `topKWithFractionalIndex` emits for a
+ * first batch and later edits, checked on the signed rows and indices after
+ * each graph drain. It owns `topKWithFractionalIndex` and
+ * `src/operators/topKState.ts#indexRows`.
+ *
+ * ```ts
+ * input.pipe(topKWithFractionalIndex(compare, { offset, limit })) // → the window's positive-support rows, their indices in strict row order
+ * input.sendData(edit); graph.run()                               // → the same index for every row that stays in the window
+ * ```
+ *
  * A first batch owes the same signed window and stable fractional indices as
  * later batches. The support-window owner exercises smaller occupied merges.
  * Here the window straddles ranks 36 and 1296 so a change in the number of

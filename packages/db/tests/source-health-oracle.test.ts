@@ -1,6 +1,25 @@
 /**
  * # Source failure and the health tree
  *
+ * This oracle owns what a Collection and every live query over it show when
+ * a source fails: status, rows and the health tree, checked on `status`,
+ * `health`, `status:change` and `health:change` after every step. It owns
+ * `src/collection/health-tree.ts`, `src/collection/lifecycle.ts`,
+ * `src/collection/subscription.ts`, `src/collection/ordered-snapshots.ts`,
+ * `src/collection/sync.ts` (preload, duplicate keys) and the live-query
+ * subset demand, subscriber, registry and config builder.
+ *
+ * ```ts
+ * params.fail(error)                  // → collection.status 'error', when before Collection readiness
+ *                                     // → collection.health.error is set; status and rows unchanged, after readiness
+ * params.reportError(error)           // → collection.health.failureReason is set; status and rows unchanged, after readiness
+ * params.reportHealthy()              // → collection.health.failureReason is null
+ * liveQuery.health                    // → one node for itself and one per source alias, in query order
+ * liveQuery.status                    // → 'error' when a source fails its first load, before the query is ready
+ *                                     // → 'crashed' when a source crashes
+ *                                     // → unchanged by every other source problem, after the query is ready; it stays on that source's node
+ * ```
+ *
  * A Collection answers two questions on two separate axes:
  *
  * - **Status** says whether the data can be shown. It is decided by the first

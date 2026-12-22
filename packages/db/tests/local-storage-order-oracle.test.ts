@@ -1,4 +1,17 @@
 /**
+ * This oracle owns the order in which a LocalStorage Collection's automatic and
+ * manual writes persist, checked on durable storage, the public rows, and each
+ * settled receipt, for the histories the write-order property excludes. It
+ * owns `src/local-storage.ts`.
+ *
+ * ```ts
+ * collection.update(`a`, draft)
+ *   // → never replaced by an older handler that finishes later
+ *   // → in synchronous Storage before it returns, with no earlier write or handler
+ * collection.utils.acceptMutations(tx) // → a Promise, also when the Storage write fails; waits behind an earlier held handler
+ * tx.when(`settled`)                   // → fulfilled only after every acceptance called in mutationFn
+ * ```
+ *
  * LocalStorage automatic writes preserve mutation order within one Collection.
  * The public LocalStorage guide promises direct mutations that persist, while
  * Collection settlement promises that a fulfilled `when('settled')` reflects the
