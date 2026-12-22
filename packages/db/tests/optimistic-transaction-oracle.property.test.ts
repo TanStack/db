@@ -1666,13 +1666,34 @@ oracleProperty<
       })
       void probeTx.when(`settled`).catch(() => undefined)
       openTxs.push(probeTx)
+      // The one-item normalizer runs at P = 0, in a Collection of the same
+      // synced size with no older transactions. A per-write cost that grows
+      // with P would otherwise inflate the probe and the batch alike.
+      const baseline = createCollection<{ id: number; v: number }, number>({
+        id: `batch-delta-baseline-${history.operation}-${history.batchSize}-${history.priorPending}`,
+        getKey: (row) => row.id,
+        startSync: true,
+        autoIndex: `off`,
+        sync: {
+          sync: ({ begin, write, commit, markReady }) => {
+            begin()
+            for (let i = 1; i <= initialSynced; i++) {
+              write({ type: `insert`, value: { id: i, v: i } })
+            }
+            commit()
+            markReady()
+            return () => {}
+          },
+        },
+      })
       const probeKey = initialSynced + history.batchSize + 100
       const { operations: oneItemOps } = countMapSetOperations(() => {
         probeTx.mutate(() => {
-          col.insert({ id: probeKey, v: probeKey })
+          baseline.insert({ id: probeKey, v: probeKey })
         })
       })
       probeTx.rollback()
+      await baseline.cleanup()
 
       const tx = createTransaction({
         autoCommit: false,
