@@ -51,7 +51,7 @@ export class BTreeIndex<
     const group = this.valueMap.get(exact)
     if (group) {
       group.keys.set(key, value)
-      group.buckets?.get(exact)!.add(key)
+      if (group.buckets) group.buckets.get(exact)!.add(key)
       return
     }
     const created: Group<TKey> = {
