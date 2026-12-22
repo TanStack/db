@@ -236,6 +236,9 @@ export function currentStateAsChanges<
             )
             if (selectiveKeys) {
               const compareValues = makeComparator(compareOpts)
+              const extractTerm = compileSingleRowExpression(
+                new PropRef(fieldPath),
+              )
               const reversed = index instanceof ReverseIndex
               const matched: Array<{ key: TKey; term: unknown }> = []
               for (const key of selectiveKeys) {
@@ -244,11 +247,7 @@ export function currentStateAsChanges<
                   continue
                 matched.push({
                   key,
-                  term: readPath(
-                    value as Record<string, unknown>,
-                    fieldPath,
-                    true,
-                  ),
+                  term: extractTerm(value as Record<string, unknown>),
                 })
               }
               matched.sort(
