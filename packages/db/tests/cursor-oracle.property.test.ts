@@ -1754,7 +1754,11 @@ describe(`buildCursor properties`, () => {
       authority: `Single-row evaluator PropRef path rule (evaluators.ts), predicate error isolation (change-events.ts), and ReverseIndex nullish tie contract.`,
       limits: `8..32 row collections comparing orderBy-index-only baseline against orderBy + filter-index snapshots.`,
     },
-    owns: [`src/collection/change-events.ts`],
+    owns: [
+      `src/collection/change-events.ts`,
+      `src/indexes/reverse-index.ts#ReverseIndex.take`,
+      `src/indexes/reverse-index.ts#ReverseIndex.takeFromStart`,
+    ],
     histories: {
       arbitrary: fc.record({
         scenario: fc.constantFrom<SelectiveEdgeHistory[`scenario`]>(
@@ -1848,9 +1852,12 @@ describe(`buildCursor properties`, () => {
           history.scenario === `nullish-tie-nulls-last`
         const nullsOpt =
           history.scenario === `nullish-tie-nulls-last` ? `last` : `first`
+        // The nullish histories index ascending and read descending. A
+        // descending index would be read natively, and the reverse reader
+        // that orders nullish ties would never run.
         col.createIndex((r) => r.score, {
           options: isNullish
-            ? { compareOptions: { direction: `desc`, nulls: nullsOpt } }
+            ? { compareOptions: { direction: `asc`, nulls: nullsOpt } }
             : undefined,
         })
         if (withFilterIndex) {
@@ -1982,6 +1989,26 @@ describe(`buildCursor properties`, () => {
       )
     },
     calibrations: [
+      {
+        name: `rejects reversed nullish tie order in the reverse reader`,
+        history: {
+          constructed: `desc nullish tie with nulls:first preserves ascending key order`,
+        },
+        law: `selective edge parity`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveEdgeObs),
+                    baseKeys: [2],
+                    indexedKeys: [2],
+                  },
+                }
+              : entry,
+          ),
+      },
       {
         name: `rejects shadowing nested index hiding root qualified PropRef match`,
         history: {
