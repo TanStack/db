@@ -1,3 +1,4 @@
+import { compareKeys } from '@tanstack/db-ivm'
 import { sameRowValue } from '../utils'
 import { SortedMap } from '../SortedMap'
 import {
@@ -27,6 +28,18 @@ import type { CollectionChangesManager } from './changes'
 import type { CollectionIndexesManager } from './indexes'
 import type { CollectionEventsManager } from './events'
 import type { Deferred } from '../deferred'
+
+/**
+ * Replay order of transactions: creation time, then transaction id. A full
+ * replay sorts by it (SortedMap breaks a creation-time tie by key), so the
+ * incremental pick must use it too.
+ */
+function compareReplayOrder(
+  a: Transaction<any>,
+  b: Transaction<any>,
+): number {
+  return a.compareCreatedAt(b) || compareKeys(a.id, b.id)
+}
 
 type PendingSyncOperation<
   T extends object,
@@ -785,7 +798,7 @@ export class CollectionStateManager<
       (transaction.state === `pending` || transaction.state === `persisting`) &&
       !this.discardedTransactions.has(transaction) &&
       (!this.newestActiveTransaction ||
-        transaction.compareCreatedAt(this.newestActiveTransaction) >= 0)
+        compareReplayOrder(transaction, this.newestActiveTransaction) > 0)
     ) {
       this.newestActiveTransaction = transaction
     }
@@ -1421,6 +1434,21 @@ export class CollectionStateManager<
             type: `truncate`,
             collection: this.collection,
           })
+          // A listener may roll back a local mutation here. The recompute is
+          // skipped during the sync commit, so rebuild local attribution from
+          // the mutations still active: a rolled-back key is no longer local.
+          this.pendingLocalChanges.clear()
+          for (const transaction of this.transactions.values()) {
+            if (
+              transaction.state === `completed` ||
+              transaction.state === `failed` ||
+              this.discardedTransactions.has(transaction)
+            )
+              continue
+            for (const mutation of transaction.mutations)
+              if (mutation.collection === this.collection)
+                this.pendingLocalChanges.add(mutation.key as TKey)
+          }
         }
 
         // Attribution belongs to the whole atomic batch. A repeated write must
