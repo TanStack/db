@@ -17,6 +17,13 @@ import { packageNames } from './release-history-oracle.js'
 const require = createRequire(import.meta.url)
 const cli = require.resolve('@changesets/cli/bin.js')
 export const fixtureRegistry = 'http://127.0.0.1:4873'
+// The fixture workspace declares the repository's pnpm. Real pnpm in the HTTP
+// receiver then runs as itself and does not fetch another pnpm version from
+// the fixture registry.
+const { packageManager } = JSON.parse(
+  readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+)
+const pnpmVersion = packageManager.slice('pnpm@'.length)
 
 export function writeJson(path, value) {
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`)
@@ -47,7 +54,7 @@ export function createReleaseWorkspace(stableDependency = false) {
   writeJson(join(root, 'package.json'), {
     name: 'release-oracle-fixture',
     private: true,
-    packageManager: 'pnpm@11.1.0',
+    packageManager,
   })
   writeFileSync(
     join(root, 'pnpm-workspace.yaml'),
@@ -323,7 +330,7 @@ function stop(message) {
 }
 if (registry !== ${JSON.stringify(fixtureRegistry)}) stop('foreign or missing registry')
 if (tool === 'pnpm' && args.join(' ') === '--version') {
-  console.log('11.1.0'); process.exit(0)
+  console.log(${JSON.stringify(pnpmVersion)}); process.exit(0)
 }
 if (tool === 'pnpm' && args.slice(0, 3).join(' ') === 'exec changeset publish' &&
     (args.length === 3 || (args.length === 5 && args[3] === '--tag' && ['rc', 'latest'].includes(args[4])))) {

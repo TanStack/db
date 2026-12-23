@@ -1,6 +1,19 @@
 /**
  * # Do generated public query types respect the row/value boundary?
  *
+ * This oracle owns the public types of live-query results at the row/value
+ * boundary, checked by the real TypeScript compiler on generated consumer
+ * source that imports `@tanstack/db`, and by admitting each construction at
+ * runtime. It owns `src/index.ts`.
+ *
+ * ```ts
+ * type Row = (typeof live.toArray)[number]                     // → the four readonly virtual fields beside the authored fields, for a root or whole source row
+ * select(({ todo }) => ({ meta: { id: todo.id } }))            // → the nested object's authored type, without virtual fields
+ * WithoutVirtualProps<A | B>                                   // → distributes over the discriminated row union
+ * q.from({ todo: todos }).leftJoin({ tag: tags }, on)          // → the nullable whole row is absent or complete
+ * createLiveQueryCollection(illegalNeighbor)                   // → rejected at admission
+ * ```
+ *
  * Authority: VirtualRowProps and ARCHITECTURE.md, Nested materialization.
  * Published Collection roots and whole source rows carry four readonly virtual
  * fields. Inline projected objects, nested objects, arrays and opaque values

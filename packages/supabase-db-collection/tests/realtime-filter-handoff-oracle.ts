@@ -1,4 +1,17 @@
 /**
+ * This oracle owns a Supabase Collection's promise that its Realtime
+ * subscription covers the active queries, checked on the live query rows
+ * after each change commits and on the channels the provider holds. It owns
+ * the production entries that each receiver passes as `owns`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row: collection }).where(({ row }) => lt(row.name, 'a')))
+ *   // → a committed change that matches an active query reaches its rows, once Realtime coverage is joined
+ *   // → the predecessor channel keeps its coverage until the replacement joins
+ *   // → an obsolete replacement is retired, and sufficient joined coverage is reused
+ *   // → a catch-all channel, when the provider cannot evaluate the predicate
+ * ```
+ *
  * The active queries determine the coverage a table's Realtime subscription
  * owes. Keep the old channel until replacement coverage is joined. Matching
  * deliveries are judged at publication cuts after the change commits.

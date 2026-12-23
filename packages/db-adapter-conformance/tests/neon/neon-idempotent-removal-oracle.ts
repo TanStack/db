@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the vendored Neon adapter's promise that a raw removal of
+ * an absent id changes nothing, checked on the Collection's rows, status and
+ * health at every shared eager-source checkpoint. It owns
+ * `tests/neon/vendor/collection-options.ts`.
+ *
+ * ```ts
+ * collection.toArray // → unchanged, when the provider removes an absent id, once or repeatedly
+ * collection.status  // → unchanged, with no health error, when the provider removes an absent id
+ * collection.toArray // → without that row, when the provider removes a present id
+ * ```
+ *
  * A raw Neon removal refines keyed-set deletion, including an absent ID.
  * RawLiveQueryUpdate's public contract imposes no existence precondition; the
  * installed SDK's materialized path also applies removals with Map.delete.

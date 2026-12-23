@@ -1,6 +1,18 @@
 /**
  * # Which observer lease owns a Query row?
  *
+ * This oracle owns which observer lease owns a Query row, checked on public
+ * rows, row metadata and the Query cache at each cut, including after
+ * dehydrate and hydrate. It owns `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.subscribeChanges(cb, { where }) // → each row stays public while any active committed lease needs it
+ *                                            // → a reacquired lease keeps its result, when an older lease's release arrives late
+ * collection.utils.writeDelete(key)          // → ends fetched ownership; a later writeInsert or writeUpsert starts an unowned lifetime
+ * hydrate(queryClient, dehydratedState)      // → never resurrects a released owner
+ * subscription.unsubscribe()                 // → overlapping rows keep the latest started accepted fetch or direct write, when a newer owner releases
+ * ```
+ *
  * A row stays public while any active committed observer lease needs it.
  * Reacquiring a demand starts a new lease that a delayed old release cannot
  * retire. Publication and hydration must not copy released leases back.

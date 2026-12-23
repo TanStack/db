@@ -10,26 +10,34 @@
  */
 export function createPublicationLog() {
   const turns: Array<unknown> = []
-  const stateTurns: Array<ReadonlyArray<unknown>> = []
+  const stateTurns: Array<ReadonlyArray<readonly [unknown, unknown]> | null> =
+    []
+  const statusTurns: Array<unknown> = []
   let turnOpen = false
   return {
     /**
      * Record a published value and the keyed state map beside it, replacing
-     * an earlier record from this turn.
+     * an earlier record from this turn. The map's entries keep their keys,
+     * and a binding without a map records `null`, so a reader sees a wrong
+     * key or a missing map rather than a repaired one.
      */
     record(
       value: unknown,
-      state: { values: () => Iterable<unknown> } | undefined,
+      state:
+        { entries: () => Iterable<readonly [unknown, unknown]> } | undefined,
+      status?: unknown,
     ): void {
       const copy = Array.isArray(value) ? [...value] : value
-      const rows = state ? [...state.values()] : []
+      const rows = state ? [...state.entries()] : null
       if (turnOpen) {
         turns[turns.length - 1] = copy
         stateTurns[stateTurns.length - 1] = rows
+        statusTurns[statusTurns.length - 1] = status
         return
       }
       turns.push(copy)
       stateTurns.push(rows)
+      statusTurns.push(status)
       turnOpen = true
       queueMicrotask(() => {
         turnOpen = false
@@ -37,7 +45,9 @@ export function createPublicationLog() {
     },
     /** The value published at the end of each turn, in order. */
     values: (): ReadonlyArray<unknown> => turns,
-    /** The state map's rows at the end of each turn, in order. */
+    /** The state map's `[key, row]` entries at the end of each turn, in order. */
     stateValues: (): ReadonlyArray<unknown> => stateTurns,
+    /** The `status` recorded with each turn's value, in order. */
+    statusValues: (): ReadonlyArray<unknown> => statusTurns,
   }
 }

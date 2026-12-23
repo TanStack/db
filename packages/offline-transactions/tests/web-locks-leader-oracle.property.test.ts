@@ -1,6 +1,19 @@
 /**
  * # Does a waiting tab take over when the Web Locks leader goes away?
  *
+ * This oracle owns which tab leads over one Web Locks lock, checked on request
+ * results, `isLeader()`, `onLeadershipChange`, the lock's holder and queue, and
+ * warnings after every action. It owns `WebLocksLeader`'s `requestLeadership`,
+ * `releaseLeadership` and `isSupported`, and `LeaderElection.ts`.
+ *
+ * ```ts
+ * first.requestLeadership()  // → true, with no change notification, when no tab holds the lock
+ * second.requestLeadership() // → false, and one place in the lock's queue, when first leads
+ * first.releaseLeadership()  // → second leads and hears onLeadershipChange(true) once; the same when first's tab closes
+ * second.releaseLeadership() // → second leaves the queue and never leads, when it was waiting
+ * first.requestLeadership()  // → false, one warning and an idle tab, when the lock request fails
+ * ```
+ *
  * Law and source: one tab leads outbox processing, and "a follower can become
  * the leader after the current leader leaves" (docs/guides/offline-transactions.md,
  * issue #2463). The Web Locks API grants an exclusive lock to pending requests

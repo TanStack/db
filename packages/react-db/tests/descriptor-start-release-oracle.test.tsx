@@ -1,4 +1,18 @@
 /**
+ * This oracle owns how React's live, infinite and Suspense hooks release
+ * sources when descriptor preparation fails, checked on the error the failed
+ * mount throws and on each source's starts and releases. It owns
+ * `src/useLiveQuery.ts#useLiveQuery`,
+ * `src/useLiveInfiniteQuery.ts#useLiveInfiniteQuery` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * useLiveQuery({ client, query, queryKey })  // → throws the preparation error itself, when a descriptor factory throws
+ *                                            // → each source acquired before it is constructed once, and none starts a lazy source alone
+ * collection.startSyncImmediate()            // → starts that lazy source
+ * client.cleanup()                           // → releases each healthy resource once
+ * ```
+ *
  * React receiving driver for descriptor-start-release-oracle. Binding fails
  * after zero through three source acquisitions. Native React retries may call
  * the failing factory again; successful sources must still be constructed once.

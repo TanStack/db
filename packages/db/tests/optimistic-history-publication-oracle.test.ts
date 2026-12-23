@@ -1,16 +1,18 @@
-import { expect } from 'vitest'
-import { runOptimisticHistory } from './optimistic-history-oracle.js'
-import { oracleProperty } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-  rejectAt,
-} from './oracle-assertion-adapter.js'
-import type { HistoryRow, OptimisticStep } from './optimistic-history-oracle.js'
-
 /**
  * # Does each optimistic history publish complete source cuts?
+ *
+ * This oracle owns the publications of short optimistic and sync histories,
+ * checked on each change batch and the rows beside it against the shared
+ * history model. It owns `src/collection/state.ts`,
+ * `src/collection/sync.ts`, and `src/transactions.ts`.
+ *
+ * ```ts
+ * collection.subscribeChanges(callback)
+ *   // → each batch is one complete source cut, with the model's rows and deletes of prior rows
+ *   // → an update is labeled update, with the row's previous value
+ * truncate()      // → the replacement rows, with every queued sync transaction before it
+ * tx.rollback()   // → the queued source transactions apply in the publication that drops its optimistic state
+ * ```
  *
  * These short distinguishing histories focus on publication boundaries that a
  * final-row assertion can miss: deletes of prior rows, truncate replacement,
@@ -24,6 +26,16 @@ import type { HistoryRow, OptimisticStep } from './optimistic-history-oracle.js'
  * `runOptimisticHistory` must report for it. One enumerated property replays
  * every history through that shared model and driver.
  */
+import { expect } from 'vitest'
+import { runOptimisticHistory } from './optimistic-history-oracle.js'
+import { oracleProperty } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rejectAt,
+} from './oracle-assertion-adapter.js'
+import type { HistoryRow, OptimisticStep } from './optimistic-history-oracle.js'
 
 const initial: Array<HistoryRow> = [
   { id: 1, a: 0, b: 0, c: 0 },

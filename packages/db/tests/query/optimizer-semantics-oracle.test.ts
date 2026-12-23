@@ -1,4 +1,17 @@
 /**
+ * This oracle owns where the query optimizer may move a predicate without
+ * changing a live query's result, checked on the first public snapshot of
+ * nested aggregate and outer-join queries and on what `optimizeQuery` returns.
+ * It owns `createCollection`, `createLiveQueryCollection` and `optimizeQuery`.
+ *
+ * ```ts
+ * q.from({ s: q.from({ b }).select(({ b }) => ({ k: max(b.k), total: sum(b.v) }))).leftJoin({ a }, on).where(({ s }) => eq(s.k, 2))
+ *                                // → the one total row over every source row, when the outer predicate accepts it; no row when it rejects it
+ * q.from({ s: grouped }).leftJoin({ a }, on).where(({ s }) => eq(s.k, 1)) // → that group's whole total
+ * optimizeQuery(query)           // → a predicate enters a nonnullable source once; its outer copy stays residual where an outer join applies it
+ * q.from({ l }).leftJoin({ r }, on).where(or(...)) // → the independently joined rows, unmatched rows included, at the first snapshot
+ * ```
+ *
  * An outer predicate on an aggregate subquery's result must run after the
  * aggregate. Moving it to source rows can change or remove the result.
  *

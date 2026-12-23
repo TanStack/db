@@ -1,4 +1,16 @@
 /**
+ * This oracle owns a persisted on-demand adapter's promise that a finite
+ * provider prefix cannot erase saved rows beyond it, checked on two live
+ * queries' rows and readiness and on the reopened storage. It owns the
+ * production entry that each receiving host passes as `owns`.
+ *
+ * ```ts
+ * const window = (n) => createLiveQueryCollection((q) => q.from({ row: collection }).orderBy(({ row }) => row.rank, `asc`).limit(n))
+ * window(2).preload() // → the provider's finite prefix; durable rows beyond that prefix stay saved
+ * window(5).preload() // → settles offline from its saved rows after that prefix, when it settled online before
+ *                     // → the same, when its persisted restore was accepted but unapplied as the prefix arrived
+ * ```
+ *
  * A limited provider reply proves its own prefix. It cannot erase saved rows
  * outside that prefix or the exact larger demand's offline coverage. This is
  * the primary persistence model's unchanged judgment, received through two

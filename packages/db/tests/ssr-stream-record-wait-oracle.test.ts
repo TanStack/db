@@ -1,4 +1,17 @@
 /**
+ * This oracle owns how a `DbClient`'s wait for a server-rendered live-query
+ * record settles during SSR streaming: when the record arrives, the stream
+ * closes or fails, or the client cleans up, checked on the wait and on the
+ * observer's snapshot. It owns `src/client.ts`.
+ *
+ * ```ts
+ * client.hydrate({ liveQueries: [{ queryHash, snapshot }] }) // → the query's wait settles with that snapshot; a peer's record settles nothing
+ * client.hydrate({ liveQueries: [{ queryHash, promise }] })  // → a normal close of the stream still waits on that promise
+ * observer.getSnapshot()                                     // → throws "The DB stream ended before the server-rendered query snapshot arrived.", when the stream closed before the record
+ *                                                            // → throws the transport's cause, when the stream failed
+ *                                                            // → starts no sync of the source
+ * ```
+ *
  * Core receiving driver for the stream-view owner's record lifetime judgment.
  * The real Router host established the original RED before production edits.
  * This later driver adds undefined causes, cleanup, peer records, and first

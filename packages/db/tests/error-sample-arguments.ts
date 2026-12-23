@@ -45,6 +45,7 @@ export const errorSampleArguments: Record<string, Array<Array<unknown>>> = {
     [null, { name: 'item' }],
     [{ id: 1 }, { name: 'item' }],
   ],
+  CollectionChangedDuringSnapshotError: [[]],
   DuplicateKeyError: [['key-1']],
   DuplicateKeySyncError: [
     [123, 'collection-1', { hasCustomGetKey: false }],

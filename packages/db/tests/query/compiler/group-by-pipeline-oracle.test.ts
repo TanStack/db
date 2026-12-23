@@ -1,16 +1,15 @@
-import { D2, MultiSet, output } from '@tanstack/db-ivm'
-import { expect } from 'vitest'
-import { add, coalesce, gt } from '../../../src/query/builder/functions.js'
-import { processGroupBy } from '../../../src/query/compiler/group-by.js'
-import { grouping } from '../../../src/query/compiler/grouping.js'
-import { createValueIdentity } from '../../../src/query/equality-value-identity.js'
-import { Aggregate, PropRef, Value } from '../../../src/query/ir.js'
-import { oracleProperty, pass, violation } from '../../oracle-config.js'
-import type { Observation, Verdict } from '../../oracle-config.js'
-import type { Select } from '../../../src/query/ir.js'
-import type { KeyedNamespacedRow } from '../../../src/types.js'
-
 /**
+ * This oracle owns the rows that the group-by compiler stage emits, checked on
+ * the accumulated output deltas of its D2 pipeline after each input
+ * replacement. It owns `src/query/compiler/group-by.ts#processGroupBy`.
+ *
+ * ```ts
+ * processGroupBy(input, [row.group], ..., select: { group, total: sum(row.amount) }) // → one keyed row per nonempty group, with the sum of its members
+ * processGroupBy(input, [], ..., select)                         // → one row for all rows; no row once the relation is empty
+ * processGroupBy(input, [row.group], ..., having: gt($selected.total, 5), select) // → only the groups whose total is above 5
+ * processGroupBy(input, [row.group], ..., having: false, select) // → no rows
+ * ```
+ *
  * Group reduction agrees with batch partitioning and aggregation after each
  * input replacement: one keyed selection per nonempty group that HAVING keeps.
  * Authority: the aggregate/group laws in live/ARCHITECTURE.md. The 2026-11-05
@@ -25,6 +24,18 @@ import type { KeyedNamespacedRow } from '../../../src/types.js'
  * empties the relation and reenters. Pending source flags vary independently of
  * the partition/sum law. Ordering of groups is not promised here.
  */
+import { D2, MultiSet, output } from '@tanstack/db-ivm'
+import { expect } from 'vitest'
+import { add, coalesce, gt } from '../../../src/query/builder/functions.js'
+import { processGroupBy } from '../../../src/query/compiler/group-by.js'
+import { grouping } from '../../../src/query/compiler/grouping.js'
+import { createValueIdentity } from '../../../src/query/equality-value-identity.js'
+import { Aggregate, PropRef, Value } from '../../../src/query/ir.js'
+import { oracleProperty, pass, violation } from '../../oracle-config.js'
+import type { Observation, Verdict } from '../../oracle-config.js'
+import type { Select } from '../../../src/query/ir.js'
+import type { KeyedNamespacedRow } from '../../../src/types.js'
+
 type Row = { id: number; group: number; amount: number; local: boolean }
 type Result = { key: unknown; selected: unknown }
 
@@ -264,6 +275,10 @@ oracleProperty({
   model: modelGroupHistory,
   driver: driveGroupHistory,
   check: checkGroupHistory,
+  // A sum keeps no exact inputs: those are for min and max, which return one
+  // of their inputs. Keeping them for every aggregate gives the same groups
+  // with about 1.4 times the work, which this bound rejects.
+  work: { ratio: 1.1 },
   calibrations: (
     [`lost group`, `wrong key`, `wrong value`, `duplicate weight`] as const
   ).map((fault) => ({

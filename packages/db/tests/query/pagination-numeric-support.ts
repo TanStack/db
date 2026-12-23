@@ -10,6 +10,7 @@ import {
   SetWindowRequiresOrderByError,
 } from '../../src/errors.js'
 import { createCollection } from '../../src/collection/index.js'
+import { createTransaction } from '../../src/transactions.js'
 import {
   BaseQueryBuilder,
   Query,
@@ -535,6 +536,59 @@ export async function runNumericWindowHistory(
     await settle(live.preload(), observe, `result settlement`)
     observe(`result`, snapshot())
     observe(`requests`, providerTrace())
+    if (receiver === `scan` || receiver === `indexed`) {
+      // An optimistic delete of a row that the source delivered departs the
+      // live query's sent rows. The window is valid, so the delete returns;
+      // rollback then restores the result. The departure reads the local
+      // ordered prefix up to offset + limit, which can pass 2^63; the driver
+      // records the limit of each ordered read of the source while the
+      // delete is pending, so the overflow state counts only when the
+      // departure read the source without a limit.
+      const departed = rows.find((row) => delivered.has(row.id))
+      if (departed) {
+        const transaction = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        const readLimits: Array<number | undefined> = []
+        const read = source.currentStateAsChanges.bind(source)
+        source.currentStateAsChanges = (options) => {
+          if (options?.orderBy) readLimits.push(options.limit)
+          return read(options)
+        }
+        // The rollback runs even when an observation fails, and an
+        // observation's failure is never recorded as the delete's outcome.
+        try {
+          const shown = snapshot().rows.some((row) => row.id === departed.id)
+          let departure: unknown = { threw: false }
+          try {
+            transaction.mutate(() => source.delete(departed.id))
+          } catch (error) {
+            rethrowOracleFailure(error)
+            departure = outcome(error)
+          }
+          observe(`optimistic departure`, departure)
+          // While the delete is pending, the live query no longer shows
+          // the departed row; the snapshot after rollback alone cannot
+          // tell a delete that took effect from one that did nothing.
+          observe(`departure pending`, {
+            present: snapshot().rows.some((row) => row.id === departed.id),
+          })
+          if (shown) observe(`reach`, `optimistic departure from the window`)
+        } finally {
+          Reflect.deleteProperty(source, `currentStateAsChanges`)
+          transaction.rollback()
+        }
+        await flushPromises()
+        observe(`departure restored`, snapshot())
+        const window = live.utils.getWindow()!
+        if (
+          window.offset + window.limit >= 2 ** 63 &&
+          readLimits.includes(undefined)
+        )
+          observe(`reach`, `optimistic departure past bigint`)
+      }
+    }
     if (partialReady) {
       const resetRequests = demandTrace(initialRequestCount)
       observe(`ready reset requests`, resetRequests)

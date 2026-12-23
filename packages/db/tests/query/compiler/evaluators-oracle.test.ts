@@ -1,21 +1,16 @@
-import fc from 'fast-check'
-import { compileExpression } from '../../../src/query/compiler/evaluators.js'
-import { ilike, like } from '../../../src/query/builder/functions.js'
-import { Value } from '../../../src/query/ir.js'
-import {
-  differs,
-  oracleProperty,
-  pass,
-  violation,
-} from '../../oracle-config.js'
-import type {
-  ConstructedHistory,
-  Observation,
-  Verdict,
-} from '../../oracle-config.js'
-
 /**
  * # Does the LIKE evaluator preserve wildcard meaning without regex work?
+ *
+ * This oracle owns the boolean result of `like` and `ilike` on non-null
+ * strings, checked on the value that the compiled expression returns. It owns
+ * `compileExpression` and `compileLikePattern`.
+ *
+ * ```ts
+ * compileExpression(like(new Value('ab'), new Value('a%')))({})  // → true: % consumes zero or more UTF-16 code units
+ * compileExpression(like(new Value('ab'), new Value('a_')))({})  // → true: _ consumes exactly one
+ * compileExpression(like(new Value('xab'), new Value('ab')))({}) // → false: the pattern matches the complete string
+ * compileExpression(ilike(new Value('AB'), new Value('ab')))({}) // → true, by the evaluator's lowercase fold
+ * ```
  *
  * Contract: `like` and `ilike` match the complete string. `%` consumes zero or
  * more UTF-16 code units, `_` consumes exactly one, and every other code unit
@@ -40,6 +35,22 @@ import type {
  * three-valued logic and broader Unicode folding remain in focused unit tests
  * in evaluators.test.ts.
  */
+import fc from 'fast-check'
+import { compileExpression } from '../../../src/query/compiler/evaluators.js'
+import { ilike, like } from '../../../src/query/builder/functions.js'
+import { Value } from '../../../src/query/ir.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../oracle-config.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  Verdict,
+} from '../../oracle-config.js'
+
 type LikeCase = { value: string; pattern: string; caseInsensitive: boolean }
 
 const likeCalibrationCases: Array<LikeCase> = [

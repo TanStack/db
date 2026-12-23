@@ -51,8 +51,7 @@ export function topKBatch<K, T>(
   return batch
 }
 
-// Index the rows in [from, to) between their neighbours' indices. Bisecting
-// every run keeps key length logarithmic for both open and bounded gaps.
+// Index the rows in [from, to) between their neighbours' indices.
 export function indexRows<K, T>(
   sorted: Array<Entry<K, T>>,
   from: number,
@@ -60,6 +59,17 @@ export function indexRows<K, T>(
   lower = sorted[from - 1]?.[2] ?? null,
   upper = sorted[to]?.[2] ?? null,
 ): void {
+  // An empty group has no indices to preserve. Base-36 digits already
+  // sort in the fractional alphabet. Its integer prefix gives the digit
+  // count (a for one, b for two, etc.), so az sorts before b10.
+  if (lower === null && upper === null) {
+    for (; from < to; from++) {
+      const digits = from.toString(36)
+      sorted[from]![2] = String.fromCharCode(96 + digits.length) + digits
+    }
+    return
+  }
+  // Bisect gaps between retained rows to keep key length logarithmic.
   while (from < to) {
     const at = from + ((to - from) >>> 1)
     const index = (sorted[at]![2] = generateKeyBetween(lower, upper))

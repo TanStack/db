@@ -1,4 +1,18 @@
 /**
+ * This oracle owns the release-comment script's choice of recipients and
+ * their aggregated packages, checked on the gh commands that
+ * `node scripts/comment-on-release.ts` runs and the warnings it writes. It
+ * owns `scripts/comment-on-release.ts`.
+ *
+ * ```ts
+ * PUBLISHED_PACKAGES='[{"name":"@tanstack/db","version":"1.0.0-rc.2"}]' node scripts/comment-on-release.ts
+ *   // → one comment on each PR linked in that exact version's CHANGELOG.md section, naming all its released packages
+ *   // → one comment on each issue linked to those PRs
+ *   // → no new comment, for a recipient that already holds a release comment
+ *   // → a warning with the recipient and cause, then a post anyway, when the existing-comment check fails
+ *   // → a warning, with the unrelated notifications still posted, when a lookup fails
+ * ```
+ *
  * Release notifications belong to the exact published version's changelog
  * section. The shared action's README promises one comment per contributing PR
  * and linked issue, aggregating their packages. The maintainer chose a local
@@ -793,6 +807,7 @@ const RELEASE_COMMENTS_LAW =
   'Each contributing PR and linked issue of the exact published version receives one aggregated notification; lookup and comment-check failures warn without suppressing unrelated notifications.'
 oracleProperty({
   id: `scripts.release-comments`,
+  owns: [`scripts/comment-on-release.ts`],
   law: {
     statement: RELEASE_COMMENTS_LAW,
     authority:

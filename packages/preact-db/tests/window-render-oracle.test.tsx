@@ -1,4 +1,13 @@
 /**
+ * This oracle owns how Preact's `useLiveQuery` moves an ordered window when
+ * its offset or limit changes, checked after each committed or rejected
+ * render. It owns `src/useLiveQuery.ts#useLiveQuery`.
+ *
+ * ```ts
+ * useLiveQuery(pageQuery) // → the committed Collection and rows stay, and no rows are acquired, when an error boundary rejects the page-change render
+ *                         // → the window moves to the new page, once the page-change render commits
+ * ```
+ *
  * A Preact window moves only after its render commits (the shared framework
  * contract). An error boundary can reject a render after the hook returned.
  * That render cannot move the previously committed Collection or acquire rows.
@@ -319,7 +328,8 @@ function checkRender(
   return pass
 }
 
-// Literal IDs let the replay manifest discover every receiving cell directly.
+// Each receiving cell has its own id, so a failure's printed replay line
+// names the cell that failed.
 // The tuples retain the complete source × identity × window-move grammar.
 const renderProperties = [
   [`preact.window-render.eager-derived-offset`, false, false, `offset`],

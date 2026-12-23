@@ -1,6 +1,6 @@
 # PR CI
 
-The PR workflow runs seventeen test jobs independently. Each job builds its
+The PR workflow runs nineteen test jobs independently. Each job builds its
 selected packages and their workspace dependencies before running tests.
 Builds retain pnpm's dependency order; package tests run without that
 ordering. The DB jobs run one Vitest process with two workers. A package job
@@ -10,9 +10,8 @@ line prefixed by its entry.
 
 | Group | Scope |
 | --- | --- |
-| `db-1`, `db-2` | Two Vitest file shards of DB, excluding the replay process suite and the type oracles |
+| `db-1`, `db-2` | Two Vitest file shards of DB, excluding the type oracles |
 | `db-3` | The DB type oracles |
-| `db-replay` | The complete `oracle-replay.test.ts` suite |
 | `ivm-offline` | IVM and offline transactions; explicit test-source typechecks and dependency version checks |
 | `sqlite-core` | SQLite persistence core |
 | `sqlite-adapters` | Browser, Node, Electron, Cloudflare, React Native, Expo, Capacitor, and Tauri persistence |
@@ -83,7 +82,8 @@ persistence. Each builds its dependencies once. Individual suites retain their
 serial execution where a shared database requires it. The receiver groups,
 `adapter-browser-1` to `adapter-browser-6`, run the adapter oracle Chromium
 receivers of `packages/browser-db-sqlite-persistence` as `receiver` entries of
-`scripts/ci-tests.mjs`, one at a time, with the same remainder rule as the
+`scripts/ci-tests.mjs`, and the TrailBase Chromium receiver of
+`packages/trailbase-db-collection` as a config entry, one at a time, with the same remainder rule as the
 package jobs: a new receiver runs in `adapter-browser-3` without an edit. Each
 receiver group should finish in about 30 minutes, and none over 35. The final
 `Run E2E Tests` check requires all groups to succeed. Superseded runs are

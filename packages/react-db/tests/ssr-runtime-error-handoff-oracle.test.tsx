@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the SSR handoff of an ordinary or infinite hook's
+ * runtime-error view, checked on the server HTML, the first hydration view
+ * and the committed browser view. It owns `src/DbProvider.tsx#DbProvider`,
+ * `src/useLiveInfiniteQuery.ts#useLiveInfiniteQuery` and
+ * `src/useLiveQuery.ts#useLiveQuery`.
+ *
+ * ```ts
+ * renderToString(app(server))           // → a readable error result, when the source fails at runtime
+ * hydrateRoot(container, app(browser))  // → a first view with the server's rows and lifecycle flags, after JSON transport, whatever browser preparation did
+ *                                       // → the browser source's own outcome, after React commits its subscription
+ * ```
+ *
  * An ordinary SSR hook renders runtime failures as readable error results.
  * Its first browser view owes those same rows and lifecycle flags, even if
  * browser preparation has already succeeded or failed. After React commits

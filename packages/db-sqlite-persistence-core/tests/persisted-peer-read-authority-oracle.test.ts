@@ -1,4 +1,20 @@
 /**
+ * This oracle owns a persisted Collection's promise about which write a peer
+ * read may make authoritative, through a bounded read, a peer notice, a gap
+ * replay, a reset or a reread, checked on the Collection's rows, row metadata,
+ * status and source receipts once each read settles. It owns the read, replay
+ * and reload methods of `PersistedCollectionRuntime` in `src/persisted.ts`
+ * that each property's `owns` list names, and that module's `begin`, `commit`
+ * and `isEqualReinsert`.
+ *
+ * ```ts
+ * collection.get(key) // → the changed peer row, or no row once the peer deleted it, when a notice or gap reply drains
+ *                     // → the durable row and metadata a bounded read or reset accepted, when a later seed arrives
+ * commit()            // → stays pending while a newer peer baseline reads, when an older peer read completes
+ *                     // → publishes its row, and storage then holds that exact row, when a peer replacement runs
+ * collection.status   // → usable under the replacement claim with no retired metadata, when a claim expires
+ * ```
+ *
  * The cases vary what a peer read can claim during a hold, after a reset,
  * and across a sync run's cleanup. They use controlled storage and peer
  * notices, then compare the real Collection's exposed base and source

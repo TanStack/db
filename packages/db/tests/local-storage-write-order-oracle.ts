@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the persistence order of a LocalStorage Collection's
+ * automatic writes, checked after each handler finishes and at settlement, on
+ * storage, the public rows, and a fresh restore. It owns
+ * `src/local-storage.ts`.
+ *
+ * ```ts
+ * collection.update(`a`, draft) // → when accepted, settles only after every earlier write is decided
+ * collection.delete(`b`)        // → storage holds the author-order fold of a decided prefix, never a later write first
+ * collection.values()           // → after settlement, the author-order fold of the accepted writes
+ * createCollection(localStorageCollectionOptions({ storageKey })) // → a fresh restore of that same fold
+ * ```
+ *
  * LocalStorage automatic writes persist in author order, over every short
  * history.
  *

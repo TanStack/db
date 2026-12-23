@@ -1,13 +1,21 @@
 /**
+ * This oracle owns the values Svelte's `useLiveQuery` exposes after each
+ * source commit and `flushSync()`, read directly, through `$derived` and
+ * through `$effect`, for callback, getter, config, supplied Collection and
+ * `DbClient` inputs. It owns `src/useLiveQuery.svelte.ts#useLiveQuery`.
+ *
+ * ```ts
+ * useLiveQuery((q) => q.from({ row: source })).data            // → the current ordered rows
+ * useLiveQuery((q) => q.from({ row: source }).findOne()).data  // → the first row, or undefined
+ * query.state.get(key)                                         // → the current selected value for that source key
+ * $derived(query.data)                                         // → the same values as a direct read, after each commit
+ * ```
+ *
  * Svelte query consumers expose the current selected values after source
  * commits and flushSync. This oracle checks useLiveQuery through direct reads,
  * derived values and effects, including list/findOne shape and keyed state.
  * It refines the existing framework result contract without choosing wrappers,
  * row identity or structured-clone support as additional API guarantees.
- *
- * useLiveQuery(q => q.from({ row: source })) // -> current ordered rows
- * useLiveQuery(q => q.from({ row: source }).findOne()) // -> first row or undefined
- * query.state.get(key) // -> the current selected value for that source key
  *
  * Authority: the Svelte overview's automatic-update and reactive-getter
  * promises, public result types and conformance/contract.ts. Source rows and

@@ -9,7 +9,7 @@ let activeReceipt: Receipt | undefined
 let reporting = false
 
 fc.installGlobalPlugin(() => ({
-  onAllRunsComplete: (details) => {
+  onAllRunsComplete: (details: fc.RunDetails<unknown>) => {
     // The owner's automatic replay uses the same checker. Its inner check
     // must not recursively produce another completion report.
     if (!activeReceipt || reporting) return

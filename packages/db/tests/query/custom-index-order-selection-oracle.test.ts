@@ -1,4 +1,18 @@
 /**
+ * This oracle owns the promise that an index never changes a bounded ordered
+ * read's result, and that a live query's indexing settings govern its own
+ * output Collection, checked on the public row IDs of direct snapshots and
+ * live queries. It owns `createCollection`, `createLiveQueryCollection`,
+ * `liveQueryCollectionOptions` and the basic and BTree indexes.
+ *
+ * ```ts
+ * source.currentStateAsChanges({ orderBy, limit: 2 })                      // → rows 10 and 20, the two lowest ranks, even with a reverse-order index
+ * createLiveQueryCollection((q) => q.from({ source }).orderBy(({ source }) => source.rank).limit(2)) // → rows 10 and 20, never the reverse index's 30 and 20
+ * source.currentStateAsChanges({ orderBy, limit: 2, optimizedOnly: true }) // → served through a later usable index, when an unusable one was registered first
+ * createLiveQueryCollection({ query, autoIndex: 'eager' })                 // → throws at admission without a defaultIndexType
+ * createLiveQueryCollection({ query, autoIndex, defaultIndexType })        // → the output Collection indexes by these settings; the source's settings are unchanged
+ * ```
+ *
  * An index may choose how to store rows, but it cannot change a query's
  * declared order. For a bounded `orderBy(rank)` query, the public window is
  * the ascending ranks from the source rows, regardless of a manual index's

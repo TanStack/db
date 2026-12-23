@@ -2,6 +2,18 @@
  * # Does the BroadcastChannel leader fallback follow its own requests and
  * releases, including from inside its own gain notification?
  *
+ * This oracle owns the leader election without Web Locks for one tab, checked on
+ * posted messages, `onLeadershipChange`, request results and `isLeader()` after
+ * every action. It owns `BroadcastChannelLeader.ts` and `LeaderElection.ts`.
+ *
+ * ```ts
+ * leader.requestLeadership() // → whether the tab leads one second later; true at once, when it already leads
+ *                            // → the tab leads, claims and sends heartbeats from ten seconds later, when no other tab answers
+ * leader.releaseLeadership() // → no more heartbeats, and onLeadershipChange(false) once, when the tab led
+ *                            // → no leadership claim, when the election was still pending
+ *                            // → no claim or heartbeat, when a listener releases as it is told the tab leads
+ * ```
+ *
  * Law and source: one tab leads outbox processing, and a tab that releases
  * stops leading (docs/guides/offline-transactions.md, "Storage and
  * leadership"; issue #2463). Without Web Locks, BroadcastChannelLeader elects

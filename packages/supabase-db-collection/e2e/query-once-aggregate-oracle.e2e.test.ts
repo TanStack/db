@@ -1,4 +1,23 @@
 /**
+ * This oracle owns `experimental_queryOnce`'s server-aggregate promise and the
+ * filtered ordered-window promise on a local Supabase stack, checked on the
+ * settled results and on the PostgREST requests the client sent. It owns
+ * `src/query-once.ts#experimental_queryOnce`, `src/db.ts#createSupabaseConfig`
+ * and `src/functions.ts#supabaseQueryFn`.
+ *
+ * ```ts
+ * experimental_queryOnce((q) => q.from({ row }).select(({ row }) => ({ total: sum(row.amount) })), supabase)
+ *   // → the same result as queryOnce(query) over the same table state
+ *   // → computed in one PostgREST request, when the query is aggregate-only and its filters push down
+ * createLiveQueryCollection((q) => q.from({ row }).where(predicate).orderBy(({ row }) => row.score).limit(n))
+ *   // → once settled, the first n matching parsed rows, in the query's order
+ * ```
+ *
+ * The shared modules `../tests/query-once-aggregate-oracle.ts` and
+ * `../tests/ordered-window-oracle.ts` state the full laws, models, grammars,
+ * drivers and checks. This receiver reads a real local PostgREST, with
+ * aggregates enabled and `max_rows = 2`.
+ *
  * Server-aggregate oracle for `experimental_queryOnce`.
  *
  * Law: for every query it accepts, `experimental_queryOnce(query, supabase)`
@@ -15,7 +34,8 @@
  *
  * - empty and all-null inputs, where SQL aggregates return `null` or `0`;
  * - columns the collection reads through `parse`, which PostgREST never sees;
- * - `min`/`max`, which TanStack DB computes with JavaScript comparisons;
+ * - `min`/`max`, which TanStack DB computes in its sorting order, so text
+ *   compares by code unit where Postgres uses its collation;
  * - `limit`, `offset`, and `findOne` on the single aggregate row;
  * - a filter PostgREST cannot express, such as `eq(upper(label), 'A')`;
  * - a filter-only subquery source, whose `where` is pushed down too.
@@ -24,8 +44,7 @@
  *
  * - one local Supabase stack (PostgREST with `db_aggregates_enabled`) and one
  *   table;
- * - the aggregates `count`, `sum`, `avg`, `min`, and `max`, with `min` and
- *   `max` only over columns that hold no text (see ORDERABLE_COLUMNS);
+ * - the aggregates `count`, `sum`, `avg`, `min`, and `max`;
  * - small integers and decimals that doubles represent exactly, so the
  *   comparison is exact and does not round averages;
  * - no grouped, joined, or computed queries. Those take TanStack DB's path on
@@ -79,7 +98,7 @@ registerQueryOnceAggregateOracle({
     `src/query-once.ts#experimental_queryOnce`,
     `src/db.ts#createSupabaseConfig`,
   ],
-  limits: `Select aliases only, one local PostgREST table, no text min/max or grouped aggregates.`,
+  limits: `Select aliases only, one local PostgREST table, no grouped aggregates.`,
   receiver,
   timeout: 300_000,
 })
