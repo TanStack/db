@@ -833,6 +833,7 @@ describe(`buildCursor properties`, () => {
     | `and-mixed`
     | `and-selective-first`
     | `and-value-first`
+    | `and-literal-eq-first`
     | `null-eq-3vl`
     | `null-in-3vl`
     | `empty-in`
@@ -858,9 +859,13 @@ describe(`buildCursor properties`, () => {
     createdAt: number | null
   }
 
+  // A read that threw is observed as its error name, so a rejected read fails
+  // the same keys law as a wrong sequence.
+  type SelectiveRead = Array<number | string> | { threw: string }
+
   type SelectiveObservation = {
-    keys: Array<number | string>
-    baselineKeys: Array<number | string> | null
+    keys: SelectiveRead
+    baselineKeys: SelectiveRead | null
     getReads: number
     bucketKeysCalls: number
     hasOrderByIndex: boolean
@@ -889,6 +894,7 @@ describe(`buildCursor properties`, () => {
       `and-mixed`,
       `and-selective-first`,
       `and-value-first`,
+      `and-literal-eq-first`,
       `null-eq-3vl`,
       `null-in-3vl`,
       `empty-in`,
@@ -1000,6 +1006,7 @@ describe(`buildCursor properties`, () => {
         case `and-mixed`:
         case `and-selective-first`:
         case `and-value-first`:
+        case `and-literal-eq-first`:
           return item.status === `open` && item.authorId === firstTarget
         case `null-eq-3vl`:
         case `empty-in`:
@@ -1029,7 +1036,8 @@ describe(`buildCursor properties`, () => {
         plan.predicateKind === `reversed-eq` ||
         plan.predicateKind === `and-mixed` ||
         plan.predicateKind === `and-selective-first` ||
-        plan.predicateKind === `and-value-first`) &&
+        plan.predicateKind === `and-value-first` ||
+        plan.predicateKind === `and-literal-eq-first`) &&
       !plan.autoEager
     const maxGetReads =
       plan.predicateKind === `high-match-small-limit`
@@ -1192,6 +1200,14 @@ describe(`buildCursor properties`, () => {
             new Func(`eq`, [new PropRef([`authorId`]), new Value(firstTarget)]),
             new Func(`eq`, [new PropRef([`status`]), new Value(`open`)]),
           ])
+        // A literal equality conjunct is always true (1 = 1), so the walk must
+        // pass a predicate that names no column before the selective one.
+        case `and-literal-eq-first`:
+          return new Func(`and`, [
+            new Func(`eq`, [new Value(1), new Value(1)]),
+            new Func(`eq`, [new PropRef([`authorId`]), new Value(firstTarget)]),
+            new Func(`eq`, [new PropRef([`status`]), new Value(`open`)]),
+          ])
         case `null-eq-3vl`:
           return new Func(`eq`, [new PropRef([`authorId`]), new Value(null)])
         case `null-in-3vl`:
@@ -1291,24 +1307,26 @@ describe(`buildCursor properties`, () => {
         return origGet(key)
       }
 
-      const actual =
-        col
-          .currentStateAsChanges({
-            where,
-            orderBy: orderSpec,
-            limit: effectiveLimit,
-          })
-          ?.map((c) => c.key) ?? []
+      const readKeys = (
+        target: typeof col,
+      ): SelectiveRead => {
+        try {
+          return (
+            target
+              .currentStateAsChanges({
+                where,
+                orderBy: orderSpec,
+                limit: effectiveLimit,
+              })
+              ?.map((c) => c.key) ?? []
+          )
+        } catch (error) {
+          return { threw: error instanceof Error ? error.name : String(error) }
+        }
+      }
+      const actual = readKeys(col)
 
-      const baselineKeys = baselineCol
-        ? (baselineCol
-            .currentStateAsChanges({
-              where,
-              orderBy: orderSpec,
-              limit: effectiveLimit,
-            })
-            ?.map((c) => c.key) ?? [])
-        : null
+      const baselineKeys = baselineCol ? readKeys(baselineCol) : null
 
       const hasOrderByIndex = [...col.indexes.values()].some(
         (idx) =>
@@ -1324,6 +1342,8 @@ describe(`buildCursor properties`, () => {
         observe(`reach`, `and-selective-first snapshot`)
       } else if (plan.predicateKind === `and-value-first`) {
         observe(`reach`, `and-value-first snapshot`)
+      } else if (plan.predicateKind === `and-literal-eq-first`) {
+        observe(`reach`, `and-literal-eq-first snapshot`)
       } else if (
         plan.predicateKind === `null-eq-3vl` ||
         plan.predicateKind === `null-in-3vl`
@@ -1442,6 +1462,7 @@ describe(`buildCursor properties`, () => {
         `and-conjunct selective snapshot`,
         `and-selective-first snapshot`,
         `and-value-first snapshot`,
+        `and-literal-eq-first snapshot`,
         `nullish 3VL ordered snapshot`,
         `reversed BTree non-selective zero-copy`,
         `high-match small-limit order index wins`,
@@ -1486,6 +1507,16 @@ describe(`buildCursor properties`, () => {
           build: (base): SelectiveSnapshotPlan => ({
             ...base,
             predicateKind: `and-value-first`,
+            limit: 25,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `and-conjunct with a literal equality before the selective authorId`,
+          enters: [`and-literal-eq-first snapshot`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `and-literal-eq-first`,
             limit: 25,
             autoEager: false,
           }),
@@ -1570,6 +1601,23 @@ describe(`buildCursor properties`, () => {
                   value: {
                     ...(entry.value as SelectiveObservation),
                     keys: [-999],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a thrown selective read`,
+        history: { constructed: `and-conjunct with a literal before the selective authorId` },
+        law: `selective snapshot keys`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `snapshot`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveObservation),
+                    keys: { threw: `TypeError` },
                   },
                 }
               : entry,

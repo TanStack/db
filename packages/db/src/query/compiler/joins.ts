@@ -400,13 +400,13 @@ export function processJoins(
           }
         }
 
-        // Track active demand per join tuple (`joinKey`) for stable public
-        // single-tuple representatives (lazy-demand.test.ts), alongside
-        // live raw-instance counts (so compound distinct-secondary tuples drop
+        // Track active demand per join tuple (`joinKey`) for the public
+        // single-tuple representative, its latest arrival
+        // (lazy-demand.test.ts), alongside live raw-instance counts (so compound distinct-secondary tuples drop
         // retired Date instances) and canonical ref-counts for O(|delta|) work.
         const demandWeights = new Map<
           string,
-          { key: unknown; weight: number }
+          { weight: number; demandKey: unknown }
         >()
         const activeKeyRefCounts = new Map<
           string,
@@ -417,9 +417,11 @@ export function processJoins(
           [key: string, value: JoinInputValue]
         > = activePipeline.pipe(
           tap((data) => {
-            const touchedBefore = new Map<
+            // Per touched tuple: the demanded key before the batch, and the one
+            // after its last entry. A positive tuple demands its latest arrival.
+            const touched = new Map<
               string,
-              { wasPositive: boolean; key: unknown }
+              { wasKey: unknown; nowKey: unknown }
             >()
             for (const [
               [joinKey, [, , joinValue]],
@@ -427,19 +429,20 @@ export function processJoins(
             ] of data.getInner()) {
               if (joinValue == null) continue
               const previous = demandWeights.get(joinKey)
-              if (!touchedBefore.has(joinKey)) {
-                touchedBefore.set(joinKey, {
-                  wasPositive: previous !== undefined && previous.weight > 0,
-                  key: previous?.key ?? joinValue,
-                })
-              }
               const nextWeight = (previous?.weight ?? 0) + weight
+              const nowKey = nextWeight > 0 ? joinValue : undefined
+              const seen = touched.get(joinKey)
+              if (seen) {
+                seen.nowKey = nowKey
+              } else {
+                touched.set(joinKey, { wasKey: previous?.demandKey, nowKey })
+              }
               if (nextWeight === 0) {
                 demandWeights.delete(joinKey)
               } else {
                 demandWeights.set(joinKey, {
-                  key: previous?.key ?? joinValue,
                   weight: nextWeight,
+                  demandKey: nowKey,
                 })
               }
             }
@@ -469,13 +472,7 @@ export function processJoins(
               if (pending) pending.delta += step
               else canonicalDeltas.set(canonical, { key, delta: step })
             }
-            for (const [joinKey, info] of touchedBefore) {
-              const current = demandWeights.get(joinKey)
-              const wasKey = info.wasPositive ? info.key : undefined
-              const nowKey =
-                current !== undefined && current.weight > 0
-                  ? current.key
-                  : undefined
+            for (const { wasKey, nowKey } of touched.values()) {
               if (wasKey === nowKey) continue
               if (wasKey !== undefined) moveInstance(wasKey, -1)
               if (nowKey !== undefined) moveInstance(nowKey, 1)

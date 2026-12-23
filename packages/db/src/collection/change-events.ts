@@ -476,15 +476,18 @@ function selectiveEqualityKeys<
   const func = expr as Func<boolean>
   if ((func.name !== `eq` && func.name !== `in`) || func.args.length !== 2)
     return undefined
-  const [a, b] = func.args
+  // The arity check above makes both operands expressions: the builder lowers
+  // every argument, undefined included, to one.
+  const a = func.args[0]!
+  const b = func.args[1]!
   const refArg =
-    a?.type === `ref`
+    a.type === `ref`
       ? a
-      : func.name === `eq` && b?.type === `ref`
+      : func.name === `eq` && b.type === `ref`
         ? b
         : undefined
   const valArg = refArg === a ? b : a
-  if (!refArg || valArg?.type !== `val`) return undefined
+  if (!refArg || valArg.type !== `val`) return undefined
   const propPath = getPropRefPropertyPath(refArg)
   if (
     orderByPath &&
