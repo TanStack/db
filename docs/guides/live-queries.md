@@ -2131,6 +2131,15 @@ collation. Ordered queries then pass `orderBy`, `limit` and string cursors to
 `loadSubset` and page through the backend. TanStack DB does not verify this, and
 a backend with a different order returns the wrong pages.
 
+With [SQLite persistence](./sqlite-persistence.md), a trusted order is not
+supported when the Collection uses a multi-tab coordinator, such as
+`BrowserCollectionCoordinator`, or runs in an Electron renderer. Both send each
+request to another process or tab, and a `compare` function cannot be sent. The
+query's load rejects, and the query moves to `error`. A `gt`, `gte`, `lt` or
+`lte` that takes a collation fails the same way, with or without
+`trustProviderOrder`. An ordered query without `trustProviderOrder` still works
+there, because it sorts its filtered source locally.
+
 ### Ordering by SELECT Fields
 
 When you use `select()` with aggregates or computed values, you can order by those fields using the `$selected` namespace:
