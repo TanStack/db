@@ -453,3 +453,8 @@ db65418f5ce53264fbe8467a8de76f7ea134bd7afad550dbcd0933c52bd1e43c  scripts/packag
 6c6ae7f989e8c5e0b4250ffd636b0bb70198ae1728a18e9bac39ad24fdb37fbc  scripts/package-checks/package-test-receipt-oracle.test.js
 32c412834c916f7f9676dae4a7408cc92771ad67af6a10ddf0bf4093336765bd  scripts/run-oracle-checks.mjs
 ```
+
+Review-fix source revision: `5a6019f03b8cf20e079bdc9ed73314851e2a1a25`. The following record-only
+commit adds this identity; it changes no executable input. Captured and direct
+replay input identity: `983290181f8e`, with no reused evidence in either run.
+The replayed policy-removal mutant fails the same artifact-admission law.
