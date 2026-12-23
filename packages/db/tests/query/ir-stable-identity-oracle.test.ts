@@ -647,7 +647,8 @@ describe(`semantic expression identity`, () => {
 // are two boundaries. Core sends a function boundary as well, for which it
 // builds an equality predicate; two functions of different source text do not
 // tie. Arrays compare element by element. Temporal values compare by their
-// position. A plain object has no content order, and a scan orders a binary
+// position, and an instance of a class with `toJSON()` by its serialized
+// value. A plain object has no content order, and a scan orders a binary
 // value by reference too (an index orders bytes; the boundary follows the
 // scan): core's comparator orders each by its runtime identity, so a plain
 // object or a Uint8Array ties only itself, and two
@@ -663,7 +664,7 @@ describe(`semantic expression identity`, () => {
 // keys must differ; a cursor without a boundary differs from every cursor
 // with one, an undefined boundary included. Two boundaries of one kind that
 // tie ask for the same rows and must share a key. That holds when each
-// request allocates its own Date, Temporal date or array, and for `-0` beside
+// request allocates its own Date, Temporal date, value class or array, and for `-0` beside
 // `0`, and for an array with a hole beside `[undefined]`: the comparator
 // reads the hole as `undefined`. It reads an array by its indexes, so an
 // array whose own iterator yields other values ties the array its indexes
@@ -678,7 +679,7 @@ describe(`semantic expression identity`, () => {
 // first request, or copies it, so a key that drops one field is seen. A
 // symbol, a function and a shared plain object are made once per slot value,
 // so both requests name one reference; an array of one element, a plain
-// object, a Date and a Temporal date are built for each request.
+// object, a Date, a Temporal date and a value class are built for each request.
 type BoundaryKind =
   | `none`
   | `undefined`
@@ -698,6 +699,7 @@ type BoundaryKind =
   | `binary`
   | `shared binary`
   | `Temporal date`
+  | `value class`
   | `array`
   | `cyclic array`
   | `throwing read`
@@ -763,6 +765,7 @@ const boundaryKinds: ReadonlyArray<BoundaryKind> = [
   `binary`,
   `shared binary`,
   `Temporal date`,
+  `value class`,
   `array`,
   `cyclic array`,
   `throwing read`,
@@ -910,6 +913,16 @@ function resolveDemandPair({
   return { first, second: { ...first, [change]: other[change] } }
 }
 
+// Its serialized value names it; `made` differs in every instance.
+class BoundaryRef {
+  static count = 0
+  readonly made = BoundaryRef.count++
+  constructor(private readonly rank: number) {}
+  toJSON(): string {
+    return `ref:${this.rank}`
+  }
+}
+
 function boundaryValue({ kind, value, element }: BoundarySlot): unknown {
   switch (kind) {
     case `none`:
@@ -947,6 +960,8 @@ function boundaryValue({ kind, value, element }: BoundarySlot): unknown {
       return sharedBinaries[value + 2]
     case `Temporal date`:
       return Temporal.PlainDate.from({ year: 2026, month: 1, day: value + 3 })
+    case `value class`:
+      return new BoundaryRef(value)
     case `array`:
       return element === `hole`
         ? new Array<unknown>(1)
@@ -1021,6 +1036,7 @@ function boundaryOrder(slot: BoundarySlot): string {
     case `shared object`:
     case `shared binary`:
     case `Temporal date`:
+    case `value class`:
       return `${slot.kind} ${slot.value}`
     default:
       return `numeric ${slot.value}`
@@ -1234,6 +1250,7 @@ const builtValueKinds = new Set<BoundaryKind>([
   `Date`,
   `invalid Date`,
   `Temporal date`,
+  `value class`,
   `array`,
 ])
 
@@ -1265,6 +1282,9 @@ function boundaryKindStates(pair: DemandPair): Array<string> {
       : []),
     ...(has(({ kind }) => kind === `Temporal date`)
       ? [`a Temporal boundary`]
+      : []),
+    ...(has(({ kind }) => kind === `value class`)
+      ? [`a value class boundary`]
       : []),
     ...(has(({ kind }) => kind === `negative zero`) &&
     has(({ kind, value }) => kind === `number` && value === 0)
@@ -1591,6 +1611,7 @@ describe(`cursor boundary demand identity`, () => {
         `an object boundary`,
         `an array boundary`,
         `a Temporal boundary`,
+        `a value class boundary`,
         `a negative zero beside a zero`,
         `a boundary whose read throws`,
         `predicates built from a boundary whose read throws`,
@@ -1843,6 +1864,20 @@ describe(`cursor boundary demand identity`, () => {
           ],
           build: (base): BoundaryHistory => ({
             first: { kind: `Temporal date`, value: base.first.value },
+            second: base.second,
+            copy: true,
+          }),
+        },
+        {
+          // Each request builds its instance; the scan comparator orders the
+          // two by their one serialized value.
+          name: `a value class and its copy`,
+          enters: [
+            `a boundary and a separately built copy`,
+            `a value class boundary`,
+          ],
+          build: (base): BoundaryHistory => ({
+            first: { kind: `value class`, value: base.first.value },
             second: base.second,
             copy: true,
           }),
