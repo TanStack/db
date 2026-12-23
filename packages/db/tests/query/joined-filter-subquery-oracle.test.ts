@@ -52,6 +52,7 @@ import {
   count,
   createLiveQueryCollection,
   eq,
+  groupKeys,
   isUndefined,
   max,
   not,
@@ -87,6 +88,7 @@ const fullSourceShapes = [
   `offset`,
   `join`,
   `group`,
+  `group-keys`,
   `fn-where`,
   `fn-select`,
   `fn-having`,
@@ -208,6 +210,11 @@ function visibleRuns(
       return visible
         .groupBy(({ run }) => run.seekId)
         .select(({ run }) => ({ k: run.seekId, runs: count(run.id) }))
+    case `group-keys`:
+      // No aggregate, so only the grouping itself disqualifies this shape.
+      return visible
+        .groupBy(groupKeys(({ run }) => run.seekId))
+        .select(({ run }) => ({ k: run.seekId }))
     case `fn-where`:
       return new Query()
         .from({ run: source })
@@ -308,7 +315,7 @@ describe(`ordered window filtered through a joined subquery`, () => {
     law: {
       statement: `A filter through a LEFT join to a subquery that only filters and projects one collection pages its root source; any other subquery keeps the full-source read, and both publish the same window.`,
       authority: `query/live/ARCHITECTURE.md: Ordered requests, continuation, and recovery.`,
-      limits: `Two existence checks by twelve subquery shapes over one window; joined-demand scheduling belongs to ordered-work.work-joined-plan.`,
+      limits: `Two existence checks by thirteen subquery shapes over one window; joined-demand scheduling belongs to ordered-work.work-joined-plan.`,
     },
     owns: ['src/query/compiler/order-by.ts#processOrderBy'],
     histories: subqueryCases,
