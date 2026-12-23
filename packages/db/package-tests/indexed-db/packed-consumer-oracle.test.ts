@@ -128,11 +128,30 @@ console.log(JSON.stringify(result))
       stderr: result.stderr.trim(),
     })
     if (result.status === 0) {
-      observe(
-        'reach',
-        typeof history.key === 'number' ? 'number key' : 'string key',
-      )
-      observe('reach', history.retain ? 'populated reopen' : 'empty reopen')
+      const output: unknown = JSON.parse(result.stdout)
+      if (
+        output &&
+        typeof output === 'object' &&
+        'initial' in output &&
+        Array.isArray(output.initial)
+      ) {
+        const row: unknown = output.initial[0]
+        if (row && typeof row === 'object' && 'id' in row) {
+          if (typeof row.id === 'number') observe('reach', 'number key')
+          if (typeof row.id === 'string') observe('reach', 'string key')
+        }
+      }
+      if (
+        output &&
+        typeof output === 'object' &&
+        'reopened' in output &&
+        Array.isArray(output.reopened)
+      ) {
+        observe(
+          'reach',
+          output.reopened.length === 0 ? 'empty reopen' : 'populated reopen',
+        )
+      }
     }
   } finally {
     writeFileSync(manifestPath, original)
@@ -148,7 +167,7 @@ oracleProperty({
     authority:
       'docs/collections/indexed-db-collection.md: Mutations and Utilities; the former packed-consumer integration test; ESM-only packaging decision, 2026-12-23.',
     limits:
-      'One row, string/number keys, sequential settled writes, fake-indexeddb, and the current Node runtime; no native browser or concurrent writers.',
+      'One row, printable ASCII strings up to 12 code units and integer keys from -2 through 2, sequential settled writes, fake-indexeddb, and current Node; no native browser or concurrent writers.',
   },
   owns: ['src/index.ts'],
   histories: {

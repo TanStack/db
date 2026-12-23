@@ -112,12 +112,15 @@ function source(history: History) {
     `{ id: ${literal[history.key]}, [${field}]: ${literal[kind]} }`
   const rowType = (kind: Kind) => `{ id: ${history.key}; ${field}: ${kind} }`
   const lines = [
-    "import { createCollection, createIndexedDB, indexedDBCollectionOptions, type IndexedDBCollectionUtils } from '@tanstack/db'",
+    "import { createCollection, createIndexedDB, indexedDBCollectionOptions } from '@tanstack/db'",
+    "import type { StandardSchemaV1 } from '@standard-schema/spec'",
     `type Row = ${rowType(history.value)}`,
-    `declare const utils: IndexedDBCollectionUtils<{ id: ${history.key}; date: Date }, { id: ${history.key}; date: string }>`,
+    `declare const schema: StandardSchemaV1<{ id: ${history.key}; date: string }, { id: ${history.key}; date: Date }>`,
     'async function consumer() {',
     "const db = await createIndexedDB({ name: 'typed', version: 1, stores: ['rows'] })",
     `const collection = createCollection(indexedDBCollectionOptions<Row, ${history.key}>({ db, name: 'rows', getKey: row => row.id }))`,
+    `const configured = createCollection(indexedDBCollectionOptions({ db, name: 'rows', schema, getKey: row => row.id }))`,
+    'const utils = configured.utils',
   ]
   const labels = new Map<number, string>()
   for (const [index, candidate] of candidates.entries()) {
@@ -156,7 +159,10 @@ function source(history: History) {
 function compileConsumer(
   history: History,
   observe: (checkpoint: string, value: unknown) => void,
-  fault: 'none' | 'schema-output-as-input' = 'none',
+  fault:
+    | 'none'
+    | 'schema-output-as-input'
+    | 'schema-overload-output-as-input' = 'none',
 ) {
   const input = join(consumer.root, 'types.mts')
   const generated = source(history)
@@ -165,19 +171,25 @@ function compileConsumer(
     'node_modules/@tanstack/db/dist/esm/indexed-db.d.ts',
   )
   const original =
-    fault === 'schema-output-as-input'
-      ? readFileSync(declarationPath, 'utf8')
-      : undefined
+    fault === 'none' ? undefined : readFileSync(declarationPath, 'utf8')
   try {
     if (original !== undefined) {
-      const signature = 'importData: (items: Array<TInsertInput>)'
-      if (original.split(signature).length !== 2)
+      const signature =
+        fault === 'schema-output-as-input'
+          ? 'importData: (items: Array<TInsertInput>)'
+          : 'IndexedDBCollectionUtils<InferSchemaOutput<T>, InferSchemaInput<T>>'
+      const count = fault === 'schema-output-as-input' ? 1 : 2
+      if (original.split(signature).length !== count + 1)
         throw new Error(
-          'The schema-input mutant must match exactly one declaration',
+          'The schema-input mutant must match its public declaration boundary',
         )
+      const replacement =
+        fault === 'schema-output-as-input'
+          ? 'importData: (items: Array<TItem>)'
+          : 'IndexedDBCollectionUtils<InferSchemaOutput<T>, InferSchemaOutput<T>>'
       writeFileSync(
         declarationPath,
-        original.replace(signature, 'importData: (items: Array<TItem>)'),
+        original.replaceAll(signature, replacement),
       )
     }
     writeFileSync(input, generated.text)
@@ -220,9 +232,7 @@ function compileConsumer(
         })
         .sort(),
     )
-    observe('reach', history.mode)
-    observe('reach', `${history.key} key`)
-    observe('reach', `${history.value} field`)
+    recordCompilerReach(program, input, history.field, observe)
   } finally {
     try {
       rmSync(input, { force: true })
@@ -230,6 +240,93 @@ function compileConsumer(
       if (original !== undefined) writeFileSync(declarationPath, original)
     }
   }
+}
+
+// Reach comes from the compiler's resolved ESM module, selected resolver and
+// the public Collection.get signature. Authored labels alone supply no reach.
+function recordCompilerReach(
+  program: ts.Program,
+  input: string,
+  field: string,
+  observe: (checkpoint: string, value: unknown) => void,
+): void {
+  const sourceFile = program.getSourceFile(input)
+  if (!sourceFile) return
+  const checker = program.getTypeChecker()
+  const imported = sourceFile.statements.find(
+    (statement): statement is ts.ImportDeclaration =>
+      ts.isImportDeclaration(statement) &&
+      ts.isStringLiteral(statement.moduleSpecifier) &&
+      statement.moduleSpecifier.text === '@tanstack/db',
+  )
+  const resolved =
+    imported &&
+    checker
+      .getSymbolAtLocation(imported.moduleSpecifier)
+      ?.declarations?.some((declaration) =>
+        declaration
+          .getSourceFile()
+          .fileName.replaceAll('\\', '/')
+          .endsWith('/node_modules/@tanstack/db/dist/esm/index.d.ts'),
+      )
+  if (!resolved) return
+  observe('reach', 'ESM declarations resolved')
+  const modes = new Map<ts.ModuleResolutionKind, History['mode']>([
+    [ts.ModuleResolutionKind.Node16, 'Node16'],
+    [ts.ModuleResolutionKind.NodeNext, 'NodeNext'],
+    [ts.ModuleResolutionKind.Bundler, 'Bundler'],
+  ])
+  const mode = modes.get(program.getCompilerOptions().moduleResolution!)
+  if (mode) observe('reach', mode)
+  let collection: ts.VariableDeclaration | undefined
+  let schemaOptions: ts.CallExpression | undefined
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'collection'
+    )
+      collection = node
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.name.text === 'configured' &&
+      node.initializer &&
+      ts.isCallExpression(node.initializer)
+    ) {
+      const options = node.initializer.arguments[0]
+      if (options && ts.isCallExpression(options)) schemaOptions = options
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sourceFile)
+  if (
+    schemaOptions &&
+    checker
+      .getResolvedSignature(schemaOptions)
+      ?.declaration?.getSourceFile()
+      .fileName.replaceAll('\\', '/')
+      .endsWith('/node_modules/@tanstack/db/dist/esm/indexed-db.d.ts')
+  )
+    observe('reach', 'configured schema overload resolved')
+  if (!collection) return
+  const collectionType = checker.getTypeAtLocation(collection.name)
+  const get = collectionType.getProperty('get')
+  const signature =
+    get &&
+    checker.getTypeOfSymbolAtLocation(get, collection).getCallSignatures()[0]
+  const parameter = signature?.parameters[0]
+  if (!signature || !parameter) return
+  const key = checker.getTypeOfSymbolAtLocation(parameter, collection)
+  if (key.flags & ts.TypeFlags.StringLike) observe('reach', 'string key')
+  if (key.flags & ts.TypeFlags.NumberLike) observe('reach', 'number key')
+  const row = checker.getNonNullableType(signature.getReturnType())
+  const property = row.getProperty(field)
+  if (!property) return
+  const value = checker.getTypeOfSymbolAtLocation(property, collection)
+  if (value.flags & ts.TypeFlags.StringLike) observe('reach', 'string field')
+  if (value.flags & ts.TypeFlags.NumberLike) observe('reach', 'number field')
+  if (value.flags & ts.TypeFlags.BooleanLike) observe('reach', 'boolean field')
 }
 
 const law = 'packed ESM type domains'
@@ -276,6 +373,8 @@ oracleProperty({
       },
     })),
     states: [
+      'ESM declarations resolved',
+      'configured schema overload resolved',
       'Node16',
       'NodeNext',
       'Bundler',
@@ -288,7 +387,13 @@ oracleProperty({
     constructed: [
       {
         name: 'Node16 string keys',
-        enters: ['Node16', 'string key', 'string field'],
+        enters: [
+          'ESM declarations resolved',
+          'configured schema overload resolved',
+          'Node16',
+          'string key',
+          'string field',
+        ],
         build: (base): History => ({
           ...base,
           mode: 'Node16',
@@ -298,7 +403,13 @@ oracleProperty({
       },
       {
         name: 'NodeNext number keys',
-        enters: ['NodeNext', 'number key', 'number field'],
+        enters: [
+          'ESM declarations resolved',
+          'configured schema overload resolved',
+          'NodeNext',
+          'number key',
+          'number field',
+        ],
         build: (base): History => ({
           ...base,
           mode: 'NodeNext',
@@ -308,7 +419,12 @@ oracleProperty({
       },
       {
         name: 'Bundler ESM',
-        enters: ['Bundler', 'boolean field'],
+        enters: [
+          'ESM declarations resolved',
+          'configured schema overload resolved',
+          'Bundler',
+          'boolean field',
+        ],
         build: (base): History => ({
           ...base,
           mode: 'Bundler',
@@ -335,7 +451,13 @@ oracleProperty({
         .filter((entry) => entry.checkpoint === 'reach')
         .map((entry) => entry.value)
         .sort(),
-      [history.mode, `${history.key} key`, `${history.value} field`].sort(),
+      [
+        'ESM declarations resolved',
+        'configured schema overload resolved',
+        history.mode,
+        `${history.key} key`,
+        `${history.value} field`,
+      ].sort(),
     ) ??
     pass,
   calibrations: [
@@ -357,8 +479,17 @@ oracleProperty({
       driver: (history, observe) =>
         compileConsumer(history, observe, 'schema-output-as-input'),
     },
+    {
+      name: 'configured schema overload cannot import its output domain',
+      law,
+      history: { constructed: 'Node16 string keys' },
+      driver: (history, observe) =>
+        compileConsumer(history, observe, 'schema-overload-output-as-input'),
+    },
     ...(
       [
+        ['ESM declarations resolved', 'Node16 string keys'],
+        ['configured schema overload resolved', 'Node16 string keys'],
         ['Node16', 'Node16 string keys'],
         ['string key', 'Node16 string keys'],
         ['string field', 'Node16 string keys'],

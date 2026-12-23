@@ -1,13 +1,16 @@
 # ESM packaging receivers, 2026-12-23
 
-Base: `2a58e5947b0b5c5b4c562e3c7a987c6420149103`. This record identifies the uncommitted oracle inputs by their
-SHA-256 digests below. It covers the removal of CommonJS package builds and
+Base: `2a58e5947b0b5c5b4c562e3c7a987c6420149103`. Initial reviewed source head:
+`113ea7a735df910b33a7810b243c7a3198c60981`, including its package manifests
+and Vite build configurations. The original oracle inputs have the SHA-256
+digests below. It covers the removal of CommonJS package builds and
 exports, and the conversion of the two mixed-format packaging tests to oracles.
 
 ## Contract and authority
 
 The maintainer requested ESM-only packages on 2026-12-23. CommonJS builds,
-`require` export conditions, and CommonJS declaration rewriting are retired.
+runtime JavaScript `require` export conditions, and CommonJS declaration
+rewriting are retired.
 The ESM guarantees remain unchanged:
 
 - For every generated scalar row, settled insert/update and optional deletion
@@ -178,4 +181,275 @@ pnpm size:compare --packages db --files
 627c874db618ea2a055c43d0acb99c3e9ef527bd81d3932479d1b48963ba2192  packages/db/package-tests/indexed-db/portable-declarations-oracle.test.ts
 b4bc657bf5e5ddd89e19ce253446b010ad1a072063ceda7c47ce559f79d88e47  packages/db/package-tests/indexed-db/packed-consumer.ts
 2a4676121baeaf9b6c4afd9f0aa38ab41eb2f1cfe84ce3a67ebc7083207e7560  scripts/check-indexed-db-package.mjs
+```
+
+## Review follow-up
+
+This entry supplements the initial results above. Those results describe
+`113ea7a735df910b33a7810b243c7a3198c60981`; they do not validate the later
+oracle and runner changes described here.
+
+The ORC-004 alphabet claim above was incorrect. The installed fast-check
+4.11.0 default `fc.string` generates printable ASCII. A seed-1 sample of 5,000
+strings contained 501 empty strings and no code units outside U+0020–U+007E.
+The runtime receiver now states that actual domain explicitly. The initial
+reach labels also came from histories; the repaired receiver derives key
+types and reopened occupancy from observed rows. The type receiver derives
+reach from actual ESM declaration resolution and the public `Collection.get`
+signature, and obtains schema utilities through the configured factory path.
+
+The package gzip/Brotli decrease above is caused by externalizing Pacer Lite,
+whose inlining exception served CommonJS consumers. It is not an application
+size saving: all measured application scenarios ship identical bytes. ESM
+consumers now resolve the existing declared `@tanstack/pacer-lite` dependency.
+
+Review probes found three CI integration failures on actual candidate builds:
+the deleted CJS path gives `MODULE_NOT_FOUND`, requiring the packed ESM main
+gives `ERR_REQUIRE_ESM`, and the extracted fixture without Pacer Lite gives
+`ERR_MODULE_NOT_FOUND`. CI now uses an installed tarball consumer with the
+complete runtime dependency closure and a package-specifier ESM import. Its
+db-1 packaging checks use the same gap runner as the package command.
+
+The receipt oracle extends the complete-execution requirement from AGENTS.md.
+It varies omitted/duplicate/unknown files, per-file errors, test counts,
+exclusions, nondeterminism, incomplete typechecks and tool status. On the
+unchanged gate, report `receipt-red-fixed-loader` fails 20 of 45 registrations,
+including the omitted-oracle and ordinary-file-error histories. This is RED
+at the child-exit comparison; the earlier loader refusal is not RED evidence.
+The repaired gate requires every expected file exactly once, no skipped tests,
+no failures or exclusions, and successful typechecking of both TS oracles.
+
+The artifact oracle enforces the already-adopted ESM-only distribution rule.
+It distinguishes a valid ESM package from runtime `require` exports and stray
+CommonJS JavaScript/declarations, while retaining JSON asset exports. Positive
+ESM consumer checks alone accepted all of these wrong distributions. This
+additional owner judges the packed build-check boundary; the barrel's zero
+mutation sites remain no evidence about manifest/build policy.
+
+The receiving scope remains Node/fake-indexeddb and the current compiler.
+The unchanged browser smoke uses its own fixed expected values; it supplies
+no generated or shared-model receiving claim for the new properties. Its
+potential drift from the primary persistence owner remains a limit of that
+separate witness, rather than evidence of generated browser conformance.
+
+## Final review-fix evidence
+
+The review-fix source revision and its input digests are recorded in the
+following entry. The three independent reviews covered source head
+`113ea7a735df910b33a7810b243c7a3198c60981`: GPT-6.1 Sol, GPT-6.2 Sol and Claude
+Opus 5.5. The requested Astra, Opus 5.6 and Gemini alternatives could not run
+because of model access or provider-budget failures. The maintainer approved
+using accessible alternatives. The fixes after those reviews were checked
+with the probes and oracle runs below.
+
+- **Law:** retain the ESM persistence/type domains, enforce ESM-only packed
+  output, and admit only complete oracle/typecheck receipts. The packaging
+  checker also retains its existing metadata/declaration rejection, child
+  failure information and ownership of its temporary output. No package law
+  besides the approved retirement of CJS is changed.
+- **Reach:** runtime key/reopen states come from returned rows. Type states come
+  from resolved ESM declarations, the actual configured-schema overload and
+  public Collection signatures. Both TS campaigns require their constructed
+  states with five bases per construction. The validation-tool campaigns
+  likewise retain five bases and 25 generated histories; their states come
+  from delivered receipts, archive inputs and child diagnostics.
+- **RED:** report `d565338d1349` rejects the unchanged receipt gate at the
+  command-exit comparison. Corrected-fixture report `b729000ee458` rejects the
+  unchanged artifact checker for runtime require exports and all three legacy
+  output forms, while every clean ESM construction passes. An earlier
+  node-only export fixture omitted a bundler fallback; that setup defect was
+  repaired and is excluded from RED evidence.
+- **GREEN:** the final full validation-tool report `e0d557440956`, seed
+  20261223, passes all 76 artifact and 77 receipt registrations, without skips
+  or nondeterminism. The final package command passes 25 runtime, 33 type and
+  three unchanged pack-hook registrations in report `c1f7e3df7581`; both TS
+  oracle files typecheck without diagnostics, exclusions or uncovered files.
+- **Mutant:** all 113 automatic mutants in the three validation scripts are
+  killed in `e0d557440956`, with zero gaps. No timeout is counted as a kill.
+  The configured-schema overload mutant is rejected by the compiler-domain
+  comparison, while a focused probe confirms that the former detached generic
+  consumer accepts that mutant. Runtime damaged-entry/stale-write and direct
+  schema-interface mutations remain bound calibrations.
+- **Limits:** generated runtime receiving remains current Node/fake-indexeddb,
+  one settled row, printable ASCII strings up to 12 code units and integer
+  keys −2 through 2. Type receiving remains the current compiler, three ESM
+  resolvers, required scalar fields and a string-to-Date schema. The validation
+  tools use POSIX Node, controlled pack status/archives and real publint/ATTW;
+  the 27 workspace checks separately receive real pnpm packing. No generated
+  native-browser, arbitrary-schema, concurrent-writer or registry-selection
+  claim follows from these results.
+
+The validation-tool grammar varies package/subpath suffixes 0–99,
+JavaScript values −100–100, export-map/array/nesting/subpath/JSON-asset choices,
+module/declaration defects and successful/failed/signaled/unavailable packing.
+The receipt grammar varies all three file targets, passing counts 1–40,
+composed receipt defects, tool status 0/17 and unavailable-tool outcomes.
+Every old construction, fixed history, seed and run budget remains. These
+small process histories use `fc.noShrink`: the complete input is the failure
+witness, and no generated input is excluded. This avoids repeated process
+startup during reduction under the gap tool's ten-second mutant limit.
+
+The first full tool check found 47 gaps. The repair added missing generator
+axes and observations, then removed duplicate array traversal, an unnecessary
+success sentinel, captured-output modes and forced removal of an exclusively
+owned directory. A later check isolated three blind spots: false termination
+messages, an output path coerced to `undefined` that writes into the caller's
+package, and a metadata defect only publint rejects. The final check observes
+those effects and kills their mutants. A single fixed metadata receiving
+history supplements constructed reach so that the tool's scheduling budget
+cannot end before an installed validator runs.
+
+A separate order probe rejects an artifact with both an invalid module field
+and a broken declaration under either validator order. The errors differ.
+The independent model therefore supplies the set of applicable causes, as
+AGENTS.md's implementation-freedom rule requires. It does not copy the
+production short circuit. An overlapping-defects construction and an
+unrelated-error calibration preserve that distinction.
+
+Other final checks pass: both unchanged build-check regressions, all 27 public
+packed package checks, the installed ESM smoke, minified API, SSR bundle and
+production-error erasure. The built-dist gap run passes all 5,105 runtime
+registrations. Its default package rootDir reports TS6059 for the existing
+cross-package cold-IR receiver. A focused project with repository rootDir
+checks the same four dist oracle files and their imports successfully, without
+suppressing diagnostics. The initial workspace build, real Electron bridge and
+size results above remain applicable because the review fixes change tooling,
+receiver observations and one production comment. The package-size delta is
+Pacer Lite externalization; every measured application scenario is unchanged.
+
+The two initial models remain stateless (ORC-008), with actual runtime/compiler
+receiving observations (ORC-005/009/015). The new receipt and artifact models
+are also stateless. Their defect axes distinguish omission, wrong format,
+wrong validator, lost diagnostics and leaked or overwritten files
+(ORC-004/006/013). Their controlled packer premise is explicit and receives
+real-packer evidence in the 27 public checks (ORC-014). All files register
+through oracleProperty, and fixed histories use the same model, production
+driver and comparison (ORC-016). Checked-JavaScript typechecking runs before
+the root tool command; both TS receiver files are covered by DB's tsconfig.
+The earlier ORC-001–016 controls remain, with these corrections and additions.
+The design-grammar trigger from multiple gaps in the validation functions was
+applied to their inputs, admission, failure information and resource release.
+
+## Final normal campaigns and replay
+
+The final normal commands leave the random seed unset: package report
+`c1f7e3df7581` and validation-tool report `cd427c514b55` pass all 61 and 153
+registrations, respectively. The root command's explicit checked-JavaScript
+compilation passes before its gap check.
+
+A source-level authored mutant removes the ESM-only policy call and restores
+CommonJS admission. It is killed at `artifact check`, law `ESM-only
+distribution`, in the captured run and in a fresh direct replay. Both runs use
+seed 3, path `0`, property `package-tests.esm-artifact`, and unit `random seed:
+generated`, with the evidence store disabled. The first invocation omitted the
+CLI seed option and failed during setup; it is excluded. The successful replay
+passes `--seed 3` as well as the framework replay selectors.
+
+```json
+{
+  "id": "restore-commonjs-admission",
+  "source": "scripts/check-built-package.mjs",
+  "find": "    checkEsmTarball(tarball)",
+  "replace": "    void tarball",
+  "intent": "Restore the original build check's acceptance of CommonJS distribution artifacts",
+  "author": "Codex root, self-generated from the reviewed policy gap"
+}
+```
+
+For a direct replay, place that JSON in a directory and use:
+
+```sh
+TANSTACK_DB_ORACLE_PATH=0 \
+TANSTACK_DB_ORACLE_PROPERTY=package-tests.esm-artifact \
+TANSTACK_DB_ORACLE_UNIT='random seed: generated' \
+pnpm exec oracle-gaps start --env-prefix TANSTACK_DB_ORACLE --package . \
+  --config scripts/package-checks.vitest.config.mjs \
+  --source scripts/check-built-package.mjs --seed 3 --contexts 2 \
+  --mutants /path/to/mutants --only authored:restore-commonjs-admission \
+  --no-store --test-timeout 600000
+```
+
+The exact reviewed receipt gate also incorrectly accepts 25 of 25 generated
+receipts in each of 11 isolated invalid regimes: omitted/duplicate/unknown
+files, file failures, exclusions, skipped tests, nondeterminism and four
+incomplete typecheck regimes. That is 275/275 (100%) within these declared
+invalid regimes, with varied file targets and passing counts at seeds
+20261223–20261233. It is not an estimate of their frequency in real CI.
+The new generated receipt law rejects these regimes and their compositions.
+
+Reach below sums constructed and generated histories in each final normal
+campaign, excluding fixed histories, calibrations and determinism units.
+
+| Receiver | State | Fixed campaign | Fresh random campaign |
+| --- | --- | ---: | ---: |
+| `indexeddb.package.esm-persistence` | empty reopen | 20 | 26 |
+| `indexeddb.package.esm-persistence` | number key | 19 | 16 |
+| `indexeddb.package.esm-persistence` | populated reopen | 25 | 19 |
+| `indexeddb.package.esm-persistence` | string key | 26 | 29 |
+| `indexeddb.package.esm-types` | Bundler | 12 | 18 |
+| `indexeddb.package.esm-types` | ESM declarations resolved | 40 | 40 |
+| `indexeddb.package.esm-types` | Node16 | 16 | 11 |
+| `indexeddb.package.esm-types` | NodeNext | 12 | 11 |
+| `indexeddb.package.esm-types` | boolean field | 12 | 16 |
+| `indexeddb.package.esm-types` | configured schema overload resolved | 40 | 40 |
+| `indexeddb.package.esm-types` | number field | 13 | 11 |
+| `indexeddb.package.esm-types` | number key | 20 | 20 |
+| `indexeddb.package.esm-types` | string field | 15 | 13 |
+| `indexeddb.package.esm-types` | string key | 20 | 20 |
+| `package-tests.complete-receipt` | command error | 9 | 8 |
+| `package-tests.complete-receipt` | duplicate file | 8 | 6 |
+| `package-tests.complete-receipt` | empty registration | 7 | 8 |
+| `package-tests.complete-receipt` | excluded file | 8 | 7 |
+| `package-tests.complete-receipt` | failed test | 9 | 6 |
+| `package-tests.complete-receipt` | file error | 7 | 5 |
+| `package-tests.complete-receipt` | nondeterministic | 9 | 7 |
+| `package-tests.complete-receipt` | omitted file | 15 | 11 |
+| `package-tests.complete-receipt` | provisional | 12 | 5 |
+| `package-tests.complete-receipt` | receipt delivered | 98 | 91 |
+| `package-tests.complete-receipt` | skipped test | 6 | 5 |
+| `package-tests.complete-receipt` | skipped typecheck | 7 | 7 |
+| `package-tests.complete-receipt` | tool missing | 12 | 19 |
+| `package-tests.complete-receipt` | type error | 8 | 6 |
+| `package-tests.complete-receipt` | unchecked oracle | 10 | 6 |
+| `package-tests.complete-receipt` | uncovered oracle | 11 | 6 |
+| `package-tests.complete-receipt` | unknown file | 6 | 6 |
+| `package-tests.esm-artifact` | CJS declarations | 5 | 5 |
+| `package-tests.esm-artifact` | CJS directory | 7 | 6 |
+| `package-tests.esm-artifact` | CJS file | 7 | 5 |
+| `package-tests.esm-artifact` | ESM only | 41 | 41 |
+| `package-tests.esm-artifact` | JSON asset | 39 | 43 |
+| `package-tests.esm-artifact` | array fallback | 8 | 7 |
+| `package-tests.esm-artifact` | broken declarations | 5 | 5 |
+| `package-tests.esm-artifact` | broken module field | 11 | 11 |
+| `package-tests.esm-artifact` | failed pack | 15 | 13 |
+| `package-tests.esm-artifact` | main without export map | 24 | 26 |
+| `package-tests.esm-artifact` | missing packer | 9 | 12 |
+| `package-tests.esm-artifact` | nested conditions | 26 | 24 |
+| `package-tests.esm-artifact` | overlapping package defects | 7 | 6 |
+| `package-tests.esm-artifact` | public subpath | 21 | 25 |
+| `package-tests.esm-artifact` | runtime require | 10 | 11 |
+| `package-tests.esm-artifact` | signaled pack | 11 | 12 |
+
+## Review-fix input identity
+
+The package manifests, Vite configurations and installed dependency lock remain
+those at initial source head `113ea7a735df910b33a7810b243c7a3198c60981`. The
+review-fix source commit is recorded below after its creation. These digests
+identify every changed executable source/driver/config input of the follow-up.
+
+```text
+505bae43e1ab1246bf9100e81e80cbbb37d62f6edd3211b57017661647272a92  .github/workflows/pr.yml
+f9d1fa0bef066cee91c0adaf3ef5aa0a37594705119eb361fb91dd9248f15851  packages/db/package-tests/indexed-db/packed-consumer-oracle.test.ts
+58dca52e7a5225b15eb25f94771602096421d69c084d6f060f616dc9b3a13f0c  packages/db/package-tests/indexed-db/portable-declarations-oracle.test.ts
+3a466fcec6331309bba3bb597c71ed0714ac70b301b6ef230b931b1a9b845f1c  packages/db/package-tests/indexed-db/packed-consumer.ts
+5b037f4e9e87abbc95476ecbede50e8d1247571a6bfcf766a3599b640c746428  packages/db/src/collection/validate-config.ts
+143f4babf08dac34ed12972a8dd14d814706bd9cddf6ebe1717955cb2e1ade39  scripts/check-built-package.mjs
+209c1d28244335721f95aa1dfbf23f015bd4f5bdd5fea19466b47a73fe3f0022  scripts/check-indexed-db-package.mjs
+7bec31270300da022a25038af45522cf574a85597d7acc70ca083a886531b073  scripts/ci-tests.mjs
+b9b4e4d38015ae27d4d9d95d138a20fe3acb3e1928986b4e0ae12e5f764bd534  scripts/check-package-checks.mjs
+8eb043389db053adbc4d91e561bf4d2483fd8ef529ea6c372151aa5bab520dd8  scripts/check-packed-db.ts
+db65418f5ce53264fbe8467a8de76f7ea134bd7afad550dbcd0933c52bd1e43c  scripts/package-checks.vitest.config.mjs
+21d61597bc7a1fc9a2488d552c0a40cf98068d00a44f408eaca11265f49c4989  scripts/package-checks/esm-artifact-oracle.test.js
+6c6ae7f989e8c5e0b4250ffd636b0bb70198ae1728a18e9bac39ad24fdb37fbc  scripts/package-checks/package-test-receipt-oracle.test.js
+32c412834c916f7f9676dae4a7408cc92771ad67af6a10ddf0bf4093336765bd  scripts/run-oracle-checks.mjs
 ```

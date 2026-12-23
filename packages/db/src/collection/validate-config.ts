@@ -80,8 +80,8 @@ export function validateCollectionConfig(config: unknown): void {
   const configObj = config as Record<string, unknown>
 
   // Adapter metadata is valid. Warn only when an extra key is likely a typo.
-  // The guard keeps the typo search and its text out of a CommonJS production
-  // bundle, which cannot drop this module.
+  // The guard keeps the typo search and its text out of production bundles
+  // even when their imports retain this module.
   if (devBuild() && process.env.NODE_ENV !== `production`)
     for (const key of Object.keys(configObj)) {
       if (KNOWN_CONFIG_KEYS.has(key) || key.startsWith(`_`)) continue

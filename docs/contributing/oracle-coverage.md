@@ -7130,6 +7130,30 @@ records calibration, validation and the remaining limits.
   Tarball overrides fix the installed dependency closure; registry range
   selection, older Node/tool versions and every public export remain outside
   these packaging receivers.
+  The type receiver obtains schema utilities from the actual configured
+  `createCollection(indexedDBCollectionOptions({ schema, ... }))` overloads;
+  overload and direct-interface input/output swaps are separate calibrations.
+  Runtime reach comes from returned rows; type reach comes from ESM declaration
+  and configured-schema overload resolution and public Collection signatures,
+  rather than history labels.
+
+The separate packaging-check owners under `scripts/package-checks/` judge
+the validation boundary. `package-test-receipt-oracle.test.js` owns
+`scripts/check-indexed-db-package.mjs` and `scripts/run-oracle-checks.mjs`:
+only complete, clean gap receipts and required typechecks permit success.
+`esm-artifact-oracle.test.js` owns `scripts/check-built-package.mjs`: packed
+JavaScript distributions reject runtime require exports and CommonJS output,
+while JSON assets remain legal. Its controlled packer delivers real tar bytes
+to the actual checker and real publint/ATTW tools. Generated histories cross
+array/nested exports, blocked paths, a missing export map, invalid module fields
+and declarations, tool failures/signals/launch errors, input preservation and
+temporary-output cleanup. Multiple defects permit any applicable validation
+error; isolated constructions require each validator independently. Real pnpm
+packing remains in the workspace's public package checks.
+Both use fixed/random campaigns with seed
+20261223 and 25 generated histories. CI invokes their dedicated gap runner;
+the root command explicitly typechecks their checked JavaScript. They do not
+claim runtime or compiler conformance for every workspace package.
 
 The ordinary local Playwright WebKit profile rejects Blob preparation with
 `UnknownError`; its two Blob-containing cells require exact rejection and a
