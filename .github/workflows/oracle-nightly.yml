@@ -37,10 +37,12 @@ jobs:
         run: node scripts/demand-coverage-mutants.mjs
 
   # The real-host receivers of the follower-composition oracles run every PR
-  # with one base per constructed history (packages/db/tests/real-host-budget.ts).
-  # The multiplier 5 restores the framework's five bases and runs five times
-  # the generated budget, so these jobs run the full campaigns
-  # (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-22).
+  # with one base per constructed history and a pairwise cover of their
+  # constructions and calibrations (packages/db/tests/real-host-budget.ts).
+  # The multiplier 5 restores the framework's five bases, every construction
+  # and calibration, and five times the generated budget, so these jobs run
+  # the full campaigns (decisions by Kyle Mathews, GitHub KyleAMathews,
+  # 2026-12-22 and 2026-12-23).
   real-host-chromium:
     name: Real-host Chromium receivers at full budget (${{ matrix.group }})
     runs-on: ubuntu-latest
@@ -48,13 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group:
-          [
-            adapter-browser-7,
-            adapter-browser-8,
-            adapter-browser-9,
-            adapter-browser-10,
-          ]
+        group: [adapter-browser-7, adapter-browser-8]
     env:
       TEST_GROUP: ${{ matrix.group }}
       TANSTACK_DB_ORACLE_RUNS_MULTIPLIER: '5'

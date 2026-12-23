@@ -39,6 +39,7 @@
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   checkSessionRuns,
   completedSessionRuns,
@@ -50,6 +51,7 @@ import type {
   SessionGrammarRequest,
   SessionGrammarResult,
 } from './sync-metadata-session-grammar-host'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 type GuardedProfile = {
   role: 0 | 1
@@ -132,19 +134,22 @@ const stateOf = (profile: GuardedProfile) => `partial: ${runName(profile)}`
 export function registerGuardedOrderGrammar({
   property,
   owns,
-  bases,
+  realHost,
   host,
   receive,
 }: {
   property: string
   owns: Array<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   /** The receiving host, for the law's limits. */
   host: string
   receive: (request: SessionGrammarRequest) => Promise<SessionGrammarResult>
 }) {
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     law: {
       statement: `A source-progress guard changes admission, not metadata's original commit order: an accepted later write supersedes an older withheld named write on the same object, or on every object when it truncates, and leaves it otherwise; a refused write writes nothing, so a later seed and then the older write decide the row.`,
@@ -153,7 +158,6 @@ export function registerGuardedOrderGrammar({
     },
     owns,
     histories: {
-      bases,
       // The constructions reuse these same profile objects.
       arbitrary: fc.record({
         profile: fc.noShrink(fc.constantFrom(...profiles)),

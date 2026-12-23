@@ -12913,9 +12913,63 @@ the laptop (Electron): every PR-size file passes. A nightly-size run of
 `opfs-schema-local-mutation` reaches each constructed state five times, as the
 run before the change did; the PR-size run reaches it once. PR-size Chromium
 seconds per file and their CI groups are in `scripts/ci-tests.mjs`
-(`adapter-browser-7` to `adapter-browser-10`). Limits: a PR can miss a defect
+(`adapter-browser-7` and `adapter-browser-8`). Limits: a PR can miss a defect
 that only a later base of a construction exposes; the nightly campaign owns
 that, and its failure does not block a PR.
+
+Real-host receiver states (decision by Kyle Mathews, GitHub KyleAMathews,
+2026-12-23: the real-host receivers, the Chromium OPFS and Electron twins of
+Node owners, may declare a reduced set of states and calibrations; some tests
+are better than no tests, they just have to be fast; the Node owners keep their
+full state matrices and calibrations). At pull-request size,
+`withRealHost` in `packages/db/tests/real-host-budget.ts` keeps a greedy
+pairwise cover of a receiver's constructed histories: every value of every
+choice (the segments of a construction's name and the primitive leaves of the
+history it builds, up to 12 values per choice), and every pair of values that
+occurs together, appears in a kept construction. Every construction that a
+one-off calibration is bound to stays; a calibration repeated once per
+construction keeps one instance. A dropped construction's states move to
+`measured`. Each trimmed receiver's law limits say how many it kept. Under the
+nightly multiplier the cover is off, so the nightly jobs run every
+construction and calibration. Determinism units are one per kept
+construction (the framework has no separate option). Counts per shared
+registration (PR / full):
+
+| Registration | States | Calibrations |
+| --- | ---: | ---: |
+| named-detail | 12 / 108 | 2 / 2 |
+| coherent-late-journal | 18 / 36 | 2 / 2 |
+| coherent-read | 9 / 18 | 2 / 2 |
+| peer-source-truncate | 19 / 144 | 2 / 2 |
+| overlap | 6 / 12 | 2 / 2 |
+| delayed-notice (ordinary) | 27 / 108 | 2 / 2 |
+| delayed-notice (dropped-row) | 12 / 12 | 2 / 2 |
+| delayed-notice (informed-recovery) | 6 / 6 | 2 / 2 |
+| delayed-notice (unwritten-prefix) | 9 / 18 | 2 / 2 |
+| guarded-order | 20 / 20 | 2 / 2 |
+| guarded-cancellation | 38 / 148 | 34 / 328 |
+| cache-lineage | 17 / 152 | 34 / 487 |
+| cleanup-lineage | 24 / 24 | 7 / 99 |
+| recreation | 24 / 192 | 9 / 200 |
+| schema-factory | 8 / 14 | 24 / 188 |
+| schema-local-mutation | 4 / 4 | 3 / 3 |
+
+Measured at PR size: the Electron E2E files pass 1,182/1,182 in 1,042 s on the
+laptop (4,139 units in about 99 minutes at full size); `reload-class` is 609 s
+of that, as its histories still launch Electron one at a time. The twelve
+branch-added Chromium receivers pass in 3,071 s one at a time on an Arca
+Arclet, down from 7,006 s with one base and every construction; session
+2,098 → 655 s, cache-lineage 1,505 → 170 s, recreation 781 → 137 s.
+`follower-rotation-opfs` (686 s) and `reload-reconciliation` (632 s) have few
+constructions and did not shrink. Mutants: an Electron renderer adapter
+without `schemaVersion` (the defect `034809a03` fixed) fails 9 of 73
+schema-factory and schema-local-mutation units (`a stale descriptor's local
+mutation rejects with a durability error`, `stale or effect-free operations
+preserve current-schema state`); a no-op `namesMetadata` in `persisted.ts`
+fails 10 of 43 `opfs-named-detail` units (`source reads its row metadata`).
+Limits: a PR does not reach the dropped states by construction, so a defect
+that only a dropped combination of three or more choices exposes is the
+nightly campaign's to find, and a nightly failure does not block a PR.
 
 Open, not migrated (each keeps its failing check; no narrowing was made):
 

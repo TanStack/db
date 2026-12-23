@@ -5,6 +5,7 @@
  * same comparison; no concrete expected result is registered separately.
  */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   checkMetadataCleanupLineage,
   cleanupLineagePremiseFailure,
@@ -17,6 +18,7 @@ import {
 import type { Observation } from '../../db/tests/oracle-property'
 import type { MetadataCleanupLineageHistory } from './sync-metadata-cleanup-lineage-oracle'
 import type { MetadataCleanupLineageResult } from './sync-metadata-cleanup-lineage-driver'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 function cutNamed(result: MetadataCleanupLineageResult, name: string) {
   const cut = result.cuts.find((entry) => entry.name === name)
@@ -88,13 +90,13 @@ function relabelRuns(
 export function registerMetadataCleanupLineage({
   property,
   owns,
-  bases,
+  realHost,
   receive,
 }: {
   property: string
   owns: ReadonlyArray<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   receive: (
     history: MetadataCleanupLineageHistory,
   ) => Promise<MetadataCleanupLineageResult>
@@ -197,7 +199,10 @@ export function registerMetadataCleanupLineage({
     fullRows: false,
     metadata: `set`,
   })
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     owns,
     law: {
@@ -206,7 +211,6 @@ export function registerMetadataCleanupLineage({
       limits: `One on-demand recovery and same-storage restart, two keys, controlled peer metadata, partial/full updates and both elected roles. No expiry/rotation or cleanup scheduling deadline. Each host supplies its actual receiving route.`,
     },
     histories: {
-      bases,
       arbitrary: cleanupLineageArbitrary,
       runs: 8,
       fixedSeeds: [20561208],

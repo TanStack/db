@@ -33,12 +33,14 @@
 import { fc } from '@fast-check/vitest'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { withReceivingDiagnostics } from '../../db/tests/receiving-diagnostics'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   applyRetryModel,
   createRetryModel,
   expectedRetryObservation,
 } from './electric-retry-decision-model'
 import type { Observation } from '../../db/tests/oracle-property'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 export const electricAdmissionScenarios = [
   `complete unseen update after ready`,
@@ -575,7 +577,7 @@ export function registerElectricGuardedAdmission(
     host: string
     owns: Array<string>
     /** Bases per constructed history (`realHostBases` for a real-host receiver). */
-    bases?: number
+    realHost?: RealHostBudget
     // The same receiver, except that each real teardown step fails after it
     // runs. A host that can inject those failures supplies this receiver and
     // the reports it owes, one per failed step.
@@ -588,7 +590,10 @@ export function registerElectricGuardedAdmission(
   },
 ) {
   const { cleanupFault } = options
-  oracleProperty({
+  withRealHost(
+    options.realHost,
+    oracleProperty,
+  )({
     id: options.id,
     law: {
       statement: `Complete rows remain valid; refused source admission cannot lose outage recovery or leave an aborted first load pending.`,
@@ -597,7 +602,6 @@ export function registerElectricGuardedAdmission(
     },
     owns: options.owns,
     histories: {
-      bases: options.bases,
       arbitrary: fc.record({
         // These dimensions name the constructed receiving premise. Shrinking
         // may simplify row data, but must not relabel a paged failure as one
@@ -892,7 +896,10 @@ export function registerElectricGuardedAdmission(
             ...entry,
             value: (entry.value as ElectricGuardedAdmissionTrace).map((cut) =>
               cut.checkpoint === `settled`
-                ? { ...cut, errorFrame: { ...cut.errorFrame, present: false } }
+                ? {
+                    ...cut,
+                    errorFrame: { ...cut.errorFrame, present: false },
+                  }
                 : cut,
             ),
           })),
@@ -911,7 +918,10 @@ export function registerElectricGuardedAdmission(
           withSecondaryDiagnostic(
             corruptAdmissionTrace(trace, (cut) =>
               cut.checkpoint === `settled`
-                ? { ...cut, errorFrame: { ...cut.errorFrame, present: false } }
+                ? {
+                    ...cut,
+                    errorFrame: { ...cut.errorFrame, present: false },
+                  }
                 : cut,
             ),
           ),

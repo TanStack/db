@@ -8,7 +8,7 @@ import {
   recordedAssertionJudgment,
 } from '../../db/tests/oracle-assertion-adapter'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
-import { realHostBases } from '../../db/tests/real-host-budget'
+import { realHostBudget, withRealHost } from '../../db/tests/real-host-budget'
 import { startAdapterChromium } from './adapter-chromium-host'
 import {
   followerRotationReceiverOptions,
@@ -137,11 +137,13 @@ const withTabs: Parameters<typeof followerRotationReceiverOptions>[1] = async (
 
 const { check, ...options } = followerRotationReceiverOptions(`opfs`, withTabs)
 
-oracleProperty({
+withRealHost(
+  realHostBudget(),
+  oracleProperty,
+)({
   id: `persistence.follower-rotation-opfs`,
   owns: [`src/browser-coordinator.ts`, `src/browser-persistence.ts`],
   ...options,
-  histories: { ...options.histories, bases: realHostBases() },
   check,
 })
 
@@ -168,7 +170,10 @@ const contentionHistory: fc.Arbitrary<ContentionHistory> = fc.record({
   failedDemand: fc.constantFrom(`release` as const, `abort` as const),
   noticeBetween: fc.boolean(),
 })
-oracleProperty({
+withRealHost(
+  realHostBudget(),
+  oracleProperty,
+)({
   id: `persistence.follower-opfs-contention`,
   law: {
     statement: `After demand retirement, real SQLite contention does not invalidate a live claim or prevent the remaining follower demand from applying the later owner write.`,
@@ -177,7 +182,6 @@ oracleProperty({
   },
   owns: [`src/opfs-worker.ts#executeSqlInWorker`],
   histories: {
-    bases: realHostBases(),
     arbitrary: contentionHistory,
     fixedSeeds: [2139],
     runs: 4,

@@ -6,6 +6,7 @@
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   sourcePublicationViolation,
   sourceSubscriberViolation,
@@ -14,6 +15,7 @@ import type {
   ElectricDelivery,
   recordElectricDelivery,
 } from './electric-source-delivery-sdk-driver'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 export type ElectricDeliveryObservation = Awaited<
   ReturnType<typeof recordElectricDelivery>
@@ -47,9 +49,17 @@ const stateFor = (plan: ElectricDelivery) =>
 
 export function registerElectricDelivery(
   receive: (plan: ElectricDelivery) => Promise<ElectricDeliveryObservation>,
-  options: { id: string; host: string; owns: Array<string>; bases?: number },
+  options: {
+    id: string
+    host: string
+    owns: Array<string>
+    realHost?: RealHostBudget
+  },
 ) {
-  oracleProperty({
+  withRealHost(
+    options.realHost,
+    oracleProperty,
+  )({
     id: options.id,
     law: {
       statement: `Every complete Electric delivery applies its authored writes in provider order. The durable continuation at each settled HTTP delivery certifies those same rows. Cancelling the current provider rejects outstanding transaction acknowledgements. An already-cancelled source makes no request.`,
@@ -58,7 +68,6 @@ export function registerElectricDelivery(
     },
     owns: options.owns,
     histories: {
-      bases: options.bases,
       arbitrary: fc.record({
         first: fc.string({ minLength: 1, maxLength: 8 }),
         second: fc.string({ minLength: 1, maxLength: 8 }),
@@ -316,7 +325,10 @@ export function registerElectricDelivery(
               ...entry,
               value: {
                 ...result,
-                cancellation: { ...result.cancellation, requestAborted: false },
+                cancellation: {
+                  ...result.cancellation,
+                  requestAborted: false,
+                },
               },
             }
           }),

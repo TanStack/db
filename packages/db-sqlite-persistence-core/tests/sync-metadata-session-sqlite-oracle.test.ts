@@ -409,7 +409,8 @@ registerReadHoldDurabilityProperty({
     runSessionHistory(grammar, history, () =>
       createSQLiteRecoveryDriver(grammar, { preloadDemand }),
     ),
-  bases: 1,
+  // One base per construction since 2026-12-01; no covering subset (a Node owner).
+  realHost: { bases: 1, cover: false },
   constructionName: `native SQLite read-hold application, abandonment, and failed-load baseline recovery`,
   timeout: 240_000,
 })

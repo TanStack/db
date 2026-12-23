@@ -44,6 +44,7 @@
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty, violation } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   checkSessionRuns,
   completedSessionRuns,
@@ -59,6 +60,7 @@ import type {
   SessionGrammarRequest,
   SessionGrammarResult,
 } from './sync-metadata-session-grammar-host'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 type LateProfile = {
   path: SessionGrammarPath
@@ -143,19 +145,22 @@ const journalNamedN = `the retained journal named N`
 export function registerLateJournalGrammar({
   property,
   owns,
-  bases,
+  realHost,
   host,
   receive,
 }: {
   property: string
   owns: Array<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   /** The receiving host, for the law's limits. */
   host: string
   receive: (request: SessionGrammarRequest) => Promise<SessionGrammarResult>
 }) {
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     law: {
       statement: `A coherent read that reads M infers M, and M's late notice keeps it; a later write learned only from the retained journal applies at its original position after M, including a named clear or an equal write, while earlier cuts keep M, and an older withheld write revealed afterwards cannot undo it.`,
@@ -164,7 +169,6 @@ export function registerLateJournalGrammar({
     },
     owns,
     histories: {
-      bases,
       // The constructions reuse these same profile objects.
       arbitrary: fc.record({
         profile: fc.noShrink(fc.constantFrom(...profiles)),
@@ -198,7 +202,11 @@ export function registerLateJournalGrammar({
     driver: ({ profile, actions }, observe) =>
       observeSessionRun(
         observe,
-        { path: profile.path, name: runName(profile), actions: actions.length },
+        {
+          path: profile.path,
+          name: runName(profile),
+          actions: actions.length,
+        },
         actions,
         () =>
           receive({

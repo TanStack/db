@@ -50,6 +50,7 @@
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import { sessionGrammarPaths } from './sync-metadata-session-paths'
 import {
   checkSessionRuns,
@@ -65,6 +66,7 @@ import type {
   SessionGrammarRequest,
   SessionGrammarResult,
 } from './sync-metadata-session-grammar-host'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 type CoherentRead = `changed` | `clear` | `equal`
 type CoherentPath = keyof typeof sessionGrammarPaths
@@ -137,19 +139,22 @@ const coherentStates = paths.flatMap((path) =>
 export function registerCoherentReadGrammar({
   property,
   owns,
-  bases,
+  realHost,
   host,
   receive,
 }: {
   property: string
   owns: Array<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   /** The receiving host, for the law's limits. */
   host: string
   receive: (request: SessionGrammarRequest) => Promise<SessionGrammarResult>
 }) {
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     law: {
       statement: `A named peer metadata write M that commits between a recovery's response and its storage read yields to the metadata that read infers; an effect-free read supplies no authority against M, and M's late notice reveals M at its original position.`,
@@ -158,7 +163,6 @@ export function registerCoherentReadGrammar({
     },
     owns,
     histories: {
-      bases,
       arbitrary: fc.record({
         path: fc.noShrink(fc.constantFrom(...paths)),
         role: fc.noShrink(fc.constantFrom(...roles)),
@@ -173,7 +177,12 @@ export function registerCoherentReadGrammar({
           coherentReads.map((read) => ({
             name: `${path}: response before M before coherent ${read} read; tab ${role} elected`,
             enters: [stateFor({ path, role, read, repeats: 1 })],
-            build: (input: CoherentHistory) => ({ ...input, path, role, read }),
+            build: (input: CoherentHistory) => ({
+              ...input,
+              path,
+              role,
+              read,
+            }),
           })),
         ),
       ),
@@ -188,7 +197,11 @@ export function registerCoherentReadGrammar({
     driver: ({ history, actions }, observe) =>
       observeSessionRun(
         observe,
-        { path: history.path, name: runName(history), actions: actions.length },
+        {
+          path: history.path,
+          name: runName(history),
+          actions: actions.length,
+        },
         actions,
         () =>
           receive({

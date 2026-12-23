@@ -21,7 +21,9 @@
 import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { withReceivingDiagnostics } from '../../db/tests/receiving-diagnostics'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import type { Calibration, Observation } from '../../db/tests/oracle-property'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 const timings = [`before-restore`, `after-startup`] as const
 const seeds = [`none`, `equal`, `different`] as const
@@ -352,19 +354,22 @@ export const seedContinuationReceivingCalibrations: ReadonlyArray<SeedContinuati
 export function registerSeedContinuationProperty({
   id,
   owns,
-  bases,
+  realHost,
   driver,
   calibrations = [],
 }: {
   id: string
   owns: ReadonlyArray<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver). */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   driver: SeedContinuationDriver
   /** Receiver-specific checker controls, run beside the shared ones. */
   calibrations?: ReadonlyArray<SeedContinuationCalibration>
 }) {
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id,
     owns,
     law: {
@@ -373,7 +378,6 @@ export function registerSeedContinuationProperty({
       limits: `One eager row, two integer fields and one partial successor; receiving paths are established separately by their drivers.`,
     },
     histories: {
-      bases,
       arbitrary: seedContinuationHistory,
       runs: 8,
       fixedSeeds: [2220043],

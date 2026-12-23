@@ -35,6 +35,7 @@
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   checkSessionRuns,
   completedSessionRuns,
@@ -47,6 +48,7 @@ import type {
   SessionGrammarRequest,
   SessionGrammarResult,
 } from './sync-metadata-session-grammar-host'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 type OverlapProfile = { path: SessionGrammarPath; role: 0 | 1; clear: boolean }
 
@@ -80,19 +82,22 @@ const stateOf = (profile: OverlapProfile) =>
 export function registerOverlapGrammar({
   property,
   owns,
-  bases,
+  realHost,
   host,
   receive,
 }: {
   property: string
   owns: Array<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   /** The receiving host, for the law's limits. */
   host: string
   receive: (request: SessionGrammarRequest) => Promise<SessionGrammarResult>
 }) {
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     law: {
       statement: `An explicit source metadata write equal to a seed's, or a clear of metadata the seed lacked, closes the row's metadata to later seeds, while the row's data still follows the latest seed.`,
@@ -101,7 +106,6 @@ export function registerOverlapGrammar({
     },
     owns,
     histories: {
-      bases,
       // The constructions reuse these same profile objects.
       arbitrary: fc.record({
         profile: fc.noShrink(fc.constantFrom(...profiles)),
@@ -125,7 +129,11 @@ export function registerOverlapGrammar({
     driver: ({ profile, actions }, observe) =>
       observeSessionRun(
         observe,
-        { path: profile.path, name: runName(profile), actions: actions.length },
+        {
+          path: profile.path,
+          name: runName(profile),
+          actions: actions.length,
+        },
         actions,
         () =>
           receive({

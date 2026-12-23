@@ -24,8 +24,10 @@
 import { fc } from '@fast-check/vitest'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { withReceivingDiagnostics } from '../../db/tests/receiving-diagnostics'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import { projectCausalOutageTimestamps } from './electric-causal-outage-timestamps'
 import type { Observation } from '../../db/tests/oracle-property'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 export type CausalOutageHistory = {
   hold: `acceptance` | `application`
@@ -705,7 +707,12 @@ export function registerElectricCausalOutage(
     history: CausalOutageHistory,
     fault?: CausalOutageFault,
   ) => Promise<CausalOutageRecording>,
-  options: { id: string; host: string; owns: Array<string>; bases?: number },
+  options: {
+    id: string
+    host: string
+    owns: Array<string>
+    realHost?: RealHostBudget
+  },
 ) {
   const execute = async (
     history: CausalOutageHistory,
@@ -722,7 +729,10 @@ export function registerElectricCausalOutage(
     )
     observe(`causal outage trace`, projectCausalOutageTimestamps(recording))
   }
-  oracleProperty({
+  withRealHost(
+    options.realHost,
+    oracleProperty,
+  )({
     id: options.id,
     law: {
       statement: `Applying an older received response cannot clear a newer Electric outage; an applied response received after that outage can recover it.`,
@@ -731,7 +741,6 @@ export function registerElectricCausalOutage(
     },
     owns: options.owns,
     histories: {
-      bases: options.bases,
       arbitrary: fc.record({
         hold: fc.noShrink(
           fc.constantFrom(`acceptance` as const, `application` as const),

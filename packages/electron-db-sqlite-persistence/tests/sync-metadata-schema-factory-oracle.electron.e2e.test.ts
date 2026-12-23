@@ -2,7 +2,7 @@
 import { resolve } from 'node:path'
 import { afterAll, beforeAll } from 'vitest'
 import { registerSchemaFactory } from '../../db-sqlite-persistence-core/tests/sync-metadata-schema-factory-campaign-oracle'
-import { realHostBases } from '../../db/tests/real-host-budget'
+import { realHostBudget } from '../../db/tests/real-host-budget'
 import { receiveElectronSchemaFactory } from './sync-metadata-schema-factory-electron-driver'
 import { createMetadataElectronFixture } from './sync-metadata-electron-fixture'
 
@@ -22,7 +22,7 @@ beforeAll(async () => {
 afterAll(() => fixture?.close())
 registerSchemaFactory({
   property: `sync-metadata-session.electron-schema-factory`,
-  bases: realHostBases(),
+  realHost: realHostBudget(),
   owns: [
     `src/renderer.ts`,
     `src/main.ts`,

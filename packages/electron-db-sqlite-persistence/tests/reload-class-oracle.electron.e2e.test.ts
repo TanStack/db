@@ -15,7 +15,7 @@ import {
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from '../../db/tests/oracle-assertion-adapter.js'
-import { realHostBases } from '../../db/tests/real-host-budget'
+import { realHostBudget, withRealHost } from '../../db/tests/real-host-budget'
 import {
   receiveReloadApp,
   receiveReloadObservation,
@@ -78,9 +78,11 @@ oracleProperty({
 // all-fixed app property above keeps its original histories and budget.
 const receiveReload = receiveReloadObservation
 const reconciliationOptions = reloadReconciliationOptions(receiveReload)
-oracleProperty({
+withRealHost(
+  realHostBudget(),
+  oracleProperty,
+)({
   ...reconciliationOptions,
-  histories: { ...reconciliationOptions.histories, bases: realHostBases() },
   check: reconciliationOptions.check,
   id: `sqlite-reload.reconciliation.electron-app`,
   owns: [
@@ -93,9 +95,11 @@ oracleProperty({
 })
 
 const writerWaitOptions = reloadWriterWaitOptions(receiveReload)
-oracleProperty({
+withRealHost(
+  realHostBudget(),
+  oracleProperty,
+)({
   ...writerWaitOptions,
-  histories: { ...writerWaitOptions.histories, bases: realHostBases() },
   check: writerWaitOptions.check,
   id: `sqlite-reload.writer-wait.electron-app`,
   owns: [

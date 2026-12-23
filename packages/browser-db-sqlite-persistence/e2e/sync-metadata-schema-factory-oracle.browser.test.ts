@@ -4,7 +4,7 @@ import { afterAll, beforeAll } from 'vitest'
 import { registerSchemaFactory } from '../../db-sqlite-persistence-core/tests/sync-metadata-schema-factory-campaign-oracle'
 import { startAdapterChromium } from '../tests/adapter-chromium-host'
 import type {} from './sync-metadata-schema-factory.opfs'
-import { realHostBases } from '../../db/tests/real-host-budget'
+import { realHostBudget } from '../../db/tests/real-host-budget'
 
 let host: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
 beforeAll(async () => {
@@ -19,7 +19,7 @@ afterAll(async () => {
 }, 120_000)
 registerSchemaFactory({
   property: `sync-metadata-session.opfs-schema-factory`,
-  bases: realHostBases(),
+  realHost: realHostBudget(),
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,
     `../db-sqlite-persistence-core/src/broadcast-coordinator.ts`,

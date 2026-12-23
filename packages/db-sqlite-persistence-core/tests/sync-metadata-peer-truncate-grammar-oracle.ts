@@ -45,6 +45,7 @@
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   checkSessionRuns,
   completedSessionRuns,
@@ -57,6 +58,7 @@ import type {
   SessionGrammarRequest,
   SessionGrammarResult,
 } from './sync-metadata-session-grammar-host'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 type TruncateProfile = {
   path: SessionGrammarPath
@@ -156,19 +158,22 @@ const stateOf = (profile: TruncateProfile) =>
 export function registerPeerTruncateGrammar({
   property,
   owns,
-  bases,
+  realHost,
   host,
   receive,
 }: {
   property: string
   owns: Array<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   /** The receiving host, for the law's limits. */
   host: string
   receive: (request: SessionGrammarRequest) => Promise<SessionGrammarResult>
 }) {
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     law: {
       statement: `A peer's source truncate or row delete reaches this tab as a full reload (or a named delete when delivered), which infers only changed stored objects: a dropped row is a source delete that clears its metadata, newer local metadata survives an old reconciliation, and fresh named writes still apply.`,
@@ -177,7 +182,6 @@ export function registerPeerTruncateGrammar({
     },
     owns,
     histories: {
-      bases,
       // The constructions reuse these same profile objects.
       arbitrary: fc.record({
         profile: fc.noShrink(fc.constantFrom(...profiles)),
@@ -211,7 +215,11 @@ export function registerPeerTruncateGrammar({
     driver: ({ profile, actions }, observe) =>
       observeSessionRun(
         observe,
-        { path: profile.path, name: runName(profile), actions: actions.length },
+        {
+          path: profile.path,
+          name: runName(profile),
+          actions: actions.length,
+        },
         actions,
         () =>
           receive({

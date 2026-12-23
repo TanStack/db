@@ -1,6 +1,7 @@
 /** Generated receiving histories for the existing session owner's D21 crossing. */
 import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import { projectMetadataProvenanceIdentities } from './sync-metadata-receiving-premises'
 import {
   cancellationExpectations,
@@ -12,6 +13,7 @@ import {
 import type { Observation } from '../../db/tests/oracle-property'
 import type { CancellationHistory } from './sync-metadata-guarded-cancellation-oracle'
 import type { CancellationResult } from './sync-metadata-guarded-cancellation-driver'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 type Profile = Omit<CancellationHistory, `value` | `repeats` | `requiredState`>
 const ordinaryBase = {
@@ -221,13 +223,13 @@ function progressDuringOrdinaryRead(result: CancellationResult) {
 export function registerGuardedCancellation({
   property,
   owns,
-  bases,
+  realHost,
   receive,
 }: {
   property: string
   owns: ReadonlyArray<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   receive: (history: CancellationHistory) => Promise<CancellationResult>
 }) {
   const constructed = cancellationProfiles.map((profile) => {
@@ -364,7 +366,10 @@ export function registerGuardedCancellation({
       mutate: (cuts) => void cuts.pop(),
     },
   ]
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     owns,
     law: {
@@ -373,7 +378,6 @@ export function registerGuardedCancellation({
       limits: `Two source keys, one guarded delivery, one optional successor, both elected roles and partial/full/on-demand receiving paths. Source inputs are authored; no actual provider, lost writer outcome, lifecycle replacement, or cache rotation is claimed.`,
     },
     histories: {
-      bases,
       arbitrary: cancellationHistoryArbitrary,
       runs: 8,
       fixedSeeds: [2220051],
@@ -866,7 +870,10 @@ export function registerGuardedCancellation({
         history: { constructed: clean.name },
         law: `a source-progress read returns the current shared position and evidence`,
         corrupt: corrupt((result) => {
-          result.restore = { ...(result.restore as object), compatible: false }
+          result.restore = {
+            ...(result.restore as object),
+            compatible: false,
+          }
         }),
       },
       {

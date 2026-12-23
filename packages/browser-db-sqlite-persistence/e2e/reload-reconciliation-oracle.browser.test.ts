@@ -6,7 +6,7 @@ import { reloadReconciliationOptions } from '../../db-sqlite-persistence-core/te
 import { oracleProperty } from '../../db/tests/oracle-property'
 import { startAdapterChromium } from '../tests/adapter-chromium-host'
 import type {} from './reload-class.opfs'
-import { realHostBases } from '../../db/tests/real-host-budget'
+import { realHostBudget, withRealHost } from '../../db/tests/real-host-budget'
 
 let host: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
 beforeAll(async () => {
@@ -33,9 +33,11 @@ const receive: Parameters<typeof reloadWriterWaitOptions>[0] = async (
   }
 }
 const options = reloadReconciliationOptions(receive)
-oracleProperty({
+withRealHost(
+  realHostBudget(),
+  oracleProperty,
+)({
   ...options,
-  histories: { ...options.histories, bases: realHostBases() },
   check: options.check,
   id: `sqlite-reload.reconciliation.chromium-opfs`,
   owns: [
@@ -47,9 +49,11 @@ oracleProperty({
 })
 
 const writerWaitOptions = reloadWriterWaitOptions(receive)
-oracleProperty({
+withRealHost(
+  realHostBudget(),
+  oracleProperty,
+)({
   ...writerWaitOptions,
-  histories: { ...writerWaitOptions.histories, bases: realHostBases() },
   check: writerWaitOptions.check,
   id: `sqlite-reload.writer-wait.chromium-opfs`,
   owns: [

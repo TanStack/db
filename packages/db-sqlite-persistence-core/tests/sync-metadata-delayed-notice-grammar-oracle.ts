@@ -49,6 +49,7 @@
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   checkSessionRuns,
   completedSessionRuns,
@@ -64,6 +65,7 @@ import type {
   SessionGrammarRequest,
   SessionGrammarResult,
 } from './sync-metadata-session-grammar-host'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 export type DelayedVariant =
   `ordinary` | `informed-recovery` | `unwritten-prefix` | `dropped-row`
@@ -225,15 +227,15 @@ export const delayedRunName = (history: Profile) =>
 export function registerDelayedNoticeGrammar({
   property,
   owns,
-  bases,
+  realHost,
   host,
   variant,
   receive,
 }: {
   property: string
   owns: Array<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   /** The receiving host, for the law's limits. */
   host: string
   variant: DelayedVariant
@@ -242,7 +244,10 @@ export function registerDelayedNoticeGrammar({
   const profiles = delayedProfiles(variant)
   const stateOf = (profile: Profile) =>
     `${profile.path}: ${delayedRunName(profile)}`
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     law: {
       statement: `Late delivery of a withheld metadata notice reveals it at its original commit position: a later same-key write or a known source truncate wins, an unrelated write or a metadata-free update keeps it, and an unknown baseline read judges only changed objects. An actual dropped row's metadata clear governs older metadata and later seeds, and fresh named metadata still applies.`,
@@ -251,7 +256,6 @@ export function registerDelayedNoticeGrammar({
     },
     owns,
     histories: {
-      bases,
       arbitrary: fc.record({
         // The constructions below reuse these same profile objects, so the
         // arbitrary can take each constructed history back.

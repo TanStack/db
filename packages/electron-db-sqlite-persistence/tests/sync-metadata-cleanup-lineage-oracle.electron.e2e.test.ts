@@ -1,7 +1,7 @@
 /** Actual renderer/main/SQLite receiving for the shared cleanup judgment. */
 import { afterAll, beforeAll } from 'vitest'
 import { registerMetadataCleanupLineage } from '../../db-sqlite-persistence-core/tests/sync-metadata-cleanup-lineage-campaign-oracle'
-import { realHostBases } from '../../db/tests/real-host-budget'
+import { realHostBudget } from '../../db/tests/real-host-budget'
 import { createMetadataElectronFixture } from './sync-metadata-electron-fixture'
 import { receiveElectronScenario } from './atomic-subset-reload-electron-driver'
 import type { MetadataCleanupLineageResult } from '../../db-sqlite-persistence-core/tests/sync-metadata-cleanup-lineage-driver'
@@ -15,7 +15,7 @@ beforeAll(async () => {
 afterAll(() => fixture?.close())
 registerMetadataCleanupLineage({
   property: `sync-metadata-session.electron-cleanup-lineage`,
-  bases: realHostBases(),
+  realHost: realHostBudget(),
   owns: [
     `src/renderer.ts`,
     `src/main.ts`,

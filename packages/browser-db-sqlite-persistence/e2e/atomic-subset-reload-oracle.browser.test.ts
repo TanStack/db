@@ -14,7 +14,7 @@ import {
 import { oracleProperty } from '../../db/tests/oracle-property'
 import { startAdapterChromium } from '../tests/adapter-chromium-host'
 import type {} from './atomic-subset-reload.opfs'
-import { realHostBases } from '../../db/tests/real-host-budget'
+import { realHostBudget, withRealHost } from '../../db/tests/real-host-budget'
 
 let host: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
 beforeAll(async () => {
@@ -51,9 +51,11 @@ const receive: Parameters<typeof atomicSubsetReloadOptions>[0] = async (
 const options = atomicSubsetReloadOptions(receive)
 const retirementOptions = atomicSubsetReloadRetirementOptions(receive)
 
-oracleProperty({
+withRealHost(
+  realHostBudget(),
+  oracleProperty,
+)({
   ...options,
-  histories: { ...options.histories, bases: realHostBases() },
   check: options.check,
   id: `persistence.atomic-subset-reload-opfs`,
   owns: [
@@ -63,9 +65,11 @@ oracleProperty({
   timeout: 120_000,
 })
 
-oracleProperty({
+withRealHost(
+  realHostBudget(),
+  oracleProperty,
+)({
   ...retirementOptions,
-  histories: { ...retirementOptions.histories, bases: realHostBases() },
   check: retirementOptions.check,
   id: `persistence.atomic-subset-reload-retirement-opfs`,
   owns: [

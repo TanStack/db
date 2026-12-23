@@ -7,6 +7,7 @@
  * lifecycle distinction. The inverse arbitrary rejects a false required tag.
  */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   checkMetadataLineage,
   metadataLineagePremiseFailure,
@@ -21,17 +22,18 @@ import { metadataLineageBranchControl } from './sync-metadata-cache-lineage-cont
 import type { Observation } from '../../db/tests/oracle-property'
 import type { MetadataLineageResult } from './sync-metadata-cache-lineage-driver'
 import type { MetadataLineageHistory } from './sync-metadata-cache-lineage-oracle'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 export function registerMetadataCacheLineage({
   property,
   owns,
-  bases,
+  realHost,
   receive,
 }: {
   property: string
   owns: ReadonlyArray<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   receive: (history: MetadataLineageHistory) => Promise<MetadataLineageResult>
 }) {
   const constructed = metadataLineageProfilesForReach.map((profile) => {
@@ -180,7 +182,10 @@ export function registerMetadataCacheLineage({
       entry.name.startsWith(`expired-receiver-demand:`) &&
       entry.name.endsWith(` with forwarded replacement writes`),
   )!.name
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     owns,
     law: {
@@ -189,7 +194,6 @@ export function registerMetadataCacheLineage({
       limits: `Two numeric keys, one passive peer claim/coordinator rather than a second public Collection, partial/full on-demand sources, one rotation and bounded repeated metadata writes. Held-response/read/application cleanup is a separate receiving obligation and is not claimed here.`,
     },
     histories: {
-      bases,
       arbitrary: metadataLineageArbitrary,
       runs: 8,
       fixedSeeds: [20561207],
@@ -256,7 +260,9 @@ export function registerMetadataCacheLineage({
         history: { constructed: ordinary },
         law: `every obsolete callback preserves current metadata`,
         driver: drive((result) => {
-          result.lateAttempts[0]!.source.rowMetadata[1] = { lateObsolete: true }
+          result.lateAttempts[0]!.source.rowMetadata[1] = {
+            lateObsolete: true,
+          }
         }),
       },
       ...([`loading`, `error`, `cleaned-up`] as const).map((status) => ({

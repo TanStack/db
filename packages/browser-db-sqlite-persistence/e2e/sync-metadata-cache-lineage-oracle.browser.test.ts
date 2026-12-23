@@ -4,7 +4,7 @@ import { afterAll, beforeAll } from 'vitest'
 import { registerMetadataCacheLineage } from '../../db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-campaign-oracle'
 import { startAdapterChromium } from '../tests/adapter-chromium-host'
 import type {} from './sync-metadata-cache-lineage.opfs'
-import { realHostBases } from '../../db/tests/real-host-budget'
+import { realHostBudget } from '../../db/tests/real-host-budget'
 
 let host: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
 beforeAll(async () => {
@@ -19,7 +19,7 @@ afterAll(async () => {
 }, 120_000)
 registerMetadataCacheLineage({
   property: `sync-metadata-session.opfs-cache-lineage`,
-  bases: realHostBases(),
+  realHost: realHostBudget(),
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,
     `../db-sqlite-persistence-core/src/sqlite-core-adapter.ts`,

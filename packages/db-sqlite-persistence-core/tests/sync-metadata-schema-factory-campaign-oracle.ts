@@ -10,6 +10,7 @@
  */
 import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   checkSchemaFactory,
   schemaFactoryName,
@@ -22,6 +23,7 @@ import type {
   SchemaFactoryCaptureFault,
   SchemaFactoryResult,
 } from './sync-metadata-schema-factory-driver'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 const profiles = ([`same-schema`, `new-schema`] as const).flatMap(
   (resolution) =>
@@ -242,13 +244,13 @@ function freshRefusalControl(result: SchemaFactoryResult) {
 export function registerSchemaFactory({
   property,
   owns,
-  bases,
+  realHost,
   receive,
 }: {
   property: string
   owns: ReadonlyArray<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   receive: (
     h: SchemaFactoryHistory,
     fault?: SchemaFactoryCaptureFault,
@@ -329,7 +331,10 @@ export function registerSchemaFactory({
       }
       observe(`schema factory`, semantic)
     }
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     owns,
     law: {
@@ -338,7 +343,6 @@ export function registerSchemaFactory({
       limits: `Eager Collections, one same/new schema resolution, one late operation and one fresh continuation; two keys and bounded scalar/record payloads. Each registered host supplies its actual factory. No OPFS/Electron, cache rotation, expired-claim or provider claim follows from native execution alone.`,
     },
     histories: {
-      bases,
       arbitrary,
       runs: 8,
       fixedSeeds: [2220052],

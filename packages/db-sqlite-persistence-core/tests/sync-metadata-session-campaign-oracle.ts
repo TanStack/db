@@ -16,6 +16,7 @@ import {
   seedReinsertReloadHistory,
   seedReinsertReloadInputArbitrary,
 } from '../../db/tests/sync-metadata-session-oracle'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   checkRecoveryPullFloor,
   checkSessionRuns,
@@ -36,6 +37,7 @@ import type {
   SessionRun,
   SessionRunResult,
 } from './sync-metadata-session-runs'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 /**
  * Both receiving drivers run the same generated properties. The shared
@@ -498,7 +500,7 @@ export function registerReadHoldDurabilityProperty({
   owns,
   limits,
   timeout,
-  bases,
+  realHost,
   constructionName = `read-hold application, abandonment, and failed-load baseline recovery`,
 }: {
   property: string
@@ -510,7 +512,7 @@ export function registerReadHoldDurabilityProperty({
   owns: ReadonlyArray<string>
   limits: string
   timeout: number
-  bases?: number
+  realHost?: RealHostBudget
   constructionName?: string
 }): void {
   const states = [...readHoldDurabilityCaseNames]
@@ -528,80 +530,84 @@ export function registerReadHoldDurabilityProperty({
       run.facts?.includes(run.name) ? [run.name] : [],
     )
 
-  oracleProperty<
-    { narrow: boolean; repeats: number },
-    Array<OwedSessionRun>,
-    ReadHoldBatch
-  >({
-    id: property,
-    law: {
-      statement: `Buffered commits during a storage read hold preserve metadata through application, abandonment, and failed-load recovery. A late seed that supplies no row leaves the durable merge base of a partial update intact. Source reads and durable metadata traces agree with the model at each unheld cut. Durable rows agree at settlement.`,
-      authority: `Sync metadata session decisions D4, D5, D9, D12, D18, D21 and D22 (packages/db/tests/sync-metadata-session-oracle.ts) and issue #2341.`,
-      limits,
-    },
-    owns: [...owns],
-    histories: {
-      arbitrary: readHoldDurabilityInputArbitrary,
-      runs: 8,
-      fixedSeeds: [2220039],
-      states,
-      constructed: [
-        { name: constructionName, enters: states, build: (input) => input },
-      ],
-      bases,
-    },
-    resolve: readHoldDurabilityBatch,
-    model: (batch) => batch.map(owedRun),
-    driver: async (batch, observe) => {
-      for (const entry of batch) {
-        const { history, grammar, preloadDemand } = entry
-        await observeSessionRun(
-          observe,
-          owedRun(entry),
-          history,
-          () => runHistory(history, grammar, preloadDemand),
-          () => {
-            const state = readHoldState(entry)
-            return state === undefined ? [] : [state]
-          },
-        )
-      }
-    },
-    check: (_batch, trace, owed) => {
-      const refinement = checkSessionRuns(trace, owed)
-      if (refinement.kind !== `pass`) return refinement
-      const entered = new Set(reached(trace))
-      const missing = states.filter((state) => !entered.has(state))
-      return missing.length === 0
-        ? refinement
-        : violation(`reach`, `missing ${missing.join(`, `)}`, readHoldReachLaw)
-    },
-    reached: (_batch, trace) => reached(trace),
-    calibrations: [
-      ...sessionRunCalibrations<
-        { narrow: boolean; repeats: number },
-        ReadHoldBatch
-      >(),
-      {
-        name: `a constructed run omits a required failed-read premise`,
-        law: readHoldReachLaw,
-        difference: `failed read after late metadata seed on unhydrated row: implicit keep`,
-        history: { constructed: constructionName },
-        corrupt: (trace) =>
-          trace.map((entry) => {
-            if (entry.checkpoint !== `run`) return entry
-            const run = entry.value as SessionRun
-            if (
-              run.name !==
-              `failed read after late metadata seed on unhydrated row: implicit keep`
-            )
-              return entry
-            return { ...entry, value: { ...run, facts: [] } }
-          }),
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )<{ narrow: boolean; repeats: number }, Array<OwedSessionRun>, ReadHoldBatch>(
+    {
+      id: property,
+      law: {
+        statement: `Buffered commits during a storage read hold preserve metadata through application, abandonment, and failed-load recovery. A late seed that supplies no row leaves the durable merge base of a partial update intact. Source reads and durable metadata traces agree with the model at each unheld cut. Durable rows agree at settlement.`,
+        authority: `Sync metadata session decisions D4, D5, D9, D12, D18, D21 and D22 (packages/db/tests/sync-metadata-session-oracle.ts) and issue #2341.`,
+        limits,
       },
-    ],
-    timeout,
-  })
+      owns: [...owns],
+      histories: {
+        arbitrary: readHoldDurabilityInputArbitrary,
+        runs: 8,
+        fixedSeeds: [2220039],
+        states,
+        constructed: [
+          { name: constructionName, enters: states, build: (input) => input },
+        ],
+      },
+      resolve: readHoldDurabilityBatch,
+      model: (batch) => batch.map(owedRun),
+      driver: async (batch, observe) => {
+        for (const entry of batch) {
+          const { history, grammar, preloadDemand } = entry
+          await observeSessionRun(
+            observe,
+            owedRun(entry),
+            history,
+            () => runHistory(history, grammar, preloadDemand),
+            () => {
+              const state = readHoldState(entry)
+              return state === undefined ? [] : [state]
+            },
+          )
+        }
+      },
+      check: (_batch, trace, owed) => {
+        const refinement = checkSessionRuns(trace, owed)
+        if (refinement.kind !== `pass`) return refinement
+        const entered = new Set(reached(trace))
+        const missing = states.filter((state) => !entered.has(state))
+        return missing.length === 0
+          ? refinement
+          : violation(
+              `reach`,
+              `missing ${missing.join(`, `)}`,
+              readHoldReachLaw,
+            )
+      },
+      reached: (_batch, trace) => reached(trace),
+      calibrations: [
+        ...sessionRunCalibrations<
+          { narrow: boolean; repeats: number },
+          ReadHoldBatch
+        >(),
+        {
+          name: `a constructed run omits a required failed-read premise`,
+          law: readHoldReachLaw,
+          difference: `failed read after late metadata seed on unhydrated row: implicit keep`,
+          history: { constructed: constructionName },
+          corrupt: (trace) =>
+            trace.map((entry) => {
+              if (entry.checkpoint !== `run`) return entry
+              const run = entry.value as SessionRun
+              if (
+                run.name !==
+                `failed read after late metadata seed on unhydrated row: implicit keep`
+              )
+                return entry
+              return { ...entry, value: { ...run, facts: [] } }
+            }),
+        },
+      ],
+      timeout,
+    },
+  )
 }
 
 type PeerMetadataBatch = ReturnType<typeof peerMetadataObservationBatch>

@@ -35,7 +35,9 @@
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import type { Observation } from '../../db/tests/oracle-property'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 export type LocalMutationHistory = {
   resolution: `same-schema` | `new-schema`
@@ -149,21 +151,24 @@ export function checkLocalMutation(
 export function registerLocalMutationSchema({
   property,
   owns,
-  bases,
+  realHost,
   host,
   receive,
 }: {
   property: string
   owns: Array<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   host: string
   receive: (h: LocalMutationHistory) => Promise<LocalMutationResult>
 }) {
   const read = (trace: ReadonlyArray<Observation>) =>
     trace.find(({ checkpoint }) => checkpoint === `local mutation`)?.value as
       LocalMutationResult | undefined
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     owns,
     law: {
@@ -172,7 +177,6 @@ export function registerLocalMutationSchema({
       limits: `${host}, one local-only Collection ID, one stale insert or update, two schemas; the rejected Collection's later status and public rows are not judged.`,
     },
     histories: {
-      bases,
       // The constructions reuse these same profile objects.
       arbitrary: fc.record({
         resolution: fc.noShrink(

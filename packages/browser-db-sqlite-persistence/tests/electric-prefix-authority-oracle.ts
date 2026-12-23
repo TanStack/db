@@ -13,12 +13,14 @@ import {
   prefixLosses,
 } from '../../db-sqlite-persistence-core/tests/source-prefix-authority-oracle'
 import { withReceivingDiagnostics } from '../../db/tests/receiving-diagnostics'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import { sourceHeadViolation } from './electric-convergence-oracle'
 import { checkPrefixPublicSafety } from './electric-prefix-publication-oracle'
 import { prefixSourceRow } from './electric-prefix-row'
 import type { PrefixAuthorityHistory } from '../../db-sqlite-persistence-core/tests/source-prefix-authority-oracle'
 import type { ElectricPrefixAuthorityResult } from './electric-prefix-authority-sdk-driver'
 import type { Observation, Verdict } from '../../db/tests/oracle-property'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 // Completion is a source application/readiness/failure observation. SDK match
 // utilities and future provider requests do not establish this checkpoint.
@@ -49,9 +51,17 @@ export function registerElectricPrefixAuthority(
   driver: (
     history: PrefixAuthorityHistory,
   ) => Promise<ElectricPrefixAuthorityResult>,
-  options: { id: string; host: string; owns: Array<string>; bases?: number },
+  options: {
+    id: string
+    host: string
+    owns: Array<string>
+    realHost?: RealHostBudget
+  },
 ) {
-  oracleProperty({
+  withRealHost(
+    options.realHost,
+    oracleProperty,
+  )({
     id: options.id,
     owns: options.owns,
     law: {
@@ -60,7 +70,6 @@ export function registerElectricPrefixAuthority(
       limits: `Installed SDK and controlled HTTP on ${options.host}. Peer journal edges are applied through real SQLite; raw DELETE is an invariant witness. Source proof calls are observed separately from the direct proof. A raw corruption may fail loudly; no automatic-recovery promise is added.`,
     },
     histories: {
-      bases: options.bases,
       arbitrary: fc.record({
         loss: fc.noShrink(fc.constantFrom(...prefixLosses)),
         key: fc.string({ minLength: 1, maxLength: 8 }),

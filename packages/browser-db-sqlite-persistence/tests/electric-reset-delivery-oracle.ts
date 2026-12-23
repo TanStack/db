@@ -8,20 +8,30 @@
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import type { Observation as OracleObservation } from '../../db/tests/oracle-property'
 import type {
   ElectricResetDelivery,
   recordElectricResetDelivery,
 } from './electric-reset-delivery-driver'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 type Observation = Awaited<ReturnType<typeof recordElectricResetDelivery>>
 
 export function registerElectricResetDelivery(
   run: (history: ElectricResetDelivery) => Promise<Observation>,
-  setup: { id: string; host: string; owns: Array<string>; bases?: number },
+  setup: {
+    id: string
+    host: string
+    owns: Array<string>
+    realHost?: RealHostBudget
+  },
 ) {
   const cuts = [`interrupt`, `complete`] as const
-  oracleProperty({
+  withRealHost(
+    setup.realHost,
+    oracleProperty,
+  )({
     id: setup.id,
     owns: setup.owns,
     law: {
@@ -30,7 +40,6 @@ export function registerElectricResetDelivery(
       limits: `Installed SDK with authored HTTP replies and real ${setup.host}; one managed on-demand Collection, no optimizer or SDK changes.`,
     },
     histories: {
-      bases: setup.bases,
       arbitrary: fc.record({
         name: fc.string({ minLength: 1, maxLength: 8 }),
         next: fc.noShrink(fc.constantFrom(...cuts)),

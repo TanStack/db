@@ -2,7 +2,7 @@
 import { resolve } from 'node:path'
 import { afterAll, beforeAll } from 'vitest'
 import { registerLocalMutationSchema } from '../../db-sqlite-persistence-core/tests/sync-metadata-schema-local-mutation-oracle'
-import { realHostBases } from '../../db/tests/real-host-budget'
+import { realHostBudget } from '../../db/tests/real-host-budget'
 import { receiveElectronLocalMutation } from './sync-metadata-schema-factory-electron-driver'
 import { createMetadataElectronFixture } from './sync-metadata-electron-fixture'
 
@@ -22,7 +22,7 @@ beforeAll(async () => {
 afterAll(() => fixture?.close())
 registerLocalMutationSchema({
   property: `sync-metadata-session.electron-schema-local-mutation`,
-  bases: realHostBases(),
+  realHost: realHostBudget(),
   owns: [
     `src/renderer.ts`,
     `src/main.ts`,

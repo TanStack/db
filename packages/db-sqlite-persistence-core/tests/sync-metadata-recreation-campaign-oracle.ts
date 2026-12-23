@@ -20,6 +20,7 @@ import {
   absentMarker,
   describeMismatch,
 } from '../../db/tests/sync-metadata-session-oracle'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   recreationArbitrary,
   recreationExpected,
@@ -36,6 +37,7 @@ import type {
   RecreationFault,
 } from './sync-metadata-recreation-record'
 import type { Observation, Verdict } from '../../db/tests/oracle-property'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 export type MetadataRecreationObservation = Omit<
   MetadataRecreationResult,
@@ -119,7 +121,7 @@ export function registerMetadataRecreation({
   roles = [0, 1],
   realPeer = true,
   coldRestore = true,
-  bases,
+  realHost,
   receive,
 }: {
   property: string
@@ -128,8 +130,8 @@ export function registerMetadataRecreation({
   roles?: ReadonlyArray<0 | 1 | undefined>
   realPeer?: boolean
   coldRestore?: boolean
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   receive: (
     history: MetadataRecreationHistory,
     fault?: RecreationFault,
@@ -270,10 +272,10 @@ export function registerMetadataRecreation({
     )
     observe(`recreation run`, semantic)
   }
-  oracleProperty<
-    MetadataRecreationHistory,
-    ReturnType<typeof recreationExpected>
-  >({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )<MetadataRecreationHistory, ReturnType<typeof recreationExpected>>({
     id: property,
     owns,
     law: {
@@ -282,7 +284,6 @@ export function registerMetadataRecreation({
       limits: `Two keys, independent nested commits, bounded repeated metadata sets and updates; each registrar states its actual host and supported reset/fresh-run boundary. No response loss or recovery gap is authored here.`,
     },
     histories: {
-      bases,
       arbitrary,
       runs: 8,
       fixedSeeds: [2220042],

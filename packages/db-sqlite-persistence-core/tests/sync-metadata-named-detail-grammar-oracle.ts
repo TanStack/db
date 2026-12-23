@@ -42,6 +42,7 @@
  */
 import { fc } from '@fast-check/vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   checkSessionRuns,
   completedSessionRuns,
@@ -54,6 +55,7 @@ import type {
   SessionGrammarRequest,
   SessionGrammarResult,
 } from './sync-metadata-session-grammar-host'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 type NamedProfile = {
   path: SessionGrammarPath
@@ -138,19 +140,22 @@ const stateOf = (profile: NamedProfile) =>
 export function registerNamedDetailGrammar({
   property,
   owns,
-  bases,
+  realHost,
   host,
   receive,
 }: {
   property: string
   owns: Array<string>
-  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
-  bases?: number
+  /** A real-host receiver's budget (`realHostBudget()`): its bases and, at pull-request size, a covering subset of its constructions and calibrations. Absent for the Node owners, which run in full. */
+  realHost?: RealHostBudget
   /** The receiving host, for the law's limits. */
   host: string
   receive: (request: SessionGrammarRequest) => Promise<SessionGrammarResult>
 }) {
-  oracleProperty({
+  withRealHost(
+    realHost,
+    oracleProperty,
+  )({
     id: property,
     law: {
       statement: `A withheld named peer transaction's late notice reveals it at its original position and refines the unknown read through it, without authoring it again: a held seed survives the unknown read, a later local update keeps the kind and merged row it was issued with, a metadata-free update keeps metadata, and later genuine unknown reads follow D15.`,
@@ -159,7 +164,6 @@ export function registerNamedDetailGrammar({
     },
     owns,
     histories: {
-      bases,
       // The constructions reuse these same profile objects.
       arbitrary: fc.record({
         profile: fc.noShrink(fc.constantFrom(...profiles)),
@@ -183,7 +187,11 @@ export function registerNamedDetailGrammar({
     driver: ({ profile, actions }, observe) =>
       observeSessionRun(
         observe,
-        { path: profile.path, name: runName(profile), actions: actions.length },
+        {
+          path: profile.path,
+          name: runName(profile),
+          actions: actions.length,
+        },
         actions,
         () =>
           receive({

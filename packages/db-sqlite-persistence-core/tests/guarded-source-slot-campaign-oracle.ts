@@ -1,5 +1,6 @@
 /** Register the guarded source-slot owner's shared judgment on a named host. */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import { withRealHost } from '../../db/tests/real-host-budget'
 import {
   guardCollisionConstructions,
   guardCollisionHistory,
@@ -11,6 +12,7 @@ import type {
   GuardCollisionHistory,
   GuardCollisionResult,
 } from './guarded-source-slot-oracle'
+import type { RealHostBudget } from '../../db/tests/real-host-budget'
 
 const sameRows = (
   left: ReadonlyArray<{ id: string; value: number }>,
@@ -23,9 +25,12 @@ const sameRows = (
 
 export function registerGuardedSourceSlot(
   receive: (history: GuardCollisionHistory) => Promise<GuardCollisionResult>,
-  options: { id: string; owns: Array<string>; bases?: number },
+  options: { id: string; owns: Array<string>; realHost?: RealHostBudget },
 ) {
-  oracleProperty({
+  withRealHost(
+    options.realHost,
+    oracleProperty,
+  )({
     id: options.id,
     law: {
       statement: `Guarded acceptance names a complete durable source result; an explicit occupied-slot allocation fault either applies its unseen successor correctly or rejects before candidate acceptance, while exact replay and same-complete-position duplicates stay idempotent.`,
@@ -34,7 +39,6 @@ export function registerGuardedSourceSlot(
     },
     owns: options.owns,
     histories: {
-      bases: options.bases,
       arbitrary: guardCollisionHistory,
       fixedSeeds: [50077],
       runs: 12,
