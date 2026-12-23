@@ -306,8 +306,8 @@ export function useLiveQuery(
   // config, throws from the hook itself, before the binding builds anything
   // that reads a source: the caller gets the error instead of a binding it
   // would have to release (maintainer decision, 2026-12-21). A later invalid
-  // input keeps the last result and throws from the accessor.
-  untrack(collection)
+  // input keeps the last result and throws from the accessor. Solid 2 runs a
+  // memo when it is created, so the first input is already resolved here.
   if (inputError) throw inputError.error
 
   type AnySnapshot = LiveQuerySnapshot<any, any>

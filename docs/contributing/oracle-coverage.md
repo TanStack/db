@@ -2680,12 +2680,14 @@ read: 8 of its 2379 conformance tests failed at the stage check, read
 instead of mount. Its hook now evaluates that memo once and throws a bad first
 input from the hook call, before it builds an observer or a live query; a
 later bad input keeps the last result and throws from the accessor. The gap
-check (`@tanstack/oracles` 0.0.8, seed 2541) judged the two mutants of that
-statement `timeout`, not killed: each copy spent its 10 s work budget before
-its first reaching test ended, a binding-retention history that takes 207 ms
-with no mutant. Their verdicts stay open until the runner's budget on this
-2379-test file is settled; the RED run on the hook before the change is the
-original defect's kill. Only the law's
+check (`@tanstack/oracles` 0.0.8, seed 2541) judged that check's `if (false)`
+mutant, the original defect, `timeout`: the copy spent its 10 s work budget
+before its first reaching test ended. With TanStack/oracles#492 (not yet
+released), which runs a forced condition's affected tests first, the indexing
+oracle kills it in 1.4 s (`output-indexing-eager/none`). An explicit read of
+the memo before the check was dead, because Solid 2 runs a memo when it is
+created; its deletion passed all 33 indexing tests, and it was removed. Only
+the law's
 comparisons are marked as violations; the downstream rows and the result
 surface are premises. Fifteen calibrations, each naming the comparison that
 rejects it, reject a hook that drops both options, only the constructor or
