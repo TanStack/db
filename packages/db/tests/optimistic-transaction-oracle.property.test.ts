@@ -3312,7 +3312,7 @@ oracleProperty<
   id: `optimistic-transaction.tie-order`,
   law: {
     statement: `For every pair of pending transactions that write one row, the visible row after each write is one of their values, the later-created transaction's value when creation times differ, and an unrelated sync commit leaves the visible row and every subscriber view unchanged.`,
-    authority: `Transaction creation order (Transaction.compareCreatedAt, transactions.ts) and the replay order used by recomputeOptimisticState; sorting guide, which requires a unique final term for ties.`,
+    authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-22: the visible value of a row written by two pending transactions follows transaction start time, not edit time; the most recently started pending writer wins. Sorting guide, which requires a unique final term for ties.`,
     limits: `Two pending transactions on one row, one repeated write by the first transaction, one unrelated sync write, one standalone collection and DbClient-bound collections, with the clock frozen at one instant or advanced by one millisecond. The choice between two tied transactions is not fixed by this law.`,
   },
   owns: [
@@ -3618,8 +3618,8 @@ const rollbackAttributionState = `remote write after a rolled-back local insert`
 oracleProperty<RollbackAttributionHistory, Array<PublishedKeyEvent>>({
   id: `optimistic-transaction.rollback-attribution`,
   law: {
-    statement: `For every optimistic insert that is rolled back, whether inside a truncate listener, in the sync batch that carries the truncate, or after its sync commit, a source insert of that key that follows publishes with $origin remote.`,
-    authority: `Virtual row property contract in virtual-props.ts: a failed mutation gives its queued writes no local attribution, and a source write is local only while a same-key local mutation is pending.`,
+    statement: `For every optimistic insert that is rolled back, whether inside a truncate listener, in the sync batch that carries the truncate, or after its sync commit, a source insert of that key that follows publishes with $origin remote; for every optimistic insert that is still pending across a truncating sync, a source insert of that key publishes with $origin local.`,
+    authority: `Virtual row property contract in virtual-props.ts: a failed mutation gives its queued writes no local attribution, and a source write is local only while a same-key local mutation is pending. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-22: a truncate does not end a pending local insert's attribution.`,
     limits: `One optimistic insert on one key, rolled back once, one unrelated pending insert in some histories, and one later source insert. The source update, the unrolled-back case, and multi-key transactions are covered by other owners.`,
   },
   owns: [
