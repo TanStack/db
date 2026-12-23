@@ -1841,7 +1841,8 @@ describe(`value classes compare by their serialized value`, () => {
             }
             return {
               ...generated,
-              rows: [probe, probe, ...generated.rows.slice(2)],
+              // The two generated updates leave one of three records in place.
+              rows: [probe, probe, probe, ...generated.rows.slice(3)],
               joinRows: [probe, ...generated.joinRows.slice(1)],
               index: generated.index === `basic` ? `basic` : `btree`,
               updates: [
