@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/electric-db-collection",
-  "version": "1.0.0-rc.1.8",
+  "version": "1.0.0-rc.1.10",
   "description": "ElectricSQL collection for TanStack DB",
   "author": "Kyle Mathews",
   "license": "MIT",
@@ -22,7 +22,7 @@
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest run",
-    "test:oracles": "vitest run tests/pg-serializer-oracle.property.test.ts tests/electric-oracle.property.test.ts tests/electric-recovery-oracle.test.ts tests/electric-descriptor-isolation-oracle.test.ts tests/electric-sdk-framing.test.ts tests/electric-sdk-delivery-oracle.property.test.ts tests/eager-live-source-conformance-oracle.property.test.ts tests/persisted-startup-conformance-oracle.property.test.ts tests/cross-adapter-*.property.test.ts",
+    "test:oracles": "vitest run tests/pg-serializer-oracle.property.test.ts tests/electric-oracle.property.test.ts tests/electric-recovery-oracle.test.ts tests/mutation-handler-types-oracle.test.ts tests/electric-descriptor-isolation-oracle.test.ts tests/electric-sdk-framing.test.ts tests/electric-sdk-delivery-oracle.property.test.ts tests/eager-live-source-conformance-oracle.property.test.ts tests/persisted-startup-conformance-oracle.property.test.ts tests/cross-adapter-*.property.test.ts",
     "test:oracles:browser": "vitest run --config vitest.cross-adapter.config.ts",
     "test:e2e": "vitest run --config vitest.e2e.config.ts"
   },
@@ -55,10 +55,10 @@
     "debug": "^4.4.3"
   },
   "devDependencies": {
-    "@tanstack/query-core": "^5.107.1",
+    "@tanstack/query-core": "^5.108.7",
     "@types/debug": "^4.1.13",
     "@types/pg": "^8.23.1",
-    "@vitest/coverage-istanbul": "^5.1.0",
+    "@vitest/coverage-istanbul": "^5.1.2",
     "pg": "^8.23.1"
   }
 }

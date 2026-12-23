@@ -12,6 +12,10 @@ export type Read = { sql: string; rawRows: number; parameters: number }
 export class CountingDriver implements SQLiteDriver {
   readonly db = new DatabaseSync(':memory:')
   reads: Array<Read> = []
+  // Every Collection SELECT that enters `query`, counted before SQLite
+  // prepares or runs it, so a SELECT that SQLite rejects still counts;
+  // `reads` keeps only the ones that returned rows.
+  selects = 0
   private depth = 0
   mutantUnaryValue: 'x' | 1 | undefined
   mutantDropWhere = false
@@ -34,6 +38,7 @@ export class CountingDriver implements SQLiteDriver {
     const collectionRead = sql.startsWith(
       'SELECT key, value, metadata, row_version FROM',
     )
+    if (collectionRead) this.selects++
     if (
       collectionRead &&
       this.mutantUnaryValue !== undefined &&

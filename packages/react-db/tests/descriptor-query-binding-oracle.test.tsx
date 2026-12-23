@@ -1,4 +1,19 @@
 /**
+ * This oracle owns how a Query built over a Collection descriptor binds to the
+ * DbClient that consumes it, checked on each hook's rows, the sync start
+ * count, a hook's error and the client's dehydration snapshot. It owns
+ * `src/DbProvider.tsx#DbProvider`, `src/useLiveQuery.ts#useLiveQuery`,
+ * `src/useLiveInfiniteQuery.ts#useLiveInfiniteQuery` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * new Query().from({ item: descriptor })        // → succeeds outside DbProvider
+ * useLiveQuery({ query })                       // → that client's rows, following only its own writes, when mounted under its DbProvider
+ *                                               // → throws an error naming DbProvider, when no client binds a descriptor source
+ * client.preloadLiveQuery(sameHashOtherSource)  // → rejects, when a hook or preload already claimed other source objects for that hash
+ * useLiveSuspenseQuery({ query })               // → starts no sync run, when its render never commits; a later independent reader starts one
+ * ```
+ *
  * A Query assembled with a Collection descriptor is a reusable query plan.
  * Its source Collection belongs to the DbClient that later consumes it, so
  * construction outside DbProvider succeeds and two providers can consume the
@@ -112,7 +127,7 @@ import {
   ssrSnapshotHistoryArbitrary,
 } from '../../db/tests/ssr-snapshot-admission-oracle'
 import { ssrStreamHydrationMismatches } from '../../db/tests/ssr-stream-view-oracle'
-import { oracleProperty } from '../../db/tests/oracle-config'
+import { oracleCellId, oracleProperty } from '../../db/tests/oracle-config'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -763,7 +778,8 @@ describe(`descriptor error handoff at React commit`, () => {
     for (const observation of [`error-surface`, `ownership`] as const)
       describe(`${hook} ${observation} after descriptor failure`, () => {
         oracleProperty({
-          id: properties[observation],
+          // One law per hook and observation, each with its own cell id.
+          id: oracleCellId(properties[observation], hook),
           law: {
             statement: `Descriptor startup fail remains a readable loading error, throw remains a crash, and commit/unmount releases every hook owner.`,
             authority: `Shared conformance readable ordinary errors contract and expectedStartHandoff from collection-subscription-lifecycle-grammar-oracle.ts.`,

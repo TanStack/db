@@ -65,7 +65,7 @@ export const browserGroups = [
   packageGroup(`supabase-db-collection`, `test:oracles:browser`),
   packageGroup(
     `browser-db-sqlite-persistence`,
-    `test:oracles:adapters-browser`,
+    `test:oracles:adapters-browser:all`,
   ),
   packageGroup(`db-adapter-conformance`, `test:oracles:neon-browser`),
 ]

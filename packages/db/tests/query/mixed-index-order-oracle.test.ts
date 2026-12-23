@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the ordered result of an indexed `orderBy` query over
+ * values of mixed kinds, checked on the ordered IDs that its live query and
+ * the source's ordered snapshot return. It owns `createCollection`,
+ * `createLiveQueryCollection`, `BasicIndex` and `BTreeIndex`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(({ row }) => row.value, direction).limit(2))
+ *                      // → the same ordered IDs as the same query over an unindexed copy of the source
+ *                      // → the same again after an update, insert or delete changes a value's kind
+ * source.currentStateAsChanges({ orderBy, limit: 2 }) // → the same ordered IDs as the full scan
+ * ```
+ *
  * An index is a physical route for an `orderBy` query. It cannot choose a
  * different public prefix from a full-source scan of the same query, either
  * on the first read or after a source value changes kind. This follows the
@@ -9,7 +21,7 @@
  * It holds the same keyed source rows as the indexed Collection and executes
  * the same public query. Its full scan is independent of index storage and the
  * index-only comparator being judged. The finite histories cross number,
- * bigint, boolean, string, ordinary-object, and array kinds, then update,
+ * bigint, boolean, string, symbol, ordinary-object, array and Date kinds, then update,
  * insert, or delete rows to enter and leave mixed domains. Ascending and
  * descending reads also exercise the reverse index adapter. Values are not
  * mutated in place. Every value set has a distinct first and second row, so
@@ -35,8 +47,11 @@ import { mockSyncCollectionOptions, withOracleCleanup } from '../utils.js'
 import { oracleProperty } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
+  oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
+  rejectAt,
+  rethrowOracleFailure,
 } from '../oracle-assertion-adapter.js'
 import type { Collection } from '../../src/collection/index.js'
 import type {
@@ -47,7 +62,20 @@ import type {
 import type { BasicExpression } from '../../src/query/ir.js'
 import type { BaseIndex } from '../../src/indexes/base-index.js'
 
-type Value = number | bigint | boolean | string | { x: number } | Array<number>
+type Value =
+  | number
+  | bigint
+  | boolean
+  | string
+  | symbol
+  | Date
+  | { x: number }
+  | Array<number>
+type MixedDomain =
+  | `mixed source`
+  | `mixed Date source`
+  | `mixed symbol-number source`
+  | `mixed symbol-string source`
 type Row = { id: string; value: Value }
 type Step =
   { type: `insert` | `update`; row: Row } | { type: `delete`; id: string }
@@ -127,7 +155,57 @@ const histories: Array<Scenario> = [
     ],
     indexedReads: [false, true, false, true],
   },
+  // Date and number values can coexist in fully loaded local queries. Their
+  // relative order stays the scan's decision. Both numeric placements matter:
+  // numeric coercion can agree below these epochs but differ above them.
+  ...[-86_400_000, 0, 86_400_000].flatMap((epoch) =>
+    [-50, 50].map((placement): Scenario => ({
+      name: `Date index gains and loses a number at ${epoch}, ${placement}`,
+      initial: [
+        { id: `five`, value: new Date(epoch + 5) },
+        { id: `ten`, value: new Date(epoch + 10) },
+        { id: `three`, value: epoch + 3 },
+      ],
+      steps: [
+        { type: `update`, row: { id: `three`, value: new Date(epoch + 12) } },
+        { type: `insert`, row: { id: `number`, value: epoch + placement } },
+        { type: `delete`, id: `number` },
+      ],
+      indexedReads: [false, true, false, true],
+    })),
+  ),
+  // Symbols are supported ordered values. A scalar/symbol prefix must return
+  // through the same paths without prescribing which kind sorts first. The
+  // homogeneous step also retains a nearby legal indexed traversal.
+  ...([-1, 1, ``, `z`] as const).map((scalar): Scenario => ({
+    name: `symbol index gains and loses ${typeof scalar} ${scalar}`,
+    initial: [
+      { id: `first-symbol`, value: Symbol(`same`) },
+      { id: `second-symbol`, value: Symbol(`same`) },
+      { id: `scalar`, value: scalar },
+    ],
+    steps: [
+      { type: `update`, row: { id: `scalar`, value: Symbol(`same`) } },
+      { type: `insert`, row: { id: `reentered`, value: scalar } },
+      { type: `delete`, id: `reentered` },
+    ],
+    indexedReads: [false, true, false, true],
+  })),
 ]
+
+// These histories owe a public prefix. Preserve failures of the production
+// operations needed to supply it as judgments, with their original causes.
+// Callers place only production calls inside this boundary, never setup,
+// authored comparisons or cleanup. Framework failures keep their own meaning.
+function rejectOrderedOperation(checkpoint: string, error: unknown): never {
+  rethrowOracleFailure(error)
+  rejectAt(
+    checkpoint,
+    new Error(`a legal ordered source could not supply its public prefix`, {
+      cause: error,
+    }),
+  )
+}
 
 function orderedSnapshot(
   source: Pick<
@@ -136,8 +214,9 @@ function orderedSnapshot(
   >,
   direction: `asc` | `desc`,
 ): Array<string> {
-  return source
-    .currentStateAsChanges({
+  let changes: ReturnType<typeof source.currentStateAsChanges>
+  try {
+    changes = source.currentStateAsChanges({
       orderBy: [
         {
           expression: new PropRef([`value`]),
@@ -145,8 +224,11 @@ function orderedSnapshot(
         },
       ],
       limit: 2,
-    })!
-    .map((change) => change.value.id)
+    })
+  } catch (error) {
+    rejectOrderedOperation(`ordered snapshot returns`, error)
+  }
+  return changes!.map((change) => change.value.id)
 }
 
 function applyStep(
@@ -169,6 +251,8 @@ async function expectIndexedPublicOrder(
   scenario: Scenario,
   IndexType: typeof BasicIndex | typeof BTreeIndex,
   direction: `asc` | `desc`,
+  onMixedPrefixCompared: (domain: MixedDomain) => void,
+  recordDirectPrefix: (ids: Array<string>) => Array<string> = (ids) => ids,
 ): Promise<void> {
   const scanOptions = mockSyncCollectionOptions<Row>({
     id: `mixed-order-scan-${scenario.name}-${IndexType.name}`,
@@ -193,38 +277,65 @@ async function expectIndexedPublicOrder(
     await Promise.all([scan.stateWhenReady(), indexed.stateWhenReady()])
     // Keep one ascending physical index so descending reads must use
     // ReverseIndex rather than auto-creating a descending index.
-    indexed.createIndex((row) => row.value, { indexType: IndexType })
+    // Creating a physical route for these ready, legal source rows must
+    // return before it can supply their public prefix. Record only this
+    // production call's failure; setup, comparisons and cleanup stay outside
+    // the catch, and framework failures retain their own meaning.
+    try {
+      indexed.createIndex((row) => row.value, { indexType: IndexType })
+    } catch (error) {
+      rejectOrderedOperation(`initial mixed index creation`, error)
+    }
     const check = (checkpoint: string, expectIndexRead: boolean) => {
       const expected = orderedSnapshot(scan, direction)
       const indexes = [...indexed.indexes.values()]
-      expect(indexes, `${checkpoint}: index exists`).toHaveLength(1)
+      oracleAssertion(`${checkpoint}: index exists`, () =>
+        expect(indexes, `${checkpoint}: index exists`).toHaveLength(1),
+      )
       const index = indexes[0] as BaseIndex<string>
-      expect(index, `${checkpoint}: index type`).toBeInstanceOf(IndexType)
-      expect(index.matchesDirection(`asc`)).toBe(true)
+      oracleAssertion(`${checkpoint}: index type`, () =>
+        expect(index, `${checkpoint}: index type`).toBeInstanceOf(IndexType),
+      )
+      oracleAssertion(`${checkpoint}: index direction`, () =>
+        expect(index.matchesDirection(`asc`)).toBe(true),
+      )
       const take = vi.spyOn(
         index,
         direction === `asc` ? `takeFromStart` : `takeReversedFromEnd`,
       )
       try {
-        expect(
+        const directPrefix = recordDirectPrefix(
           orderedSnapshot(indexed, direction),
-          `${checkpoint}: direct prefix`,
-        ).toEqual(expected)
+        )
+        oracleAssertion(`${checkpoint}: direct prefix`, () =>
+          expect(directPrefix, `${checkpoint}: direct prefix`).toEqual(
+            expected,
+          ),
+        )
         if (expectIndexRead)
-          expect(take, `${checkpoint}: indexed route`).toHaveBeenCalled()
+          oracleAssertion(`${checkpoint}: indexed route`, () =>
+            expect(take, `${checkpoint}: indexed route`).toHaveBeenCalled(),
+          )
         else
-          expect(take, `${checkpoint}: full-scan route`).not.toHaveBeenCalled()
+          oracleAssertion(`${checkpoint}: full-scan route`, () =>
+            expect(
+              take,
+              `${checkpoint}: full-scan route`,
+            ).not.toHaveBeenCalled(),
+          )
       } finally {
         take.mockRestore()
       }
-      expect(
-        [...scanLive!.values()].map((row) => row.id),
-        `${checkpoint}: scan live prefix`,
-      ).toEqual(expected)
-      expect(
-        [...indexedLive!.values()].map((row) => row.id),
-        `${checkpoint}: indexed live prefix`,
-      ).toEqual(expected)
+      const scanPrefix = [...scanLive!.values()].map((row) => row.id)
+      oracleAssertion(`${checkpoint}: scan live prefix`, () =>
+        expect(scanPrefix, `${checkpoint}: scan live prefix`).toEqual(expected),
+      )
+      const indexedPrefix = [...indexedLive!.values()].map((row) => row.id)
+      oracleAssertion(`${checkpoint}: indexed live prefix`, () =>
+        expect(indexedPrefix, `${checkpoint}: indexed live prefix`).toEqual(
+          expected,
+        ),
+      )
     }
     // Compile both live queries while the initial source domain is mixed.
     scanLive = createLiveQueryCollection((q) =>
@@ -239,8 +350,33 @@ async function expectIndexedPublicOrder(
         .orderBy(({ row }) => row.value, direction)
         .limit(2),
     )
-    await Promise.all([scanLive.preload(), indexedLive.preload()])
+    try {
+      await Promise.all([scanLive.preload(), indexedLive.preload()])
+    } catch (error) {
+      rejectOrderedOperation(`initial ordered query preload`, error)
+    }
     check(`initial domain`, scenario.indexedReads[0]!)
+    const indexedValues = [...indexed.values()].map((row) => row.value)
+    if (
+      indexedValues.some((value) => typeof value === `string`) &&
+      indexedValues.some(
+        (value) => typeof value === `object` && !Array.isArray(value),
+      ) &&
+      [...indexed.indexes.values()].some((index) => index instanceof IndexType)
+    )
+      onMixedPrefixCompared(`mixed source`)
+    if (
+      indexedValues.some((value) => value instanceof Date) &&
+      indexedValues.some((value) => typeof value === `number`) &&
+      [...indexed.indexes.values()].some((index) => index instanceof IndexType)
+    )
+      onMixedPrefixCompared(`mixed Date source`)
+    if (indexedValues.some((value) => typeof value === `symbol`)) {
+      if (indexedValues.some((value) => typeof value === `number`))
+        onMixedPrefixCompared(`mixed symbol-number source`)
+      if (indexedValues.some((value) => typeof value === `string`))
+        onMixedPrefixCompared(`mixed symbol-string source`)
+    }
     for (const [position, step] of scenario.steps.entries()) {
       applyStep(scanOptions, scanRows, step)
       applyStep(indexedOptions, indexedRows, step)
@@ -275,15 +411,35 @@ oracleProperty({
     'src/indexes/btree-index.ts',
     'src/query/live-query-collection.ts#createLiveQueryCollection',
   ],
-  histories: histories.flatMap((scenario) =>
-    ([`BasicIndex`, `BTreeIndex`] as const).flatMap((index) =>
-      ([`asc`, `desc`] as const).map((direction) => ({
-        scenario: scenario.name,
-        index,
-        direction,
-      })),
+  histories: {
+    enumerated: histories.flatMap((scenario) =>
+      ([`BasicIndex`, `BTreeIndex`] as const).flatMap((index) =>
+        ([`asc`, `desc`] as const).map((direction) => ({
+          scenario: scenario.name,
+          index,
+          direction,
+        })),
+      ),
     ),
-  ),
+    states: [
+      `BasicIndex asc mixed source prefix compared`,
+      `BasicIndex desc mixed source prefix compared`,
+      `BTreeIndex asc mixed source prefix compared`,
+      `BTreeIndex desc mixed source prefix compared`,
+      `BasicIndex asc mixed Date source prefix compared`,
+      `BasicIndex desc mixed Date source prefix compared`,
+      `BTreeIndex asc mixed Date source prefix compared`,
+      `BTreeIndex desc mixed Date source prefix compared`,
+      `BasicIndex asc mixed symbol-number source prefix compared`,
+      `BasicIndex desc mixed symbol-number source prefix compared`,
+      `BTreeIndex asc mixed symbol-number source prefix compared`,
+      `BTreeIndex desc mixed symbol-number source prefix compared`,
+      `BasicIndex asc mixed symbol-string source prefix compared`,
+      `BasicIndex desc mixed symbol-string source prefix compared`,
+      `BTreeIndex asc mixed symbol-string source prefix compared`,
+      `BTreeIndex desc mixed symbol-string source prefix compared`,
+    ],
+  },
   label: ({ scenario, index, direction }) =>
     `${index} preserves ${scenario} ${direction} public order across kind changes`,
   resolve: (cell) => ({ cell }),
@@ -294,9 +450,46 @@ oracleProperty({
         scenarios.get(plan.cell.scenario)!,
         indexTypes[plan.cell.index],
         plan.cell.direction,
+        (domain) =>
+          observe(
+            `reach`,
+            `${plan.cell.index} ${plan.cell.direction} ${domain} prefix compared`,
+          ),
       ),
     ),
   check: forwardAssertionJudgment,
+  calibrations: [
+    {
+      name: `the direct prefix reverses the right rows`,
+      history: { enumerated: 0 },
+      law: `mixed index public order`,
+      driver: (plan, observe) =>
+        recordAssertionJudgment(`mixed index public order`, plan, observe, () =>
+          expectIndexedPublicOrder(
+            scenarios.get(plan.cell.scenario)!,
+            indexTypes[plan.cell.index],
+            plan.cell.direction,
+            () => {},
+            (ids) => [...ids].reverse(),
+          ),
+        ),
+    },
+    {
+      name: `the direct prefix omits a row`,
+      history: { enumerated: 0 },
+      law: `mixed index public order`,
+      driver: (plan, observe) =>
+        recordAssertionJudgment(`mixed index public order`, plan, observe, () =>
+          expectIndexedPublicOrder(
+            scenarios.get(plan.cell.scenario)!,
+            indexTypes[plan.cell.index],
+            plan.cell.direction,
+            () => {},
+            (ids) => ids.slice(1),
+          ),
+        ),
+    },
+  ],
 })
 
 /**

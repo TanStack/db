@@ -1,21 +1,19 @@
 import { UnaryOperator } from '../graph.js'
 import { unaryOperator } from '../unary-operator.js'
 import { MultiSet } from '../multiset.js'
-import { Index } from '../indexes.js'
+import { Index, sameKey } from '../indexes.js'
 import type {
   DifferenceStreamReader,
   DifferenceStreamWriter,
 } from '../graph.js'
 import type { IStreamBuilder, KeyValue } from '../types.js'
 
-/** The key identity of a Map: SameValueZero, so NaN equals NaN. */
-function sameOutput(left: unknown, right: unknown): boolean {
-  return left === right || (left !== left && right !== right)
-}
-
-/** The value a Map stores as a key: -0 becomes 0. */
-function asMapKey<T>(value: T): T {
-  return (value === 0 ? 0 : value) as T
+// Sum by output identity. Map stores either sign of zero as +0.
+function outputWeights<T>(entries: Array<[T, number]>): Map<T, number> {
+  const weights = new Map<T, number>()
+  for (const [value, weight] of entries)
+    weights.set(value, (weights.get(value) ?? 0) + weight)
+  return weights
 }
 
 /**
@@ -51,6 +49,11 @@ export class ReduceOperator<K, V1, V2> extends UnaryOperator<[K, V1], [K, V2]> {
 
     // For each key, compute the reduction and delta
     const result: Array<[[K, V2], number]> = []
+    const emit = (key: K, value: V2, delta: number) => {
+      if (delta === 0) return
+      result.push([[key, value], delta])
+      this.#indexOut.addValue(key, [value, delta])
+    }
     for (const key of keysTodo) {
       const curr = this.#index.get(key)
       const currOut = this.#indexOut.get(key)
@@ -59,80 +62,29 @@ export class ReduceOperator<K, V1, V2> extends UnaryOperator<[K, V1], [K, V2]> {
       // Most keys have at most one output before and after. Compare the two
       // directly, by the SameValueZero identity the maps below use.
       if (out.length <= 1 && currOut.length <= 1) {
-        // Earlier outputs were stored as Map keys, so only the new one needs it.
         const before = currOut[0]
         const after = out[0]
-        const value = after === undefined ? undefined : asMapKey(after[0])
-        if (
-          before !== undefined &&
-          after !== undefined &&
-          sameOutput(before[0], value)
-        ) {
-          const delta = after[1] - before[1]
-          if (delta !== 0) {
-            result.push([[key, before[0]], delta])
-            this.#indexOut.addValue(key, [before[0], delta])
-          }
-          continue
-        }
-        if (before !== undefined) {
-          result.push([[key, before[0]], -before[1]])
-          this.#indexOut.addValue(key, [before[0], -before[1]])
-        }
-        if (after !== undefined && after[1] !== 0) {
-          result.push([[key, value as V2], after[1]])
-          this.#indexOut.addValue(key, [value as V2, after[1]])
+        // Earlier outputs already have Map's +0 representation.
+        const value = after?.[0]
+        if (before && after && sameKey(before[0], value)) {
+          emit(key, before[0], after[1] - before[1])
+        } else {
+          if (before) emit(key, before[0], -before[1])
+          if (after) emit(key, (value === 0 ? 0 : value) as V2, after[1])
         }
         continue
       }
 
-      // Create maps for current and previous outputs using values directly as keys
-      const newOutputMap = new Map<V2, number>()
-      const oldOutputMap = new Map<V2, number>()
-
-      // Process new output
-      for (const [value, multiplicity] of out) {
-        const existing = newOutputMap.get(value) ?? 0
-        newOutputMap.set(value, existing + multiplicity)
-      }
-
-      // Process previous output
-      for (const [value, multiplicity] of currOut) {
-        const existing = oldOutputMap.get(value) ?? 0
-        oldOutputMap.set(value, existing + multiplicity)
-      }
-
-      // First, emit removals for old values that are no longer present
-      for (const [value, multiplicity] of oldOutputMap) {
-        if (!newOutputMap.has(value)) {
-          // Remove the old value entirely
-          result.push([[key, value], -multiplicity])
-          this.#indexOut.addValue(key, [value, -multiplicity])
-        }
-      }
-
-      // Then, emit additions for new values that are not present in old
-      for (const [value, multiplicity] of newOutputMap) {
-        if (!oldOutputMap.has(value)) {
-          // Add the new value only if it has non-zero multiplicity
-          if (multiplicity !== 0) {
-            result.push([[key, value], multiplicity])
-            this.#indexOut.addValue(key, [value, multiplicity])
-          }
-        }
-      }
-
-      // Finally, emit multiplicity changes for values that were present and are still present
-      for (const [value, newMultiplicity] of newOutputMap) {
-        const oldMultiplicity = oldOutputMap.get(value)
-        if (oldMultiplicity !== undefined) {
-          const delta = newMultiplicity - oldMultiplicity
-          // Only emit actual changes, i.e. non-zero deltas
-          if (delta !== 0) {
-            result.push([[key, value], delta])
-            this.#indexOut.addValue(key, [value, delta])
-          }
-        }
+      // Keep removals, additions and weight changes in their original order.
+      const next = outputWeights(out)
+      const previous = outputWeights(currOut)
+      for (const [value, weight] of previous)
+        if (!next.has(value)) emit(key, value, -weight)
+      for (const [value, weight] of next)
+        if (!previous.has(value)) emit(key, value, weight)
+      for (const [value, weight] of next) {
+        const old = previous.get(value)
+        if (old !== undefined) emit(key, value, weight - old)
       }
     }
 

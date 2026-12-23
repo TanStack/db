@@ -1,3 +1,26 @@
+/**
+ * This oracle owns the SQLite core adapter's resume-snapshot promises: which
+ * cache generations it retains, what a managed resume read returns at its
+ * claim's expiry, how a resume token follows its baseline, and what startup
+ * keeps, checked on SQLite's retained contents and each snapshot. It owns
+ * `src/sqlite-core-adapter.ts`.
+ *
+ * ```ts
+ * adapter.rotateCacheGeneration(...); adapter.releaseCacheGenerationClaim(id)            // → retired storage remains exactly while a live claim or the current head reaches it
+ * adapter.loadResumeSnapshot(managedTarget, { includeRows, rowKeys })                    // → the requested rows and metadata while the in-transaction claim is live; rejects once it has expired
+ * adapter.claimCacheGeneration(id), a later peer claim taken before that read            // → the peer keeps the same durable rows and metadata
+ * adapter.applyCommittedTx(target, { sourceProgress: { key, previous }, ... })           // → loadResumeSnapshot(target).sourceProgressCompatible false from a previous that breaks the lineage until a truncate replaces it
+ * createCollection(persistedCollectionOptions({ id, getKey, persistence: { adapter } })) // → keeps the managed persisted baseline at local-only startup
+ * ```
+ *
+ * Each `oracleProperty` below carries its own comment: retained generations
+ * under release, expiry and renewal; the managed read held before its claim
+ * query, with typed `rowKeys` projection; resume-token lineage; and startup
+ * through held metadata and hydration snapshots. The driver runs the real
+ * `SQLiteCorePersistenceAdapter` over `node:sqlite`. The file also registers
+ * the ordinary committed-transaction work oracle
+ * (`ordinary-transaction-work-oracle.ts`) over this owner.
+ */
 import fc from 'fast-check'
 import { describe, expect } from 'vitest'
 import { createCollection } from '@tanstack/db'

@@ -1,5 +1,17 @@
-// @vitest-environment node
 /**
+ * This oracle owns the structured-clone values an IndexedDB Collection
+ * persists, such as a nested Date, buffer, typed array, DataView, or Blob,
+ * checked on the writer's rows, a peer's rows, `exportData()`, and the raw
+ * stored values. It owns `createCollection`, `createIndexedDB`, and
+ * `indexedDBCollectionOptions`.
+ *
+ * ```ts
+ * writer.update(1, (draft) => { draft.name = `updated` }) // → the untouched nested value survives in the writer, a peer, the export and a fresh restore
+ * writer.utils.importData(exported)                      // → restores the exported values
+ * writer.insert(batchWithAFunction)                      // → rejects with SerializationError; no row or version of the batch is stored
+ * c.utils.importData([row]); date.setTime(0)             // → the shown, exported and stored value is the one at the call, also for update
+ * ```
+ *
  * Rich-value receiving companion to persistence-oracle.test.ts. The authored
  * value model and its limits live in structured-clone-oracle.ts. Each finite
  * history preserves one untouched nested field through a scalar update, peer
@@ -11,6 +23,8 @@
  * Every checkpoint compares public, peer, export and raw durable values, plus
  * version records after rejection. Native receiving lives in e2e/indexed-db/value-witness.spec.ts.
  */
+
+// @vitest-environment node
 import { expect } from 'vitest'
 import {
   SerializationError,

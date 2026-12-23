@@ -1,4 +1,14 @@
 /**
+ * This oracle owns a fully acquired paginated Convex Collection's version
+ * promise, checked on every publication that `subscribeChanges` records. It
+ * owns `src/paginated-options.ts#convexPaginatedCollectionOptions`.
+ *
+ * ```ts
+ * source.subscribeChanges(listener) // → every published base snapshot is one coherent authored revision
+ *                                   // → never moves back to an older revision
+ *                                   // → may keep the old values while an optimistic transaction holds application
+ * ```
+ *
  * Every public base snapshot of a fully acquired fixed-query source is one
  * coherent authored revision, and publication never moves backwards. This
  * extends source-fact provenance: individually delivered old facts still cannot

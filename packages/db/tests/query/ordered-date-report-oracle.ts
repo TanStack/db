@@ -1,4 +1,18 @@
 /**
+ * This oracle owns how a Date-ordered window answers a loaded-subsets
+ * invalidation report, checked on both consumers' public windows and on the
+ * first consumer's acquisition count at the report's settled graph cut. It
+ * owns `src/query/live/ordered-source-loader.ts`, which
+ * `ordered-work-oracle.property.test.ts` passes as `owns` when it registers
+ * these histories.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(({ row }) => row.data.rank, direction).limit(width))
+ *                    // → starts no request for the report, when its first page and current-end tie stay proven
+ *                    // → revalidates and stays active, when its retained complete tie belongs to an older end
+ * createEffect(...)  // → the same settled membership, liveness and source errors as a live-query consumer
+ * ```
+ *
  * A first ordered page and its current-end tie can prove a window even when
  * another active demand installs later rows. A loaded-subsets invalidation
  * report then starts no request for that window (ARCHITECTURE.md, Ordered

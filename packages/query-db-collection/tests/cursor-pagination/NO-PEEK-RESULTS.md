@@ -115,9 +115,18 @@ From `packages/query-db-collection`:
 TANSTACK_DB_ORACLE_RUNS_MULTIPLIER=100 TANSTACK_DB_ORACLE_SEED=863 \
   ../../node_modules/.bin/vitest run \
   tests/cursor-pagination.no-peek.test.ts \
-  tests/cursor-pagination-oracle.no-peek.integration.test.ts \
   tests/cursor-pagination.oracle.test.ts \
   tests/cursor-pagination-oracle.integration.test.ts \
+  --typecheck.enabled=false --maxWorkers=1
+```
+
+The no-peek bridge oracle now lives in the db package, which owns the window
+controller it judges. From `packages/db`:
+
+```sh
+TANSTACK_DB_ORACLE_RUNS_MULTIPLIER=100 TANSTACK_DB_ORACLE_SEED=863 \
+  ../../node_modules/.bin/vitest run \
+  tests/live-query-window-no-peek-oracle.integration.test.ts \
   --typecheck.enabled=false --maxWorkers=1
 ```
 

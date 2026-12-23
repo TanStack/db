@@ -1,5 +1,21 @@
 // @vitest-environment node
 /**
+ * This receiver owns the live query's first-load promise over a held subset
+ * load as real Chromium runs it, checked on the status, `preload()` promise,
+ * health and rows that the browser records. It owns
+ * `CollectionConfigBuilder.recordSubsetError`,
+ * `CollectionSubscriber.subscribeToChanges` and
+ * `CollectionSyncManager.preload`.
+ *
+ * ```ts
+ * query.preload() // → rejects with the load's cause, when the held subset load rejects before readiness
+ * query.status    // → 'error' with no rows; the source stays 'ready' and healthy
+ * query.preload() // → fulfills with the first ordered rows, when the held subset load fulfills
+ * ```
+ *
+ * `source-health-initial-load-oracle.ts` states the full laws, model and
+ * check. This receiver adds the browser host and its production path.
+ *
  * Real Chromium receives the primary source-health initial-load projection.
  * The static host proves the executed runtime guard and natural process
  * absence. The browser records facts; the shared Node model/check judges them.

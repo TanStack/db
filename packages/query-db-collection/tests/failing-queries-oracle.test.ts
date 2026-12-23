@@ -1,4 +1,16 @@
 /**
+ * This oracle owns Query Collection's failure report while observed Queries
+ * fail, checked on the Collection's health tree after each fetch, plain and
+ * behind the persisted wrapper. It owns `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.health.failureReason          // → lists each still-failing Query's latest error once per value, oldest first, and shows the newest
+ *                                          // → a recovered Query's failure leaves; the others keep their places and their at
+ *                                          // → clears, when the last failing Query recovers
+ * collection.health                        // → the same object, while its content is unchanged
+ * collection.on(`health:change`, listener) // → called when the health tree's content changes
+ * ```
+ *
  * While any observed Query fails, the node's `failureReason` lists the
  * failures of the Queries still failing, oldest first, and shows the newest.
  * Each failing Query keeps one failure listed: its latest error. A Query

@@ -1,3 +1,29 @@
+/**
+ * # Which ordered window does a truncate replay publish?
+ *
+ * This oracle owns the public window of an ordered live query across source
+ * truncates, replays and adapter faults, checked on the query's rows, status,
+ * request errors and `setWindow` results at each history cut. It owns
+ * `createCollection`, `createLiveQueryCollection`, the Collection
+ * subscription, ordered snapshots, `BTreeIndex` and the ordered source loader.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(({ row }) => row.rank).limit(n))
+ *                              // → the source's first n rows by rank, status 'ready', when no load failed
+ * truncate()                   // → the rows the query showed, until the replay succeeds, when the query was ready
+ *                              // → those rows, status 'ready' and the request error listed, when the replay fails
+ * live.utils.setWindow(window) // → literal true or a thenable; a superseded move settles after the newest one
+ * unloadSubset(options)        // → its error is reported uncaught and never rejects a window move, when it throws
+ * ```
+ *
+ * Contract: ARCHITECTURE.md, "Ordered requests, continuation, and recovery"
+ * and the truncate-replay rules (law 9). A truncate replays the demands that
+ * a subscription holds, and a failed replay keeps the prior public rows. The
+ * generated ordered-window histories below are checked by `checkOrderedReplay`.
+ * The fixed-scenario replay tests that compared literal row sets were moved to
+ * load-subset-replay-refinement.test.ts, because their expectations were written
+ * values, not a model.
+ */
 import fc from 'fast-check'
 import { describe, expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
@@ -35,18 +61,6 @@ import type {
   ReplayDriverScope,
   createReplayDriverObservation,
 } from './replay-driver-observation.js'
-
-/**
- * # Which ordered window does a truncate replay publish?
- *
- * Contract: ARCHITECTURE.md, "Ordered requests, continuation, and recovery"
- * and the truncate-replay rules (law 9). A truncate replays the demands that
- * a subscription holds, and a failed replay keeps the prior public rows. The
- * generated ordered-window histories below are checked by `checkOrderedReplay`.
- * The fixed-scenario replay tests that compared literal row sets were moved to
- * load-subset-replay-refinement.test.ts, because their expectations were written
- * values, not a model.
- */
 
 /**
  * # Ordered windows across truncate replays with adapter faults

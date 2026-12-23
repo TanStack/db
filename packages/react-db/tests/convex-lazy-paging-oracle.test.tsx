@@ -1,7 +1,18 @@
-/** Receiving witness for the shared Convex lazy window law through the actual
+/**
+ * This oracle owns React's publication of a Convex lazy window through
+ * `useLiveInfiniteQuery`, checked on every committed ready result. It owns
+ * `src/useLiveInfiniteQuery.ts#useLiveInfiniteQuery`.
+ *
+ * ```ts
+ * useLiveInfiniteQuery(query, { pageSize: 2 })  // → data, pages, pageParams and hasNextPage of the shared lazy window model
+ * result.fetchNextPage()                        // → each committed ready result shows the old or the new page ledger, never a torn or stale one
+ * ```
+ *
+ * Receiving witness for the shared Convex lazy window law through the actual
  * React infinite-query binding. Page labels, every page, data and lookahead
  * are public observations. This supplies React scheduling, not another
- * pagination algorithm. Other framework bindings remain separate owners. */
+ * pagination algorithm. Other framework bindings remain separate owners.
+ */
 import { act, renderHook } from '@testing-library/react'
 import { useLayoutEffect } from 'react'
 import { expect } from 'vitest'

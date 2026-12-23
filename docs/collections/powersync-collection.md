@@ -262,7 +262,7 @@ const deserializationSchema = z.object({
     .transform((val) => (new Date(val))), // SQLite TEXT to Date
   archived: z
     .number()
-    .transform((val) => (val > 0), // SQLite INTEGER to Boolean
+    .transform((val) => val > 0), // SQLite INTEGER to Boolean
 })
 
 const documentsCollection = createCollection(

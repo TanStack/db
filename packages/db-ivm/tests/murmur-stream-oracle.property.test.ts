@@ -1,13 +1,13 @@
-import { afterAll, beforeAll, vi } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import {
-  differs,
-  oracleProperty,
-  pass,
-} from '../../db/tests/oracle-property.js'
-
 /**
  * # Does the murmur stream hash the bytes it is given?
+ *
+ * This oracle owns the byte framing of `MurmurHashStream`, checked on the
+ * digest of every prefix of a chunk sequence. It owns `update` and `digest`
+ * of `MurmurHashStream` in `src/hashing/murmur.ts`.
+ *
+ * ```ts
+ * stream.update(chunk); stream.digest() // → murmur3 of the framed bytes of every chunk so far, as a byte-at-a-time stream gives
+ * ```
  *
  * The stream turns each chunk into bytes: a number is its little-endian
  * float64, a string is its UTF-16 code units low byte first, and a bigint is
@@ -32,6 +32,13 @@ import {
  * Symbols are not generated: the reference has no symbol identity, so the
  * symbol marker and identity lookup have no owner here.
  */
+import { afterAll, beforeAll, vi } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import {
+  differs,
+  oracleProperty,
+  pass,
+} from '../../db/tests/oracle-property.js'
 
 type Chunk = string | number | bigint
 

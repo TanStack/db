@@ -213,15 +213,13 @@ export function processOrderBy(
     if (firstOrderByExpression.type === `ref` && followRefResult) {
       followRefCollection = followRefResult.collection
       orderBySourceId = followRefResult.sourceId
-      const fieldName = followRefResult.path[0]
       // The query's first source defines implicit string collation for the
       // whole order. Build the source index with that same resolved term so
       // provider admission cannot disagree with emitted query order.
       const compareOpts = buildCompareOptions(firstClause, collection)
 
-      if (fieldName) {
+      if (followRefResult.path[0]) {
         ensureCollectionIndexForField(
-          fieldName,
           followRefResult.path,
           followRefCollection,
           compareOpts,

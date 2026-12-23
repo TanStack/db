@@ -1,8 +1,24 @@
+/**
+ * This module owns no product law: it registers the Browser coordinator
+ * owners' existing generated campaigns through `oracleProperty`. Each
+ * registration takes the `owns` list its caller passes, unchanged.
+ *
+ * ```ts
+ * registerBrowserProperty(arbitrary, { id, owns, runs, fixedSeed }, statement, judge) // → one oracleProperty with that id, owns list, run budget and seed
+ * registerBrowserProperty(arbitrary, { id, owns, runs, fixedSeed, examples }, statement, judge) // → also replays the examples under the `retained` cell id
+ * ```
+ *
+ * The caller's judge keeps its independent model and comparisons at its
+ * original checkpoints; the law statement, authority and limits stay the
+ * caller's. This module adds no coverage. It also keeps the former
+ * package-specific replay spellings working through `browserReplayAlias`.
+ */
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe } from 'vitest'
 import {
   configureDbOracles,
   isGeneratedOracleCampaign,
+  oracleCellId,
   oracleProperty,
 } from '../../db/tests/oracle-config'
 import {
@@ -15,7 +31,7 @@ import type { GeneratedHistories } from '../../db/tests/oracle-config'
 type BrowserCampaign<THistory> = {
   id: string
   // The caller's owns list, forwarded unchanged to oracleProperty.
-  owns?: ReadonlyArray<string>
+  owns: ReadonlyArray<string>
   runs: number
   fixedSeed: number
   examples?: ReadonlyArray<THistory>
@@ -34,17 +50,29 @@ export function registerBrowserProperty<THistory>(
   judge: (history: THistory) => void | Promise<void>,
   timeout?: number,
 ): void {
-  const sources: Array<GeneratedHistories<THistory> | ReadonlyArray<THistory>> =
-    [
-      {
+  const sources: Array<{
+    id: string
+    histories: GeneratedHistories<THistory> | ReadonlyArray<THistory>
+  }> = [
+    {
+      id: campaign.id,
+      histories: {
         arbitrary,
         runs: campaign.runs,
         fixedSeeds: [campaign.fixedSeed],
       },
-    ]
+    },
+  ]
   // Historical examples need not belong to the bounded random arbitrary.
-  // Retain them as finite replays through the same independent helper.
-  if (campaign.examples?.length) sources.push(campaign.examples)
+  // Retain them as finite replays through the same independent helper. A
+  // fixed history must be one the arbitrary can shrink back, so the examples
+  // are an enumerated registration of their own. An oracleProperty id names
+  // one law in its file, so that registration's id is the `retained` cell id.
+  if (campaign.examples?.length)
+    sources.push({
+      id: oracleCellId(campaign.id, `retained`),
+      histories: campaign.examples,
+    })
   describe(statement, () => {
     let failed = false
     beforeEach(() => {
@@ -56,9 +84,9 @@ export function registerBrowserProperty<THistory>(
       if (failed) campaign.failedCampaign?.()
       else campaign.afterCampaign?.()
     })
-    for (const histories of sources)
+    for (const { id, histories } of sources)
       oracleProperty({
-        id: campaign.id,
+        id,
         owns: campaign.owns,
         law: {
           statement,

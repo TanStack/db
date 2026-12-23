@@ -1,6 +1,22 @@
 /**
  * # Does a follower's write survive with `followerWrites: 'durable'`?
  *
+ * This oracle owns delivery, settlement and removal of writes that tabs share
+ * through one outbox, checked on server calls, each open tab's transaction,
+ * the leader's Collection rows, the outbox and reported warnings. It owns
+ * `OfflineExecutor`'s follower-write and removal path, with the admission,
+ * decision and outcome-record methods of `TransactionExecutor` and
+ * `OutboxManager` that serve it.
+ *
+ * ```ts
+ * // With startOfflineExecutor({ followerWrites: 'durable', ... }) in every tab:
+ * tx.when('settled')               // → pending until a leading, online tab sent the write once, then the server's outcome, also when its report was lost
+ *                                  // → rejects with the server's error, when the server rejects the write permanently
+ *                                  // → follows the online path instead, when made before its tab initialized, or by a follower in the default mode
+ * executor.removeFromOutbox(tx.id) // → an unsent write is never sent, and its tx fails with the removal error
+ *                                  // → waits for a call that is already running, which keeps the server's outcome
+ * ```
+ *
  * Law and source: issue #2464 asks that a write from a follower tab not depend
  * on which tab leads. With `followerWrites: 'durable'`, a follower saves its
  * write to the shared outbox before the write can be lost, the current or next

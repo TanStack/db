@@ -1,4 +1,5 @@
 import { expect } from 'vitest'
+import { oracleAssertion } from '../oracle-assertion-adapter.js'
 
 // Two public-observation checks of the includes temporal oracle, moved here
 // unchanged from includes-temporal-oracle.test.ts. The oracle applies them at
@@ -18,15 +19,22 @@ export function expectScheduledDemandObservation(
   observation: ScheduledDemandObservation,
   index: number,
 ): void {
-  expect(observation.completed).toHaveLength(index + 1)
+  oracleAssertion(`scheduled completion count`, () =>
+    expect(observation.completed).toHaveLength(index + 1),
+  )
   const currentCompleted = observation.completed.includes(`demand-1`)
-  expect(observation.rows).toEqual([
-    {
-      id: 1,
-      comments: currentCompleted ? [{ id: 200, body: `current` }] : [],
-    },
-  ])
-  if (currentCompleted) expect(observation.ready).toBe(true)
+  oracleAssertion(`scheduled current rows`, () =>
+    expect(observation.rows).toEqual([
+      {
+        id: 1,
+        comments: currentCompleted ? [{ id: 200, body: `current` }] : [],
+      },
+    ]),
+  )
+  if (currentCompleted)
+    oracleAssertion(`scheduled current readiness`, () =>
+      expect(observation.ready).toBe(true),
+    )
 }
 
 export type ReleaseReentryObservation = {
@@ -41,10 +49,12 @@ export function expectReleaseReentryObservation(
   keys: ReadonlyArray<number>,
 ): void {
   const expectedKeys = [...keys].sort((left, right) => left - right)
-  expect(observed).toEqual({
-    changed: true,
-    empty: false,
-    loadCount: 2,
-    requestedKeys: [expectedKeys, expectedKeys],
-  })
+  oracleAssertion(`release reentry acquisition`, () =>
+    expect(observed).toEqual({
+      changed: true,
+      empty: false,
+      loadCount: 2,
+      requestedKeys: [expectedKeys, expectedKeys],
+    }),
+  )
 }

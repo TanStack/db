@@ -1,4 +1,22 @@
 /**
+ * This shared oracle owns the ordered-window promise over complete leading-value
+ * ties, checked on the live query's `toArray` after `preload()` and after one
+ * `utils.setWindow(...)` move. Each receiver passes the owned code: the core
+ * receiver in `pagination-oracle.property.test.ts` owns
+ * `src/query/live/ordered-source-loader.ts`, `src/utils/cursor.ts`,
+ * `src/collection/subscription.ts` and `src/collection/ordered-snapshots.ts`;
+ * the Query receiver owns `queryCollectionOptions`, `src/query-sync.ts` and
+ * `src/query-extensions.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(rank).orderBy(id).limit(width)).preload()
+ *   // → the first `width` source rows in (rank, id) order, every required leading-tie row retained
+ * live.utils.setWindow({ offset, limit: width })
+ *   // → the `width` rows at `offset` in the recomputed order
+ * q.from({ row }).leftJoin({ marker }, ...).where(marked).orderBy(rank).orderBy(id).limit(width)
+ *   // → preload() fulfills only after later eligible rows are acquired, when the first complete leading tie is entirely rejected
+ * ```
+ *
  * An ordered live-query window equals the primary pagination owner's complete
  * source recomputation. Each ordered column has one non-nullish value type;
  * null and undefined may accompany it. Explicit unique-ID ordering resolves

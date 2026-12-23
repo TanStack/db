@@ -1,69 +1,20 @@
-import { fc, test as fcTest } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
-import { createCollection } from '../../src/collection/index.js'
-import { createDeferred } from '../../src/deferred.js'
-import { BasicIndex } from '../../src/indexes/basic-index.js'
-import { SubsetDemandController } from '../../src/query/live/subset-demand-controller.js'
-import { createEffect } from '../../src/query/effect.js'
-import { LoadSubsetOperationAbortedError } from '../../src/errors.js'
-import {
-  createLiveQueryCollection,
-  eq,
-  materialize,
-  queryOnce,
-  toArray,
-} from '../../src/query/index.js'
-import { runTrace } from '../trace-runner.js'
-import {
-  oracleFixedSeed,
-  oracleProperty,
-  oraclePropertyOptions,
-  oracleReplayTest,
-  oracleRoute,
-  oracleRouteOf,
-  oracleRuns,
-} from '../oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../oracle-assertion-adapter.js'
-import { captureMicrotaskErrors, flushPromises } from '../utils.js'
-import {
-  expectReleaseReentryObservation,
-  expectScheduledDemandObservation,
-} from './includes-temporal-check-oracle.js'
-import {
-  correlationKeys,
-  createColdPosts,
-  createMutablePosts,
-  createPostsWithCommentsLive,
-  createRemovablePost,
-  finishPreload,
-  finishTemporalCleanup,
-  nextCollectionId,
-  startPreload,
-} from './includes-temporal-support.js'
-import type { ScheduledDemandObservation } from './includes-temporal-check-oracle.js'
-import type { Collection } from '../../src/collection/index.js'
-import type { Deferred } from '../../src/deferred.js'
-import type { LoadSubsetOptions } from '../../src/types.js'
-import type { LazyDemandPlan } from '../../src/query/compiler/joins.js'
-import type { Effect } from '../../src/query/effect.js'
-import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
-import type { TraceDriver, TraceProjection } from '../trace-runner.js'
-import type { Scheduler } from 'fast-check'
-import type {
-  CapturedFailure,
-  Comment,
-  Post,
-  PreloadState,
-  ProgressivePost,
-  User,
-} from './includes-temporal-support.js'
-
 /**
  * # Which child acquisitions control initial-query readiness and publication?
+ *
+ * This oracle owns which child acquisitions decide a live query's initial
+ * readiness and what it publishes meanwhile, checked on `live.isReady()`, the
+ * preload promise, the visible rows, request keys, release signals and errors
+ * at each named boundary. It owns `createLiveQueryCollection`, `queryOnce`,
+ * `createEffect`, `createCollection`, the basic index, the subset demand
+ * controller, the query builder's source subscriptions and the join compiler.
+ *
+ * ```ts
+ * await live.preload()  // → fulfills once every reachable child demand is served by a settled current load, with its sync writes applied
+ *                       // → does not wait for an undemanded child of an empty outer relation, or for demand no longer reachable
+ *                       // → an obsolete load's late settlement adds no child row and settles no readiness, in either order
+ * live.isReady()        // → for an on-demand source, true once its current demand settles, while its Collection is still loading
+ * live.toArray          // → while a child load is pending, each delivered child prefix under its parent, and isReady() false
+ * ```
  *
  * Parent routes can appear, disappear, and return. Their correlated child
  * demand changes with them. A settled Promise does not identify current work.
@@ -79,6 +30,8 @@ import type {
  *    a later demand or keep unrelated graph work private.
  * 6. Growth loads only uncovered keys. Churn replaces fragmented coverage only
  *    after the complete current union applies; failure preserves prior coverage.
+ *    A static parent filter seeds child demand before parent delivery when
+ *    no enclosing window suppresses that demand.
  * 7. Source Collection readiness gates initial-query readiness only for an
  *    eager source. An on-demand source, including one
  *    whose Collection readiness lags its settled subsets, gates it through
@@ -119,6 +72,69 @@ import type {
  * framework adapters rely on the same Collection readiness without their own
  * witness.
  */
+
+import { fc } from '@fast-check/vitest'
+import { afterAll, beforeAll, describe, expect } from 'vitest'
+import { createCollection } from '../../src/collection/index.js'
+import { createDeferred } from '../../src/deferred.js'
+import { BasicIndex } from '../../src/indexes/basic-index.js'
+import { SubsetDemandController } from '../../src/query/live/subset-demand-controller.js'
+import { createEffect } from '../../src/query/effect.js'
+import { LoadSubsetOperationAbortedError } from '../../src/errors.js'
+import {
+  createLiveQueryCollection,
+  eq,
+  materialize,
+  queryOnce,
+  toArray,
+} from '../../src/query/index.js'
+import { runTrace } from '../trace-runner.js'
+import { differs, oracleProperty, pass } from '../oracle-config.js'
+import {
+  retainOracleCleanupObservation,
+  withOracleCleanup,
+} from '../oracle-cleanup.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rethrowOracleFailure,
+} from '../oracle-assertion-adapter.js'
+import { captureMicrotaskErrors, flushPromises } from '../utils.js'
+import {
+  expectReleaseReentryObservation,
+  expectScheduledDemandObservation,
+} from './includes-temporal-check-oracle.js'
+import {
+  correlationKeys,
+  createColdPosts,
+  createMutablePosts,
+  createPostsWithCommentsLive,
+  createRemovablePost,
+  finishPreload,
+  finishTemporalCleanup,
+  nextCollectionId,
+  startPreload,
+} from './includes-temporal-support.js'
+import type { ScheduledDemandObservation } from './includes-temporal-check-oracle.js'
+import type { Collection } from '../../src/collection/index.js'
+import type { Deferred } from '../../src/deferred.js'
+import type { LoadSubsetOptions } from '../../src/types.js'
+import type { LazyDemandPlan } from '../../src/query/compiler/joins.js'
+import type { Effect } from '../../src/query/effect.js'
+import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
+import type { TraceDriver, TraceProjection } from '../trace-runner.js'
+import type { Scheduler } from 'fast-check'
+import type { Observation, Verdict } from '../oracle-property.js'
+import type {
+  CapturedFailure,
+  Comment,
+  Post,
+  PreloadState,
+  ProgressivePost,
+  User,
+} from './includes-temporal-support.js'
 
 function createColdComments(): {
   collection: Collection<Comment>
@@ -315,14 +331,20 @@ async function expectScheduledAcquisitionsRespectCurrentDemand(
   let primaryFailure: CapturedFailure | undefined
   try {
     await flushPromises()
-    expect(requests).toHaveLength(1)
+    oracleAssertion(`initial scheduled acquisition`, () =>
+      expect(requests).toHaveLength(1),
+    )
 
     remove()
     await preload
     add()
     await flushPromises()
-    expect(requests).toHaveLength(2)
-    expect(requests[0]!.signal?.aborted).toBe(true)
+    oracleAssertion(`reactivated scheduled acquisition`, () =>
+      expect(requests).toHaveLength(2),
+    )
+    oracleAssertion(`retired scheduled acquisition aborted`, () =>
+      expect(requests[0]!.signal?.aborted).toBe(true),
+    )
 
     await scheduler.waitAll(async (task) => {
       await task()
@@ -347,13 +369,19 @@ async function expectScheduledAcquisitionsRespectCurrentDemand(
     await Promise.all(requests.map(({ outcome }) => outcome))
     await flushPromises()
 
-    expect(observations).toHaveLength(2)
+    oracleAssertion(`both scheduled completions observed`, () =>
+      expect(observations).toHaveLength(2),
+    )
     for (const [index, observation] of observations.entries()) {
       expectScheduledDemandObservation(observation, index)
     }
-    expect(live.isReady()).toBe(true)
-    expect(live.get(1)?.comments.map(({ id, body }) => ({ id, body }))).toEqual(
-      [{ id: 200, body: `current` }],
+    oracleAssertion(`scheduled final readiness`, () =>
+      expect(live.isReady()).toBe(true),
+    )
+    oracleAssertion(`scheduled final child rows`, () =>
+      expect(
+        live.get(1)?.comments.map(({ id, body }) => ({ id, body })),
+      ).toEqual([{ id: 200, body: `current` }]),
     )
   } catch (error) {
     primaryFailure = { error }
@@ -414,16 +442,25 @@ async function expectDemandReactivationRetriesAfterReleaseFailure(
 
   let primaryFailure: CapturedFailure | undefined
   try {
-    expect(
-      controller.setDemand(subscription, plan, new Set(keys)),
-    ).toMatchObject({ changed: true, empty: false })
-    expect(loadCount).toBe(1)
+    const acquired = controller.setDemand(subscription, plan, new Set(keys))
+    oracleAssertion(`initial release demand acquisition`, () =>
+      expect(acquired).toMatchObject({ changed: true, empty: false }),
+    )
+    oracleAssertion(`one initial release demand acquisition`, () =>
+      expect(loadCount).toBe(1),
+    )
 
     const retired = controller.setDemand(subscription, plan, new Set())
-    expect(retired).toMatchObject({ changed: true, empty: true })
-    expect(unloadCount).toBe(1)
+    oracleAssertion(`demand retirement`, () =>
+      expect(retired).toMatchObject({ changed: true, empty: true }),
+    )
+    oracleAssertion(`one failed adapter unload`, () =>
+      expect(unloadCount).toBe(1),
+    )
     await flushPromises()
-    expect(uncaught.errors).toEqual([releaseError])
+    oracleAssertion(`release failure reported uncaught`, () =>
+      expect(uncaught.errors).toEqual([releaseError]),
+    )
 
     const reactivated = controller.setDemand(subscription, plan, new Set(keys))
     expectReleaseReentryObservation(
@@ -1448,27 +1485,15 @@ async function expectLaggingSourceTraceMatches(
   })
 }
 
-// Each generated campaign uses one grammar and one check in both campaigns. A
-// seed-and-path replay selects only its requested random campaign.
-function temporalCampaigns(property: string, fixedSeed: number) {
-  return [
-    {
-      label: `fixed seed ${fixedSeed}`,
-      test: oracleReplayTest(fcTest),
-      options: oracleFixedSeed(fixedSeed, { numRuns: oracleRuns(20) }),
-    },
-    {
-      label: `random or replayed seed`,
-      test: oracleReplayTest(fcTest, property),
-      options: oraclePropertyOptions(20, property),
-    },
-  ]
-}
+// Each generated campaign is an `oracleProperty` with one grammar and one
+// check in its fixed-seed and random campaigns.
 
 const readinessLaw = `Initial preload completes when every reachable demand is covered by a settled request: an empty outer relation does not wait for an undemanded child, and a demanded child loads before readiness.`
 const demandSchedulingLaw = `An obsolete acquisition's settlement cannot add its child row or settle current readiness, in either completion order.`
 const releaseReentryLaw = `A failed adapter release never suppresses the reacquisition of a later demand incarnation.`
 const laggingSourceLaw = `Source Collection readiness gates initial-query readiness only for an eager source. An on-demand source reaches readiness when its current demand settles, even while an obsolete aborted transport remains unresolved.`
+const partialValuesLaw = `While a child acquisition is pending, each delivered child prefix is published to its parent in both inline forms, an empty sibling stays empty, and the query is not ready until the acquisition settles.`
+const temporalAuthority = `The demand, cancellation, progressive timing, and source readiness contracts in packages/db/src/query/live/ARCHITECTURE.md (initial readiness, stale demand, and applied settlement laws), stated at the start of this owner.`
 
 const readinessFixedHistories = [
   { name: `an empty outer does not wait for an undemanded child`, posts: [] },
@@ -1481,31 +1506,717 @@ const readinessFixedHistories = [
   },
 ]
 
+// Teardown belongs beside the public cut, not inside its product value. Keep
+// the product mismatch primary when both fail, with distinct cleanup details.
+function checkTemporalObservation(
+  trace: ReadonlyArray<Observation>,
+  checkpoint: string,
+  law: string,
+  expected: unknown,
+): Verdict {
+  const cleanup = trace.find(
+    (entry) => entry.checkpoint === `cleanup diagnostics`,
+  )
+  const mismatch = differs(
+    checkpoint,
+    law,
+    trace.find((entry) => entry.checkpoint === checkpoint)?.value,
+    expected,
+  )
+  if (mismatch?.kind === `violation`)
+    return cleanup
+      ? {
+          ...mismatch,
+          difference: `${mismatch.difference}\nSecondary cleanup diagnostics: ${JSON.stringify(cleanup.value)}`,
+        }
+      : mismatch
+  if (cleanup)
+    throw new Error(`Oracle cleanup failed`, { cause: cleanup.value })
+  return pass
+}
+
 describe(`includes temporal oracle`, () => {
+  // A literal parent filter names the child's demand even before the parent
+  // arrives. The architecture's static-demand rule starts that acquisition
+  // for an unwindowed query. An ordered zero limit shows no parent and seeds
+  // no child demand. Both Collection preload and Effect startup receive this
+  // rule; neither fixture delivers a parent row before the comparison.
+  oracleProperty({
+    id: `includes-temporal.static-initial-demand`,
+    law: {
+      statement: `A statically filtered unwindowed parent starts its child demand before parent delivery, while an ordered zero limit starts no child demand, through Collection and Effect consumers.`,
+      authority: `ARCHITECTURE.md External boundaries / Physical planning and work, static-filter child demand, and normative initial-demand law 10.`,
+      limits: `One numeric equality key, one inline child relation, an empty parent source with a held initial acquisition, and a literal-true child acquisition. No findOne, nonzero window, asynchronous child fulfillment, replay, or real-provider delivery.`,
+    },
+    owns: [
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.subscribeToAllCollections`,
+      `src/query/effect.ts#EffectPipelineRunner.start`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        consumer: fc.constantFrom(`collection` as const, `effect` as const),
+        key: fc.integer({ min: 1, max: 4 }),
+        zero: fc.boolean(),
+      }),
+      runs: 100,
+      fixedSeeds: [20261215],
+      states: [
+        `collection static demand before parent delivery`,
+        `collection zero limit before parent delivery`,
+        `effect static demand before parent delivery`,
+        `effect zero limit before parent delivery`,
+      ],
+      constructed: [
+        {
+          name: `Collection static demand`,
+          enters: [`collection static demand before parent delivery`],
+          build: (base) => ({
+            ...base,
+            consumer: `collection` as const,
+            zero: false,
+          }),
+        },
+        {
+          name: `Collection zero limit`,
+          enters: [`collection zero limit before parent delivery`],
+          build: (base) => ({
+            ...base,
+            consumer: `collection` as const,
+            zero: true,
+          }),
+        },
+        {
+          name: `Effect static demand`,
+          enters: [`effect static demand before parent delivery`],
+          build: (base) => ({
+            ...base,
+            consumer: `effect` as const,
+            zero: false,
+          }),
+        },
+        {
+          name: `Effect zero limit`,
+          enters: [`effect zero limit before parent delivery`],
+          build: (base) => ({
+            ...base,
+            consumer: `effect` as const,
+            zero: true,
+          }),
+        },
+      ],
+    },
+    // The expected acquisition follows the literal key and outer extent,
+    // independently of static-key extraction or the compiler's demand plan.
+    model: ({ key, zero }) => ({
+      requests: zero ? [] : [[key]],
+      parentSize: 0,
+      heldParentPremise: true,
+      error: null,
+    }),
+    driver: async ({ consumer, key, zero }, observe) => {
+      const held = createDeferred<void>()
+      let parentRequests = 0
+      const requests: Array<Array<number>> = []
+      const parents = createCollection<{ id: number }>({
+        id: nextCollectionId(`static-parent`),
+        getKey: (row) => row.id,
+        gcTime: 0,
+        syncMode: `on-demand`,
+        autoIndex: `eager`,
+        defaultIndexType: BasicIndex,
+        sync: {
+          sync: ({ markReady }) => {
+            markReady()
+            return {
+              loadSubset: () => {
+                parentRequests++
+                return held.promise
+              },
+            }
+          },
+        },
+      })
+      const children = createCollection<{ id: number; parentId: number }>({
+        id: nextCollectionId(`static-child`),
+        getKey: (row) => row.id,
+        gcTime: 0,
+        syncMode: `on-demand`,
+        autoIndex: `eager`,
+        defaultIndexType: BasicIndex,
+        sync: {
+          sync: ({ markReady }) => {
+            markReady()
+            return {
+              loadSubset: (options) => {
+                requests.push(correlationKeys([options], `parentId`))
+                return true
+              },
+            }
+          },
+        },
+      })
+      const query = (q: InitialQueryBuilder) => {
+        const selected = q
+          .from({ parent: parents })
+          .where(({ parent }) => eq(parent.id, key))
+          .select(({ parent }) => ({
+            id: parent.id,
+            children: toArray(
+              q
+                .from({ child: children })
+                .where(({ child }) => eq(child.parentId, parent.id)),
+            ),
+          }))
+        return zero
+          ? selected.orderBy(({ parent }) => parent.id).limit(0)
+          : selected
+      }
+      const startLive = () => createLiveQueryCollection(query)
+      let live: ReturnType<typeof startLive> | undefined
+      let effect: Effect | undefined
+      let preload: Promise<unknown> | undefined
+      const result = await retainOracleCleanupObservation<{
+        requests: Array<Array<number>>
+        parentSize: number
+        heldParentPremise: boolean
+        error: string | null
+        cleanupErrors?: ReadonlyArray<string>
+      }>(async () => {
+        let error: string | null = null
+        try {
+          if (consumer === `collection`) {
+            live = startLive()
+            preload = live.preload().catch((failure: unknown) => {
+              rethrowOracleFailure(failure)
+              error =
+                failure instanceof Error ? failure.message : String(failure)
+            })
+          } else effect = createEffect({ query, onBatch: () => {} })
+          await Promise.resolve()
+          await Promise.resolve()
+        } catch (failure) {
+          rethrowOracleFailure(failure)
+          error = failure instanceof Error ? failure.message : String(failure)
+        }
+        const parentSize = parents.size
+        const heldParentPremise = zero || parentRequests > 0
+        if (error === null && parentSize === 0 && heldParentPremise)
+          observe(
+            `reach`,
+            `${consumer} ${zero ? `zero limit` : `static demand`} before parent delivery`,
+          )
+        return {
+          requests: requests.map((request) => [...request]),
+          parentSize,
+          heldParentPremise,
+          error,
+        }
+      }, [
+        () => live?.cleanup(),
+        () => effect?.dispose(),
+        () => {
+          held.resolve()
+          return preload
+        },
+        () => parents.cleanup(),
+        () => children.cleanup(),
+      ])
+      const { cleanupErrors, ...observation } = result
+      observe(`before parent delivery`, observation)
+      if (cleanupErrors?.length) observe(`cleanup diagnostics`, cleanupErrors)
+    },
+    check: (_plan, trace, expected) =>
+      checkTemporalObservation(
+        trace,
+        `before parent delivery`,
+        `static child demand`,
+        expected,
+      ),
+    calibrations: [
+      {
+        name: `a static child acquisition is omitted`,
+        history: { constructed: `Collection static demand` },
+        law: `static child demand`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `before parent delivery`
+              ? {
+                  ...entry,
+                  value: {
+                    requests: [],
+                    parentSize: 0,
+                    heldParentPremise: true,
+                    error: null,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `a zero limit starts child demand`,
+        history: { constructed: `Effect zero limit` },
+        law: `static child demand`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `before parent delivery`
+              ? {
+                  ...entry,
+                  value: {
+                    requests: [[1]],
+                    parentSize: 0,
+                    heldParentPremise: true,
+                    error: null,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  describe(`unchanged covered demand`, () => {
+    let comments: Collection<Comment>
+    let requests: Array<Array<number>> = []
+    // Source startup reads the GC clock even with GC disabled. Prepare its
+    // ready lifecycle before the campaign, then measure only controller work
+    // over that stable source. Each history still owns its subscription and
+    // every acquisition; the suite releases the empty source after all cuts.
+    beforeAll(() => {
+      comments = createCollection<Comment>({
+        id: nextCollectionId(`unchanged-demand`),
+        getKey: (row) => row.id,
+        gcTime: 0,
+        startSync: true,
+        syncMode: `on-demand`,
+        autoIndex: `eager`,
+        defaultIndexType: BasicIndex,
+        sync: {
+          sync: ({ markReady }) => {
+            markReady()
+            return {
+              loadSubset: (options) => {
+                requests.push(correlationKeys([options], `postId`))
+                return true
+              },
+            }
+          },
+        },
+      })
+      comments.createIndex((row) => row.postId)
+    })
+    afterAll(() => comments.cleanup())
+    // Growth loads only uncovered keys (architecture law 10). Once a literal
+    // synchronous result covers a key set, repeating that demand needs no new
+    // acquisition. The supplied Set's identity does not change this rule.
+    // The pure model reads only the requested keys; the real subscription
+    // records every adapter call, including a redundant call. No timer flush
+    // runs here, so the framework can judge the shortcut's deterministic work.
+    oracleProperty({
+      id: `includes-temporal.unchanged-demand-work`,
+      law: {
+        statement: `Repeating successfully covered lazy demand acquires no additional keys, whether the caller reuses its Set or supplies a fresh Set with the same membership.`,
+        authority: temporalAuthority,
+        limits: `Direct SubsetDemandController and real Collection subscriptions; 1..4 distinct numeric keys, 1..4 repetitions and literal-true acquisition. No failed, replayed or asynchronous acquisition, compiled forwarding, or provider behavior.`,
+      },
+      owns: [`src/query/live/subset-demand-controller.ts`],
+      work: { ratio: 1 },
+      histories: {
+        arbitrary: fc.record({
+          keys: fc.uniqueArray(fc.integer({ min: 1, max: 4 }), {
+            minLength: 1,
+            maxLength: 4,
+          }),
+          repeats: fc.integer({ min: 1, max: 4 }),
+          fresh: fc.boolean(),
+        }),
+        runs: 100,
+        fixedSeeds: [20261215],
+        states: [`reused covered demand Set`, `fresh equal covered demand Set`],
+        constructed: [
+          {
+            name: `reuse covered demand`,
+            enters: [`reused covered demand Set`],
+            build: (base) => ({ ...base, fresh: false }),
+          },
+          {
+            name: `reallocate equal covered demand`,
+            enters: [`fresh equal covered demand Set`],
+            build: (base) => ({ ...base, fresh: true }),
+          },
+        ],
+      },
+      // Numeric keys have no value-identity ambiguity. Sorting only the keys
+      // within one request leaves duplicate or extra requests observable.
+      model: ({ keys }) => ({
+        requests: [[...keys].sort((left, right) => left - right)],
+        error: null,
+      }),
+      driver: async ({ keys, repeats, fresh }, observe) => {
+        requests = []
+        const subscription = comments.subscribeChanges(() => {}, {
+          includeInitialState: false,
+        })
+        const controller = new SubsetDemandController()
+        const plan: LazyDemandPlan = {
+          id: `unchanged-demand`,
+          path: [`postId`],
+          collectionId: comments.id,
+          initialKeys: new Set(),
+          SubsetDemandController,
+        }
+        const result = await retainOracleCleanupObservation<{
+          requests: Array<Array<number>>
+          error: string | null
+          cleanupErrors?: ReadonlyArray<string>
+        }>(() => {
+          let error: string | null = null
+          try {
+            const demand = new Set(keys)
+            controller.setDemand(subscription, plan, demand)
+            for (let index = 0; index < repeats; index++)
+              controller.setDemand(
+                subscription,
+                plan,
+                fresh ? new Set(keys) : demand,
+              )
+          } catch (failure) {
+            rethrowOracleFailure(failure)
+            error = failure instanceof Error ? failure.message : String(failure)
+          }
+          if (error === null)
+            observe(
+              `reach`,
+              fresh
+                ? `fresh equal covered demand Set`
+                : `reused covered demand Set`,
+            )
+          return Promise.resolve({
+            requests: requests.map((request) => [...request]),
+            error,
+          })
+        }, [() => controller.clear(), () => subscription.unsubscribe()])
+        const { cleanupErrors, ...observation } = result
+        observe(`covered demand`, observation)
+        if (cleanupErrors?.length) observe(`cleanup diagnostics`, cleanupErrors)
+      },
+      check: (_plan, trace, expected) =>
+        checkTemporalObservation(
+          trace,
+          `covered demand`,
+          `covered demand`,
+          expected,
+        ),
+      calibrations: [
+        {
+          name: `a repeated demand reacquires covered keys`,
+          history: { constructed: `reuse covered demand` },
+          law: `covered demand`,
+          corrupt: (trace) =>
+            trace.map((entry) =>
+              entry.checkpoint === `covered demand`
+                ? {
+                    ...entry,
+                    value: { requests: [[1], [1]], error: null },
+                  }
+                : entry,
+            ),
+        },
+      ],
+    })
+  })
+
+  describe(`compiled covered demand work`, () => {
+    type Parent = { id: number; version: number }
+    type Consumer = `collection` | `effect`
+    type Fixture = {
+      requests: Array<Array<number>>
+      initialCoverage: Array<number>
+      writeVersion: (version: number) => void
+      snapshot: () => Array<Array<number>>
+      sourceKeys: () => Array<string | number>
+      sourceVersions: () => Array<number>
+    }
+    const fixtures = new Map<string, Fixture>()
+    const cleanups: Array<() => unknown> = []
+
+    // Starting a source or query reads lifecycle clocks. Retain ready public
+    // receivers outside the work window. Every history then resets all parent
+    // versions to zero and finishes nonzero, so the reset always changes data.
+    // No graph, controller or callback Set is supplied by the fixture.
+    beforeAll(async () => {
+      for (const consumer of [`collection`, `effect`] as const) {
+        for (let width = 1; width <= 4; width++) {
+          const ids = Array.from({ length: width }, (_, index) => index + 1)
+          const requests: Array<Array<number>> = []
+          let writeVersion: (version: number) => void = (_version) => {
+            throw new Error(`parent source has not started`)
+          }
+          const parents = createCollection<Parent>({
+            id: nextCollectionId(`compiled-covered-parents`),
+            getKey: (row) => row.id,
+            startSync: true,
+            sync: {
+              sync: ({ begin, write, commit, markReady }) => {
+                begin()
+                for (const id of ids)
+                  write({ type: `insert`, value: { id, version: 1 } })
+                commit()
+                markReady()
+                writeVersion = (version) => {
+                  begin()
+                  for (const id of ids)
+                    write({ type: `update`, value: { id, version } })
+                  commit()
+                }
+              },
+            },
+          })
+          cleanups.unshift(() => parents.cleanup())
+          const children = createCollection<{ id: number; parentId: number }>({
+            id: nextCollectionId(`compiled-covered-children`),
+            getKey: (row) => row.id,
+            startSync: true,
+            syncMode: `on-demand`,
+            autoIndex: `eager`,
+            defaultIndexType: BasicIndex,
+            sync: {
+              sync: ({ markReady }) => {
+                markReady()
+                return {
+                  loadSubset: (options) => {
+                    requests.push(correlationKeys([options], `parentId`))
+                    return true
+                  },
+                }
+              },
+            },
+          })
+          cleanups.unshift(() => children.cleanup())
+          children.createIndex((row) => row.parentId)
+          const query = (q: InitialQueryBuilder) =>
+            q
+              .from({ parent: parents })
+              .leftJoin({ child: children }, ({ parent, child }) =>
+                eq(parent.id, child.parentId),
+              )
+              .select(({ parent }) => ({
+                id: parent.id,
+                version: parent.version,
+              }))
+          let snapshot: () => Array<Array<number>>
+          if (consumer === `collection`) {
+            const live = createLiveQueryCollection(query)
+            cleanups.unshift(() => live.cleanup())
+            await live.preload()
+            snapshot = () =>
+              [...live.values()]
+                .map(({ id, version }): [number, number] => [id, version])
+                .sort(([left], [right]) => left - right)
+          } else {
+            const published = new Map<number, number>()
+            const effect = createEffect<Parent>({
+              query,
+              onBatch: (events) => {
+                for (const event of events) {
+                  if (event.type === `exit`) published.delete(event.value.id)
+                  else published.set(event.value.id, event.value.version)
+                }
+              },
+            })
+            cleanups.unshift(() => effect.dispose())
+            await flushPromises()
+            snapshot = () =>
+              [...published].sort(([left], [right]) => left - right)
+          }
+          fixtures.set(`${consumer}:${width}`, {
+            requests,
+            initialCoverage: [...new Set(requests.flat())].sort(
+              (a, b) => a - b,
+            ),
+            writeVersion: (version) => writeVersion(version),
+            snapshot,
+            sourceKeys: () => [...parents.keys()].sort(),
+            sourceVersions: () =>
+              [...parents.values()].map((row) => row.version),
+          })
+        }
+      }
+    })
+    afterAll(() => withOracleCleanup(() => undefined, cleanups))
+
+    // Architecture laws 9/10 preserve parent projections and covered demand.
+    // The pure model knows only the authored row IDs and version sequence.
+    // The real receivers record public Collection rows or accumulated Effect
+    // events, plus every adapter call. No Set identity is an observation.
+    oracleProperty({
+      id: `includes-temporal.compiled-covered-demand-work`,
+      law: {
+        statement: `Non-join parent updates publish their current projection without reacquiring successfully covered lazy demand through Collection and Effect consumers.`,
+        authority: temporalAuthority,
+        limits: `Prestarted compiled left joins, 1..4 parent keys, 1..4 version updates, empty indexed child and literal-true acquisition. No failed, replayed, asynchronous or real-provider acquisition.`,
+      },
+      owns: [
+        `src/query/live/collection-config-builder.ts`,
+        `src/query/effect.ts`,
+        `src/query/compiler/joins.ts`,
+        `src/query/live/subset-demand-controller.ts`,
+      ],
+      work: { ratio: 1 },
+      histories: {
+        arbitrary: fc.record({
+          consumer: fc.constantFrom<Consumer>(`collection`, `effect`),
+          width: fc.integer({ min: 1, max: 4 }),
+          repeats: fc.integer({ min: 1, max: 4 }),
+        }),
+        runs: 100,
+        fixedSeeds: [20261215],
+        states: [
+          `collection same-key source batch`,
+          `effect same-key source batch`,
+        ],
+        constructed: [
+          {
+            name: `Collection non-join updates`,
+            enters: [`collection same-key source batch`],
+            build: (base) => ({ ...base, consumer: `collection` as const }),
+          },
+          {
+            name: `Effect non-join updates`,
+            enters: [`effect same-key source batch`],
+            build: (base) => ({ ...base, consumer: `effect` as const }),
+          },
+        ],
+      },
+      model: ({ width, repeats }) => {
+        const ids = Array.from({ length: width }, (_, index) => index + 1)
+        return {
+          initialCoverage: ids,
+          cuts: Array.from({ length: repeats + 1 }, (_, version) =>
+            ids.map((id) => [id, version]),
+          ),
+          sourceKeys: ids,
+          requests: [],
+          error: null,
+        }
+      },
+      driver: async ({ consumer, width, repeats }, observe) => {
+        const fixture = fixtures.get(`${consumer}:${width}`)!
+        fixture.requests.length = 0
+        const beforeKeys = fixture.sourceKeys()
+        const cuts: Array<Array<Array<number>>> = []
+        let error: string | null = null
+        let completed = false
+        const result = await retainOracleCleanupObservation<{
+          initialCoverage: Array<number>
+          cuts: Array<Array<Array<number>>>
+          sourceKeys: Array<string | number>
+          requests: Array<Array<number>>
+          error: string | null
+          cleanupErrors?: ReadonlyArray<string>
+        }>(async () => {
+          try {
+            for (let version = 0; version <= repeats; version++) {
+              fixture.writeVersion(version)
+              cuts.push(fixture.snapshot())
+            }
+            const afterKeys = fixture.sourceKeys()
+            completed =
+              afterKeys.length === width &&
+              afterKeys.every((key, index) => key === beforeKeys[index]) &&
+              fixture.sourceVersions().every((version) => version === repeats)
+          } catch (failure) {
+            rethrowOracleFailure(failure)
+            error = failure instanceof Error ? failure.message : String(failure)
+          }
+          if (completed) observe(`reach`, `${consumer} same-key source batch`)
+          return {
+            initialCoverage: fixture.initialCoverage,
+            cuts,
+            sourceKeys: fixture.sourceKeys(),
+            requests: fixture.requests.map((request) => [...request]),
+            error,
+          }
+        }, [
+          () => {
+            // A failed history can stop at version zero. Restore a distinct
+            // source value before shrinking or replay, so its next reset is a
+            // real batch. Healthy histories already finish nonzero.
+            if (!completed) fixture.writeVersion(-1)
+          },
+        ])
+        const { cleanupErrors, ...observation } = result
+        observe(`compiled covered demand`, observation)
+        if (cleanupErrors?.length) observe(`cleanup diagnostics`, cleanupErrors)
+      },
+      check: (_plan, trace, expected) =>
+        checkTemporalObservation(
+          trace,
+          `compiled covered demand`,
+          `compiled covered demand`,
+          expected,
+        ),
+      calibrations: [
+        {
+          name: `a compiled update reacquires covered keys`,
+          history: { constructed: `Collection non-join updates` },
+          law: `compiled covered demand`,
+          corrupt: (trace) =>
+            trace.map((entry) =>
+              entry.checkpoint === `compiled covered demand`
+                ? {
+                    ...entry,
+                    value: { ...(entry.value as object), requests: [[1]] },
+                  }
+                : entry,
+            ),
+        },
+        {
+          name: `an Effect loses its parent projection`,
+          history: { constructed: `Effect non-join updates` },
+          law: `compiled covered demand`,
+          corrupt: (trace) =>
+            trace.map((entry) =>
+              entry.checkpoint === `compiled covered demand`
+                ? { ...entry, value: { ...(entry.value as object), cuts: [] } }
+                : entry,
+            ),
+        },
+      ],
+    })
+  })
+
   // Grammar: one route is retired and reactivated, leaving one obsolete and
   // one current acquisition. The scheduler permutes their two completions.
   // Retire, reactivate, and completion order each distinguish the stale-demand
   // law; fixed orders below reconstruct both schedules. The two-task bound
   // excludes a third incarnation. A canceled source write is forbidden by the
   // fixture's signal guard, not treated as a valid completion.
-  const demandScheduler = fc.scheduler()
-
-  for (const campaign of temporalCampaigns(
-    `includes-temporal.demand-scheduling`,
-    1_658_301,
-  )) {
-    campaign.test.prop([demandScheduler], campaign.options)(
-      `acquisition settlements preserve current demand with ${campaign.label}`,
-      (
-        ...args: Parameters<
-          typeof expectScheduledAcquisitionsRespectCurrentDemand
-        >
-      ) => {
-        oracleRoute(oracleRouteOf(campaign.options))
-        return expectScheduledAcquisitionsRespectCurrentDemand(...args)
-      },
-    )
-  }
+  oracleProperty({
+    id: `includes-temporal.demand-scheduling`,
+    law: {
+      statement: demandSchedulingLaw,
+      authority: temporalAuthority,
+      limits: `One retired and one reactivated route: one obsolete and one current acquisition, with the scheduler permuting their two completions.`,
+    },
+    owns: [
+      `src/collection/index.ts#createCollection`,
+      `src/indexes/basic-index.ts`,
+      `src/query/effect.ts#createEffect`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/query-once.ts#queryOnce`,
+    ],
+    histories: { arbitrary: fc.scheduler(), runs: 20, fixedSeeds: [1_658_301] },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(demandSchedulingLaw, plan, observe, () =>
+        expectScheduledAcquisitionsRespectCurrentDemand(
+          fc.cloneIfNeeded(plan.history),
+        ),
+      ),
+    check: forwardAssertionJudgment,
+  })
 
   oracleProperty({
     id: `includes-temporal.demand-scheduling-orders`,
@@ -1606,22 +2317,30 @@ describe(`includes temporal oracle`, () => {
     maxLength: 5,
   })
 
-  for (const campaign of temporalCampaigns(
-    `includes-temporal.release-reentry`,
-    1_658_302,
-  )) {
-    campaign.test.prop([releaseKeys], campaign.options)(
-      `failed release never suppresses a later demand incarnation with ${campaign.label}`,
-      (
-        ...args: Parameters<
-          typeof expectDemandReactivationRetriesAfterReleaseFailure
-        >
-      ) => {
-        oracleRoute(oracleRouteOf(campaign.options))
-        return expectDemandReactivationRetriesAfterReleaseFailure(...args)
-      },
-    )
-  }
+  oracleProperty({
+    id: `includes-temporal.release-reentry`,
+    law: {
+      statement: releaseReentryLaw,
+      authority: temporalAuthority,
+      limits: `1..5 distinct integer keys in [-3, 3], acquired, retired through a failed adapter unload, then reacquired unchanged.`,
+    },
+    owns: [
+      `src/collection/index.ts#createCollection`,
+      `src/indexes/basic-index.ts`,
+      `src/query/effect.ts#createEffect`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/query-once.ts#queryOnce`,
+    ],
+    histories: { arbitrary: releaseKeys, runs: 20, fixedSeeds: [1_658_302] },
+    resolve: (keys) => ({ keys }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(releaseReentryLaw, plan, observe, () =>
+        expectDemandReactivationRetriesAfterReleaseFailure(plan.keys),
+      ),
+    check: forwardAssertionJudgment,
+  })
 
   describe(`source Collection readiness gates only an eager source`, () => {
     const consumers: Record<
@@ -1727,143 +2446,210 @@ describe(`includes temporal oracle`, () => {
     maxLength: 4,
   })
 
-  for (const campaign of temporalCampaigns(
-    `includes-temporal.partial-values`,
-    1_658_303,
-  )) {
-    campaign.test.prop([partialBodies], campaign.options)(
-      `publishes each partial child prefix before the acquisition promise fulfills with ${campaign.label}`,
-      async (bodies) => {
-        oracleRoute(oracleRouteOf(campaign.options))
-        for (const form of [`array`, `materialized`] as const) {
-          const parents = createMutablePosts([
-            { id: 1, authorId: `selected`, title: `Receiving children` },
-            { id: 2, authorId: `selected`, title: `Empty sibling` },
-          ])
-          const acquired = createDeferred<void>()
-          const settled = createDeferred<void>()
-          const requested = new Set<number>()
-          let deliver!: (row: Comment) => Promise<void>
-          let complete!: () => void
-          const children = createCollection<Comment>({
-            id: nextCollectionId(`partial-children`),
-            getKey: (row) => row.id,
-            syncMode: `on-demand`,
-            sync: {
-              sync: ({ begin, write, commit, markReady }) => {
-                deliver = async (value) => {
-                  begin()
-                  write({ type: `insert`, value })
-                  await commit()
-                }
-                complete = () => {
-                  markReady()
-                  settled.resolve()
-                }
-                return {
-                  loadSubset: (options) => {
-                    for (const key of correlationKeys([options], `postId`))
-                      requested.add(key)
-                    acquired.resolve()
-                    return settled.promise
-                  },
-                }
-              },
+  oracleProperty<Array<string>, Verdict, { bodies: Array<string> }>({
+    id: `includes-temporal.partial-values`,
+    law: {
+      statement: partialValuesLaw,
+      authority: temporalAuthority,
+      limits: `One parent receiving 2..4 distinct-key children (bodies of length 0..8) while its acquisition is pending, beside an empty sibling, in the array and materialized inline forms.`,
+    },
+    owns: [
+      `src/collection/index.ts#createCollection`,
+      `src/indexes/basic-index.ts`,
+      `src/query/effect.ts#createEffect`,
+      `src/query/live-query-collection.ts#createLiveQueryCollection`,
+      `src/query/live/subset-demand-controller.ts`,
+      `src/query/query-once.ts#queryOnce`,
+    ],
+    histories: {
+      arbitrary: partialBodies,
+      runs: 20,
+      fixedSeeds: [1_658_303],
+      states: [
+        `array partial prefix pending`,
+        `materialized partial prefix pending`,
+      ],
+      constructed: [
+        {
+          name: `pending partial prefix`,
+          enters: [
+            `array partial prefix pending`,
+            `materialized partial prefix pending`,
+          ],
+          build: (bodies) => [...bodies],
+        },
+      ],
+    },
+    resolve: (bodies) => ({ bodies }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(partialValuesLaw, plan, observe, () =>
+        expectPartialPrefixesPublished(plan.bodies, (form) =>
+          observe(`reach`, `${form} partial prefix pending`),
+        ),
+      ),
+    check: forwardAssertionJudgment,
+    calibrations: (
+      [`missing prefix`, `wrong child value`, `missing sibling`] as const
+    ).map((fault) => ({
+      name: fault,
+      history: { constructed: `pending partial prefix` },
+      law: partialValuesLaw,
+      driver: (
+        plan: { bodies: Array<string> },
+        observe: (checkpoint: string, value: unknown) => void,
+      ) =>
+        recordAssertionJudgment(partialValuesLaw, plan, observe, () =>
+          expectPartialPrefixesPublished(
+            plan.bodies,
+            () => {},
+            (rows, count) => {
+              if (count !== 1) return rows
+              const bad = structuredClone(rows)
+              if (fault === `missing prefix`) bad[0]!.children = []
+              else if (fault === `wrong child value`)
+                bad[0]!.children[0]!.body += `corrupt`
+              else return bad.slice(0, 1)
+              return bad
             },
-          })
-          // Keep wrappers concrete at compilation. The query builder does not
-          // accept a union of wrapper types as its result.
-          const live =
-            form === `array`
-              ? createLiveQueryCollection((q) =>
-                  q.from({ post: parents.collection }).select(({ post }) => ({
-                    id: post.id,
-                    children: toArray(
-                      q
-                        .from({ child: children })
-                        .where(({ child }) => eq(child.postId, post.id))
-                        .orderBy(({ child }) => child.id),
-                    ),
-                  })),
-                )
-              : createLiveQueryCollection((q) =>
-                  q.from({ post: parents.collection }).select(({ post }) => ({
-                    id: post.id,
-                    children: materialize(
-                      q
-                        .from({ child: children })
-                        .where(({ child }) => eq(child.postId, post.id))
-                        .orderBy(({ child }) => child.id),
-                    ),
-                  })),
-                )
-          const preload: PreloadState = { preloadSettled: false }
-          startPreload(live, preload)
-          const expected: Array<Comment> = []
-          const observe = () =>
-            live.toArray
-              .map((row) => ({
-                id: row.id,
-                children: row.children.map(({ id, postId, body }) => ({
-                  id,
-                  postId,
-                  body,
-                })),
-              }))
-              .sort((a, b) => a.id - b.id)
-          const assertRows = (actual: ReturnType<typeof observe>) => {
-            expect(actual).toEqual([
-              { id: 1, children: expected },
-              { id: 2, children: [] },
-            ])
-          }
-          let primaryFailure: CapturedFailure | undefined
-          try {
-            await acquired.promise
-            await flushPromises()
-            expect([...requested].sort()).toEqual([1, 2])
-            for (let count = 0; count <= bodies.length; count++) {
-              if (count > 0) {
-                const row = { id: count, postId: 1, body: bodies[count - 1]! }
-                expected.push(row)
-                await deliver(row)
-              }
-              const actual = observe()
-              assertRows(actual)
-              if (count === 1) {
-                const lostPrefix = structuredClone(actual)
-                lostPrefix[0]!.children = []
-                const wrongValue = structuredClone(actual)
-                wrongValue[0]!.children[0]!.body += `corrupt`
-                for (const bad of [
-                  lostPrefix,
-                  wrongValue,
-                  actual.slice(0, 1),
-                ]) {
-                  expect(() => assertRows(bad)).toThrowError(
-                    expect.objectContaining({ name: `AssertionError` }),
-                  )
-                }
-              }
-              expect(live.isReady()).toBe(false)
-              expect(preload.preloadSettled).toBe(false)
-            }
-            complete()
-            await finishPreload(preload)
-            expect(live.isReady()).toBe(true)
-            assertRows(observe())
-          } catch (error) {
-            primaryFailure = { error }
-          }
-          settled.resolve()
-          await finishTemporalCleanup(primaryFailure, [
-            () => live.cleanup(),
-            () => preload.preloadOutcome,
-            () => parents.collection.cleanup(),
-            () => children.cleanup(),
-          ])
-        }
-      },
-    )
-  }
+          ),
+        ),
+    })),
+  })
 })
+
+// Publishes each partial child prefix, in both inline forms, before the
+// acquisition promise fulfills; see the partial-values grammar above.
+async function expectPartialPrefixesPublished(
+  bodies: ReadonlyArray<string>,
+  pendingPrefix: (form: `array` | `materialized`) => void = () => {},
+  recordRows: (
+    rows: Array<{ id: number; children: Array<Comment> }>,
+    count: number,
+  ) => Array<{ id: number; children: Array<Comment> }> = (rows) => rows,
+): Promise<void> {
+  for (const form of [`array`, `materialized`] as const) {
+    const parents = createMutablePosts([
+      { id: 1, authorId: `selected`, title: `Receiving children` },
+      { id: 2, authorId: `selected`, title: `Empty sibling` },
+    ])
+    const acquired = createDeferred<void>()
+    const settled = createDeferred<void>()
+    const requested = new Set<number>()
+    let deliver!: (row: Comment) => Promise<void>
+    let complete!: () => void
+    const children = createCollection<Comment>({
+      id: nextCollectionId(`partial-children`),
+      getKey: (row) => row.id,
+      syncMode: `on-demand`,
+      sync: {
+        sync: ({ begin, write, commit, markReady }) => {
+          deliver = async (value) => {
+            begin()
+            write({ type: `insert`, value })
+            await commit()
+          }
+          complete = () => {
+            markReady()
+            settled.resolve()
+          }
+          return {
+            loadSubset: (options) => {
+              for (const key of correlationKeys([options], `postId`))
+                requested.add(key)
+              acquired.resolve()
+              return settled.promise
+            },
+          }
+        },
+      },
+    })
+    // Keep wrappers concrete at compilation. The query builder does not
+    // accept a union of wrapper types as its result.
+    const live =
+      form === `array`
+        ? createLiveQueryCollection((q) =>
+            q.from({ post: parents.collection }).select(({ post }) => ({
+              id: post.id,
+              children: toArray(
+                q
+                  .from({ child: children })
+                  .where(({ child }) => eq(child.postId, post.id))
+                  .orderBy(({ child }) => child.id),
+              ),
+            })),
+          )
+        : createLiveQueryCollection((q) =>
+            q.from({ post: parents.collection }).select(({ post }) => ({
+              id: post.id,
+              children: materialize(
+                q
+                  .from({ child: children })
+                  .where(({ child }) => eq(child.postId, post.id))
+                  .orderBy(({ child }) => child.id),
+              ),
+            })),
+          )
+    const preload: PreloadState = { preloadSettled: false }
+    startPreload(live, preload)
+    const expected: Array<Comment> = []
+    const observe = () =>
+      live.toArray
+        .map((row) => ({
+          id: row.id,
+          children: row.children.map(({ id, postId, body }) => ({
+            id,
+            postId,
+            body,
+          })),
+        }))
+        .sort((a, b) => a.id - b.id)
+    const assertRows = (actual: ReturnType<typeof observe>) => {
+      oracleAssertion(`partial child rows`, () =>
+        expect(actual).toEqual([
+          { id: 1, children: expected },
+          { id: 2, children: [] },
+        ]),
+      )
+    }
+    let primaryFailure: CapturedFailure | undefined
+    try {
+      await acquired.promise
+      await flushPromises()
+      oracleAssertion(`partial child demand keys`, () =>
+        expect([...requested].sort()).toEqual([1, 2]),
+      )
+      for (let count = 0; count <= bodies.length; count++) {
+        if (count > 0) {
+          const row = { id: count, postId: 1, body: bodies[count - 1]! }
+          expected.push(row)
+          await deliver(row)
+        }
+        const actual = observe()
+        assertRows(recordRows(actual, count))
+        if (count === 1) pendingPrefix(form)
+        oracleAssertion(`partial query remains unready`, () =>
+          expect(live.isReady()).toBe(false),
+        )
+        oracleAssertion(`partial preload remains pending`, () =>
+          expect(preload.preloadSettled).toBe(false),
+        )
+      }
+      complete()
+      await finishPreload(preload)
+      oracleAssertion(`complete partial acquisition readiness`, () =>
+        expect(live.isReady()).toBe(true),
+      )
+      assertRows(observe())
+    } catch (error) {
+      primaryFailure = { error }
+    }
+    settled.resolve()
+    await finishTemporalCleanup(primaryFailure, [
+      () => live.cleanup(),
+      () => preload.preloadOutcome,
+      () => parents.collection.cleanup(),
+      () => children.cleanup(),
+    ])
+  }
+}

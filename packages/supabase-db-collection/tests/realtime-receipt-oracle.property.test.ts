@@ -1,4 +1,18 @@
 /**
+ * This oracle owns how a Supabase Collection applies Realtime events while a
+ * source commit is pending, checked on the Collection's rows after the commit
+ * is accepted and after retirement, and on the host's rejection events. It
+ * owns `src/db.ts#supabaseCollectionOptions` and
+ * `src/realtime.ts#attachSupabaseListeners`.
+ *
+ * ```ts
+ * collection.get(id)   // → a queued Realtime event's row, published after the earlier commit, while the sync run is active
+ *                      // → unchanged, when an unfiltered UPDATE on a filtered subscription, or a DELETE, names a row it does not hold
+ *                      // → the event's value converted by `parse`
+ * collection.cleanup() // → cancels a queued event: it never applies, and no detached rejection escapes
+ * process.on('unhandledRejection', listener) // → an active write's schema validation rejection, unchanged
+ * ```
+ *
  * Realtime delivery and a pending source commit share one sync run.
  * An event accepted by the live run must publish after the earlier commit.
  * Retirement cancels the queued event without a detached rejection.

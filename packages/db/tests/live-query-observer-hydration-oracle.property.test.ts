@@ -1,17 +1,20 @@
-import fc from 'fast-check'
-import { DbClient } from '../src/client.js'
-import { createCollection } from '../src/collection/index.js'
-import { createLiveQueryObserver } from '../src/live-query-observer.js'
-import { differs, oracleProperty, pass, violation } from './oracle-property.js'
-import { ScenarioLifetime } from './conformance/scenario-lifetime.js'
-import type {
-  ChangeMessage,
-  CollectionStatus,
-  SyncConfig,
-} from '../src/types.js'
-
 /**
  * # What does a hydrated observer show when its Collection fails or ends?
+ *
+ * This oracle owns what an observer seeded from a DbClient's hydration result
+ * shows when the seed's sync run fails, crashes, or is cleaned up, checked on
+ * `getSnapshot()` and its announcements after every step. It owns
+ * `src/live-query-observer.ts`, `DbClient.hydrate`, and
+ * `CollectionSubscription.handleCollectionCleanup`.
+ *
+ * ```ts
+ * createLiveQueryObserver(collection, { client, queryHash }).getSnapshot()
+ *   // → status 'error' or 'crashed' while the Collection shows it, attached or detached
+ *   // → 'cleaned-up' with no rows when cleanup follows a failure the attached observer saw
+ *   // → the seed as 'ready' through cleanup and restart while the seed is active
+ *   // → each row the restarted sync run writes, after the seed ended
+ * observer.subscribe(listener) // → the snapshot it last read equals the current snapshot
+ * ```
  *
  * A DbClient can hold a server result for a query identity: the hydration
  * seed. While the seed is active, the observer shows it as a `ready` result,
@@ -105,6 +108,17 @@ import type {
  * plain controlled Collection, not a live-query Collection, so source health
  * propagation through a query graph belongs to `source-health-oracle.test.ts`.
  */
+import fc from 'fast-check'
+import { DbClient } from '../src/client.js'
+import { createCollection } from '../src/collection/index.js'
+import { createLiveQueryObserver } from '../src/live-query-observer.js'
+import { differs, oracleProperty, pass, violation } from './oracle-property.js'
+import { ScenarioLifetime } from './conformance/scenario-lifetime.js'
+import type {
+  ChangeMessage,
+  CollectionStatus,
+  SyncConfig,
+} from '../src/types.js'
 
 type Row = { id: string; version: number }
 type Mode = `granular` | `wholesale`

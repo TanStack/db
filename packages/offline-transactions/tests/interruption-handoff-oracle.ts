@@ -1,31 +1,18 @@
-import { queryObjects } from 'node:v8'
-import fc from 'fast-check'
-import { createCollection, createTransaction } from '@tanstack/db'
-import { vi } from 'vitest'
-import { startOfflineExecutor } from '../src/OfflineExecutor'
-import { OutboxManager } from '../src/outbox/OutboxManager'
-import { NonRetriableError } from '../src/types'
-import {
-  differs,
-  oracleProperty,
-  pass,
-  violation,
-} from '../../db/tests/oracle-property'
-import { FakeStorageAdapter, gate, turn } from './harness'
-import {
-  captureUnhandledRejections,
-  cleanupOfflineOracle,
-  useControlledClock,
-} from './oracle-lifecycle'
-import type { Transaction } from '@tanstack/db'
-import type { Observation } from '../../db/tests/oracle-property'
-import type {
-  OfflineMutationFnParams,
-  OnlineDetector,
-  StorageAdapter,
-} from '../src/types'
-
 /**
+ * This oracle owns what disposal hands to a successor executor over the same
+ * configured Collections, checked on caller promises, optimistic rows, the
+ * outbox, propagated subscriber errors and the retired executor's heap
+ * reachability. It owns `src/OfflineExecutor.ts` and
+ * `src/outbox/OutboxManager.ts`.
+ *
+ * ```ts
+ * executor.dispose(); startOfflineExecutor({ collections }) // → the successor settles the original tx.commit() and waiters with their outcomes, when it keeps the same Collection objects
+ *                                                         // → optimistic rows stay until settlement and the acknowledged outbox cleanup
+ *                                                         // → no inherited callers for a fresh affected Collection, even with an unchanged ancillary one
+ * tx.commit()                                             // → rejects, when the durable deletion fails, whatever the error value
+ * executor.dispose()                                      // → surviving Collections no longer retain its resources, once every caller and restored snapshot settled
+ * ```
+ *
  * Disposal retires an executor, not the durable transactions shown by surviving
  * Collections. A successor retaining the same configured Collection objects
  * in the same runtime owes the original callers their outcomes. Optimistic state remains visible
@@ -54,6 +41,32 @@ import type {
  * exactly-once execution by independent leaders. Storage is controlled, so no
  * claim about native storage durability or browser scheduling follows.
  */
+import { queryObjects } from 'node:v8'
+import fc from 'fast-check'
+import { createCollection, createTransaction } from '@tanstack/db'
+import { vi } from 'vitest'
+import { startOfflineExecutor } from '../src/OfflineExecutor'
+import { OutboxManager } from '../src/outbox/OutboxManager'
+import { NonRetriableError } from '../src/types'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property'
+import { FakeStorageAdapter, gate, turn } from './harness'
+import {
+  captureUnhandledRejections,
+  cleanupOfflineOracle,
+  useControlledClock,
+} from './oracle-lifecycle'
+import type { Transaction } from '@tanstack/db'
+import type { Observation } from '../../db/tests/oracle-property'
+import type {
+  OfflineMutationFnParams,
+  OnlineDetector,
+  StorageAdapter,
+} from '../src/types'
 
 type Path = `manual` | `auto` | `default` | `action`
 type HandoffHistory = {
@@ -817,6 +830,7 @@ const states = [
   ...paths.map((path) => `replaced ${path} path`),
 ]
 oracleProperty<HandoffHistory, ReturnType<typeof handoffModel>>({
+  owns: [`src/OfflineExecutor.ts`, `src/outbox/OutboxManager.ts`],
   id: `offline.disposal-handoff`,
   law: {
     statement: `Disposal preserves durable work, pending callers and optimistic state; a sequential same-runtime successor retaining the configured Collection objects settles original callers. A fresh affected Collection cannot inherit callers through an unchanged ancillary Collection.`,
@@ -1124,6 +1138,7 @@ const issuedHandoffStates = [
   `issued subscriber exception`,
 ]
 oracleProperty<HandoffHistory, ReturnType<typeof handoffModel>>({
+  owns: [`src/OfflineExecutor.ts`, `src/outbox/OutboxManager.ts`],
   id: `offline.disposal-issued-handoff`,
   law: {
     statement: `A disposed executor's issued outcome settles every pending caller on retained configured Collections, including a successor with added Collections that has not acquired leadership yet.`,
@@ -1226,6 +1241,7 @@ const reviewHandoffStates = [
   `live offline predecessor`,
 ]
 oracleProperty<HandoffHistory, ReturnType<typeof handoffModel>>({
+  owns: [`src/OfflineExecutor.ts`, `src/outbox/OutboxManager.ts`],
   id: `offline.disposal-review-boundaries`,
   law: {
     statement: `Storage deletion failure rejects callers regardless of its value; restoration subscriber errors propagate after outcome delivery without permanently blocking queued peers; an offline live predecessor receives the sole executing successor's durable outcome.`,
@@ -1375,6 +1391,7 @@ const resourceStates = [
   `settled retained Collections`,
 ]
 oracleProperty<HandoffHistory, ReturnType<typeof handoffModel>>({
+  owns: [`src/OfflineExecutor.ts`, `src/outbox/OutboxManager.ts`],
   id: `offline.disposal-handoff-resources`,
   law: {
     statement: `After disposal and settlement of every caller and restored snapshot, surviving Collections do not retain the retired executor's resources. Subscriber exceptions propagate through the processing promise after outcome delivery.`,

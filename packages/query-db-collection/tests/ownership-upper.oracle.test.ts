@@ -1,3 +1,47 @@
+/**
+ * This oracle owns a Query Collection's promises for a public refetch: what it
+ * waits for, the fetch boundary it uses while a mutation persists, the
+ * identity its handlers see, and the cache work it leaves. They are checked on
+ * the refetch settlement, the rows and the Query cache work. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * await collection.utils.refetch()                    // → resolves after its own tracked Query calls and their applications, in key order
+ *                                                     // → resolves at the Query fetch boundary, when it overlaps a persisting mutation, whichever starts first
+ * onUpdate: ({ collection, transaction }) => { ... }  // → collection and every transaction.mutations[n].collection are the external Collection
+ * queryClient.fetchQuery({ queryKey, queryFn })       // → schedules no Collection cache work, for a Query the Collection does not own
+ * queryClient.cancelQueries({ queryKey })             // → the cancelled fetch leaves no deferred cleanup work for its successor
+ * ```
+ *
+ * The laws, from docs/collections/query-collection.md, "Explicit Refetch
+ * Inside a Handler" and "Utility Methods":
+ *
+ * - Explicit refetch: a public refetch observes its own tracked Query calls
+ *   and applications, preserves key order, and uses the fetch boundary while a
+ *   mutation persists.
+ * - Refresh overlap: every refetch that overlaps persisting mutation work uses
+ *   the Query fetch boundary, in either start order and through every
+ *   captured Collection identity.
+ * - Handler identity: handler Collection, transaction and mutation aliases
+ *   keep their external identity, and the handler refetch settles at its
+ *   fetch boundary before publication.
+ * - Work: a foreign Query schedules no Collection cache work, and a cancelled
+ *   fetch leaves no deferred cleanup work for its successor (the
+ *   ownership/cache-work and cancelled-fetch lifecycle laws of
+ *   `ownership-lifecycle.oracle.test.ts`).
+ *
+ * The models are the refetch call, application and wait-for-graph reducers of
+ * `ownership-model-oracle.ts`. Each finite history selects a site with its own
+ * driver over a real QueryClient and Query Collection, and the check compares
+ * every emitted cut with the model's cuts in order.
+ *
+ * Limits: finite authored histories only. The explicit-refetch law has ten,
+ * with controlled Query results and retained-scan holds; arbitrary polling,
+ * retry and external I/O stay on separate paths. The overlap law has one
+ * mutation and one physical refresh. The identity law has two mutations in
+ * one direct handler. The work law counts microtask work after Query Core's
+ * baseline; it states no elapsed-time bound.
+ */
 import { hashKey } from '@tanstack/query-core'
 import {
   IR,

@@ -1,10 +1,4 @@
-import {
-  filter,
-  groupBy,
-  groupByOperators,
-  map,
-  serializeValue,
-} from '@tanstack/db-ivm'
+import { filter, groupBy, map, serializeValue } from '@tanstack/db-ivm'
 import {
   ConditionalSelect,
   Func,
@@ -14,7 +8,7 @@ import {
 } from '../ir.js'
 import { isRefProxy } from '../builder/ref-proxy-identity.js'
 import { deepEquals, isTemporal } from '../../utils.js'
-import { normalizedKey } from '../../utils/comparison.js'
+import { makeComparator, normalizedKey } from '../../utils/comparison.js'
 import {
   AggregateFunctionNotInSelectError,
   NonAggregateExpressionNotInGroupByError,
@@ -35,7 +29,7 @@ import {
 import {
   INCLUDES_PUBLIC_KEY,
   attachRouteMetadata,
-  getNamespacedRouteMetadata,
+  getRouteMetadata,
   stripInternalCallbackMetadata,
 } from './route-metadata.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
@@ -45,6 +39,7 @@ import type {
   BasicExpression,
   GroupBy,
   Having,
+  OrderByDirection,
   Select,
   SelectValueExpression,
 } from '../ir.js'
@@ -187,11 +182,10 @@ function unwrapRepresentative<T>(
 function addCorrelationRouteIdentityToGroupKey(
   key: Record<string, unknown>,
   row: NamespacedRow,
-  mainSource: string,
   fields: InternalGroupFields,
   valueIdentity: ValueIdentity,
 ): void {
-  const route = getNamespacedRouteMetadata(row, mainSource)
+  const route = getRouteMetadata(row)
   key[fields.correlationIdentity] = valueIdentity.equality(
     route?.correlationKey,
   )
@@ -205,13 +199,12 @@ function addCorrelationRouteIdentityToGroupKey(
 /** One representative carries the whole route so both parts come from one row. */
 function addCorrelationRouteAggregate(
   aggregates: Record<string, any>,
-  mainSource: string,
   fields: InternalGroupFields,
   valueIdentity: ValueIdentity,
 ): void {
   aggregates[fields.route] = {
     preMap: ([, row]: [string, NamespacedRow]) => {
-      const route = getNamespacedRouteMetadata(row, mainSource)
+      const route = getRouteMetadata(row)
       // Members of one route share its correlation key and parent context
       // instances, so they consolidate into one contribution. A changed
       // parent builds a new context, which stays separate.
@@ -275,7 +268,7 @@ export function processGroupBy(
   const aggregates: Record<string, any> = {}
 
   if (mainSource) {
-    addCorrelationRouteAggregate(aggregates, mainSource, fields, valueIdentity)
+    addCorrelationRouteAggregate(aggregates, fields, valueIdentity)
   }
 
   const singleGroup = groupByClause.length === 0
@@ -320,13 +313,7 @@ export function processGroupBy(
     }
 
     if (mainSource) {
-      addCorrelationRouteIdentityToGroupKey(
-        key,
-        row,
-        mainSource,
-        fields,
-        valueIdentity,
-      )
+      addCorrelationRouteIdentityToGroupKey(key, row, fields, valueIdentity)
     }
 
     return key
@@ -366,7 +353,7 @@ export function processGroupBy(
     aggregates[alias] = getAggregateFunction(aggExpr)
     const name = aggExpr.name.toLowerCase()
     if (name === `min` || name === `max`) {
-      exactInputs.push(minMaxInput(compileExpression(aggExpr.args[0]!)))
+      exactInputs.push(aggregateInput(compileExpression(aggExpr.args[0]!)))
     }
   }
 
@@ -627,22 +614,51 @@ function expressionsEqual(expr1: any, expr2: any): boolean {
   }
 }
 
-/** The value a min or max compares: strings, numbers, Dates, and bigints keep
- * their type, and anything else becomes a number. */
-function minMaxInput(
+type AggregateInput = (entry: [string, NamespacedRow]) => unknown
+
+/** The value an aggregate reads: its argument's own value, which a min or max
+ * also keys exactly (see `exactInputs` in `processGroupBy`). */
+function aggregateInput(
   compiledExpr: (row: NamespacedRow) => unknown,
-): (entry: [string, NamespacedRow]) => string | number | bigint | Date {
-  return ([, namespacedRow]) => {
-    const value = compiledExpr(namespacedRow)
-    if (
-      typeof value === `number` ||
-      typeof value === `string` ||
-      typeof value === `bigint` ||
-      value instanceof Date
-    ) {
-      return value
-    }
-    return value != null ? Number(value) : 0
+): AggregateInput {
+  return ([, namespacedRow]) => compiledExpr(namespacedRow)
+}
+
+/** A max (`asc`) or min (`desc`) is the value that sorts last in that order
+ * with nulls first, as a default `orderBy` sorts. Null and undefined win only
+ * when a group has no other value, as SQL's max() and min() skip NULL. Strings
+ * compare by UTF-16 code unit, the comparator's default, which is SQLite's
+ * BINARY order for text below U+10000. */
+function extremeAggregate(input: AggregateInput, direction: OrderByDirection) {
+  const compare = makeComparator({ direction, nulls: `first` })
+  return {
+    preMap: input,
+    reduce: (values: Array<[unknown, number]>) => {
+      let extreme: unknown
+      for (const [value] of values) {
+        if (compare(value, extreme) > 0) extreme = value
+      }
+      return extreme
+    },
+  }
+}
+
+/** A sum or average skips null and undefined, as SQL does, and reads every
+ * other value as a number. A group with no other value gives undefined. */
+function totalAggregate(input: AggregateInput, average: boolean) {
+  return {
+    preMap: input,
+    reduce: (values: Array<[unknown, number]>) => {
+      let total = 0
+      let count = 0
+      for (const [value, multiplicity] of values) {
+        if (value != null) {
+          total += Number(value) * multiplicity
+          count += multiplicity
+        }
+      }
+      return count === 0 ? undefined : average ? total / count : total
+    },
   }
 }
 
@@ -650,42 +666,28 @@ function minMaxInput(
  * Helper function to get an aggregate function based on the Agg expression
  */
 function getAggregateFunction(aggExpr: Aggregate) {
-  // Pre-compile the value extractor expression
-  const compiledExpr = compileExpression(aggExpr.args[0]!)
+  // Every aggregate reads its argument's own value.
+  const input = aggregateInput(compileExpression(aggExpr.args[0]!))
 
-  // Create a value extractor function for the expression to aggregate
-  const valueExtractor = ([, namespacedRow]: [string, NamespacedRow]) => {
-    const value = compiledExpr(namespacedRow)
-    // Ensure we return a number for numeric aggregate functions
-    if (typeof value === `number`) {
-      return value
-    }
-    return value != null ? Number(value) : 0
-  }
-
-  const valueExtractorForMinMax = minMaxInput(compiledExpr)
-
-  // Create a raw value extractor function for the expression to aggregate
-  const rawValueExtractor = ([, namespacedRow]: [string, NamespacedRow]) => {
-    return compiledExpr(namespacedRow)
-  }
-
-  // Read the operators here: a top-level destructure counts as a side
-  // effect and would keep them in bundles that never aggregate.
-  const { sum, count, avg, min, max } = groupByOperators
-
-  // Return the appropriate aggregate function
   switch (aggExpr.name.toLowerCase()) {
     case `sum`:
-      return sum(valueExtractor)
+      return totalAggregate(input, false)
     case `count`:
-      return count(rawValueExtractor)
+      // A count adds one for each value that is neither null nor undefined.
+      return {
+        preMap: (entry: [string, NamespacedRow]) => +(input(entry) != null),
+        reduce: (values: Array<[number, number]>) =>
+          values.reduce(
+            (total, [counted, multiplicity]) => total + counted * multiplicity,
+            0,
+          ),
+      }
     case `avg`:
-      return avg(valueExtractor)
+      return totalAggregate(input, true)
     case `min`:
-      return min(valueExtractorForMinMax)
+      return extremeAggregate(input, `desc`)
     case `max`:
-      return max(valueExtractorForMinMax)
+      return extremeAggregate(input, `asc`)
     default:
       throw new UnsupportedAggregateFunctionError(aggExpr.name)
   }

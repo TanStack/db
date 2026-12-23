@@ -1,32 +1,19 @@
-import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect } from 'vitest'
-import { createCollection } from '../src/collection/index.js'
-import { createDeferred } from '../src/deferred.js'
-import { createLiveQueryCollection, eq } from '../src/query/index.js'
-import { createTransaction } from '../src/transactions.js'
-import {
-  expectHistoryEventSemantics,
-  expectHistoryOutcome,
-  observeHistoryPromise,
-  withHistoryCleanup,
-} from './optimistic-history-oracle.js'
-import {
-  isGeneratedOracleCampaign,
-  oracleProperty,
-  oracleReplayRequested,
-} from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-  rejectAt,
-} from './oracle-assertion-adapter.js'
-import type { Collection } from '../src/collection/index.js'
-import type { ChangeMessage, SyncConfig } from '../src/types.js'
-import type { ReplacementRow, Row } from './optimistic-transaction-support.js'
 /**
  * # Are transaction payloads and publications whole and ordered?
+ *
+ * This oracle owns the mutation payloads a manual transaction hands its
+ * mutationFn and the publications around them, checked on the real payload,
+ * the change batches, and the settlement outcomes. It owns
+ * `src/transactions.ts` and `src/collection/mutations.ts`.
+ *
+ * ```ts
+ * tx.mutate(() => { collection.insert(row); collection.update(key, draft) })
+ * tx.commit()
+ *   // → mutationFn receives one net request per key, with exact original, modified, and changes
+ *   // → nothing for a delete then reinsert that restores the original row
+ *   // → mixed-key payloads whole and in authored order; the sync acknowledgement publishes one complete cut
+ * collection.insert(row) // → its transaction, with the validated authored fields; an invalid input throws the documented error
+ * ```
  *
  * A transaction may author insert, update, and delete operations in any order.
  * Same-key operations collapse to one net request, but the request must retain
@@ -52,6 +39,46 @@ import type { ReplacementRow, Row } from './optimistic-transaction-support.js'
  * It does not establish provider acknowledgement timing, cross-Collection
  * transactions, or arbitrary overlapping same-key histories.
  */
+import fc from 'fast-check'
+import { z } from 'zod'
+import { afterEach, beforeEach, describe, expect } from 'vitest'
+import {
+  DeleteKeyNotFoundError,
+  DuplicateKeyError,
+  KeyUpdateNotAllowedError,
+  NoKeysPassedToDeleteError,
+  NoKeysPassedToUpdateError,
+  SchemaValidationError,
+} from '../src/errors'
+import { DbClient, collectionOptions } from '../src/client.js'
+import { createCollection } from '../src/collection/index.js'
+import { createDeferred } from '../src/deferred.js'
+import { createLiveQueryCollection, eq } from '../src/query/index.js'
+import { createTransaction } from '../src/transactions.js'
+import {
+  expectHistoryEventSemantics,
+  expectHistoryOutcome,
+  observeHistoryPromise,
+  withHistoryCleanup,
+} from './optimistic-history-oracle.js'
+import {
+  differs,
+  isGeneratedOracleCampaign,
+  oracleProperty,
+  oracleReplayRequested,
+  pass,
+} from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rejectAt,
+  rethrowOracleFailure,
+} from './oracle-assertion-adapter.js'
+import type { Collection } from '../src/collection/index.js'
+import type { ChangeMessage, SyncConfig } from '../src/types.js'
+import type { ReplacementRow, Row } from './optimistic-transaction-support.js'
 
 type Operation = `insert` | `update` | `delete`
 type Scenario = {
@@ -1418,4 +1445,303 @@ oracleProperty({
       runTypedKeys(plan.history),
     ),
   check: forwardAssertionJudgment,
+})
+
+// The public transaction records the caller's fields after validation.
+// A schema default belongs to the inserted row, while the authored patch
+// contains only fields the caller supplied. A rejected operation returns
+// no transaction. Check that boundary before settlement can hide a defect.
+const admissionErrors = {
+  'empty update': NoKeysPassedToUpdateError,
+  'empty delete': NoKeysPassedToDeleteError,
+  'missing delete': DeleteKeyNotFoundError,
+  'change key': KeyUpdateNotAllowedError,
+  'null patch': SchemaValidationError,
+  'scalar patch': SchemaValidationError,
+}
+const requests = [
+  'validate insert',
+  'initial duplicate',
+  'startup duplicate',
+  'nested update',
+  'insert',
+  'update',
+  'delete',
+  'no change',
+  'empty update',
+  'empty delete',
+  'missing delete',
+  'change key',
+  'null patch',
+  'scalar patch',
+] as const
+const admission = fc.record({
+  request: fc.constantFrom(...requests),
+  key: fc.integer({ min: 1, max: 1000 }),
+  amount: fc.integer({ min: 1, max: 1000 }),
+  ambient: fc.boolean(),
+  configured: fc.boolean(),
+})
+type Admission = typeof admission extends fc.Arbitrary<infer T> ? T : never
+
+// The input unit is tens. Existing rows have already been converted.
+// An unchanged row must leave no trace in the transaction.
+function admitted({ request, key, amount, configured }: Admission) {
+  if (request === 'no change') return []
+  if (request === 'initial duplicate' || request === 'startup duplicate')
+    return {
+      error: DuplicateKeyError.name,
+      starts: request === 'initial duplicate' ? 0 : 1,
+    }
+  if (request in admissionErrors)
+    return admissionErrors[request as keyof typeof admissionErrors].name
+  const nested = request === 'nested update'
+  const prior = {
+    id: key,
+    amount: 0,
+    note: 'stored',
+    ...(nested ? { extra: { count: 0 } } : {}),
+  }
+  const fields = { id: key, amount: amount * 10 }
+  if (request === 'validate insert') return { ...fields, note: 'default' }
+  const insert = request === 'insert'
+  const remove = request === 'delete'
+  return [
+    {
+      type: nested ? 'update' : request,
+      key,
+      original: insert ? {} : prior,
+      modified: nested
+        ? { ...prior, extra: { count: amount } }
+        : remove
+          ? prior
+          : { ...fields, note: insert ? 'default' : 'stored' },
+      changes: nested
+        ? { extra: { count: amount } }
+        : insert
+          ? fields
+          : remove
+            ? prior
+            : { amount: amount * 10 },
+      metadata: configured ? { amount } : undefined,
+      optimistic: !configured,
+      syncMetadata: { source: insert ? 'new' : 'stored' },
+      identity: true,
+      times: true,
+      owner: true,
+    },
+  ]
+}
+
+// An initial duplicate must fail before starting sync. A key revealed
+// synchronously by startup must fail before the insert handler runs.
+// See the two idle Collection laws in collection-mutation-startup.test.ts.
+async function observeDuplicate(key: number, amount: number, initial: boolean) {
+  const stored = { id: key, amount: 0 }
+  let starts = 0
+  const source = new DbClient().collection(
+    collectionOptions({
+      id: 'duplicate-at-admission',
+      getKey: (row: typeof stored) => row.id,
+      startSync: false,
+      sync: {
+        sync({ begin, write, commit, markReady }) {
+          starts++
+          begin()
+          if (!initial) write({ type: 'insert', value: stored })
+          commit()
+          markReady()
+        },
+      },
+      onInsert: async () => {},
+    }),
+    { initialData: initial ? [stored] : [] },
+  )
+  try {
+    source.insert({ id: key, amount })
+    return { starts }
+  } catch (error) {
+    rethrowOracleFailure(error)
+    return {
+      error: error instanceof Error ? error.constructor.name : String(error),
+      starts,
+    }
+  } finally {
+    await source.cleanup()
+  }
+}
+
+async function observeAdmission({
+  request,
+  key,
+  amount,
+  ambient,
+  configured,
+}: Admission) {
+  if (request === 'initial duplicate' || request === 'startup duplicate')
+    return observeDuplicate(key, amount, request === 'initial duplicate')
+  const source = createCollection({
+    schema: z.object({
+      id: z.number(),
+      extra: z.object({ count: z.number() }).optional(),
+      amount: z.number().transform((value) => value * 10),
+      note: z.string().default('default'),
+    }),
+    getKey: (row) => row.id,
+    sync: {
+      getSyncMetadata: () => ({ source: 'new' }),
+      sync({ begin, write, commit, markReady }) {
+        begin()
+        if (request !== 'insert') {
+          write({
+            type: 'insert',
+            value: {
+              id: key,
+              amount: 0,
+              note: 'stored',
+              ...(request === 'nested update' ? { extra: { count: 0 } } : {}),
+            },
+            metadata: { source: 'stored' },
+          })
+        }
+        commit()
+        markReady()
+      },
+    },
+    onInsert: async () => {},
+    onUpdate: async () => {},
+    onDelete: async () => {},
+  })
+  const config = configured
+    ? { metadata: { amount }, optimistic: false }
+    : undefined
+  await source.preload()
+  // Passing a key to the public validator cannot turn an insert into a
+  // partial update even if that key already names a stored row.
+  if (request === 'validate insert') {
+    try {
+      return source.validateData({ id: key, amount }, 'insert', key)
+    } finally {
+      await source.cleanup()
+    }
+  }
+  const perform = () => {
+    switch (request) {
+      case 'insert':
+        return source.insert({ id: key, amount }, config)
+      case 'delete':
+        return source.delete(key, config)
+      case 'empty delete':
+        return source.delete([])
+      case 'missing delete':
+        return source.delete(key + 1)
+      case 'empty update':
+        return source.update([], () => {})
+      case 'change key':
+        return source.update(key, (row) => {
+          row.id++
+        })
+      case 'no change':
+        return source.update(key, () => {})
+      case 'nested update':
+        return source.update([key], config ?? {}, ([row]) => {
+          row!.extra!.count = amount
+        })
+      case 'update':
+        return source.update(key, config ?? {}, (row) => {
+          // A flat draft is a plain shallow copy. A native structured
+          // clone distinguishes it from the nested path's proxy.
+          row.amount = structuredClone(row).amount + amount
+        })
+      case 'null patch':
+      case 'scalar patch':
+        source.validateData(
+          request === 'null patch' ? null : amount,
+          'update',
+          key,
+        )
+        return undefined
+    }
+  }
+  const outer = ambient
+    ? createTransaction({ autoCommit: false, mutationFn: async () => {} })
+    : undefined
+  try {
+    let result: ReturnType<typeof perform>
+    try {
+      if (outer)
+        outer.mutate(() => {
+          result = perform()
+        })
+      else result = perform()
+    } catch (error) {
+      rethrowOracleFailure(error)
+      return error instanceof Error ? error.constructor.name : String(error)
+    }
+    if (!result || (outer && request !== 'no change' && result !== outer))
+      return 'wrong transaction'
+    const payload = result.mutations.map((m) => ({
+      type: m.type,
+      key: m.key,
+      original: m.original,
+      modified: m.modified,
+      changes: m.changes,
+      metadata: m.metadata,
+      optimistic: m.optimistic,
+      syncMetadata: m.syncMetadata,
+      identity: typeof m.mutationId === 'string' && m.mutationId.length > 0,
+      times: m.createdAt instanceof Date && m.updatedAt instanceof Date,
+      owner: m.collection === source,
+    }))
+    if (result !== outer) await result.when('settled')
+    return payload
+  } finally {
+    if (outer?.state === 'pending') outer.rollback()
+    await source.cleanup()
+  }
+}
+
+oracleProperty({
+  id: 'collection-state.admission',
+  work: { ratio: 1 },
+  law: {
+    statement:
+      'Each accepted write returns its transaction with the validated authored fields and operation metadata. Invalid inputs raise the documented operation error.',
+    authority:
+      'docs/guides/mutations.md and PendingMutation in src/types.ts. Collection schema tests separate defaults from authored fields.',
+    limits:
+      'One positive numeric key. Observe startup on duplicate inserts. Compare returned payloads or errors for direct and manual writes with a synchronous schema before acknowledgement.',
+  },
+  owns: ['src/collection/mutations.ts'],
+  histories: {
+    arbitrary: admission,
+    states: [...requests],
+    constructed: requests.map((request) => ({
+      name: request,
+      enters: [request],
+      build: (base: Admission) => ({ ...base, request }),
+    })),
+    fixedSeeds: [2491],
+    runs: 60,
+  },
+  resolve: (history) => history,
+  reached: ({ request }) => [request],
+  model: admitted,
+  driver: async (plan, observe) =>
+    observe('admission', await observeAdmission(plan)),
+  check: (_plan, observations, expected) =>
+    differs(
+      'admission',
+      'transaction payload',
+      observations[0]?.value,
+      expected,
+    ) ?? pass,
+  calibrations: [
+    {
+      name: 'a validated insert loses its transaction record',
+      history: { constructed: 'insert' },
+      law: 'transaction payload',
+      corrupt: (trace) => trace.map((entry) => ({ ...entry, value: [] })),
+    },
+  ],
 })

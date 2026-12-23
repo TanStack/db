@@ -1,4 +1,18 @@
 /**
+ * This oracle owns an on-demand Electric Collection's promise for overlapping
+ * subset snapshots, source health and retired txid evidence, checked at every
+ * snapshot checkpoint of the installed SDK in Chromium. It owns
+ * `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * collection.toArray                // → the union of the overlapping subset snapshots, each payload whole
+ * collection.health.failureReason   // → null while subset requests retry and the live request pauses
+ *                                   // → the attempt that crossed the threshold, after five live attempts in a row fail
+ * collection.utils.awaitTxId(txid)  // → stays pending on retired evidence until a restarted run is ready
+ * ```
+ *
+ * The snapshot law, grammar and model live in `sdk-snapshot-delivery-oracle.ts`.
+ *
  * Chromium registration receives the existing installed-SDK snapshot owner's
  * grammar, independent Map/health model and original comparisons. This module
  * only transports its result and enforces its generated construction ledger.

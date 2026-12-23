@@ -1,6 +1,18 @@
 /**
  * # Can two Collections mirror one RxCollection independently?
  *
+ * This oracle owns the promise that two Collections over one RxCollection
+ * mirror it independently, checked on both Collections' rows and status
+ * after joining, after one cleanup and after a later change. It owns the
+ * production entry each receiver passes as `owns`,
+ * `src/rxdb.ts#rxdbCollectionOptions`.
+ *
+ * ```ts
+ * createCollection(rxdbCollectionOptions({ rxCollection })) // → each of two such Collections holds the whole RxCollection's rows
+ * collectionA.cleanup()                                     // → releases only A's subscription and rows; B keeps its rows, status 'ready'
+ *                                                           // → B receives later RxDB changes
+ * ```
+ *
  * Each Collection mirrors the whole underlying RxCollection. Ending one sync
  * run releases its subscription and rows, while the peer keeps its rows and
  * receives later RxDB changes. Authority: RxDB collection docs Overview and
