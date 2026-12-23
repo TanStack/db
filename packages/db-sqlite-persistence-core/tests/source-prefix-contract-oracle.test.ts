@@ -48,6 +48,10 @@
  * driver runs the real adapter over node:sqlite and records the proof's
  * return value or its error, so a mutant that crashes production is judged.
  *
+ * The work bound holds the walk to the shipped code's own site evaluations: a
+ * walk that tests more of its stop condition, or reads past the first edge
+ * after `from`, does more work for the same answer.
+ *
  * Limits: a deletion of a requested key strictly inside the callback (between
  * `from` and `through`) is outside the grammar, because the contract can be
  * read as counting it or not. `from` equals `through` only at the current
@@ -539,6 +543,11 @@ oracleProperty({
   owns: [
     `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.hasAppliedSourcePrefix`,
   ],
+  // The walk reads no further than the first edge after `from`. Storage reads
+  // are an implementation choice that the oracles bound (decision by Kyle
+  // Mathews (GitHub KyleAMathews), 2026-12-17), so the bound is the shipped
+  // walk's own work.
+  work: { ratio: 1 },
   histories: {
     arbitrary: history,
     fixedSeeds: [50081],
