@@ -1459,7 +1459,19 @@ type BatchDeltaWorkObservation = {
   mutationKeys: Array<number>
   sizeAfterRollback: number
   collectionOps: number
+  rawOps: number
+  rawOpsWithOnePending: number
 }
+
+// Extra Map/Set operations that more prior pending transactions may add to one
+// batch, over the same batch with one pending transaction: a constant slack
+// plus one O(log P) per-batch term, the sorted insert of the batch's
+// transaction (SortedMap.set). The term costs `batchLogSlackOps` per doubling
+// of P, measured in plain Vitest (clean synchronous layout) at B = 30 and 60:
+// P = 4 +11, P = 10 +22, P = 20 +33, P = 40 +44, P = 80 +55, identical at both
+// B. A cost linear in P, or one that grows with B, would exceed this bound.
+const batchPendingSlackOps = 8
+const batchLogSlackOps = 11
 
 const batchDeltaWorkStates = [
   `insert-loop`,
@@ -1520,8 +1532,8 @@ oracleProperty<
   id: `optimistic-transaction.batch-delta-work`,
   law: {
     statement: `For every sequence of B per-call insert, update, or delete mutations inside tx.mutate() under P older pending transactions on disjoint keys, the collection reflects exact authored state and rollback while performing O(B) Map/Set operations independent of B^2 and P.`,
-    authority: `AGENTS.md Algorithm Efficiency rule and public Transaction.mutate / Collection optimistic mutation contracts.`,
-    limits: `Covers disjoint-key per-call insert/update/delete loops of B=30..70 with P=0..40 older pending transactions on a single in-memory collection.`,
+    authority: `AGENTS.md Algorithm Efficiency rule and public Transaction.mutate / Collection optimistic mutation contracts. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-23: one O(log P) per-batch term is allowed, the sorted insert of the batch's transaction (SortedMap.set). "Independent of P" means no per-write work that grows with P.`,
+    limits: `Covers disjoint-key per-call insert/update/delete loops of B=30..70 with P=0..40 older pending transactions on a single in-memory collection. Over the same batch with one pending transaction, more prior pending transactions may add up to ${batchPendingSlackOps} Map/Set operations plus ${batchLogSlackOps} per doubling of P (ceil(log2 P)): the O(log P) sorted insert of the batch's transaction (SortedMap.set, SortedMap.ts lines 58 and 169). The term is per batch: it is identical at B = 30 and B = 60, and per row it is zero. Measured in plain Vitest with a clean synchronous layout (P = 1 to 80); the gap runner's counts include its own bookkeeping, so the slack is not tuned to them.`,
   },
   owns: [
     `src/transactions.ts#Transaction.applyMutations`,
@@ -1660,6 +1672,100 @@ oracleProperty<
         history.operation === `insert`
           ? initialSynced + 1
           : history.priorPending + 1
+      const tx = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      void tx.when(`settled`).catch(() => undefined)
+      openTxs.push(tx)
+      subEvents = 0
+
+      const writeBatch = (target: typeof col) => {
+        for (let i = 0; i < history.batchSize; i++) {
+          const key = baseKey + i
+          if (history.operation === `insert`) {
+            target.insert({ id: key, v: key + history.seedOffset })
+          } else if (history.operation === `update`) {
+            target.update(key, (draft) => {
+              draft.v = key + 1000 + history.seedOffset
+            })
+          } else {
+            target.delete(key)
+          }
+        }
+      }
+      const { operations: rawOps } = countMapSetOperations(() => {
+        tx.mutate(() => writeBatch(col))
+      })
+      // The same batch with exactly one older pending transaction, in a
+      // Collection of the same synced size. Any pending transaction adds a
+      // constant factor per row (measured), so the baseline is P = 1, not
+      // P = 0: growth in P beyond that is what the law forbids.
+      // The one pending key sits where the batch's newest pending key sits in
+      // the P run: just below the batch's keys. A pending key on a different
+      // side of the batch changes the count per row, so the position is fixed
+      // by the layout, not by P.
+      // The baseline keeps the batch run's synced size, so only the pending
+      // transaction differs. An update or delete with no older keys needs one
+      // row past the synced set to hold its pending key.
+      const adjacentKey = baseKey > 1 ? baseKey - 1 : initialSynced + 1
+      // The baseline is created and filled the way the batch's Collection is:
+      // the sync callback captures the functions, and the rows are written
+      // after creation.
+      let withoutBegin!: () => void
+      let withoutWrite!: (
+        message: Omit<ChangeMessage<{ id: number; v: number }, number>, `key`>,
+      ) => void
+      let withoutCommit!: () => void
+      let withoutReady!: () => void
+      const withoutPending = createCollection<{ id: number; v: number }, number>({
+        id: `batch-delta-one-pending-${history.operation}-${history.batchSize}-${history.priorPending}`,
+        getKey: (row) => row.id,
+        startSync: true,
+        autoIndex: `off`,
+        sync: {
+          sync: ({ begin, write, commit, markReady }) => {
+            withoutBegin = begin
+            withoutWrite = write
+            withoutCommit = commit
+            withoutReady = markReady
+            return () => {}
+          },
+        },
+      })
+      // The batch's Collection subscribes before its rows are written, and
+      // the baseline does the same, so both pay the same event cost.
+      const withoutSub = withoutPending.subscribeChanges(() => {})
+      withoutBegin()
+      for (let i = 1; i <= Math.max(initialSynced, adjacentKey); i++) {
+        withoutWrite({ type: `insert`, value: { id: i, v: i } })
+      }
+      withoutCommit()
+      withoutReady()
+      const oneTx = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      void oneTx.when(`settled`).catch(() => undefined)
+      openTxs.push(oneTx)
+      oneTx.mutate(() => {
+        withoutPending.update(adjacentKey, (draft) => {
+          draft.v = 0
+        })
+      })
+      const withoutTx = createTransaction({
+        autoCommit: false,
+        mutationFn: async () => {},
+      })
+      void withoutTx.when(`settled`).catch(() => undefined)
+      openTxs.push(withoutTx)
+      const { operations: rawOpsWithOnePending } = countMapSetOperations(() => {
+        withoutTx.mutate(() => writeBatch(withoutPending))
+      })
+      withoutTx.rollback()
+      withoutSub.unsubscribe()
+      oneTx.rollback()
+      await withoutPending.cleanup()
       const probeTx = createTransaction({
         autoCommit: false,
         mutationFn: async () => {},
@@ -1695,30 +1801,6 @@ oracleProperty<
       probeTx.rollback()
       await baseline.cleanup()
 
-      const tx = createTransaction({
-        autoCommit: false,
-        mutationFn: async () => {},
-      })
-      void tx.when(`settled`).catch(() => undefined)
-      openTxs.push(tx)
-      subEvents = 0
-
-      const { operations: rawOps } = countMapSetOperations(() => {
-        tx.mutate(() => {
-          for (let i = 0; i < history.batchSize; i++) {
-            const key = baseKey + i
-            if (history.operation === `insert`) {
-              col.insert({ id: key, v: key + history.seedOffset })
-            } else if (history.operation === `update`) {
-              col.update(key, (draft) => {
-                draft.v = key + 1000 + history.seedOffset
-              })
-            } else {
-              col.delete(key)
-            }
-          }
-        })
-      })
       const collectionOps = Math.ceil(rawOps / Math.max(1, oneItemOps))
 
       const sizeAfterMutate = col.size
@@ -1744,6 +1826,8 @@ oracleProperty<
         mutationKeys,
         sizeAfterRollback,
         collectionOps,
+        rawOps,
+        rawOpsWithOnePending,
       } satisfies BatchDeltaWorkObservation)
     } finally {
       sub.unsubscribe()
@@ -1759,7 +1843,7 @@ oracleProperty<
       await col.cleanup()
     }
   },
-  check: (_history, trace, expected) => {
+  check: (history, trace, expected) => {
     const entry = trace.find((item) => item.checkpoint === `result`)
     if (!entry) {
       return violation(
@@ -1790,6 +1874,16 @@ oracleProperty<
         `optimistic batch linear work`,
       )
     }
+    const log = Math.ceil(Math.log2(Math.max(1, history.priorPending)))
+    if (
+      actual.rawOps >
+      actual.rawOpsWithOnePending + batchPendingSlackOps + batchLogSlackOps * log
+    )
+      return violation(
+        `result.rawOps`,
+        `${actual.rawOps} Map/Set ops with the given prior pending transactions, ${actual.rawOpsWithOnePending} with one: more than ${batchPendingSlackOps} extra`,
+        `optimistic batch independent of pending`,
+      )
     return pass
   },
   calibrations: [
@@ -1822,6 +1916,25 @@ oracleProperty<
                 value: {
                   ...(entry.value as BatchDeltaWorkObservation),
                   collectionOps: 500_000,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects per-write work that grows with prior pending transactions`,
+      history: { constructed: `update loop under prior pending transactions` },
+      law: `optimistic batch independent of pending`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as BatchDeltaWorkObservation),
+                  rawOps:
+                    (entry.value as BatchDeltaWorkObservation)
+                      .rawOpsWithOnePending + 1000,
                 },
               }
             : entry,
@@ -3287,6 +3400,7 @@ type TieOrderHistory = {
   claimBound: boolean
   sameMillisecond: boolean
   aIdFirst: boolean
+  newerWritesFirst: boolean
   zWritesAgain: boolean
   seedA: number
   seedZ: number
