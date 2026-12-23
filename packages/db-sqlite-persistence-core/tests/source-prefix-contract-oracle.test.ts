@@ -9,7 +9,7 @@
  *   // → true when the callback ending at `through` is in the retained source journal
  *   //   and every missing key is absent and was deleted at `through` or later
  *   // → false for a managed target, an unknown key, an unapplied `through`, a pruned journal
- * adapter.hasAppliedSourcePrefix(eager, { from: current, through: current, missingKeys: [] }) // → true
+ * adapter.hasAppliedSourcePrefix(eager, { from, through: current, missingKeys: [] }) // → true, whatever the journal holds
  * staleAdapter.hasAppliedSourcePrefix(eager, prefix) // → rejects InvalidPersistedCollectionConfigError
  * ```
  *
@@ -33,7 +33,8 @@
  * and says that a retained journal proves exact endpoints, so a managed target
  * and a pruned journal give false. A key that storage holds was not omitted;
  * untracked physical loss gives no omission authority (the source-prefix
- * authority law). The current token alone proves its own callback. Through a
+ * authority law). The current token alone proves the callback that ends at
+ * it when no key is missing, however much of the journal is pruned. Through a
  * stale schema descriptor the proof rejects, as every stale durable operation
  * does (schema-factory law). A caller that gets a wrong true acknowledges a
  * callback whose rows it never applied; a wrong false makes it refetch.
@@ -232,6 +233,7 @@ const required = [
   `missing key present`,
   `exact identity`,
   `exact identity at a reset`,
+  `current through`,
   `through not applied`,
   `journal pruned`,
   `missing key not deleted from through onward`,
@@ -286,6 +288,13 @@ const constructions: Record<
     missing: { a: true, b: false, unproven: false },
   }),
   'exact identity': (base) => ({ ...eagerBase(base), query: `exact` }),
+  // The callback ends at the current token, so a journal that kept only that
+  // row still proves it.
+  'current through': (base) => ({
+    ...eagerBase(base),
+    between: 1,
+    prune: 1,
+  }),
   'exact identity at a reset': (base) => ({
     ...eagerBase(base),
     query: `exact`,
@@ -523,7 +532,7 @@ const resultOf = (trace: ReadonlyArray<Observation>) =>
 oracleProperty({
   id: `sqlite-resume.source-prefix-contract`,
   law: {
-    statement: `For every eager collection's authored durable source log, hasAppliedSourcePrefix is true exactly when the callback ending at through is in the retained source journal after from and every missing key is absent and was deleted at through or later; it is false for a managed target, an unknown progress key, an unapplied through, a pruned journal, or untracked physical loss, the current token alone proves its own callback, and the proof rejects through a stale schema descriptor.`,
+    statement: `For every eager collection's authored durable source log, hasAppliedSourcePrefix is true exactly when the callback ending at through is in the retained source journal after from and every missing key is absent and was deleted at through or later; it is false for a managed target, an unknown progress key, an unapplied through, a pruned journal, or untracked physical loss, a callback that ends at the current token with no missing keys is proven by that token alone, and the proof rejects through a stale schema descriptor.`,
     authority: `SyncPersistenceCapabilityV1.resumeSnapshot.hasAppliedSourcePrefix ("The source callback ending at through was applied, and every missing key was deleted by that callback or by a later transaction in the same certified source prefix"); the November 25 source-publication decision in issue-2209-investigation.md (one eager shape, a certified shared source position, a retained journal proves exact endpoints); the sqlite-resume.source-prefix-authority law (untracked physical loss); the schema-factory law that stale durable operations reject.`,
     limits: `No deletion of a requested key strictly between from and through; a stale schema descriptor only with an eager target; from equals through only at the current token with no missing keys; an unsourced write, an other-key edge, or a reset inside the callback's prefix only beside a key the source never wrote; no source edge that leaves its own progress key unset. Native node:sqlite, one collection, two requestable keys and a never-written key, at most nine transactions, journal caps of one to four rows.`,
   },

@@ -224,9 +224,23 @@ export function sourcePrefixContractModel(
   // A key that storage holds was not omitted.
   if (query.missingKeys.some((key) => rows.has(key)))
     return no(`missing key present`)
-  // The current token identifies the last applied callback by itself.
-  if (history.query === `exact`)
-    return { kind: `proof`, value: true, reason: `exact identity` }
+  // The current token identifies the last applied callback by itself: a
+  // callback that ends there was applied, and with no missing key nothing
+  // else needs proof, whatever the journal still holds.
+  const current = [...entries]
+    .reverse()
+    .find((entry) => entry.kind === `edge` || entry.kind === `reset`)
+  if (
+    query.missingKeys.length === 0 &&
+    current !== undefined &&
+    `token` in current &&
+    query.through === current.token
+  )
+    return {
+      kind: `proof`,
+      value: true,
+      reason: history.query === `exact` ? `exact identity` : `current through`,
+    }
   // A callback that has not been applied yet is not covered.
   if (history.query === `ahead`) return no(`through not applied`)
   // The retained journal proves the endpoints of every entry after `from`.
