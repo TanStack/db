@@ -122,7 +122,10 @@ Match direction, null placement, collation and tie behavior across pages.
 For example, [PostgreSQL defaults to nulls last for ascending order](https://www.postgresql.org/docs/current/queries-order.html).
 Specify `NULLS FIRST` when the query uses TanStack DB's default.
 A local [custom string comparator](https://github.com/TanStack/db/pull/1904)
-requires the filtered source so core can sort and slice it locally.
+requires the filtered source so core can sort and slice it locally, unless its
+collation sets [`trustProviderOrder`](./live-queries.md#custom-string-collations).
+That option states that the provider orders and compares strings with exactly
+that comparator.
 
 See [server pagination](../collections/query-collection.md#server-pagination-with-live-queries)
 for the provider contract and the [SQL comparison decision](../contributing/oracle-reviews/2026-12-02-sql-sort-consistency.md)

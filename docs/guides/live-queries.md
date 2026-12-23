@@ -2121,6 +2121,8 @@ const timeline = createLiveQueryCollection((q) =>
 )
 ```
 
+### Custom String Collations
+
 A custom string collation (`stringSort: 'custom'` with a `compare` function)
 makes an on-demand query load its whole filtered source and sort locally,
 because the backend's order is unknown. If your backend orders and compares
