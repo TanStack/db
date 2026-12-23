@@ -2690,7 +2690,9 @@ by a Map or value-class sort field. It compares attached and detached readers,
 and an ordinary ordered live query over the same filter, with the rows that
 pass, in order, with their tag's serialization, and requires a batch of
 deep-equal replacements that leaves the group's order and the shown rows as
-they were to keep the attached snapshot and notify no subscriber. A wide group
+they were to keep the attached snapshot and notify no subscriber. Rows also
+leave the group and return, and a subscriber is sent an update only for a
+changed value or a new sort reference that reordered the rows the group kept. A wide group
 adds sixteen filler rows that one batch moves into the residual filter, so the
 ordered query's window takes them in one sorted merge by a value-class sort
 field, and an equal stamp keeps a row's place. Residual views mounted, read and

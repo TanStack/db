@@ -400,7 +400,7 @@ const fixedHistories: ReadonlyArray<{ name: string; history: History }> = [
       ],
       peers: [
         { f: `a`, order: `id-desc` },
-        { f: `a`, order: `g-desc` },
+        { f: `a`, order: `g-desc-nulls-last` },
       ],
       steps: [
         {

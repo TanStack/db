@@ -3352,7 +3352,8 @@ describe(`an Effect publishes a joined load with its replacements`, () => {
 // its serialized stamp. Batches move rows between the probe instance and
 // deep-equal copies, replace the sort field or a tag with a deep-equal
 // instance, give the sort field a new stamp or the tag a new serialization
-// behind the same enumerable fields, and really update rows. A wide group adds
+// behind the same enumerable fields, really update rows, and move rows out of
+// the group and back. A wide group adds
 // sixteen filler rows, which one batch can move into the residual filter at
 // once. Model: after each batch, attached and detached readers show the rows
 // that pass, in the group's order, with their values and their tag's
@@ -3361,7 +3362,8 @@ describe(`an Effect publishes a joined load with its replacements`, () => {
 // merge. A batch of deep-equal replacements that leaves the group's order and
 // what the readers show as it was keeps the attached reader's snapshot and
 // tells its subscriber nothing; a batch that changes what they show gives a new
-// snapshot. Views with residual filters that were mounted, read and unmounted
+// snapshot. A subscriber is sent an update only for a row whose value changed or
+// whose new sort reference changed the order of the rows the group kept. Views with residual filters that were mounted, read and unmounted
 // without a cleanup cost a later deep-equal replacement nothing: it reads the
 // rows' fields exactly as often as it did before they existed.
 type PooledRef = `probe` | `copy`
@@ -3375,6 +3377,8 @@ type PooledOp = {
     | `same-at`
     | `same-tag`
     | `retag`
+    // Moves the row out of the group, or back into it.
+    | `team`
     // Moves every filler row of a wide group to the probe.
     | `fill`
 }
@@ -3410,6 +3414,9 @@ const pooledStates = [
   `batched-ordered-window`,
   // A value-class sort field was replaced by an equal instance.
   `stamp-replaced`,
+  // A row joined or left an ordered group beside a replacement that gave a
+  // kept row a new sort reference.
+  `ordered-replacement-beside-move`,
   // Abandoned residual views stayed idle through a deep-equal replacement.
   `abandoned-views-idle`,
 ] as const
@@ -3431,6 +3438,7 @@ const pooledOp = fc.oneof(
       `same-at`,
       `same-tag`,
       `retag`,
+      `team`,
       `fill`,
     ),
   },
@@ -3539,7 +3547,7 @@ async function runPooledHistory(
       id: `f${String(index).padStart(2, `0`)}`,
       ref: (history.residual ? `copy` : `probe`) as PooledRef,
     })),
-  ].map((row) => ({ ...row, n: 0, atSeq: 0, tag: 0 }))
+  ].map((row) => ({ ...row, team: `t`, n: 0, atSeq: 0, tag: 0 }))
   // Half the fillers sort before the real rows and half after, so a batch of
   // fillers merges around them.
   const creation = [
@@ -3595,6 +3603,13 @@ async function runPooledHistory(
     cleanup(stop)
     const detached = createLiveQueryObserver<SwapRow, string>(view as never)
     cleanup(() => detached.dispose())
+    // The rows that a subscriber of the view was sent an update for.
+    let updated: Array<string> = []
+    const updates = view.subscribeChanges((changes) => {
+      for (const { type, key } of changes)
+        if (type === `update`) updated.push(String(key))
+    })
+    cleanup(() => updates.unsubscribe())
     const format = (row: SwapRow) => `${row.id}:${row.n}:${row.tag.toJSON()}`
     const rows = (observer: typeof attached) =>
       (observer.getSnapshot().data as Array<SwapRow>).map(format)
@@ -3619,7 +3634,8 @@ async function runPooledHistory(
     }
     // The group's order: by sort field when ordered, then by key.
     const groupOrder = () =>
-      [...model]
+      model
+        .filter((row) => row.team === `t`)
         .sort((a, b) =>
           history.ordered && a.atSeq !== b.atSeq
             ? a.atSeq - b.atSeq
@@ -3650,14 +3666,17 @@ async function runPooledHistory(
         else if (row < real) last.set(row, op)
       }
       const shownBefore = expected()
-      const orderBefore = groupOrder().join()
       const before = new Set(shownBefore.map((entry) => entry.split(`:`)[0]!))
-      const shown = (index: number) =>
-        before.has(model[index]!.id) || !history.residual
+      const shown = (index: number) => before.has(model[index]!.id)
+      const groupBefore = groupOrder()
       let replacementsOnly = true
+      // Rows whose value changed, and rows that only took a new sort reference.
+      const changed = new Set<string>()
+      const resorted = new Set<string>()
       await flushPromises()
       const snapshot = attached.getSnapshot()
       told = 0
+      updated = []
       source.utils.begin()
       for (const [index, op] of last) {
         const row = model[index]!
@@ -3666,10 +3685,16 @@ async function runPooledHistory(
         if (
           op === `bump` ||
           op === `retag` ||
+          op === `team` ||
           (history.stamped && op === `touch-at`)
-        )
+        ) {
           replacementsOnly = false
-        if (op === `bump`) {
+          changed.add(row.id)
+        }
+        if (op === `team`) {
+          row.team = row.team === `t` ? `u` : `t`
+          next.team = row.team
+        } else if (op === `bump`) {
           row.n += 1
           next.n = row.n
           if (shown(index)) reach(`real-update-kept`)
@@ -3687,14 +3712,16 @@ async function runPooledHistory(
           const { at, seq } = newAt()
           next.at = at
           row.atSeq = seq
+          if (!history.stamped) resorted.add(row.id)
         } else if (op === `same-at`) {
           // An equal stamp keeps the row's place.
           next.at = new Stamp(row.atSeq)
           reach(`stamp-replaced`)
         } else {
-          if (op === `to-probe` && row.ref === `copy`)
+          if (op === `to-probe` && row.ref === `copy` && row.team === `t`)
             reach(`replacement-entered`)
-          if (op === `to-copy` && row.ref === `probe`) reach(`replacement-left`)
+          if (op === `to-copy` && row.ref === `probe` && row.team === `t`)
+            reach(`replacement-left`)
           row.ref = op === `to-probe` ? `probe` : `copy`
           next.ref = op === `to-probe` ? probe : new Map([[`k`, 1]])
         }
@@ -3717,13 +3744,43 @@ async function runPooledHistory(
         )
         batchedWindow([...after].filter((id) => !before.has(id)).length)
       }
+      // Only a value change, or a new sort reference that changed the order of
+      // the rows the group kept, reaches the subscriber as an update.
+      const groupAfter = groupOrder()
+      const keptOrder = groupAfter.filter((id) => groupBefore.includes(id))
+      const reordered =
+        groupBefore.filter((id) => groupAfter.includes(id)).join() !==
+        keptOrder.join()
+      expect(
+        updated.filter(
+          (id) => !changed.has(id) && !(reordered && resorted.has(id)),
+        ),
+        `batch ${step}: rows updated without a change`,
+      ).toEqual([])
+      expect(
+        [...changed].filter(
+          (id) => before.has(id) && after.has(id) && !updated.includes(id),
+        ),
+        `batch ${step}: changed rows without an update`,
+      ).toEqual([])
+      if (
+        history.ordered &&
+        !reordered &&
+        groupBefore.join() !== groupAfter.join() &&
+        [...resorted].some((id) => before.has(id) && after.has(id))
+      )
+        reach(`ordered-replacement-beside-move`)
       await flushPromises()
       const same = shownAfter.join() === shownBefore.join()
       if (!same)
         expect(attached.getSnapshot(), `batch ${step}: new snapshot`).not.toBe(
           snapshot,
         )
-      if (replacementsOnly && same && groupOrder().join() === orderBefore) {
+      if (
+        replacementsOnly &&
+        same &&
+        groupOrder().join() === groupBefore.join()
+      ) {
         if (history.ordered && shownAfter.length > 0)
           reach(`ordered-replacement-kept-order`)
         expect(attached.getSnapshot(), `batch ${step}: kept snapshot`).toBe(
@@ -3754,6 +3811,9 @@ async function runPooledHistory(
         source.utils.write({ type: `update`, value: { ...stored[0] } })
         source.utils.commit()
       }
+      // The row may have left the group.
+      model[0]!.team = stored[0]!.team = `t`
+      replace()
       metaReads = 0
       replace()
       const baseline = metaReads
@@ -3787,7 +3847,7 @@ describe(`a residual pooled view rechecks its rows when read`, () => {
   oracleProperty({
     id: pooledSwapProperty,
     law: {
-      statement: `A pooled view, with or without a residual reference filter and in key or sort-field order, shows attached and detached readers alike the rows that pass, in order, with their current values, by the time each commit returns, whether deep-equal replacements move rows in or out, swap them in one batch or move them in the order, real updates change them, or a value class takes a new serialization behind the same enumerable fields; an ordinary ordered live query over the same filter shows the same rows. A value-class sort field orders by its serialized value, so an equal instance keeps the row's place. A batch of deep-equal replacements that leaves the group's order and the shown rows as they were keeps the attached reader's snapshot and tells its subscriber nothing; a batch that changes the shown rows gives a new snapshot. Views with residual filters that were abandoned without a cleanup cost a later deep-equal replacement no reads.`,
+      statement: `A pooled view, with or without a residual reference filter and in key or sort-field order, shows attached and detached readers alike the rows that pass, in order, with their current values, by the time each commit returns, whether deep-equal replacements move rows in or out, swap them in one batch or move them in the order, real updates change them, or a value class takes a new serialization behind the same enumerable fields; an ordinary ordered live query over the same filter shows the same rows. A value-class sort field orders by its serialized value, so an equal instance keeps the row's place. A batch of deep-equal replacements that leaves the group's order and the shown rows as they were keeps the attached reader's snapshot and tells its subscriber nothing; a batch that changes the shown rows gives a new snapshot. A subscriber receives an update for each kept row whose value changed, and for a deep-equal replacement only when it sorts differently and the rows the group kept changed their order, whatever rows join or leave in the batch. Views with residual filters that were abandoned without a cleanup cost a later deep-equal replacement no reads.`,
       authority: `Issue #2459, the "Value classes" section of docs/guides/live-queries.md (a value class compares by its serialized value; a row it keeps is not republished), and the PR #2460 review (a changed serialization is a row change; an unchanged order publishes nothing; an abandoned pooled view holds no work).`,
       limits: `One pooled group of two or three rows, plus sixteen filler rows in a wide group, with a Map reference filter or none, ordered by a Map or value-class field or by key; up to four batches of up to three row operations, one of which can move every filler at once. In a residual view, a deep-equal replacement that moves a row only past rows the view filters out is outside the silence claim. Abandoned views are checked by field reads on one deep-equal replacement, not by memory retention.`,
     },
@@ -3853,6 +3913,38 @@ describe(`a residual pooled view rechecks its rows when read`, () => {
                 { row: 1, op: `to-probe` },
               ],
               [{ row: 0, op: `touch-at` }],
+              ...generated.batches,
+            ).slice(0, 4),
+          }),
+        },
+        {
+          // The last row takes a new reference, which keeps its place, before
+          // the first row leaves, and again before it returns. Then the middle
+          // row's tag is replaced beside a row that its new reference moves.
+          name: `a row leaves and joins an ordered group beside a replacement that keeps its place`,
+          enters: [
+            `ordered-replacement-beside-move`,
+            `ordered-replacement-moved`,
+          ],
+          build: (generated): PooledHistory => ({
+            ...generated,
+            initial: [`probe`, `probe`, `probe`],
+            ordered: true,
+            stamped: false,
+            wide: false,
+            batches: pooledBatches(
+              [
+                { row: 2, op: `touch-at` },
+                { row: 0, op: `team` },
+              ],
+              [
+                { row: 2, op: `touch-at` },
+                { row: 0, op: `team` },
+              ],
+              [
+                { row: 0, op: `touch-at` },
+                { row: 1, op: `same-tag` },
+              ],
               ...generated.batches,
             ).slice(0, 4),
           }),
