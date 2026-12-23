@@ -3406,7 +3406,8 @@ The following related oracles own distinct production paths or observation cuts:
   index by index, a hole read as `undefined` and an own iterator not read,
   so `[-0]` and `[0]` share a key, and a plain object or a binary value is keyed by its reference
   without a read of its fields, so two requests that each build `{ rank: 1 }`
-  or `Uint8Array([1])` have two keys. When the key's read of an array element
+  or `Uint8Array([1])` have two keys. A value class is keyed by its serialized
+  value, by which the comparator orders it. When the key's read of an array element
   throws, `getLoadSubsetDemandKey` throws that same error object; a plain
   object whose getter throws still has a key (decision by Kyle Mathews,
   GitHub KyleAMathews, 2026-12-18, after CodeRabbit review 6414488993). A
