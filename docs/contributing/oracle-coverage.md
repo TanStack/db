@@ -12971,6 +12971,73 @@ Limits: a PR does not reach the dropped states by construction, so a defect
 that only a dropped combination of three or more choices exposes is the
 nightly campaign's to find, and a nightly failure does not block a PR.
 
+Changed-function gaps of `src/sqlite-core-adapter.ts` (the 2026-12-22 full
+check against `ca019739b`, 48 non-timeout gaps; decision by Kyle Mathews
+(GitHub KyleAMathews), 2026-12-22: close the non-timeout gaps in this pull
+request, with an allowance for the timeouts):
+
+- `sqlite-resume.source-prefix-contract`
+  (`tests/source-prefix-contract-oracle.test.ts`, model in
+  `source-prefix-contract-model-oracle.ts`) judges
+  `hasAppliedSourcePrefix` against the capability contract over generated
+  durable source logs: managed targets, stale schema descriptors, unknown
+  progress keys, unapplied `through`, pruned journals, untracked loss,
+  present keys, deletions at and after `through`, interrupting writes beside
+  a never-written key, and callbacks that end at the current token. The
+  driver records the proof's value or its error, so the mutants that crashed
+  production are judged. A work bound (`ratio: 1`) holds the walk to its own
+  site evaluations. 63/63 on unchanged production. Of the 45 gaps in
+  `hasAppliedSourcePrefix`, `replaysEffects` and `applyCommittedTxInternal`,
+  the gap check now kills 28 (26 by key, the two extra-work mutants among
+  them, and the two crash mutants M1751 and M1752 by id); 17 remain, below.
+- `sqlite-resume.persisted-row-shape`
+  (`tests/persisted-row-shape-oracle.test.ts`) found a defect:
+  `persistedRowShape` skipped storage's JSON text step, so an `undefined`
+  array slot and negative zero differed from what storage returns (`[null]`,
+  `0`). RED on the parent at both states; fixed; GREEN 21/21; the original
+  `decode(encode(row))` is the mutant. The function's three former gaps went
+  with its old text; of the three mutants of the new line, two are killed and
+  the third, which made the shape function throw, is killed once the driver
+  records the thrown error as the shape.
+
+Still open in that file, each with its law question:
+
+- Line 2530 (`!edge || edge.key !== metadataKey` → `false`) and line 2536
+  (`!covered` → `true`). Smallest cases: an unsourced write or another key's
+  edge inside an otherwise proven callback prefix (does it break the certified
+  prefix?), and a deletion of a requested key strictly between `from` and
+  `through` (does "deleted by that callback" count it?). Production refuses
+  both.
+- Line 2541 (`cursor === from` → `!==`), reachable only with `from ===
+  through` before the current token. Smallest case: a callback with no missing
+  keys whose `from` and `through` are one older token. Both readings of the
+  contract prove it; production refuses.
+- Lines 2534–2535 (the endpoint guard, five mutants) and line 2769
+  (`next?.type`). They fire only on a source edge that does not stage its
+  progress key, which the capability contract rules out ("The source stages
+  its next opaque string token in collection metadata at `key`"). Choice:
+  reject that input as a contract breach, which makes both guards dead code
+  to remove, or define its meaning.
+- Line 2780 (the guarded refusal's `code: SYNC_SOURCE_POSITION_CHANGED`).
+  `sqlite-resume.guarded-source-slot` states "no error code" in its limits;
+  the README says a rejection "preserves the original local cause and its
+  `code`", and the wrapper routes this code to a rejected receipt instead of
+  a terminal failure. Closing it is a limits change of that law.
+- Line 2792 (`{ kind: 'unknown' }` at an occupied slot, two mutants). Only
+  `reconcileCommittedTx` reads it, and no adapter-level oracle drives that
+  path. Smallest case: reconcile a transaction whose stream position another
+  transaction occupies while the anchor matches the durable version. The
+  README "permits one application" at a matching anchor and also forbids
+  overwriting another durable write.
+- `replaysEffects` (five mutants, not judged). They change only how
+  `sync-metadata-session.node-schema-local-mutation`'s same-schema stale insert
+  refuses, and that law allows it to persist or refuse: an allowed
+  alternative. Killing them needs a history in which another transaction ID
+  with identical effects at an occupied position must succeed; no stated
+  authority makes that idempotent.
+- A stale schema descriptor with a managed target returns false without a
+  schema check; whether that call must reject is not judged.
+
 Open, not migrated (each keeps its failing check; no narrowing was made):
 
 - `ordered-work.eager-joined-gap`, random seed 1287580460, path

@@ -33,7 +33,8 @@
  * are JSON-like values plus `undefined`, negative zero, non-finite numbers,
  * dates, bigints and the codec's marker field, nested up to depth three. The
  * driver encodes both sides into plain data, so a Date, a bigint, `undefined`
- * and negative zero stay distinguishable in the observation.
+ * and negative zero stay distinguishable in the observation, and it records
+ * an error that `persistedRowShape` throws in place of its shape.
  *
  * Limits: native node:sqlite; Temporal values and invalid dates are not
  * generated; one row per key in one transaction.
@@ -84,6 +85,18 @@ function describe(value: unknown): unknown {
       ),
     }
   return value
+}
+
+/**
+ * The shape production gives, or the error it throws: a shape function that
+ * throws is judged against storage's row like any other wrong shape.
+ */
+function shapeOf(row: unknown): unknown {
+  try {
+    return describe(persistedRowShape(row))
+  } catch (error) {
+    return { threw: error instanceof Error ? error.name : String(error) }
+  }
 }
 
 // Leaves the codec treats differently from plain JSON.
@@ -224,7 +237,7 @@ oracleProperty({
             ]),
           ),
           shaped: Object.fromEntries(
-            plan.rows.map((row) => [row.id, describe(persistedRowShape(row))]),
+            plan.rows.map((row) => [row.id, shapeOf(row)]),
           ),
         }
       }, [() => database.close()])
