@@ -1,4 +1,18 @@
-/** Shared registration keeps each receipt host on one grammar and judgment. */
+/**
+ * This oracle owns the promise that cleanup owns a sync run's held initial
+ * receipt, checked on the Collection after public cleanup settles and on the
+ * host's detached-error events. It owns the production entries each receiving
+ * host passes as `owns`.
+ *
+ * ```ts
+ * await collection.cleanup()
+ *   // → status 'cleaned-up' with no rows, whether the initial receipt was still held or had applied
+ *   // → no detached rejection escapes from the receipt's continuation
+ * ```
+ *
+ * Shared registration keeps each receipt host on one grammar and judgment.
+ * `initial-receipt-oracle.ts` states the law, its model and its limits.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
   initialReceiptHistoryArb,

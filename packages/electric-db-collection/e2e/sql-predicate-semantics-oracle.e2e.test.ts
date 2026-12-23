@@ -1,3 +1,31 @@
+/**
+ * This oracle owns `compileSQL`'s promise that the SQL and parameters it
+ * emits for a predicate select, in real PostgreSQL, exactly the rows that
+ * three-valued predicate semantics permit. It owns
+ * `src/sql-compiler.ts#compileSQL`.
+ *
+ * ```ts
+ * compileSQL({ where: gt(count, 1) })                    // → selects the rows with count above 1, never a row whose count is NULL
+ * compileSQL({ where: not(eq(enabled, true)) })          // → selects the rows where enabled is false, not those where it is NULL
+ * compileSQL({ where: or(gt(count, 1), isNull(count)) }) // → selects the rows with count above 1 and the rows whose count is NULL
+ * ```
+ *
+ * Compiler contract inventory:
+ *
+ * | Contract                         | Focused owner             | Semantic owner |
+ * | -------------------------------- | ------------------------- | -------------- |
+ * | comparison operators and values  | sql-compiler.test.ts      | this suite     |
+ * | Boolean grouping                 | sql-compiler.test.ts      | this suite     |
+ * | IS NULL / SQL three-valued logic | sql-compiler.test.ts      | this suite     |
+ * | parameter binding and quoting    | sql-compiler.test.ts      | this suite     |
+ * | stable wire text and name mapping| sql-compiler.test.ts      | focused only   |
+ * | unsupported expressions/errors   | sql-compiler.test.ts      | focused only   |
+ *
+ * This suite sends the compiler's emitted SQL and serialized parameters to
+ * PostgreSQL, then compares selected IDs with a separately specified finite
+ * three-valued evaluator. The focused-only rows are intentionally not inferred
+ * from semantic equality.
+ */
 import { fc } from '@fast-check/vitest'
 import electricClientPackage from '@electric-sql/client/package.json'
 import { IR } from '@tanstack/db'
@@ -53,24 +81,6 @@ type Predicate =
       expected: boolean
       both: boolean
     }
-
-/*
-Compiler contract inventory:
-
-| Contract                         | Focused owner             | Semantic owner |
-| -------------------------------- | ------------------------- | -------------- |
-| comparison operators and values  | sql-compiler.test.ts      | this suite     |
-| Boolean grouping                 | sql-compiler.test.ts      | this suite     |
-| IS NULL / SQL three-valued logic | sql-compiler.test.ts      | this suite     |
-| parameter binding and quoting    | sql-compiler.test.ts      | this suite     |
-| stable wire text and name mapping| sql-compiler.test.ts      | focused only   |
-| unsupported expressions/errors   | sql-compiler.test.ts      | focused only   |
-
-This suite sends the compiler's emitted SQL and serialized parameters to
-PostgreSQL, then compares selected IDs with a separately specified finite
-three-valued evaluator. The focused-only rows are intentionally not inferred
-from semantic equality.
-*/
 
 const electricClientVersion = electricClientPackage.version
 

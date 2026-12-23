@@ -1,6 +1,20 @@
 /**
  * # Does every joined pair keep its own result row?
  *
+ * This oracle owns the promise that a joined live query publishes one row,
+ * with its own key, for each matching or kept pair of source rows, checked on
+ * the published rows and change messages after preload and each synced
+ * change. It owns `processJoins`, `processJoinResults`, `joinKeyPair`, the
+ * grouped and includes join paths, and `createLiveQueryCollection`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ l }).join({ r }, ({ l, r }) => eq(l.g, r.g), 'inner'))
+ *                                                 // → one row per matching pair; two pairs never share a key
+ *                                                 // → distinct rows for the pairs (`a,b`, `c`) and (`a`, `b,c`), or (1, `c`) and (`1`, `c`)
+ * createLiveQueryCollection(... 'left' or 'full') // → also one row per unmatched row the join keeps, with own undefined fields
+ * l.utils.write({ type: 'update', value })        // → one delete per departing pair and one insert per new pair, when a synced write changes a group
+ * ```
+ *
  * Law and source: the live-query guide defines joins like SQL joins that
  * combine matching rows into single result rows, and gives a join result a
  * composite key of the parent keys (`docs/guides/live-queries.md`, "Joins" and

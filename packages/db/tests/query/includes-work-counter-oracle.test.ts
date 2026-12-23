@@ -1,3 +1,48 @@
+/**
+ * # Does unrelated source size increase correlated include work?
+ *
+ * This oracle owns the source work of correlated includes over indexed
+ * Collections, checked on the rows each source Collection delivers and the
+ * Collection reads the query makes, at the preload checkpoint and after each
+ * step. It owns `createCollection`, `createLiveQueryCollection`,
+ * `localOnlyCollectionOptions` and the B-tree index.
+ *
+ * ```ts
+ * await live.preload()                          // → the complete nested result
+ *                                               // → the same source deliveries and reads with 1 to 24 unrelated link rows, join targets or fillers as the minimal baseline
+ * q.from({ parent }).orderBy(({ parent }) => parent.rank).limit(2).select(() => ({ children: materialize(child) })) // → children load only for the parent rows the window shows, except a transient top-K refill row (recorded limit)
+ * live.utils.setWindow({ offset: 2, limit: 2 }) // → newly loads only the groups of rows that entered the window
+ * ```
+ *
+ * Correct rows are not enough for a pushed-down include. An implementation can
+ * return the right tree after scanning or delivering every unrelated source
+ * row. This oracle protects a bounded work law for indexed correlations:
+ *
+ * 1. The query returns the complete expected nested result.
+ * 2. Adding unmatched link rows does not increase source delivery or reads.
+ * 3. Adding indexed join targets does not increase source delivery or reads.
+ * 4. Without the target join, unrelated rows at every level still add no work.
+ *
+ * The reference is relational. It compares each scaled fixture with the same
+ * query on a minimal baseline. Exact baseline counts prove that the intended
+ * source path ran. The scaled relation, not elapsed time, states the work law.
+ * Counters observe both delivered changes and Collection reads so filtering
+ * cannot hide a scan through those read methods.
+ *
+ * The input grammar varies an integer filler count from 1 through 24. Zero is
+ * the ablated baseline; negative and fractional counts are invalid fixture
+ * sizes. Joined queries vary unrelated links and join targets separately.
+ * The join-free query grows every source together. Counts 1, 2, and 3 cover the
+ * smallest valid boundary, 24 covers the upper bound, and fixed and random
+ * campaigns sample the range.
+ *
+ * The boundary conditions matter. Collections preload before they receive
+ * B-tree indexes. Filler rows never match a selected route. This suite checks
+ * source delivery and Collection reads at the preload checkpoint; it does not
+ * promise a general runtime bound, count internal index traversal, or cover
+ * providers that ignore local indexes.
+ */
+
 import { fc } from '@fast-check/vitest'
 import { beforeAll, describe, expect, vi } from 'vitest'
 import {
@@ -57,38 +102,6 @@ import type {
   SourceWork,
   WorkObservation,
 } from './includes-work-counter-support.js'
-
-/**
- * # Does unrelated source size increase correlated include work?
- *
- * Correct rows are not enough for a pushed-down include. An implementation can
- * return the right tree after scanning or delivering every unrelated source
- * row. This oracle protects a bounded work law for indexed correlations:
- *
- * 1. The query returns the complete expected nested result.
- * 2. Adding unmatched link rows does not increase source delivery or reads.
- * 3. Adding indexed join targets does not increase source delivery or reads.
- * 4. Without the target join, unrelated rows at every level still add no work.
- *
- * The reference is relational. It compares each scaled fixture with the same
- * query on a minimal baseline. Exact baseline counts prove that the intended
- * source path ran. The scaled relation, not elapsed time, states the work law.
- * Counters observe both delivered changes and Collection reads so filtering
- * cannot hide a scan through those read methods.
- *
- * The input grammar varies an integer filler count from 1 through 24. Zero is
- * the ablated baseline; negative and fractional counts are invalid fixture
- * sizes. Joined queries vary unrelated links and join targets separately.
- * The join-free query grows every source together. Counts 1, 2, and 3 cover the
- * smallest valid boundary, 24 covers the upper bound, and fixed and random
- * campaigns sample the range.
- *
- * The boundary conditions matter. Collections preload before they receive
- * B-tree indexes. Filler rows never match a selected route. This suite checks
- * source delivery and Collection reads at the preload checkpoint; it does not
- * promise a general runtime bound, count internal index traversal, or cover
- * providers that ignore local indexes.
- */
 
 let nextCollectionId = 0
 const joinedBaselineWork: SourceWork = {

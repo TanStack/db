@@ -1,4 +1,9 @@
 /**
+ * Shared grammar, consumer resolution, compiler driver, admission model, check
+ * and calibrations of the handler-admission law. Each adapter's oracle file
+ * (Query and Electric) imports this module, supplies its own compiler receiver,
+ * and owns its adapter's production entry. This module is not an oracle.
+ *
  * Query and Electric handlers return Promise<void>. A thrown handler is legal;
  * coordination objects and ordinary values are not. Undefined is a void result,
  * but a synchronous void handler does not supply the required Promise.
@@ -11,13 +16,11 @@
  * resolves to a generated consumer program, one candidate declaration per line;
  * the driver is the real TypeScript compiler, which records each diagnostic.
  * Diagnostics must match exactly the rejected candidate lines; missing imports
- * or unrelated compiler failures never count as rejection evidence. Built
- * declarations, npm resolution, and actual application migrations remain
- * separate receivers (the coverage map's O22 boundary).
+ * or unrelated compiler failures never count as rejection evidence.
  */
 import { relative, resolve } from 'node:path'
 import ts from 'typescript'
-import { oracleProperty, pass, violation } from './oracle-property'
+import { pass, violation } from './oracle-property'
 import type { Observation } from './oracle-property'
 
 // ---------------------------------------------------------------------------
@@ -102,7 +105,12 @@ const typeShapes = ([`query`, `electric`] as const).flatMap((adapter) =>
     ),
   ),
 )
-type TypeShape = (typeof typeShapes)[number]
+export type TypeShape = (typeof typeShapes)[number]
+
+/** The type shapes of one adapter: 24 for Query, 12 for Electric. */
+export function handlerHistories(adapter: TypeShape[`adapter`]) {
+  return typeShapes.filter((shape) => shape.adapter === adapter)
+}
 
 type Candidate = {
   id: string
@@ -123,7 +131,11 @@ type Candidate = {
 // The plan is the generated source and where each candidate declaration and
 // its CRUD property sit in it. It holds no expected admission.
 
-type Plan = { shape: TypeShape; source: string; candidates: Array<Candidate> }
+export type Plan = {
+  shape: TypeShape
+  source: string
+  candidates: Array<Candidate>
+}
 
 function handlerConsumer(shape: TypeShape): {
   source: string
@@ -191,6 +203,11 @@ function handlerConsumer(shape: TypeShape): {
   return { source: lines.join(`\n`), candidates }
 }
 
+/** A type shape becomes its consumer program and candidate positions. */
+export function handlerPlan(shape: TypeShape): Plan {
+  return { shape, ...handlerConsumer(shape) }
+}
+
 // ---------------------------------------------------------------------------
 // Production driver: the TypeScript compiler
 // ---------------------------------------------------------------------------
@@ -198,61 +215,8 @@ function handlerConsumer(shape: TypeShape): {
 // Only compiler mechanics are cached. Every history gets a fresh consumer AST;
 // all dependency diagnostics are retained. Public imports resolve to source so
 // stale installed declaration files cannot make this source contract pass.
-const packageRoot = resolve(process.cwd())
-const filename = resolve(packageRoot, `tests/__generated-handler-types.ts`)
-const config = ts.readConfigFile(
-  resolve(packageRoot, `tsconfig.json`),
-  ts.sys.readFile,
-)
-if (config.error)
-  throw new Error(
-    ts.flattenDiagnosticMessageText(config.error.messageText, `\n`),
-  )
-const parsed = ts.parseJsonConfigFileContent(config.config, ts.sys, packageRoot)
-const options: ts.CompilerOptions = {
-  ...parsed.options,
-  rootDir: resolve(packageRoot, `../..`),
-  noEmit: true,
-  noUnusedLocals: false,
-  noUnusedParameters: false,
-  paths: {
-    ...parsed.options.paths,
-    '@tanstack/db': [resolve(packageRoot, `src/index.ts`)],
-    '@tanstack/query-core': [
-      resolve(
-        packageRoot,
-        `../query-db-collection/node_modules/@tanstack/query-core`,
-      ),
-    ],
-    '@tanstack/query-db-collection': [
-      resolve(packageRoot, `../query-db-collection/src/index.ts`),
-    ],
-    '@tanstack/electric-db-collection': [
-      resolve(packageRoot, `../electric-db-collection/src/index.ts`),
-    ],
-  },
-}
-const host = ts.createCompilerHost(options)
-const originalGetSource = host.getSourceFile.bind(host)
-const dependencies = new Map<string, ts.SourceFile>()
-let generated = ``
-host.getSourceFile = (name, version, onError, fresh) => {
-  if (name === filename)
-    return ts.createSourceFile(name, generated, version, true)
-  let source = dependencies.get(name)
-  if (!source) {
-    source = originalGetSource(name, version, onError, fresh)
-    if (source) dependencies.set(name, source)
-  }
-  return source
-}
-let previous: ts.Program | undefined
-function compileHandlerConsumer(source: string): ReadonlyArray<ts.Diagnostic> {
-  generated = source
-  const program = ts.createProgram([filename], options, host, previous)
-  previous = program
-  return [...parsed.errors, ...ts.getPreEmitDiagnostics(program)]
-}
+// Each adapter passes its own receiver: the compiler paths that name its entry,
+// its dependencies, and the TanStack DB source.
 
 // The driver compiles the plan's source and records every diagnostic as
 // plain data: its file (the generated consumer, another file by name, or
@@ -266,30 +230,91 @@ type Diagnostic = {
   message: string
 }
 
-function compileDriver(
-  plan: Plan,
-  observe: (checkpoint: string, value: unknown) => void,
-) {
-  const diagnostics = compileHandlerConsumer(plan.source).map(
-    (diagnostic): Diagnostic => ({
-      file:
-        diagnostic.file === undefined
-          ? `(no file)`
-          : diagnostic.file.fileName === filename
-            ? `(generated consumer)`
-            : relative(packageRoot, diagnostic.file.fileName),
-      line:
-        diagnostic.file && diagnostic.start !== undefined
-          ? diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start)
-              .line + 1
-          : undefined,
-      start: diagnostic.start,
-      length: diagnostic.length ?? 0,
-      code: diagnostic.code,
-      message: ts.flattenDiagnosticMessageText(diagnostic.messageText, ` `),
-    }),
+/**
+ * The compiler receiver of one adapter package. `packageRoot` is the adapter's
+ * package root; `paths` maps the module names the consumers import to source.
+ */
+export function createHandlerCompiler({
+  packageRoot,
+  paths,
+}: {
+  packageRoot: string
+  paths: Record<string, Array<string>>
+}) {
+  const filename = resolve(packageRoot, `tests/__generated-handler-types.ts`)
+  const config = ts.readConfigFile(
+    resolve(packageRoot, `tsconfig.json`),
+    ts.sys.readFile,
   )
-  observe(`diagnostics`, diagnostics)
+  if (config.error)
+    throw new Error(
+      ts.flattenDiagnosticMessageText(config.error.messageText, `\n`),
+    )
+  const parsed = ts.parseJsonConfigFileContent(
+    config.config,
+    ts.sys,
+    packageRoot,
+  )
+  const options: ts.CompilerOptions = {
+    ...parsed.options,
+    rootDir: resolve(packageRoot, `../..`),
+    noEmit: true,
+    noUnusedLocals: false,
+    noUnusedParameters: false,
+    paths: {
+      ...parsed.options.paths,
+      ...paths,
+    },
+  }
+  const host = ts.createCompilerHost(options)
+  const originalGetSource = host.getSourceFile.bind(host)
+  const dependencies = new Map<string, ts.SourceFile>()
+  let generated = ``
+  host.getSourceFile = (name, version, onError, fresh) => {
+    if (name === filename)
+      return ts.createSourceFile(name, generated, version, true)
+    let source = dependencies.get(name)
+    if (!source) {
+      source = originalGetSource(name, version, onError, fresh)
+      if (source) dependencies.set(name, source)
+    }
+    return source
+  }
+  let previous: ts.Program | undefined
+  function compileHandlerConsumer(
+    source: string,
+  ): ReadonlyArray<ts.Diagnostic> {
+    generated = source
+    const program = ts.createProgram([filename], options, host, previous)
+    previous = program
+    return [...parsed.errors, ...ts.getPreEmitDiagnostics(program)]
+  }
+
+  return function compileDriver(
+    plan: Plan,
+    observe: (checkpoint: string, value: unknown) => void,
+  ) {
+    const diagnostics = compileHandlerConsumer(plan.source).map(
+      (diagnostic): Diagnostic => ({
+        file:
+          diagnostic.file === undefined
+            ? `(no file)`
+            : diagnostic.file.fileName === filename
+              ? `(generated consumer)`
+              : relative(packageRoot, diagnostic.file.fileName),
+        line:
+          diagnostic.file && diagnostic.start !== undefined
+            ? diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start)
+                .line + 1
+            : undefined,
+        start: diagnostic.start,
+        length: diagnostic.length ?? 0,
+        code: diagnostic.code,
+        message: ts.flattenDiagnosticMessageText(diagnostic.messageText, ` `),
+      }),
+    )
+    observe(`diagnostics`, diagnostics)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -309,7 +334,7 @@ function admitsHandler(result: ResultDescription): boolean {
   )
 }
 
-function admissionModel(plan: Plan) {
+export function admissionModel(plan: Plan) {
   const admitted = new Map(
     plan.candidates.map((candidate) => [
       candidate.id,
@@ -346,7 +371,7 @@ function admissionModel(plan: Plan) {
 //   candidate's declaration, and names Promise<void>;
 // - `distinct-diagnostics`: no diagnostic is reported twice.
 
-function checkHandlerAdmission(
+export function checkHandlerAdmission(
   plan: Plan,
   trace: ReadonlyArray<Observation>,
   { admitted }: ReturnType<typeof admissionModel>,
@@ -449,7 +474,7 @@ const corruptDiagnostics =
     )
   }
 
-const handlerCalibrations = [
+export const handlerCalibrations = [
   {
     name: `missing rejection`,
     law: `admission`,
@@ -529,24 +554,3 @@ const handlerCalibrations = [
     }),
   },
 ]
-
-// No owns: the handler types this property judges belong to the Query and
-// Electric adapter packages, outside packages/db. The property's own parts
-// (the compiler driver and the admission model) are declared by oracleProperty.
-oracleProperty({
-  id: `adapter.handler-types`,
-  law: {
-    statement: `Query and Electric handlers admit exactly the results that Promise<void> accepts: a handler that returns a value, or a synchronous handler that returns, is rejected at its CRUD property with a Promise<void> diagnostic, and no other diagnostic appears.`,
-    authority: `the approved RC handler migration and the public QueryCollectionConfig and ElectricCollectionConfig types`,
-    limits: `Source entries only; built declarations, npm resolution, and application migrations are separate receivers.`,
-  },
-  histories: typeShapes,
-  label: ({ adapter, key, scalar, schema, data }) =>
-    `${adapter} ${key} ${scalar} ${schema ? `schema` : `plain`} ${data}`,
-  resolve: (shape: TypeShape): Plan => ({ shape, ...handlerConsumer(shape) }),
-  model: admissionModel,
-  reached: (_plan, _trace, expected) => expected.reached,
-  driver: compileDriver,
-  check: checkHandlerAdmission,
-  calibrations: handlerCalibrations,
-})

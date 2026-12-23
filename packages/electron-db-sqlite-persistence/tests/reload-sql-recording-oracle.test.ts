@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the Electron test recorder's promise about the SQL frame
+ * it records, checked on the statements it delivers after each notice and at
+ * stop. It owns `tests/e2e/reload-class/sql-recording.ts#createSqlRecording`.
+ *
+ * ```ts
+ * recorder.accept(entry)            // → delivers nothing, when the entry is from a retired frame
+ *                                   // → holds it until the gap fills, then delivers in sequence order, when it is ahead of a gap
+ *                                   // → does not deliver it a second time, when buffer replay or live IPC repeats it
+ * await recorder.stop(finalEntries) // → delivers the tail statement main ran before it acknowledged stop
+ * ```
+ *
  * A recording frame contains exactly its main-process statements, in sequence
  * order, once each. A previous frame's delayed notifications cannot enter it.
  * Replaying the main buffer and live IPC delivery can repeat or reorder the

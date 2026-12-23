@@ -1,4 +1,21 @@
 /**
+ * This oracle owns a Supabase Collection's eager reload, initial-gate failure
+ * and initial-receipt cleanup promises, checked on the Collection before the
+ * new result enters, when the load settles, and after `cleanup()`. It owns
+ * `src/db.ts#supabaseCollectionOptions`.
+ *
+ * ```ts
+ * collection.reload()  // → the previous rows stay until the new sync run delivers a complete result
+ *                      // → then that result's rows and values, with omitted keys deleted
+ *                      // → rejects and keeps the retained rows and status, when the initial gate fails terminally
+ * collection.preload() // → rejects, when the initial gate fails terminally
+ * collection.cleanup() // → an empty cleaned-up snapshot and no detached error, when the initial receipt is held or applied
+ * ```
+ *
+ * The shared modules state the full laws:
+ * `../../db-adapter-conformance/tests/eager-reload-oracle-suite.ts` and
+ * `../../powersync-direct-db-collection/tests/initial-receipt-oracle-suite.ts`.
+ *
  * The shared complete-result and terminal-gate models judge Supabase's
  * production Collection options with a fresh QueryClient and controlled
  * PostgREST responses. Both the first sync run and a public reload must honor

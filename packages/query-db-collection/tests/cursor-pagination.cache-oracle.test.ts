@@ -1,3 +1,35 @@
+/**
+ * # When may cached cursor pages answer a later read?
+ *
+ * This oracle owns the cursor pager's cache promise over a real QueryClient:
+ * when cached Query pages may answer a later read, checked on every window
+ * that `pager.read` returns. It owns
+ * `src/cursor-pagination.ts#createCursorPager`.
+ *
+ * ```ts
+ * pager.read({ limit })                       // → the reference slice of the source snapshot that the Query cache permits
+ *                                             // → reuses cached pages while they are fresh and not invalidated or removed
+ * queryClient.invalidateQueries({ queryKey }) // → the next read follows a new source sequence
+ * queryClient.cancelQueries({ queryKey })     // → held readers reject; cached rows and later reads recover
+ * createCursorPager({ queryClient, ... })     // → inherited maxPages and select defaults never truncate a window or move its offset
+ * ```
+ *
+ * Cached pages belong to one query key and one immutable backend sequence.
+ * Fresh reads may reuse them. Invalidation, expiry, or garbage collection
+ * requires a new sequence for a later read. Cancellation stops the reader
+ * without poisoning later work.
+ *
+ * A fake clock and real QueryClient drive those boundaries. The reference keeps
+ * only the permitted source snapshot and freshness deadline; it does not model
+ * Query pages, retryers, observers, or garbage collection. Every returned
+ * window still compares with the full-relation value model.
+ *
+ * The cache contract comes from cursor-pagination/README.md and QueryClient's
+ * public cache operations. The controlled backend holds each sequence stable;
+ * this oracle does not establish snapshot behavior for changing HTTP endpoints.
+ * Window values, cache publication, browser Query fetches, and QueryCollection
+ * integration have separate owners in oracle-coverage.md.
+ */
 import { QueryClient } from '@tanstack/query-core'
 import fc from 'fast-check'
 import { describe, expect, vi } from 'vitest'
@@ -20,26 +52,6 @@ import { expectedRows } from './cursor-pagination/model-oracle.js'
 import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
 import type { CursorPager } from '../src/index.js'
 import type { Row } from './cursor-pagination/model-oracle.js'
-
-/**
- * # When may cached cursor pages answer a later read?
- *
- * Cached pages belong to one query key and one immutable backend sequence.
- * Fresh reads may reuse them. Invalidation, expiry, or garbage collection
- * requires a new sequence for a later read. Cancellation stops the reader
- * without poisoning later work.
- *
- * A fake clock and real QueryClient drive those boundaries. The reference keeps
- * only the permitted source snapshot and freshness deadline; it does not model
- * Query pages, retryers, observers, or garbage collection. Every returned
- * window still compares with the full-relation value model.
- *
- * The cache contract comes from cursor-pagination/README.md and QueryClient's
- * public cache operations. The controlled backend holds each sequence stable;
- * this oracle does not establish snapshot behavior for changing HTTP endpoints.
- * Window values, cache publication, browser Query fetches, and QueryCollection
- * integration have separate owners in oracle-coverage.md.
- */
 
 const scope = { group: undefined, descending: false }
 const fixedSeed = 1_779_014

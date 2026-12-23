@@ -1,3 +1,37 @@
+/**
+ * # Does a pooled live query hold its source as long as its Collection would?
+ *
+ * This oracle owns how long a pooled live query holds its source, and the
+ * source ownership left after a callback or cleanup fails, checked on the
+ * source's subscriber count and each view's cleanup outcome, rows and status.
+ * It owns `createPooledLiveQuery`, `createLiveQueryObserver`,
+ * `createLiveQueryCollection` and `createCollection`.
+ *
+ * ```ts
+ * createPooledLiveQuery(q, { gcTime: 100 }) // → releases its source gcTime after the last subscriber leaves, as its live-query Collection does
+ * createPooledLiveQuery(q, { gcTime: 0 })   // → never releases its source, and the same for gcTime Infinity
+ * createPooledLiveQuery(q, { gcTime: 1 })   // → never subscribed, holds its source at least the 50 ms floor
+ * view.cleanup()                            // → when it rejects, the view keeps its partition share
+ * observer.subscribe(callback)              // → a throwing callback keeps no unreturned ownership, and healthy peers still see cleanup
+ * ```
+ *
+ * Law: a pooled live query keeps its source subscribed for the same time as
+ * the live-query Collection it stands in for. After the last subscriber
+ * leaves, that is exactly `gcTime`; a `gcTime` of 0 or `Infinity` never
+ * releases; and a query built but never subscribed waits at least the
+ * Collection lifecycle's 50 ms floor. Views of one partition with different `gcTime`s release with the longest.
+ * A view that subscribes again after its partition released, as a hidden
+ * React Activity does, follows the source like its restarted Collection.
+ * Source cleanup instead makes that partition terminal, including a released
+ * partition that reattaches during cleanup. Failed or interrupted startup must
+ * retain no partial source ownership.
+ *
+ * Each case runs the same timeline against a pooled query and a live-query
+ * Collection on separate sources and compares when each source loses its
+ * subscriber, allowing the one tick the Collection's cleanup queue adds.
+ * Release timing is resource lifetime, not data, so the pooled
+ * live query oracle does not observe it.
+ */
 import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { createCollection } from '../../src/collection/index.js'
@@ -26,26 +60,6 @@ import {
 } from './pooled-live-query-gc-support.js'
 import type { Row } from './pooled-live-query-gc-support.js'
 
-/**
- * # Does a pooled live query hold its source as long as its Collection would?
- *
- * Law: a pooled live query keeps its source subscribed for the same time as
- * the live-query Collection it stands in for. After the last subscriber
- * leaves, that is exactly `gcTime`; a `gcTime` of 0 or `Infinity` never
- * releases; and a query built but never subscribed waits at least the
- * Collection lifecycle's 50 ms floor. Views of one partition with different `gcTime`s release with the longest.
- * A view that subscribes again after its partition released, as a hidden
- * React Activity does, follows the source like its restarted Collection.
- * Source cleanup instead makes that partition terminal, including a released
- * partition that reattaches during cleanup. Failed or interrupted startup must
- * retain no partial source ownership.
- *
- * Each case runs the same timeline against a pooled query and a live-query
- * Collection on separate sources and compares when each source loses its
- * subscriber, allowing the one tick the Collection's cleanup queue adds.
- * Release timing is resource lifetime, not data, so the pooled
- * live query oracle does not observe it.
- */
 function pooled(gcTime: number, subscribe: boolean) {
   const source = makeSource()
   const view = createPooledLiveQuery(query(source)(new Query()), { gcTime })!

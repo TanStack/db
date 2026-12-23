@@ -1,4 +1,23 @@
-/** Disk-backed Node receiving path for the primary exact cursor coverage law. */
+/**
+ * This oracle owns, for the direct PowerSync adapter on Node over disk-backed
+ * `node:sqlite`, the promise that only an exact cursor demand that applied and
+ * was durably saved can settle offline after reopen. It owns
+ * `powerSyncCollectionOptions`, `createSubsetHandlers` and the core
+ * `persisted.ts`.
+ *
+ * ```ts
+ * subscription.requestLimitedSnapshot({ orderBy, limit: 2, minValues })
+ *   // → after storage reopen, settles offline when this exact cursor demand applied and was durably saved
+ *   // → with a changed cursor, gets no coverage from those rows, even when they match
+ *   // → after a first confirmed source checkpoint replaced the cache, follows its failed upstream
+ *   // → a fresh SDK's initial empty listener does not replace the cache
+ * ```
+ *
+ * Disk-backed Node receiving path for the primary exact cursor coverage law.
+ * `cursor-persisted-demand-oracle-suite.ts` states the law and its limits.
+ * This receiver adds the installed SDK on Node over controlled HTTP with
+ * closed and reopened disk-backed `node:sqlite` connections.
+ */
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'

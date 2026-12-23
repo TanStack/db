@@ -1,4 +1,18 @@
 /**
+ * This oracle owns, for the direct PowerSync adapter, the promise that only an
+ * exact cursor demand that applied and was durably saved can settle offline
+ * after storage reopen, checked on the demand's settlement and the durable
+ * rows at each cut. It owns the production entries each receiving host passes
+ * as `owns`.
+ *
+ * ```ts
+ * subscription.requestLimitedSnapshot({ orderBy, limit: 2, minValues })
+ *   // → after storage reopen, settles offline when this exact cursor demand applied and was durably saved
+ *   // → with a changed cursor, gets no coverage from those rows, even when they match
+ *   // → after a first confirmed source checkpoint replaced the cache, follows its failed upstream
+ *   // → a fresh SDK's initial empty listener does not replace the cache
+ * ```
+ *
  * Direct's cursor receiver reuses the primary persisted-demand judgment. Only
  * current subscription settlement is normalized to loading/ready/error, with
  * scoped public errors taking precedence over ready after failure. Original

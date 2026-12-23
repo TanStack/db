@@ -1,3 +1,21 @@
+/**
+ * This module registers the generated includes campaigns of the includes
+ * oracle owners as `oracleProperty` calls. It owns no production code: each
+ * call forwards the calling owner's `owns` list, law statement and judge, and
+ * the judge keeps that owner's independent recomputation and comparison at its
+ * public checkpoints.
+ *
+ * ```ts
+ * registerIncludesProperty(arbitraries, { property, runs, fixedSeed, owns }, statement, judge) // → one oracleProperty with id property, law statement and owns, that fails when judge throws for a generated history
+ *                                                                                              // → with examples, a second oracleProperty, the `retained` cell of property, that replays them through the same judge
+ * ```
+ *
+ * The campaign runs the arbitraries' tuple for `runs` histories under its fixed
+ * seed and a fresh one. `beforeCampaign` runs before each generated campaign,
+ * and `afterCampaign` after it only when no history failed. Calibrations apply
+ * to the generated campaign only. This registration adds no semantic coverage;
+ * the laws, authorities and limits are the calling owner's.
+ */
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe } from 'vitest'
 import {
@@ -18,7 +36,7 @@ export type IncludesCampaign<THistory extends ReadonlyArray<unknown>> = {
   fixedSeed: number
   examples?: ReadonlyArray<THistory>
   /** The calling owner's production code, forwarded unchanged to oracleProperty. */
-  owns?: ReadonlyArray<string>
+  owns: ReadonlyArray<string>
   /**
    * Wrong answers for the generated campaign, forwarded unchanged to its
    * oracleProperty. A mutant driver receives the same `{ history }` plan, and

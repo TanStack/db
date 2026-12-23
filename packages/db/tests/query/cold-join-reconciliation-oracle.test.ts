@@ -1,3 +1,41 @@
+/**
+ * # Does a cold join reconcile to independent relational truth?
+ *
+ * This oracle owns the promise that a live join over a cold on-demand child
+ * source equals a fresh relational join, checked on the live-query
+ * Collection's rows and change events after acquisition and after each child
+ * change. It owns `createCollection`, `createLiveQueryCollection` and
+ * `src/indexes/btree-index.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ parent }).innerJoin({ child }, ({ parent, child }) => eq(child.parentId, parent.id))) // → acquires the cold child source, then shows the complete join
+ * sync.write({ type: 'delete', value: child }); sync.commit() // → the rows of a fresh relational join; the same after a restore or a route move
+ * q.from({ left }).innerJoin({ right }, ({ left, right }) => eq(left.value, right.value)) // → the rows that the predicate eq over the same values selects, on scan and index paths
+ * q.from({ left }).join({ right }, ({ left, right }) => and(eq(left.a, right.a), eq(left.b, right.b))) // → a match only where every component equality is TRUE
+ * ```
+ *
+ * A live join may begin before its on-demand child source contains rows. The
+ * compiled query must acquire that source, publish the complete join, then keep
+ * it equal to a fresh relational recomputation through child deletion,
+ * restoration, and route moves. Join equality must follow the same established
+ * value classes as predicate equality without merging binary, string, or
+ * nullish domains.
+ *
+ * Plain parent and child arrays plus a Map-based backend form the model. The
+ * reference joins matching keys from scratch after each command. The production
+ * driver starts with a cold child Collection and observes the actual acquisition,
+ * raw batches, reconstructed replica, and live rows across scan and indexed
+ * paths. Observation mutants prove that a hidden acquisition, dropped delete,
+ * or wrong result is detected independently.
+ *
+ * The Identity and Initial demand sections of live/ARCHITECTURE.md authorize
+ * the equality and acquisition laws. The test-only replica folds public change
+ * messages; it does not represent an internal Collection or D2 relation.
+ * The compound section extends equality and source-history coverage to AND.
+ * Demand minimization remains outside this contract. The
+ * cold witness requires real acquisition and correct rows, not a particular
+ * optimization plan.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import fc from 'fast-check'
 import { Temporal } from 'temporal-polyfill'
@@ -30,32 +68,6 @@ import type {
   LoadSubsetOptions,
   SyncConfig,
 } from '../../src/types.js'
-
-/**
- * # Does a cold join reconcile to independent relational truth?
- *
- * A live join may begin before its on-demand child source contains rows. The
- * compiled query must acquire that source, publish the complete join, then keep
- * it equal to a fresh relational recomputation through child deletion,
- * restoration, and route moves. Join equality must follow the same established
- * value classes as predicate equality without merging binary, string, or
- * nullish domains.
- *
- * Plain parent and child arrays plus a Map-based backend form the model. The
- * reference joins matching keys from scratch after each command. The production
- * driver starts with a cold child Collection and observes the actual acquisition,
- * raw batches, reconstructed replica, and live rows across scan and indexed
- * paths. Observation mutants prove that a hidden acquisition, dropped delete,
- * or wrong result is detected independently.
- *
- * The Identity and Initial demand sections of live/ARCHITECTURE.md authorize
- * the equality and acquisition laws. The test-only replica folds public change
- * messages; it does not represent an internal Collection or D2 relation.
- * The compound section extends equality and source-history coverage to AND.
- * Demand minimization remains outside this contract. The
- * cold witness requires real acquisition and correct rows, not a particular
- * optimization plan.
- */
 
 type Parent = { id: number; name: string }
 type Child = { id: number; parentId: number; amount: number }

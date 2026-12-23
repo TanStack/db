@@ -1572,7 +1572,7 @@ const laws: Record<
   },
   'pooled rows': {
     statement: `At every settled checkpoint, each binding, pooled or not, publishes in data an array of the source rows its equality filter selects, with their values, in key order, and in its keyed state a Map from each row's key to that row, with status ready, as inserts, updates and deletes, one or two in a turn, move rows into and out of its group.`,
-    authority: `docs/guides/live-queries.md, pooling: "Results are the same with or without pooling."; packages/db/tests/conformance/contract.ts ConformanceResult (data is an array for list queries; state is the keyed result map; result helpers do not repair malformed adapter output); the removed eq-filter-rows, eq-filter-peers and pool-opt-in scenarios of packages/db/tests/conformance/suite.ts.`,
+    authority: `docs/guides/live-queries.md, pooling: "Results are the same with or without pooling."; packages/db/tests/conformance/contract.ts ConformanceResult (data is an array for list queries; state is the keyed result map; result helpers do not repair malformed adapter output); the eq-filter-rows, eq-filter-peers and pool-opt-in scenarios that commit 0b539501b removed from packages/db/tests/conformance/suite.ts, which this oracle replaced (suite.ts itself is deleted).`,
     check: checkRows,
   },
   'group switch': {
@@ -1762,7 +1762,7 @@ function registerPoolOptionBoundary(
     owns,
     law: {
       statement: `Every pool value other than pooledLiveQueries or undefined, a copy spread from it included, in a config, a disabled config, a disabled reactive input, a config beside gcTime or queryKey, or a reactive input, rejects with InvalidPoolOptionError by the first read of the result.`,
-      authority: `AGENTS.md: a contract contradiction fails at the boundary, not with a fallback; docs/errors.md Error 251 (InvalidPoolOptionError: "A live query's pool option takes pooledLiveQueries from @tanstack/db, or nothing."); the removed invalid-pool scenario of packages/db/tests/conformance/suite.ts. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: a copy of pooledLiveQueries, even one spread from it, is not pooledLiveQueries and rejects.`,
+      authority: `AGENTS.md: a contract contradiction fails at the boundary, not with a fallback; docs/errors.md Error 251 (InvalidPoolOptionError: "A live query's pool option takes pooledLiveQueries from @tanstack/db, or nothing."); the invalid-pool scenario that commit 0b539501b removed from packages/db/tests/conformance/suite.ts, which this oracle replaced (suite.ts itself is deleted). Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: a copy of pooledLiveQueries, even one spread from it, is not pooledLiveQueries and rejects.`,
       limits: `Invalid values: booleans, integers, strings, null, a plain object, and a copy spread from pooledLiveQueries. Where the adapter throws (mount, flush or the read) is its freedom; the message is not compared.`,
     },
     histories: {

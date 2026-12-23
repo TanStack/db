@@ -1,4 +1,16 @@
 /**
+ * This oracle owns Svelte's receipt of the shared DbClient cache-options law:
+ * a second caller at the same query identity whose local `getKey` or `schema`
+ * conflicts is rejected, and the original caller keeps its keyed rows, read
+ * after `flushSync()`. It owns `src/useLiveQuery.svelte.ts#useLiveQuery`.
+ *
+ * ```ts
+ * useLiveQuery({ client, query, getKey: other })        // → throws naming getKey or schema, when a warm result at the same identity declares another
+ * useLiveQuery({ client, query, getKey: first })        // → mounts, when its getKey and schema match the warm result by reference
+ * useLiveQuery({ client, query, queryKey: [`other`] })  // → mounts with its own declarations, under a distinct queryKey
+ * useLiveQuery(original).state                          // → the authored rows under the original declared keys, after a rejected retry
+ * ```
+ *
  * Client-backed Svelte queries receive the same independent-caller conflict
  * law as core and React. This driver supplies Svelte's real effect root and
  * flushSync cut; it does not restate option conflict semantics. Two admissions,

@@ -1,4 +1,27 @@
-/** The same shared eager model checks the Supabase boundary inside Chromium. */
+/**
+ * This oracle owns the Supabase adapter's shared eager promises in actual
+ * Chromium: eager live-source delivery, eager reload, initial-gate failure
+ * and initial-receipt cleanup, each checked on the Collection at its shared
+ * checkpoints. It owns `src/db.ts#supabaseCollectionOptions` and
+ * `src/realtime.ts#syncTableSubscription`.
+ *
+ * ```ts
+ * collection.preload() // → fulfills when the first PostgREST read applies; the rows equal it
+ *                      // → rejects, when the initial gate fails terminally
+ * collection.reload()  // → the previous rows until a complete result arrives, then exactly that result
+ * collection.cleanup() // → removes the Realtime channel, at most once
+ *                      // → an empty cleaned-up snapshot and no detached error, when the initial receipt is held or applied
+ * ```
+ *
+ * The same shared eager model checks the Supabase boundary inside Chromium.
+ * The shared modules state the full laws:
+ * `../../db-adapter-conformance/src/eager-live-source-oracle.ts`,
+ * `../../db-adapter-conformance/tests/eager-reload-oracle-suite.ts` and
+ * `../../powersync-direct-db-collection/tests/initial-receipt-oracle-suite.ts`.
+ * This receiver runs each production path in a Chromium page
+ * (`eager-receiving.browser.html`) and reports Chromium's own detached errors
+ * as violations.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { registerInitialReceiptConformance } from '../../powersync-direct-db-collection/tests/initial-receipt-oracle-suite'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'

@@ -1,3 +1,61 @@
+/**
+ * This oracle owns the sync metadata session promises of the persisted
+ * wrapper, checked on source reads after every action, on `collection.base`
+ * and stored rows at the final checkpoint, and on durable metadata. It owns
+ * `src/persisted.ts`.
+ *
+ * ```ts
+ * metadata.row.get(key) inside persistedCollectionOptions({ sync })                                // → what the same read gives on a bare Collection
+ * begin(); metadata.row.set(key, m); commit(), after an implicit keep reached storage              // → repairs the durable metadata
+ * collection.cleanup(), then the next run's failed local read                                      // → recovers durable row metadata; the first run's seed cannot prevent it
+ * commit() of a write that read metadata.collection.get(key) or list(key) queued by commit(signal) // → rejects when that signal aborts; a passive read or a replacing write leaves it independent
+ * ```
+ *
+ * The persisted wrapper is a second production path for the sync metadata
+ * session oracle. Its laws, model, grammar, and comparison are the oracle's
+ * own (`packages/db/tests/sync-metadata-session-oracle.ts`). The source and
+ * the wrapper are one session: a source read through the wrapper must give
+ * what the same read gives on a bare Collection.
+ *
+ * Production path: `persistedCollectionOptions` over an in-memory adapter.
+ * The source sync function receives the wrapper's sync API. A `hold` holds
+ * one kind of delay. A store hold makes the adapter's next durable write
+ * wait, so transactions committed after it stay deferred in the wrapper. A
+ * core hold is a persisting optimistic insert of a fresh fixture key, so
+ * transactions the wrapper has handed to core stay held there. `release`
+ * ends either.
+ *
+ * Checkpoints: source reads after every action; `collection.base` only at the
+ * final checkpoint, after every hold ends and the wrapper's continuations
+ * drain. The wrapper hands rows to core after its durable step, so consumers
+ * see them a turn or more later even with no hold. In the peer production paths the
+ * holding adapter's stored rows are compared at the final checkpoint too.
+ *
+ * Production paths: `persisted-flat`, `persisted-nested`, `persisted-seeds`,
+ * `persisted-cached` (row 1 is in storage when the run starts),
+ * `persisted-conflicts` (inner writes that land ahead of enclosing ones), and
+ * `persisted-nested-seeds`, which crosses seeds with nesting and the cached
+ * row, `persisted-reads`, whose read hold keeps an on-demand storage
+ * read in flight, `persisted-reads-seeds`, which adds seeds and the cached
+ * row and may abort a buffered commit's signal, and `persisted-peers`, where another tab's source writes
+ * storage and sends its notices through the persistence coordinator, with
+ * `persisted-peers-full` under full row updates and
+ * `persisted-peers-on-demand`, which loads on demand with a demand for every
+ * row active from the start. Seeds
+ * use a `DbClient` that owns the persisted Collection. The restart campaign
+ * follows two runs of the same Collection. Resume reads stay outside its scope.
+ *
+ * A peer is a second writer the driver plays. It writes the stored row and
+ * metadata directly, takes the next stream position after this tab's
+ * durable commits, and emits the `tx:committed` notice that the Browser and
+ * Electron coordinators send: changed rows with their metadata, metadata
+ * alone, a deleted key, or a notice that requires a full reload. A reset
+ * empties storage, starts the next reset epoch, and sends
+ * `collection:reset`. The model
+ * makes a peer action legal only when no store hold or read hold is active,
+ * so every accepted transaction of this tab is durable and the notice is the
+ * next one in the stream.
+ */
 import { fc } from '@fast-check/vitest'
 import { createCollection } from '@tanstack/db'
 import { persistedCollectionOptions } from '../src'
@@ -57,53 +115,6 @@ import type {
 } from '../../db/tests/sync-metadata-session-oracle'
 import type { Todo, TodoSyncParams } from './persisted-support'
 import type { OwedSessionRun, SessionRun } from './sync-metadata-session-runs'
-
-/**
- * The persisted wrapper is a second production path for the sync metadata
- * session oracle. Its laws, model, grammar, and comparison are the oracle's
- * own (`packages/db/tests/sync-metadata-session-oracle.ts`). The source and
- * the wrapper are one session: a source read through the wrapper must give
- * what the same read gives on a bare Collection.
- *
- * Production path: `persistedCollectionOptions` over an in-memory adapter.
- * The source sync function receives the wrapper's sync API. A `hold` holds
- * one kind of delay. A store hold makes the adapter's next durable write
- * wait, so transactions committed after it stay deferred in the wrapper. A
- * core hold is a persisting optimistic insert of a fresh fixture key, so
- * transactions the wrapper has handed to core stay held there. `release`
- * ends either.
- *
- * Checkpoints: source reads after every action; `collection.base` only at the
- * final checkpoint, after every hold ends and the wrapper's continuations
- * drain. The wrapper hands rows to core after its durable step, so consumers
- * see them a turn or more later even with no hold. In the peer production paths the
- * holding adapter's stored rows are compared at the final checkpoint too.
- *
- * Production paths: `persisted-flat`, `persisted-nested`, `persisted-seeds`,
- * `persisted-cached` (row 1 is in storage when the run starts),
- * `persisted-conflicts` (inner writes that land ahead of enclosing ones), and
- * `persisted-nested-seeds`, which crosses seeds with nesting and the cached
- * row, `persisted-reads`, whose read hold keeps an on-demand storage
- * read in flight, `persisted-reads-seeds`, which adds seeds and the cached
- * row and may abort a buffered commit's signal, and `persisted-peers`, where another tab's source writes
- * storage and sends its notices through the persistence coordinator, with
- * `persisted-peers-full` under full row updates and
- * `persisted-peers-on-demand`, which loads on demand with a demand for every
- * row active from the start. Seeds
- * use a `DbClient` that owns the persisted Collection. The restart campaign
- * follows two runs of the same Collection. Resume reads stay outside its scope.
- *
- * A peer is a second writer the driver plays. It writes the stored row and
- * metadata directly, takes the next stream position after this tab's
- * durable commits, and emits the `tx:committed` notice that the Browser and
- * Electron coordinators send: changed rows with their metadata, metadata
- * alone, a deleted key, or a notice that requires a full reload. A reset
- * empties storage, starts the next reset epoch, and sends
- * `collection:reset`. The model
- * makes a peer action legal only when no store hold or read hold is active,
- * so every accepted transaction of this tab is durable and the notice is the
- * next one in the stream.
- */
 
 /**
  * Each production path's fixed campaign and the states it must reach (ORC-015). The

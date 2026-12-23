@@ -1749,8 +1749,8 @@ oracleProperty({
               return {
                 ...entry,
                 value: Object.fromEntries(
-                  Object.entries(value).map(([peer, counts]) => [
-                    peer,
+                  Object.entries(value).map(([peerName, counts]) => [
+                    peerName,
                     Object.fromEntries(
                       Object.entries(counts).map(([key, count]) => [
                         key,

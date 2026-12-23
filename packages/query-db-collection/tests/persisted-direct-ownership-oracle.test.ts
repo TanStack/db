@@ -1,4 +1,22 @@
-/** Controlled and real SQLite receivers of the primary ownership judgment. */
+/**
+ * This oracle owns a persisted Query Collection's promise that a direct row
+ * keeps or loses its value and source ownership by fetch and write order,
+ * checked on its rows and stored rows at the first eager result. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.utils.writeInsert({ id: 'x', value: 1 }) // → a later complete fetch replaces the row, and its source owns it
+ *                                                     // → a fetch that started earlier keeps the row, with no source owner
+ *                                                     // → a later complete fetch that omits x removes it
+ * collection.utils.refetch()                          // → each sync write declares insert, update or delete
+ * ```
+ *
+ * The shared module `persisted-direct-ownership-oracle.ts` states the full
+ * laws, model and limits. This receiver runs them on a controlled storage host
+ * and on real Node SQLite, one law per host.
+ *
+ * Controlled and real SQLite receivers of the primary ownership judgment.
+ */
 import { describe } from 'vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import { oracleCellId } from '../../db/tests/oracle-config'

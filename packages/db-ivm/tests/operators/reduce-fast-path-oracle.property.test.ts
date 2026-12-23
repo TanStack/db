@@ -1,16 +1,15 @@
-import { fc } from '@fast-check/vitest'
-import { D2 } from '../../src/d2.js'
-import { MultiSet } from '../../src/multiset.js'
-import { reduce } from '../../src/operators/reduce.js'
-import { output } from '../../src/operators/output.js'
-import {
-  differs,
-  oracleProperty,
-  pass,
-} from '../../../db/tests/oracle-property.js'
-
 /**
  * # Does the reduce fast path emit what the general path emits?
+ *
+ * This oracle owns the promise that `reduce` emits the same entries whether a
+ * key takes its single-output fast path or its general path, checked on the
+ * entries the graph emits after every run. It owns
+ * `src/operators/reduce.ts#reduce`.
+ *
+ * ```ts
+ * input.pipe(reduce(reducer)); graph.run() // → the general path's entries, each with its multiplicity, when a key has at most one output
+ *                                          // → values equal under Object.is, so -0 and 0 stay distinct
+ * ```
  *
  * A reduce operator diffs each changed key's new outputs against its old
  * ones. The general path builds two Maps keyed by output value, so outputs
@@ -39,6 +38,16 @@ import {
  * A key with two outputs takes the general path in both operators, so keys
  * also move between the two paths.
  */
+import { fc } from '@fast-check/vitest'
+import { D2 } from '../../src/d2.js'
+import { MultiSet } from '../../src/multiset.js'
+import { reduce } from '../../src/operators/reduce.js'
+import { output } from '../../src/operators/output.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+} from '../../../db/tests/oracle-property.js'
 
 const OBJECT_A = { name: `A` }
 const OBJECT_B = { name: `B` }

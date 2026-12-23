@@ -1,4 +1,16 @@
 /**
+ * This oracle owns how a Collection's sync publication orders the sync work
+ * that a `subscribeChanges` listener starts while a batch publishes, checked on
+ * each batch's keys, the rows written to the synced base, and the commit
+ * receipts. It owns `src/collection/sync.ts`.
+ *
+ * ```ts
+ * begin(); write(row); commit()                         // → applies after the current batch closes and publishes once as the next batch, in staging order, when a listener calls it
+ * begin(); write(row); commit(abortedSignal)            // → applies nothing, and its receipt rejects
+ * begin(); write(row)                                   // → applies nothing while left open, and publishes when it commits
+ * collection.onFirstReady(() => collection.insert(row)) // → publishes with the truncate batch after the Collection is ready, at the active intents over the replacement rows, when a truncate makes it ready
+ * ```
+ *
  * What does a sync listener see when it starts sync work during a publication?
  *
  * Contract: a publication is not reentrant. Work a listener commits while a
@@ -424,10 +436,10 @@ describe(`sync publication reentrancy`, () => {
     const readyFailure = new Error(`ready callback failed`)
     const queueMicrotask = globalThis.queueMicrotask.bind(globalThis)
     const uncaught: Array<unknown> = []
-    globalThis.queueMicrotask = (callback) =>
+    globalThis.queueMicrotask = (task) =>
       queueMicrotask(() => {
         try {
-          callback()
+          task()
         } catch (error) {
           uncaught.push(error)
         }

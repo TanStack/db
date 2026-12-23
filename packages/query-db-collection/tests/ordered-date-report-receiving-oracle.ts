@@ -1,4 +1,16 @@
 /**
+ * This oracle owns a native Query Collection's ordered Date window when a
+ * refetch reports shifted loaded subsets, checked on the main consumer's rows
+ * or Effect callbacks and on its new acquisitions. It owns `src/query.ts` and
+ * `src/query-extensions.ts`, the `owns` list that
+ * `refetch-ordered-prefix-oracle.test.ts` passes.
+ *
+ * ```ts
+ * source.utils.refetch() // → the window starts no new acquisition, when its current first-page end is proven
+ *                        // → the window revalidates, when its retained complete tie belongs to an older end
+ *                        // → the live consumer stays active, with the timestamp model's window
+ * ```
+ *
  * This receives the core proven-Date-prefix law through a real QueryClient,
  * Query Collection adapter and built DB loading. A peer's ordered endpoint
  * moves earlier during refetch, so Query reports the potential page shift while the

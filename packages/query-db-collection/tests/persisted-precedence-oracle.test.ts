@@ -1,4 +1,15 @@
 /**
+ * This oracle owns a persisted Query Collection's promise that an older source
+ * result keeps an accepted newer direct write, checked on its rows and stored
+ * rows on a controlled host and on Node SQLite. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.utils.writeUpsert({ id, value: 1 }) // → kept over an older source result
+ *                                                // → a saved row that the older result omits is removed
+ * collection.utils.refetch()                     // → a later fetch can replace the written row
+ * ```
+ *
  * Real Query and both Node storage hosts receive the ownership oracle's same
  * independent fetch/write judgment. Framework constructions keep random values
  * and neighboring actions while ensuring every required order is exercised.

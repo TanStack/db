@@ -1,23 +1,17 @@
-import { describe, expect } from 'vitest'
-import * as fc from 'fast-check'
-import { createCollection } from '../src/collection/index.js'
-import { createTransaction } from '../src/transactions.js'
-import { DuplicateTransactionIdError } from '../src/errors.js'
-import { oracleProperty } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import {
-  captureCreatedTransactions,
-  mockSyncCollectionOptionsNoInitialState,
-} from './utils.js'
-import type { Transaction } from '../src/transactions.js'
-
 /**
  * # Does a settled transaction leave every Collection that tracked it?
+ *
+ * This oracle owns a transaction's settlement promise toward the Collections
+ * it wrote to, checked on their rows and on `when('settled')` after every
+ * step. It owns `src/transactions.ts` and `src/collection/state.ts`.
+ *
+ * ```ts
+ * tx.commit()                  // → its optimistic rows leave every Collection it wrote to, once it settles
+ * tx.rollback()                // → its rows leave, and every pending transaction that wrote one of the same keys rolls back
+ * tx.when('settled')           // → settles, by success, failure or rollback, even when a subscriber throws
+ * tx.mutate(() => { throw e }) // → its writes are undone
+ * collection.insert(row)       // → its own transaction settles within the call's step, and no Collection keeps tracking it
+ * ```
  *
  * A Collection tracks a transaction while the transaction can still change
  * what the Collection shows. The contract: once a transaction settles, by
@@ -102,6 +96,23 @@ import type { Transaction } from '../src/transactions.js'
  * id (a focused witness in `collection.test.ts`), and Collection cleanup in
  * the middle of a history (a focused witness in `collection.test.ts`).
  */
+import { describe, expect } from 'vitest'
+import * as fc from 'fast-check'
+import { createCollection } from '../src/collection/index.js'
+import { createTransaction } from '../src/transactions.js'
+import { DuplicateTransactionIdError } from '../src/errors.js'
+import { oracleProperty } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import {
+  captureCreatedTransactions,
+  mockSyncCollectionOptionsNoInitialState,
+} from './utils.js'
+import type { Transaction } from '../src/transactions.js'
 
 const PROPERTY = `transaction-ownership.settlement-release`
 

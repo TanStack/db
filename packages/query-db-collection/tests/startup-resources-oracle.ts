@@ -1,4 +1,16 @@
 /**
+ * This oracle owns a Query-backed Collection's promise that its sync run owns
+ * its QueryClient mount and cache subscriptions, checked on the preload
+ * outcome, the status, the client's mount count and its cache listeners. It
+ * owns the factory each caller passes as `owns`: `queryCollectionOptions` for
+ * Query and `supabaseCollectionOptions` for Supabase.
+ *
+ * ```ts
+ * await collection.preload() // → 'ready', with one QueryClient mount of its own
+ *                            // → rejects with the cause, status 'crashed', no mount or cache listener left, when the query hash callback throws
+ * await collection.cleanup() // → its own mount released; a mount the application already holds stays
+ * ```
+ *
  * A Collection sync run owns its QueryClient mount and cache subscriptions.
  * If synchronous startup fails, preload rejects with the cause and releases
  * those resources. A mount already held by the application survives.

@@ -1,3 +1,39 @@
+/**
+ * This oracle owns the Collection state retained across source writes and
+ * sync-run cleanup and restart, checked on retained source data, public rows,
+ * indexes, events and sync-run ownership after every cut. It owns
+ * `src/collection/state.ts` and `src/collection/sync.ts`.
+ *
+ * ```ts
+ * begin(); write({ type: 'insert', value }); commit()  // → the rows are the last accepted source snapshot plus local whole-row intent
+ * oldRun.write(row); oldRun.commit()                   // → returns true and the row never appears, after cleanup ended that run
+ * write({ type: 'insert', value: changed })            // → throws DuplicateKeySyncError for a held key; an equal value is a re-insert
+ * write({ type: 'insert', value: { ...held, n: -0 } }) // → throws DuplicateKeySyncError when the held row has n: 0
+ * collection.insert(row)                               // → the optimistic row stays over the sync row until settlement, then drops
+ * ```
+ *
+ * Retained collection state is the last accepted source snapshot plus local
+ * whole-row intent; restart changes ownership, not that value contract.
+ *
+ * A plain Map models source insert/update/delete and truncate-replace batches.
+ * A separate lifecycle driver stops and restarts sync, including reentrant
+ * commits before and after the old callback returns. The optimistic companion
+ * model owns accepted local snapshots, rollback, and settlement. Neither model
+ * borrows CollectionState's merge bookkeeping.
+ *
+ * The oracle compares retained source data, public rows and membership, indexes, events, and
+ * sync-run ownership after every cut. This makes stale-sync-run writes and rows
+ * that vanish or reappear only after unrelated work observable. After a plain
+ * restart, and while a reentrant restart's new transaction is still open, the
+ * old run writes and commits a row. Cleanup ended that run, so the row never
+ * appears and the commit returns `true`.
+ *
+ * A source insert of a held key is an equal re-insert only when its row value
+ * equals the held one; otherwise it throws `DuplicateKeySyncError`. Row values
+ * tell -0 from 0 (maintainer decision 2026-10-29), so values include -0, and
+ * an insert that differs from the held row only by a zero's sign is a
+ * duplicate (reach `sign-only-reinsert`).
+ */
 import { fc } from '@fast-check/vitest'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
@@ -33,30 +69,6 @@ import type { HistoryRow, OptimisticStep } from './optimistic-history-oracle.js'
 import type { Collection } from '../src/collection/index.js'
 import type { SyncConfig } from '../src/types.js'
 import type { Observation } from './oracle-property.js'
-
-/**
- * Retained collection state is the last accepted source snapshot plus local
- * whole-row intent; restart changes ownership, not that value contract.
- *
- * A plain Map models source insert/update/delete and truncate-replace batches.
- * A separate lifecycle driver stops and restarts sync, including reentrant
- * commits before and after the old callback returns. The optimistic companion
- * model owns accepted local snapshots, rollback, and settlement. Neither model
- * borrows CollectionState's merge bookkeeping.
- *
- * The oracle compares retained source data, public rows and membership, indexes, events, and
- * sync-run ownership after every cut. This makes stale-sync-run writes and rows
- * that vanish or reappear only after unrelated work observable. After a plain
- * restart, and while a reentrant restart's new transaction is still open, the
- * old run writes and commits a row. Cleanup ended that run, so the row never
- * appears and the commit returns `true`.
- *
- * A source insert of a held key is an equal re-insert only when its row value
- * equals the held one; otherwise it throws `DuplicateKeySyncError`. Row values
- * tell -0 from 0 (maintainer decision 2026-10-29), so values include -0, and
- * an insert that differs from the held row only by a zero's sign is a
- * duplicate (reach `sign-only-reinsert`).
- */
 
 type RetentionAction =
   | { type: `insert`; row: RetainedRow }

@@ -1,22 +1,15 @@
-import { QueryClient, QueryObserver } from '@tanstack/query-core'
-import fc from 'fast-check'
-import { describe, vi } from 'vitest'
-import { createDeferred } from '../../db/src/deferred.js'
-import {
-  differs,
-  oracleProperty,
-  pass,
-  violation,
-} from '../../db/tests/oracle-property.js'
-import { oracleCellId } from '../../db/tests/oracle-config.js'
-import { createCursorPager } from '../src/index.js'
-import { createBackend } from './cursor-pagination/backend.js'
-import { expectedRows } from './cursor-pagination/model-oracle.js'
-import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
-import type { Row } from './cursor-pagination/model-oracle.js'
-
 /**
  * # Which cursor sequence may become the next public result?
+ *
+ * This oracle owns which cursor sequence may publish the next Query result,
+ * checked on a real QueryObserver's results and on the rows each `pager.read`
+ * returns. It owns `src/cursor-pagination.ts#createCursorPager`.
+ *
+ * ```ts
+ * queryClient.invalidateQueries({ queryKey }) // → the refreshed rows, never a canceled growth's, when cancelQueries canceled that growth
+ * pager.read({})                             // → rejects for every joined reader, when a continuation repeats; the prior cache stays and the next read is healthy
+ * pager.read({ offset, limit })              // → the full-relation slice, visiting only its rows, on cached immutable pages
+ * ```
  *
  * Growth, refresh, and nested readers can overlap. A forced refresh must not
  * join stale growth unless the old request is deliberately retained. A canceled
@@ -52,6 +45,22 @@ import type { Row } from './cursor-pagination/model-oracle.js'
  * distinguish empty, bounded, and draining reads. An invented/foreign cursor
  * is outside this legal backend grammar and belongs to the boundary oracle.
  */
+import { QueryClient, QueryObserver } from '@tanstack/query-core'
+import fc from 'fast-check'
+import { describe, vi } from 'vitest'
+import { createDeferred } from '../../db/src/deferred.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../db/tests/oracle-config.js'
+import { createCursorPager } from '../src/index.js'
+import { createBackend } from './cursor-pagination/backend.js'
+import { expectedRows } from './cursor-pagination/model-oracle.js'
+import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
+import type { Row } from './cursor-pagination/model-oracle.js'
 
 const scope = { group: undefined, descending: false }
 const fixedSeed = 1_779_015

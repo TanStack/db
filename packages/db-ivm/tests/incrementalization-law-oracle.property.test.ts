@@ -1,3 +1,66 @@
+/**
+ * # Does incremental execution equal full recomputation?
+ *
+ * This oracle owns the promise that D2 operators emit the changes a full
+ * recomputation implies, checked on the emitted delta and the retained output
+ * after each logical batch. It owns `map`, `filter`, `consolidate`, `reduce`,
+ * `groupBy`, `join`, `orderByWithFractionalIndex`, and
+ * `groupedOrderByWithFractionalIndex` in `src/operators/`.
+ *
+ * ```ts
+ * input.sendData(batch); graph.run() // → a net delta equal to the difference of full recomputations before and after the batch
+ *                                    // → retained output equal to the full recomputation of the input so far
+ *                                    // → the same results whether the batch arrives whole or one row at a time
+ * ```
+ *
+ * D2 operators keep state and emit only changes. A wrong delta can leave the
+ * final rows looking right after a later batch, so final-state examples are not
+ * enough. The package README defines MultiSet data as signed changes. The DBSP
+ * accumulation/difference law in docs/contributing/oracle-rubric.md authorizes
+ * comparison of the net emitted delta and retained relation with a direct
+ * recomputation after each logical batch. It does not specify message order,
+ * client publication, or readiness.
+ *
+ * The plain evaluators below define the expected relations for reductions,
+ * joins, groups, and ordered windows. They use arrays and Maps, not D2
+ * operators. The shared checker then delivers each generated logical change as
+ * one atomic batch and as legal one-row steps.
+ *
+ * The generated domain uses small JSON tuples with integer weights. Named
+ * cases force empty batches, duplicate weights, replacements, cancellation,
+ * presence changes, falsey group extrema, boundary ties, and a zero-width
+ * window. Fault controls prove that the checker rejects missing, sign-flipped,
+ * wrong-member, and truthiness-filtered aggregate output.
+ *
+ * Grammar calibration: a world is a complete logical input relation in this
+ * model. A transition is its signed difference delivered to the production D2
+ * input stream. Weighted worlds contain 0-8 records, keys 0-3, values -3..3,
+ * and positive weights 1-2; histories contain 2-7 worlds. Repeated records
+ * give multiplicity, while the fixed cancellation pair adds a net-zero
+ * batch even when adjacent worlds match. Binary worlds vary independently so
+ * matching and unmatched keys can coexist. Ordered worlds contain 0-8 unique
+ * keys 0-7 and distinct ranks -20..20; that constraint makes each split prefix
+ * a legal unique-row relation. Most ordered steps edit the previous world by
+ * one removal or insertion, so a window row leaves while the next row stays,
+ * and a reconstruction check counts those promotions over the executed fixed
+ * campaign. Each generated campaign also sums the checker's delivery counts
+ * and requires split delivery to take more steps than an unsplit run. The named witnesses below reconstruct empty,
+ * repeated, replacement, presence-flip, falsey-extrema, and window-boundary
+ * cases even if a fixed/random campaign misses them. Removing multiplicity
+ * loses duplicate-weight cases; removing independent binary sides loses
+ * presence flips; removing split delivery loses replacement-prefix checks;
+ * removing the named tie case loses the equal-rank boundary. Negative retained
+ * input weights and two occupied values for one unique row key are rejected
+ * below. Weight 3 or rank 21 would only widen a numeric range. Arbitrary rank
+ * ties would change the distinct-rank rule; non-JSON identities need another
+ * value policy. Neither arbitrary ties nor intermediate message order is a
+ * generated claim here.
+ *
+ * Before this repair the groupBy branch observed only sums. Truthiness defects
+ * in `min` and `max` were therefore outside both its model and its assertions.
+ * The small direct reducer cases remain readable replay witnesses; this suite
+ * owns the generated incremental-versus-recompute law.
+ */
 import { setImmediate } from 'node:timers/promises'
 import { fc } from '@fast-check/vitest'
 import { afterEach, beforeEach, describe, expect } from 'vitest'
@@ -65,58 +128,6 @@ import type {
   IncrementalizationReach,
 } from './incrementalization-law-oracle.js'
 import type { Keyed } from './incrementalization-law-domain-oracle.js'
-
-/**
- * # Does incremental execution equal full recomputation?
- *
- * D2 operators keep state and emit only changes. A wrong delta can leave the
- * final rows looking right after a later batch, so final-state examples are not
- * enough. The package README defines MultiSet data as signed changes. The DBSP
- * accumulation/difference law in docs/contributing/oracle-rubric.md authorizes
- * comparison of the net emitted delta and retained relation with a direct
- * recomputation after each logical batch. It does not specify message order,
- * client publication, or readiness.
- *
- * The plain evaluators below define the expected relations for reductions,
- * joins, groups, and ordered windows. They use arrays and Maps, not D2
- * operators. The shared checker then delivers each generated logical change as
- * one atomic batch and as legal one-row steps.
- *
- * The generated domain uses small JSON tuples with integer weights. Named
- * cases force empty batches, duplicate weights, replacements, cancellation,
- * presence changes, falsey group extrema, boundary ties, and a zero-width
- * window. Fault controls prove that the checker rejects missing, sign-flipped,
- * wrong-member, and truthiness-filtered aggregate output.
- *
- * Grammar calibration: a world is a complete logical input relation in this
- * model. A transition is its signed difference delivered to the production D2
- * input stream. Weighted worlds contain 0-8 records, keys 0-3, values -3..3,
- * and positive weights 1-2; histories contain 2-7 worlds. Repeated records
- * give multiplicity, while the fixed cancellation pair adds a net-zero
- * batch even when adjacent worlds match. Binary worlds vary independently so
- * matching and unmatched keys can coexist. Ordered worlds contain 0-8 unique
- * keys 0-7 and distinct ranks -20..20; that constraint makes each split prefix
- * a legal unique-row relation. Most ordered steps edit the previous world by
- * one removal or insertion, so a window row leaves while the next row stays,
- * and a reconstruction check counts those promotions over the executed fixed
- * campaign. Each generated campaign also sums the checker's delivery counts
- * and requires split delivery to take more steps than an unsplit run. The named witnesses below reconstruct empty,
- * repeated, replacement, presence-flip, falsey-extrema, and window-boundary
- * cases even if a fixed/random campaign misses them. Removing multiplicity
- * loses duplicate-weight cases; removing independent binary sides loses
- * presence flips; removing split delivery loses replacement-prefix checks;
- * removing the named tie case loses the equal-rank boundary. Negative retained
- * input weights and two occupied values for one unique row key are rejected
- * below. Weight 3 or rank 21 would only widen a numeric range. Arbitrary rank
- * ties would change the distinct-rank rule; non-JSON identities need another
- * value policy. Neither arbitrary ties nor intermediate message order is a
- * generated claim here.
- *
- * Before this repair the groupBy branch observed only sums. Truthiness defects
- * in `min` and `max` were therefore outside both its model and its assertions.
- * The small direct reducer cases remain readable replay witnesses; this suite
- * owns the generated incremental-versus-recompute law.
- */
 
 /**
  * Reach of one generated campaign. The checker delivers every logical batch

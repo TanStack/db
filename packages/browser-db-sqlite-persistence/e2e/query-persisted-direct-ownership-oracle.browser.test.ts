@@ -1,4 +1,21 @@
-/** Real worker SQLite/OPFS receives the primary direct-row ownership judgment. */
+/**
+ * This receiver owns the persisted Query Collection's direct-row ownership
+ * promise over real worker SQLite/OPFS, checked on the public and durable rows
+ * at the first eager result. It owns `src/browser-persistence.ts` and
+ * `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`.
+ *
+ * ```ts
+ * collection.utils.writeInsert(row) // → a later complete physical fetch replaces and claims the row
+ * collection.utils.writeUpsert(row) // → an older fetch result preserves the row without claiming source ownership
+ * ```
+ *
+ * Real worker SQLite/OPFS receives the primary direct-row ownership judgment.
+ * `persistedDirectOwnershipOptions` in
+ * `query-db-collection/tests/persisted-direct-ownership-oracle.ts` states the
+ * full law, model, grammar, check and limits. This receiver adds the host:
+ * actual Chromium with a worker-owned OPFS database, reached through
+ * `query-ownership.opfs.html`.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import { persistedDirectOwnershipOptions } from '../../query-db-collection/tests/persisted-direct-ownership-oracle'
@@ -41,6 +58,10 @@ const options = persistedDirectOwnershipOptions(async (h, id, observe) => {
   deliverQueryHistory(result, observe)
 }, 'chromium-opfs')
 oracleProperty({
+  owns: [
+    'src/browser-persistence.ts',
+    'src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase',
+  ],
   ...options,
   id: 'query.persisted-direct-ownership.chromium-opfs',
   check: (h, trace, expected) => options.check(h, trace, expected),

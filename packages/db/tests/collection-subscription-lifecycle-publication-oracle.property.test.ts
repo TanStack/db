@@ -1,3 +1,79 @@
+/**
+ * # Which lifecycle work may become public rows?
+ *
+ * This oracle owns which lifecycle work a Collection subscription may publish
+ * as rows, checked on every callback batch of `collection.subscribeChanges` and
+ * on the Collection's public rows and status after each command. It owns
+ * `src/collection/subscription.ts` and `src/collection/state.ts`.
+ *
+ * ```ts
+ * collection.subscribeChanges(callback)                   // → exact insert, update and delete batches, in per-key causal order
+ * begin(); truncate(); write(row); commit()               // → the rows stay private until every gating attempt succeeds; the last public snapshot stays visible
+ * subscription.releaseSnapshot(where)                     // → retires the replacement and publishes its rows, when it releases the final owner and the current attempt has not failed
+ * subscription.requestLimitedSnapshot({ orderBy, limit }) // → never resends a key already sent
+ * collection.cleanup()                                    // → a deferral it interrupts cannot suppress a later sync run's batches
+ * ```
+ *
+ * The lifecycle grammar decides which acquisition attempt is current. This
+ * file adds the row-publication node. A truncate opens a private replacement;
+ * source writes accumulate there until every gating attempt succeeds. Replay
+ * failure keeps the replacement and later source changes private while the
+ * last public snapshot remains visible. Releasing the final logical subset
+ * owner retires the replacement, since nothing can complete it. A
+ * replacement whose current attempt has not failed then publishes the rows
+ * it holds, so the subscriber does not keep values the source replaced or
+ * deleted during it. One that failed stays private, as a failed replay does
+ * until an authoritative replay succeeds, even after its failed owner was
+ * released. A later request delivers its installed row, so a row that the
+ * subscriber still shows at an older value is updated then.
+ * The `Collection.subscribeChanges` API contract in `../src/collection/index.ts`
+ * is the authority for callback batches and their per-key causal order. The
+ * public Collection lifecycle and shared lifecycle grammar specify cleanup,
+ * restart, and which acquisition attempts can authorize a replacement. The
+ * Collection's public reads supply the row observation. The coverage map's
+ * Collection lifecycle entry limits this owner to Collection publication; it
+ * does not establish compiled live-query includes publication or provider
+ * behavior beyond the controlled sync adapter below.
+ * `requestLimitedSnapshot` promises not to resend keys. A direct snapshot
+ * selects keys for this subscription. A source callback can also publish a key
+ * that no snapshot selected. Later ordered local snapshots skip either kind of
+ * key. A deletion releases a key so a later insert is valid.
+ *
+ * `source` holds currently installed source rows; `visible` is the public
+ * snapshot.
+ * `replacement` is the private replacement. `retainedKeys` and `sentKeys` are
+ * model-only projections of rows retained after cleanup and keys already sent
+ * to this subscriber; neither represents a production ownership state.
+ * `PublicationPhase` combines the private replacement and acquisition
+ * settlement into one test-case label. It is not a Collection status.
+ *
+ * The reference state uses plain Maps and batches. It does not copy the
+ * subscription implementation. After every command, the driver compares exact
+ * insert, update, and delete batches, visible rows, status, syncRuns, and
+ * unloads. It also records the phase before each observation so a final-state
+ * match cannot hide an early or duplicate publication.
+ *
+ * A deferral interrupted by cleanup belongs to the ended sync run. Its prior
+ * discard cannot suppress a later sync run's subscriber batches. The bounded
+ * deferral histories in the shared grammar compare one or two later inserts
+ * at the new deferral's close: callback grouping, change type, key, row value,
+ * and prior value. Virtual fields are outside this bounded law. An old handle
+ * closing during the new deferral cannot publish early or suppress its batch.
+ * A compiled live-query includes path remains outside this model.
+ *
+ * A change subscriber that throws changes nothing for anyone else (issue
+ * #2602, maintainer decision; the DOM `EventTarget` model is the precedent):
+ * the other subscribers still receive the batches this model predicts, the
+ * writer's calls return normally, and each throw is reported uncaught. The
+ * `throwing-subscriber` properties below add that dimension: one subscriber
+ * of the driven Collection throws every batch it receives, before the
+ * recording subscriber, across the failure value and a `where` filter; a
+ * fixed history covers the layout-only channel and a source reload.
+ *
+ * Ownership and caller-promise outcomes stay in the lifecycle-history driver.
+ * This separation keeps the row model small while the shared command grammar
+ * still exercises their real dependency edge.
+ */
 import { fc } from '@fast-check/vitest'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
@@ -76,70 +152,6 @@ import type {
   LifecycleEffect,
   LifecycleModel,
 } from './collection-subscription-lifecycle-grammar-oracle.js'
-
-/**
- * # Which lifecycle work may become public rows?
- *
- * The lifecycle grammar decides which acquisition attempt is current. This
- * file adds the row-publication node. A truncate opens a private replacement;
- * source writes accumulate there until every gating attempt succeeds. Replay
- * failure keeps the replacement and later source changes private while the
- * last public snapshot remains visible. Releasing the final logical subset
- * owner retires the replacement, since nothing can complete it. A
- * replacement whose current attempt has not failed then publishes the rows
- * it holds, so the subscriber does not keep values the source replaced or
- * deleted during it. One that failed stays private, as a failed replay does
- * until an authoritative replay succeeds, even after its failed owner was
- * released. A later request delivers its installed row, so a row that the
- * subscriber still shows at an older value is updated then.
- * The `Collection.subscribeChanges` API contract in `../src/collection/index.ts`
- * is the authority for callback batches and their per-key causal order. The
- * public Collection lifecycle and shared lifecycle grammar specify cleanup,
- * restart, and which acquisition attempts can authorize a replacement. The
- * Collection's public reads supply the row observation. The coverage map's
- * Collection lifecycle entry limits this owner to Collection publication; it
- * does not establish compiled live-query includes publication or provider
- * behavior beyond the controlled sync adapter below.
- * `requestLimitedSnapshot` promises not to resend keys. A direct snapshot
- * selects keys for this subscription. A source callback can also publish a key
- * that no snapshot selected. Later ordered local snapshots skip either kind of
- * key. A deletion releases a key so a later insert is valid.
- *
- * `source` holds currently installed source rows; `visible` is the public
- * snapshot.
- * `replacement` is the private replacement. `retainedKeys` and `sentKeys` are
- * model-only projections of rows retained after cleanup and keys already sent
- * to this subscriber; neither represents a production ownership state.
- * `PublicationPhase` combines the private replacement and acquisition
- * settlement into one test-case label. It is not a Collection status.
- *
- * The reference state uses plain Maps and batches. It does not copy the
- * subscription implementation. After every command, the driver compares exact
- * insert, update, and delete batches, visible rows, status, syncRuns, and
- * unloads. It also records the phase before each observation so a final-state
- * match cannot hide an early or duplicate publication.
- *
- * A deferral interrupted by cleanup belongs to the ended sync run. Its prior
- * discard cannot suppress a later sync run's subscriber batches. The bounded
- * deferral histories in the shared grammar compare one or two later inserts
- * at the new deferral's close: callback grouping, change type, key, row value,
- * and prior value. Virtual fields are outside this bounded law. An old handle
- * closing during the new deferral cannot publish early or suppress its batch.
- * A compiled live-query includes path remains outside this model.
- *
- * A change subscriber that throws changes nothing for anyone else (issue
- * #2602, maintainer decision; the DOM `EventTarget` model is the precedent):
- * the other subscribers still receive the batches this model predicts, the
- * writer's calls return normally, and each throw is reported uncaught. The
- * `throwing-subscriber` properties below add that dimension: one subscriber
- * of the driven Collection throws every batch it receives, before the
- * recording subscriber, across the failure value and a `where` filter; a
- * fixed history covers the layout-only channel and a source reload.
- *
- * Ownership and caller-promise outcomes stay in the lifecycle-history driver.
- * This separation keeps the row model small while the shared command grammar
- * still exercises their real dependency edge.
- */
 
 /** Resolves a `flip` mutation against the model's visible rows. */
 function withFlippedZero(

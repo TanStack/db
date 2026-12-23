@@ -1,4 +1,19 @@
 /**
+ * This oracle owns a Supabase Collection's mutation confirmation, checked on
+ * the PostgREST request, the Collection's rows while the response is held and
+ * at settlement, and the transaction's outcome. It owns
+ * `src/db.ts#supabaseCollectionOptions`, the `supabaseOnInsert`,
+ * `supabaseOnUpdate` and `supabaseOnDelete` handlers in `src/functions.ts`,
+ * and `src/realtime.ts#attachSupabaseListeners`.
+ *
+ * ```ts
+ * collection.update(id, (draft) => { draft.name = 'edit' })
+ *   // → the optimistic row stays visible while the HTTP response is held
+ *   // → at settlement, the returned committed row; a refused write rolls back and the transaction rejects
+ *   // → the same committed result and outcome when Realtime delivers the commit before or after the response
+ *   // → rejects and rolls back when the response is lost after the commit; a later Realtime delivery publishes the committed rows
+ * ```
+ *
  * The shared mutation judgment receives the Supabase HTTP response: a held
  * response leaves the optimistic edit visible, a returned row confirms it,
  * and a refusal rolls it back. The provider applies the request to its own

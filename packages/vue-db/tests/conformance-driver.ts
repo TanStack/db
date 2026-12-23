@@ -1,9 +1,9 @@
 /**
- * Vue driver for the shared live-query conformance suite.
+ * Vue driver for the shared live-query conformance oracles.
  * This module is the production driver; it states no expected results.
  *
  * Realm-sensitive pieces (collection factories, query operators) are imported
- * from Vue's `@tanstack/db` and handed to the shared scenarios. Vue composables
+ * from Vue's `@tanstack/db` and handed to the shared oracles. Vue composables
  * run inside an `effectScope` so `unmount` can dispose them via `scope.stop()`,
  * which triggers the `watchEffect` `onInvalidate` cleanup.
  *

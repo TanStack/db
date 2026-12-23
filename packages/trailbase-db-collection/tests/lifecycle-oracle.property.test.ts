@@ -1,6 +1,20 @@
 /**
  * # Does a TrailBase sync run publish and retire one valid row history?
  *
+ * This oracle owns TrailBase's sync-run lifecycle over a controlled RecordApi
+ * and native ReadableStream, checked on the Collection's rows, status,
+ * reported errors, reader locks, timers and cancellations after every step.
+ * It owns `src/trailbase.ts#trailBaseCollectionOptions`; its persisted-
+ * hydration campaigns also own `persistedCollectionOptions`.
+ *
+ * ```ts
+ * collection.preload()                       // → 'ready' with the listed rows only after both the list and the stream open, when eager
+ *                                            // → rejects, when the subscribe or the list fails before ready
+ *                                            // → keeps the rows and 'ready' and reports the Collection's error, when the stream ends uncancelled
+ * createLiveQueryCollection(query).preload() // → the service rows it selects once its pages and pending events arrive, when on-demand
+ * collection.cleanup()                       // → no rows, its work cancelled, and that sync run's late results ignored after a restart
+ * ```
+ *
  * An eager sync run needs both its list and stream before readiness. An
  * on-demand sync run does not claim an initial list. Stream events update an independent
  * key/value relation. Startup failure rejects; any later end of the stream

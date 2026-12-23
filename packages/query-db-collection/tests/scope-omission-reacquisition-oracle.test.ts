@@ -1,4 +1,19 @@
 // @vitest-environment jsdom
+/**
+ * This oracle owns a persisted on-demand Query Collection's promise that a
+ * complete scoped omission ends a direct row's lifetime while a distinct
+ * retained Query stays usable, checked on the Collection's rows after each
+ * scope loads. It owns `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.utils.writeUpsert({ id: 'x', value: 1, category })  // → removed when a later complete response for scope A omits x
+ * createLiveQueryCollection(scopeBQuery).preload()                // → the Collection projects B's retained response, x included when it holds x
+ * ```
+ *
+ * The shared module `scope-omission-reacquisition-oracle.ts` states the law,
+ * its authority, model and limits. This receiver runs it on a controlled
+ * storage host and on real Node SQLite, one law per host.
+ */
 import { describe } from 'vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import { oracleCellId } from '../../db/tests/oracle-config'

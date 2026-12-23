@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the public window of an ordered live query while source
+ * sort values and the requested window change, checked on its rows after each
+ * write and window move settles. In ordered-work-oracle.property.test.ts it
+ * owns `src/query/live/ordered-source-loader.ts` and the ordered source-row
+ * counts and prefix reads it uses.
+ *
+ * ```ts
+ * write({ type: 'update', value: { id, rank } })      // → live rows equal the source filtered, sorted and sliced to the window
+ * live.utils.setWindow({ offset: 1, limit: 2 })        // → that window of the filtered, sorted source, after immediate or held provider answers
+ * write({ type: 'update', value: { id, rank: null } }) // → the same recomputed window, when the row was the boundary of a completed answer, and again after its rank is restored
+ * ```
+ *
  * A source prefix proves rows in its declared order, independently of rows
  * installed by other acquisitions. Changing a source sort value or a requested
  * window must preserve the independently filtered and sorted public window.

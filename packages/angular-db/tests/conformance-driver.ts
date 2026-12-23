@@ -1,5 +1,5 @@
 /**
- * Angular driver for the shared live-query conformance suite.
+ * Angular driver for the shared live-query conformance oracles.
  * This module is the production driver; it states no expected results.
  *
  * `injectLiveQuery` needs an injection context, so each mount runs inside a

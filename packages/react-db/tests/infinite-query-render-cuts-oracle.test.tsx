@@ -1,6 +1,18 @@
 /**
  * React's pre-commit cut for `useLiveInfiniteQuery`.
  *
+ * This oracle owns `useLiveInfiniteQuery` at React's pre-commit cut, checked
+ * on provider request counts and on each committed result against
+ * `useLiveQuery` under the same history. It owns
+ * `src/useLiveInfiniteQuery.ts#useLiveInfiniteQuery` and
+ * `src/useLiveQuery.ts#useLiveQuery`.
+ *
+ * ```ts
+ * useLiveInfiniteQuery(query, { pageSize })  // → starts no acquisition on an on-demand source, when its render never commits
+ *                                            // → requests the first window once, after commit, with a loading first commit, under StrictMode
+ *                                            // → first commits the same ready rows as useLiveQuery, for a synchronous source
+ * ```
+ *
  * React can render a component without committing it: a Suspense render that
  * throws, a StrictMode double render, or a retry after an earlier attempt was
  * discarded. The shared infinite-query suite cannot express that cut, because

@@ -1,5 +1,23 @@
 // @vitest-environment node
 /**
+ * This oracle owns, for the direct PowerSync adapter in Chromium, the promise
+ * that an eager reload replaces the retained rows with the complete new
+ * result, and that a terminal initial-gate failure rejects the load it ends.
+ * It owns `powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * await collection.reload()
+ *   // → the previous rows stay public until the new sync run delivers a complete result
+ *   // → then the rows equal that result, and keys it omits are gone
+ *   // → rejects on a terminal initial-gate failure, keeping the previous rows and status 'ready'
+ * await collection.preload()
+ *   // → rejects with status 'error' on a terminal initial-gate failure, also for a fresh Collection that shares the failed provider
+ *   // → a new sync run afterwards can still succeed
+ * ```
+ *
+ * `db-adapter-conformance/tests/eager-reload-oracle.ts` states the law, and
+ * `eager-reload-oracle-suite.ts` registers both properties for every host.
+ *
  * Real Chromium receives the same eager reload and terminal-gate grammars,
  * models, comparisons and calibrations as Node. The page supplies only the
  * receiving production path. No SQLite wrapper runs in these eager histories.

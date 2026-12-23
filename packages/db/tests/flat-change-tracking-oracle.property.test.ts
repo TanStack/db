@@ -1,6 +1,20 @@
 /**
  * # Does flat-row change tracking report what the draft proxy reports?
  *
+ * This oracle owns the change set that `collection.update` records for a flat
+ * row: the shallow-copy tracker reports exactly what the draft proxy reports,
+ * checked on the change set each tracker returns for the same callback. It owns
+ * `withFlatChangeTracking`, `withChangeTracking`, and `withArrayChangeTracking`
+ * in `src/proxy.ts`.
+ *
+ * ```ts
+ * collection.update(key, (draft) => { draft.a = -0 })               // → changes { a: -0 }, when a was 0
+ * collection.update(key, (draft) => { draft.a = NaN })              // → no change, when a was NaN
+ * collection.update(key, (draft) => { delete draft.b })             // → changes { b: undefined }
+ * collection.update(key, (draft) => { draft.a = 1; draft.a = 0 })   // → no change for a, when a was 0
+ * collection.update(key, (draft) => { throw error })                // → throws that error and leaves the rows unchanged
+ * ```
+ *
  * Law and source: `collection.update` passes each row to the callback as a
  * draft and records the fields whose final value differs from the row, plus
  * deleted fields as `undefined` (`src/proxy.ts`). A row whose own fields are
