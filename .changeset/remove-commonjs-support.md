@@ -1,28 +1,28 @@
 ---
-'@tanstack/angular-db': major
-'@tanstack/browser-db-sqlite-persistence': major
-'@tanstack/capacitor-db-sqlite-persistence': major
-'@tanstack/cloudflare-durable-objects-db-sqlite-persistence': major
-'@tanstack/convex-db-collection': major
-'@tanstack/db': major
-'@tanstack/db-ivm': major
-'@tanstack/db-sqlite-persistence-core': major
-'@tanstack/electric-db-collection': major
-'@tanstack/electron-db-sqlite-persistence': major
-'@tanstack/expo-db-sqlite-persistence': major
-'@tanstack/node-db-sqlite-persistence': major
-'@tanstack/offline-transactions': major
-'@tanstack/powersync-db-collection': major
-'@tanstack/powersync-direct-db-collection': major
-'@tanstack/query-db-collection': major
-'@tanstack/react-db': major
-'@tanstack/react-native-db-sqlite-persistence': major
-'@tanstack/react-router-with-db': major
-'@tanstack/rxdb-db-collection': major
-'@tanstack/supabase-db-collection': major
-'@tanstack/tauri-db-sqlite-persistence': major
-'@tanstack/trailbase-db-collection': major
-'@tanstack/vue-db': major
+'@tanstack/angular-db': minor
+'@tanstack/browser-db-sqlite-persistence': minor
+'@tanstack/capacitor-db-sqlite-persistence': minor
+'@tanstack/cloudflare-durable-objects-db-sqlite-persistence': minor
+'@tanstack/convex-db-collection': minor
+'@tanstack/db': minor
+'@tanstack/db-ivm': minor
+'@tanstack/db-sqlite-persistence-core': minor
+'@tanstack/electric-db-collection': minor
+'@tanstack/electron-db-sqlite-persistence': minor
+'@tanstack/expo-db-sqlite-persistence': minor
+'@tanstack/node-db-sqlite-persistence': minor
+'@tanstack/offline-transactions': minor
+'@tanstack/powersync-db-collection': minor
+'@tanstack/powersync-direct-db-collection': minor
+'@tanstack/query-db-collection': minor
+'@tanstack/react-db': minor
+'@tanstack/react-native-db-sqlite-persistence': minor
+'@tanstack/react-router-with-db': minor
+'@tanstack/rxdb-db-collection': minor
+'@tanstack/supabase-db-collection': minor
+'@tanstack/tauri-db-sqlite-persistence': minor
+'@tanstack/trailbase-db-collection': minor
+'@tanstack/vue-db': minor
 ---
 
 Ship ECMAScript modules only and remove CommonJS builds and runtime `require` exports. Use `import` or dynamic `import()` to load TanStack DB packages.

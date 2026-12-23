@@ -573,3 +573,16 @@ compatible dependency set while keeping older CommonJS builds. Dependency
 resolution alone does not enforce that migration. This records an accepted
 release-design consequence, not a new compatibility guarantee or a repaired
 runtime defect. The executable inputs and validated reports above are unchanged.
+
+## Maintainer release-type correction
+
+Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-23: use minor bumps
+for this change during the RC period. All 24 entries in
+`remove-commonjs-support.md` now request minor releases. This supersedes the
+major release plan recorded above; that section retains its historical evidence.
+
+A fresh read-only Changesets plan passed through `versionForRcRelease` yields
+core `1.0.0-rc.2`, Query Collection `1.6.0` and Offline Transactions `1.3.0`.
+The coordinated-upgrade guidance still applies. Production code and oracle
+inputs are unchanged, so the recorded runtime and mutation evidence remains
+applicable.
