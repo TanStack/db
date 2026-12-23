@@ -1,31 +1,19 @@
-import { isDeepStrictEqual } from 'node:util'
-import { createTransaction } from '@tanstack/db'
-import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
-import { OutboxManager } from '../src/outbox/OutboxManager'
-import { OfflineExecutor } from '../src/OfflineExecutor'
-import { TransactionExecutor } from '../src/executor/TransactionExecutor'
-import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
-import {
-  FakeStorageAdapter,
-  createTestOfflineEnvironment,
-  gate,
-  turn,
-} from './harness'
-import { foldReplayLedger } from './leadership-replay-ledger-model-oracle'
-import { storedTransaction } from './leadership-replay-support'
-import {
-  atOracleCheckpoint,
-  cleanupOfflineOracle,
-  useControlledClock,
-} from './oracle-lifecycle'
-import type { Observation, Verdict } from '../../db/tests/oracle-property'
-import type { OfflineTransaction } from '../src/types'
-import type { ReplayLedgerEvent } from './leadership-replay-ledger-model-oracle'
-
 /**
  * # May leadership replay an offline transaction more than once, or report
  * success for an action that never reached durable admission?
+ *
+ * This oracle owns how leadership changes, disposal and outbox replay admit
+ * stored work, checked on provider calls and idempotency keys, the outbox,
+ * scheduler counts, caller settlement and optimistic rows. It owns
+ * `startOfflineExecutor` and `OfflineExecutor`'s `waitForInit` and `dispose`.
+ *
+ * ```ts
+ * startOfflineExecutor(config)  // → admits every unfinished stored row exactly once, and never one already acknowledged or durably removed
+ *                               // → no replay from a stale outbox read of IDs removed before delivery
+ * executor.dispose()            // → no revival during construction, election, replay read or retry hook; its durable rows unchanged
+ *                               // → only the issued call settles; retained serial work resumes once under the next owner
+ * executor.waitForInit()        // → rejects with the outbox read's error, without running or losing stored work
+ * ```
  *
  * Contract and source: OfflineExecutor leadership, TransactionExecutor serial
  * scheduling, and OutboxManager durability define this boundary. Only the
@@ -83,6 +71,32 @@ import type { ReplayLedgerEvent } from './leadership-replay-ledger-model-oracle'
  * storage engine. Exactly-once network execution across independent leaders is
  * not promised. Provider side effects after an issued call remain provider-owned.
  */
+import { isDeepStrictEqual } from 'node:util'
+import { createTransaction } from '@tanstack/db'
+import fc from 'fast-check'
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import { OutboxManager } from '../src/outbox/OutboxManager'
+import { OfflineExecutor } from '../src/OfflineExecutor'
+import { TransactionExecutor } from '../src/executor/TransactionExecutor'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import { oracleCellId } from '../../db/tests/oracle-config'
+import {
+  FakeStorageAdapter,
+  createTestOfflineEnvironment,
+  gate,
+  turn,
+} from './harness'
+import { foldReplayLedger } from './leadership-replay-ledger-model-oracle'
+import { storedTransaction } from './leadership-replay-support'
+import {
+  atOracleCheckpoint,
+  cleanupOfflineOracle,
+  useControlledClock,
+} from './oracle-lifecycle'
+import type { Observation, Verdict } from '../../db/tests/oracle-property'
+import type { OfflineTransaction } from '../src/types'
+import type { ReplayLedgerEvent } from './leadership-replay-ledger-model-oracle'
+
 let releaseClock: (() => void) | undefined
 beforeEach(() => {
   releaseClock = useControlledClock()
@@ -183,7 +197,8 @@ describe.each([`construction`, `leadership`, `outbox read`, `retry hook`])(
   `disposed startup at %s`,
   (boundary) => {
     oracleProperty({
-      id: STARTUP_PROPERTY,
+      // One law per startup boundary, each with its own cell id.
+      id: oracleCellId(STARTUP_PROPERTY, boundary),
       law: {
         ...leadershipLaw,
         statement: `A disposed executor cannot revive during construction, election, replay read or retry hook; its durable rows remain unchanged.`,
@@ -333,7 +348,8 @@ describe.each(
   ),
 )(`serial work after $stop at $boundary`, ({ stop, boundary }) => {
   oracleProperty({
-    id: SERIAL_WORK_PROPERTY,
+    // One law per stop and boundary, each with its own cell id.
+    id: oracleCellId(SERIAL_WORK_PROPERTY, stop, boundary),
     law: {
       ...leadershipLaw,
       statement: `Leadership loss or disposal permits only the issued call to settle; retained serial work resumes once under its next owner.`,
@@ -562,7 +578,8 @@ describe.each([`provider`, `acknowledgment`])(
   `repeated reports at %s`,
   (boundary) => {
     oracleProperty({
-      id: REPORT_PROPERTY,
+      // One law per boundary, each with its own cell id.
+      id: oracleCellId(REPORT_PROPERTY, boundary),
       law: {
         ...leadershipLaw,
         statement: `Repeated leadership reports and reacquisition cannot replay an issued or durably removed ID twice.`,
@@ -1103,7 +1120,8 @@ describe.each([`keys`, `get`])(
   `storage initialization failure in %s`,
   (operation) => {
     oracleProperty({
-      id: STORAGE_FAILURE_PROPERTY,
+      // One law per storage operation, each with its own cell id.
+      id: oracleCellId(STORAGE_FAILURE_PROPERTY, operation),
       law: {
         ...leadershipLaw,
         statement: `An outbox read failure rejects initialization with the same error without running or losing stored work.`,

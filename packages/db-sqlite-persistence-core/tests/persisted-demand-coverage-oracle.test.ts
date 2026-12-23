@@ -1,3 +1,81 @@
+/**
+ * # When may an on-demand query settle on rows from SQLite?
+ *
+ * This oracle owns when an opted-in persisted wrapper over an on-demand
+ * source may settle a demand's load from SQLite, checked on the query's
+ * status, `preload()` state and rows in a second session over one database.
+ * It owns `src/persisted.ts`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ syncMode: 'on-demand', initialRender: { strategy: 'network-first', networkTimeoutMs }, persistence, sync }))
+ * query.preload() // → settles with the rows SQLite restored once the wait passes or the upstream load fails, when the exact demand is covered in the current cache generation with at least the rows it held then
+ *                 // → waits for its upstream load, when the demand is not covered
+ *                 // → stays settled, when the upstream load fails after a settlement from SQLite
+ * query.cleanup() // → aborts the demand's upstream load; its coverage survives for a later load
+ * ```
+ *
+ * Law (issue #2102 item 1,
+ * `docs/contributing/oracle-reviews/2026-10-20-on-demand-network-first-law.md`,
+ * and the persisted-wrapper paragraph in
+ * `packages/db/src/query/live/ARCHITECTURE.md`): an opted-in persisted
+ * wrapper over an on-demand source may settle a demand's load from SQLite
+ * when all three hold:
+ *
+ * 1. the persisted subset restore for the demand has published its rows in
+ *    the current sync run, possibly none;
+ * 2. the exact demand has persisted demand coverage in the current persisted
+ *    cache generation, because an earlier load of the same demand key reached
+ *    applied settlement with its rows durably committed;
+ * 3. the configured wait has passed since that load started, or the load's
+ *    upstream load has failed;
+ * 4. the restore returned at least as many rows as SQLite held for the demand
+ *    when the covered load settled (maintainer decision, 2026-10-26). A row
+ *    deleted afterwards, by the source or by retention, ends coverage until
+ *    the demand loads online again. An ordered window must hold the same
+ *    rows it held then, in any order.
+ *
+ * Otherwise the load waits for its upstream load, as it does without
+ * persistence. After a settlement from SQLite the upstream load keeps
+ * running, and its rows publish when they apply; a later upstream failure
+ * does not undo the settlement. Releasing the demand aborts its upstream
+ * load. Coverage survives release: a later load of the same demand starts
+ * its own wait and may settle from SQLite again.
+ *
+ * Sources combine for network-first initial rendering: a query may render
+ * from local data when each source permits it. An eager source permits it
+ * after its persisted restore; an on-demand source permits it after the
+ * query's demands on it have settled.
+ *
+ * This file uses a generic on-demand source over the real persisted wrapper
+ * and `SQLiteCorePersistenceAdapter` on `node:sqlite`. Each history has two
+ * sessions over one database. Session 1 is online and creates coverage only
+ * through real loads; nothing seeds coverage metadata. Session 2 controls
+ * the upstream load and the clock.
+ *
+ * Coverage is bookkeeping: a coverage read that fails, or a release during
+ * it, does not change the load's own outcome or lifetime (Part 2c).
+ *
+ * Two judgments live here. Part 1 is a bounded enumeration with its own trace
+ * model, which predicts status, `preload()` state, and rows at five
+ * checkpoints. Parts 2 to 4 are fixed histories judged by the model shared
+ * with the generated campaign and every receiving driver,
+ * `tests/persisted-demand-coverage-model-oracle.ts`. They record the
+ * source's log and each query's loads and observation, and state no expected
+ * answer (ORC-016). Two fixed regressions whose laws other owners hold live in
+ * `persisted-demand-coverage-supplemental.test.ts`.
+ *
+ * Limits: Electric, Query DB, React, and Solid have receiving witnesses in
+ * their packages, not here. Resets are a source truncate, scoped recovery
+ * (also followed by an online load in the same sync run), a schema reset, a
+ * refetch, and cache-claim expiry; Electric's must-refetch is in its
+ * witness, and snapshot transactions and aborted loads that resolve are in
+ * the generated campaign. There is no coordinator other than the default
+ * single-process one (multi-tab is out of scope, maintainer decision
+ * 2026-10-26), and no native host. A failure before the persisted subset
+ * restore publishes is not a legal history (Part 1). Every block is a
+ * bounded enumeration or fixed history, not a generated campaign, so ORC-007
+ * and ORC-015 do not apply here.
+ */
 import { afterEach, describe, expect, vi } from 'vitest'
 import {
   BTreeIndex,
@@ -62,72 +140,6 @@ import type { SQLiteDriver } from '../src/index.js'
 // Node 22 omits node:sqlite from builtinModules, which Vitest uses to
 // externalize imports in jsdom. Load the real built-in directly.
 const { DatabaseSync } = process.getBuiltinModule(`node:sqlite`)
-
-/**
- * # When may an on-demand query settle on rows from SQLite?
- *
- * Law (issue #2102 item 1,
- * `docs/contributing/oracle-reviews/2026-10-20-on-demand-network-first-law.md`,
- * and the persisted-wrapper paragraph in
- * `packages/db/src/query/live/ARCHITECTURE.md`): an opted-in persisted
- * wrapper over an on-demand source may settle a demand's load from SQLite
- * when all three hold:
- *
- * 1. the persisted subset restore for the demand has published its rows in
- *    the current sync run, possibly none;
- * 2. the exact demand has persisted demand coverage in the current persisted
- *    cache generation, because an earlier load of the same demand key reached
- *    applied settlement with its rows durably committed;
- * 3. the configured wait has passed since that load started, or the load's
- *    upstream load has failed;
- * 4. the restore returned at least as many rows as SQLite held for the demand
- *    when the covered load settled (maintainer decision, 2026-10-26). A row
- *    deleted afterwards, by the source or by retention, ends coverage until
- *    the demand loads online again. An ordered window must hold the same
- *    rows it held then, in any order.
- *
- * Otherwise the load waits for its upstream load, as it does without
- * persistence. After a settlement from SQLite the upstream load keeps
- * running, and its rows publish when they apply; a later upstream failure
- * does not undo the settlement. Releasing the demand aborts its upstream
- * load. Coverage survives release: a later load of the same demand starts
- * its own wait and may settle from SQLite again.
- *
- * Sources combine for network-first initial rendering: a query may render
- * from local data when each source permits it. An eager source permits it
- * after its persisted restore; an on-demand source permits it after the
- * query's demands on it have settled.
- *
- * This file uses a generic on-demand source over the real persisted wrapper
- * and `SQLiteCorePersistenceAdapter` on `node:sqlite`. Each history has two
- * sessions over one database. Session 1 is online and creates coverage only
- * through real loads; nothing seeds coverage metadata. Session 2 controls
- * the upstream load and the clock.
- *
- * Coverage is bookkeeping: a coverage read that fails, or a release during
- * it, does not change the load's own outcome or lifetime (Part 2c).
- *
- * Two judgments live here. Part 1 is a bounded enumeration with its own trace
- * model, which predicts status, `preload()` state, and rows at five
- * checkpoints. Parts 2 to 4 are fixed histories judged by the model shared
- * with the generated campaign and every receiving driver,
- * `tests/persisted-demand-coverage-model-oracle.ts`. They record the
- * source's log and each query's loads and observation, and state no expected
- * answer (ORC-016). Two fixed regressions whose laws other owners hold live in
- * `persisted-demand-coverage-supplemental.test.ts`.
- *
- * Limits: Electric, Query DB, React, and Solid have receiving witnesses in
- * their packages, not here. Resets are a source truncate, scoped recovery
- * (also followed by an online load in the same sync run), a schema reset, a
- * refetch, and cache-claim expiry; Electric's must-refetch is in its
- * witness, and snapshot transactions and aborted loads that resolve are in
- * the generated campaign. There is no coordinator other than the default
- * single-process one (multi-tab is out of scope, maintainer decision
- * 2026-10-26), and no native host. A failure before the persisted subset
- * restore publishes is not a legal history (Part 1). Every block is a
- * bounded enumeration or fixed history, not a generated campaign, so ORC-007
- * and ORC-015 do not apply here.
- */
 
 // ===========================================================================
 // Part 1: one demand, two sessions

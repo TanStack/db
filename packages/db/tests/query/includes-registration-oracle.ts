@@ -1,6 +1,28 @@
+/**
+ * This module registers the generated includes campaigns of the includes
+ * oracle owners as `oracleProperty` calls. It owns no production code: each
+ * call forwards the calling owner's `owns` list, law statement and judge, and
+ * the judge keeps that owner's independent recomputation and comparison at its
+ * public checkpoints.
+ *
+ * ```ts
+ * registerIncludesProperty(arbitraries, { property, runs, fixedSeed, owns }, statement, judge) // → one oracleProperty with id property, law statement and owns, that fails when judge throws for a generated history
+ *                                                                                              // → with examples, a second oracleProperty, the `retained` cell of property, that replays them through the same judge
+ * ```
+ *
+ * The campaign runs the arbitraries' tuple for `runs` histories under its fixed
+ * seed and a fresh one. `beforeCampaign` runs before each generated campaign,
+ * and `afterCampaign` after it only when no history failed. Calibrations apply
+ * to the generated campaign only. This registration adds no semantic coverage;
+ * the laws, authorities and limits are the calling owner's.
+ */
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe } from 'vitest'
-import { isGeneratedOracleCampaign, oracleProperty } from '../oracle-config.js'
+import {
+  isGeneratedOracleCampaign,
+  oracleCellId,
+  oracleProperty,
+} from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -14,7 +36,7 @@ export type IncludesCampaign<THistory extends ReadonlyArray<unknown>> = {
   fixedSeed: number
   examples?: ReadonlyArray<THistory>
   /** The calling owner's production code, forwarded unchanged to oracleProperty. */
-  owns?: ReadonlyArray<string>
+  owns: ReadonlyArray<string>
   /**
    * Wrong answers for the generated campaign, forwarded unchanged to its
    * oracleProperty. A mutant driver receives the same `{ history }` plan, and
@@ -43,10 +65,19 @@ export function registerIncludesProperty<THistory extends Array<unknown>>(
   }
   // Earlier campaigns supplied examples outside their bounded arbitrary.
   // Retain those exact inputs as finite replays of the same helper. The
-  // generated source and its full run budget remain unchanged.
-  const sources: Array<GeneratedHistories<THistory> | ReadonlyArray<THistory>> =
-    [generated]
-  if (campaign.examples?.length) sources.push(campaign.examples)
+  // generated source and its full run budget remain unchanged. A fixed
+  // history must be one the arbitrary can shrink back, so the examples are an
+  // enumerated registration of their own. An oracleProperty id names one law
+  // in its file, so that registration's id is the `retained` cell id.
+  const sources: Array<{
+    id: string
+    histories: GeneratedHistories<THistory> | ReadonlyArray<THistory>
+  }> = [{ id: campaign.property, histories: generated }]
+  if (campaign.examples?.length)
+    sources.push({
+      id: oracleCellId(campaign.property, `retained`),
+      histories: campaign.examples,
+    })
   describe(statement, () => {
     beforeEach(({ task }) => {
       if (!isGeneratedOracleCampaign(task.name)) return
@@ -57,9 +88,9 @@ export function registerIncludesProperty<THistory extends Array<unknown>>(
       if (isGeneratedOracleCampaign(task.name) && !campaignFailed)
         campaign.afterCampaign?.()
     })
-    for (const histories of sources)
+    for (const { id, histories } of sources)
       oracleProperty({
-        id: campaign.property,
+        id,
         law: {
           statement,
           authority: `The existing independent includes judgments and the live-query materialization architecture cited by the calling owner.`,

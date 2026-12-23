@@ -1,4 +1,17 @@
 /**
+ * This oracle owns when a truncate replacement publishes to the live queries
+ * over an on-demand source, checked on each live query's rows at every
+ * publication callback and after every drained action. It owns
+ * `createCollection`, `createLiveQueryCollection` and `createTransaction`.
+ *
+ * ```ts
+ * begin(); truncate(); write(row); commit() // → each live query keeps its last complete rows until its current loads and accepted receipts settle
+ * loadSubset(options)                       // → no longer gates publication when options.signal aborted, even while its promise is pending
+ *                                           // → the last complete rows stay, and later ordinary writes stay private, when it rejects
+ * peer.cleanup()                            // → the other live query no longer waits on the peer's replay work
+ * source.cleanup()                          // → rejects while a live query reads it
+ * ```
+ *
  * A truncate replacement owes every current participant and accepted receipt.
  * Under #2168 and architecture law 16, abort ends an obsolete load for core,
  * even while its provider promise remains pending. Failure leaves the last complete publication visible;

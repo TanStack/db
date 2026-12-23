@@ -1,5 +1,19 @@
 # @tanstack/tauri-db-sqlite-persistence
 
+## 1.0.0-rc.1.10
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @tanstack/db-sqlite-persistence-core@1.0.0-rc.1.10
+
+## 1.0.0-rc.1.9
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @tanstack/db-sqlite-persistence-core@1.0.0-rc.1.9
+
 ## 1.0.0-rc.1.8
 
 ### Patch Changes

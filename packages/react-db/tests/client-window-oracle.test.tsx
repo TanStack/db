@@ -1,4 +1,18 @@
 /**
+ * This oracle owns the page of each client-backed React hook, checked on its
+ * committed rows and live-query Collection, a peer's page, and the client's
+ * transported page snapshots. It owns `src/DbProvider.tsx#DbProvider`,
+ * `src/useLiveQuery.ts#useLiveQuery` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * useLiveQuery(pageQuery)          // → keeps its live-query Collection, when only offset or limit changes
+ *                                  // → a peer hook stays on its own page
+ * useLiveSuspenseQuery(nextPage)   // → the committed page and its seed stay, when that move suspends and is abandoned
+ * useLiveQuery(pageQuery)          // → the matching transported server page, when committed before browser readiness
+ *                                  // → the browser source's rows, after readiness
+ * ```
+ *
  * Each client-backed hook owns its live-query Collection. Changing only
  * its outer page retains that Collection; another reader and the client's
  * transported page snapshots keep their own pages. Authority: issue #2345's
@@ -33,7 +47,7 @@ import {
   windowRows,
 } from '../../db/tests/conformance/window-history-oracle'
 import { ScenarioLifetime } from '../../db/tests/conformance/scenario-lifetime'
-import { oracleProperty } from '../../db/tests/oracle-config'
+import { oracleCellId, oracleProperty } from '../../db/tests/oracle-config'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -412,7 +426,14 @@ describe(`client page identity`, () => {
         for (const move of [`offset`, `limit`, `both`] as const)
           describe(`${keyed ? `keyed` : `derived`}/${suspense ? `suspense` : `ordinary`}/${clientMode}/${move}`, () => {
             oracleProperty({
-              id: `react.client-window`,
+              // One law per path, each with its own cell id.
+              id: oracleCellId(
+                `react.client-window`,
+                keyed ? `keyed` : `derived`,
+                suspense ? `suspense` : `ordinary`,
+                clientMode,
+                move,
+              ),
               law: {
                 statement: `Client-backed windows retain independent committed pages and transported views; an abandoned move cannot replace the committed seed.`,
                 authority: `packages/db/tests/conformance/window-history-oracle.ts and client-window-history-oracle.ts; SSR guide preload/hydration identity law and maintainer independent-output decision 2026-11-03.`,

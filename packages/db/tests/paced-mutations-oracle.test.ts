@@ -1,31 +1,20 @@
-import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
-import { createDeferred } from '../src/deferred'
-import { createPacedMutations } from '../src/paced-mutations'
-import {
-  debounceStrategy,
-  queueStrategy,
-  throttleStrategy,
-} from '../src/strategies'
-import {
-  createReadyCollection,
-  observeReceipt,
-  origin,
-  withCleanup,
-} from './paced-mutations-support'
-import { oracleProperty } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-  rejectAt,
-} from './oracle-assertion-adapter.js'
-import { asyncRejection, rejection } from './calibration-rejection.js'
-import type { Start } from './paced-mutations-support'
-import type { Strategy } from '../src/strategies/types'
-import type { Transaction } from '../src/transactions'
-
 /**
  * # Which optimistic transactions does a pacing strategy persist?
+ *
+ * This oracle owns which transactions a paced mutation manager persists and
+ * when, checked on the virtual-clock start time of each persistence call, the
+ * transaction grouping, the optimistic rows, and every receipt. It owns
+ * `src/paced-mutations.ts` and the debounce, throttle, and queue strategies.
+ *
+ * ```ts
+ * const mutate = createPacedMutations({ onMutate, mutationFn, strategy })
+ * mutate(id)
+ *   // → the optimistic row at once, and a transaction that settles
+ *   // → queueStrategy: one transaction per call, persisted one after another, wait apart
+ *   // → debounceStrategy: one transaction for a group, persisted after a full quiet wait
+ *   // → throttleStrategy, leading and trailing: one start per window; later calls share the trailing transaction
+ *   // → under debounce or throttle, a second write starts at the later of its timer edge and the first write's release
+ * ```
  *
  * The public strategy docs promise immediate optimistic mutation, one
  * transaction per queue call, serial queue persistence, debounce after quiet,
@@ -68,6 +57,32 @@ import type { Transaction } from '../src/transactions'
  * queue or its processing chain. Model `due` is a virtual clock appointment,
  * not a production timer handle.
  */
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import { createDeferred } from '../src/deferred'
+import { createPacedMutations } from '../src/paced-mutations'
+import {
+  debounceStrategy,
+  queueStrategy,
+  throttleStrategy,
+} from '../src/strategies'
+import {
+  createReadyCollection,
+  observeReceipt,
+  origin,
+  withCleanup,
+} from './paced-mutations-support'
+import { oracleProperty } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rejectAt,
+} from './oracle-assertion-adapter.js'
+import { asyncRejection, rejection } from './calibration-rejection.js'
+import type { Start } from './paced-mutations-support'
+import type { Strategy } from '../src/strategies/types'
+import type { Transaction } from '../src/transactions'
+
 type Action = { kind: `mutate`; id: number } | { kind: `advance`; ms: number }
 
 type Position = `front` | `back`

@@ -9,7 +9,6 @@ const waSqliteWasmImport = `@journeyapps/wa-sqlite/dist/wa-sqlite.wasm?url&no-in
 const waSqliteWasmModule = `\0tanstack-wa-sqlite-wasm-url`
 const adapterBrowserTests = [
   `tests/trailbase-hydration-oracle.test.ts`,
-  `tests/trailbase-eager-live-source-oracle.test.ts`,
   `tests/trailbase-browser-fidelity.test.ts`,
   `tests/opfs-fixture-cleanup.test.ts`,
   `tests/native-browser-context-oracle.test.ts`,
@@ -113,7 +112,7 @@ const config = defineConfig({
       exclude: [
         ...adapterBrowserTests,
         `**/node_modules/**`,
-        `tests/persisted-options.test.ts`,
+        `tests/persisted-options-oracle.test.ts`,
         `tests/reload-class-oracle.test.ts`,
         `tests/opfs-page-lifecycle-oracle.test.ts`,
         `tests/opfs-request-order-oracle.test.ts`,

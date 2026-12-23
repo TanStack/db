@@ -1,4 +1,19 @@
 /**
+ * This oracle owns two development diagnostics about indexes: the
+ * collection-size suggestion and the warning for a bounded ordered query that
+ * cannot use an index, checked on `onSuggestion` and `console.warn` after the
+ * live query is ready. It owns `checkCollectionSizeForIndex` and
+ * `warnOrderIndexFallback`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row: source }).where(({ row }) => eq(row.url, `url-7`)))
+ * // → one collection-size suggestion naming the source, `url` and its size, when advice is enabled, the source exceeds the threshold, and it is not eager and has no `url` index
+ * // → no suggestion, otherwise
+ * createLiveQueryCollection((q) => q.from({ row: source }).orderBy(({ row }) => row.name).limit(2))
+ * // → warns with the remaining cause: no index on `name`, none with the query's compareOptions, or none that reads in order
+ * // → no index warning, when any candidate index is usable
+ * ```
+ *
  * A collection-size suggestion should reach the developer who must add an
  * index: a large manually indexed Collection with a queried, unindexed field.
  * Eager indexing already creates that index, and a matching manual index needs

@@ -1,4 +1,23 @@
-/** Same-table composition uses one independent judgment in Node and Chromium. */
+/**
+ * This module registers two shared laws of a PowerSync Direct source
+ * Collection: failed sync construction releases what it acquired, and source
+ * Collections on one table compose, checked after start, after each cleanup
+ * and at a later checkpoint. Each receiver (Node or Chromium) passes its own
+ * driver and its `owns` list, which names `powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * createCollection(powerSyncCollectionOptions({ client, table, streams }))   // → status 'crashed' with its primary failure, when a listener, subscription value or lease wait throws
+ *                                                                           // → every resource it acquired released once, a ready peer untouched
+ * collection.cleanup(); collection.cleanup()                                // → each of its resources released once; the peer keeps its rows
+ * createCollection(powerSyncCollectionOptions({ client, table, streams }))   // twice, on one client and table
+ *                                                                           // → each shows the complete synced table, healthy-peer changes included
+ * await first.cleanup()                                                     // → the survivor keeps receiving later checkpoints
+ * ```
+ *
+ * Same-table composition uses one independent judgment in Node and Chromium.
+ * The models, history grammars and violations live in `shared-client-oracle.ts`,
+ * which states the full laws and their limits.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
   sharedClientHistoryArb,

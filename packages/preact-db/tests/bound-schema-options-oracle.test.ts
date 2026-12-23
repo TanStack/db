@@ -1,4 +1,15 @@
 /**
+ * This oracle owns how Preact's `useLiveQuery` binds an inline mutation
+ * `schema`, checked on committed hook data and on Collection entries before
+ * `update` returns. It owns `src/useLiveQuery.ts#useLiveQuery`.
+ *
+ * ```ts
+ * useLiveQuery({ query, getKey, schema })  // → keeps that schema until query identity changes
+ * result.collection.update(key, draft)     // → while held, rows and handler payloads are schema-transformed
+ *                                          // → after settlement, rows are the authored source rows
+ * source.utils.write({ type: `update`, value }) // → the published row stays raw
+ * ```
+ *
  * Preact receives the shared mutation-schema law through its real live hook.
  * Its commit-time render probe and native act supply the host observation cut;
  * the recorder also captures rows before the update call returns. The complete

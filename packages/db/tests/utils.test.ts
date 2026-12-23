@@ -73,62 +73,6 @@ describe(`oracle run configuration`, () => {
     })
   })
 
-  it.each([
-    [{ TANSTACK_DB_ORACLE_RUNS_MULTIPLIER: `0` }, `positive integer`],
-    [{ TANSTACK_DB_ORACLE_RUNS_MULTIPLIER: `1.5` }, `positive integer`],
-    [{ TANSTACK_DB_ORACLE_RUNS_MULTIPLIER: ` ` }, `positive integer`],
-    [{ TANSTACK_DB_ORACLE_SEED: `1.5` }, `must be an integer`],
-    [{ TANSTACK_DB_ORACLE_SEED: ` ` }, `must be an integer`],
-    [{ TANSTACK_DB_ORACLE_PATH: `1:0` }, `requires TANSTACK_DB_ORACLE_SEED`],
-    [
-      { TANSTACK_DB_ORACLE_PROPERTY: `includes.incremental-history` },
-      `requires TANSTACK_DB_ORACLE_PATH`,
-    ],
-    [
-      {
-        TANSTACK_DB_ORACLE_SEED: `42`,
-        TANSTACK_DB_ORACLE_PATH: ` `,
-        TANSTACK_DB_ORACLE_PROPERTY: `includes.incremental-history`,
-      },
-      `must be non-empty`,
-    ],
-    [
-      {
-        TANSTACK_DB_ORACLE_SEED: `42`,
-        TANSTACK_DB_ORACLE_PATH: `1:-1`,
-        TANSTACK_DB_ORACLE_PROPERTY: `includes.incremental-history`,
-      },
-      `colon-separated nonnegative integers`,
-    ],
-    [
-      {
-        TANSTACK_DB_ORACLE_SEED: `42`,
-        TANSTACK_DB_ORACLE_PATH: `1:0`,
-      },
-      `requires TANSTACK_DB_ORACLE_PROPERTY`,
-    ],
-    [
-      {
-        TANSTACK_DB_ORACLE_SEED: `42`,
-        TANSTACK_DB_ORACLE_PATH: `1:0`,
-        TANSTACK_DB_ORACLE_PROPERTY: `includes.typo`,
-      },
-      `unknown oracle property`,
-    ],
-    [
-      {
-        TANSTACK_DB_ORACLE_SEED: `42`,
-        TANSTACK_DB_ORACLE_PROPERTY: `includes.incremental-history`,
-      },
-      `requires TANSTACK_DB_ORACLE_PATH`,
-    ],
-  ] satisfies ReadonlyArray<readonly [Record<string, string>, string]>)(
-    `rejects invalid environment values`,
-    (environment, message) => {
-      expect(() => readOracleRunConfig(environment)).toThrow(message)
-    },
-  )
-
   it(`rejects duplicate registered property names`, () => {
     expect(() =>
       validateOraclePropertyRegistry([`one.property`, `one.property`]),

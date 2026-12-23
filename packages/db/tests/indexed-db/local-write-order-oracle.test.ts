@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the durable order of one IndexedDB Collection's automatic
+ * writes, checked on the raw store, on a peer Collection, and on a fresh
+ * restore after every handler decision. It owns `createCollection`,
+ * `createIndexedDB`, and `indexedDBCollectionOptions`.
+ *
+ * ```ts
+ * c.insert(a); c.update(1, draft); c.delete(1) // → persist in mutation order, whatever order their handlers settle in
+ * tx.when(`settled`)                           // → rejects, with no durable effect, when its handler rejects; later accepted writes still persist
+ *                                              // → fulfills only once every earlier write's handler has decided
+ * ```
+ *
  * Automatic writes from one Collection persist in mutation order, independently
  * of handler completion order. This is the maintainer-approved local ordering
  * law. Rejected handlers contribute no durable effect and do not stop later

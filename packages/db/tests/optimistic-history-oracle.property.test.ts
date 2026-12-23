@@ -1,6 +1,18 @@
 /**
  * # Optimistic histories, as one property
  *
+ * This oracle owns the rows, publications, outcomes, and receipts that
+ * generated optimistic and sync histories expose, checked at every step on the
+ * core production path. It owns `src/transactions.ts` and
+ * `src/collection/state.ts`.
+ *
+ * ```ts
+ * tx.mutate(() => collection.update(1, patch)) // → the optimistic row, visible in the same tick
+ * commit()                                     // → while a mutation persists, accepted and queued, not yet visible
+ * tx.commit()                                  // → drops its optimistic state in the publication that applies the queued sync transactions
+ * tx.when(`settled`)                           // → settles after that publication
+ * ```
+ *
  * The laws are the ones the optimistic-history module states: an optimistic
  * mutation is visible in the tick that makes it; a sync transaction committed
  * while a mutation persists is accepted and queued, and applies in the
@@ -22,6 +34,7 @@
  * that still drive `runOptimisticHistory` with fixed histories (coverage map).
  */
 import { oracleProperty } from './oracle-property.js'
+import { corruptAt } from './conformance/trace-edits.js'
 import {
   checkOptimisticHistory,
   optimisticHistory,
@@ -35,6 +48,7 @@ import {
 import type {
   HistoryRow,
   OptimisticHistory,
+  OptimisticObservation,
   OptimisticStep,
 } from './optimistic-history-oracle.js'
 
@@ -251,5 +265,16 @@ oracleProperty({
   reached: optimisticHistoryReach,
   driver: optimisticHistoryDriver(),
   check: checkOptimisticHistory,
-  calibrations: optimisticHistoryCalibrations,
+  calibrations: [
+    ...optimisticHistoryCalibrations,
+    {
+      name: `visible rows with a wrong public size`,
+      law: `rows`,
+      history: { fixed: `one confirmation for repeated queued writes` },
+      corrupt: corruptAt<OptimisticObservation>(`initial`, (seen) => ({
+        ...seen,
+        size: seen.size + 1,
+      })),
+    },
+  ],
 })

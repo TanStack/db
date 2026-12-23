@@ -1,4 +1,19 @@
-/** Each real host applies the same native page-admission model and check. */
+/**
+ * This oracle owns native PowerSync's promise for SQLite pages that its
+ * schema decodes or refuses, checked after the source batch, and for when a
+ * local mutation settles, checked on its settlement. It owns the production
+ * entries that each receiving host passes as `owns`.
+ *
+ * ```ts
+ * collection.preload()                               // → earlier accepted pages stay; the refused page adds no rows
+ *                                                    // → rejects, when an initial eager page is refused
+ *                                                    // → keeps a ready source's rows with a terminal sync error, when a live page is refused
+ * collection.update(key, (row) => { row.value = 2 }) // → fulfills only after its own Collection stages the SQLite operation
+ *                                                    // → rejects, not waits, when fatal decoder refusal stops the sync run
+ * ```
+ *
+ * Each real host applies the same native page-admission model and check.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
   legalNativeMutationHistory,
@@ -48,6 +63,14 @@ export function registerNativeBatchDecode(
             refusalIndex:
               position === `first` ? 0 : position === `middle` ? 1 : 2,
             hydrateAfterRefusal: true,
+          }
+        } else if (state === `initial requested refusal return held`) {
+          built = {
+            ...built,
+            mode: `on-demand`,
+            phase: `initial`,
+            outcome: h.outcome === `valid` ? `issues` : h.outcome,
+            holdNativeReturn: true,
           }
         } else if (state.includes(`:`)) {
           const [mode, phase, outcome] = state.split(`:`)
@@ -105,6 +128,23 @@ export function registerNativeBatchDecode(
       runs: 12,
       fixedSeeds: [2377],
       fixed: [
+        {
+          name: `requested initial refusal after an accepted page`,
+          history: {
+            mode: `on-demand`,
+            phase: `initial`,
+            outcome: `throw`,
+            count: 2,
+            batchSize: 1,
+            refusalIndex: 1,
+            transformKeys: false,
+            overlap: false,
+            coordinate: 59837,
+            epoch: 771724215256,
+            hydrateAfterRefusal: false,
+            holdNativeReturn: true,
+          },
+        },
         {
           name: `valid native transformed pages`,
           history: {
@@ -198,6 +238,27 @@ export function registerNativeBatchDecode(
       return pass
     },
     calibrations: [
+      ...([`fulfilled`, `pending`, `lost cause`] as const).map((fault) => ({
+        name: `held native rejection reports ${fault}`,
+        history: { fixed: `requested initial refusal after an accepted page` },
+        law: `native batch decoding`,
+        difference:
+          fault === `lost cause`
+            ? `loading refusal lost its cause`
+            : `refusal crossed the wrong loading boundary`,
+        corrupt: (trace: ReadonlyArray<Observation>) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `after native source batch`) return entry
+            const value = entry.value as NativeDecodeObservation
+            return {
+              ...entry,
+              value:
+                fault === `lost cause`
+                  ? { ...value, rejectedCauseMatches: false }
+                  : { ...value, load: fault },
+            }
+          }),
+      })),
       {
         name: `partial SQL page publication is rejected`,
         history: { fixed: `valid native transformed pages` },

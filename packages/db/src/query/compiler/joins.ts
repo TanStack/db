@@ -20,20 +20,20 @@ import { getParentContextIdentity } from '../equality-value-identity.js'
 import { ensureCollectionIndexForField } from '../../indexes/index-runtime.js'
 import { validateJoinConditions } from '../join-conditions.js'
 import {
-  Value as ValClass,
   collectPropRefs,
   getFromSources,
   getPropRefSourceAlias,
   requireCollectionSource,
 } from '../ir.js'
 import { SubsetDemandController } from '../live/subset-demand-controller.js'
+import { unwrapValue } from './select.js'
 import { compileExpression } from './evaluators.js'
 import { getLazyLoadTargets } from './lazy-targets.js'
 import { queriesMatchForCaching } from './query-equivalence.js'
 import {
   INCLUDES_PUBLIC_KEY,
   attachRouteMetadataToResult,
-  getNamespacedRouteMetadata,
+  getRouteMetadata,
   mergeSourceContext,
   wrapInputRow,
 } from './route-metadata.js'
@@ -81,6 +81,8 @@ export type LazyDemandPlan = {
 export type LazyCollectionCallbacks = {
   plans?: Array<LazyDemandPlan>
   setDemand?: (plan: LazyDemandPlan, keys: Set<unknown>) => void
+  /** @internal Trusted receivers promise not to mutate the demand Set. */
+  readonlyKeys?: true
 }
 
 type JoinInputValue = [
@@ -93,11 +95,10 @@ let nextLazyDemandPlanId = 0
 
 function getRouteJoinKey(
   row: NamespacedRow,
-  source: string,
   equalityKey: unknown,
   valueIdentity: ValueIdentity,
 ): string {
-  const route = getNamespacedRouteMetadata(row, source)
+  const route = getRouteMetadata(row)
   return serializeValue([
     valueIdentity.equality(route?.correlationKey),
     getParentContextIdentity(route?.parentContext ?? null),
@@ -108,7 +109,6 @@ function getRouteJoinKey(
 function keyJoinInput(
   originalKey: unknown,
   row: NamespacedRow,
-  source: string,
   side: `main` | `joined`,
   expressions: Array<(row: NamespacedRow) => unknown>,
   routeJoinedSource: boolean,
@@ -135,7 +135,7 @@ function keyJoinInput(
   input[2] = value
   return [
     routeJoinedSource
-      ? getRouteJoinKey(row, source, key, valueIdentity)
+      ? getRouteJoinKey(row, key, valueIdentity)
       : serializeValue(key),
     input,
   ]
@@ -297,7 +297,6 @@ export function processJoins(
         keyJoinInput(
           currentKey,
           namespacedRow,
-          mainSource,
           `main`,
           compiledMainExpressions,
           routeJoinedSource,
@@ -316,7 +315,6 @@ export function processJoins(
             metadata as RowMetadata | null | undefined,
             routeJoinedSource || joinClause.from.type === `queryRef`,
           ),
-          joinedSource,
           `joined`,
           compiledJoinedExpressions,
           routeJoinedSource,
@@ -377,18 +375,14 @@ export function processJoins(
           string,
           { key: unknown; weight: number }
         >()
+        let activeDemandKeys = new Set<unknown>()
 
         const activePipeline =
           activeSource === `main` ? mainPipeline : joinedPipeline
 
         for (const target of lazyTargets) {
-          const fieldName = target.path[0]
-          if (fieldName) {
-            ensureCollectionIndexForField(
-              fieldName,
-              target.path,
-              target.collection,
-            )
+          if (target.path[0]) {
+            ensureCollectionIndexForField(target.path, target.collection)
           }
         }
 
@@ -398,6 +392,9 @@ export function processJoins(
           [key: string, value: JoinInputValue]
         > = activePipeline.pipe(
           tap((data) => {
+            // Crossing zero twice restores the batch's original membership.
+            // Only keys with a net positivity change invalidate the cached Set.
+            const changedKeys = new Set<string>()
             for (const [
               [joinKey, [, , joinValue]],
               weight,
@@ -405,6 +402,9 @@ export function processJoins(
               if (joinValue == null) continue
               const previous = demandWeights.get(joinKey)
               const nextWeight = (previous?.weight ?? 0) + weight
+              if ((previous?.weight ?? 0) > 0 !== nextWeight > 0) {
+                if (!changedKeys.delete(joinKey)) changedKeys.add(joinKey)
+              }
               if (nextWeight === 0) {
                 demandWeights.delete(joinKey)
               } else {
@@ -415,14 +415,22 @@ export function processJoins(
               }
             }
 
-            const keys = new Set(
-              [...demandWeights.values()]
-                .filter(({ weight }) => weight > 0)
-                .map(({ key }) => key),
-            )
+            if (changedKeys.size > 0) {
+              const nextKeys = new Set<unknown>()
+              for (const entry of demandWeights.values()) {
+                if (entry.weight > 0) nextKeys.add(entry.key)
+              }
+              activeDemandKeys = nextKeys
+            }
             for (let index = 0; index < lazyTargets.length; index++) {
               const target = lazyTargets[index]!
-              callbacks[target.sourceId]?.setDemand?.(demandPlans[index]!, keys)
+              const targetCallbacks = callbacks[target.sourceId]
+              targetCallbacks?.setDemand?.(
+                demandPlans[index]!,
+                targetCallbacks.readonlyKeys
+                  ? activeDemandKeys
+                  : new Set(activeDemandKeys),
+              )
             }
           }),
         )
@@ -637,19 +645,17 @@ export function processSource(
               metadata,
             ],
           ] = data
-          if (sourceKind === `join` && !parentKeyStream) {
-            return [key, value, metadata] as unknown as InputRow
-          }
+          const result = sourceKind === `from` ? unwrapValue(value) : value
           return [
             key,
-            attachRouteMetadataToResult(
-              sourceKind === `from` && value instanceof ValClass
-                ? value.value
-                : value,
-              correlationKey,
-              parentContext,
-              publicKey,
-            ),
+            parentKeyStream
+              ? attachRouteMetadataToResult(
+                  result,
+                  correlationKey,
+                  parentContext,
+                  publicKey,
+                )
+              : result,
             metadata,
           ] as unknown as InputRow
         }),
@@ -671,10 +677,27 @@ export function processSource(
 
 // JSON prints non-finite numbers as null, the missing-side marker. An object
 // never collides with a source key, which is a string or a number.
-function encodeNonFiniteKey(_: string, value: unknown): unknown {
+function encodeNonFiniteKey(value: unknown): unknown {
   return typeof value === `number` && !Number.isFinite(value)
     ? { number: String(value) }
     : value
+}
+
+// Raw compileQuery streams can carry nested keys, including values returned
+// by toJSON. Keep the recursive encoding there. Collection keys and absent
+// outer sides need only the two top-level conversions.
+function needsKeyReplacer(key: unknown): boolean {
+  return typeof key === 'object' || typeof key === 'function'
+}
+
+function joinKeyPair(main: unknown, joined: unknown): string {
+  if (Number.isFinite(main) && Number.isFinite(joined))
+    return `[${main},${joined}]`
+  if (needsKeyReplacer(main) || needsKeyReplacer(joined))
+    return JSON.stringify([main, joined], (_, value: unknown) =>
+      encodeNonFiniteKey(value),
+    )
+  return JSON.stringify([encodeNonFiniteKey(main), encodeNonFiniteKey(joined)])
 }
 
 function processJoinResults(
@@ -705,37 +728,24 @@ function processJoinResults(
         if (joinedNamespacedRow)
           mergedNamespacedRow[joinedSource] = joinedNamespacedRow[joinedSource]!
         else delete mergedNamespacedRow[joinedSource]
-        mergeSourceContext(
-          mergedNamespacedRow,
-          mainNamespacedRow,
-          joinedNamespacedRow,
-        )
+        if (mainNamespacedRow && joinedNamespacedRow)
+          mergeSourceContext(mergedNamespacedRow, joinedNamespacedRow)
 
         // Combine the main and joined keys without ambiguity: keys may contain
         // delimiters, numbers and strings may print alike, and a missing outer
         // side encodes as null, which no source key can be.
-        const resultKey = JSON.stringify(
-          [mainKey ?? null, joinedKey ?? null],
-          encodeNonFiniteKey,
-        )
+        const resultKey = joinKeyPair(mainKey, joinedKey)
 
         // A join contributes one row per pair, including an absent outer side.
         // Inherited source keys name only one member of that pair.
         if (parentRouted)
-          mergedNamespacedRow[INCLUDES_PUBLIC_KEY] = JSON.stringify(
-            [
-              (mainNamespacedRow as Record<PropertyKey, unknown> | undefined)?.[
-                INCLUDES_PUBLIC_KEY
-              ] ??
-                mainKey ??
-                null,
-              (
-                joinedNamespacedRow as Record<PropertyKey, unknown> | undefined
-              )?.[INCLUDES_PUBLIC_KEY] ??
-                joinedKey ??
-                null,
-            ],
-            encodeNonFiniteKey,
+          mergedNamespacedRow[INCLUDES_PUBLIC_KEY] = joinKeyPair(
+            (mainNamespacedRow as Record<PropertyKey, unknown> | undefined)?.[
+              INCLUDES_PUBLIC_KEY
+            ] ?? mainKey,
+            (joinedNamespacedRow as Record<PropertyKey, unknown> | undefined)?.[
+              INCLUDES_PUBLIC_KEY
+            ] ?? joinedKey,
           )
         return [resultKey, mergedNamespacedRow] as [string, NamespacedRow]
       }),

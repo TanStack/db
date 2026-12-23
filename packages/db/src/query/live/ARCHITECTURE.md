@@ -704,7 +704,8 @@ Inline modes are reductions over the rows in one active bucket:
 - `singleton`: choose the first row under the total order;
 - `concat`: total-order the rows and concatenate their scalar values.
 
-A total order is the query's order keys followed by a deterministic stable
+The [sorting law](../../../../../docs/guides/sorting.md#what-a-tie-means) permits ties on all authored terms.
+For materialization, a total order is the query's order keys followed by a deterministic stable
 tie-breaker, normally the child public key. An order-only change is a
 bucket-value change for arrays, singletons, concatenation, and Collection
 layout.
@@ -1043,19 +1044,11 @@ Each authored sort expression in ordered on-demand pagination has one supported
 non-nullish value type. Null and undefined may accompany that type. This is the
 declared source domain, not a property inferred from one acquired page. Existing
 configured string collation and supported value semantics remain.
-Its resolved sort comparison must define a consistent total preorder on that
-domain. Comparison-zero is sort equivalence, strict comparison is transitive,
-and exactly one of less, equal or greater holds for each non-nullish pair.
-Comparison-equal values therefore have identical comparison signs against every
-other domain value in either argument position. This follows the maintainer's
-[SQL ordering direction](../../../../../docs/contributing/oracle-reviews/2026-12-02-sql-sort-consistency.md),
-which maps PostgreSQL and SQLite's common comparison requirements. It imports
-no SQL type/coercion system, changes no fully loaded local-query behavior, and
-requires no runtime validator, rejection or fallback policy. The
-[November 30 contract decision](../../../../../docs/contributing/oracle-reviews/2026-11-30-ordered-pagination-contract.md)
-(`ordered-pagination-contract-2026-11-30`) establishes the homogeneous-source-domain
-precondition; it
-requires neither runtime homogeneity detection nor a new fallback policy.
+The [sorting law](../../../../../docs/guides/sorting.md) requires a consistent
+total preorder over that whole domain. Comparison-zero defines sort equivalence.
+The [November 30 decision](../../../../../docs/contributing/oracle-reviews/2026-11-30-ordered-pagination-contract.md)
+and [SQL comparison decision](../../../../../docs/contributing/oracle-reviews/2026-12-02-sql-sort-consistency.md)
+require neither runtime validation nor a new fallback policy.
 
 Core constructs cursors only from the leading order column. A direct
 `requestLimitedSnapshot()` call with a nonempty `minValues` must supply one
@@ -2056,7 +2049,10 @@ every row before the top-K (a recorded limit).
     leaves it. A live query takes its sources'
     worst status until its initial-query readiness (`crashed` over `error`
     over `loading`). After it, only `crashed` propagates: a query cannot keep
-    serving rows from a Collection that cannot serve reads. Every other
+    serving rows from a Collection that cannot serve reads, so the rows it
+    holds stay without updating. A live query created over a source that is
+    already at `error` or `crashed` takes that status with no rows; nothing
+    reloads the source for it. Every other
     problem after initial-query readiness, including an on-demand source
     whose own first load fails then, leaves the query's status and rows
     alone and shows on the node that owns it. A source's `reportError()` is

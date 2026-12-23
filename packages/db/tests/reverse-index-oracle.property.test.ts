@@ -1,24 +1,17 @@
-import { fc } from '@fast-check/vitest'
-import { createCollection } from '../src/collection/index.js'
-import { BTreeIndex } from '../src/indexes/btree-index.js'
-import { ReverseIndex } from '../src/indexes/reverse-index.js'
-import { PropRef } from '../src/query/ir.js'
-import { findIndexForField } from '../src/utils/index-optimization.js'
-import { differs, oracleProperty, pass, violation } from './oracle-config.js'
-import { withOracleCleanup } from './oracle-cleanup.js'
-import type {
-  IndexOperation,
-  IndexReader,
-  RangeOperation,
-} from '../src/indexes/base-index.js'
-import type {
-  ConstructedHistory,
-  Observation,
-  Verdict,
-} from './oracle-config.js'
-
 /**
  * # Does a reversed index read in its query's order, in bounded work?
+ *
+ * This oracle owns `ReverseIndex`'s promise to an ordered query that reads an
+ * index in the opposite direction, checked on the keys each read returns and
+ * the filter calls it makes. It owns `src/indexes/reverse-index.ts`.
+ *
+ * ```ts
+ * reader.takeFromStart(n, filter)  // → the first n accepted keys in the query's order, nullish values at its null end
+ * reader.take(n, from, filter)     // → the first n accepted keys whose value comes strictly after from
+ *                                  // → filter calls on non-null keys only up to the n-th accepted key
+ * new ReverseIndex(index)          // → the original index's plain reversed walk, as earlier releases read it
+ * reader.lookup(operation, value)  // → the keys satisfying the query-order predicate, when supports(operation) is true
+ * ```
  *
  * A query whose direction is opposite to an index's reads that index through
  * `ReverseIndex`. The factory matches the index's physical null placement to
@@ -83,6 +76,24 @@ import type {
  *   witness orders a collection through an index that advertises only range
  *   operations.
  */
+import { fc } from '@fast-check/vitest'
+import { createCollection } from '../src/collection/index.js'
+import { BTreeIndex } from '../src/indexes/btree-index.js'
+import { ReverseIndex } from '../src/indexes/reverse-index.js'
+import { PropRef } from '../src/query/ir.js'
+import { findIndexForField } from '../src/utils/index-optimization.js'
+import { differs, oracleProperty, pass, violation } from './oracle-config.js'
+import { withOracleCleanup } from './oracle-cleanup.js'
+import type {
+  IndexOperation,
+  IndexReader,
+  RangeOperation,
+} from '../src/indexes/base-index.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  Verdict,
+} from './oracle-config.js'
 
 type Value = number | null | undefined
 type Entry = [key: number, value: Value]

@@ -1,30 +1,17 @@
-import { fc } from '@fast-check/vitest'
-import { afterEach, expect, vi } from 'vitest'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import { openBrowserWASQLiteOPFSDatabase } from '../src/opfs-database'
-import {
-  ControlledWorker,
-  cleanupEnvironment,
-  expectDisposed,
-  installEnvironment,
-  track,
-} from './opfs-page-lifecycle-harness'
-import type {
-  ReleaseDirection,
-  RequestKind,
-  Settlement,
-  TerminalEventType,
-  TrackedResult,
-} from './opfs-page-lifecycle-harness'
-import type { BrowserOPFSWorkerErrorCode } from '../src/opfs-worker-protocol'
 /**
  * # Who owns an OPFS worker when the browser page leaves?
+ *
+ * This oracle owns the OPFS connection's page and worker ownership under
+ * jsdom, checked on every request's settlement, the listeners, and worker
+ * termination. It owns `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`.
+ *
+ * ```ts
+ * database.execute(sql) // → settles exactly once
+ *                       // → rejects and the worker terminates, when the page fires pagehide first
+ *                       // → is refused without reaching the worker, once close has started
+ * database.close()      // → a concurrent close shares its outcome; work still pending when it settles rejects with AbortError
+ *                       // → rejects with that event's failure, when pagehide or a Worker terminal event happens during close
+ * ```
  *
  * A database request, open deadline, caller abort, pagehide, worker response,
  * terminal worker event, and close can race. Every accepted request must settle
@@ -62,6 +49,32 @@ import type { BrowserOPFSWorkerErrorCode } from '../src/opfs-worker-protocol'
  * opfs-open-outcome-oracle.ts owns how an open settles across asset lookup,
  * worker start, WASM load, and initialization, with jsdom and Chromium drivers.
  */
+import { fc } from '@fast-check/vitest'
+import { afterEach, expect, vi } from 'vitest'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import { openBrowserWASQLiteOPFSDatabase } from '../src/opfs-database'
+import {
+  ControlledWorker,
+  cleanupEnvironment,
+  expectDisposed,
+  installEnvironment,
+  track,
+} from './opfs-page-lifecycle-harness'
+import type {
+  ReleaseDirection,
+  RequestKind,
+  Settlement,
+  TerminalEventType,
+  TrackedResult,
+} from './opfs-page-lifecycle-harness'
+import type { BrowserOPFSWorkerErrorCode } from '../src/opfs-worker-protocol'
+
 type Database = Awaited<ReturnType<typeof openBrowserWASQLiteOPFSDatabase>>
 type DeliveryStage =
   | `pagehide-before-response-production`

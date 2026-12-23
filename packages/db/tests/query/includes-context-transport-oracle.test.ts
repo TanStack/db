@@ -1,3 +1,62 @@
+/**
+ * # How can a parent value cross a nested query without becoming user data?
+ *
+ * This oracle owns how a correlated include carries its parent's values
+ * through nested query boundaries, checked on the public rows, callbacks and
+ * included values at each checkpoint. It owns `createLiveQueryCollection` and
+ * `createCollection`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ parent }).select(({ parent }) => ({
+ *   children: toArray(q.from({ child }).where(({ child }) => eq(child.group, parent.group))),
+ * })))
+ *   // → each parent's children follow its own values across filters, projections, joins, aggregates, unions, QueryRefs and windows
+ *   // → two parents keep separate routes, even when they share child rows
+ *   // → the Collection, toArray and materialize forms publish the same values
+ *   // → after a parent or child update, values computed only from the current public sources
+ *   // → rows and callbacks never show the private route metadata
+ * ```
+ *
+ * Contract authority: `packages/db/src/query/live/ARCHITECTURE.md`, especially
+ * Route-context transport and normative route, nested-propagation, and
+ * publication laws.
+ *
+ * A correlated include needs values from its lexical parent. The compiler
+ * carries that route context through filters, projections, joins, aggregates,
+ * unions, query references, and windows. The context is internal compiler
+ * metadata. User callbacks and query results must never see it.
+ *
+ * This oracle states five laws:
+ *
+ * 1. Every supported query boundary preserves the parent correlation.
+ * 2. Different parents keep different routes, even when they share child rows.
+ * 3. Collection, `toArray`, and `materialize` produce the same public values.
+ * 4. Parent and child updates recompute only from the current public sources.
+ * 5. Private route metadata never leaks through rows, callbacks, symbols,
+ *    opaque objects, cycles, or adversarial property names.
+ *
+ * One reference compiler would repeat the production compiler and risk the
+ * same bugs. This file instead declares a grammar of transport boundaries.
+ * Each grammar family has a small JavaScript model for its own result. The
+ * production side compiles the matching live query and crosses the full
+ * boundary. The suite expands the grammar across three materialization forms
+ * and three checkpoints for 819 explicit observations. The public-field family
+ * adds 1200 observations across five admission stages and four receiving paths.
+ * This finite matrix does
+ * not establish arbitrary query structures, values, or update histories.
+ *
+ * This suite owns route-context transport and public-data hygiene. The temporal
+ * oracle owns demand lifetime. The publication oracle owns coherent callbacks.
+ * The Collection oracle owns facade identity and retirement.
+ *
+ * The fixed path witnesses, which check dotted and nested parent fields and
+ * distinct include result paths, are unit tests in
+ * `includes-context-transport.test.ts`. They model a property path as its
+ * sequence of segments: a parent field named `a.b` and a nested field `a.b`
+ * are distinct values, as are a dotted ancestor alias and two ordinary path
+ * segments. These fixed fixtures do not claim arbitrary path segments or
+ * materialization forms beyond the displayed `toArray` queries.
+ */
 import { describe, expect } from 'vitest'
 import { expectRowSnapshot } from '../conformance/row-snapshot-oracle.js'
 import {
@@ -88,50 +147,6 @@ import type {
   MaterializationForm,
   MaterializedForms,
 } from './includes-context-transport-helpers.js'
-
-/**
- * # How can a parent value cross a nested query without becoming user data?
- *
- * Contract authority: `packages/db/src/query/live/ARCHITECTURE.md`, especially
- * Route-context transport and normative route, nested-propagation, and
- * publication laws.
- *
- * A correlated include needs values from its lexical parent. The compiler
- * carries that route context through filters, projections, joins, aggregates,
- * unions, query references, and windows. The context is internal compiler
- * metadata. User callbacks and query results must never see it.
- *
- * This oracle states five laws:
- *
- * 1. Every supported query boundary preserves the parent correlation.
- * 2. Different parents keep different routes, even when they share child rows.
- * 3. Collection, `toArray`, and `materialize` produce the same public values.
- * 4. Parent and child updates recompute only from the current public sources.
- * 5. Private route metadata never leaks through rows, callbacks, symbols,
- *    opaque objects, cycles, or adversarial property names.
- *
- * One reference compiler would repeat the production compiler and risk the
- * same bugs. This file instead declares a grammar of transport boundaries.
- * Each grammar family has a small JavaScript model for its own result. The
- * production side compiles the matching live query and crosses the full
- * boundary. The suite expands the grammar across three materialization forms
- * and three checkpoints for 819 explicit observations. The public-field family
- * adds 1200 observations across five admission stages and four receiving paths.
- * This finite matrix does
- * not establish arbitrary query structures, values, or update histories.
- *
- * This suite owns route-context transport and public-data hygiene. The temporal
- * oracle owns demand lifetime. The publication oracle owns coherent callbacks.
- * The Collection oracle owns facade identity and retirement.
- *
- * The fixed path witnesses, which check dotted and nested parent fields and
- * distinct include result paths, are unit tests in
- * `includes-context-transport.test.ts`. They model a property path as its
- * sequence of segments: a parent field named `a.b` and a nested field `a.b`
- * are distinct values, as are a dotted ancestor alias and two ordinary path
- * segments. These fixed fixtures do not claim arbitrary path segments or
- * materialization forms beyond the displayed `toArray` queries.
- */
 
 // The route-context grammar (checkpoints, routeContextGrammar, grammarCells,
 // and grammarCellName) lives in includes-context-transport-model-oracle.ts.

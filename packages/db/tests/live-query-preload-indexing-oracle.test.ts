@@ -1,4 +1,14 @@
 /**
+ * This oracle owns the index admission of an explicit DbClient preload, checked
+ * on the synchronous result of `client.preloadLiveQuery(config)` and on the
+ * prior preload a later call returns. It owns `DbClient.preloadLiveQuery`.
+ *
+ * ```ts
+ * client.preloadLiveQuery({ query, autoIndex: `eager` })                      // → throws, with no defaultIndexType
+ * client.preloadLiveQuery({ query, autoIndex: `eager`, defaultIndexType })    // → admitted, a promise
+ * client.preloadLiveQuery(firstConfig) // → the original promise, pending or settled, after another call was rejected
+ * ```
+ *
  * Every explicit DbClient preload declaration obeys Collection's eager-index
  * constructor requirement, including warm reuse. Authority: maintainer's
  * preload-admission decision in the PR #2314 review, 2026-10-30. A rejected

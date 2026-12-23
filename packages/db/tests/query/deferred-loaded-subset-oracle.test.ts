@@ -1,6 +1,21 @@
 /**
  * # A deferred window over a held subset publishes without provider work
  *
+ * This oracle owns when a live query with no subscriber or preload publishes
+ * rows its on-demand source already holds, checked on the query's status, rows
+ * and `isLoadingSubset`, and on the provider calls, before and after its first
+ * subscriber. It owns `src/collection/subscription.ts`,
+ * `src/collection/sync.ts` and `src/query/live/ordered-source-loader.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection({ startSync: true, query: (q) => q.from({ row }).orderBy(({ row }) => row.rank).limit(3) })
+ *                                 // → status 'ready' with the window's rows and no loadSubset call, when isSubsetLoaded(options) returns true
+ *                                 // → unpublished, with no loadSubset call, when the hook is absent, throws or returns anything but true
+ *                                 // → publishes with no loadSubset call of its own, when a peer's load or pushed rows make the hook return true
+ * live.subscribeChanges(callback) // → starts loadSubset, even for a window that is already published
+ * live.isLoadingSubset            // → false once the source is ready and the hook returns true for the window
+ * ```
+ *
  * ## Contract
  *
  * `query/live/ARCHITECTURE.md`, "Deferred acquisition": a live query with no

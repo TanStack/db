@@ -1,3 +1,44 @@
+/**
+ * This oracle owns the promise that query identity follows compiled output,
+ * checked on the output bags that compiled queries and live-query Collections
+ * publish. It owns `getQueryIdentity`, `getLoadSubsetDemandKey`,
+ * `queriesMatchForCaching`, `getEqualityValueIdentity`, `compileQuery`,
+ * `compileExpression`, `processSelect`, `createCollection` and
+ * `createLiveQueryCollection`.
+ *
+ * ```ts
+ * getQueryIdentity(a) === getQueryIdentity(b)          // → only when both compile to the same output bag, lexical keys and multiplicity included
+ * createLiveQueryCollection({ query: (q) => q.from(...).select(...) }) // → each selected field is own enumerable data; no inherited setter runs
+ * eq(left, right)                                      // → D2 keys, operand identity and the predicate agree with the declared equality of the values
+ * q.innerJoin({ right }, (r) => and(eq(...), eq(...))) // → every equality kept; a changed operand changes the output and the identity
+ * ```
+ *
+ * Query identity may erase syntax only when compiled output stays observable-
+ * equivalent.
+ *
+ * The model builds pairs of query IRs across explicit projection, nested query,
+ * implicit join/union, and empty grouping forms. Fresh D2 graphs materialize
+ * both queries over the same finite source rows. Equal identity is permitted
+ * only when complete output bags—including lexical keys and multiplicity—match;
+ * output-sensitive aliases remain part of identity.
+ *
+ * For an explicit join, an IR.Select field may hold a ConditionalSelect.
+ * Copying its public fields preserves its branches. Both the instance and
+ * the copy must publish the selected value after each graph run. Only the
+ * conditional node is copied. User records and literal values stay data.
+ * A separate live projection below checks inherited names on public rows.
+ *
+ * Result mutants remove peers, collapse identity, corrupt aliases or weights,
+ * and require the checker to fail. This calibrates the implication that matters:
+ * equal QueryIdentity implies equal compiled results, not merely equal hashes.
+ *
+ * Equality-value identity (D2 keyed state) and equality-operand identity
+ * (query IR) must partition supported values alike. The value-pair grammar
+ * declares expected equality independently, then checks both identity paths
+ * at key construction. Hand-written pairs and their public group rows are
+ * ordinary tests in identity-output-shape.test.ts. This law does not claim
+ * that SQL NULL matches a row.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { Temporal } from 'temporal-polyfill'
@@ -16,51 +57,34 @@ import { queriesMatchForCaching } from '../../src/query/compiler/query-equivalen
 import { getQueryIdentity } from '../../src/query/ir-stable-identity.js'
 import {
   CollectionRef,
+  ConditionalSelect,
   Func,
   PropRef,
   QueryRef,
   UnionFrom,
+  Value,
 } from '../../src/query/ir.js'
 import { withHistoryCleanup } from '../optimistic-history-oracle.js'
-import { oracleProperty, pass, violation } from '../oracle-config.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
-import { mockSyncCollectionOptions } from '../utils.js'
+import { asProductionError } from '../oracle-error-observation.js'
+import { mockSyncCollectionOptions, withOracleCleanup } from '../utils.js'
 import { observeEqualityPartition } from './identity-output-shape-support.js'
 import type { EqualityPair } from './identity-output-shape-support.js'
 import type { Observation, Verdict } from '../oracle-config.js'
 import type { CollectionImpl } from '../../src/collection/index.js'
 import type { QueryIR } from '../../src/query/ir.js'
 
-/**
- * Query identity may erase syntax only when compiled output stays observable-
- * equivalent.
- *
- * The model builds pairs of query IRs across explicit projection, nested query,
- * implicit join/union, and empty grouping forms. Fresh D2 graphs materialize
- * both queries over the same finite source rows. Equal identity is permitted
- * only when complete output bags—including lexical keys and multiplicity—match;
- * output-sensitive aliases remain part of identity.
- *
- * Result mutants remove peers, collapse identity, corrupt aliases or weights,
- * and require the checker to fail. This calibrates the implication that matters:
- * equal QueryIdentity implies equal compiled results, not merely equal hashes.
- *
- * Equality-value identity (D2 keyed state) and equality-operand identity
- * (query IR) must partition supported values alike. The value-pair grammar
- * declares expected equality independently, then checks both identity paths
- * at key construction. Hand-written pairs and their public group rows are
- * ordinary tests in identity-output-shape.test.ts. This law does not claim
- * that SQL NULL matches a row.
- */
-
 type User = { id: number; label: string }
 type Post = { id: number; userId: number; title: string }
 type Row = User | Post
+const conditions = ['explicit-match', 'explicit-default'] as const
 type Form =
+  | (typeof conditions)[number]
   | 'explicit-join'
   | 'explicit-nested'
   | 'implicit-join'
@@ -73,6 +97,7 @@ type ResultMutant =
   | 'shared-wrong-output'
   | 'fractional-weight'
 const forms: Array<Form> = [
+  ...conditions,
   'explicit-join',
   'explicit-nested',
   'implicit-join',
@@ -154,7 +179,20 @@ async function driveShapes(
     { id: 11, userId: 1, title: 'same title' },
     { id: 12, userId: 99, title: 'orphan' },
   ]
-  const makeQuery = (userAlias: string, postAlias: string) => {
+  const makeQuery = (userAlias: string, postAlias: string, copy = false) => {
+    // Both conditional forms mean "return the current label". The unused
+    // branch returns a number, distinguishable even from an empty label.
+    const labelField = () => {
+      const field = new PropRef([userAlias, 'label'])
+      if (form !== 'explicit-match' && form !== 'explicit-default') return field
+      const matches = form === 'explicit-match'
+      const other = new Value(99)
+      const node = new ConditionalSelect(
+        [{ condition: new Value(matches), value: matches ? field : other }],
+        matches ? other : field,
+      )
+      return copy ? { ...node } : node
+    }
     const user = new CollectionRef(
       users as unknown as CollectionImpl,
       userAlias,
@@ -197,11 +235,11 @@ async function driveShapes(
                     ]),
                   },
                 ],
-                ...(form === 'explicit-join'
+                ...(form.startsWith('explicit')
                   ? {
                       select: {
                         userId: new PropRef([userAlias, 'id']),
-                        label: new PropRef([userAlias, 'label']),
+                        label: labelField(),
                         title: new PropRef([postAlias, 'title']),
                       },
                     }
@@ -275,8 +313,15 @@ async function driveShapes(
     () => {
       // Always compile and run both forms; identity never chooses the driver.
       const left = makeQuery(aliases[0], aliases[1])
-      const right = makeQuery(aliases[2], aliases[3])
+      const right = makeQuery(aliases[2], aliases[3], true)
       const initialOutputs = [left.send(), right.send()]
+      const field = right.query.select?.label
+      if (
+        field &&
+        Object.getPrototypeOf(field) === Object.prototype &&
+        field.type === 'conditionalSelect'
+      )
+        observe('reach', form)
       const identities = [
         getQueryIdentity(left.query),
         getQueryIdentity(right.query),
@@ -388,7 +433,7 @@ oracleProperty({
   law: {
     statement: `Query identity erases aliases only when complete compiled output bags agree, including lexical keys and multiplicity.`,
     authority: `The query identity and compiled output shape contract stated above; expectedShapeRows independently predicts both initial and updated bags.`,
-    limits: `The original five query forms, six safe alias names, bounded labels and finite source rows; no arbitrary cache history or framework scheduling claim.`,
+    limits: `Seven forms including a shallow copy of a conditional with constructed operands, six safe alias names, bounded labels and finite source rows; no arbitrary cache history or framework scheduling claim.`,
   },
   owns: [
     'src/collection/index.ts#createCollection',
@@ -404,8 +449,16 @@ oracleProperty({
     arbitrary: shapeHistories,
     runs: 60,
     fixedSeeds: [101600],
-    states: [],
-    constructed: [],
+    states: [...conditions],
+    constructed: conditions.map((form) => ({
+      name: form,
+      enters: [form],
+      build: ([, aliases, label]: ShapeHistory): ShapeHistory => [
+        form,
+        aliases,
+        label,
+      ],
+    })),
     // Every form with the base aliases and label, which the calibrations
     // below also corrupt.
     fixed: forms.map((form) => ({
@@ -440,6 +493,9 @@ oracleProperty({
   ).map((mutant) => ({
     name: `rejects captured ${mutant} against independent results`,
     law: `compiled output shape`,
+    history: {
+      fixed: `preserves full results and multiplicity for ${mutant === 'missing-peer' ? 'explicit-join' : 'implicit-join'}`,
+    },
     driver: ([form, aliases, label]: ShapeHistory, observe) =>
       driveShapes(
         form,
@@ -451,6 +507,167 @@ oracleProperty({
           : undefined,
       ),
   })),
+})
+
+// The live-query guide's Select and Rename fields examples promise an own
+// result field for each authored alias. Installation happens after query
+// construction so only evaluation sees the inherited property. The source
+// never has this alias. A fresh descriptor is scoped to this one live query.
+const inherited = ['writable', 'setter', 'getter'] as const
+const shapes = ['flat', 'nested'] as const
+const inheritedFields = fc.record({
+  descriptor: fc.constantFrom(...inherited),
+  shape: fc.constantFrom(...shapes),
+  value: fc.integer(),
+})
+type FieldHistory = {
+  descriptor: (typeof inherited)[number]
+  shape: (typeof shapes)[number]
+  value: number
+}
+const fieldLaw = 'query-identity.inherited-fields'
+oracleProperty({
+  id: fieldLaw,
+  law: {
+    statement:
+      'Each selected field is own enumerable data and never invokes an inherited setter.',
+    authority:
+      'Live query guide, Select and Rename fields. Core source-field and destination preservation in oracle-coverage.md.',
+    limits:
+      'Core live queries with one flat or nested alias, at preload and one synced update.',
+  },
+  owns: ['src/query/compiler/select.ts#processSelect'],
+  histories: {
+    arbitrary: inheritedFields,
+    fixedSeeds: [2491],
+    runs: 32,
+    states: shapes.flatMap((shape) =>
+      inherited.map((descriptor) => `${shape} ${descriptor}`),
+    ),
+    constructed: shapes.flatMap((shape) =>
+      inherited.map((descriptor) => ({
+        name: `${shape} ${descriptor}`,
+        enters: [`${shape} ${descriptor}`],
+        build: (base: FieldHistory) => ({ ...base, shape, descriptor }),
+      })),
+    ),
+    fixed: [
+      {
+        name: 'flat field shadows setter',
+        history: {
+          descriptor: 'setter',
+          shape: 'flat',
+          value: 1,
+        } as FieldHistory,
+      },
+    ],
+  },
+  // The selected alias always reads the source value, regardless of the
+  // inherited descriptor. Every update has a distinct integer value.
+  model: ({ value }) =>
+    [value, value + 1].map((v) => ({
+      field: { value: v, enumerable: true, writable: true, configurable: true },
+      setters: 0,
+    })),
+  async driver({ value, shape, descriptor }, observe) {
+    const source = createCollection(
+      mockSyncCollectionOptions({
+        id: 'field-source',
+        getKey: (row: { id: number; amount: number }) => row.id,
+        initialData: [{ id: 1, amount: value }],
+      }),
+    )
+    const live = createLiveQueryCollection((q) =>
+      q
+        .from({ row: source })
+        .select(({ row }) =>
+          shape === 'flat'
+            ? { projectedAmount: row.amount }
+            : { nested: { projectedAmount: row.amount } },
+        ),
+    )
+    let setters = 0
+    const prior = Object.getOwnPropertyDescriptor(
+      Object.prototype,
+      'projectedAmount',
+    )
+    await withOracleCleanup(async () => {
+      Object.defineProperty(Object.prototype, 'projectedAmount', {
+        configurable: true,
+        ...(descriptor === 'setter'
+          ? {
+              set() {
+                setters++
+              },
+            }
+          : descriptor === 'getter'
+            ? {
+                get() {
+                  return -1
+                },
+              }
+            : { value: -1, writable: true }),
+      })
+      for (const checkpoint of ['preload', 'update']) {
+        try {
+          if (checkpoint === 'preload') await live.preload()
+          else {
+            source.utils.begin()
+            source.utils.write({
+              type: 'update',
+              value: { id: 1, amount: value + 1 },
+            })
+            source.utils.commit()
+          }
+        } catch (error) {
+          observe(checkpoint, asProductionError(error))
+          return
+        }
+        const row = live.toArray[0]
+        const target = row && 'nested' in row ? row.nested : row
+        const field =
+          target && Object.getOwnPropertyDescriptor(target, 'projectedAmount')
+        observe(checkpoint, { field, setters })
+        if (checkpoint === 'preload' && field)
+          observe('reach', `${shape} ${descriptor}`)
+      }
+    }, [
+      () => {
+        if (prior)
+          Object.defineProperty(Object.prototype, 'projectedAmount', prior)
+        else Reflect.deleteProperty(Object.prototype, 'projectedAmount')
+      },
+      () => live.cleanup(),
+      () => source.cleanup(),
+    ])
+  },
+  check: (_, trace, expected) => {
+    for (const [i, checkpoint] of ['preload', 'update'].entries()) {
+      const actual = trace.find((t) => t.checkpoint === checkpoint)?.value
+      const wrong = differs(
+        checkpoint,
+        fieldLaw,
+        actual,
+        expected[i],
+        'own selected data field and setter calls',
+      )
+      if (wrong) return wrong
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: 'a setter runs despite the correct field',
+      law: fieldLaw,
+      history: { constructed: 'flat setter' },
+      corrupt: (trace) =>
+        trace.map((t) =>
+          t.checkpoint === 'update'
+            ? { ...t, value: { ...(t.value as object), setters: 1 } }
+            : t,
+        ),
+    },
+  ],
 })
 
 const equalityPairArbitrary: fc.Arbitrary<EqualityPair> = fc.oneof(

@@ -1,4 +1,19 @@
 /**
+ * This oracle owns the settled persistence of IndexedDB Collections: after
+ * each completed write, utility call, or delivered notification, the rows a
+ * Collection shows, its subscribers see, its store holds, `exportData()`
+ * returns, a peer shows, and a reopened Collection restores equal the authored
+ * rows. It owns `createCollection`, `createIndexedDB`,
+ * `indexedDBCollectionOptions`, and `createTransaction`.
+ *
+ * ```ts
+ * c.insert(row); c.update(key, draft); c.delete(key) // → once settled, every view and a reopen show the authored rows; other stores are unchanged
+ * c.utils.clearObjectStore(); c.utils.importData(rows) // → once settled, every view and a reopen show the cleared or imported rows
+ * c.utils.exportData()                               // → the authored rows of c's store
+ * c.utils.acceptMutations(transaction)               // → persists only c's own mutations, in any acceptance order
+ *                                                    // → a stored version exists exactly for each stored key, and changes only when its row changes
+ * ```
+ *
  * IndexedDB settled-history oracle.
  *
  * Authority: the package's CRUD/persistence, per-store isolation, clear/import,

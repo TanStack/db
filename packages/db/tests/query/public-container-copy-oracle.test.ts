@@ -1,3 +1,32 @@
+/**
+ * This oracle owns the shape of the cleanup copy that an include plan's public
+ * values get, checked on the value each cleanup path returns. It owns
+ * `stripInternalCallbackMetadata` and `transformPublicContainers` in
+ * `src/query/compiler/route-metadata.ts`, and `compileValueResolver` in
+ * `src/query/live/materialized-pipeline.ts`.
+ *
+ * ```ts
+ * stripInternalCallbackMetadata(array)
+ *   // → an array with the same prototype, own descriptors and user symbols
+ *   // → the same array, when it holds no internal metadata
+ * transformPublicContainers({ input: array }, resolve, keys)
+ *   // → the same shape, with only the resolved reference leaves replaced
+ *   // → no accessor read and no change to the source array
+ * ```
+ *
+ * ARCHITECTURE.md's public-value preservation law requires cleanup copies to
+ * retain prototypes, descriptors and user symbols without reading accessors.
+ * This owner checks that law at resolver return, before Collection enrichment.
+ * It owns copy shape; metadata attribution and opaque-payload work have their
+ * own owners. No provider, framework or publication timing claim follows.
+ *
+ * Every input runs all four cleanup paths, three array prototypes and both
+ * changed/unchanged states. Sparse sizes, values and locked lengths vary in
+ * fixed/fresh campaigns. Plain, derived and null prototypes distinguish array
+ * identity from inherited methods. Non-array opaque instances are excluded.
+ * Removing a structural axis loses a path, prototype or identity obligation;
+ * the empty and eight-slot examples pin the size range endpoints.
+ */
 import { D2 } from '@tanstack/db-ivm'
 import fc from 'fast-check'
 import { afterAll, beforeAll, expect } from 'vitest'
@@ -15,20 +44,6 @@ import { createControlledCollection } from './includes-oracle-helpers.js'
 import type { Observation, Verdict } from '../oracle-config.js'
 import type { ValueResolver } from '../../src/query/live/materialized-pipeline.js'
 
-/**
- * ARCHITECTURE.md's public-value preservation law requires cleanup copies to
- * retain prototypes, descriptors and user symbols without reading accessors.
- * This owner checks that law at resolver return, before Collection enrichment.
- * It owns copy shape; metadata attribution and opaque-payload work have their
- * own owners. No provider, framework or publication timing claim follows.
- *
- * Every input runs all four cleanup paths, three array prototypes and both
- * changed/unchanged states. Sparse sizes, values and locked lengths vary in
- * fixed/fresh campaigns. Plain, derived and null prototypes distinguish array
- * identity from inherited methods. Non-array opaque instances are excluded.
- * Removing a structural axis loses a path, prototype or identity obligation;
- * the empty and eight-slot examples pin the size range endpoints.
- */
 const paths = [`shallow`, `generic`, `compiled-root`, `compiled-path`] as const
 const prototypes = [`native`, `derived`, `null`] as const
 const programs = paths.flatMap((path) =>

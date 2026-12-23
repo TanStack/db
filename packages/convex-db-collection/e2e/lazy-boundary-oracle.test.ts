@@ -1,4 +1,19 @@
 /**
+ * This oracle owns an on-demand paginated Convex Collection's promise at its
+ * partial-source boundary, checked on ordered limited live queries over it and
+ * on each `loadSubset` outcome. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+ * `src/options.ts#createConvexOptions`, `src/pagination.ts#subscribePages`,
+ * `src/pagination-demand.ts#paginationDemand` and
+ * `src/subscription.ts#subscribeQuery`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row: source }).orderBy(...).limit(n)) // → one coherent authored window, advancing monotonically through revisions
+ * loadSubset({ limit, signal })                                                   // → no early settlement of an accepted receipt, when the caller aborts or the provider errors
+ * source.cleanup()                                                                // → may abandon accepted receipts
+ *                                                                                 // → every old dependent live query stays terminal; a fresh one shows the window again
+ * ```
+ *
  * A partial source may retain delivered rows without representing the complete
  * server relation. Its promised ordered window must still be one coherent
  * authored window, monotonically advancing through offered revisions. Cleanup
@@ -631,6 +646,13 @@ async function convex_boundaryJudgment(
 }
 
 oracleProperty({
+  owns: [
+    `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+    `src/options.ts#createConvexOptions`,
+    `src/pagination.ts#subscribePages`,
+    `src/pagination-demand.ts#paginationDemand`,
+    `src/subscription.ts#subscribeQuery`,
+  ],
   id: `convex.boundary`,
   law: {
     statement: `receives partial windows, query failure and abandoned receipts through both SDKs`,

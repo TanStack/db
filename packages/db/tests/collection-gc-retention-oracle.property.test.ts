@@ -1,13 +1,41 @@
+/**
+ * This oracle owns a Collection's garbage-collection retention, checked on
+ * its status and rows at each elapsed-time step and host idle opportunity.
+ * It owns `src/collection/lifecycle.ts`; the shared module
+ * `collection-gc-retention-oracle.ts` states the law, the model and the check.
+ *
+ * ```ts
+ * createCollection({ gcTime: 1000, ... }) // → retires no earlier than 1000ms after every subscriber, preload and persisting transaction released it
+ *                                         // → retires only at a host idle opportunity, once eligible
+ * createCollection({ gcTime: 0, ... })    // → never retires automatically
+ * collection.preload()                    // → also held for a 50ms handoff after the preload settles
+ * collection.cleanup()                    // → retires despite every hold; 'cleaned-up' only after adapter cleanup settles
+ * ```
+ *
+ * The shared companion owns the boundary law/model/checker. This constructive
+ * grammar varies the release cause, startup age, configured delay, sibling
+ * holds and idle budget. Pending rollback is distinct from handler failure.
+ * Every generated case ends by draining eligible idle work and explicit cleanup.
+ * It rejects settling a pending transaction or unsubscribing a missing owner;
+ * arbitrary suffix commands are interpreted only when legal in the model.
+ *
+ * Removing idle renewal loses obsolete callback authority; fixing only success
+ * loses failure/rollback. Removing small gcTime loses startup/last-unsubscribe
+ * distinctions; removing startup age admits an always-50ms settlement patch.
+ * Removing pending or preload loses the different kinds of non-handler release.
+ * Warm preloads can renew queued idle work before or during persisting holds;
+ * failed preloads can be the first or last release. Siblings settle in either
+ * order with independent outcomes. Held adapter cleanup crosses transaction
+ * settlement and elapsed eligibility without publishing retirement early.
+ * Removing any of these crossings loses a legal timing, rather than merely a
+ * new payload. Cleanup restart and pending-row restoration are not generated.
+ */
 import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import { expect, vi } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
 import { createTransaction } from '../src/transactions.js'
-import {
-  isGeneratedOracleCampaign,
-  oracleProperty,
-  oracleReplayRequested,
-} from './oracle-config.js'
+import { oracleProperty } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -51,25 +79,6 @@ vi.mock('../src/utils/browser-polyfills', async (importOriginal) => {
   }
 })
 
-/**
- * The shared companion owns the boundary law/model/checker. This constructive
- * grammar varies the release cause, startup age, configured delay, sibling
- * holds and idle budget. Pending rollback is distinct from handler failure.
- * Every generated case ends by draining eligible idle work and explicit cleanup.
- * It rejects settling a pending transaction or unsubscribing a missing owner;
- * arbitrary suffix commands are interpreted only when legal in the model.
- *
- * Removing idle renewal loses obsolete callback authority; fixing only success
- * loses failure/rollback. Removing small gcTime loses startup/last-unsubscribe
- * distinctions; removing startup age admits an always-50ms settlement patch.
- * Removing pending or preload loses the different kinds of non-handler release.
- * Warm preloads can renew queued idle work before or during persisting holds;
- * failed preloads can be the first or last release. Siblings settle in either
- * order with independent outcomes. Held adapter cleanup crosses transaction
- * settlement and elapsed eligibility without publishing retirement early.
- * Removing any of these crossings loses a legal timing, rather than merely a
- * new payload. Cleanup restart and pending-row restoration are not generated.
- */
 type BoundaryHistory = {
   gcTime: number
   ready: boolean
@@ -532,172 +541,167 @@ const boundaryParameters = fc.record({
   ),
   siblingPending: fc.boolean(),
 })
-const boundaryGrammarHistoryArbitrary: fc.Arbitrary<BoundaryHistory> = fc.oneof(
-  ...[
-    `startup`,
-    `unsubscribe`,
-    `idle`,
-    `pending`,
-    `pending-alone`,
-    `pending-subscribed`,
-    `delayed-commit`,
-    `preload`,
-    `disabled`,
-    `warm-preload`,
-    `failed-preload-held`,
-    `failed-preload-last`,
-    `async-cleanup-held`,
-    `async-cleanup-retired`,
-    `async-cleanup-single`,
-  ].map((grammar) =>
-    boundaryParameters.map((parameters): BoundaryHistory => {
-      const {
-        gcTime,
-        age,
-        outcome,
-        sibling,
-        direct,
-        disabledTime,
-        noTimePeriods,
-        timeout,
-        oldestFirst,
-        preloadCount,
-        releaseGap,
-        siblingOutcome,
-        siblingPending,
-      } = parameters
-      const actions: Array<GcAction> = []
-      const asyncCleanup = grammar.startsWith(`async-cleanup`)
-      // The two cleanup timing grammars always preserve a sibling. A separate
-      // single-transaction grammar keeps the nearby no-survivor boundary.
-      const hasSibling = asyncCleanup
-        ? grammar !== `async-cleanup-single`
-        : sibling
-      const settleAfterCleanup = grammar === `async-cleanup-retired`
-      const failedPreload = grammar.startsWith(`failed-preload`)
-      const preloadLast = grammar === `failed-preload-last`
-      const settleTransaction = (slot: number, result = outcome): GcAction =>
-        result === `rollback`
-          ? { kind: `rollback`, slot }
-          : { kind: `settle`, slot, outcome: result }
-      const pendingSibling = asyncCleanup && siblingPending
-      const firstSlot = hasSibling && !oldestFirst && !pendingSibling ? 1 : 0
-      const lastSlot = firstSlot === 0 ? 1 : 0
-      const preload = () => {
-        for (let count = 0; count < preloadCount; count++) {
-          if (count > 0)
-            actions.push({ kind: `advance`, elapsedMs: releaseGap })
-          actions.push({ kind: `preload` })
-        }
-      }
-      if (grammar === `warm-preload`)
-        actions.push(
-          { kind: `advance`, elapsedMs: Math.max(gcTime, 50) },
-          { kind: `preload` },
-        )
-      if (grammar === `unsubscribe`) actions.push({ kind: `subscribe` })
-      if (grammar === `idle`) {
-        actions.push({ kind: `advance`, elapsedMs: Math.max(gcTime, 50) + 1 })
-        for (let i = 0; i < noTimePeriods; i++)
-          actions.push({ kind: `idle`, hasTime: false, didTimeout: false })
-      }
-      actions.push({
-        kind: `insert`,
-        commit: !grammar.startsWith(`pending`) && grammar !== `delayed-commit`,
-      })
-      if (grammar === `pending-subscribed`) {
-        actions.push(
-          { kind: `subscribe` },
-          { kind: `advance`, elapsedMs: Math.max(gcTime, 50) + age + 1 },
-          { kind: `idle`, hasTime: true, didTimeout: false },
-          { kind: `unsubscribe` },
-          { kind: `advance`, elapsedMs: gcTime - 1 },
-          { kind: `idle`, hasTime: true, didTimeout: false },
-          { kind: `advance`, elapsedMs: 1 },
-          { kind: `idle`, hasTime: true, didTimeout: false },
-        )
-      } else if (grammar === `pending` || grammar === `pending-alone`) {
-        actions.push({ kind: `advance`, elapsedMs: Math.max(gcTime, 50) - 1 })
-        if (grammar === `pending`) actions.push({ kind: `rollback`, slot: 0 })
-        actions.push({ kind: `advance`, elapsedMs: 2 })
-      } else {
-        if (grammar === `delayed-commit`) {
-          actions.push(
-            { kind: `advance`, elapsedMs: age },
-            { kind: `commit`, slot: 0 },
-          )
-        }
-        if (grammar === `preload` || failedPreload) preload()
-        if (hasSibling)
-          actions.push({ kind: `insert`, commit: !pendingSibling })
-        if (grammar === `unsubscribe`) actions.push({ kind: `unsubscribe` })
-        actions.push({ kind: `advance`, elapsedMs: age })
-        if (grammar === `warm-preload`) preload()
-        if (asyncCleanup) actions.push({ kind: `cleanup-start` })
-        if (asyncCleanup && settleAfterCleanup)
-          actions.push({ kind: `cleanup-settle` })
-        if (failedPreload && !preloadLast)
-          actions.push({ kind: `preload-failure` })
-        actions.push(settleTransaction(firstSlot))
-        if (hasSibling)
-          actions.push(
-            { kind: `advance`, elapsedMs: releaseGap },
-            { kind: `idle`, hasTime: true, didTimeout: false },
-            pendingSibling
-              ? { kind: `rollback`, slot: lastSlot }
-              : settleTransaction(lastSlot, siblingOutcome),
-          )
-        if (grammar === `preload`) actions.push({ kind: `ready` })
-        if (failedPreload && preloadLast)
-          actions.push({ kind: `preload-failure` })
-        if (asyncCleanup)
-          actions.push(
-            { kind: `advance`, elapsedMs: Math.max(gcTime, 50) + 1 },
-            { kind: `idle`, hasTime: true, didTimeout: false },
-            ...(!settleAfterCleanup
-              ? ([{ kind: `cleanup-settle` }] as const)
-              : []),
-          )
-      }
-      actions.push({ kind: `idle`, hasTime: true, didTimeout: timeout })
-      // Test just below the startup floor and after every finite deadline.
-      if (grammar === `startup` && age < 49)
-        actions.push(
-          { kind: `advance`, elapsedMs: 49 - age },
-          { kind: `idle`, hasTime: true, didTimeout: false },
-        )
-      // Derive boundary cuts from the independent law, not production timers.
-      const reference = createGcModel(
-        grammar === `disabled` ? disabledTime : gcTime,
-        grammar !== `preload` && !failedPreload,
-      )
-      for (const action of actions)
-        if (gcActionLegal(reference, action)) stepGcModel(reference, action)
-      const remaining = gcDeadline(reference) - reference.now
-      if (!reference.retired && Number.isFinite(remaining)) {
-        actions.push(
-          { kind: `advance`, elapsedMs: Math.max(0, remaining - 1) },
-          { kind: `idle`, hasTime: true, didTimeout: false },
-          { kind: `advance`, elapsedMs: 1 },
-          { kind: `idle`, hasTime: true, didTimeout: false },
-        )
-      }
-      actions.push(
-        { kind: `advance`, elapsedMs: 200 },
-        { kind: `idle`, hasTime: !timeout, didTimeout: timeout },
-        { kind: `cleanup` },
-      )
-      return {
-        gcTime: grammar === `disabled` ? disabledTime : gcTime,
-        direct: direct && grammar === `startup`,
-        ready: grammar !== `preload` && !failedPreload,
-        asyncCleanup,
-        actions,
-      }
-    }),
-  ),
-)
+const boundaryGrammars = [
+  `startup`,
+  `unsubscribe`,
+  `idle`,
+  `pending`,
+  `pending-alone`,
+  `pending-subscribed`,
+  `delayed-commit`,
+  `preload`,
+  `disabled`,
+  `warm-preload`,
+  `failed-preload-held`,
+  `failed-preload-last`,
+  `async-cleanup-held`,
+  `async-cleanup-retired`,
+  `async-cleanup-single`,
+] as const
+type GeneratedInput<A> = A extends fc.Arbitrary<infer Value> ? Value : never
+type BoundaryParameters = GeneratedInput<typeof boundaryParameters>
+type BoundaryGrammar = (typeof boundaryGrammars)[number]
 
+function buildBoundaryHistory(
+  grammar: BoundaryGrammar,
+  parameters: BoundaryParameters,
+): BoundaryHistory {
+  const {
+    gcTime,
+    age,
+    outcome,
+    sibling,
+    direct,
+    disabledTime,
+    noTimePeriods,
+    timeout,
+    oldestFirst,
+    preloadCount,
+    releaseGap,
+    siblingOutcome,
+    siblingPending,
+  } = parameters
+  const actions: Array<GcAction> = []
+  const asyncCleanup = grammar.startsWith(`async-cleanup`)
+  // The two cleanup timing grammars always preserve a sibling. A separate
+  // single-transaction grammar keeps the nearby no-survivor boundary.
+  const hasSibling = asyncCleanup ? grammar !== `async-cleanup-single` : sibling
+  const settleAfterCleanup = grammar === `async-cleanup-retired`
+  const failedPreload = grammar.startsWith(`failed-preload`)
+  const preloadLast = grammar === `failed-preload-last`
+  const settleTransaction = (slot: number, result = outcome): GcAction =>
+    result === `rollback`
+      ? { kind: `rollback`, slot }
+      : { kind: `settle`, slot, outcome: result }
+  const pendingSibling = asyncCleanup && siblingPending
+  const firstSlot = hasSibling && !oldestFirst && !pendingSibling ? 1 : 0
+  const lastSlot = firstSlot === 0 ? 1 : 0
+  const preload = () => {
+    for (let count = 0; count < preloadCount; count++) {
+      if (count > 0) actions.push({ kind: `advance`, elapsedMs: releaseGap })
+      actions.push({ kind: `preload` })
+    }
+  }
+  if (grammar === `warm-preload`)
+    actions.push(
+      { kind: `advance`, elapsedMs: Math.max(gcTime, 50) },
+      { kind: `preload` },
+    )
+  if (grammar === `unsubscribe`) actions.push({ kind: `subscribe` })
+  if (grammar === `idle`) {
+    actions.push({ kind: `advance`, elapsedMs: Math.max(gcTime, 50) + 1 })
+    for (let i = 0; i < noTimePeriods; i++)
+      actions.push({ kind: `idle`, hasTime: false, didTimeout: false })
+  }
+  actions.push({
+    kind: `insert`,
+    commit: !grammar.startsWith(`pending`) && grammar !== `delayed-commit`,
+  })
+  if (grammar === `pending-subscribed`) {
+    actions.push(
+      { kind: `subscribe` },
+      { kind: `advance`, elapsedMs: Math.max(gcTime, 50) + age + 1 },
+      { kind: `idle`, hasTime: true, didTimeout: false },
+      { kind: `unsubscribe` },
+      { kind: `advance`, elapsedMs: gcTime - 1 },
+      { kind: `idle`, hasTime: true, didTimeout: false },
+      { kind: `advance`, elapsedMs: 1 },
+      { kind: `idle`, hasTime: true, didTimeout: false },
+    )
+  } else if (grammar === `pending` || grammar === `pending-alone`) {
+    actions.push({ kind: `advance`, elapsedMs: Math.max(gcTime, 50) - 1 })
+    if (grammar === `pending`) actions.push({ kind: `rollback`, slot: 0 })
+    actions.push({ kind: `advance`, elapsedMs: 2 })
+  } else {
+    if (grammar === `delayed-commit`) {
+      actions.push(
+        { kind: `advance`, elapsedMs: age },
+        { kind: `commit`, slot: 0 },
+      )
+    }
+    if (grammar === `preload` || failedPreload) preload()
+    if (hasSibling) actions.push({ kind: `insert`, commit: !pendingSibling })
+    if (grammar === `unsubscribe`) actions.push({ kind: `unsubscribe` })
+    actions.push({ kind: `advance`, elapsedMs: age })
+    if (grammar === `warm-preload`) preload()
+    if (asyncCleanup) actions.push({ kind: `cleanup-start` })
+    if (asyncCleanup && settleAfterCleanup)
+      actions.push({ kind: `cleanup-settle` })
+    if (failedPreload && !preloadLast) actions.push({ kind: `preload-failure` })
+    actions.push(settleTransaction(firstSlot))
+    if (hasSibling)
+      actions.push(
+        { kind: `advance`, elapsedMs: releaseGap },
+        { kind: `idle`, hasTime: true, didTimeout: false },
+        pendingSibling
+          ? { kind: `rollback`, slot: lastSlot }
+          : settleTransaction(lastSlot, siblingOutcome),
+      )
+    if (grammar === `preload`) actions.push({ kind: `ready` })
+    if (failedPreload && preloadLast) actions.push({ kind: `preload-failure` })
+    if (asyncCleanup)
+      actions.push(
+        { kind: `advance`, elapsedMs: Math.max(gcTime, 50) + 1 },
+        { kind: `idle`, hasTime: true, didTimeout: false },
+        ...(!settleAfterCleanup ? ([{ kind: `cleanup-settle` }] as const) : []),
+      )
+  }
+  actions.push({ kind: `idle`, hasTime: true, didTimeout: timeout })
+  // Test just below the startup floor and after every finite deadline.
+  if (grammar === `startup` && age < 49)
+    actions.push(
+      { kind: `advance`, elapsedMs: 49 - age },
+      { kind: `idle`, hasTime: true, didTimeout: false },
+    )
+  // Derive boundary cuts from the independent law, not production timers.
+  const reference = createGcModel(
+    grammar === `disabled` ? disabledTime : gcTime,
+    grammar !== `preload` && !failedPreload,
+  )
+  for (const action of actions)
+    if (gcActionLegal(reference, action)) stepGcModel(reference, action)
+  const remaining = gcDeadline(reference) - reference.now
+  if (!reference.retired && Number.isFinite(remaining)) {
+    actions.push(
+      { kind: `advance`, elapsedMs: Math.max(0, remaining - 1) },
+      { kind: `idle`, hasTime: true, didTimeout: false },
+      { kind: `advance`, elapsedMs: 1 },
+      { kind: `idle`, hasTime: true, didTimeout: false },
+    )
+  }
+  actions.push(
+    { kind: `advance`, elapsedMs: 200 },
+    { kind: `idle`, hasTime: !timeout, didTimeout: timeout },
+    { kind: `cleanup` },
+  )
+  return {
+    gcTime: grammar === `disabled` ? disabledTime : gcTime,
+    direct: direct && grammar === `startup`,
+    ready: grammar !== `preload` && !failedPreload,
+    asyncCleanup,
+    actions,
+  }
+}
 // These histories choose each next command from the reference's legal actions.
 // The prefix establishes subscriber multiplicity, three persisting siblings,
 // a delayed commit, non-FIFO settlement and a warm preload between releases.
@@ -707,247 +711,440 @@ const boundaryGrammarHistoryArbitrary: fc.Arbitrary<BoundaryHistory> = fc.oneof(
 // action is legal; the production driver rejects a skipped interaction action.
 // Removing this arbitrary loses those crossings. Removing its suffix preserves
 // the prefix witnesses but loses repeated ownership/release cycles in one run.
-const interactionHistoryArbitrary: fc.Arbitrary<BoundaryHistory> = fc
-  .record({
-    gcTime: fc.constantFrom(1, 10, 49, 50, 51, 100),
-    age: fc.integer({ min: 0, max: 80 }),
-    firstSettlement: fc.constantFrom(1, 2),
-    reverseDrain: fc.boolean(),
-    commands: fc.array(
-      fc.record({
-        choice: fc.integer({ min: 0, max: 255 }),
-        elapsedMs: fc.integer({ min: 0, max: 120 }),
-        hasTime: fc.boolean(),
-        didTimeout: fc.boolean(),
-        outcome: fc.constantFrom(`complete` as const, `fail` as const),
-      }),
-      { minLength: 6, maxLength: 14 },
-    ),
+const interactionParameters = fc.record({
+  gcTime: fc.constantFrom(1, 10, 49, 50, 51, 100),
+  age: fc.integer({ min: 0, max: 80 }),
+  firstSettlement: fc.constantFrom(1, 2),
+  reverseDrain: fc.boolean(),
+  commands: fc.array(
+    fc.record({
+      choice: fc.integer({ min: 0, max: 255 }),
+      elapsedMs: fc.integer({ min: 0, max: 120 }),
+      hasTime: fc.boolean(),
+      didTimeout: fc.boolean(),
+      outcome: fc.constantFrom(`complete` as const, `fail` as const),
+    }),
+    { minLength: 6, maxLength: 14 },
+  ),
+})
+type InteractionParameters = GeneratedInput<typeof interactionParameters>
+
+function buildInteractionHistory({
+  gcTime,
+  age,
+  firstSettlement,
+  reverseDrain,
+  commands,
+}: InteractionParameters): BoundaryHistory {
+  const model = createGcModel(gcTime)
+  const actions: Array<GcAction> = []
+  const emit = (action: GcAction) => {
+    // This check belongs to construction, before the production driver can
+    // silently skip an illegal command or turn a shrink into another path.
+    if (!gcActionLegal(model, action))
+      throw new Error(`Interaction grammar emitted ${JSON.stringify(action)}`)
+    actions.push(action)
+    stepGcModel(model, action)
+  }
+  emit({ kind: `subscribe` })
+  emit({ kind: `subscribe` })
+  emit({ kind: `unsubscribe` })
+  emit({ kind: `advance`, elapsedMs: Math.max(gcTime, 50) + 1 })
+  emit({ kind: `idle`, hasTime: true, didTimeout: false })
+  emit({ kind: `subscribe` })
+  emit({ kind: `insert`, commit: true })
+  emit({ kind: `insert`, commit: true })
+  emit({ kind: `insert`, commit: false })
+  emit({ kind: `advance`, elapsedMs: age })
+  emit({ kind: `commit`, slot: 2 })
+  emit({ kind: `unsubscribe` })
+  emit({ kind: `advance`, elapsedMs: Math.max(gcTime, 50) + 1 })
+  emit({ kind: `idle`, hasTime: true, didTimeout: false })
+  emit({ kind: `unsubscribe` })
+  emit({
+    kind: `settle`,
+    slot: firstSettlement,
+    outcome: commands[0]!.outcome,
   })
-  .map(({ gcTime, age, firstSettlement, reverseDrain, commands }) => {
-    const model = createGcModel(gcTime)
-    const actions: Array<GcAction> = []
-    const emit = (action: GcAction) => {
-      // This check belongs to construction, before the production driver can
-      // silently skip an illegal command or turn a shrink into another path.
-      if (!gcActionLegal(model, action))
-        throw new Error(`Interaction grammar emitted ${JSON.stringify(action)}`)
-      actions.push(action)
-      stepGcModel(model, action)
-    }
-    emit({ kind: `subscribe` })
-    emit({ kind: `subscribe` })
-    emit({ kind: `unsubscribe` })
-    emit({ kind: `advance`, elapsedMs: Math.max(gcTime, 50) + 1 })
-    emit({ kind: `idle`, hasTime: true, didTimeout: false })
-    emit({ kind: `subscribe` })
-    emit({ kind: `insert`, commit: true })
-    emit({ kind: `insert`, commit: true })
-    emit({ kind: `insert`, commit: false })
-    emit({ kind: `advance`, elapsedMs: age })
-    emit({ kind: `commit`, slot: 2 })
-    emit({ kind: `unsubscribe` })
-    emit({ kind: `advance`, elapsedMs: Math.max(gcTime, 50) + 1 })
-    emit({ kind: `idle`, hasTime: true, didTimeout: false })
-    emit({ kind: `unsubscribe` })
-    emit({
-      kind: `settle`,
-      slot: firstSettlement,
-      outcome: commands[0]!.outcome,
-    })
-    emit({ kind: `preload` })
-    for (const command of commands) {
-      const candidates: Array<GcAction> = [
-        { kind: `advance`, elapsedMs: command.elapsedMs },
-        {
-          kind: `idle`,
-          hasTime: command.hasTime,
-          didTimeout: command.didTimeout,
-        },
-      ]
-      if (!model.retired) {
-        if (model.subscribers < 3) candidates.push({ kind: `subscribe` })
-        if (model.subscribers > 0) candidates.push({ kind: `unsubscribe` })
-        if (model.transactions.length < 7)
-          candidates.push(
-            { kind: `insert`, commit: false },
-            { kind: `insert`, commit: true },
-          )
-        candidates.push({ kind: `preload` })
-      }
-      for (const [slot, state] of model.transactions.entries()) {
-        if (state === `pending`) {
-          if (!model.retired) candidates.push({ kind: `commit`, slot })
-          candidates.push({ kind: `rollback`, slot })
-        } else if (state === `persisting`)
-          candidates.push(
-            { kind: `settle`, slot, outcome: command.outcome },
-            { kind: `rollback`, slot },
-          )
-      }
-      emit(candidates[command.choice % candidates.length]!)
-    }
-    const slots = model.transactions.map((_, slot) => slot)
-    if (reverseDrain) slots.reverse()
-    for (const slot of slots) {
-      if (model.transactions[slot] === `pending`)
-        emit({ kind: `rollback`, slot })
-      else if (model.transactions[slot] === `persisting`)
-        emit({ kind: `settle`, slot, outcome: commands.at(-1)!.outcome })
-    }
-    while (model.subscribers > 0) {
-      emit({ kind: `unsubscribe` })
-      if (model.subscribers > 0) {
-        emit({ kind: `advance`, elapsedMs: gcTime + 1 })
-        emit({ kind: `idle`, hasTime: true, didTimeout: false })
-      }
-    }
+  emit({ kind: `preload` })
+  for (const command of commands) {
+    const candidates: Array<GcAction> = [
+      { kind: `advance`, elapsedMs: command.elapsedMs },
+      {
+        kind: `idle`,
+        hasTime: command.hasTime,
+        didTimeout: command.didTimeout,
+      },
+    ]
     if (!model.retired) {
-      const remaining = Math.max(0, gcDeadline(model) - model.now)
-      emit({ kind: `advance`, elapsedMs: Math.max(0, remaining - 1) })
-      emit({ kind: `idle`, hasTime: true, didTimeout: false })
-      emit({ kind: `advance`, elapsedMs: 1 })
+      if (model.subscribers < 3) candidates.push({ kind: `subscribe` })
+      if (model.subscribers > 0) candidates.push({ kind: `unsubscribe` })
+      if (model.transactions.length < 7)
+        candidates.push(
+          { kind: `insert`, commit: false },
+          { kind: `insert`, commit: true },
+        )
+      candidates.push({ kind: `preload` })
+    }
+    for (const [slot, state] of model.transactions.entries()) {
+      if (state === `pending`) {
+        if (!model.retired) candidates.push({ kind: `commit`, slot })
+        candidates.push({ kind: `rollback`, slot })
+      } else if (state === `persisting`)
+        candidates.push(
+          { kind: `settle`, slot, outcome: command.outcome },
+          { kind: `rollback`, slot },
+        )
+    }
+    emit(candidates[command.choice % candidates.length]!)
+  }
+  const slots = model.transactions.map((_, slot) => slot)
+  if (reverseDrain) slots.reverse()
+  for (const slot of slots) {
+    if (model.transactions[slot] === `pending`) emit({ kind: `rollback`, slot })
+    else if (model.transactions[slot] === `persisting`)
+      emit({ kind: `settle`, slot, outcome: commands.at(-1)!.outcome })
+  }
+  while (model.subscribers > 0) {
+    emit({ kind: `unsubscribe` })
+    if (model.subscribers > 0) {
+      emit({ kind: `advance`, elapsedMs: gcTime + 1 })
       emit({ kind: `idle`, hasTime: true, didTimeout: false })
     }
-    emit({ kind: `cleanup` })
-    return { gcTime, ready: true, interaction: true, actions }
-  })
+  }
+  if (!model.retired) {
+    const remaining = Math.max(0, gcDeadline(model) - model.now)
+    emit({ kind: `advance`, elapsedMs: Math.max(0, remaining - 1) })
+    emit({ kind: `idle`, hasTime: true, didTimeout: false })
+    emit({ kind: `advance`, elapsedMs: 1 })
+    emit({ kind: `idle`, hasTime: true, didTimeout: false })
+  }
+  emit({ kind: `cleanup` })
+  return { gcTime, ready: true, interaction: true, actions }
+}
 
 // GC may discard pending drafts, but adapter cleanup still has two cuts.
 // Keep two drafts so rollback during automatic cleanup can reveal a stale
 // sibling overlay. Rejection finalizes the same run and preserves its error.
-const automaticCleanupHistoryArbitrary: fc.Arbitrary<BoundaryHistory> = fc
-  .record({
-    gcTime: fc.constantFrom(1, 10, 49, 50, 51, 100),
-    age: fc.integer({ min: 0, max: 80 }),
-    gap: fc.integer({ min: 0, max: 60 }),
-    cleanupRejects: fc.boolean(),
-    subscribed: fc.boolean(),
-    outcome: fc.constantFrom(`complete` as const, `fail` as const),
-  })
-  .map(({ gcTime, age, gap, cleanupRejects, subscribed, outcome }) => {
-    const model = createGcModel(gcTime)
-    const actions: Array<GcAction> = []
-    const emit = (action: GcAction) => {
-      stepGcModel(model, action)
-      actions.push(action)
-    }
-    if (subscribed) emit({ kind: `subscribe` })
-    emit({ kind: `insert`, commit: true })
-    emit({ kind: `insert`, commit: false })
-    emit({ kind: `insert`, commit: false })
-    emit({ kind: `advance`, elapsedMs: age })
-    emit({ kind: `settle`, slot: 0, outcome })
-    if (subscribed) emit({ kind: `unsubscribe` })
-    const remaining = gcDeadline(model) - model.now
-    emit({ kind: `advance`, elapsedMs: remaining - 1 })
-    emit({
-      kind: `idle`,
-      hasTime: true,
-      didTimeout: false,
-      cleanupPending: true,
-    })
-    emit({ kind: `advance`, elapsedMs: 1 })
-    emit({
-      kind: `idle`,
-      hasTime: false,
-      didTimeout: false,
-      cleanupPending: true,
-    })
-    emit({
-      kind: `idle`,
-      hasTime: true,
-      didTimeout: false,
-      cleanupPending: true,
-    })
-    emit({ kind: `rollback`, slot: 1 })
-    emit({ kind: `advance`, elapsedMs: gap })
-    emit({
-      kind: `idle`,
-      hasTime: true,
-      didTimeout: false,
-      cleanupPending: true,
-    })
-    emit({ kind: `cleanup-settle` })
-    emit({ kind: `rollback`, slot: 2 })
-    return {
-      gcTime,
-      ready: true,
-      asyncCleanup: true,
-      automaticCleanup: true,
-      cleanupRejects,
-      interaction: true,
-      actions,
-    }
-  })
+const automaticCleanupParameters = fc.record({
+  gcTime: fc.constantFrom(1, 10, 49, 50, 51, 100),
+  age: fc.integer({ min: 0, max: 80 }),
+  gap: fc.integer({ min: 0, max: 60 }),
+  cleanupRejects: fc.boolean(),
+  subscribed: fc.boolean(),
+  outcome: fc.constantFrom(`complete` as const, `fail` as const),
+})
+type AutomaticCleanupParameters = GeneratedInput<
+  typeof automaticCleanupParameters
+>
 
-const boundaryHistoryArbitrary: fc.Arbitrary<BoundaryHistory> = fc.oneof(
-  { arbitrary: boundaryGrammarHistoryArbitrary, weight: 5 },
-  { arbitrary: interactionHistoryArbitrary, weight: 1 },
-  { arbitrary: automaticCleanupHistoryArbitrary, weight: 1 },
+function buildAutomaticCleanupHistory({
+  gcTime,
+  age,
+  gap,
+  cleanupRejects,
+  subscribed,
+  outcome,
+}: AutomaticCleanupParameters): BoundaryHistory {
+  const model = createGcModel(gcTime)
+  const actions: Array<GcAction> = []
+  const emit = (action: GcAction) => {
+    stepGcModel(model, action)
+    actions.push(action)
+  }
+  if (subscribed) emit({ kind: `subscribe` })
+  emit({ kind: `insert`, commit: true })
+  emit({ kind: `insert`, commit: false })
+  emit({ kind: `insert`, commit: false })
+  emit({ kind: `advance`, elapsedMs: age })
+  emit({ kind: `settle`, slot: 0, outcome })
+  if (subscribed) emit({ kind: `unsubscribe` })
+  const remaining = gcDeadline(model) - model.now
+  emit({ kind: `advance`, elapsedMs: remaining - 1 })
+  emit({
+    kind: `idle`,
+    hasTime: true,
+    didTimeout: false,
+    cleanupPending: true,
+  })
+  emit({ kind: `advance`, elapsedMs: 1 })
+  emit({
+    kind: `idle`,
+    hasTime: false,
+    didTimeout: false,
+    cleanupPending: true,
+  })
+  emit({
+    kind: `idle`,
+    hasTime: true,
+    didTimeout: false,
+    cleanupPending: true,
+  })
+  emit({ kind: `rollback`, slot: 1 })
+  emit({ kind: `advance`, elapsedMs: gap })
+  emit({
+    kind: `idle`,
+    hasTime: true,
+    didTimeout: false,
+    cleanupPending: true,
+  })
+  emit({ kind: `cleanup-settle` })
+  emit({ kind: `rollback`, slot: 2 })
+  return {
+    gcTime,
+    ready: true,
+    asyncCleanup: true,
+    automaticCleanup: true,
+    cleanupRejects,
+    interaction: true,
+    actions,
+  }
+}
+
+// Parameter records reconstruct without translating action arrays back into
+// hidden generator state. Resolution uses the original three action builders.
+const boundaryHistoryArbitrary = fc.oneof(
+  {
+    weight: 5,
+    arbitrary: fc.record({
+      family: fc.constant(`boundary` as const),
+      grammar: fc.constantFrom(...boundaryGrammars),
+      parameters: boundaryParameters,
+    }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      family: fc.constant(`interaction` as const),
+      parameters: interactionParameters,
+    }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      family: fc.constant(`automatic` as const),
+      parameters: automaticCleanupParameters,
+    }),
+  },
+)
+function buildBoundaryBase(
+  base: GeneratedInput<typeof boundaryHistoryArbitrary>,
+): BoundaryHistory {
+  if (base.family === `boundary`)
+    return buildBoundaryHistory(base.grammar, base.parameters)
+  if (base.family === `interaction`)
+    return buildInteractionHistory(base.parameters)
+  return buildAutomaticCleanupHistory(base.parameters)
+}
+
+// Each campaign history retains one complete draw of the original grammar.
+// Each preparation is a separate lifecycle run on a fresh Collection. This
+// is not a restart: both runs use the same model, driver and checkpoint checks.
+// Keeping the base intact preserves every interaction command tail and every
+// old timing history. The preparation's parameters vary independently; forcing
+// a required boundary never truncates or replaces the base's actions.
+const boundaryPreparations = [
+  `startup-early`,
+  `startup-late`,
+  `unsubscribe`,
+  `idle`,
+  `pending`,
+  `pending-alone`,
+  `pending-subscribed`,
+  `delayed-commit`,
+  `preload`,
+  `disabled`,
+  `warm-preload`,
+  `failed-preload-held`,
+  `failed-preload-last`,
+  `siblings-oldest`,
+  `siblings-newest`,
+  `async-cleanup-held`,
+  `async-cleanup-retired`,
+  `interaction`,
+  `automatic-cleanup`,
+] as const
+type BoundaryPreparation = (typeof boundaryPreparations)[number]
+
+const boundaryCampaignArbitrary = fc.record({
+  base: boundaryHistoryArbitrary,
+  parameters: boundaryParameters,
+  interaction: interactionParameters,
+  automatic: automaticCleanupParameters,
+  preparations: fc.oneof(
+    {
+      weight: 20,
+      arbitrary: fc.subarray([...boundaryPreparations], { maxLength: 1 }),
+    },
+    { weight: 1, arbitrary: fc.subarray([...boundaryPreparations]) },
+  ),
+})
+
+function buildBoundaryPreparation(
+  preparation: BoundaryPreparation,
+  parameters: BoundaryParameters,
+  interaction: InteractionParameters,
+  automatic: AutomaticCleanupParameters,
+): BoundaryHistory {
+  if (preparation === `interaction`) return buildInteractionHistory(interaction)
+  if (preparation === `automatic-cleanup`)
+    return buildAutomaticCleanupHistory({ ...automatic, cleanupRejects: true })
+  const shortGcTime = parameters.gcTime < 50 ? parameters.gcTime : 49
+  if (preparation === `startup-early` || preparation === `startup-late`)
+    return buildBoundaryHistory(`startup`, {
+      ...parameters,
+      gcTime: shortGcTime,
+      age:
+        preparation === `startup-early`
+          ? parameters.age % 49
+          : 50 + (parameters.age % 31),
+      direct: true,
+    })
+  if (preparation === `siblings-oldest` || preparation === `siblings-newest`)
+    return buildBoundaryHistory(`startup`, {
+      ...parameters,
+      sibling: true,
+      oldestFirst: preparation === `siblings-oldest`,
+    })
+  if (preparation === `async-cleanup-held`)
+    return buildBoundaryHistory(preparation, {
+      ...parameters,
+      siblingPending: false,
+    })
+  if (preparation === `async-cleanup-retired`)
+    return buildBoundaryHistory(preparation, {
+      ...parameters,
+      siblingPending: true,
+    })
+  return buildBoundaryHistory(preparation, {
+    ...parameters,
+    gcTime: preparation === `unsubscribe` ? shortGcTime : parameters.gcTime,
+    preloadCount:
+      preparation === `preload`
+        ? Math.max(2, parameters.preloadCount)
+        : parameters.preloadCount,
+  })
+}
+
+// Constructions add their boundary while preserving every base preparation.
+// The complete subset checks the largest legal preparation list.
+// Every required state has a named construction. Five bases per construction
+// enforce at least five histories per state in each normal campaign. Incidental
+// generated hits remain visible; they no longer decide whether a seed is legal.
+const boundaryConstructionStates = {
+  'startup-early': [`startup-release-before-floor`, `write-started-sync`],
+  'startup-late': [`late-release-short`],
+  unsubscribe: [`last-unsubscribe-short`],
+  idle: [`queued-idle-renewal`],
+  pending: [`pending-rollback`],
+  'pending-alone': [`pending-does-not-hold`],
+  'pending-subscribed': [
+    `pending-subscription-held`,
+    `pending-last-unsubscribe`,
+  ],
+  'delayed-commit': [`delayed-commit`],
+  preload: [`preload-last-release`, `concurrent-preload`],
+  disabled: [`disabled-gc`],
+  'warm-preload': [
+    `warm-preload-persisting`,
+    `warm-preload-queued-idle`,
+    `warm-preload-repeated`,
+  ],
+  'failed-preload-held': [`preload-failure-held`],
+  'failed-preload-last': [`preload-failure-last`],
+  'siblings-oldest': [`sibling-persisting`, `sibling-oldest-first`],
+  'siblings-newest': [`sibling-newest-first`],
+  'async-cleanup-held': [
+    `async-cleanup-settlement`,
+    `async-cleanup-pending-idle`,
+  ],
+  'async-cleanup-retired': [`retired-settlement`, `retired-sibling-held`],
+  interaction: [
+    `interaction-subscriber-multiplicity`,
+    `interaction-delayed-commit`,
+    `interaction-three-persisting`,
+    `interaction-preload-between-settlements`,
+    `interaction-nonfifo-settlement`,
+  ],
+  'automatic-cleanup': [
+    `automatic-cleanup-held`,
+    `automatic-cleanup-pending-rollback`,
+    `automatic-cleanup-rejected`,
+  ],
+  'all-boundaries': boundaryStates,
+} as const
+const boundaryConstructions = Object.entries(boundaryConstructionStates).map(
+  ([preparation, enters]) => ({
+    name: preparation,
+    enters,
+    build: (generated: GeneratedInput<typeof boundaryCampaignArbitrary>) => ({
+      ...generated,
+      preparations: boundaryPreparations.filter(
+        (candidate) =>
+          preparation === `all-boundaries` ||
+          candidate === preparation ||
+          generated.preparations.includes(candidate),
+      ),
+    }),
+  }),
 )
 
-// Preserve the original campaign-local counts: one hit per history and
-// every one of the 33 existing states reached at least once per campaign.
-describe(`GC boundary campaign reach`, () => {
-  let counts = new Map<(typeof boundaryStates)[number], number>()
-  beforeEach(() => {
-    counts = new Map(boundaryStates.map((state) => [state, 0]))
-  })
-  afterEach(({ task }) => {
-    if (
-      isGeneratedOracleCampaign(task.name) &&
-      task.result?.state !== `fail` &&
-      !oracleReplayRequested()
-    ) {
-      for (const state of boundaryStates)
-        expect(
-          counts.get(state),
-          `${state} history minimum`,
-        ).toBeGreaterThanOrEqual(1)
-      console.info(
-        `GC boundary reach: ${JSON.stringify(Object.fromEntries(counts))}`,
-      )
-    }
-  })
-  oracleProperty({
-    id: boundaryPropertyName,
-    law: {
-      statement: `Collection retention follows independently modeled logical holds, release and handoff deadlines, and controlled host idle opportunities across transaction and cleanup phases.`,
-      authority: `BaseCollectionConfig.gcTime and the shared GC retention oracle's maintainer decisions`,
-      limits: `The existing controlled timing and transaction grammar; cleanup restart, pending-row restoration, provider I/O and arbitrary host scheduling remain outside this driver.`,
-    },
-    // What this oracle owns: the gap report judges the garbage-collection
-    // retention of Collections, in lifecycle.ts, by this file's tests. The
-    // companion retention module declares the shared check and model that these
-    // histories are compared with.
-    owns: [`src/collection/lifecycle.ts`],
-    histories: {
-      arbitrary: boundaryHistoryArbitrary,
-      runs: 250,
-      fixedSeeds: [20261026],
-      measured: boundaryStates,
-    },
-    resolve: (history) => ({ history }),
-    model: recordedAssertionJudgment,
-    driver: (plan, observe) => {
-      const entered = new Set<(typeof boundaryStates)[number]>()
-      return recordAssertionJudgment(
-        `Collection GC retention`,
-        plan,
-        observe,
-        () =>
-          runBoundaryHistory(plan.history, (state) => {
-            if (!entered.has(state)) {
-              entered.add(state)
-              counts.set(state, counts.get(state)! + 1)
-              observe(`reach`, state)
+oracleProperty({
+  id: boundaryPropertyName,
+  law: {
+    statement: `Collection retention follows independently modeled logical holds, release and handoff deadlines, and controlled host idle opportunities across transaction and cleanup phases.`,
+    authority: `BaseCollectionConfig.gcTime and the shared GC retention oracle's maintainer decisions`,
+    limits: `The existing controlled timing and transaction grammar; cleanup restart, pending-row restoration, provider I/O and arbitrary host scheduling remain outside this driver.`,
+  },
+  // What this oracle owns: the gap report judges the garbage-collection
+  // retention of Collections, in lifecycle.ts, by this file's tests. The
+  // companion retention module declares the shared check and model that these
+  // histories are compared with.
+  owns: [`src/collection/lifecycle.ts`],
+  histories: {
+    arbitrary: boundaryCampaignArbitrary,
+    runs: 250,
+    fixedSeeds: [20261026, 521463869],
+    states: boundaryStates,
+    // Base-run reach remains a separate measurement. It cannot conceal a
+    // missing preparation boundary in one of the required constructions.
+    measured: boundaryStates.map((state) => `base:${state}`),
+    constructed: boundaryConstructions,
+  },
+  resolve: ({ base, parameters, interaction, automatic, preparations }) => ({
+    histories: [
+      ...preparations.map((preparation) => ({
+        scope: `prepared`,
+        history: buildBoundaryPreparation(
+          preparation,
+          parameters,
+          interaction,
+          automatic,
+        ),
+      })),
+      { scope: `base`, history: buildBoundaryBase(base) },
+    ],
+  }),
+  model: recordedAssertionJudgment,
+  driver: (plan, observe) => {
+    const entered = new Set<string>()
+    return recordAssertionJudgment(
+      `Collection GC retention`,
+      plan,
+      observe,
+      async () => {
+        for (const { scope, history } of plan.histories)
+          await runBoundaryHistory(history, (state) => {
+            const label = scope === `base` ? `base:${state}` : state
+            if (!entered.has(label)) {
+              entered.add(label)
+              observe(`reach`, label)
             }
-          }),
-      )
-    },
-    check: forwardAssertionJudgment,
-  })
+          })
+      },
+    )
+  },
+  check: forwardAssertionJudgment,
 })
 
 // Reconstruction witnesses use the same model, production driver and comparison

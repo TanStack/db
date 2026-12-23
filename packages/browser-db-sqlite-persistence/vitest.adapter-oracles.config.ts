@@ -26,7 +26,6 @@ export default defineConfig({
     name: `adapter-oracles-chromium`,
     include: [
       `tests/trailbase-hydration-oracle.test.ts`,
-      `tests/trailbase-eager-live-source-oracle.test.ts`,
       `tests/trailbase-browser-fidelity.test.ts`,
       `tests/opfs-fixture-cleanup.test.ts`,
       `tests/native-browser-context-oracle.test.ts`,

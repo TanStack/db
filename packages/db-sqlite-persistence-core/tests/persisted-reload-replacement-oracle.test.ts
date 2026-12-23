@@ -1,16 +1,18 @@
-import { createCollection } from '@tanstack/db'
-import { afterAll, vi } from 'vitest'
-import { persistedCollectionOptions } from '../src/index.js'
-import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
-import type {
-  Observation as OracleObservation,
-  Verdict,
-} from '../../db/tests/oracle-property'
-import type { PersistenceAdapter } from '../src/index.js'
-import type { SyncConfig } from '@tanstack/db'
-
 /**
  * # What replaces a persisted Collection's rows, through the wrapper?
+ *
+ * This oracle owns what replaces a persisted Collection's rows through the
+ * persisted wrapper, checked on the visible rows, the status and the reload's
+ * state after every step, and on the durable rows once the history settles.
+ * It owns `src/persisted.ts` and `src/sqlite-core-adapter.ts`.
+ *
+ * ```ts
+ * begin({ snapshot: true }); write(row); commit() // → replaces every synced row, and does not mark the Collection ready
+ * begin(); truncate(); write(row); commit()       // → replaces every synced row, and marks it ready unless truncate({ markReady: false })
+ * begin(); write(row); commit()                   // → applies on the rows the Collection holds, during a reload too
+ * collection.reload()                             // → the wrapper's restore and metadata commits replace nothing and do not complete it
+ *                                                 // → the durable rows equal the visible rows, once the history settles
+ * ```
  *
  * Core's law (maintainer decisions F19 and F18/F6, recorded in the core API
  * note for this review): a sync transaction replaces every synced row only
@@ -65,6 +67,16 @@ import type { SyncConfig } from '@tanstack/db'
  * Collection is eager; on-demand replay after a replacement belongs to core's
  * subscription owner. Cross-tab delivery of a snapshot is outside this owner.
  */
+import { createCollection } from '@tanstack/db'
+import { afterAll, vi } from 'vitest'
+import { persistedCollectionOptions } from '../src/index.js'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import type {
+  Observation as OracleObservation,
+  Verdict,
+} from '../../db/tests/oracle-property'
+import type { PersistenceAdapter } from '../src/index.js'
+import type { SyncConfig } from '@tanstack/db'
 
 type Row = { id: string; value: string }
 type Phase = `first-load` | `reload`
