@@ -11,6 +11,7 @@ import { makeComparator } from '../utils/comparison.js'
 import { reportUncaught, runAllCallbacks } from '../utils/callbacks.js'
 import { isVirtualPropName } from '../virtual-props.js'
 import { isFailedStatus } from '../live-query-primitives.js'
+import { isSilentReplacement } from '../collection/change-events.js'
 import { getWhereExpression } from './ir.js'
 import {
   equalityConjunct,
@@ -62,6 +63,9 @@ interface PartitionGroup {
   listeners: Set<Listener>
   revision: number
   layoutRevision: number
+  // Bumped by each deep-equal replacement, which leaves `revision` alone; a
+  // residual view reads it to recheck which rows pass.
+  replacements: number
 }
 
 const partitionsBySource = new WeakMap<object, Map<string, Partition>>()
@@ -74,6 +78,7 @@ const EMPTY_GROUP: PartitionGroup = {
   listeners: new Set(),
   revision: 0,
   layoutRevision: 0,
+  replacements: 0,
 }
 
 // Length-prefixed, so no two part lists share an encoding.
@@ -150,6 +155,7 @@ class Partition {
         rows: new SortedMap(this.compareRows),
         listeners: new Set(),
         revision,
+        replacements: 0,
         layoutRevision: revision,
       }
       this.groups.set(key, group)
@@ -226,6 +232,7 @@ class Partition {
             includeInitialState: true,
             deferAcquisition,
             owner: this.dependent,
+            observesRowIdentity: true,
           },
         )
         // Cleanup can re-enter while source sync starts, before assignment.
@@ -297,6 +304,11 @@ class Partition {
         }
   }
 
+  /** A revision no group or view of this partition has used. */
+  nextRevision(): number {
+    return ++this.clock
+  }
+
   addListener(group: PartitionGroup, listener: Listener): void {
     this.subscribe()
     group.listeners.add(listener)
@@ -350,6 +362,12 @@ class Partition {
       PartitionGroup,
       Array<ChangeMessage<Row, string | number>>
     >()
+    // Ordered groups' keys before their first deep-equal replacement with
+    // another place in the order, and those replacements.
+    const orders = new Map<
+      PartitionGroup,
+      { keys: Array<string | number>; replaced: Set<unknown> }
+    >()
     const record = (
       group: PartitionGroup,
       change: ChangeMessage<Row, string | number>,
@@ -381,7 +399,20 @@ class Partition {
       }
       if (next !== undefined) {
         const group = this.group(next)
-        const existed = group.rows.has(change.key)
+        const held = group.rows.get(change.key)
+        const existed = held !== undefined
+        if (
+          existed &&
+          isSilentReplacement(change) &&
+          this.compareRows?.(held, change.value)
+        ) {
+          let order = orders.get(group)
+          if (!order) {
+            order = { keys: Array.from(group.rows.keys()), replaced: new Set() }
+            orders.set(group, order)
+          }
+          order.replaced.add(change)
+        }
         group.rows.set(change.key, change.value)
         record(
           group,
@@ -393,8 +424,29 @@ class Partition {
         )
       }
     }
+    // Replacements that change the order of the rows a group kept are visible,
+    // judged once the whole batch is in.
+    for (const [group, { keys, replaced }] of orders) {
+      const before = new Set(keys)
+      const kept = keys.filter((key) => group.rows.has(key))
+      if (
+        Array.from(group.rows.keys())
+          .filter((key) => before.has(key))
+          .every((key, at) => key === kept[at])
+      )
+        continue
+      touched.set(
+        group,
+        touched
+          .get(group)!
+          .map((change) => (replaced.has(change) ? { ...change } : change)),
+      )
+    }
     for (const [group, groupChanges] of touched) {
-      group.revision = ++this.clock
+      if (groupChanges.some(isSilentReplacement)) group.replacements++
+      if (!groupChanges.every(isSilentReplacement)) {
+        group.revision = ++this.clock
+      }
       for (const listener of [...group.listeners]) listener(groupChanges)
       this.dropIfUnused(group)
     }
@@ -614,6 +666,11 @@ class PooledLiveQuery {
   // reload that ends the hold brings the view's rows and status to.
   private readonly deliveries = new Set<Listener>()
   private readonly statusListeners = new Set<StatusListener>()
+  private seenGroupRevision = -1
+  private seenReplacements = -1
+  // The keys of the group's rows that passed the residual conjuncts.
+  private passingKeys: Array<string | number> = []
+  private residualRevision = 0
 
   constructor(
     readonly source: CollectionImpl<any, any, any, any, any>,
@@ -712,7 +769,30 @@ class PooledLiveQuery {
   }
 
   get _stateRevision(): number {
-    return this.revision(this.group.revision)
+    const group = this.group
+    // A cleaned-up or held view, and one without residual conjuncts, has no
+    // answer of its own to recheck.
+    if (this.released || this.hold || !this.passes)
+      return this.revision(group.revision)
+    // A residual view also moves when a deep-equal replacement changes only
+    // its answer. It rechecks when read, so the partition holds no views.
+    if (
+      group.revision !== this.seenGroupRevision ||
+      group.replacements !== this.seenReplacements
+    ) {
+      const passing = Array.from(this.entries(), ([key]) => key)
+      if (
+        group.revision !== this.seenGroupRevision ||
+        passing.length !== this.passingKeys.length ||
+        passing.some((key, index) => key !== this.passingKeys[index])
+      ) {
+        this.residualRevision = this.partition.nextRevision()
+      }
+      this.seenGroupRevision = group.revision
+      this.seenReplacements = group.replacements
+      this.passingKeys = passing
+    }
+    return this.residualRevision
   }
 
   get _layoutRevision(): number {
@@ -733,7 +813,9 @@ class PooledLiveQuery {
   ): { unsubscribe: () => void } {
     // A released partition refills its group here, so seed the filter after.
     this.partition.subscribe()
-    const deliver = this.passes ? this.filterChanges(callback) : callback
+    const deliver = this.passes
+      ? this.filterChanges(callback)
+      : this.withoutReplacements(callback)
     // A held view delivers none of its group's changes.
     const listener: Listener = (changes) => {
       if (this.hold) return
@@ -782,6 +864,15 @@ class PooledLiveQuery {
     }
   }
 
+  // A view without residual conjuncts reads no reference, so a deep-equal
+  // replacement changes nothing it publishes.
+  private withoutReplacements(callback: Listener): Listener {
+    return (changes) => {
+      const visible = changes.filter((change) => !isSilentReplacement(change))
+      if (visible.length > 0) callback(visible)
+    }
+  }
+
   // Turns the group's changes into this query's, tracking which rows have
   // passed its residual conjuncts for this subscription.
   private filterChanges(callback: Listener): Listener {
@@ -796,7 +887,9 @@ class PooledLiveQuery {
         if (next) visible.set(key, value)
         else visible.delete(key)
         if (previous && next) {
-          out.push({ type: `update`, key, value, previousValue: previous })
+          if (!isSilentReplacement(change)) {
+            out.push({ type: `update`, key, value, previousValue: previous })
+          }
         } else if (previous) {
           out.push({ type: `delete`, key, value: previous })
         } else if (next) {

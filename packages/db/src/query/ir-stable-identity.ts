@@ -1,7 +1,7 @@
 import { isPlainObject } from '../utils/type-guards.js'
 import { UnhashableQueryIRError } from '../errors.js'
 import { normalizeValue } from '../utils/comparison.js'
-import { isTemporal } from '../utils.js'
+import { isTemporal, serializedClassValue } from '../utils.js'
 import { isRefProxy, toExpression } from './builder/ref-proxy.js'
 import { getQueryIR } from './builder/query-ir.js'
 import {
@@ -952,6 +952,13 @@ function canonicalizeRuntimeValue(
     return canonicalizeObject(value, path, seen)
   }
 
+  // A value class hashes by its serialized value. The tag keeps it apart from
+  // a plain string or record equal to that serialization.
+  const serialized = serializedClassValue(value as object)
+  if (serialized !== undefined) {
+    return [`toJSON`, serialized]
+  }
+
   throw new UnhashableQueryIRError(path, `non-plain object value`)
 }
 
@@ -1041,8 +1048,9 @@ function canonicalizeOrderingRuntimeValue(
 
 // A boundary is keyed as core's scan comparator ties it: an array index by
 // index, a hole read as `undefined`, and an object without a content order
-// (a plain object, a binary value, a Map, a class instance) by the runtime
-// identity that the scan orders it by, so the key never reads its fields. An
+// (a plain object, a binary value, a Map, a class instance without toJSON())
+// by the runtime identity that the scan orders it by, so the key never reads
+// its fields. A value class ties by its serialized value, so that names it. An
 // array that holds itself has no order and is refused.
 function canonicalizeBoundaryValue(
   value: unknown,
@@ -1060,7 +1068,8 @@ function canonicalizeBoundaryValue(
   return typeof value === `object` &&
     value !== null &&
     !(value instanceof Date) &&
-    !isTemporal(value)
+    !isTemporal(value) &&
+    serializedClassValue(value) === undefined
     ? getRuntimeReferenceIdentity(value)
     : canonicalizeOrderingRuntimeValue(value, path, seen)
 }

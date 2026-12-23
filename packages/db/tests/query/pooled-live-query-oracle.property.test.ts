@@ -392,6 +392,42 @@ const historyArbitrary: fc.Arbitrary<History> = fc.record({
 // still.
 const fixedHistories: ReadonlyArray<{ name: string; history: History }> = [
   {
+    name: `equal rewrites beside an insert and a move in ordered groups`,
+    history: {
+      rows: [
+        { f: `a`, g: `x` },
+        { f: `a`, g: `y` },
+      ],
+      peers: [
+        { f: `a`, order: `id-desc` },
+        { f: `a`, order: `g-desc-nulls-last` },
+      ],
+      steps: [
+        {
+          kind: `sync`,
+          ops: [
+            { type: `update`, id: 0, f: `a`, g: `x` },
+            { type: `insert`, id: 2, f: `a`, g: `y` },
+          ],
+        },
+        {
+          kind: `sync`,
+          ops: [
+            { type: `update`, id: 0, f: `a`, g: `x` },
+            { type: `update`, id: 1, f: `a`, g: null },
+          ],
+        },
+        {
+          kind: `sync`,
+          ops: [
+            { type: `update`, id: 0, f: `a`, g: `x` },
+            { type: `delete`, id: 2 },
+          ],
+        },
+      ],
+    },
+  },
+  {
     name: `a Date row joins the group of its timestamp`,
     history: {
       rows: [{ f: `a`, g: `x` }],
