@@ -1,4 +1,24 @@
-/** Real-browser receivers share the Node oracle's model, grammar and checker. */
+/**
+ * This receiver owns three Query Collection promises in real Chromium over
+ * worker OPFS: complete-result reload, the eager initial gate, and post-ready
+ * select failures, each checked on the observation the page returns. It owns
+ * `../query-db-collection/src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.reload()  // → the complete result replaces retained source membership and values; the previous rows stay until source entry
+ *                      // → rejects, keeping its retained rows and status, when the initial gate fails terminally
+ * collection.preload() // → rejects when the initial gate fails terminally; a new sync run can still succeed
+ * createCollection(queryCollectionOptions({ select })) // → a post-ready select failure keeps ready rows and can recover in the same sync run
+ * ```
+ *
+ * Real-browser receivers share the Node oracle's model, grammar and checker.
+ * `registerEagerReloadConformance` and `registerEagerGateFailureConformance`
+ * in `db-adapter-conformance/tests/eager-reload-oracle-suite.ts`, and
+ * `registerQuerySelectFailures` in
+ * `query-db-collection/tests/select-failures-oracle-suite.ts`, state the full
+ * laws and limits. This receiver adds the host: actual Chromium reached
+ * through `query-cross-adapter-receiving.opfs.html`.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import {
   registerEagerGateFailureConformance,

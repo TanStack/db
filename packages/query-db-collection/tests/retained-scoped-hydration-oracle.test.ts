@@ -1,4 +1,17 @@
 /**
+ * This oracle owns two promises of a persisted Query Collection: an on-demand
+ * Collection restores only acquired demand after a reopen, and a cached Query
+ * first claim cannot replace a later-fetched value it owns. They are checked
+ * on its rows on a controlled host and on real Node SQLite. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * createLiveQueryCollection(scopeAQuery).preload() // → after a cold reopen, only the rows of the acquired scope, not every saved row
+ *                                                  // → a one-row ordered demand removes no ownerless row and retires no retained broader Query
+ * queryClient.setQueryData(narrowKey, [olderRow])  // → cannot replace a later-fetched value the Collection still owns
+ *                                                  // → a later physical refetch of that Query can replace it
+ * ```
+ *
  * The scope and cached-first-claim laws receive controlled storage and real
  * SQLite through their unchanged shared drivers and judgments. Randomized
  * constructions enforce required states without crediting fixed histories.
@@ -10,6 +23,7 @@ import {
   pass,
   violation,
 } from '../../db/tests/oracle-property'
+import { oracleCellId } from '../../db/tests/oracle-config'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { createStartupHost } from '../../db-adapter-conformance/tests/persisted-startup-host'
 import {
@@ -152,7 +166,8 @@ for (const host of ['controlled', 'node-sqlite'] as const)
   describe('retained scoped hydration through ' + host, () => {
     let sequence = 0
     oracleProperty({
-      id: 'query.retained-scoped-hydration',
+      // One law per storage host, each with its own cell id.
+      id: oracleCellId('query.retained-scoped-hydration', host),
       law: {
         statement:
           'An on-demand persisted Collection restores only acquired demand; limited results cannot prove ownerless-row omission or retire a retained broader owner.',
@@ -256,7 +271,7 @@ for (const host of ['controlled', 'node-sqlite'] as const)
       ],
     })
     oracleProperty({
-      id: 'query.cached-peer-claim',
+      id: oracleCellId('query.cached-peer-claim', host),
       law: {
         statement:
           'A cached Query first claim cannot replace a continuously owned later-fetched value; a later physical refetch can.',

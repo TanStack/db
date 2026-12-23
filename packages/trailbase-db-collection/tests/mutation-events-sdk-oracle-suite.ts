@@ -1,4 +1,21 @@
-/** The same two-obligation model judges fixed and generated real SDK histories. */
+/**
+ * This oracle owns the promise of TrailBase's built-in mutation handlers to
+ * wait for their own source confirmation, checked on the transaction's
+ * settlement through the installed SDK. It owns the production entry that
+ * each receiver passes as `owns`.
+ *
+ * ```ts
+ * collection.insert(row).when('settled') // → fulfills only after the backend response and a new source event for that key arrive
+ *                                        // → an older event for that key does not fulfill it
+ *                                        // → rejects promptly once the response is available and the source has stopped
+ *                                        // → fulfills when the response follows an event accepted before closure, cleanup or restart
+ * ```
+ *
+ * `update` and `delete` owe the same. `mutation-events-sdk-oracle.ts` states
+ * the laws and the model.
+ *
+ * The same two-obligation model judges fixed and generated real SDK histories.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
   constructMutationEvent,

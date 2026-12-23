@@ -1,4 +1,17 @@
 /**
+ * This oracle owns a receiving adapter's promise that a complete eager source
+ * result replaces its persisted baseline, checked on the Collection's rows at
+ * the first result, after it is durable, after a refresh and after a reopen,
+ * on the controlled and the node-sqlite host. It owns the production entry
+ * that each receiving host passes as `owns`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ ...options, persistence })).preload() // → the source's complete result replaces the saved rows
+ *                                                                                   // → that result is durable before a later refresh, and after a reopen
+ *                                                                                   // → the saved snapshot until that result arrives, when the initial render is network-first
+ *                                                                                   // → a surviving peer keeps only its own rows
+ * ```
+ *
  * A complete source result replaces its persisted baseline, with a surviving
  * peer retaining only its own rows. Network-first fallback retains the saved
  * snapshot until that result arrives. The independent set model and cut checks
@@ -19,7 +32,12 @@
  * unchanged Chromium receiver supplies its separate real OPFS witness.
  */
 import { describe } from 'vitest'
-import { oracleProperty, pass, violation } from '../../db/tests/oracle-config'
+import {
+  oracleCellId,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-config'
 import {
   expectedPersistedStartup,
   expectedStartupFallback,
@@ -65,7 +83,7 @@ export function registerPersistedStartupConformance<
   origins?: Array<string>
   origin?: (history: H) => string | undefined
   /** The receiving adapter's production entry, forwarded to oracleProperty. */
-  owns?: ReadonlyArray<string>
+  owns: ReadonlyArray<string>
   /**
    * Fixed bases per constructed history (`histories.bases`), for a host whose
    * constructed histories are too costly for the framework's default of 5.
@@ -394,7 +412,8 @@ export function registerPersistedStartupConformance<
         }
 
       oracleProperty({
-        id: property,
+        // One law per storage host, each with its own cell id.
+        id: oracleCellId(property, host),
         owns,
         law: {
           statement: `A complete eager source result replaces its persisted baseline and is durable before later refresh; network-first fallback preserves the saved snapshot. Opted-in receivers preserve ordinary startup commits without a full replacement.`,

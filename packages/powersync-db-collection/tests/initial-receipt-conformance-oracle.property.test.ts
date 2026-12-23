@@ -1,4 +1,19 @@
 /**
+ * This oracle owns native PowerSync's promise that cleanup retires an eager
+ * sync run whose initial applied receipt is held or has applied, checked on
+ * the public snapshot after cleanup settles and on Node detached-rejection
+ * events. It owns `src/powersync.ts#powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * collection.cleanup() // → an empty cleaned-up public snapshot, while the initial receipt is held or after it applied
+ *                      // → no detached rejection escapes, when the held receipt later rejects
+ * ```
+ *
+ * The law, its model and its check live in
+ * `powersync-direct-db-collection/tests/initial-receipt-oracle.ts` and its
+ * suite; this receiver adds persisted acceptance on the controlled and the
+ * node-sqlite storage host.
+ *
  * Native PowerSync's real SQLite startup receives the shared initial-receipt
  * cleanup law through actual persisted acceptance on each Node storage host.
  * The imported grammar, model and comparison judge both cleanup schedules.

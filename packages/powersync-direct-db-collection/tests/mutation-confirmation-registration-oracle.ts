@@ -1,4 +1,17 @@
 /**
+ * This oracle owns, for the direct PowerSync adapter, the promise that a write
+ * stays optimistic until its handler settles and then shows the confirmed row
+ * without flicker, checked on the Collection's rows and publications at each
+ * held cut. It owns the production entries each receiving host passes as
+ * `owns`.
+ *
+ * ```ts
+ * collection.insert(row) // onInsert commits to the backend, then awaits collection.utils.confirmWrites()
+ *   // → the backend commit comes before collection.utils.confirmWrites() resolves
+ *   // → the row stays optimistic until onInsert settles, then shows the confirmed row with no flicker to the old row
+ *   // → the transaction's outcome is onInsert's own outcome
+ * ```
+ *
  * A receiving campaign for the existing mutation-confirmation owner, through
  * real direct adapter mutation handlers and transactions. The companion grammar
  * explains its axes and the shared check owns expected rows and settlement.

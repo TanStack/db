@@ -48,12 +48,12 @@ type ServerAggregate = SerializedExpression & { type: 'agg' }
  * rows, with these rules (see `getAggregateFunction` in @tanstack/db):
  *
  * - no matching rows give no result row, where SQL gives one;
- * - `count` counts the non-null values, as SQL does;
- * - `sum` adds a null as 0, so an all-null column sums to 0, not null;
- * - `avg` divides that sum by the number of matching rows, nulls included.
+ * - `count`, `sum`, and `avg` skip nulls, as SQL does, and a `sum` or `avg`
+ *   with no other value is `undefined` where SQL gives null;
+ * - `avg` is a double, where PostgreSQL's average of integers is a numeric.
  *
  * So the request also counts the matching rows, and asks for each average as
- * a sum.
+ * a sum and a count of its non-null values, which it divides here.
  */
 async function executeServerAggregate(
   supabase: SupabaseClient,
@@ -67,8 +67,12 @@ async function executeServerAggregate(
     a: { type: 'agg', name: 'count', args: [] },
   }
   entries.forEach(([, aggregate], index) => {
-    select[`a${index}`] =
-      aggregate.name === 'avg' ? { ...aggregate, name: 'sum' } : aggregate
+    if (aggregate.name === 'avg') {
+      select[`a${index}`] = { ...aggregate, name: 'sum' }
+      select[`b${index}`] = { ...aggregate, name: 'count' }
+    } else {
+      select[`a${index}`] = aggregate
+    }
   })
   const [row] = (await executeQuery(supabase, {
     from: ir.from,
@@ -76,18 +80,24 @@ async function executeServerAggregate(
     select,
   })) as Array<Record<string, number | null>>
   // An aggregate select always answers with one row.
-  const rows = row!.a ?? 0
-  if (rows === 0) return ir.singleResult ? undefined : []
+  if (!row!.a) return ir.singleResult ? undefined : []
 
-  const result: Record<string, number | null> = {}
+  const result: Record<string, number | undefined> = {}
   entries.forEach(([alias, { name }], index) => {
-    const value = row![`a${index}`] ?? null
-    result[alias] =
-      name === 'count'
-        ? value
-        : name === 'sum'
-          ? (value ?? 0)
-          : (value ?? 0) / rows
+    // A null sum has no non-null value, so its average has none either.
+    const value = row![`a${index}`] ?? undefined
+    if (name !== 'avg' || value === undefined) {
+      result[alias] = value
+      return
+    }
+    // A sum of values counts at least one; any other count is a provider
+    // that contradicts itself.
+    const counted = row![`b${index}`]
+    if (!counted)
+      throw new Error(
+        `experimental_queryOnce: PostgREST returned a sum without its count`,
+      )
+    result[alias] = value / counted
   })
   return ir.singleResult ? result : [result]
 }
@@ -111,8 +121,9 @@ const FILTER_ONLY_CLAUSES = new Set(['from', 'where'])
 
 /**
  * The aggregates whose PostgREST result maps exactly onto TanStack DB's. A
- * `min` or `max` would compare text by the database collation and a null as
- * nothing, where TanStack DB compares JavaScript values and a null as 0.
+ * `min` or `max` would compare text by the database collation, where
+ * TanStack DB compares UTF-16 code units, and mixed kinds by the column type,
+ * where TanStack DB uses its sorting order.
  */
 const SERVER_AGGREGATES = new Set(['count', 'sum', 'avg'])
 

@@ -7,7 +7,6 @@ import {
   BaseIndex,
   builtInIndexResolverNames,
   readExactBucket,
-  warnRemovalFailure,
 } from './base-index.js'
 import type {
   IndexComparisonOptions,
@@ -54,34 +53,27 @@ export class BTreeIndex<
       group.buckets?.get(exact)!.add(key)
       return
     }
-    const ordered = this.orderedEntries.get({ value })
-    if (ordered) {
-      ordered.buckets ??= new Map([
-        [normalizeValue(ordered.value), new Set(ordered.keys.keys())],
-      ])
-      ordered.buckets.set(exact, new Set([key]))
-      ordered.keys.set(key, value)
-      this.valueMap.set(exact, ordered)
-    } else {
-      const created = {
-        value,
-        keys: new Map([[key, value]]),
-        representativeKey: key,
-      }
-      // The tree compares before the exact lookup map changes.
-      this.orderedEntries.set(created, created)
-      this.valueMap.set(exact, created)
+    const created: Group<TKey> = {
+      value,
+      keys: new Map([[key, value]]),
+      representativeKey: key,
     }
+    // The tree compares before the exact lookup map changes.
+    if (this.orderedEntries.set(created, created, false)) {
+      this.valueMap.set(exact, created)
+      return
+    }
+    const ordered = this.orderedEntries.get(created)!
+    ordered.buckets ??= new Map([
+      [normalizeValue(ordered.value), new Set(ordered.keys.keys())],
+    ])
+    ordered.buckets.set(exact, new Set([key]))
+    ordered.keys.set(key, value)
+    this.valueMap.set(exact, ordered)
   }
 
   remove(key: TKey, item: any): void {
-    let value: any
-    try {
-      value = this.evaluateIndexExpression(item)
-    } catch (error) {
-      warnRemovalFailure(key, error)
-      return
-    }
+    const value = this.evaluateIndexExpression(item)
     const exact = normalizeValue(value)
     this.removeFromBucket(key, exact)
     this.removeRangeValue(value)

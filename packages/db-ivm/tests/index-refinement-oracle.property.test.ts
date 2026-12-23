@@ -1,6 +1,21 @@
 /**
  * # Does an Index hold exactly the summed multiplicity of each value?
  *
+ * This oracle owns the promise that an `Index` holds the summed multiplicity
+ * of each value under each key, checked on its `get`, `has`, and presence reads
+ * after every addition. It owns the `Index` constructor, `addValue`, `append`,
+ * `get`, and `has` in `src/indexes.ts`, `equalHashValues`,
+ * `compareHashValues`, and `objectParts` in `src/hashing/hash.ts`, and
+ * `src/operators/join.ts#join`.
+ *
+ * ```ts
+ * index.addValue(key, [value, m]); index.get(key) // → one entry per distinct value whose summed multiplicity is not zero
+ * index.hasPresence(key)                          // → true exactly when the key's summed multiplicity is not zero
+ * index.get(key)                                  // → an array that stays as returned, whatever the caller adds afterwards
+ * index.addValue(key, [value, 1])                 // → keeps value apart from a distinct value with the same 32-bit digest
+ * index.addValue(key, [cyclic, 1])                // → leaves every entry, key and presence read as it was, when it throws
+ * ```
+ *
  * Law and source: an `Index` maps each key to a consolidated multiset of
  * values. Adding `[value, m]` changes that value's multiplicity by `m` (a
  * zero multiplicity is a no-op), and `get(key)` returns one entry per distinct

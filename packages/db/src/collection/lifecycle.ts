@@ -455,6 +455,9 @@ export class CollectionLifecycleManager<
     // One error value is one failure: one already listed is still open, so
     // it keeps its place and its `at`, and nothing changes.
     if (kept.some((failure) => failure.cause === error)) return
+    // This run can report, so a stopped error belongs to the retired run.
+    // Its new failure reason must show before the reload completes.
+    this.stoppedError = null
     this.failureReason = problemOf([...kept, describeProblem(error)])
     this.failureReasonFromReload = this.reloading
     this.events.emitHealthChange()

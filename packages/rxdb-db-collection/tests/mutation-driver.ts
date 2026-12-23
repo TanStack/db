@@ -231,6 +231,7 @@ export async function observeRxdbMutation(
             : [],
         receipts: receipts.map((receipt, index) => [index, receipt.status]),
         rows: snapshot(),
+        size: collection.size,
         replica: sorted(replica.values()),
         rawReplica: sorted(rawReplica.values()),
         downstream: sorted(

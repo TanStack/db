@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the documented Query mutation handlers' promise when they
+ * run through `queryCollectionOptions` with a real QueryClient, checked at
+ * every held cut and on the server ledger. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.insert(row) // → its documented handler sends the documented API request exactly once
+ *                        // → its Promise, the transaction and the Collection rows follow the mutation-confirmation model at every held cut
+ *                        // → the server ledger holds the confirmed rows, or the initial rows when the API rejects before writing
+ * ```
+ *
  * Exact Query guidance handlers receive a real QueryClient and Query adapter.
  * The shared documentation grammar and mutation judgment own all expectations.
  * queryFn response delivery is held before it returns server rows; no automatic

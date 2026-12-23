@@ -1,3 +1,31 @@
+/**
+ * This receiver owns the persisted Query Collection's fetched-cache promise
+ * after a rejected direct write, over real worker SQLite/OPFS, checked on the
+ * rows and fetch counts the page returns. It owns `src/browser-persistence.ts`
+ * and `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`.
+ *
+ * ```ts
+ * collection.utils.writeUpdate({ id: 'missing', value: 7 }) // → rejects; the fetched cache stays authoritative
+ * collection.utils.writeDelete('missing')                   // → rejects; the fetched cache stays authoritative
+ * createCollection(queryCollectionOptions({ queryKey, staleTime: Infinity })) // → a peer acquires the fetched rows with no new request, after a stale observer callback
+ * ```
+ *
+ * Law: a rejected direct write and a stale observer callback leave a fetched
+ * cache authoritative for an Infinity-stale peer acquisition. Authority: Query
+ * guide Understanding the Data Stores item 1, Direct Writes and Query Sync;
+ * Query Core staleTime and refetchOnMount; the primary ownership
+ * direct-write-order judgment.
+ *
+ * The model, history grammar, constructed states and violation check come
+ * from `query-db-collection/tests/persisted-rejected-write-cutoff-oracle.ts`.
+ * This receiver runs each history in actual Chromium through
+ * `query-rejected-write-cutoff.opfs.html` and delivers the page's public
+ * observations to that check.
+ *
+ * Limits: empty eager persisted startup, one successful fetched row, a
+ * rejected missing-key update or delete, a raw or direct wrapped array; no
+ * accepted mutation, invalidation, failed I/O or concurrent writer.
+ */
 import { afterAll, beforeAll, describe } from 'vitest'
 import {
   captureBrowserHistory,
@@ -33,6 +61,10 @@ describe('chromium-opfs', () => {
     await browser?.close()
   }, 120000)
   oracleProperty({
+    owns: [
+      'src/browser-persistence.ts',
+      'src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase',
+    ],
     id: 'query.persisted-rejected-write-cutoff.chromium-opfs',
     law: {
       statement:

@@ -1,11 +1,13 @@
-import fc from 'fast-check'
-import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
-import { createTestOfflineEnvironment, turn } from './harness'
-import { cleanupOfflineOracle } from './oracle-lifecycle'
-import type { Transaction } from '@tanstack/db'
-import type { Observation } from '../../db/tests/oracle-property'
-
 /**
+ * This oracle owns the horizon of late completion waiters, checked on the
+ * promise that `waitForTransactionCompletion(id)` returns after up to 1,003
+ * empty transactions settled. It owns `src/OfflineExecutor.ts`.
+ *
+ * ```ts
+ * executor.waitForTransactionCompletion(id) // → rejects, when id is one of the executor's last 1,000 settled IDs
+ *                                           // → stays pending, for an older settled ID or an unknown ID
+ * ```
+ *
  * A late waiter rejects for one of the executor's last 1,000 settled IDs.
  * An older settled ID is unknown again and its waiter remains pending.
  * Authority: README OfflineExecutor.waitForTransactionCompletion explicitly
@@ -22,6 +24,13 @@ import type { Observation } from '../../db/tests/oracle-property'
  * transactions. Other settlement outcomes are exercised by the settlement and
  * handoff owners. This property does not transport promises between tabs.
  */
+import fc from 'fast-check'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import { createTestOfflineEnvironment, turn } from './harness'
+import { cleanupOfflineOracle } from './oracle-lifecycle'
+import type { Transaction } from '@tanstack/db'
+import type { Observation } from '../../db/tests/oracle-property'
+
 type Path = `manual` | `auto` | `default` | `action`
 type History = { count: number; path: Path }
 const paths: Array<Path> = [`manual`, `auto`, `default`, `action`]
@@ -159,6 +168,7 @@ const states = [
   `beyond horizon`,
 ]
 oracleProperty<History, ReturnType<typeof settledWindowModel>>({
+  owns: [`src/OfflineExecutor.ts`],
   id: `offline.settled-id-window`,
   law: {
     statement: `A late waiter rejects for one of the last 1,000 settled IDs and remains pending for an older or unknown ID.`,

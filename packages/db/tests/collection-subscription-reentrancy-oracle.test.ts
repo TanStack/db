@@ -1,3 +1,30 @@
+/**
+ * # Which snapshot work survives callback reentry?
+ *
+ * This oracle owns a direct snapshot request whose callback reenters and
+ * retires its own demand or subscription, checked at the synchronous return of
+ * `subscription.requestSnapshot`. It owns `src/collection/subscription.ts` and
+ * `src/collection/ordered-snapshots.ts`.
+ *
+ * ```ts
+ * subscription.requestSnapshot({ where }) // → false, when a callback it runs calls releaseSnapshot(where) or unsubscribe()
+ *                                         // → then publishes no local snapshot and starts no fallback read
+ *                                         // → then releases an accepted physical acquisition once
+ * ```
+ *
+ * The lifecycle grammar owns logical demand and physical acquisition. This
+ * bounded companion crosses the callback that interrupts a direct snapshot
+ * with the ownership action it performs. Once that action retires the demand
+ * or subscription, the request returns false and publishes no local snapshot.
+ * An accepted physical acquisition is released once. An optimized read whose
+ * fallback callback retires the demand must not start the fallback read.
+ *
+ * The simple reference is the ownership law above, not the production branch
+ * order. The driver uses the real Collection subscription and records return
+ * value, row publications, acquisition releases, and snapshot reads at the
+ * synchronous return checkpoint. Replay and asynchronous settlement have
+ * separate primary owners in the lifecycle and replay oracles.
+ */
 import { describe, expect, vi } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
@@ -13,23 +40,6 @@ import {
 } from './oracle-assertion-adapter.js'
 import type { Verdict } from './oracle-config.js'
 import type { LoadSubsetOptions } from '../src/types.js'
-
-/**
- * # Which snapshot work survives callback reentry?
- *
- * The lifecycle grammar owns logical demand and physical acquisition. This
- * bounded companion crosses the callback that interrupts a direct snapshot
- * with the ownership action it performs. Once that action retires the demand
- * or subscription, the request returns false and publishes no local snapshot.
- * An accepted physical acquisition is released once. An optimized read whose
- * fallback callback retires the demand must not start the fallback read.
- *
- * The simple reference is the ownership law above, not the production branch
- * order. The driver uses the real Collection subscription and records return
- * value, row publications, acquisition releases, and snapshot reads at the
- * synchronous return checkpoint. Replay and asynchronous settlement have
- * separate primary owners in the lifecycle and replay oracles.
- */
 
 // The ownership law fixes what a direct snapshot publishes and releases when
 // its callback retires the demand. The phase decides whether the callback

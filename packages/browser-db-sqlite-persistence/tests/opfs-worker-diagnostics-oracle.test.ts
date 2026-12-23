@@ -1,14 +1,14 @@
-import { fc } from '@fast-check/vitest'
-import { afterEach, vi } from 'vitest'
-import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
-import type { Observation, Verdict } from '../../db/tests/oracle-property'
-import type {
-  BrowserOPFSWorkerRequest,
-  BrowserOPFSWorkerResponse,
-} from '../src/opfs-worker-protocol'
-
 /**
  * # Does an OPFS worker classify and explain initialization failure?
+ *
+ * This oracle owns the OPFS worker's initialization diagnostics, checked on
+ * the exact response the worker posts and on whether SQLite opened. It owns
+ * `src/opfs-worker.ts`.
+ *
+ * ```ts
+ * worker.postMessage({ type: `init`, databaseName, vfsName, wasmUrl }) // → { ok: false, code: `INTERNAL` } with the primary message, then the VFS cause's name and message, when SQLite open fails
+ *                                                                      // → { ok: false, code: `PERSISTENCE_UNAVAILABLE` } with the browser's error name and message, and SQLite never opens, when the OPFS storage root is refused
+ * ```
  *
  * Opening may fail with an Error or TypeError while the VFS exposes a separate
  * Error or DOMException cause. The worker response must preserve the primary
@@ -26,6 +26,14 @@ import type {
  * reordered, or replaced cause, or a capability failure reported as internal,
  * without claiming native lock behavior.
  */
+import { fc } from '@fast-check/vitest'
+import { afterEach, vi } from 'vitest'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import type { Observation, Verdict } from '../../db/tests/oracle-property'
+import type {
+  BrowserOPFSWorkerRequest,
+  BrowserOPFSWorkerResponse,
+} from '../src/opfs-worker-protocol'
 
 type OpenFailure = {
   failsAt: `open`

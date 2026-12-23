@@ -1,39 +1,17 @@
-import { fc } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-  rejectAt,
-} from '../oracle-assertion-adapter.js'
-import { createCollection } from '../../src/collection/index.js'
-import { createDeferred } from '../../src/deferred.js'
-import { BasicIndex } from '../../src/indexes/basic-index.js'
-import { BTreeIndex } from '../../src/indexes/btree-index.js'
-import { PropRef } from '../../src/query/ir.js'
-import {
-  createLiveQueryCollection,
-  eq,
-  materialize as materializeChildRows,
-  toArray,
-} from '../../src/query/index.js'
-import { withHistoryCleanup } from '../optimistic-history-oracle.js'
-import { flushPromises, withExpectedRejection } from '../utils.js'
-import { runTrace } from '../trace-runner.js'
-import { oracleProperty } from '../oracle-config.js'
-import { registerIncludesProperty } from './includes-registration-oracle.js'
-import {
-  assertCanStartOptimisticChange,
-  assertMatchingConfirmation,
-} from './includes-optimistic-support.js'
-import { createControlledCollection as createOracleControlledCollection } from './includes-oracle-helpers.js'
-import type { TraceDriver, TraceProjection } from '../trace-runner.js'
-import type { OracleSyncChange as SyncChange } from './includes-oracle-helpers.js'
-import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
-
 /**
  * # How should optimistic relationship writes affect a nested result?
+ *
+ * This oracle owns the nested result of a live query whose include rows are
+ * written optimistically, checked on the live-query Collection's rows right
+ * after each write and after each settlement. It owns `createCollection`, the
+ * basic and B-tree indexes, and `createLiveQueryCollection`.
+ *
+ * ```ts
+ * children.update(id, (draft) => { draft.parentId = rootB })    // → the row shows under rootB at once, before onUpdate settles
+ * children.update(id, (draft) => { draft.relationKey = next })   // → descendants that no longer correlate leave at once
+ * transaction.rollback()                                        // → only that overlay leaves; the latest synced base shows
+ * await transaction.isPersisted.promise                         // → the authoritative row shows, with no stale route between
+ * ```
  *
  * An optimistic write changes the public relationship tree before its
  * optimistic transaction's persistence promise settles.
@@ -82,6 +60,40 @@ import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
  * this oracle does not claim a real provider's event timing or
  * Collection-valued include facade behavior.
  */
+
+import { fc } from '@fast-check/vitest'
+import { describe, expect } from 'vitest'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rejectAt,
+} from '../oracle-assertion-adapter.js'
+import { createCollection } from '../../src/collection/index.js'
+import { createDeferred } from '../../src/deferred.js'
+import { BasicIndex } from '../../src/indexes/basic-index.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { PropRef } from '../../src/query/ir.js'
+import {
+  createLiveQueryCollection,
+  eq,
+  materialize as materializeChildRows,
+  toArray,
+} from '../../src/query/index.js'
+import { withHistoryCleanup } from '../optimistic-history-oracle.js'
+import { flushPromises, withExpectedRejection } from '../utils.js'
+import { runTrace } from '../trace-runner.js'
+import { oracleProperty } from '../oracle-config.js'
+import { registerIncludesProperty } from './includes-registration-oracle.js'
+import {
+  assertCanStartOptimisticChange,
+  assertMatchingConfirmation,
+} from './includes-optimistic-support.js'
+import { createControlledCollection as createOracleControlledCollection } from './includes-oracle-helpers.js'
+import type { TraceDriver, TraceProjection } from '../trace-runner.js'
+import type { OracleSyncChange as SyncChange } from './includes-oracle-helpers.js'
+import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
 
 type RootRow = {
   id: number

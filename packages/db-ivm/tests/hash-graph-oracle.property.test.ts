@@ -1,4 +1,13 @@
 /**
+ * This oracle owns `hash`'s promise over the object graph reachable from its
+ * root, checked on each call's digest or rejection. It owns
+ * `src/hashing/hash.ts#hash`.
+ *
+ * ```ts
+ * hash(root) // → rejects, on the first and on a repeated attempt, when a cycle is reachable from root
+ * hash(root) // → the digest of the unfolded tree, when the graph is acyclic, shared nodes or not
+ * ```
+ *
  * Hash follows the root-reachable structural graph. Cycles reject on each
  * attempt; acyclic sharing has the same digest as an independently unfolded
  * tree. The established graph contract covers plain numeric-labeled objects

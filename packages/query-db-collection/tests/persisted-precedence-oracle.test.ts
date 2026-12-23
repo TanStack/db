@@ -1,4 +1,15 @@
 /**
+ * This oracle owns a persisted Query Collection's promise that an older source
+ * result keeps an accepted newer direct write, checked on its rows and stored
+ * rows on a controlled host and on Node SQLite. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.utils.writeUpsert({ id, value: 1 }) // → kept over an older source result
+ *                                                // → a saved row that the older result omits is removed
+ * collection.utils.refetch()                     // → a later fetch can replace the written row
+ * ```
+ *
  * Real Query and both Node storage hosts receive the ownership oracle's same
  * independent fetch/write judgment. Framework constructions keep random values
  * and neighboring actions while ensuring every required order is exercised.
@@ -12,6 +23,7 @@ import {
   pass,
   violation,
 } from '../../db/tests/oracle-property'
+import { oracleCellId } from '../../db/tests/oracle-config'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { createStartupHost } from '../../db-adapter-conformance/tests/persisted-startup-host'
 import { observePersistedPrecedence } from './persisted-precedence-driver'
@@ -143,7 +155,8 @@ for (const host of ['controlled', 'node-sqlite'] as const)
   describe('persisted precedence through ' + host, () => {
     let sequence = 0
     oracleProperty({
-      id: 'query.persisted-write-precedence',
+      // One law per storage host, each with its own cell id.
+      id: oracleCellId('query.persisted-write-precedence', host),
       law: {
         statement:
           'An older source result preserves accepted newer direct writes while removing omitted saved rows; a later fetch can replace them.',

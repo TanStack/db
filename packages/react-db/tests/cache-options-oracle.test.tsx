@@ -1,4 +1,18 @@
 /**
+ * This oracle owns the admission of local `getKey`/`schema` declarations
+ * against a warm DbClient result, checked at mount or server render and on the
+ * rows and HTML that follow. It owns `src/DbProvider.tsx#DbProvider`,
+ * `src/useLiveQuery.ts#useLiveQuery` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * await client.preloadLiveQuery({ query, getKey: first })      // → a warm result for that query identity
+ * useLiveQuery({ query, getKey: other })                       // → throws synchronously
+ * useLiveQuery({ query, getKey: first })                       // → admitted: the same references agree
+ * useLiveQuery({ query, getKey: other, queryKey: [`other`] })  // → admitted: a distinct queryKey permits other declarations
+ *                                                              // → after rejected retries, the original keys, rows and server HTML stay
+ * ```
+ *
  * React receives the shared cache declaration law through mounted ordinary and
  * Suspense hooks and real server rendering. A warm DbClient result admits only
  * reference-compatible getKey/schema declarations at one query identity; a

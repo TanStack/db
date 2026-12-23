@@ -1,4 +1,17 @@
 /**
+ * This oracle owns `experimental_queryOnce`'s promise that routing a query to
+ * PostgREST does not change its answer, checked on the settled result and on
+ * the requests the installed Supabase client sent. It owns the production
+ * entries that each receiver passes as `owns`.
+ *
+ * ```ts
+ * experimental_queryOnce((q) => q.from({ row }).select(({ row }) => ({ total: sum(row.amount) })), supabase)
+ *   // → the same result as queryOnce(query) over the same table state
+ *   // → computed in one PostgREST request, when the query is aggregate-only and its filters push down
+ * experimental_queryOnce(query, supabase)
+ *   // → computed by TanStack DB's queryOnce, with no aggregate request, when the query is not aggregate-only
+ * ```
+ *
  * Server-aggregate oracle for `experimental_queryOnce`.
  *
  * Law: for every query it accepts, `experimental_queryOnce(query, supabase)`
@@ -22,7 +35,8 @@
  *
  * - empty and all-null inputs, where SQL aggregates return `null` or `0`;
  * - columns the collection reads through `parse`, which PostgREST never sees;
- * - `min`/`max`, which TanStack DB computes with JavaScript comparisons;
+ * - `min`/`max`, which TanStack DB computes in its sorting order, so text
+ *   compares by code unit where Postgres uses its collation;
  * - `limit`, `offset`, and `findOne` on the single aggregate row, including
  *   PostgreSQL null counts: unlimited LIMIT and zero OFFSET;
  * - a filter PostgREST cannot express, such as `eq(upper(label), 'A')`;
@@ -39,8 +53,7 @@
  * Limits:
  *
  * - one table;
- * - the aggregates `count`, `sum`, `avg`, `min`, and `max`, with `min` and
- *   `max` only over columns that hold no text (see ORDERABLE_COLUMNS);
+ * - the aggregates `count`, `sum`, `avg`, `min`, and `max`;
  * - small integers and decimals that doubles represent exactly, so the
  *   comparison is exact and does not round averages;
  * - no grouped, joined, or computed queries. Those take TanStack DB's path on
@@ -100,12 +113,6 @@ const COLUMNS = [
   `amount`,
 ] as const
 export type Column = (typeof COLUMNS)[number]
-// TanStack DB orders a null as 0 in `min` and `max`, and JavaScript compares
-// text with 0 inconsistently (`'a' < 0` and `0 < 'a'` are both false), so its
-// result over a text column with nulls depends on row order. That is a
-// @tanstack/db defect recorded in docs/contributing/oracle-coverage.md, so
-// `min` and `max` are generated only over columns that hold no text.
-const ORDERABLE_COLUMNS = COLUMNS.filter((column) => column !== `label`)
 const CONVERTED_COLUMNS: ReadonlyArray<Column> = [
   `recorded_at`,
   `big_count`,
@@ -205,7 +212,7 @@ const aggregate: fc.Arbitrary<Aggregate> = fc.oneof(
     weight: 1,
     arbitrary: fc.record({
       fn: fc.constantFrom(`min` as const, `max` as const),
-      column: fc.constantFrom(...ORDERABLE_COLUMNS),
+      column: fc.constantFrom(...COLUMNS),
     }),
   },
   {
@@ -357,6 +364,8 @@ const REACH_STATES = [
   `server-route`,
   `server-empty-match`,
   `server-null-value`,
+  `server-null-average`,
+  `server-all-null-average`,
   `server-find-one`,
   `server-subquery-source`,
   `client-route`,
@@ -723,7 +732,11 @@ export function expectedRoute(spec: AggregateQuery): Route {
 // - `server-empty-match`: that query matched no rows, where SQL still
 //   returns one aggregate row;
 // - `server-null-value`: an aggregated column held a null in a matched row,
-//   which SQL skips and TanStack DB counts as 0;
+//   which both skip, and which SQL gives as null when nothing else is left;
+// - `server-null-average`: an `avg` read a null beside a value, so its
+//   divisor is the count of non-null values, not of matched rows;
+// - `server-all-null-average`: an `avg` read only nulls, where SQL gives
+//   null and TanStack DB `undefined`;
 // - `server-find-one`: that query used `findOne`;
 // - `server-subquery-source`: that query read a filter-only subquery, whose
 //   filter PostgREST applies too.
@@ -848,6 +861,16 @@ async function runHistory(
             observe(`reach`, `server-empty-match` satisfies ReachState)
           if (aggregated.some((values) => values.includes(null)))
             observe(`reach`, `server-null-value` satisfies ReachState)
+          for (const [position, { fn }] of spec.aggregates.entries()) {
+            const values = aggregated[position]!
+            if (fn !== `avg` || !values.includes(null)) continue
+            observe(
+              `reach`,
+              (values.every((value) => value === null)
+                ? `server-all-null-average`
+                : `server-null-average`) satisfies ReachState,
+            )
+          }
           if (spec.findOne)
             observe(`reach`, `server-find-one` satisfies ReachState)
           if (spec.sourceWhere !== undefined)
@@ -945,6 +968,23 @@ function buildQueries(generated: History): {
       if (state === `converted-column`)
         query.aggregates = [{ fn: `sum`, column: `amount` }]
       break
+    case `server-null-average`:
+    case `server-all-null-average`: {
+      // Generated ids are at most twelve.
+      const nullScore = {
+        id: 13,
+        score: null,
+        label: null,
+        recorded_at: null,
+        big_count: null,
+        amount: null,
+      }
+      if (state === `server-all-null-average`) rows.length = 0
+      else rows.push({ ...nullScore, id: 14, score: 4 })
+      rows.push(nullScore)
+      query.aggregates = [{ fn: `avg`, column: `score` }]
+      break
+    }
     case `server-find-one`:
       query.findOne = true
       break

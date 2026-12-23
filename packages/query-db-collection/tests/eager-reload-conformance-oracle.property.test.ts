@@ -1,4 +1,16 @@
 /**
+ * This oracle owns Query Collection's receipt of the shared eager-reload
+ * laws through a real QueryClient cache and observer, checked on the
+ * Collection before the new result enters and when the load settles. It
+ * owns `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.reload()  // → the previous rows stay until the new sync run delivers a complete Query result
+ *                      // → then that result's rows and values, with omitted keys deleted, even an empty result
+ *                      // → rejects and keeps the retained rows and status, when the initial gate fails terminally
+ * collection.preload() // → rejects, when the initial gate fails terminally
+ * ```
+ *
  * A complete Query result replaces the prior result's owned rows on reload,
  * including an empty result and omitted rows. Query may obtain that complete
  * result from its cache; this receiver makes no extra freshness promise.

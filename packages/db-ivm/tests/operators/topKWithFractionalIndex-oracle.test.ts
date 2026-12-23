@@ -1,21 +1,16 @@
-import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
-import fc from 'fast-check'
-import * as hashing from '../../src/hashing/index.js'
-import { D2 } from '../../src/d2.js'
-import { MultiSet } from '../../src/multiset.js'
-import { topKWithFractionalIndex } from '../../src/operators/topKWithFractionalIndex.js'
-import { groupedTopKWithFractionalIndex } from '../../src/operators/groupedTopKWithFractionalIndex.js'
-import { join, map, output } from '../../src/operators/index.js'
-import { oracleProperty } from '../../../db/tests/oracle-property.js'
-import { TopKRelation } from './topk-relation-oracle.js'
-import {
-  checkTopKComparisons,
-  topKRecorder,
-  topKReferences,
-} from './topk-property-oracle.js'
-import type { RowTopKFactory } from './topk-window-model-oracle.js'
-
 /**
+ * This oracle owns the fractional top-K window's selected relation over
+ * cyclic payloads, outer-join replacements and keyed histories, checked on the
+ * accumulated output after each graph run. It owns
+ * `src/operators/topKWithFractionalIndex.ts#topKWithFractionalIndex` and
+ * `src/operators/join.ts#join`.
+ *
+ * ```ts
+ * input.pipe(topKWithFractionalIndex(comparator, { offset, limit }))         // → after graph.run(), the recomputed selected rows, unit weight, in strict index order
+ * left.pipe(join(right, 'left'), map(pick), topKWithFractionalIndex(comparator, { limit })) // → after each replacement, the window of the recomputed outer join
+ * input.sendData(new MultiSet([[[key, cyclicRow], 1]]))                       // → the window emits the same cyclicRow reference
+ * ```
+ *
  * Fractional windows preserve the independently recomputed selected relation.
  * The existing operator contracts require unit signed output, strict index
  * order, payload-reference fidelity for cycles, and keyed replacement behavior.
@@ -25,6 +20,23 @@ import type { RowTopKFactory } from './topk-window-model-oracle.js'
  * collisions. Multiple groups and downstream acquisition remain outside this
  * owner. The ordinary examples live in topKWithFractionalIndex-examples.test.ts.
  */
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import fc from 'fast-check'
+import * as hashing from '../../src/hashing/index.js'
+import { D2 } from '../../src/d2.js'
+import { MultiSet } from '../../src/multiset.js'
+import { topKWithFractionalIndex } from '../../src/operators/topKWithFractionalIndex.js'
+import { groupedTopKWithFractionalIndex } from '../../src/operators/groupedTopKWithFractionalIndex.js'
+import { join, map, output } from '../../src/operators/index.js'
+import { oracleProperty } from '../../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../../db/tests/oracle-config.js'
+import { TopKRelation } from './topk-relation-oracle.js'
+import {
+  checkTopKComparisons,
+  topKRecorder,
+  topKReferences,
+} from './topk-property-oracle.js'
+import type { RowTopKFactory } from './topk-window-model-oracle.js'
 
 afterEach(() => vi.restoreAllMocks())
 
@@ -327,7 +339,8 @@ describe.each([
           if (collision) vi.spyOn(hashing, `hash`).mockReturnValue(7)
         })
         oracleProperty<KeyedHistory, Array<unknown>>({
-          id: keyedHistory,
+          // One law per collision setting, each with its own cell id.
+          id: oracleCellId(keyedHistory, `collision ${collision}`),
           law: {
             statement: `Match the signed cumulative selected relation through keyed histories and digest collisions.`,
             authority: `The existing fractional-window contract and independent recomputation documented above.`,

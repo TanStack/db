@@ -1,3 +1,48 @@
+/**
+ * # What may cross a functional projection boundary?
+ *
+ * This oracle owns the boundary of `fn.select()` over include values: which
+ * include forms its callback may consume, and what the published rows show,
+ * checked on the live-query Collection's rows after each graph step. It owns
+ * `createCollection` and `createLiveQueryCollection`.
+ *
+ * ```ts
+ * q.select(({ p }) => ({ items: toArray(childQuery) })).fn.select(project)     // → project receives the complete child array of the current graph step
+ * q.select(({ p }) => ({ items: materialize(childQuery) })).fn.select(project) // → project receives the complete materialized value of the current graph step
+ * q.select(({ p }) => ({ items: include(childQuery) })).fn.select(project)     // → throws "fn.select() cannot consume Collection-valued includes" before project runs
+ * q.fn.select(project).distinct()                                            // → distinct, orderBy and a custom getKey read the values project returned
+ * ```
+ *
+ * Expression projections stay inside the query graph. Functional projections
+ * run user JavaScript. Inline arrays and materialized values can enter that
+ * callback as snapshots. A Collection-valued include is a live handle, so the
+ * callback cannot turn reads from it into query dependencies. The builder
+ * rejects that ambiguous input instead of returning a stale derived scalar.
+ *
+ * This oracle states five laws:
+ *
+ * 1. Query references, recursive references, and unions preserve each supported
+ *    include form and its public row shape.
+ * 2. Functional callbacks receive complete values from the current graph step.
+ * 3. Published Collection facades stay live, but reads from them do not become
+ *    hidden scalar dependencies.
+ * 4. A failed projection publishes no partial facade state or events.
+ * 5. Cleanup fences the old graph from a later preload and its publications.
+ *
+ * The model is a set of small truth Maps and direct JavaScript projections.
+ * Declared products cross boundary, form, output, initial state, consumer,
+ * operator, and rename choices. Negative cells prove that unsupported
+ * Collection inputs fail before user code runs. Callback-time captures prevent
+ * a later live reference from making an incomplete callback look correct.
+ *
+ * This suite owns functional projection compatibility. The route-context suite
+ * owns hidden metadata transport. The Collection suite owns facade lifecycle.
+ * The authority is the functional-projection contract in
+ * `packages/db/src/query/live/ARCHITECTURE.md`. These finite cells use
+ * controlled source Collections and do not claim arbitrary callback bodies,
+ * provider timing, or every recursive query shape.
+ */
+
 import { describe, expect } from 'vitest'
 import {
   createLiveQueryCollection,
@@ -33,39 +78,6 @@ import type {
   Input,
   Phase,
 } from './includes-functional-projection-support.js'
-
-/**
- * # What may cross a functional projection boundary?
- *
- * Expression projections stay inside the query graph. Functional projections
- * run user JavaScript. Inline arrays and materialized values can enter that
- * callback as snapshots. A Collection-valued include is a live handle, so the
- * callback cannot turn reads from it into query dependencies. The builder
- * rejects that ambiguous input instead of returning a stale derived scalar.
- *
- * This oracle states five laws:
- *
- * 1. Query references, recursive references, and unions preserve each supported
- *    include form and its public row shape.
- * 2. Functional callbacks receive complete values from the current graph step.
- * 3. Published Collection facades stay live, but reads from them do not become
- *    hidden scalar dependencies.
- * 4. A failed projection publishes no partial facade state or events.
- * 5. Cleanup fences the old graph from a later preload and its publications.
- *
- * The model is a set of small truth Maps and direct JavaScript projections.
- * Declared products cross boundary, form, output, initial state, consumer,
- * operator, and rename choices. Negative cells prove that unsupported
- * Collection inputs fail before user code runs. Callback-time captures prevent
- * a later live reference from making an incomplete callback look correct.
- *
- * This suite owns functional projection compatibility. The route-context suite
- * owns hidden metadata transport. The Collection suite owns facade lifecycle.
- * The authority is the functional-projection contract in
- * `packages/db/src/query/live/ARCHITECTURE.md`. These finite cells use
- * controlled source Collections and do not claim arbitrary callback bodies,
- * provider timing, or every recursive query shape.
- */
 
 // The public rows of the children that a route group owns, predicted from the
 // source truth. A route move changes which group a parent reads, so the

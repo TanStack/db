@@ -1,4 +1,19 @@
 /**
+ * This oracle owns the complete-snapshot promise of paginated Convex queries,
+ * checked on the rows that `select` receives and the Collection's rows after
+ * each source revision. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`.
+ *
+ * ```ts
+ * createCollection(convexPaginatedCollectionOptions({ client, query, queryArgs, pageSize, select, getKey }))
+ *   // → select receives the latest complete rows in rank order, the same as an unpaginated query; status 'ready'
+ *   // → no incomplete page published: the prior complete rows stay, while a range is pending or split
+ *   // → an empty final result is ready with no rows
+ * createCollection(convexPaginatedCollectionOptions({ ...config, maxRows }))
+ *   // → a larger snapshot sets utils.getSyncError() to a RangeError and keeps the prior rows
+ *   // → a later snapshot that fits clears the error in the same run
+ * ```
+ *
  * Automatic pagination owes the same complete snapshot as an unpaginated
  * query. Convex's documented PaginationOptions fixes each range with
  * endCursor; SplitRequired means the current page is incomplete and cannot

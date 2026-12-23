@@ -1,4 +1,19 @@
 /**
+ * This module states the oracle for a persisted Collection's source sync
+ * transactions: they keep commit order across persistence reads, apply only
+ * under current authority, and leave the Collection usable when one aborts,
+ * checked on held, public and durable rows and on receipts. Each receiving
+ * file passes its `owns` list: `src/persisted.ts`, and on the SQLite path
+ * `src/sqlite-core-adapter.ts` as well.
+ *
+ * ```ts
+ * begin(); write(a); commit(); begin(); write(b); commit() // → rows apply in commit order, across persistence reads
+ * write({ type: 'update', value: partial }); commit()       // → keeps the durable baseline's unseen fields, even after a failed request-local read
+ * commit() cancelled before acceptance                      // → the receipt rejects; the Collection stays usable
+ * commit() under a lost cache claim or retired sync run     // → the receipt rejects as an abort
+ * commit() on an idle source without a cache claim          // → enters core synchronously, survives a later abort, becomes durable
+ * ```
+ *
  * Source sync transactions keep commit order across persistence reads. Storage
  * supplies an older baseline, including fields an on-demand Collection has not
  * read yet. A failed request-local read cannot discard a committed partial

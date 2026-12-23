@@ -1,6 +1,18 @@
 /**
  * # Persistence options preserve admitted caller contracts
  *
+ * This module owns two shared oracles of `persistedCollectionOptions`: the
+ * public types it gives a caller, judged by the compiler, and which caller
+ * utilities it admits, judged at return or throw. Each receiving test file
+ * passes its own `owns` list, such as
+ * `src/persisted.ts#persistedCollectionOptions`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ ...options, persistence }))           // → the same row, schema input, key and utility types as createCollection(options)
+ * persistedCollectionOptions({ id, getKey, utils: { acceptMutations }, persistence }) // → throws InvalidPersistedCollectionConfigError before persistence resolves, for a local Collection
+ * persistedCollectionOptions({ id, getKey, utils, sync, persistence })                // → the caller's utilities preserved, when the Collection is synced or no name is reserved
+ * ```
+ *
  * Authority: docs/guides/sqlite-persistence.md, "Add persistence to a synced
  * Collection", composes adapter options with persistedCollectionOptions and
  * createCollection. The createCollection API assigns schema input to insert,
@@ -604,8 +616,8 @@ const states = [
   `mutable-fields`,
 ] as const
 
-// Each receiver has its own registered replay property. The names are written
-// out so the replay manifest can find them.
+// Each receiver has its own replay property, so a failure's printed replay
+// line names the receiver that failed.
 const typeProperties = {
   core: `persisted-options.types.core`,
   browser: `persisted-options.types.browser`,
@@ -626,7 +638,11 @@ const utilityProperties = {
  * without the fixed shapes.
  * Fixed and fresh-seed campaigns use the identical grammar, budget, and check.
  */
-export function registerPersistedOptionsTypeOracle(receiver: Receiver): void {
+export function registerPersistedOptionsTypeOracle(
+  receiver: Receiver,
+  /** The caller's production entry, forwarded to oracleProperty. */
+  { owns }: { owns: ReadonlyArray<string> },
+): void {
   const propertyName = typeProperties[receiver]
   const timeout = 120_000 * readOracleRunConfig().multiplier
   const compile = createCompiler(receiver)
@@ -792,6 +808,7 @@ export function registerPersistedOptionsTypeOracle(receiver: Receiver): void {
   }
   oracleProperty({
     id: propertyName,
+    owns,
     law: {
       statement: `Persistence wrapping preserves each generated caller's public row, input, key, utility, and option types.`,
       authority: `SQLite persistence, schemas, and VirtualRowProps contracts stated above.`,
@@ -821,6 +838,7 @@ export function registerPersistedOptionsTypeOracle(receiver: Receiver): void {
   })
   oracleProperty({
     id: fixedTypeProperties[receiver],
+    owns,
     law: {
       statement: `Persistence wrapping preserves the retained consumer regression shapes through the same independent compiler judgment.`,
       authority: `The public persistence, schema, and virtual-row contracts stated above.`,
@@ -879,6 +897,8 @@ const utilityAdmissionArbitrary = fc.record({
 export function registerPersistedUtilityAdmissionOracle(
   receiver: Receiver,
   construct: typeof persistedCollectionOptions,
+  /** The caller's production entry, forwarded to oracleProperty. */
+  { owns }: { owns: ReadonlyArray<string> },
 ): void {
   const propertyName = utilityProperties[receiver]
   const admissionStates = [
@@ -1057,6 +1077,7 @@ export function registerPersistedUtilityAdmissionOracle(
   }
   oracleProperty({
     id: propertyName,
+    owns,
     law: {
       statement: `Local persistence rejects every reserved caller utility name before resolution, while admitted options preserve the caller utilities.`,
       authority: `The maintainer's reserved-utility admission rule and public wrapper contract stated above.`,

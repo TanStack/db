@@ -1,6 +1,17 @@
 /**
  * # Does every group keep a key of the Collection's key type?
  *
+ * This oracle owns the keys of a grouped live-query Collection, checked on its
+ * published rows and size after preload and after each synced change. It owns
+ * `src/query/live-query-collection.ts#createLiveQueryCollection`.
+ *
+ * ```ts
+ * createLiveQueryCollection({ query: (q) => q.from({ row }).groupBy(({ row }) => row.g).select(...) })
+ *   // → one row per group, keyed by a string or a number, also for a null or undefined group value
+ *   // → distinct keys for null and "null", true and "true", and strings in the reserved namespace
+ *   // → the same key for a group after a synced change, published as an update of that row
+ * ```
+ *
  * Law and source: a Collection's keys are strings or numbers (the `TKey`
  * constraint of every Collection type, and the `InvalidKeyError` that
  * optimistic mutations throw for any other key). A grouped live-query

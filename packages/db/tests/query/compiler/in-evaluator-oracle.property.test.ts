@@ -1,23 +1,17 @@
-import fc from 'fast-check'
-import { Temporal } from 'temporal-polyfill'
-import { compileExpression } from '../../../src/query/compiler/evaluators.js'
-import { inArray } from '../../../src/query/builder/functions.js'
-import { PropRef, Value } from '../../../src/query/ir.js'
-import {
-  differs,
-  oracleProperty,
-  pass,
-  violation,
-} from '../../oracle-config.js'
-import type {
-  ConstructedHistory,
-  Observation,
-  ReadonlyHistory,
-  Verdict,
-} from '../../oracle-config.js'
-
 /**
  * # Which values does `in` find in a list?
+ *
+ * This oracle owns the result of `inArray(value, list)`, checked on the value
+ * that the compiled expression returns for each row, as a WHERE clause
+ * evaluates it. It owns `compileExpression` and `compileIn`.
+ *
+ * ```ts
+ * compileExpression(inArray(row.value, [1, 2]))({ row: { value: 2 } })    // → true
+ * compileExpression(inArray(row.value, [1, null]))({ row: { value: 2 } }) // → false: a null item never equals a value
+ * compileExpression(inArray(row.value, [1]))({ row: { value: null } })    // → null (UNKNOWN)
+ * compileExpression(inArray(row.value, [NaN, -0]))({ row: { value: 0 } }) // → true: -0 equals 0, by the equality eq documents
+ * compileExpression(inArray(row.value, row.list))({ row: { value: d, list: [new Date(+d)] } }) // → true: a valid Date equals another with the same timestamp
+ * ```
  *
  * Contract: `in(value, list)` is SQL `IN` under three-valued logic. A null or
  * undefined value is UNKNOWN (`null`). A list that is not an array is FALSE.
@@ -59,6 +53,23 @@ import type {
  * Limits: this owner checks the boolean result of `in` only. WHERE
  * publication, indexes, and subset loading have other owners.
  */
+import fc from 'fast-check'
+import { Temporal } from 'temporal-polyfill'
+import { compileExpression } from '../../../src/query/compiler/evaluators.js'
+import { inArray } from '../../../src/query/builder/functions.js'
+import { PropRef, Value } from '../../../src/query/ir.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../oracle-config.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  ReadonlyHistory,
+  Verdict,
+} from '../../oracle-config.js'
 
 const PREFIX = `\u0000tanstack-db:binary:`
 const shared = { id: 1 }

@@ -1,3 +1,60 @@
+/**
+ * This oracle owns the OP-SQLite driver's promise for query results: `query`
+ * returns the exact ordered object rows the database supplied, whichever
+ * result carrier op-sqlite uses, checked when each query Promise settles. It
+ * owns `src/op-sqlite-driver.ts`.
+ *
+ * ```ts
+ * const driver = new OpSQLiteDriver({ database })
+ * await driver.query(`SELECT 1 AS rowsAffected, 2 AS insertId`) // → [{ rowsAffected: 1, insertId: 2 }]: aliases stay row data
+ * await driver.query(sql) // → every row, value, key order and row order the database returned, after exec/run writes
+ * await driver.query(sql) // → the same rows, when op-sqlite returns { rawRows, columnNames }
+ * await driver.query(sql) // → the decoded object rows, when op-sqlite returns them beside rawRows
+ * await driver.query(sql) // → a bare array's rows read by the declared arrayResultMode, `rows` or `statement-results`
+ * ```
+ *
+ * Law: SQLiteDriver.query returns the complete ordered object rows supplied by
+ * the database after exec/run writes. SQL aliases remain row data even when
+ * their names match envelope fields, including direct rows made only of write
+ * marker aliases. When OP-SQLite supplies object rows and raw columnar rows
+ * together, the already-decoded object rows are authoritative. Malformed or
+ * incomplete result carriers reject. A bare array whose first entry can be
+ * both a row and a statement envelope has no self-describing interpretation;
+ * its driver must declare `rows` or `statement-results` mode. The declared
+ * mode, rather than reserved field names, decides markerless `{ rows }`
+ * wrappers.
+ * Source: SQLiteDriver's public query contract and op-sqlite's documented
+ * required `QueryResult.rows`, execute `{ rows, columnNames }`, and executeAsync
+ * `{ rawRows, columnNames, rowsAffected }` envelopes.
+ * Domain: deterministic object-row wrappers and columnar rows, including
+ * empty, asymmetric/reordered multirow, legal reserved-looking SQL aliases,
+ * and malformed or conflicting envelopes.
+ * Reference/history grammar: `aliasQueryCase` in op-sqlite-alias-oracle.ts builds two ordered object rows
+ * directly from unique legal aliases and distinct scalar values. Histories
+ * choose wrapper shape, explicit mode for ambiguous arrays, or columnar
+ * aliases, execute real writes or one SELECT, and then either return the exact
+ * rows or reject an invalid envelope; the reference never calls the production
+ * decoder.
+ * Path/checkpoint: OpSQLiteDriver over a real better-sqlite3 shim, observed
+ * when each query Promise settles. Exact row values, keys, order, and count are
+ * compared.
+ * Refinement evidence: query execution counts prove the SELECT reached the
+ * adapter. Named empty, reordered, duplicated, missing-key, and swapped-value
+ * wrong answers challenge the same named-law check. Normal execution runs the same alias
+ * properties and budgets in retained fixed-seed and seedless-random campaigns.
+ * Copy the complete printed Replay: coordinates: TANSTACK_DB_ORACLE_SEED,
+ * TANSTACK_DB_ORACLE_PATH, TANSTACK_DB_ORACLE_PROPERTY, and
+ * TANSTACK_DB_ORACLE_UNIT select one exact generated-unit replay.
+ * Real-provider refinement: frozen receipts from the published 15.2.7 Native
+ * and Node sources, plus forward receipts from 18.2.1 Native, Node, and browser
+ * sources, prove the shim's accepted envelopes match provider output.
+ * The frozen receipts, envelope-decoding cases, transaction tests, and
+ * malformed-envelope tables are ordinary unit tests in op-sqlite-driver.test.ts;
+ * they compare with fixed values, so they are not part of this law's coverage.
+ * Known omissions: frozen provider values establish result-shape conformance,
+ * not native device/host execution. A real runtime campaign still owns JSI,
+ * worker, and platform delivery.
+ */
 import { afterEach, beforeEach } from 'vitest'
 import {
   differs,
@@ -90,50 +147,6 @@ function directRowDriver() {
   }
   return new OpSQLiteDriver({ database: directRows })
 }
-
-/**
- * Law: SQLiteDriver.query returns the complete ordered object rows supplied by
- * the database after exec/run writes. SQL aliases remain row data even when
- * their names match envelope fields, including direct rows made only of write
- * marker aliases. When OP-SQLite supplies object rows and raw columnar rows
- * together, the already-decoded object rows are authoritative. Malformed or
- * incomplete result carriers reject. A bare array whose first entry can be
- * both a row and a statement envelope has no self-describing interpretation;
- * its driver must declare `rows` or `statement-results` mode. The declared
- * mode, rather than reserved field names, decides markerless `{ rows }`
- * wrappers.
- * Source: SQLiteDriver's public query contract and op-sqlite's documented
- * required `QueryResult.rows`, execute `{ rows, columnNames }`, and executeAsync
- * `{ rawRows, columnNames, rowsAffected }` envelopes.
- * Domain: deterministic object-row wrappers and columnar rows, including
- * empty, asymmetric/reordered multirow, legal reserved-looking SQL aliases,
- * and malformed or conflicting envelopes.
- * Reference/history grammar: `aliasQueryCase` in op-sqlite-alias-oracle.ts builds two ordered object rows
- * directly from unique legal aliases and distinct scalar values. Histories
- * choose wrapper shape, explicit mode for ambiguous arrays, or columnar
- * aliases, execute real writes or one SELECT, and then either return the exact
- * rows or reject an invalid envelope; the reference never calls the production
- * decoder.
- * Path/checkpoint: OpSQLiteDriver over a real better-sqlite3 shim, observed
- * when each query Promise settles. Exact row values, keys, order, and count are
- * compared.
- * Refinement evidence: query execution counts prove the SELECT reached the
- * adapter. Named empty, reordered, duplicated, missing-key, and swapped-value
- * wrong answers challenge the same named-law check. Normal execution runs the same alias
- * properties and budgets in retained fixed-seed and seedless-random campaigns.
- * Copy the complete printed Replay: coordinates: TANSTACK_DB_ORACLE_SEED,
- * TANSTACK_DB_ORACLE_PATH, TANSTACK_DB_ORACLE_PROPERTY, and
- * TANSTACK_DB_ORACLE_UNIT select one exact generated-unit replay.
- * Real-provider refinement: frozen receipts from the published 15.2.7 Native
- * and Node sources, plus forward receipts from 18.2.1 Native, Node, and browser
- * sources, prove the shim's accepted envelopes match provider output.
- * The frozen receipts, envelope-decoding cases, transaction tests, and
- * malformed-envelope tables are ordinary unit tests in op-sqlite-driver.test.ts;
- * they compare with fixed values, so they are not part of this law's coverage.
- * Known omissions: frozen provider values establish result-shape conformance,
- * not native device/host execution. A real runtime campaign still owns JSI,
- * worker, and platform delivery.
- */
 
 const FIXED_ALIAS_ORACLE_SEED = 165903
 // oracleProperty scales the base run budget once. Ask the existing run-count

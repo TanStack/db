@@ -211,6 +211,16 @@ getKey returned an invalid key type. Expected string or number, but got null: nu
 getKey returned an invalid key type. Expected string or number, but got object: {"id":1}. Item: {"name":"item"}
 ```
 
+<a id="error-266"></a>
+
+## Error 266: `CollectionChangedDuringSnapshotError`
+
+Development builds show the full message. For example:
+
+```text
+The Collection changed while a snapshot read it: a row the snapshot chose was deleted, or a sync write removed a key from the order it was reading. A comparator must not change the Collection it orders. A truncate listener runs while its commit is applied, so a read there can see the commit half done.
+```
+
 <a id="error-16"></a>
 
 ## Error 16: `DuplicateKeyError`
@@ -2250,16 +2260,6 @@ Development builds show this message, with `${...}` replaced by values:
 Live query graph failed
 ```
 
-<a id="warning-213"></a>
-
-## Warning 213: `collection/change-events.ts`
-
-Development builds show this message, with `${...}` replaced by values:
-
-```text
-${collection.id ? `[${collection.id}] ` : ``}Error processing where clause, falling back to full scan:
-```
-
 <a id="error-214"></a>
 
 ## Error 214: `collection/cleanup-queue.ts`
@@ -2278,16 +2278,6 @@ Development builds show this message, with `${...}` replaced by values:
 
 ```text
 ${collection.id ? `[${collection.id}] ` : ``}Failed to create auto-index for field path "${fieldPath.join(`.`)}":
-```
-
-<a id="warning-216"></a>
-
-## Warning 216: `indexes/base-index.ts`
-
-Development builds show this message, with `${...}` replaced by values:
-
-```text
-Failed to evaluate index expression for key ${key} during removal:
 ```
 
 <a id="error-218"></a>

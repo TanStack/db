@@ -1,6 +1,19 @@
 /**
  * # A staged refill waits for joined work without spinning
  *
+ * This oracle owns when the ordered source loader issues a refill that a
+ * synchronous answer or pending joined work staged, checked on the requests
+ * its subscription observes, and on the status and rows of a live query whose
+ * joined source settles. It owns `src/query/live/ordered-source-loader.ts` and
+ * `src/query/live/collection-subscriber.ts`.
+ *
+ * ```ts
+ * loader.start()       // → returns with each page issued once, when the provider answers a long chain of pages and ties synchronously
+ *                      // → no refill once its first page settles, when the tie answers synchronously while joined work is pending
+ * loader.loadMore()    // → one refill, when the joined work has settled
+ * await live.preload() // → status 'ready' with the first eligible rows, when the joined source's load settles, even with no row
+ * ```
+ *
  * ## Contract
  *
  * `query/live/ARCHITECTURE.md`, "Ordered requests, continuation, and

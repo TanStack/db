@@ -1,3 +1,39 @@
+/**
+ * This oracle owns the Collection state retained across source writes and
+ * sync-run cleanup and restart, checked on retained source data, public rows,
+ * indexes, events and sync-run ownership after every cut. It owns
+ * `src/collection/state.ts` and `src/collection/sync.ts`.
+ *
+ * ```ts
+ * begin(); write({ type: 'insert', value }); commit()  // → the rows are the last accepted source snapshot plus local whole-row intent
+ * oldRun.write(row); oldRun.commit()                   // → returns true and the row never appears, after cleanup ended that run
+ * write({ type: 'insert', value: changed })            // → throws DuplicateKeySyncError for a held key; an equal value is a re-insert
+ * write({ type: 'insert', value: { ...held, n: -0 } }) // → throws DuplicateKeySyncError when the held row has n: 0
+ * collection.insert(row)                               // → the optimistic row stays over the sync row until settlement, then drops
+ * ```
+ *
+ * Retained collection state is the last accepted source snapshot plus local
+ * whole-row intent; restart changes ownership, not that value contract.
+ *
+ * A plain Map models source insert/update/delete and truncate-replace batches.
+ * A separate lifecycle driver stops and restarts sync, including reentrant
+ * commits before and after the old callback returns. The optimistic companion
+ * model owns accepted local snapshots, rollback, and settlement. Neither model
+ * borrows CollectionState's merge bookkeeping.
+ *
+ * The oracle compares retained source data, public rows and membership, indexes, events, and
+ * sync-run ownership after every cut. This makes stale-sync-run writes and rows
+ * that vanish or reappear only after unrelated work observable. After a plain
+ * restart, and while a reentrant restart's new transaction is still open, the
+ * old run writes and commits a row. Cleanup ended that run, so the row never
+ * appears and the commit returns `true`.
+ *
+ * A source insert of a held key is an equal re-insert only when its row value
+ * equals the held one; otherwise it throws `DuplicateKeySyncError`. Row values
+ * tell -0 from 0 (maintainer decision 2026-10-29), so values include -0, and
+ * an insert that differs from the held row only by a zero's sign is a
+ * duplicate (reach `sign-only-reinsert`).
+ */
 import { fc } from '@fast-check/vitest'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
@@ -14,9 +50,14 @@ import {
   recordAssertionJudgment,
   recordedAssertionJudgment,
   rejectAt,
+  rethrowOracleFailure,
 } from './oracle-assertion-adapter.js'
+import { differs, pass, withinTurns } from './oracle-property.js'
+import { retainOracleCleanupObservation } from './oracle-cleanup.js'
+import { asProductionError } from './oracle-error-observation.js'
 import {
   historyRow,
+  observeHistoryPromise,
   optimisticHistory,
   runOptimisticHistory,
 } from './optimistic-history-oracle.js'
@@ -26,30 +67,8 @@ import type {
 } from './collection-state-retention-fixture.js'
 import type { HistoryRow, OptimisticStep } from './optimistic-history-oracle.js'
 import type { Collection } from '../src/collection/index.js'
-
-/**
- * Retained collection state is the last accepted source snapshot plus local
- * whole-row intent; restart changes ownership, not that value contract.
- *
- * A plain Map models source insert/update/delete and truncate-replace batches.
- * A separate lifecycle driver stops and restarts sync, including reentrant
- * commits before and after the old callback returns. The optimistic companion
- * model owns accepted local snapshots, rollback, and settlement. Neither model
- * borrows CollectionState's merge bookkeeping.
- *
- * The oracle compares retained source data, public rows, indexes, events, and
- * sync-run ownership after every cut. This makes stale-sync-run writes and rows
- * that vanish or reappear only after unrelated work observable. After a plain
- * restart, and while a reentrant restart's new transaction is still open, the
- * old run writes and commits a row. Cleanup ended that run, so the row never
- * appears and the commit returns `true`.
- *
- * A source insert of a held key is an equal re-insert only when its row value
- * equals the held one; otherwise it throws `DuplicateKeySyncError`. Row values
- * tell -0 from 0 (maintainer decision 2026-10-29), so values include -0, and
- * an insert that differs from the held row only by a zero's sign is a
- * duplicate (reach `sign-only-reinsert`).
- */
+import type { SyncConfig } from '../src/types.js'
+import type { Observation } from './oracle-property.js'
 
 type RetentionAction =
   | { type: `insert`; row: RetainedRow }
@@ -237,6 +256,18 @@ function expectRetainedState(
   oracleAssertion('expectRetainedState', () =>
     expect(retainedRows).toEqual(expectedRows),
   )
+  oracleAssertion('retained public size', () =>
+    expect(collection.size).toBe(model.size),
+  )
+  // Membership must agree even for absent keys. Observe it before another
+  // operation can turn a wrong has() result into a production exception.
+  for (const key of new Set([0, 1, 2, 3, 9, ...model.keys()])) {
+    oracleAssertion('retained public membership', () =>
+      expect(collection.has(key), `membership of key ${key}`).toBe(
+        model.has(key),
+      ),
+    )
+  }
   oracleAssertion('expectRetainedState', () =>
     expect(
       [...collection._state.rowOrigins.keys()]
@@ -499,6 +530,934 @@ oracleProperty({
       () => runRetentionHistory(plan.history.actions),
     ),
   check: forwardAssertionJudgment,
+})
+
+function checkSourceProjectionCuts(
+  trace: ReadonlyArray<Observation>,
+  expected: ReadonlyArray<Observation>,
+  law: string,
+) {
+  const cleanup = trace.find(
+    ({ checkpoint }) => checkpoint === `cleanup diagnostics`,
+  )
+  const cuts = trace.filter(
+    ({ checkpoint }) => checkpoint !== `cleanup diagnostics`,
+  )
+  for (let index = 0; index < Math.max(cuts.length, expected.length); index++) {
+    const mismatch = differs(
+      expected[index]?.checkpoint ?? cuts[index]!.checkpoint,
+      law,
+      cuts[index],
+      expected[index],
+    )
+    if (mismatch?.kind === `violation`)
+      return cleanup
+        ? {
+            ...mismatch,
+            difference: `${mismatch.difference}\nSecondary cleanup diagnostics: ${JSON.stringify(cleanup.value)}`,
+          }
+        : mismatch
+  }
+  if (cleanup)
+    throw new Error(`Oracle cleanup failed`, { cause: cleanup.value })
+  return pass
+}
+
+/**
+ * An adapter diffs against accepted source rows, including writes that a
+ * persisting mutation keeps out of public reads. D11/D15's retired-demand
+ * validation law requires that baseline to omit an accepted deletion already.
+ * The projection combines applied synced rows and committed source writes;
+ * it never includes optimistic intent. This is a keyed baseline, not an order.
+ *
+ * The model folds authored full-row writes into an ordinary Map. An unrelated
+ * optimistic insertion holds publication while the driver reads the adapter
+ * boundary after each commit. The first deletion's pending receipt and still
+ * visible row establish that this really is the pre-publication cut. Open
+ * transactions, truncate, metadata and provider delivery are separate owners.
+ */
+type AcceptedSourceObservation = {
+  entries: Array<[number, RetainedRow | null | undefined]>
+  queuedDeletion?: { pendingReceipt: boolean; retainedRow: boolean }
+}
+const acceptedDeletionState = `accepted source deletion before publication`
+oracleProperty({
+  id: `collection-state.accepted-source-baseline`,
+  law: {
+    statement: `The adapter's accepted-source baseline folds committed source writes in order, omits their deleted keys before publication, and excludes optimistic rows.`,
+    authority: `Collection sync acceptance and publication contracts; sync metadata session D11/D15 accepted-row validation, recorded in oracle-coverage.md under retired on-demand validation.`,
+    limits: `Four initial source keys, one unrelated persisting insertion, and committed full-row upserts/deletes. No open-transaction reads, truncate, metadata or external provider claim.`,
+  },
+  owns: [`src/collection/state.ts`, `src/collection/sync.ts`],
+  histories: {
+    arbitrary: fc.record({
+      values: fc.array(fc.integer({ min: -10, max: 10 }), {
+        minLength: 4,
+        maxLength: 4,
+      }),
+      target: fc.integer({ min: 0, max: 3 }),
+      steps: fc.array(
+        fc.record({
+          remove: fc.boolean(),
+          key: fc.integer({ min: 0, max: 3 }),
+          value: fc.integer({ min: -10, max: 10 }),
+        }),
+        { maxLength: 12 },
+      ),
+    }),
+    runs: 25,
+    fixedSeeds: [20261215],
+    states: [acceptedDeletionState],
+    constructed: [
+      {
+        name: `a source deletion stays ahead of its publication`,
+        enters: [acceptedDeletionState],
+        build: (history) => ({ ...history }),
+      },
+    ],
+  },
+  resolve: ({ values, target, steps }) => ({
+    initial: values.map((value, id) => ({ id, value })),
+    steps: [{ remove: true, key: target, value: 0 }, ...steps],
+  }),
+  model: ({ initial, steps }) => {
+    const source = new Map(initial.map((row) => [row.id, { ...row }]))
+    const cuts: Array<{
+      checkpoint: string
+      value: AcceptedSourceObservation
+    }> = []
+    const capture = (
+      checkpoint: string,
+      queuedDeletion?: AcceptedSourceObservation['queuedDeletion'],
+    ) =>
+      cuts.push({
+        checkpoint,
+        value: {
+          entries: [...source]
+            .map(([key, row]): [number, RetainedRow] => [key, { ...row }])
+            .sort(([left], [right]) => left - right),
+          ...(queuedDeletion ? { queuedDeletion } : {}),
+        },
+      })
+    capture(`initial`)
+    capture(`optimistic insertion`)
+    for (const [index, step] of steps.entries()) {
+      if (step.remove) source.delete(step.key)
+      else source.set(step.key, { id: step.key, value: step.value })
+      capture(
+        `source commit ${index}`,
+        index === 0 ? { pendingReceipt: true, retainedRow: true } : undefined,
+      )
+    }
+    capture(`settled`)
+    return cuts
+  },
+  driver: async ({ initial, steps }, observe) => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let sync!: SyncActions
+    const collection = createCollection<RetainedRow, number>({
+      id: `accepted-source-baseline`,
+      getKey: (row) => row.id,
+      startSync: true,
+      onInsert: async () => {
+        await held
+      },
+      sync: {
+        rowUpdateMode: `full`,
+        sync: (actions) => {
+          sync = actions
+          actions.begin()
+          for (const row of initial)
+            actions.write({ type: `insert`, value: { ...row } })
+          actions.commit()
+          actions.markReady()
+        },
+      },
+    })
+    const serverRows = new Map(initial.map((row) => [row.id, { ...row }]))
+    const captured: Array<Observation> = []
+    let transaction: ReturnType<typeof collection.insert> | undefined
+    const capture = (
+      checkpoint: string,
+      queuedDeletion?: AcceptedSourceObservation['queuedDeletion'],
+    ) =>
+      captured.push({
+        checkpoint,
+        value: {
+          // Preserve a wrong null/undefined yield as data for the comparison.
+          entries: [...collection._state.acceptedSyncedEntries()]
+            .map(
+              ([key, row]: [number, RetainedRow | null | undefined]): [
+                number,
+                RetainedRow | null | undefined,
+              ] => [key, row == null ? row : snapshotRetainedRow(row)],
+            )
+            .sort(([left], [right]) => left - right),
+          ...(queuedDeletion ? { queuedDeletion } : {}),
+        },
+      })
+    const result = await retainOracleCleanupObservation<{
+      trace: Array<Observation>
+      cleanupErrors?: ReadonlyArray<string>
+    }>(async () => {
+      try {
+        capture(`initial`)
+        transaction = collection.insert({ id: 9, value: 99 })
+        capture(`optimistic insertion`)
+        for (const [index, step] of steps.entries()) {
+          sync.begin()
+          if (step.remove) {
+            sync.write({
+              type: `delete`,
+              value: serverRows.get(step.key) ?? { id: step.key, value: 0 },
+            })
+            serverRows.delete(step.key)
+          } else {
+            const value = { id: step.key, value: step.value }
+            sync.write({
+              type: serverRows.has(step.key) ? `update` : `insert`,
+              value,
+            })
+            serverRows.set(step.key, value)
+          }
+          const receipt = sync.commit()
+          capture(
+            `source commit ${index}`,
+            index === 0
+              ? {
+                  pendingReceipt: receipt !== true,
+                  retainedRow: collection.has(step.key),
+                }
+              : undefined,
+          )
+        }
+        release()
+        await transaction.when(`settled`)
+        capture(`settled`)
+      } catch (error) {
+        rethrowOracleFailure(error)
+        captured.push({
+          checkpoint: `production error`,
+          value: { error: asProductionError(error) },
+        })
+      }
+      return { trace: captured }
+    }, [
+      () => release(),
+      () => transaction?.when(`settled`),
+      () => collection.cleanup(),
+    ])
+    // Values were copied at each named cut. Transport them after teardown so
+    // a cleanup diagnostic cannot hide the first product mismatch.
+    for (const cut of result.trace) observe(cut.checkpoint, cut.value)
+    if (result.cleanupErrors?.length)
+      observe(`cleanup diagnostics`, result.cleanupErrors)
+  },
+  check: (_plan, trace, expected) =>
+    checkSourceProjectionCuts(trace, expected, `accepted source baseline`),
+  reached: (_plan, trace) =>
+    trace.some(({ checkpoint, value }) => {
+      if (checkpoint !== `source commit 0`) return false
+      const cut = value as AcceptedSourceObservation
+      return (
+        cut.queuedDeletion?.pendingReceipt && cut.queuedDeletion.retainedRow
+      )
+    })
+      ? [acceptedDeletionState]
+      : [],
+  calibrations: [
+    {
+      name: `rejects a null yield before secondary cleanup diagnostics`,
+      law: `accepted source baseline`,
+      history: {
+        constructed: `a source deletion stays ahead of its publication`,
+      },
+      corrupt: (trace) => [
+        ...trace.map((cut) =>
+          cut.checkpoint === `source commit 0`
+            ? {
+                ...cut,
+                value: {
+                  ...(cut.value as AcceptedSourceObservation),
+                  entries: [
+                    ...(cut.value as AcceptedSourceObservation).entries,
+                    [9, null],
+                  ],
+                },
+              }
+            : cut,
+        ),
+        {
+          checkpoint: `cleanup diagnostics`,
+          value: [`injected cleanup failure`],
+        },
+      ],
+    },
+    {
+      name: `rejects a deletion without the controlled publication hold`,
+      law: `accepted source baseline`,
+      history: {
+        constructed: `a source deletion stays ahead of its publication`,
+      },
+      corrupt: (trace) =>
+        trace.map((cut) =>
+          cut.checkpoint === `source commit 0`
+            ? {
+                ...cut,
+                value: {
+                  ...(cut.value as AcceptedSourceObservation),
+                  queuedDeletion: { pendingReceipt: false, retainedRow: true },
+                },
+              }
+            : cut,
+        ),
+    },
+  ],
+})
+
+/**
+ * The writing adapter reads its own open source transaction, ahead of public
+ * rows. Partial updates retain omitted source fields; full updates replace
+ * them. An open snapshot or truncate starts from no rows. Aborting discards
+ * that transaction alone, while accepting a replacement applies the queued
+ * prefix beneath the unrelated optimistic insertion.
+ *
+ * This extends the same source-Map account to open writes and replacement
+ * cuts. `accepted` includes committed source writes; `writing` is a fresh Map
+ * for the current open transaction. `applied` is the public source baseline.
+ * These are three observation cuts, not production queue/cache structures.
+ * Public row attribution, provider delivery and nested open transactions stay
+ * with their existing owners.
+ */
+type ProjectionRow = { id: number; value?: number; kept?: number }
+type ProjectionOperation = {
+  remove: boolean
+  key: number
+  fields: `value` | `kept` | `both` | `id`
+  value: number
+  kept: number
+}
+type ProjectionBatch = {
+  boundary: `diff` | `truncate` | `snapshot`
+  commit: boolean
+  operations: Array<ProjectionOperation>
+}
+const projectionModes = [`default-partial`, `partial`, `full`] as const
+type ProjectionMode = (typeof projectionModes)[number]
+const projectionPreparations = [
+  `queued-update`,
+  `delete-update`,
+  `abort-update`,
+  `truncate-abort`,
+  `truncate-commit`,
+  `snapshot-abort`,
+  `snapshot-commit`,
+  `empty-truncate`,
+  `empty-snapshot`,
+] as const
+type ProjectionPreparation = (typeof projectionPreparations)[number]
+type ProjectionHistory = {
+  values: Array<number>
+  target: number
+  batches: Array<ProjectionBatch>
+  preparations: Array<ProjectionPreparation>
+}
+type ProjectionRun = {
+  name: `base` | ProjectionPreparation
+  target: number
+  initial: Array<ProjectionRow>
+  batches: Array<ProjectionBatch>
+}
+type ProjectionDelivery = {
+  boundary: ProjectionBatch[`boundary`]
+  writes: number
+  closing: `open` | `commit` | `abort`
+}
+type ProjectionCut = {
+  entries: Array<[number, ProjectionRow | null | undefined]>
+  rows: Array<ProjectionRow>
+  open: boolean
+  aborted?: boolean
+  receiptsFulfilled?: boolean
+  delivery?: ProjectionDelivery
+}
+const projectionDescriptions: Record<ProjectionPreparation, string> = {
+  'queued-update': `a queued update omits a previously supplied field`,
+  'delete-update': `an update follows deletion of a row with another field`,
+  'abort-update': `an open update aborts above a queued source write`,
+  'truncate-abort': `a source truncate opens and aborts above queued writes`,
+  'truncate-commit': `a source truncate commits above queued writes`,
+  'snapshot-abort': `a source snapshot opens and aborts above queued writes`,
+  'snapshot-commit': `a source snapshot commits above queued writes`,
+  'empty-truncate': `an empty source truncate commits over existing rows`,
+  'empty-snapshot': `an empty source snapshot commits over existing rows`,
+}
+const projectionState = (mode: ProjectionMode, name: ProjectionPreparation) =>
+  `${mode}: ${projectionDescriptions[name]}`
+const projectionStates = projectionPreparations.flatMap((name) =>
+  projectionModes.map((mode) => projectionState(mode, name)),
+)
+const projectionBatchArbitrary: fc.Arbitrary<ProjectionBatch> = fc.record({
+  boundary: fc.constantFrom(
+    `diff` as const,
+    `truncate` as const,
+    `snapshot` as const,
+  ),
+  commit: fc.boolean(),
+  operations: fc.array(
+    fc.record({
+      remove: fc.boolean(),
+      key: fc.integer({ min: 0, max: 3 }),
+      fields: fc.constantFrom(
+        `value` as const,
+        `kept` as const,
+        `both` as const,
+        `id` as const,
+      ),
+      value: fc.integer({ min: -20, max: 20 }),
+      kept: fc.integer({ min: 80, max: 120 }),
+    }),
+    { maxLength: 6 },
+  ),
+})
+const projectionHistory: fc.Arbitrary<ProjectionHistory> = fc.record({
+  values: fc.array(fc.integer({ min: -10, max: 10 }), {
+    minLength: 4,
+    maxLength: 4,
+  }),
+  target: fc.integer({ min: 0, max: 3 }),
+  batches: fc.array(projectionBatchArbitrary, { maxLength: 12 }),
+  preparations: fc.subarray([...projectionPreparations]),
+})
+const projectionPatch = (operation: ProjectionOperation): ProjectionRow => ({
+  id: operation.key,
+  ...(operation.fields === `value` || operation.fields === `both`
+    ? { value: operation.value }
+    : {}),
+  ...(operation.fields === `kept` || operation.fields === `both`
+    ? { kept: operation.kept }
+    : {}),
+})
+// Preserve missing fields as missing. A wrong undefined/null yield must remain
+// representable, and virtual Collection fields do not belong to this law.
+const snapshotProjectionRow = (row: ProjectionRow): ProjectionRow => ({
+  id: row.id,
+  ...(Object.hasOwn(row, `value`) ? { value: row.value } : {}),
+  ...(Object.hasOwn(row, `kept`) ? { kept: row.kept } : {}),
+})
+function projectionPreparationBatches(
+  name: ProjectionPreparation,
+  history: ProjectionHistory,
+): Array<ProjectionBatch> {
+  const { target, values } = history
+  const operation = (
+    fields: ProjectionOperation[`fields`],
+    remove = false,
+  ): ProjectionOperation => ({
+    key: target,
+    fields,
+    remove,
+    value: values[target]! + 1,
+    kept: values[target]! + 101,
+  })
+  const queued: ProjectionBatch = {
+    boundary: `diff`,
+    commit: true,
+    operations: [operation(`value`)],
+  }
+  if (name === `queued-update`)
+    return [
+      queued,
+      { boundary: `diff`, commit: true, operations: [operation(`kept`)] },
+    ]
+  if (name === `delete-update`)
+    return [
+      queued,
+      { boundary: `diff`, commit: true, operations: [operation(`id`, true)] },
+      { boundary: `diff`, commit: true, operations: [operation(`value`)] },
+    ]
+  if (name === `abort-update`)
+    return [
+      queued,
+      { boundary: `diff`, commit: false, operations: [operation(`kept`)] },
+    ]
+  const boundary = name.includes(`truncate`) ? `truncate` : `snapshot`
+  return [
+    queued,
+    {
+      boundary,
+      commit: !name.endsWith(`abort`),
+      operations: name.startsWith(`empty`) ? [] : [operation(`value`)],
+    },
+  ]
+}
+function resolveSourceProjection(
+  history: ProjectionHistory,
+): Array<ProjectionRun> {
+  const initial = history.values.map((value, id) => ({
+    id,
+    value,
+    kept: value + 100,
+  }))
+  return [
+    ...history.preparations.map((name) => ({
+      name,
+      target: history.target,
+      initial,
+      batches: projectionPreparationBatches(name, history),
+    })),
+    { name: `base`, target: history.target, initial, batches: history.batches },
+  ]
+}
+const projectionCheckpoint = (
+  run: ProjectionRun,
+  mode: ProjectionMode,
+  phase: string,
+) => `${run.name}/${mode}/${phase}`
+const sortedProjectionRows = (rows: Iterable<ProjectionRow>) =>
+  [...rows].map(snapshotProjectionRow).sort((left, right) => left.id - right.id)
+function sourceProjectionModel(runs: Array<ProjectionRun>) {
+  const cuts: Array<Observation> = []
+  for (const run of runs)
+    for (const mode of projectionModes) {
+      let accepted = new Map(run.initial.map((row) => [row.id, { ...row }]))
+      let applied = new Map(accepted)
+      let optimistic = false
+      let delivery: ProjectionDelivery | undefined
+      const capture = (
+        phase: string,
+        writing: Map<number, ProjectionRow>,
+        open: boolean,
+        aborted?: boolean,
+      ) => {
+        cuts.push({
+          checkpoint: projectionCheckpoint(run, mode, phase),
+          value: {
+            entries: [...writing]
+              .map(([key, row]) => [key, { ...row }])
+              .sort(([a], [b]) => (a as number) - (b as number)),
+            rows: sortedProjectionRows([
+              ...applied.values(),
+              ...(optimistic ? [{ id: 9, value: 99, kept: 99 }] : []),
+            ]),
+            open,
+            ...(delivery ? { delivery: { ...delivery } } : {}),
+            ...(aborted === undefined ? {} : { aborted }),
+            ...(phase === `settled` ? { receiptsFulfilled: true } : {}),
+          },
+        })
+      }
+      capture(`initial`, accepted, false)
+      optimistic = true
+      capture(`optimistic`, accepted, false)
+      for (const [index, batch] of run.batches.entries()) {
+        const writing =
+          batch.boundary === `diff`
+            ? new Map(accepted)
+            : new Map<number, ProjectionRow>()
+        delivery = { boundary: batch.boundary, writes: 0, closing: `open` }
+        capture(`${index}:open`, writing, true)
+        for (const [at, operation] of batch.operations.entries()) {
+          if (operation.remove) writing.delete(operation.key)
+          else {
+            const row = projectionPatch(operation)
+            writing.set(
+              operation.key,
+              mode === `full` ? row : { ...writing.get(operation.key), ...row },
+            )
+          }
+          delivery.writes++
+          capture(`${index}:write ${at}`, writing, true)
+        }
+        if (batch.commit) {
+          accepted = writing
+          // An accepted replacement applies the prefix while intent persists.
+          if (batch.boundary !== `diff`) applied = new Map(accepted)
+        }
+        delivery.closing = batch.commit ? `commit` : `abort`
+        capture(
+          `${index}:closed`,
+          accepted,
+          false,
+          batch.commit ? undefined : true,
+        )
+      }
+      optimistic = false
+      applied = new Map(accepted)
+      capture(`settled`, accepted, false)
+    }
+  return cuts
+}
+async function sourceProjectionDriver(
+  runs: Array<ProjectionRun>,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const cleanupDiagnostics: Array<{
+    run: string
+    mode: ProjectionMode
+    errors: ReadonlyArray<string>
+  }> = []
+  for (const run of runs)
+    for (const mode of projectionModes) {
+      let release: (() => void) | undefined
+      const held = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      let sync!: Parameters<SyncConfig<ProjectionRow, number>[`sync`]>[0]
+      let collection: Collection<ProjectionRow, number> | undefined
+      let transaction:
+        ReturnType<Collection<ProjectionRow, number>[`insert`]> | undefined
+      const receipts: Array<ReturnType<typeof observeHistoryPromise<void>>> = []
+      const captured: Array<Observation> = []
+      let delivery: ProjectionDelivery | undefined
+      const capture = (phase: string, aborted?: boolean) =>
+        captured.push({
+          checkpoint: projectionCheckpoint(run, mode, phase),
+          value: {
+            entries: [...collection!._state.acceptedSyncedEntries()]
+              .map(
+                ([key, row]: [number, ProjectionRow | null | undefined]): [
+                  number,
+                  ProjectionRow | null | undefined,
+                ] => [key, row == null ? row : snapshotProjectionRow(row)],
+              )
+              .sort(([a], [b]) => a - b),
+            rows: sortedProjectionRows(collection!.values()),
+            open: collection!._state.hasOpenSyncTransaction(),
+            ...(delivery ? { delivery: { ...delivery } } : {}),
+            ...(aborted === undefined ? {} : { aborted }),
+            ...(phase === `settled`
+              ? {
+                  receiptsFulfilled: receipts.every(
+                    (receipt) => receipt.read().status === `fulfilled`,
+                  ),
+                }
+              : {}),
+          } satisfies ProjectionCut,
+        })
+      const result = await retainOracleCleanupObservation<{
+        trace: Array<Observation>
+        cleanupErrors?: ReadonlyArray<string>
+      }>(async () => {
+        try {
+          collection = createCollection<ProjectionRow, number>({
+            getKey: (row) => row.id,
+            startSync: true,
+            onInsert: () => held,
+            sync: {
+              ...(mode === `default-partial` ? {} : { rowUpdateMode: mode }),
+              sync: (actions) => {
+                sync = actions
+                actions.begin()
+                for (const row of run.initial)
+                  actions.write({ type: `insert`, value: { ...row } })
+                actions.commit()
+                actions.markReady()
+              },
+            },
+          })
+          capture(`initial`)
+          transaction = collection.insert({ id: 9, value: 99, kept: 99 })
+          capture(`optimistic`)
+          for (const [index, batch] of run.batches.entries()) {
+            sync.begin(
+              batch.boundary === `snapshot` ? { snapshot: true } : undefined,
+            )
+            if (batch.boundary === `truncate`)
+              sync.truncate({ markReady: false })
+            delivery = { boundary: batch.boundary, writes: 0, closing: `open` }
+            capture(`${index}:open`)
+            for (const [at, operation] of batch.operations.entries()) {
+              if (operation.remove)
+                sync.write({ type: `delete`, key: operation.key })
+              else
+                sync.write({
+                  type: `update`,
+                  value: projectionPatch(operation),
+                })
+              delivery.writes++
+              capture(`${index}:write ${at}`)
+            }
+            if (batch.commit) {
+              const receipt = sync.commit()
+              delivery.closing = `commit`
+              if (receipt !== true)
+                receipts.push(observeHistoryPromise(receipt))
+            } else {
+              const controller = new AbortController()
+              controller.abort()
+              const receipt = sync.commit(controller.signal)
+              delivery.closing = `abort`
+              const aborted = await Promise.resolve(receipt).then(
+                () => false,
+                (error: unknown) =>
+                  error instanceof Error && error.name === `AbortError`,
+              )
+              capture(`${index}:closed`, aborted)
+              continue
+            }
+            capture(`${index}:closed`)
+          }
+          release!()
+          await withinTurns(transaction.when(`settled`), 10)
+          await withinTurns(
+            Promise.all(receipts.map((receipt) => receipt.settled)),
+            10,
+          )
+          capture(`settled`)
+        } catch (error) {
+          rethrowOracleFailure(error)
+          captured.push({
+            checkpoint: projectionCheckpoint(run, mode, `production error`),
+            value: { error: asProductionError(error) },
+          })
+        }
+        return { trace: captured }
+      }, [
+        () => release?.(),
+        () => transaction && withinTurns(transaction.when(`settled`), 10),
+        () => collection?.cleanup(),
+        () =>
+          withinTurns(
+            Promise.all(receipts.map((receipt) => receipt.settled)),
+            10,
+          ),
+      ])
+      for (const cut of result.trace) observe(cut.checkpoint, cut.value)
+      if (result.cleanupErrors?.length)
+        cleanupDiagnostics.push({
+          run: run.name,
+          mode,
+          errors: result.cleanupErrors,
+        })
+    }
+  if (cleanupDiagnostics.length)
+    observe(`cleanup diagnostics`, cleanupDiagnostics)
+}
+
+// Reach records input delivery after the real sync calls return. It does not
+// require the result being judged to be correct: a wrong merge or rollback
+// must reach the semantic comparison, rather than become a missing-state error.
+// The baseline probe separately records the real held source/public cut.
+function sourceProjectionReach(
+  runs: Array<ProjectionRun>,
+  trace: ReadonlyArray<Observation>,
+) {
+  const states: Array<string> = []
+  for (const run of runs) {
+    if (run.name === `base`) continue
+    for (const mode of projectionModes) {
+      const cut = (phase: string) =>
+        trace.find(
+          (entry) =>
+            entry.checkpoint === projectionCheckpoint(run, mode, phase),
+        )?.value as ProjectionCut | undefined
+      const initial = cut(`initial`),
+        optimistic = cut(`optimistic`)
+      if (
+        !initial ||
+        !optimistic?.rows.some((row) => row.id === 9) ||
+        !cut(`settled`)
+      )
+        continue
+      // The prepared input always changes a supplied value in its first
+      // ordinary transaction; it then executes the distinguishing schedule.
+      const queued = cut(`0:closed`)?.delivery
+      if (
+        queued?.boundary !== `diff` ||
+        queued.writes !== 1 ||
+        queued.closing !== `commit`
+      )
+        continue
+      let delivered = true
+      for (const [index, batch] of run.batches.entries()) {
+        const opened = cut(`${index}:open`)?.delivery
+        const closed = cut(`${index}:closed`)?.delivery
+        if (
+          opened?.boundary !== batch.boundary ||
+          opened.closing !== `open` ||
+          opened.writes !== 0 ||
+          closed?.boundary !== batch.boundary ||
+          closed.writes !== batch.operations.length ||
+          closed.closing !== (batch.commit ? `commit` : `abort`)
+        )
+          delivered = false
+      }
+      if (delivered) states.push(projectionState(mode, run.name))
+    }
+  }
+  return states
+}
+oracleProperty({
+  id: `collection-state.open-source-projection`,
+  law: {
+    statement: `The adapter's source projection includes its open writes with the configured field rule, discards aborted writes, and replaces its baseline at snapshot or truncate without exposing uncommitted rows.`,
+    authority: `SyncConfig.rowUpdateMode; snapshot transactions and accepted sync transactions in the project glossary; ARCHITECTURE.md Coherent publication; the source-health model's adapter baseline inside open snapshot/truncate transactions.`,
+    limits: `Four numeric source keys and flat optional numeric fields, one unrelated persisting insertion, up to twelve sequential source transactions of six writes, default-partial/partial/full modes. Nested transactions, metadata, provider delivery, callback events and framework scheduling remain separate.`,
+  },
+  owns: [`src/collection/state.ts`, `src/collection/sync.ts`],
+  histories: {
+    arbitrary: projectionHistory,
+    runs: 25,
+    fixedSeeds: [20261215],
+    states: projectionStates,
+    constructed: [
+      ...projectionPreparations.map((name) => ({
+        name,
+        enters: projectionModes.map((mode) => projectionState(mode, name)),
+        build: (base: ProjectionHistory): ProjectionHistory => ({
+          ...base,
+          preparations: projectionPreparations.filter(
+            (candidate) =>
+              candidate === name || base.preparations.includes(candidate),
+          ),
+        }),
+      })),
+      {
+        name: `all projection boundaries`,
+        enters: projectionStates,
+        build: (base: ProjectionHistory): ProjectionHistory => ({
+          ...base,
+          preparations: [...projectionPreparations],
+        }),
+      },
+    ],
+    fixed: [
+      {
+        name: `all boundaries preserve the maximum generated tail`,
+        history: {
+          values: [-10, 0, 10, 1],
+          target: 3,
+          preparations: [...projectionPreparations],
+          batches: Array.from({ length: 12 }, (_batch, index) => ({
+            boundary: index % 2 ? (`snapshot` as const) : (`diff` as const),
+            commit: index % 3 !== 0,
+            operations: Array.from({ length: 6 }, (_operation, key) => ({
+              remove: key % 3 === 0,
+              key: key % 4,
+              fields: `both` as const,
+              value: index,
+              kept: 100 + index,
+            })),
+          })),
+        },
+      },
+    ],
+  },
+  resolve: resolveSourceProjection,
+  model: sourceProjectionModel,
+  driver: sourceProjectionDriver,
+  check: (_plan, trace, expected) =>
+    checkSourceProjectionCuts(trace, expected, `source projection`),
+  reached: sourceProjectionReach,
+  calibrations: [
+    {
+      name: `a partial update loses its omitted field`,
+      law: `source projection`,
+      history: { constructed: `queued-update` },
+      corrupt: (trace) =>
+        trace.map((cut) =>
+          cut.checkpoint === `queued-update/partial/0:write 0`
+            ? {
+                ...cut,
+                value: {
+                  ...(cut.value as ProjectionCut),
+                  entries: (cut.value as ProjectionCut).entries.map(
+                    ([key, row]) => [
+                      key,
+                      row && { id: row.id, value: row.value },
+                    ],
+                  ),
+                },
+              }
+            : cut,
+        ),
+    },
+    {
+      name: `deleted source fields leak into a later update`,
+      law: `source projection`,
+      history: { constructed: `delete-update` },
+      corrupt: (trace) =>
+        trace.map((cut) =>
+          cut.checkpoint === `delete-update/partial/2:write 0`
+            ? {
+                ...cut,
+                value: {
+                  ...(cut.value as ProjectionCut),
+                  entries: (cut.value as ProjectionCut).entries.map(
+                    ([key, row]) => [key, row && { ...row, kept: 999 }],
+                  ),
+                },
+              }
+            : cut,
+        ),
+    },
+    ...([`truncate`, `snapshot`] as const).map((boundary) => ({
+      name: `an open ${boundary} reads its prior baseline`,
+      law: `source projection`,
+      history: { constructed: `${boundary}-abort` },
+      corrupt: (trace: ReadonlyArray<Observation>) =>
+        trace.map((cut) =>
+          cut.checkpoint === `${boundary}-abort/partial/1:open`
+            ? {
+                ...cut,
+                value: {
+                  ...(cut.value as ProjectionCut),
+                  entries: [[0, { id: 0, value: 999 }]],
+                },
+              }
+            : cut,
+        ),
+    })),
+    {
+      name: `an aborted update retains its open writes`,
+      law: `source projection`,
+      history: { constructed: `abort-update` },
+      corrupt: (trace) =>
+        trace.map((cut) =>
+          cut.checkpoint === `abort-update/partial/1:closed`
+            ? {
+                ...cut,
+                value: {
+                  ...(cut.value as ProjectionCut),
+                  entries: (
+                    trace.find(
+                      (entry) =>
+                        entry.checkpoint === `abort-update/partial/1:write 0`,
+                    )!.value as ProjectionCut
+                  ).entries,
+                },
+              }
+            : cut,
+        ),
+    },
+    {
+      name: `open source writes publish before commit`,
+      law: `source projection`,
+      history: { constructed: `queued-update` },
+      corrupt: (trace) =>
+        trace.map((cut) =>
+          cut.checkpoint === `queued-update/full/0:write 0`
+            ? {
+                ...cut,
+                value: {
+                  ...(cut.value as ProjectionCut),
+                  rows: [
+                    ...(cut.value as ProjectionCut).entries.map(
+                      ([, row]) => row,
+                    ),
+                    { id: 9, value: 99, kept: 99 },
+                  ],
+                },
+              }
+            : cut,
+        ),
+    },
+  ],
+  timeout: 120_000,
 })
 
 const reentrantRestartCases = ([`insert`, `update`] as const).flatMap(

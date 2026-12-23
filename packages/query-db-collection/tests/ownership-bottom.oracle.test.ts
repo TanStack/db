@@ -1,6 +1,18 @@
 /**
  * # How do retained rows and late results cross an ownership boundary?
  *
+ * This oracle owns Query Collection's ownership boundary for retained rows
+ * and late results, checked on public rows, durable rows, the Query cache,
+ * publications and baseline scan counts. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.utils.writeInsert(row) // → the older fetch's settlement keeps the server rows this write did not touch
+ * collection.utils.refetch()        // → rejects, while its successor's result publishes, when a later fetch supersedes it
+ * liveQuery.preload()               // → no rescan of a stable empty persisted baseline, when it reacquires a retained subset
+ *                                   // → scans a cold durable owner that appeared after an empty sync run
+ * ```
+ *
  * An older fetch supplies untouched keys while a later accepted direct write
  * supplies its own key. A superseded application cannot publish after its
  * successor or fulfill its retired caller. The retained-baseline work rule is

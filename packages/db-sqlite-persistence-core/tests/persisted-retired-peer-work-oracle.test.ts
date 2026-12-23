@@ -1,4 +1,21 @@
 /**
+ * This oracle owns a persisted Collection's promise that work begun for a
+ * retired sync run cannot hold, warm, or write into the run that replaces it,
+ * checked on the replacement's preload, source commits, rows, and acquisitions.
+ * It owns `PersistedCollectionRuntime`'s `recoverFromSeqGapUnsafe`,
+ * `reloadActiveSubsetsUnsafe`, `applyRowsToCollection`,
+ * `replaceCollectionSnapshot`, `attachCoordinatorSubscription`,
+ * `processCommittedTxUnsafe`, `invalidateFromTargetedTxUnsafe`, and
+ * `loadHydratedSubset` in `src/persisted.ts`.
+ *
+ * ```ts
+ * await collection.cleanup(); await collection.preload()                           // → the new durable rows, without waiting for work a retired peer notice started
+ * source.begin(); source.write({ type: 'insert', value }); source.commit()         // → commits without waiting for provider work a retired replay starts
+ * a peer's coordinator notice delivered after collection.cleanup() or reattachment // → starts no replay; the replacement subscription still receives notices
+ * the adapter's reconciliation read rejects for the live run and claim             // → the Collection crashes; a retired read settles and starts no further reads
+ * the same page loaded again after collection.reload() retired a peer reload       // → waits for its own fresh storage read
+ * ```
+ *
  * Cleanup and reload retire the old sync run. A replacement run can preload
  * durable rows and accept source transactions without waiting for new provider
  * work caused by a retired peer notice. The gates exercise a controlled

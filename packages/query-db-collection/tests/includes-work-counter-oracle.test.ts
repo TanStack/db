@@ -1,3 +1,32 @@
+/**
+ * This oracle owns the reachable nested shape of an includes query over
+ * Query Collections, checked on the public tree and the source work counters
+ * at preload and after traversal. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * roots.preload()       // → exactly the tree reachable from the roots through the source foreign keys
+ *                       // → acquires and delivers only the reachable source rows
+ * row.children.toArray  // → the reachable children, delivering no more source rows
+ * ```
+ *
+ * The live-query architecture's nested propagation and initial-demand laws
+ * require a preloaded Query-backed tree to expose every reachable descendant.
+ *
+ * A deterministic four-level tree supplies the value model: traverse parent
+ * links from the selected roots to compute reachable rows and child collection
+ * counts. Source Collection change counters record rows delivered before and
+ * after public traversal. A bounded root-count matrix varies scale.
+ *
+ * The oracle checks both complete nested values and work bounds. Correct rows
+ * alone would allow duplicate source delivery; low counters alone could hide
+ * missing descendants. The eager matrix makes every source row reachable. A
+ * separate on-demand witness adds disconnected branches and checks acquisition
+ * attempts, Query provider calls, delivered rows, and the public tree at
+ * preload. Its controlled provider evaluates the requested predicate against
+ * its rows; the oracle does not measure provider scans, internal index
+ * traversal, facade allocations, or elapsed time.
+ */
 import {
   BasicIndex,
   createCollection,
@@ -16,25 +45,6 @@ import {
 } from '../../db/tests/oracle-assertion-adapter'
 import { queryCollectionOptions } from '../src/query'
 import type { Collection } from '@tanstack/db'
-
-/**
- * The live-query architecture's nested propagation and initial-demand laws
- * require a preloaded Query-backed tree to expose every reachable descendant.
- *
- * A deterministic four-level tree supplies the value model: traverse parent
- * links from the selected roots to compute reachable rows and child collection
- * counts. Source Collection change counters record rows delivered before and
- * after public traversal. A bounded root-count matrix varies scale.
- *
- * The oracle checks both complete nested values and work bounds. Correct rows
- * alone would allow duplicate source delivery; low counters alone could hide
- * missing descendants. The eager matrix makes every source row reachable. A
- * separate on-demand witness adds disconnected branches and checks acquisition
- * attempts, Query provider calls, delivered rows, and the public tree at
- * preload. Its controlled provider evaluates the requested predicate against
- * its rows; the oracle does not measure provider scans, internal index
- * traversal, facade allocations, or elapsed time.
- */
 
 let nextCollectionId = 0
 

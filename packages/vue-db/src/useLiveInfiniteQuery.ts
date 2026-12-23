@@ -40,6 +40,8 @@ export interface UseLiveInfiniteQueryReturn<
   collection: ComputedRef<
     Collection<GetResult<TContext>, string | number, UtilsRecord>
   >
+  /** An infinite query is always enabled. */
+  isEnabled: ComputedRef<true>
   pages: ComputedRef<Array<Array<InferResultType<TContext>[number]>>>
   pageParams: ComputedRef<Array<number>>
   fetchNextPage: () => Promise<void>
@@ -55,6 +57,8 @@ export interface UseLiveInfiniteQueryReturnWithCollection<
   state: ComputedRef<Map<TKey, TResult>>
   data: ComputedRef<Array<TResult>>
   collection: ComputedRef<Collection<TResult, TKey, TUtils>>
+  /** An infinite query is always enabled. */
+  isEnabled: ComputedRef<true>
   pages: ComputedRef<Array<Array<TResult>>>
   pageParams: ComputedRef<Array<number>>
   fetchNextPage: () => Promise<void>
@@ -146,6 +150,7 @@ export function useLiveInfiniteQuery<
         >,
     ),
     status: computed(() => snapshot.value.status as CollectionStatus),
+    isEnabled: computed(() => snapshot.value.isEnabled as true),
     isLoading: computed(() => snapshot.value.isLoading),
     isReady: computed(() => snapshot.value.isReady),
     isIdle: computed(() => snapshot.value.isIdle),
