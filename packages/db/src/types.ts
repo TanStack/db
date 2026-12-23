@@ -30,6 +30,7 @@ export interface CollectionLike<
  *
  * Custom comparators must remain deterministic and immutable for their lifetime.
  * Runtime query and index identity uses the exact function reference.
+ * See the [sorting law](https://tanstack.com/db/latest/docs/guides/sorting).
  */
 export type StringCollationConfig =
   | {
@@ -329,6 +330,16 @@ export type CursorExpressions = {
    * without it.
    */
   lastKey?: string | number
+  /**
+   * The boundary: the value of the leading order term that the cursor
+   * continues from, from which `whereFrom` and `whereCurrent` are built.
+   * Core sets it on every cursor it sends. An adapter that orders with
+   * core's comparator can select the boundary's tie group and the rows after
+   * it by that comparator, which also orders values of different kinds that
+   * WHERE comparison cannot. A caller that sets it builds both expressions
+   * from it.
+   */
+  boundary?: unknown
 }
 
 /**
@@ -348,8 +359,9 @@ export type CursorExpressions = {
  * that domain: comparison-zero is sort equivalence, strict comparison is
  * transitive, and exactly one of less, equal or greater holds for each
  * non-nullish pair. Sort-equivalent values compare with identical signs against
- * every other domain value in
- * either argument position. This SQL-style ordering precondition adds no
+ * every other domain value in either argument position. See the
+ * [sorting law](https://tanstack.com/db/latest/docs/guides/sorting).
+ * This SQL-style ordering precondition adds no
  * runtime validation or fallback and changes no local-query comparison.
  * Mixed numeric/textual values in one sort expression are unsupported.
  *
@@ -902,8 +914,8 @@ export interface HealthNode {
   readonly failureReason: HealthProblem | null
   readonly error: HealthProblem | null
   /**
-   * A reload's new sync run is in flight: the rows, status, and problem shown
-   * are the previous run's until it commits or fails.
+   * A reload's new sync run is in flight. Rows and status stay while it runs;
+   * its own reported problems show at once, replacing the retired run's.
    */
   readonly reloading: boolean
   readonly sources: ReadonlyArray<HealthNode>
@@ -1375,6 +1387,12 @@ export interface CurrentStateAsChangesOptions {
   /** Pre-compiled expression for filtering the current state */
   where?: BasicExpression<boolean>
   orderBy?: OrderBy
+  /**
+   * The number of rows to return, which needs `orderBy`. It is a PostgreSQL
+   * window count, as for `query.limit()`: a fraction rounds to the nearest
+   * integer with halves away from zero, and a count that rounds below zero,
+   * NaN, an infinity, or 2^63 or more throws `RangeError`.
+   */
   limit?: number
   optimizedOnly?: boolean
 }

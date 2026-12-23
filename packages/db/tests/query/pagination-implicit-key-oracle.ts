@@ -1,4 +1,17 @@
 /**
+ * This oracle owns the implicit-key tie promise of an ordered live query,
+ * checked on its public rows during and after `preload()` and a window move.
+ * It owns the code its caller lists; the core caller lists
+ * `src/query/live/ordered-source-loader.ts`, `src/query/compiler/order-by.ts`,
+ * `src/collection/subscription.ts`, `src/collection/ordered-snapshots.ts` and
+ * `src/utils/cursor.ts`.
+ *
+ * ```ts
+ * await live.preload()                          // → the window of rank ties broken by ascending key, also when rank is descending
+ * await live.utils.setWindow({ offset, limit }) // → the next window by the same order, after every needed tie is acquired
+ *                                               // → only the old or the completed window is public meanwhile
+ * ```
+ *
  * A provider may return tied rows in any order when the request names only
  * their rank. The live query still breaks those ties by its stable key, in
  * ascending order even when rank is descending. Core must acquire every tie

@@ -1,3 +1,19 @@
+/**
+ * This oracle owns a persisted follower's promise that an unreplayable
+ * sequence gap keeps its active demand when the source owner moves, checked on
+ * the row the follower shows and the remote acquisitions it requests. It owns
+ * `src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`.
+ *
+ * ```ts
+ * coordinator notice past an unreplayable seq gap, this tab still the owner // → the follower restores the last durable row
+ * the same notice, after the coordinator elected another owner              // → reacquires the loaded page with the elected owner and shows its next row
+ * the same notice, after the page's demand retired                          // → starts no remote acquisition
+ * ```
+ *
+ * A follower that loses its source owner retains its demand. A gap with no
+ * replay restores the last durable page, then the new owner supplies data
+ * for that same acquisition. Retired demand cannot request new data.
+ */
 import { fc } from '@fast-check/vitest'
 import { createCollection } from '@tanstack/db'
 import { persistedCollectionOptions } from '../src'
@@ -9,9 +25,6 @@ import {
 } from './persisted-support'
 import type { Todo } from './persisted-support'
 
-// A follower that loses its source owner retains its demand. A gap with no
-// replay restores the last durable page, then the new owner supplies data
-// for that same acquisition. Retired demand cannot request new data.
 const gapDemandStates = [
   `owner retained`,
   `owner moved`,

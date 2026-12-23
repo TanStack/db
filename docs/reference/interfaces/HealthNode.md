@@ -90,10 +90,10 @@ Defined in: [packages/db/src/types.ts:861](https://github.com/TanStack/db/blob/m
 readonly reloading: boolean;
 ```
 
-Defined in: [packages/db/src/types.ts:871](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L871)
+Defined in: [packages/db/src/types.ts:895](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L895)
 
-A reload's new sync run is in flight: the rows, status, and problem shown
-are the previous run's until it commits or fails.
+A reload's new sync run is in flight. Rows and status stay while it runs;
+its own reported problems show at once, replacing the retired run's.
 
 ***
 

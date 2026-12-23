@@ -1,32 +1,16 @@
-import {
-  createCollection,
-  createLiveQueryCollection,
-  createTransaction,
-  whenSyncAccepted,
-} from '@tanstack/db'
-import {
-  checkOptimisticHistory,
-  optimisticHistoryCalibrations,
-  optimisticHistoryDriver,
-  optimisticHistoryModel,
-  optimisticHistoryReach,
-  optimisticHistoryStates,
-  resolveOptimisticHistory,
-  wrappingSteps,
-  wrappingSyncHistory,
-} from '../../db/tests/optimistic-history-oracle'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import { persistedCollectionOptions } from '../src'
-import type { CollectionConfig } from '@tanstack/db'
-import type {
-  HistoryRow,
-  OptimisticStep,
-  WrappingSyncPath,
-} from '../../db/tests/optimistic-history-oracle'
-import type { PersistedTx, PersistenceAdapter } from '../src'
-
 /**
  * # Persisted Collections keep the optimistic-history laws
+ *
+ * This oracle owns the optimistic-history laws on the persisted production
+ * path, checked at every step on the rows, publications, request outcomes,
+ * receipts and tracked transactions that the shared model owes. It owns
+ * `src/persisted.ts`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ ...config, persistence: { adapter } }))
+ * collection.update(1, (row) => { row.a = 2 }) // → the optimistic row is visible in the tick that makes it
+ * tx.commit()                                  // → the settled row stays over the synced rows while a committed sync transaction for its key has not applied, deferred or not
+ * ```
  *
  * The optimistic-history oracle states which rows optimistic and sync
  * histories expose. Persistence is one production path for those laws: a
@@ -60,6 +44,33 @@ import type { PersistedTx, PersistenceAdapter } from '../src'
  * The schema, partial-update, and reentrant grammars stay core-only. The adapter
  * is a Map, so SQLite timing and coordinator messages are outside this wrapping-sync path.
  */
+import {
+  createCollection,
+  createLiveQueryCollection,
+  createTransaction,
+  whenSyncAccepted,
+} from '@tanstack/db'
+import {
+  checkOptimisticHistory,
+  optimisticHistoryCalibrations,
+  optimisticHistoryDriver,
+  optimisticHistoryModel,
+  optimisticHistoryReach,
+  optimisticHistoryStates,
+  resolveOptimisticHistory,
+  wrappingSteps,
+  wrappingSyncHistory,
+} from '../../db/tests/optimistic-history-oracle'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import { persistedCollectionOptions } from '../src'
+import type { CollectionConfig } from '@tanstack/db'
+import type {
+  HistoryRow,
+  OptimisticStep,
+  WrappingSyncPath,
+} from '../../db/tests/optimistic-history-oracle'
+import type { PersistedTx, PersistenceAdapter } from '../src'
+
 function createHoldingAdapter() {
   const rows = new Map<string | number, HistoryRow>()
   let holdNext = false

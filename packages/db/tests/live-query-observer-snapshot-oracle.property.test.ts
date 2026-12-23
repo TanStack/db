@@ -1,39 +1,19 @@
-import { fc } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
-import { createCollection } from '../src/collection/index.js'
-import { DbClient } from '../src/client.js'
-import { getLiveQueryHash } from '../src/live-query-options.js'
-import { localOnlyCollectionOptions } from '../src/local-only.js'
-import { createLiveQueryObserver } from '../src/live-query-observer.js'
-import { Query, createLiveQueryCollection } from '../src/query/index.js'
-import { BTreeIndex } from '../src/indexes/btree-index.js'
-import { oracleProperty } from './oracle-property.js'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-  rejectAt,
-} from './oracle-assertion-adapter.js'
-import { finishHistory } from './observer-history-cleanup.js'
-import {
-  checkSparseArray,
-  makeSparseArray,
-  sparseArrayCarriers,
-  sparseArrayCase,
-  sparseArrayValues,
-} from './sparse-array-value-oracle.js'
-import type { Verdict } from './oracle-property.js'
-import type {
-  SparseArrayCarrier,
-  SparseArrayCase,
-  SparseArrayForm,
-} from './sparse-array-value-oracle.js'
-import type { HealthNode, SyncConfig } from '../src/types.js'
-import type { LiveQuerySnapshot } from '../src/live-query-observer.js'
-
 /**
  * # Is a retained live-query snapshot point-in-time?
+ *
+ * This oracle owns the promise that a snapshot `getSnapshot()` returned keeps
+ * the rows, health, and container identity it had when it was built, checked
+ * on reads of retained snapshots after later changes. It owns
+ * `src/live-query-observer.ts`.
+ *
+ * ```ts
+ * const observer = createLiveQueryObserver(liveQuery)
+ * const snapshot = observer.getSnapshot()
+ * snapshot.data          // → the rows visible when the snapshot was built, in state.values() order
+ * snapshot.state         // → the same object on every later read, whatever changed since
+ * snapshot.health        // → the current failure frame, the same tree while its content is unchanged
+ * observer.getSnapshot() // → keeps a row's container after a metadata-only change; replaces it after a value change
+ * ```
  *
  * `getSnapshot()` returns one object per revision. A consumer may keep that
  * object and read `data` or `state` for the first time much later, after the
@@ -76,6 +56,39 @@ import type { LiveQuerySnapshot } from '../src/live-query-observer.js'
  * whose `data` and `state` read the live Collection on first access, the design
  * #1542 proposed, and requires the checker to reject it.
  */
+import { fc } from '@fast-check/vitest'
+import { describe, expect } from 'vitest'
+import { createCollection } from '../src/collection/index.js'
+import { DbClient } from '../src/client.js'
+import { getLiveQueryHash } from '../src/live-query-options.js'
+import { localOnlyCollectionOptions } from '../src/local-only.js'
+import { createLiveQueryObserver } from '../src/live-query-observer.js'
+import { Query, createLiveQueryCollection } from '../src/query/index.js'
+import { BTreeIndex } from '../src/indexes/btree-index.js'
+import { oracleProperty } from './oracle-property.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rejectAt,
+} from './oracle-assertion-adapter.js'
+import { finishHistory } from './observer-history-cleanup.js'
+import {
+  checkSparseArray,
+  makeSparseArray,
+  sparseArrayCarriers,
+  sparseArrayCase,
+  sparseArrayValues,
+} from './sparse-array-value-oracle.js'
+import type { Verdict } from './oracle-property.js'
+import type {
+  SparseArrayCarrier,
+  SparseArrayCase,
+  SparseArrayForm,
+} from './sparse-array-value-oracle.js'
+import type { HealthNode, SyncConfig } from '../src/types.js'
+import type { LiveQuerySnapshot } from '../src/live-query-observer.js'
 
 // Each mature helper retains its independent model and authored comparisons.
 // Registration transports that judgment without converting setup, production,

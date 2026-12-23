@@ -47,6 +47,8 @@ export type NativeDecodeHistory = {
   coordinate: number
   epoch: number
   hydrateAfterRefusal?: boolean
+  // Holds an initial on-demand refusal after real native work has rejected.
+  holdNativeReturn?: boolean
 }
 export const nativeDecodeHistoryArb: fc.Arbitrary<NativeDecodeHistory> = fc
   .record({
@@ -65,6 +67,7 @@ export const nativeDecodeHistoryArb: fc.Arbitrary<NativeDecodeHistory> = fc
     coordinate: fc.nat({ max: 100_000 }),
     epoch: fc.integer({ min: 0, max: 2_000_000_000_000 }),
     hydrateAfterRefusal: fc.boolean(),
+    holdNativeReturn: fc.boolean(),
   })
   .map(
     (h) => ({ ...h, refusalIndex: h.refusalIndex % h.count }),
@@ -72,6 +75,7 @@ export const nativeDecodeHistoryArb: fc.Arbitrary<NativeDecodeHistory> = fc
       ...(h as NativeDecodeHistory),
       hydrateAfterRefusal:
         (h as NativeDecodeHistory).hydrateAfterRefusal ?? false,
+      holdNativeReturn: (h as NativeDecodeHistory).holdNativeReturn ?? false,
     }),
   )
 
@@ -331,6 +335,7 @@ export const nativeDecodeStates = [
   `corrected-source-after-refusal`,
   `restart-after-refusal`,
   `empty-subset-after-refusal`,
+  `initial requested refusal return held`,
   ...([`eager`, `on-demand`] as const).flatMap((mode) =>
     ([`initial`, `live`] as const).flatMap((phase) =>
       ([`first`, `middle`, `last`] as const).map(

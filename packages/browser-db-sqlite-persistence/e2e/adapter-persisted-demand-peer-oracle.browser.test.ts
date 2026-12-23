@@ -1,5 +1,24 @@
 // @vitest-environment node
-/** Same peer history grammar, primary model and comparison as the Node host. */
+/**
+ * This oracle owns, for the Convex and Supabase adapters in Chromium over
+ * worker/OPFS storage, the promise that a limited provider reply proves only
+ * its own prefix: it erases neither saved rows outside that prefix nor the
+ * exact larger demand's offline coverage. It owns `createConvexOptions`,
+ * `supabaseCollectionOptions` and the core `persisted.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(({ row }) => row.rank).limit(2)).preload()
+ *   // → saved rows outside its prefix stay in the Collection and in SQLite, also a saved row tied with the prefix's last rank
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(({ row }) => row.rank).limit(5)).preload()
+ *   // → after reopen, still settles offline from its saved rows, also when its restore was accepted but not applied as the prefix arrived
+ * ```
+ *
+ * Same peer history grammar, primary model and comparison as the Node host.
+ * `db-adapter-conformance/tests/persisted-demand-peer-oracle-suite.ts` states
+ * the law and its limits. This receiver adds the actual adapter SDK in
+ * Chromium over controlled provider delivery and closed and reopened
+ * worker/OPFS storage.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { registerPersistedDemandPeer } from '../../db-adapter-conformance/tests/persisted-demand-peer-oracle-suite'
 import {

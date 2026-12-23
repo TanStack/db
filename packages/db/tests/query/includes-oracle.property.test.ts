@@ -1,3 +1,52 @@
+/**
+ * # Does a nested include result equal its recomputation?
+ *
+ * This oracle owns the state of a live query with nested includes: its rows
+ * equal the relationship tree recomputed from the current source rows,
+ * checked on the live-query Collection's rows after every source change. It
+ * owns `createCollection`, `createLiveQueryCollection`, `queryOnce`,
+ * `routeKey`, `createValueIdentity` and `createFilterFunctionFromExpression`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ root }).select(({ root }) => ({ ...root, children: toArray(childQuery) }))) // → each root with the children whose parentGroup equals its group, ordered by position then id
+ * write({ type: 'update', value: { ...child, parentGroup: next } }) // → at the next checkpoint the child shows under its new parent only
+ * begin(); write(a); write(b); commit()                             // → the same nested rows as committing a and b separately
+ * transaction.rollback()                                            // → the synced rows; a rollback of an absent row or a no-op publishes nothing
+ * queryOnce(q) with its aliases renamed                             // → the same explicitly projected rows
+ * ```
+ *
+ * The easy mistake is a route that outlives its row: after a reparent, a
+ * rekey, or a shared route that retires and resubscribes, a stale bucket can
+ * keep showing a child that no longer correlates, or miss one that does.
+ *
+ * The laws are normative laws 1–5 and 8 of
+ * `packages/db/src/query/live/ARCHITECTURE.md`:
+ *
+ * - State equivalence: for every legal history of puts, deletes, optimistic
+ *   confirmations and rollbacks at include depths 1 to 4, the include rows
+ *   equal a naive recomputation after every change (contribution
+ *   conservation, route relation, total materialization, nested propagation).
+ * - Route lifecycle and transition history: for every reparent, rekey,
+ *   shared-route merge, resubscribe, retirement or departure, alone or
+ *   composed, every visible step publishes the recomputed tree.
+ * - Batch partition: for every visible multi-row source batch, split and
+ *   atomic deliveries publish the recomputed tree at every checkpoint.
+ * - Alpha-renaming: changing accepted aliases to other legal names does not
+ *   change an explicitly projected result, its rows, or its source requests.
+ *
+ * The model is a Map of rows per level; `recompute` in
+ * `includes-history-grammar-oracle.ts` filters each level by its parent's
+ * group and sorts it by position and id, independently of the live query.
+ * The grammars in `includes-route-grammar-oracle.ts` and
+ * `includes-history-grammar-oracle.ts` construct legal histories; the driver
+ * writes them to controlled source Collections and reads the live-query
+ * Collection's rows at each checkpoint. Flat `toArray()` and `concat()` and
+ * nested `materialize()` forms have their own small recomputations here.
+ *
+ * Limits: controlled source Collections with integer ids, groups and
+ * positions; Collection-valued facades, publication events, provider timing
+ * and physical work belong to the other includes owners.
+ */
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import {
@@ -22,6 +71,7 @@ import {
   withOracleCleanup,
 } from '../utils.js'
 import {
+  oracleCellId,
   oracleProperty,
   oraclePropertyOptions,
   oracleReplayRequested,
@@ -3602,6 +3652,9 @@ for (const campaign of generatedCampaigns(
         [distinctHistory],
         {
           ...campaign.options,
+          // An oracleProperty id names one law in its file, so each form's
+          // law has its own id, and a printed replay line names the form.
+          property: oracleCellId(campaign.options.property, form),
           owns: [
             `src/collection/change-events.ts#createFilterFunctionFromExpression`,
             `src/collection/index.ts#createCollection`,
@@ -3621,7 +3674,7 @@ for (const campaign of generatedCampaigns(
                 .map(([state, count]) => `${state} (${count})`)
               if (missed.length)
                 throw new Error(
-                  `includes.bucket-collisions: generated histories reached these states fewer than 1 times, so their laws were not enforced there: ${missed.join(', ')}`,
+                  `${oracleCellId(`includes.bucket-collisions`, form)}: generated histories reached these states fewer than 1 times, so their laws were not enforced there: ${missed.join(', ')}`,
                 )
             }
             process.stdout.write(

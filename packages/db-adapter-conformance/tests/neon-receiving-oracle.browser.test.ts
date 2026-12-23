@@ -1,5 +1,28 @@
 // @vitest-environment node
-/** Actual Chromium receives the unchanged eager and reload shared judgments. */
+/**
+ * This oracle owns the vendored Neon adapter's shared promises in actual
+ * Chromium: eager live-source delivery, eager reload, shared-client
+ * isolation, idempotent removal and initial-receipt cleanup, each checked on
+ * the Collection at its shared checkpoints. It owns
+ * `tests/neon/vendor/collection-options.ts`.
+ *
+ * ```ts
+ * collection.preload()   // → fulfills when the first complete delivery applies; the rows equal it
+ * collection.reload()    // → the previous rows until a complete result arrives, then exactly that result
+ * peer.cleanup()         // → the survivor on the shared client keeps its readiness, rows and later delivery
+ * collection.toArray     // → unchanged, when the provider removes an absent id
+ * collection.cleanup()   // → status 'cleaned-up' with no rows, while the initial receipt is held or after it applied
+ * ```
+ *
+ * Actual Chromium receives the unchanged eager and reload shared judgments.
+ *
+ * The shared modules state the full laws: `../src/eager-live-source-oracle.ts`,
+ * `eager-reload-oracle-suite.ts`, `neon/neon-shared-client-oracle-suite.ts`,
+ * `neon/neon-idempotent-removal-oracle.ts` and
+ * `../../powersync-direct-db-collection/tests/initial-receipt-oracle-suite.ts`.
+ * This receiver runs each production path in a Chromium page
+ * (`neon/neon-receiving.html`) and records Chromium's own rejection events.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import {

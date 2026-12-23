@@ -1,5 +1,22 @@
 // @vitest-environment node
 /**
+ * This oracle owns, for the direct PowerSync adapter under worker/OPFS
+ * persistence in Chromium, the promise that on-demand Sync Streams belong to
+ * the queries that need them, and that a subset load is ready only on applied
+ * rows. It owns `powerSyncCollectionOptions` and `createSubsetHandlers`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ ...powerSyncCollectionOptions({ client, table, getSubscriptions }), persistence }))
+ *   // → a query's load is ready only after its rows apply, and not when a stream error came after provider synchronization
+ *   // → a failed stream that another query still holds keeps source health unhealthy; its recovery clears every earlier failure
+ *   // → when getSubscriptions throws, only that request rejects, with the authored error; peers and a retry stay usable
+ *   // → cleanup, also from inside getSubscriptions, leaves no provider stream running
+ *   // → a request whose signal aborts keeps no SDK lease and never becomes success
+ * ```
+ *
+ * `db-adapter-conformance/tests/on-demand-streams-oracle.ts` states the law,
+ * and `on-demand-streams-oracle-suite.ts` registers it for every host.
+ *
  * Worker/OPFS persistence decorates the actual Chromium SDK receiver. This is
  * the same on-demand grammar, model, comparison and calibrated campaign used
  * by the direct and Node persistence receivers; no narrower browser histories

@@ -1,6 +1,6 @@
 {
   "name": "@tanstack/trailbase-db-collection",
-  "version": "1.0.0-rc.1.8",
+  "version": "1.0.0-rc.1.10",
   "description": "TrailBase collection for TanStack DB",
   "author": "Sebastian Jeltsch",
   "license": "MIT",
@@ -23,6 +23,7 @@
     "lint": "eslint . --fix",
     "test": "vitest --run",
     "test:oracles": "vitest run --coverage.enabled=false tests/eager-live-source-conformance-oracle.property.test.ts tests/lifecycle-oracle.property.test.ts tests/mutation-events-sdk-oracle.property.test.ts tests/persisted-startup-conformance-oracle.property.test.ts tests/sdk-eager-gate-conformance-oracle.property.test.ts tests/sdk-eager-live-source-conformance-oracle.property.test.ts tests/sdk-eager-reload-conformance-oracle.property.test.ts tests/sdk-persisted-startup-conformance-oracle.property.test.ts",
+    "test:oracles:browser": "vitest run --config vitest.browser-oracles.config.ts",
     "test:e2e": "vitest --run --config vitest.e2e.config.ts"
   },
   "type": "module",
@@ -63,6 +64,6 @@
   },
   "devDependencies": {
     "@types/debug": "^4.1.13",
-    "@vitest/coverage-istanbul": "^5.1.0"
+    "@vitest/coverage-istanbul": "^5.1.2"
   }
 }

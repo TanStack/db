@@ -1,4 +1,38 @@
 // @vitest-environment node
+/**
+ * This oracle owns what a sync source reads back through SQLite persistence:
+ * its rows, row metadata and collection metadata, checked at each session
+ * checkpoint on the eager, full and on-demand peer production paths. It owns
+ * `src/persisted.ts` and `src/sqlite-core-adapter.ts`, and for peer notices
+ * `BroadcastCollectionCoordinator.publishCommittedTx` and
+ * `SQLiteCorePersistenceAdapter.applyCommittedTxInternal`.
+ *
+ * ```ts
+ * metadata.row.get(key)        // → what the same read gives on a bare Collection, on every peer production path
+ *                              // → in a fresh on-demand Collection on another connection, the first committed row metadata, before the next source commit
+ * metadata.collection.get(key) // → in that fresh Collection, the first committed collection metadata
+ * metadata.row.get(key)        // → in a receiving source after a peer's named notice, the peer's committed row metadata, sets and clears included
+ * ```
+ *
+ * The laws, decisions and model belong to
+ * `packages/db/tests/sync-metadata-session-oracle.ts`; this file runs them
+ * through `createSQLiteDriver` over native SQLite. The generated campaigns
+ * for the seed/re-insert/reload replay, kept-metadata durability, observed
+ * peer metadata and read-hold durability come from
+ * `sync-metadata-session-campaign-oracle.ts`. Two laws are this file's own.
+ * A fresh on-demand Collection on a separate SQLite connection restores the
+ * first committed row, row metadata and collection metadata before the next
+ * source commit begins (SQLite persistence guide, "Persistence retains source
+ * data and metadata"; decisions D9, D12, D17 and D18). A receiving source
+ * reads a peer's committed row metadata after the named notice, and the replay
+ * delta carries the same metadata writes, including sets and clears on a
+ * PersistedTx row mutation (decisions D9, D11 and D18).
+ *
+ * Limits: one process with file-backed Node SQLite; for the restore, one
+ * buffered partial update, one fresh subscription and a later repair, with a
+ * fresh source that supplies no rows; for peer notices, two real coordinators
+ * and an eager or undemanded on-demand receiver.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import {

@@ -1,5 +1,22 @@
 // @vitest-environment node
-/** Real Chromium receives the same genuine-core receipt cleanup judgment. */
+/**
+ * This oracle owns, on RxDB in real Chromium, the promise that cleanup owns a
+ * sync run's held initial receipt: the Collection ends empty and cleaned up,
+ * and no rejected receipt continuation escapes. It owns
+ * `src/rxdb.ts#rxdbCollectionOptions`.
+ *
+ * ```ts
+ * await collection.cleanup() // → status 'cleaned-up' with no rows, whether the initial receipt was still held or had applied
+ *                            // → no detached rejection escapes from the receipt's continuation
+ * ```
+ *
+ * `powersync-direct-db-collection/tests/initial-receipt-oracle.ts` states the
+ * law, and `initial-receipt-oracle-suite.ts` registers it for every host.
+ * This receiver runs RxDB memory storage in a Chromium page through
+ * `rxdb-receiving.html` and joins the page's errors to the detached errors.
+ *
+ * Real Chromium receives the same genuine-core receipt cleanup judgment.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { registerInitialReceiptConformance } from '../../powersync-direct-db-collection/tests/initial-receipt-oracle-suite'
 import {

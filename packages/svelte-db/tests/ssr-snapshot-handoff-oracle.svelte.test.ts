@@ -1,3 +1,24 @@
+/**
+ * This oracle owns Svelte's browser receipt of the shared SSR snapshot law:
+ * the rows and status `useLiveQuery` shows at the first browser
+ * initialization, `hydrate()` or `mount()` on a client that received the
+ * server's transport, before effects subscribe, and the view each reader
+ * follows after. It owns `src/useLiveQuery.svelte.ts#useLiveQuery`.
+ *
+ * ```ts
+ * hydrate(App, { target, props: { client } })  // → the server render's rows and status, before effects subscribe
+ * mount(App, { target, props: { client } })    // → the current browser rows, after an earlier reader's authoritative publication
+ * useLiveQuery({ query }).data                 // → the browser view, once effects subscribe, for every reader
+ * ```
+ *
+ * The shared snapshot judgment predicts the view at server render and the first
+ * browser initialization, before browser effects subscribe. Vite supplies a real
+ * server compilation for the first host and this test's Svelte plugin supplies
+ * a real browser compilation for hydrate(). Only serialized transport crosses.
+ * The component records its first public hook rows/status before effects, so
+ * a later successful commit cannot hide an initial mismatch. Source writes may
+ * occur between render/dehydrate and between hydrate(state)/browser mount.
+ */
 import { TextEncoder } from 'node:util'
 import { afterAll, beforeAll, expect, vi } from 'vitest'
 import { flushSync, hydrate, mount, unmount } from 'svelte'
@@ -26,15 +47,6 @@ import type {
   SsrSnapshotHistory,
 } from '../../db/tests/ssr-snapshot-admission-oracle'
 
-/**
- * The shared snapshot judgment predicts the view at server render and the first
- * browser initialization, before browser effects subscribe. Vite supplies a real
- * server compilation for the first host and this test's Svelte plugin supplies
- * a real browser compilation for hydrate(). Only serialized transport crosses.
- * The component records its first public hook rows/status before effects, so
- * a later successful commit cannot hide an initial mismatch. Source writes may
- * occur between render/dehydrate and between hydrate(state)/browser mount.
- */
 let server: Awaited<ReturnType<typeof createServer>>
 let renderServer: typeof renderSsrSnapshotHistory
 beforeAll(async () => {

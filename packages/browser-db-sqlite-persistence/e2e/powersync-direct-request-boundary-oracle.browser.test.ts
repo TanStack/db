@@ -1,5 +1,23 @@
 // @vitest-environment node
-/** Chromium receives the exact same boundary grammar and comparison as Node. */
+/**
+ * This oracle owns, for the direct PowerSync adapter in Chromium, the
+ * boundary between an on-demand request and its source: stream errors,
+ * cancellation, receipts and acquisition release. It owns
+ * `powerSyncCollectionOptions` and `createSubsetHandlers`.
+ *
+ * ```ts
+ * createCollection(powerSyncCollectionOptions({ client, table, getSubscriptions }))
+ *   // → a rejected current stream keeps the service error, also when an unrelated durable receipt rejects
+ *   // → a source receipt that cleanup abandons rejects with AbortError and changes no source health
+ *   // → accepted checkpoint rows, complete or partial-priority, survive cancellation; the load waits for their receipt, not for a later unrelated one
+ *   // → a storage failure crashes the source with its own cause
+ *   // → releasing an acquisition cancels its pending SDK wait while a healthy peer stays active
+ * ```
+ *
+ * Chromium receives the exact same boundary grammar and comparison as Node.
+ * `db-adapter-conformance/tests/on-demand-streams-oracle-suite.ts` states the
+ * law and its limits.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { registerOnDemandBoundaryConformance } from '../../db-adapter-conformance/tests/on-demand-streams-oracle-suite'
 import {

@@ -23,6 +23,7 @@ type DemandSegment = {
 
 type DemandState = {
   keys: Map<string, unknown>
+  rawKeys: ReadonlySet<unknown>
   segments: Array<DemandSegment>
 }
 
@@ -59,29 +60,48 @@ export class SubsetDemandController {
    * A truncate's or a reload's replay was judged: its verdict decides every
    * request error of the demand it replayed. Its success clears them, and
    * its failure replaces them with the replay's own failures, which the
-   * query reports for the replay.
+   * query reports for the replay. Success also establishes coverage for every
+   * retained segment, including an acquisition whose earlier load failed.
    */
-  clearRequestErrors(): void {
-    for (const [planId, state] of this.states)
+  settleReplay(subscription: CollectionSubscription, succeeded: boolean): void {
+    // Only demand held at the verdict belongs to this replay. Outcome and
+    // release callbacks can synchronously create new, still-pending demand.
+    for (const [planId, state] of [...this.states]) {
+      for (const segment of state.segments) {
+        if (succeeded) {
+          segment.state = `settled`
+          if (segment.replaces)
+            this.finishReplacement(subscription, planId, segment)
+        } else if (segment.state === `pending`) segment.state = `failed`
+      }
       for (const key of state.keys.keys()) this.onKeyOutcome?.(planId, key)
+    }
   }
 
+  /**
+   * Aligns lazy demand with `keys`. Callers must pass a fresh `ReadonlySet`
+   * whenever membership changes; reusing an identical reference short-circuits
+   * canonicalization while no segment is failed.
+   */
   setDemand(
     subscription: CollectionSubscription,
     plan: LazyDemandPlan,
-    keys: Set<unknown>,
+    keys: ReadonlySet<unknown>,
   ): DemandUpdate {
-    const nextKeys = canonicalizeKeys(keys, this.valueIdentity)
     const previous = this.states.get(plan.id)
-    const hasFailedCoverage = previous?.segments.some(
-      (segment) =>
-        segment.state === `failed` && intersects(segment.keys, nextKeys),
-    )
+    const nextKeys =
+      previous?.rawKeys === keys
+        ? previous.keys
+        : canonicalizeKeys(keys, this.valueIdentity)
     if (
       previous &&
-      equalKeySets(previous.keys, nextKeys) &&
-      !hasFailedCoverage
+      (previous.keys === nextKeys || equalKeySets(previous.keys, nextKeys)) &&
+      !previous.segments.some(
+        (segment) =>
+          segment.state === `failed` && intersects(segment.keys, nextKeys),
+      )
     ) {
+      previous.rawKeys = keys
       return { changed: false, empty: nextKeys.size === 0, ready: true }
     }
 
@@ -100,7 +120,7 @@ export class SubsetDemandController {
         segment.state === `failed` &&
         equalKeySets(segment.keys, nextKeys),
     )
-    const state: DemandState = { keys: nextKeys, segments }
+    const state: DemandState = { keys: nextKeys, rawKeys: keys, segments }
     this.states.set(plan.id, state)
     // A key the plan no longer needs shows no request error.
     for (const key of previous?.keys.keys() ?? [])
@@ -109,20 +129,16 @@ export class SubsetDemandController {
     // Law 9: a demand change is one step. Start its new demand before it
     // releases the retired segments, and release them together, so an open
     // replay keeps the new demand and is judged once, after the whole change.
-    const release = () => releaseSegments(subscription, retired)
 
     if (nextKeys.size === 0) {
       this.states.delete(plan.id)
-      release()
+      releaseSegments(subscription, retired)
       return { changed: true, empty: true, ready: true }
     }
 
-    const coveredKeys = new Set(
-      segments.flatMap((segment) => [...segment.keys.keys()]),
-    )
-    const added = new Map(
-      [...nextKeys].filter(([key]) => !coveredKeys.has(key)),
-    )
+    const added = new Map(nextKeys)
+    for (const segment of segments)
+      for (const key of segment.keys.keys()) added.delete(key)
     const removed = previous
       ? [...previous.keys.keys()].some((key) => !nextKeys.has(key))
       : false
@@ -171,7 +187,7 @@ export class SubsetDemandController {
         }
       }
     } finally {
-      release()
+      releaseSegments(subscription, retired)
     }
     if (this.states.get(plan.id) !== state) {
       return { changed: false, empty: false, ready: true }
@@ -278,7 +294,7 @@ export function hasPendingJoinedWork(
 }
 
 function canonicalizeKeys(
-  keys: Set<unknown>,
+  keys: ReadonlySet<unknown>,
   valueIdentity: ValueIdentity,
 ): Map<string, unknown> {
   return new Map(
@@ -337,16 +353,19 @@ function startSegment(
       observed = true
       if (!(result instanceof Promise)) {
         segment.state = `settled`
+        if (
+          !options.signal?.aborted &&
+          !subscription.pendingTruncateReplacement
+        ) {
+          onOutcome()
+        }
         return
       }
       segment.state = `pending`
       const settle = (failure?: {
         error: unknown
       }): Promise<void> | undefined => {
-        if (options.signal?.aborted)
-          return replayed(subscription).then(() => {
-            segment.state = `settled`
-          })
+        if (options.signal?.aborted) return replayed(subscription)
         segment.state = failure ? `failed` : `settled`
         if (subscription.pendingTruncateReplacement) return undefined
         const error = failure && normalizeError(failure.error)

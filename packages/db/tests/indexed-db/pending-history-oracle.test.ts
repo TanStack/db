@@ -1,4 +1,17 @@
 /**
+ * This oracle owns what an IndexedDB Collection shows while one local write
+ * waits on its handler and peer tabs write the same store, checked on its rows,
+ * metadata, statuses, raw IndexedDB reads, and a downstream live query. It owns
+ * `createCollection`, `createIndexedDB`, `indexedDBCollectionOptions`, and
+ * `createLiveQueryCollection`.
+ *
+ * ```ts
+ * c.insert(row)                  // → while its handler is held, c shows the authored row whole over any peer work
+ * peer.insert(other)             // → reaches c only after the held write settles
+ * peer.utils.importData(rows)    // → replaces c's base at once and keeps the held row on top
+ * tx.when(`settled`)             // → after a handler failure, the intent is gone; after success, it is persisted and confirmed first
+ * ```
+ *
  * One held whole-row intent crossed with independently accepted peer work.
  *
  * Authority: optimistic-history-oracle.ts. An active intent overlays whole

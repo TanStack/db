@@ -14,6 +14,7 @@ import type { CustomStringCollation } from '../../types.js'
 import type {
   ContainsAggregate,
   Context,
+  IsNullableRef,
   RefLeaf,
   StringifiableScalar,
 } from './types.js'
@@ -148,6 +149,20 @@ type OrderableAggregateWrapperArgument<T> = AggregateArgument<
   OrderableAggregateValue
 >
 type NumericAggregateArgument<T> = AggregateArgument<T, number>
+// A sum, avg, min or max gives undefined for a group with no value that is
+// neither null nor undefined, so its type admits undefined exactly when its
+// argument's type admits null or undefined. An untyped argument keeps the
+// value type.
+type EmptyGroupResult<TArgument, TResult> =
+  IsAny<TArgument> extends true
+    ? TResult
+    : [Extract<TArgument, null | undefined>] extends [never]
+      ? TResult
+      : TResult | undefined
+// A ref to the optional side of a join can be absent from a group, so it
+// admits undefined although its value type does not.
+type JoinedNullableArgument<T, Domain> = AggregateArgument<T, Domain> &
+  (IsNullableRef<T> extends true ? unknown : never)
 type OrderableAggregateArgument<T> = AggregateArgument<
   T,
   OrderableAggregateValue
@@ -617,41 +632,57 @@ export function count(arg: ExpressionLike): Aggregate<number> {
 }
 
 export function avg<T extends number>(arg: T): Aggregate<number>
+export function avg<T extends RefLeaf<any, true>>(
+  arg: JoinedNullableArgument<T, number>,
+): Aggregate<number | undefined>
 export function avg<T>(
   arg: NumericAggregateWrapperArgument<T>,
-): Aggregate<number>
+): Aggregate<EmptyGroupResult<T, number>>
 export function avg<T extends ExpressionLike>(
   arg: NumericAggregateArgument<T>,
-): Aggregate<number>
+): Aggregate<EmptyGroupResult<ExtractType<T>, number>>
 export function avg(arg: ExpressionLike): Aggregate<number> {
   return new Aggregate(`avg`, [toExpression(arg)], grouping)
 }
 
 export function sum<T extends number>(arg: T): Aggregate<number>
+export function sum<T extends RefLeaf<any, true>>(
+  arg: JoinedNullableArgument<T, number>,
+): Aggregate<number | undefined>
 export function sum<T>(
   arg: NumericAggregateWrapperArgument<T>,
-): Aggregate<number>
+): Aggregate<EmptyGroupResult<T, number>>
 export function sum<T extends ExpressionLike>(
   arg: NumericAggregateArgument<T>,
-): Aggregate<number>
+): Aggregate<EmptyGroupResult<ExtractType<T>, number>>
 export function sum(arg: ExpressionLike): Aggregate<number> {
   return new Aggregate(`sum`, [toExpression(arg)], grouping)
 }
 
 export function min<T extends OrderableAggregateValue>(arg: T): Aggregate<T>
-export function min<T>(arg: OrderableAggregateWrapperArgument<T>): Aggregate<T>
+export function min<T extends RefLeaf<any, true>>(
+  arg: JoinedNullableArgument<T, OrderableAggregateValue>,
+): Aggregate<NonNullable<ExtractType<T>> | undefined>
+export function min<T>(
+  arg: OrderableAggregateWrapperArgument<T>,
+): Aggregate<EmptyGroupResult<T, NonNullable<T>>>
 export function min<T extends ExpressionLike>(
   arg: OrderableAggregateArgument<T>,
-): Aggregate<ExtractType<T>>
+): Aggregate<EmptyGroupResult<ExtractType<T>, NonNullable<ExtractType<T>>>>
 export function min(arg: ExpressionLike): Aggregate {
   return new Aggregate(`min`, [toExpression(arg)], grouping)
 }
 
 export function max<T extends OrderableAggregateValue>(arg: T): Aggregate<T>
-export function max<T>(arg: OrderableAggregateWrapperArgument<T>): Aggregate<T>
+export function max<T extends RefLeaf<any, true>>(
+  arg: JoinedNullableArgument<T, OrderableAggregateValue>,
+): Aggregate<NonNullable<ExtractType<T>> | undefined>
+export function max<T>(
+  arg: OrderableAggregateWrapperArgument<T>,
+): Aggregate<EmptyGroupResult<T, NonNullable<T>>>
 export function max<T extends ExpressionLike>(
   arg: OrderableAggregateArgument<T>,
-): Aggregate<ExtractType<T>>
+): Aggregate<EmptyGroupResult<ExtractType<T>, NonNullable<ExtractType<T>>>>
 export function max(arg: ExpressionLike): Aggregate {
   return new Aggregate(`max`, [toExpression(arg)], grouping)
 }

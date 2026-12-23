@@ -1,4 +1,14 @@
 /**
+ * This oracle owns the persisted lifecycle driver's promise to read its
+ * afterEvent rows only once the replacement source event has applied,
+ * checked on the observation it returns. It owns
+ * `tests/persisted-baseline-lifecycle-driver.ts#observeBaselineLifecycle`.
+ *
+ * ```ts
+ * await observeBaselineLifecycle(adapter, persistence, holdBaseline, history, id) // → afterEvent is the replacement rows with the source event folded in
+ *                                                                                  // → the same, when unrelated empty commits arrive before the event
+ * ```
+ *
  * The lifecycle instrument must observe the source event after its own applied
  * receipt, even when an unrelated empty commit arrives first. The shared
  * hydration judgment derives rows from the source history, not receipt counts.

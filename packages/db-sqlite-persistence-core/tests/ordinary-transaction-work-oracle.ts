@@ -1,40 +1,17 @@
-import { fc } from '@fast-check/vitest'
-import { describe, expect, vi } from 'vitest'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-  rejectAt,
-} from '../../db/tests/oracle-assertion-adapter'
-import { createPersistedTableName } from '../src'
-import {
-  Temporal,
-  observeTemporal,
-  temporalFamilies,
-  temporalValue,
-} from './temporal-value-oracle'
-import {
-  beginMeasuredWrite,
-  clone,
-  finishMeasuredWrite,
-  fixture,
-  insertRows,
-  observe,
-  sortRows,
-  sortedKeys,
-  transaction,
-} from './ordinary-transaction-work-support'
-import type {
-  Observation,
-  Row,
-  Tombstone,
-  Tx,
-  WriteCounts,
-} from './ordinary-transaction-work-support'
 /**
  * # Can an ordinary committed SQLite transaction persist many rows in bounded work?
+ *
+ * This oracle owns the SQLite core adapter's ordinary committed write: the
+ * durable rows, metadata, tombstones, key evidence, position and replay after
+ * `applyCommittedTx` settles, and the driver calls it makes. It owns
+ * `src/sqlite-core-adapter.ts`.
+ *
+ * ```ts
+ * await adapter.applyCommittedTx(collectionId, tx) // → rows, metadata and tombstones as tx's actions applied in order, and tx's position
+ *                                                  // → driver calls bounded by parameter-limited chunks of distinct keys, even when actions repeat
+ * await adapter.applyCommittedTx(collectionId, tx) // → rejects, the previous durable state and position intact, when a row write or bookkeeping fails
+ * await adapter.applyCommittedTx(collectionId, tx) // → no change, when tx's position was already applied
+ * ```
  *
  * Authority: PersistedTx's row/metadata semantics and the established SQLite
  * resume-snapshot oracle. Issue #1992 proposed chunk-bounded work for
@@ -107,6 +84,41 @@ import type {
  * retains full replacement and schema-migration laws; this fixture adds ordinary
  * write work and does not replace driver admission or host receiving witnesses.
  */
+import { fc } from '@fast-check/vitest'
+import { describe, expect, vi } from 'vitest'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rejectAt,
+} from '../../db/tests/oracle-assertion-adapter'
+import { createPersistedTableName } from '../src'
+import {
+  Temporal,
+  observeTemporal,
+  temporalFamilies,
+  temporalValue,
+} from './temporal-value-oracle'
+import {
+  beginMeasuredWrite,
+  clone,
+  finishMeasuredWrite,
+  fixture,
+  insertRows,
+  observe,
+  sortRows,
+  sortedKeys,
+  transaction,
+} from './ordinary-transaction-work-support'
+import type {
+  Observation,
+  Row,
+  Tombstone,
+  Tx,
+  WriteCounts,
+} from './ordinary-transaction-work-support'
 // The model replays semantic actions from their contract, never from SQL.
 export function modelAfter(history: ReadonlyArray<Tx>): Observation {
   const rows = new Map<

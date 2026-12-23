@@ -613,7 +613,8 @@ export type OrderByCallback<TContext extends Context> = (
  *
  * Combines direction and null handling with string-specific sorting options.
  * The intersection with StringCollationConfig allows lexical, locale-aware,
- * or custom local string sorting.
+ * or custom local string sorting. Nulls default to first in either direction.
+ * See the [sorting law](https://tanstack.com/db/latest/docs/guides/sorting).
  */
 export type OrderByOptions = {
   direction?: OrderByDirection
@@ -985,7 +986,9 @@ export type RefLeaf<T = any, Nullable extends boolean = false> = {
 } & ([Nullable] extends [true] ? { readonly [NullableBrand]?: true } : {})
 
 // Detect NullableBrand by checking for the key's presence
-type IsNullableRef<T> = typeof NullableBrand extends keyof T ? true : false
+export type IsNullableRef<T> = typeof NullableBrand extends keyof T
+  ? true
+  : false
 
 // Remove brands per union member so Omit preserves discriminant-specific fields.
 type WithoutRefBrand<T> = T extends unknown

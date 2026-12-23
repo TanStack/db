@@ -1,10 +1,20 @@
 /**
+ * This oracle owns the completed ordered window of a live query whose source
+ * applies its first page while a joined sibling's startup writes another row,
+ * checked on the rows after `preload()` and after `setWindow` settle. In
+ * ordered-work-oracle.property.test.ts it owns
+ * `src/query/live/ordered-source-loader.ts` and the ordered source-row counts
+ * and prefix reads it uses.
+ *
+ * ```ts
+ * live.preload()                     // → the first `limit` rows in the authored order
+ * live.utils.setWindow({ limit: 2 }) // → the first two authored ordered rows, including a tied row that a sibling's startup inserted
+ * ```
+ *
  * A completed ordered window includes the source rows that precede its end,
  * even when a later source's startup inserts another row in the leading tie.
  * This extends the primary ordered-work family through native Collection
  * startup and public setWindow. It owns the loader's completed-window promise.
- *
- * live.utils.setWindow({ limit: 2 }) // → the first two authored ordered rows
  *
  * A literal first page can apply while the graph is still subscribing its
  * sources. A sibling can then write another root key before the first graph

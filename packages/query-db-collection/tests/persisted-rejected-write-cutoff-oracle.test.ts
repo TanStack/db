@@ -1,9 +1,38 @@
 // @vitest-environment jsdom
 // Query's client runtime schedules the stale callback; the SQLite host stays real.
+/**
+ * This oracle owns a persisted Query Collection's promise that a rejected
+ * direct write and a stale observer callback leave its fetched cache
+ * authoritative, checked on a later peer's rows and its request count. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.utils.writeUpdate({ id: 'missing', value: 7 })                  // → rejects, and the fetched cache stays authoritative
+ * createCollection(queryCollectionOptions({ ...options, staleTime: Infinity })) // → a peer that loads after the stale callback shows the fetched row, with no new request
+ * ```
+ *
+ * The law: for every empty eager persisted startup with one successful fetch,
+ * a rejected missing-key update or delete and the stale observer callback
+ * leave the fetched cache authoritative for a peer acquisition with staleTime
+ * Infinity. Authority: Query guide Understanding the Data Stores item 1, Direct
+ * Writes and Query Sync; Query Core staleTime and refetchOnMount; the primary
+ * ownership direct-write-order judgment.
+ *
+ * The shared module `persisted-rejected-write-cutoff-oracle.ts` states the
+ * model, grammar and driver. The driver runs the real Collection on a
+ * controlled storage host and on real Node SQLite, one law per host, records
+ * the first fetch count, the peer's rows and its fetch count, and the check
+ * compares them with the model.
+ *
+ * Limits: empty eager persisted startup, one successful fetched row, a
+ * rejected missing-key update or delete, a raw or direct wrapped array; no
+ * accepted mutation, invalidation, failed I/O or concurrent writer.
+ */
 import { describe } from 'vitest'
 import { createStartupHost } from '../../db-adapter-conformance/tests/persisted-startup-host'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import { oracleCellId } from '../../db/tests/oracle-config'
 import {
   arbitrary,
   constructed,
@@ -19,7 +48,8 @@ for (const host of ['controlled', 'node-sqlite'] as const)
   describe(host, () => {
     let sequence = 0
     oracleProperty({
-      id: 'query.persisted-rejected-write-cutoff',
+      // One law per storage host, each with its own cell id.
+      id: oracleCellId('query.persisted-rejected-write-cutoff', host),
       law: {
         statement:
           'A rejected direct write and stale observer callback leave a fetched cache authoritative for an Infinity-stale peer acquisition.',

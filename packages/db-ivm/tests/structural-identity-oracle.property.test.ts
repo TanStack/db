@@ -1,23 +1,19 @@
-import { describe, expect } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import {
-  equalHashValues,
-  registerOpaqueHash,
-  structuralIdentity,
-} from '../src/hashing/hash.js'
-import {
-  differs,
-  oracleProperty,
-  pass,
-} from '../../db/tests/oracle-property.js'
-import type {
-  ConstructedHistory,
-  Observation,
-  Verdict,
-} from '../../db/tests/oracle-property.js'
-
 /**
  * # Does a structural identity agree with D2 value identity?
+ *
+ * This oracle owns the agreement of structural identity with D2 value
+ * identity, checked on what `equalHashValues(a, b)` and
+ * `structuralIdentity(a)` return for generated value pairs. It owns
+ * `src/hashing/hash.ts#structuralIdentity` and
+ * `src/hashing/hash.ts#equalHashValues`.
+ *
+ * ```ts
+ * equalHashValues(a, b)                                      // → true exactly when the model's normal forms are equal
+ * structuralIdentity(a) === structuralIdentity(b)            // → true when a and b are equal values
+ *                                                            // → a and b are equal values, when both identities are defined and the same
+ * structuralIdentity({ n: [1, 'x'] })                        // → a string: the value is eligible
+ * structuralIdentity([[[[[1]]]]])                            // → undefined: a container at depth 4 or a reference leaf has none
+ * ```
  *
  * groupBy merges two contributions without hashing them when their
  * structural identities are equal, and compares them by hash when either has
@@ -102,6 +98,23 @@ import type {
  * Both generated pair grammars run fixed and fresh-seed campaigns. A replay
  * seed and path select the requested property without running the fixed one.
  */
+import { describe, expect } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import {
+  equalHashValues,
+  registerOpaqueHash,
+  structuralIdentity,
+} from '../src/hashing/hash.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+} from '../../db/tests/oracle-property.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  Verdict,
+} from '../../db/tests/oracle-property.js'
 
 type RefSpec = { k: `ref`; kind: `fn` | `handle` | `bigbin`; id: number }
 

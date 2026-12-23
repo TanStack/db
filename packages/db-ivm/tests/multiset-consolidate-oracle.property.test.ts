@@ -1,20 +1,17 @@
-import fc from 'fast-check'
-import { MultiSet } from '../src/multiset.js'
-import { hash } from '../src/hashing/hash.js'
-import {
-  differs,
-  oracleProperty,
-  pass,
-  violation,
-} from '../../db/tests/oracle-property.js'
-import { distinctCollisionValues } from './distinct-incrementalization-oracle.js'
-import { contentsOf } from './multiset-support.js'
-import type { Observation } from '../../db/tests/oracle-property.js'
-import type { Data } from './multiset-support.js'
-import type { MultiSetArray } from '../src/multiset.js'
-
 /**
  * # Which records does `MultiSet.consolidate()` merge?
+ *
+ * This oracle owns which records `MultiSet.consolidate()` merges, checked on
+ * the multiset it returns and on its input afterwards. It owns
+ * `src/multiset.ts#MultiSet.consolidate`.
+ *
+ * ```ts
+ * new MultiSet(records).consolidate()            // → one record per identity, the first in input order, with the summed multiplicity
+ *                                                // → no record for an identity whose sum is zero
+ *                                                // → records of different structure kept apart, though their digests are equal
+ *                                                // → the input multiset unchanged
+ * new MultiSet([[-0, 1], [0, 1]]).consolidate() // → the records [[0, 2]]
+ * ```
  *
  * Consolidation sums the multiplicities of records with the same identity.
  * The identity rule depends on the shape of the whole multiset:
@@ -95,6 +92,20 @@ import type { MultiSetArray } from '../src/multiset.js'
  * mode may enter none of these states, and no state is counted by its mode.
  * Each state has a constructed history, so every campaign enters every state.
  */
+import fc from 'fast-check'
+import { MultiSet } from '../src/multiset.js'
+import { hash } from '../src/hashing/hash.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property.js'
+import { distinctCollisionValues } from './distinct-incrementalization-oracle.js'
+import { contentsOf } from './multiset-support.js'
+import type { Observation } from '../../db/tests/oracle-property.js'
+import type { Data } from './multiset-support.js'
+import type { MultiSetArray } from '../src/multiset.js'
 
 type Spec =
   | { kind: `prim`; i: number }

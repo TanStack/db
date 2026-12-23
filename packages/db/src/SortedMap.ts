@@ -12,6 +12,13 @@ export class SortedMap<TKey extends string | number, TValue> {
   // Keys set or deleted with deferOrder since the last restoreOrder. A dirty
   // key can still hold a slot in sortedKeys that its old value ordered.
   private dirtyKeys = new Set<TKey>()
+  /**
+   * Counts the times keys left the order, a deleted key or the old slot of a
+   * moved one. A key iterator reads the order in place, so a removal while it
+   * is open skips the key after the removed one; a reader compares the count
+   * before and after it reads.
+   */
+  removals = 0
 
   /**
    * Creates a new SortedMap instance
@@ -100,6 +107,7 @@ export class SortedMap<TKey extends string | number, TValue> {
    */
   restoreOrder(): void {
     if (this.dirtyKeys.size === 0) return
+    this.removals++
     const keys = this.sortedKeys
     const kept = keys.filter((key) => !this.dirtyKeys.has(key))
     const placed = [...this.dirtyKeys]
@@ -131,6 +139,7 @@ export class SortedMap<TKey extends string | number, TValue> {
     if (!sameKey(this.sortedKeys[index]!)) {
       index = this.sortedKeys.findIndex(sameKey)
     }
+    this.removals++
     this.sortedKeys.splice(index, 1)
   }
 

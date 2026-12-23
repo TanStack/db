@@ -1,78 +1,23 @@
-import { isDeepStrictEqual } from 'node:util'
-import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
-import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
-import {
-  OrderedLoaderInvariantError,
-  OrderedSourceLoader,
-} from '../../src/query/live/ordered-source-loader.js'
-import { PropRef } from '../../src/query/ir.js'
-import { getActivePublicationContext } from '../../src/scheduler.js'
-import {
-  captureMicrotaskErrors,
-  captureUnhandledRejections,
-  flushPromises,
-} from '../utils.js'
-import {
-  isGeneratedOracleCampaign,
-  oracleProperty,
-  oracleReplayRequested,
-} from '../oracle-config.js'
-import { createCollection } from '../../src/collection/index.js'
-import { createLiveQueryCollection } from '../../src/query/index.js'
-import { BTreeIndex } from '../../src/indexes/btree-index.js'
-import { createEffect } from '../../src/query/effect.js'
-import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
-import { withHistoryCleanup } from '../optimistic-history-oracle.js'
-import {
-  compareAt,
-  observeComparison,
-  recordedComparison,
-  rejectAt,
-} from './ordered-comparison-oracle.js'
-import {
-  checkNativeReplayListenerFulfillment,
-  checkRetirementProgress,
-  enteredNativeReadTurnover,
-  enteredNativeReplayListenerState,
-  nativeReplayListenerState,
-  prefixHasLaterAppliedCoverage,
-} from './ordered-source-loader-state-model-oracle.js'
-import { receiveNativeReplayListenerOrder } from './ordered-replay-result-order-driver.js'
-import { receiveNativeReadTurnover } from './ordered-native-read-turnover-driver.js'
-import { receiveFullSourceRetryReplay } from './ordered-full-source-replay-driver.js'
-import {
-  createDeferred,
-  createOrderByInfo,
-  fakeOrderedLoaderSubscription,
-} from './ordered-source-loader-support.js'
-import type { NativeReadTurnoverOmission } from './ordered-native-read-turnover-driver.js'
-import type {
-  NativeReadTurnoverHistory,
-  NativeReplayListenerHistory,
-  PrefixAcquisitionScope,
-} from './ordered-source-loader-state-model-oracle.js'
-import type { NativeReplayListenerOmission } from './ordered-replay-result-order-driver.js'
-import type { DeltaEvent } from '../../src/query/effect.js'
-import type { Observation, Verdict } from '../oracle-property.js'
-import type { FullSourceRetryReplayHistory } from './ordered-full-source-replay-driver.js'
-import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
-import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
-import type {
-  Observed,
-  RequestOptions,
-} from './ordered-source-loader-state-support.js'
-
-// The leading order value that a tie request asks for: its `where` is
-// `eq(rank, value)`. Other requests have no tie value.
-function tieValue(options: RequestOptions): unknown {
-  const where = options.where as
-    { name?: string; args?: Array<{ value?: unknown }> } | undefined
-  return where?.name === `eq` ? where.args?.[1]?.value : undefined
-}
-
 /**
  * # Request authority under generated settlement orders
+ *
+ * This oracle owns the ordered source loader's request authority: which reads
+ * it issues, holds and releases while requests settle in any order around
+ * ordering invalidations, reports, truncates and window moves, checked on a
+ * ledger of the requests a subscription observes. It owns
+ * `src/query/live/ordered-source-loader.ts`; its real-Subscription receivers
+ * also own `subscription.ts`, `collection-subscriber.ts`,
+ * `collection-config-builder.ts`, `ordered-snapshots.ts`, `sync.ts`,
+ * `btree-index.ts`, `compiler/index.ts`, `createCollection`,
+ * `createLiveQueryCollection` and `createEffect`.
+ *
+ * ```ts
+ * loader.invalidateSourceOrdering() // → at most one repair chain per ordering epoch and no full-source read, when loading is quiet and a bounded repair is available
+ * loader.loadMore()                 // → a read, when loading is quiet, unless a full-source read covers the source
+ *                                   // → the newest request's participant, when the call leaves that request in flight
+ * loader.revalidateLoadedCoverage() // → no request, when a held full-source read since the last truncate covers the source
+ * loader.dispose()                  // → no later request and no release, even as earlier requests settle
+ * ```
  *
  * ## Contract
  *
@@ -361,6 +306,79 @@ function tieValue(options: RequestOptions): unknown {
  * settlement then starts the replacement; a hung or failed obsolete step
  * is not judged by it.
  */
+import { isDeepStrictEqual } from 'node:util'
+import fc from 'fast-check'
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
+import {
+  OrderedLoaderInvariantError,
+  OrderedSourceLoader,
+} from '../../src/query/live/ordered-source-loader.js'
+import { PropRef } from '../../src/query/ir.js'
+import { getActivePublicationContext } from '../../src/scheduler.js'
+import {
+  captureMicrotaskErrors,
+  captureUnhandledRejections,
+  flushPromises,
+} from '../utils.js'
+import {
+  isGeneratedOracleCampaign,
+  oracleProperty,
+  oracleReplayRequested,
+} from '../oracle-config.js'
+import { createCollection } from '../../src/collection/index.js'
+import { createLiveQueryCollection } from '../../src/query/index.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { createEffect } from '../../src/query/effect.js'
+import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
+import { withHistoryCleanup } from '../optimistic-history-oracle.js'
+import {
+  compareAt,
+  observeComparison,
+  recordedComparison,
+  rejectAt,
+} from './ordered-comparison-oracle.js'
+import {
+  checkNativeReplayListenerFulfillment,
+  checkRetirementProgress,
+  enteredNativeReadTurnover,
+  enteredNativeReplayListenerState,
+  nativeReplayListenerState,
+  prefixHasLaterAppliedCoverage,
+} from './ordered-source-loader-state-model-oracle.js'
+import { receiveNativeReplayListenerOrder } from './ordered-replay-result-order-driver.js'
+import { receiveNativeReadTurnover } from './ordered-native-read-turnover-driver.js'
+import { receiveFullSourceRetryReplay } from './ordered-full-source-replay-driver.js'
+import {
+  createDeferred,
+  createOrderByInfo,
+  fakeOrderedLoaderSubscription,
+} from './ordered-source-loader-support.js'
+import type { NativeReadTurnoverOmission } from './ordered-native-read-turnover-driver.js'
+import type {
+  NativeReadTurnoverHistory,
+  NativeReplayListenerHistory,
+  PrefixAcquisitionScope,
+} from './ordered-source-loader-state-model-oracle.js'
+import type { NativeReplayListenerOmission } from './ordered-replay-result-order-driver.js'
+import type { DeltaEvent } from '../../src/query/effect.js'
+import type { Observation, Verdict } from '../oracle-property.js'
+import type { FullSourceRetryReplayHistory } from './ordered-full-source-replay-driver.js'
+import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
+import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
+import type {
+  Observed,
+  RequestOptions,
+} from './ordered-source-loader-state-support.js'
+
+// The leading order value that a tie request asks for: its `where` is
+// `eq(rank, value)`. Other requests have no tie value.
+function tieValue(options: RequestOptions): unknown {
+  const where = options.where as
+    { name?: string; args?: Array<{ value?: unknown }> } | undefined
+  return where?.name === `eq` ? where.args?.[1]?.value : undefined
+}
+
 type LedgerRequest = {
   index: number
   issuedAt: number
@@ -3436,6 +3454,7 @@ async function checkAuthorityCaseBody(
       | `deferred-refill`
       | `reset-continuation`
       | `release-pass-continuation`
+      | `pending request during blocked release reentry`
       | `release-pass-refill-resumed`
       | `release-pass-refill-revalidation`
       | `current-acquisition-before-replay-success`
@@ -3674,6 +3693,7 @@ async function checkAuthorityCaseBody(
   let truncatesAfterFailedReplay = 0
   let replayFailedSinceTruncate = false
   let reentering = false
+  let blockedReleaseReentry = false
   let reentrantPasses = 0
   let hungRequests = 0
   let settlingChainMember = false
@@ -4168,6 +4188,7 @@ async function checkAuthorityCaseBody(
           }
         }
         reentering = true
+        blockedReleaseReentry = !selfRelease
         reentrantPasses++
         try {
           // The loader blocks ordered refinement until its release pass
@@ -4178,6 +4199,7 @@ async function checkAuthorityCaseBody(
           // ordinary one.
           run(() => loader.loadMore(), selfRelease)
         } finally {
+          blockedReleaseReentry = false
           reentering = false
         }
       }
@@ -4408,6 +4430,8 @@ async function checkAuthorityCaseBody(
     const previous = explicitRetrying
     explicitRetrying ||=
       windowOperationGeneration !== undefined && !continuesOrderedPrefixRepair
+    const blockedAtEntry = blockedReleaseReentry
+    const requestsAtEntry = ledger.length
     const outermost = loadMoreDepth === 0
     loadMoreDepth++
     try {
@@ -4415,6 +4439,8 @@ async function checkAuthorityCaseBody(
         windowOperationGeneration,
         continuesOrderedPrefixRepair,
       )
+      if (blockedAtEntry && ledger.length !== requestsAtEntry)
+        loadMoreParticipantViolation ??= `a blocked release pass issued a request`
       // The loader's pending participant is the newest request while it is in
       // flight. A driver's loadMore call with no participant leaves its caller
       // untracked: collection-subscriber.ts passes the result to the
@@ -4432,11 +4458,19 @@ async function checkAuthorityCaseBody(
         !newest.aborted
       ) {
         if (newest.outcome === `inflight`) {
-          const tracked = participantOf.get(newest)
-          if (!(result instanceof Promise))
-            loadMoreParticipantViolation ??= `loadMore returned no participant while its newest request ${newest.index} is in flight`
-          else if (tracked !== undefined && result !== tracked)
-            loadMoreParticipantViolation ??= `loadMore returned a participant other than its newest request ${newest.index}'s`
+          // A graph pass inside acquisition release is blocked until that
+          // release pass unwinds. It starts no request and owes no returned
+          // participant; the existing request still reports its own result.
+          if (blockedAtEntry) {
+            if (reentering)
+              reached?.(`pending request during blocked release reentry`)
+          } else {
+            const tracked = participantOf.get(newest)
+            if (!(result instanceof Promise))
+              loadMoreParticipantViolation ??= `loadMore returned no participant while its newest request ${newest.index} is in flight`
+            else if (tracked !== undefined && result !== tracked)
+              loadMoreParticipantViolation ??= `loadMore returned a participant other than its newest request ${newest.index}'s`
+          }
         }
       }
       return result
@@ -6351,6 +6385,7 @@ function registerAuthorityStateProperty({
   statement,
   limits,
   probe = false,
+  roundTrip = !probe,
 }: {
   id: string
   state: string
@@ -6360,6 +6395,8 @@ function registerAuthorityStateProperty({
   limits: string
   // Judge the repair-completion law at quiescence (checkRepairCompletion).
   probe?: boolean
+  // Constant command objects in a generated suffix retain their identities.
+  roundTrip?: boolean
 }): void {
   // A JSON round trip copies each command, and the repair-completion grammar
   // shares its command constants by reference, so it takes only fresh builds.
@@ -6369,7 +6406,7 @@ function registerAuthorityStateProperty({
       enters: [state],
       build: (history: AuthorityCase) => construct(history),
     },
-    ...(probe
+    ...(!roundTrip
       ? []
       : [
           {
@@ -6436,6 +6473,78 @@ function registerAuthorityStateProperty({
 }
 
 describe(`Ordered source request authority`, () => {
+  // A superseded failure and optimistic departure leave overlapping requests.
+  // Settling the oldest request releases acquisitions while another request
+  // remains pending. Its unload runs a graph pass, which the loader blocks.
+  // The shared participant judgment still applies to every unblocked call.
+  // Width, offset, installed extent, release errors and the complete generated
+  // suffix vary independently; the prefix reaches the cut before that suffix.
+  type BlockedReleaseAxes = {
+    limit: 1 | 2
+    offset: 0 | 1
+    snapshotRows: 1 | 3
+    releaseFault: boolean
+    suffix: Array<AuthorityCommand>
+  }
+  const blockedReleasePrefix: Array<AuthorityCommand> = [
+    { type: `truncate` },
+    { type: `replaySucceeds` },
+    { type: `settle`, pick: 1, ok: true },
+    { type: `settleNewest` },
+    { type: `failOldestThrowingRecovery` },
+    { type: `optimisticDeparture` },
+    { type: `settle`, pick: 0, ok: true },
+  ]
+  const blockedReleaseFrom = (axes: BlockedReleaseAxes): AuthorityCase => ({
+    ...ordinaryScenario,
+    limit: axes.limit,
+    offset: axes.offset,
+    snapshotRows: axes.snapshotRows,
+    releaseFault: axes.releaseFault,
+    indexed: false,
+    settledFirst: false,
+    syncRepair: false,
+    releaseReenters: true,
+    releaseInvalidates: false,
+    history: [
+      ...blockedReleasePrefix.map((command) => ({ ...command })),
+      ...axes.suffix,
+    ],
+  })
+  const blockedReleaseCase = fc
+    .record({
+      limit: fc.constantFrom(1 as const, 2 as const),
+      offset: fc.constantFrom(0 as const, 1 as const),
+      snapshotRows: fc.constantFrom(1 as const, 3 as const),
+      releaseFault: fc.boolean(),
+      suffix: fc.array(authorityCommand, { maxLength: 8 }),
+    })
+    .map(blockedReleaseFrom, (value) => {
+      const history = value as AuthorityCase
+      const axes: BlockedReleaseAxes = {
+        limit: history.limit,
+        offset: history.offset,
+        snapshotRows: history.snapshotRows,
+        releaseFault: history.releaseFault,
+        suffix: history.history.slice(blockedReleasePrefix.length),
+      }
+      if (!isDeepStrictEqual(history, blockedReleaseFrom(axes)))
+        throw new Error(`Not a blocked release reentry history.`)
+      return axes
+    })
+  registerAuthorityStateProperty({
+    id: `ordered-loader.blocked-release-participant`,
+    state: `pending request during blocked release reentry`,
+    arbitrary: blockedReleaseCase,
+    roundTrip: false,
+    construct: (history) => ({
+      ...history,
+      history: [...history.history],
+    }),
+    statement: `A graph pass blocked by acquisition release starts no request and owes no returned participant; unblocked calls retain the shared request-participant and authority obligations.`,
+    limits: `One controlled unindexed asynchronous loader, widths 1/2, offsets 0/1, installed extents 1/3, optional release errors and up to eight later commands. Reach observes the driver's synchronous release-callback boundary with another request pending. This repairs the component oracle's classification, without a new public-window, provider or framework claim.`,
+  })
+
   // The source's installed extent can be shorter than the requested window.
   // A successful ordinary prefix still replaces an earlier smaller scope.
   // Apply the larger prefix while its new tie is pending, before final drain,
@@ -7772,6 +7881,27 @@ describe(`Ordered source request authority`, () => {
             { type: `replaySucceeds` },
             { type: `optimisticDeparture` },
             { type: `joinedBusy` },
+          ],
+        },
+      },
+      {
+        name: `a blocked release pass while another request remains pending`,
+        testCase: {
+          ...ordinaryScenario,
+          indexed: false,
+          limit: 1,
+          settledFirst: false,
+          releaseFault: false,
+          syncRepair: false,
+          releaseReenters: true,
+          releaseInvalidates: false,
+          history: [
+            { type: `truncate` },
+            { type: `replaySucceeds` },
+            { type: `settle`, pick: 1, ok: true },
+            { type: `settleNewest` },
+            { type: `failOldestThrowingRecovery` },
+            { type: `optimisticDeparture` },
           ],
         },
       },

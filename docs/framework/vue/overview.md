@@ -88,24 +88,26 @@ collection directly.
 
 ### Dependency Arrays
 
-The `useLiveQuery` composable accepts an optional dependency array as its last parameter. When any reactive value in the array changes, the query is recreated and re-executed.
-
-#### When to Use Dependency Arrays
-
-Use dependency arrays when your query depends on external reactive values (refs, props, or reactive objects):
+`useLiveQuery` tracks the reactive values its query function reads, such as
+refs, props, and reactive objects. When one of them changes, the composable
+compiles the query again. Most queries need no dependency array:
 
 ```vue
-<script setup>
+<script setup lang="ts">
 import { ref } from 'vue'
 import { useLiveQuery } from '@tanstack/vue-db'
-import { gt } from '@tanstack/db'
+import { and, eq, gt } from '@tanstack/db'
 
+const props = defineProps<{ userId: number }>()
 const minPriority = ref(5)
 
-const { data } = useLiveQuery(
-  (q) => q.from({ todos: todosCollection })
-         .where(({ todos }) => gt(todos.priority, minPriority.value)),
-  [minPriority] // Pass the ref directly, it will be unwrapped automatically
+// Both `props.userId` and `minPriority.value` are tracked.
+const { data } = useLiveQuery((q) =>
+  q
+    .from({ todos: todosCollection })
+    .where(({ todos }) =>
+      and(eq(todos.userId, props.userId), gt(todos.priority, minPriority.value)),
+    ),
 )
 </script>
 
@@ -114,117 +116,39 @@ const { data } = useLiveQuery(
 </template>
 ```
 
-**Important:** Pass refs directly in the dependency array, not as functions. Vue will automatically track them.
-
-#### What Happens When Dependencies Change
-
-When a dependency value changes:
-1. The previous live query collection is cleaned up
-2. A new query is created with the updated values
-3. The component re-renders with the new data
-4. The composable shows loading state again
-
-#### Best Practices
-
-**Include all external refs used in the query:**
+The optional dependency array, the last parameter, is for a query function
+that reads a value Vue cannot track, such as a plain variable. A change to any
+listed dependency compiles the query again, whether or not the query function
+reads it. Each entry must itself be reactive: a ref, or a getter that reads a
+ref, a prop, or reactive state. A getter that reads only a plain variable
+never signals a change. So pair the plain value with a ref that changes with
+it:
 
 ```vue
-<script setup>
+<script setup lang="ts">
 import { ref } from 'vue'
 import { useLiveQuery } from '@tanstack/vue-db'
-import { eq, and } from '@tanstack/db'
+import { gt } from '@tanstack/db'
 
-const userId = ref(1)
-const status = ref('active')
+let threshold = 5 // not reactive
+const thresholdVersion = ref(0)
 
-// Good - all refs in deps array
 const { data } = useLiveQuery(
-  (q) => q.from({ todos: todosCollection })
-         .where(({ todos }) => and(
-           eq(todos.userId, userId.value),
-           eq(todos.status, status.value)
-         )),
-  [userId, status] // Pass refs directly
+  (q) =>
+    q
+      .from({ todos: todosCollection })
+      .where(({ todos }) => gt(todos.priority, threshold)),
+  [thresholdVersion],
 )
 
-// Bad - missing dependencies
-const { data: badData } = useLiveQuery(
-  (q) => q.from({ todos: todosCollection })
-         .where(({ todos }) => eq(todos.userId, userId.value)),
-  [] // Missing userId!
-)
+function setThreshold(next: number) {
+  threshold = next
+  thresholdVersion.value++ // recompiles the query with the new threshold
+}
 </script>
-
-<template>
-  <div>{{ data.length }} todos</div>
-</template>
 ```
 
-**Using with props:**
-
-```vue
-<script setup>
-import { toRef } from 'vue'
-import { useLiveQuery } from '@tanstack/vue-db'
-import { eq } from '@tanstack/db'
-
-const props = defineProps<{ userId: number }>()
-
-// Option 1: Convert prop to ref
-const userIdRef = toRef(props, 'userId')
-const { data } = useLiveQuery(
-  (q) => q.from({ todos: todosCollection })
-         .where(({ todos }) => eq(todos.userId, userIdRef.value)),
-  [userIdRef]
-)
-
-// Option 2: Use a getter function for the prop
-const { data: data2 } = useLiveQuery(
-  (q) => q.from({ todos: todosCollection })
-         .where(({ todos }) => eq(todos.userId, props.userId)),
-  [() => props.userId] // Getter function for non-ref values
-)
-</script>
-
-<template>
-  <div>{{ data.length }} todos</div>
-</template>
-```
-
-**Empty array for static queries:**
-
-```vue
-<script setup>
-import { useLiveQuery } from '@tanstack/vue-db'
-
-// No external dependencies - query never changes
-const { data } = useLiveQuery(
-  (q) => q.from({ todos: todosCollection }),
-  []
-)
-</script>
-
-<template>
-  <div>{{ data.length }} todos</div>
-</template>
-```
-
-**Omit the array for queries with no external dependencies:**
-
-```vue
-<script setup>
-import { useLiveQuery } from '@tanstack/vue-db'
-
-// Same as above - no deps needed
-const { data } = useLiveQuery(
-  (q) => q.from({ todos: todosCollection })
-)
-</script>
-
-<template>
-  <div>{{ data.length }} todos</div>
-</template>
-```
+Without the array, changing `threshold` alone leaves the query as it was.
 
 ### Using Pre-created Collections
 

@@ -60,11 +60,14 @@ export function compileEq(
   return (data) => {
     const rawA = argA(data)
     const rawB = argB(data)
-    // Same-type strings and booleans need no normalization; this is the
-    // hot path for predicate scans and change filtering.
+    // Same-type strings, booleans, and numbers need no normalization; this is
+    // the hot path for predicate scans and change filtering.
     const typeA = typeof rawA
-    if (typeA === typeof rawB && (typeA === `string` || typeA === `boolean`)) {
-      return rawA === rawB
+    if (
+      typeA === typeof rawB &&
+      (typeA === `string` || typeA === `boolean` || typeA === `number`)
+    ) {
+      return rawA === rawB || (rawA !== rawA && rawB !== rawB)
     }
     const a = normalizeEqualityOperand(rawA)
     const b = normalizeEqualityOperand(rawB)

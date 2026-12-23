@@ -1,4 +1,19 @@
-/** Native Node receives the cleanup law with actual detached-error events. */
+/**
+ * This oracle owns, for the direct PowerSync adapter on Node, the promise that
+ * cleanup owns a sync run's held initial receipt: the Collection ends empty
+ * and cleaned up, and no rejected receipt continuation escapes. It owns
+ * `powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * await collection.cleanup()
+ *   // → status 'cleaned-up' with no rows, whether the initial receipt was still held or had applied
+ *   // → no detached rejection escapes from the receipt's continuation
+ * ```
+ *
+ * Native Node receives the cleanup law with actual detached-error events.
+ * `initial-receipt-oracle.ts` states the law, and
+ * `initial-receipt-oracle-suite.ts` registers it for every host.
+ */
 import { observeInitialReceipt } from './initial-receipt-driver'
 import { registerInitialReceiptConformance } from './initial-receipt-oracle-suite'
 

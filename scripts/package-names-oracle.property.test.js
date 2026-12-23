@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the public package-name check, checked on the diagnostics,
+ * the count of checked packages, and the exit status of
+ * `pnpm lint:package-names` over real manifests. It owns
+ * `scripts/check-package-names.mjs`.
+ *
+ * ```ts
+ * pnpm lint:package-names // → exit 0, when every public package under packages/ follows CONTRIBUTING.md "Package names"
+ *                         // → one diagnostic for each broken rule of each public package, and exit 1
+ *                         // → a fault after another, in the same package or a later one, is still reported
+ *                         // → no diagnostic for a private package or for @tanstack/offline-transactions's missing db word
+ * ```
+ *
  * Every public package is checked and every applicable naming fault is
  * reported, including faults after one in the same or another package.
  * Authority: CONTRIBUTING.md, Package names; maintainer requests 2026-11-27.

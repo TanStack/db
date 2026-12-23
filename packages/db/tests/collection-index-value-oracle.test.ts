@@ -1,7 +1,21 @@
 /**
- * Index metadata snapshots must isolate mutable records, and signatures must
- * distinguish the literal meanings preserved by these snapshots. The public
- * createIndex/getIndexMetadata contract supplies these two laws.
+ * This oracle owns index metadata, its signatures and its add and remove
+ * events, checked on `getIndexMetadata()` and the `index:added` and
+ * `index:removed` events, and the cursor that a bounded ordered read hands
+ * the provider. It owns `src/collection/indexes.ts` and both
+ * `requestLimitedSnapshot` functions.
+ *
+ * ```ts
+ * collection.createIndex((row) => row.value)                                 // → getIndexMetadata() signatures are equal exactly when the literals share a class
+ * collection.createIndex(expr, { name: 'rank' })                             // → metadata for 'rank' and an index:added event
+ *                                                                            // → installs nothing: no handle, no metadata and no index:added event, when the index lacks its runtime
+ * collection.removeIndex(index)                                              // → an index:removed event, and no metadata left
+ * subscription.requestLimitedSnapshot({ orderBy, limit: 1, minValues: [b] }) // → loadSubset receives a cursor at b
+ *                                                                            // → a cursor at b, or a throw before delivery and acquisition, when the reader lacks the cursor capability
+ * ```
+ *
+ * Signatures must distinguish the literal meanings that metadata snapshots
+ * preserve. The public createIndex/getIndexMetadata contract supplies this law.
  *
  * This bounded model assigns independent equivalence classes to native values,
  * ordinary records shaped like native tags, nested combinations, and reordered
@@ -9,11 +23,14 @@
  * distinct signatures at getIndexMetadata. It does not claim function identity,
  * unsupported custom classes, all core value types, or persisted-index planning.
  *
- * A second history mutates a returned metadata literal, then reads metadata
- * again. An independent original payload supplies the expected snapshot. Plain
- * and null-prototype own-tag records must follow ordinary record isolation.
- * Genuine immutable native values retain their type and value. Production
- * serializers and comparators do not supply the model's expected classes.
+ * Production serializers and comparators do not supply the model's expected
+ * classes.
+ *
+ * Limits: the same contract also isolates snapshots (a mutated metadata
+ * literal leaves the next read unchanged, for plain and null-prototype own-tag
+ * records) and keeps a native literal's type and value. Fixed tests in
+ * `collection-index-value.test.ts` check those two laws; this oracle does not
+ * (no oracle owner, tracked in #2264).
  */
 import { afterEach, expect } from 'vitest'
 import { Temporal } from 'temporal-polyfill'
@@ -129,7 +146,7 @@ oracleProperty({
   id: 'collection-index.runtime-metadata',
   law: {
     statement:
-      'An installed index has metadata and publishes corresponding add and remove events, including a reader returned by a constructor.',
+      'An installed index has metadata and publishes corresponding add and remove events, including a reader returned by a constructor; an index constructor missing its runtime installs nothing.',
     authority:
       'Collection createIndex, getIndexMetadata, index:added and index:removed; persistence bootstraps from those observations.',
     limits:
