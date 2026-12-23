@@ -6642,6 +6642,8 @@ async function runLazyHistory(
   // commits nothing.
   const loadKeys = new Map<number, Set<number>>()
   const loadRuns = new Map<number, number>()
+  // Loads the provider answered synchronously, before loadSubset returned.
+  const syncAnswered = new Set<number>()
   const acquisitionEvents: Array<DemandAcquisitionEvent> = []
   const acquisitionTokens = new WeakMap<AbortSignal, number>()
   let run = 0
@@ -6782,6 +6784,7 @@ async function runLazyHistory(
               return writtenRows
             }
             if (sync) {
+              syncAnswered.add(serial)
               writeServedRows()
               return true
             }
@@ -6908,12 +6911,8 @@ async function runLazyHistory(
   let effect: ReturnType<typeof createEffect> | undefined
   const endWithCleanupDuringReload = async ({ at, dependents }: LazyEnding) => {
     const label = `ending ${JSON.stringify({ at, dependents })}`
-    // A surviving subscription reacquires its held demand during fresh
-    // startup (ARCHITECTURE, "Cleanup, restart, and detached waiters"). The
-    // expected rows follow from the history: each key the query still holds
-    // and the provider has not removed is served once by the new run, and the
-    // fresh provider write of id 99 is the run's own row. Nothing here reads
-    // the adapter's writes.
+    // The ending's fresh start: the subscription's reacquisition is judged
+    // below, and the fresh provider write of id 99 is the run's own row.
     // The direct subscriber's view across cleanup belongs to the
     // subscription lifecycle oracle.
     watcher?.stop()
@@ -6985,35 +6984,82 @@ async function runLazyHistory(
     childParams.write({ type: `insert`, value: { id: 99, parentId: 99 } })
     childParams.commit()
     await flushPromises()
-    // Collection state promises key order without a compare option (the
-    // SortedMap oracle's opening contract). Provider delivery order can differ
-    // after reacquisition; sort only the independently recorded expected keys.
-    // A dependent cleanup ends the observed query and its subscription, so no
-    // held demand is reacquired. A cleanup from a subscription's status
-    // listener leaves no replacement armed (its witness), until a later
-    // request arms one (`sync-next`). Otherwise the surviving subscription
-    // reacquires every held key the provider still holds.
-    const rearmed =
-      !dependents &&
-      (at !== `subscription-status` ||
-        steps.some((step) => step.kind === `sync-next`))
-    const expectedFreshRows = [
-      ...(rearmed ? [...model.demand.held] : [])
-        .filter((key) => !model.gone.has(key))
-        .map((key) => key * 10),
-      99,
-    ].sort((left, right) => left - right)
+    // ARCHITECTURE, "Cleanup, restart, and detached waiters": when the
+    // Collection starts its new sync run, a surviving subscription reacquires
+    // all detached demand. A dependent cleanup ends the observed query and its
+    // subscription first, so the run reacquires nothing. The driver judges
+    // from what it recorded at the adapter boundary: the keys of each load of
+    // this run, which loads the provider answered at once (`syncAnswered`),
+    // and which threw. It never reads the Collection's rows to decide.
+    //
+    // A load the provider has not answered yet serves no row. So the check
+    // runs twice: first with the answers so far, then after the provider
+    // answers every pending load. "A load throw leaves the logical demand
+    // detached" (ARCHITECTURE), so a key whose loads all threw has no row
+    // from them. Collection state promises key order without a compare
+    // option (the SortedMap oracle's opening contract), so each list is
+    // sorted here.
+    const heldKeys = [...model.demand.held].filter(
+      (key) => !model.gone.has(key),
+    )
+    const runSerials = [...loadRuns]
+      .filter(([, loadRun]) => loadRun === run)
+      .map(([serial]) => serial)
+    const keysOf = (serials: ReadonlyArray<number>): Set<number> =>
+      new Set(serials.flatMap((serial) => [...loadKeys.get(serial)!]))
+    const freshRowsFor = (answered: ReadonlySet<number>): Array<number> =>
+      [
+        ...heldKeys.filter((key) => answered.has(key)).map((key) => key * 10),
+        99,
+      ].sort((left, right) => left - right)
+    const requested = keysOf(runSerials)
+    oracleAssertion(`runLazyHistory:5878`, () =>
+      expect(
+        dependents
+          ? [...requested]
+          : heldKeys.filter((key) => !requested.has(key)),
+        `${label}: reacquired held demand`,
+      ).toEqual([]),
+    )
+    const answeredAtOnce = freshRowsFor(
+      keysOf(runSerials.filter((serial) => syncAnswered.has(serial))),
+    )
     oracleAssertion(`runLazyHistory:5881`, () =>
       expect(
         children.toArray.map((row) => row.id),
         `${label}: fresh run rows`,
-      ).toEqual(expectedFreshRows),
+      ).toEqual(answeredAtOnce),
     )
     oracleAssertion(`runLazyHistory:5885`, () =>
       expect(
         [...children._state.acceptedSyncedEntries()].map(([key]) => key),
         `${label}: fresh run baseline`,
-      ).toEqual(expectedFreshRows),
+      ).toEqual(answeredAtOnce),
+    )
+    // The provider answers every pending load, and its rows arrive on
+    // settlement (`settle` also records each answer in the demand model). A
+    // load the adapter saw aborted before it answered serves nothing.
+    const pendingAtAnswer = new Set(loads.map((load) => load.serial))
+    settle([...loads], true)
+    await flushPromises()
+    const answeredAfterSettle = freshRowsFor(
+      keysOf(
+        runSerials.filter(
+          (serial) => syncAnswered.has(serial) || pendingAtAnswer.has(serial),
+        ),
+      ),
+    )
+    oracleAssertion(`runLazyHistory:5889`, () =>
+      expect(
+        children.toArray.map((row) => row.id),
+        `${label}: settled fresh run rows`,
+      ).toEqual(answeredAfterSettle),
+    )
+    oracleAssertion(`runLazyHistory:5891`, () =>
+      expect(
+        [...children._state.acceptedSyncedEntries()].map(([key]) => key),
+        `${label}: settled fresh run baseline`,
+      ).toEqual(answeredAfterSettle),
     )
   }
   try {
@@ -8775,7 +8821,7 @@ describe(`lazy join demand grammar`, () => {
     // a cleanup from the query's subscription's status listener while the
     // reload replays its demand, for each cleanup form.
     ...[false, true].map((dependents) => ({
-      name: `a cleanup from a subscription's status listener during a reload leaves no replacement armed (dependents: ${String(dependents)})`,
+      name: `a cleanup from a subscription's status listener during a reload ${dependents ? `ends the query, so no demand is reacquired` : `reacquires the held demand of the surviving query`} (dependents: ${String(dependents)})`,
       steps: [{ kind: `settle-ok` }] as ReadonlyArray<LazyStep>,
       options: { ending: { at: `subscription-status`, dependents } } as const,
     })),
@@ -8788,7 +8834,7 @@ describe(`lazy join demand grammar`, () => {
       options: { ending: { at: `subscription-status`, dependents } } as const,
     })),
     {
-      name: `a synchronous restart writes only the first of several held demands`,
+      name: `a synchronous restart serves the first of several held demands at once and the rest when their loads settle`,
       steps: [
         { kind: `settle-ok` },
         { kind: `parent`, key: 2 },

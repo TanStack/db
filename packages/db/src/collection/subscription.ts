@@ -621,7 +621,16 @@ export class CollectionSubscription
     const hadPreviousAcquisition = demand.acquisitionState === `active`
     demand.acquisitionState = `detached`
     if (hadPreviousAcquisition) this.releaseAcquisition(previous)
-    if (!isCurrent() || demand.requestOptions.signal?.aborted) return
+    // A Collection whose sync run has no loader (cleaned up, or retired by a
+    // reload) acquires nothing: the demand stays detached for the next sync
+    // run. `loadSubset` answers `true` without a loader, which would read as
+    // an acquisition.
+    if (
+      !isCurrent() ||
+      demand.requestOptions.signal?.aborted ||
+      this.collection._sync.syncLoadSubsetFn === null
+    )
+      return
 
     const next = this.createSubsetAcquisitionRecord(demand.requestOptions)
     next.attempt = attempt
