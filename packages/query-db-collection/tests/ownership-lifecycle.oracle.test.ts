@@ -17,7 +17,7 @@
  * Native SQLite and arbitrary transport retries are separate receiving paths.
  */
 import fc from 'fast-check'
-import { hashKey } from '@tanstack/query-core'
+import { QueryObserver, hashKey } from '@tanstack/query-core'
 import {
   DbClient,
   IR,
@@ -38,11 +38,15 @@ import {
 } from '../../db/tests/oracle-property.js'
 
 import { createDeferred } from '../../db/src/deferred.js'
+import { persistedCollectionOptions } from '../../db-sqlite-persistence-core/src/index.js'
+import { createNodeSQLitePersistence } from '../../node-db-sqlite-persistence/src/index.js'
+import { BetterSqlite3SQLiteDriver } from '../../node-db-sqlite-persistence/src/node-driver.js'
 import {
   compileSingleRowExpression,
   toBooleanPredicate,
 } from '../../db/src/query/compiler/evaluators.js'
 import { queryCollectionOptions } from '../src/query.js'
+import type { QueryCollectionUtils } from '../src/query.js'
 import { registerStartupResourceOracle } from './startup-resources-oracle.js'
 import {
   categorySubset,
@@ -1203,157 +1207,158 @@ async function runOverlappingSubsetHistory(
 /** The extraction retains all 20 lifetime, 24 cross-Collection order, and
  * seven overlap histories. The driver emits only Collection/cache/work facts;
  * models compute all expectations from authored actions before the check. */
-oracleProperty({
-  id: 'query-db.ownership.direct-lifetime',
-  law: {
-    statement:
-      'Direct delete ends fetched ownership; reinsert/upsert starts an unowned lifetime, while update preserves existing claims.',
-    authority:
-      'docs/collections/query-collection.md#direct-writes-and-query-sync',
-    limits:
-      'One key, one/two subset claims, optional metadata, and the five documented direct lifetime operations.',
-  },
-  owns: [`src/query.ts#queryCollectionOptions`],
-  histories: lifetimeHistories,
-  model: lifetimeModel,
-  driver: async (h, observe) => {
-    try {
-      await runDirectRowLifetimeHistory(h, observe)
-    } finally {
-      await runCleanups()
-    }
-  },
-  check: (_h, trace, expected) =>
-    checkCuts(trace, expected, 'direct row lifetime'),
-})
-oracleProperty({
-  id: 'query-db.ownership.direct-order',
-  law: {
-    statement:
-      'A later physical fetch may replace and claim a direct row; an earlier fetch or foreign cache edit cannot establish newer source authority.',
-    authority:
-      'docs/collections/query-collection.md#direct-writes-and-query-sync',
-    limits:
-      'Two on-demand Collections share one exact Query; one extra same/other key write, optional cache edit and final refetch.',
-  },
-  owns: [`src/query.ts#queryCollectionOptions`],
-  histories: directOrderHistories,
-  model: directOrderModel,
-  driver: async (h, observe) => {
-    try {
-      await runDirectWriteOrderHistory(h, observe)
-    } finally {
-      await runCleanups()
-    }
-  },
-  check: (_h, trace, expected) =>
-    checkCuts(trace, expected, 'direct fetch order'),
-  calibrations: [
-    {
-      name: `rejects a cache edit that reaches rows before the revalidation lands`,
-      // The first revalidating history: write-first, no later write, cache edit.
-      history: { enumerated: 2 },
-      law: 'direct fetch order',
-      corrupt: (trace) =>
-        trace.map((entry) =>
-          entry.checkpoint === `pending`
-            ? { ...entry, value: { x: `Local cache edit`, y: undefined } }
-            : entry,
-        ),
-    },
-  ],
-})
-
-/** A peer Collection's direct write patches the shared Query cache. The
- * acquiring Collection holds no direct row of its own, so the peer's cache
- * patch is a foreign cache edit: it cannot reach its rows before the server
- * result of its own acquisition lands. The peer keeps its own rows. */
-// The peer writes a row that the cached result already holds. A peer insert of
-// a new key is not modelled: the cached rows it leaves unedited may show before
-// the acquisition lands, and no adopted law says whether they may.
-type ForeignPatchHistory = { peerKey: 'existing' }
-const foreignPatchHistories: Array<ForeignPatchHistory> = [
-  { peerKey: 'existing' },
-]
-function foreignPatchModel(_h: ForeignPatchHistory): Array<Observation> {
+/** A demand that arrives while an older Query fetch is in flight, on a managed
+ * SQLite cache. When the startup cache generation rotated, that fetch cannot
+ * establish the replacement generation, so the demand starts a fresh fetch.
+ * Without rotation the demand may join the old fetch. In both cases a direct
+ * write made after the old fetch started keeps its row: the old result cannot
+ * replace it, and the fresh result does not claim a row it does not return. */
+type PreStartDemandHistory = {
+  rotated: boolean
+  oldOutcome: 'success' | 'error'
+  write: boolean
+}
+const preStartDemandHistories: Array<PreStartDemandHistory> = [
+  true,
+  false,
+].flatMap((rotated) =>
+  (['success', 'error'] as const).flatMap((oldOutcome) =>
+    [false, true].map((write) => ({ rotated, oldOutcome, write })),
+  ),
+)
+type PreStartRows = Array<{ id: string; name: string }>
+function preStartDemandModel(h: PreStartDemandHistory): Array<Observation> {
+  const written: PreStartRows = h.write ? [{ id: `old`, name: `Written` }] : []
+  // Without rotation the demand joins the old fetch. A written row wins over
+  // its result; an unwritten row takes the old success.
+  const oldRows: PreStartRows =
+    h.oldOutcome === `success` && !h.write ? [{ id: `old`, name: `Old` }] : written
+  const settledRows = h.rotated
+    ? [{ id: `fresh`, name: `Fresh` }, ...written]
+    : oldRows
+  const rejected = !h.rotated && h.oldOutcome === `error`
   return [
-    // Until the acquisition's own server result lands, the peer's patch has
-    // no authority in this Collection.
-    { checkpoint: 'pending', value: { x: undefined, z: undefined } },
-    { checkpoint: 'acquired', value: { x: 'Server 2', z: undefined } },
+    { checkpoint: `pending`, value: { rows: written, calls: 0 } },
+    {
+      checkpoint: `settled`,
+      value: {
+        outcome: rejected
+          ? `rejected:retired fetch failed`
+          : `loaded`,
+        rows: [...settledRows].sort((a, b) => a.id.localeCompare(b.id)),
+        calls: h.rotated ? 1 : 0,
+      },
+    },
   ]
 }
-async function runForeignPatchHistory(
-  _history: ForeignPatchHistory,
+async function runPreStartDemandHistory(
+  h: PreStartDemandHistory,
   observe: RecordFact,
 ): Promise<void> {
-  type Row = { id: string; name: string }
+  const id = `pre-start-demand-${h.rotated}-${h.oldOutcome}-${h.write}`
+  const driver = new BetterSqlite3SQLiteDriver({ filename: `:memory:` })
+  let now = 1_000
+  const persistence = createNodeSQLitePersistence({
+    database: driver.getDatabase(),
+    cacheGenerationClaimTtlMs: 10_000,
+    now: () => now,
+  })
+  const managed = persistence.resolvePersistenceForCollection!({
+    collectionId: id,
+    mode: `sync-present`,
+  })
+  const claim = managed.adapter.claimCacheGeneration!.bind(managed.adapter)
+  managed.adapter.claimCacheGeneration = async (...args) => {
+    const acquired = await claim(...args)
+    // Expiry of the old claim makes the next startup rotate the generation.
+    if (h.rotated) now = 12_000
+    return acquired
+  }
   const queryClient = createQueryClient()
-  const queryKey = [`foreign-patch-pending`]
-  let requestNumber = 0
-  const revalidation = createDeferred<Array<Row>>()
-  let holdNextRequest = false
+  const demandKey = getLoadSubsetDemandKey({ limit: 1 })
+  const oldFetchEntered = createDeferred<void>()
+  const releaseOldFetch = createDeferred<void>()
+  const peer = new QueryObserver(queryClient, {
+    queryKey: [id, demandKey],
+    queryFn: async () => {
+      oldFetchEntered.resolve()
+      await releaseOldFetch.promise
+      if (h.oldOutcome === `error`) throw new Error(`retired fetch failed`)
+      return [{ id: `old`, category: `active`, name: `Old` }]
+    },
+    retry: false,
+  })
+  const releasePeer = peer.subscribe(() => {})
+  let calls = 0
   const queryFn = vi.fn(() => {
-    const name = ++requestNumber === 1 ? `Server 1` : `Server 2`
-    if (holdNextRequest) {
-      holdNextRequest = false
-      return revalidation.promise
-    }
-    return Promise.resolve([{ id: `x`, name }])
+    calls++
+    return Promise.resolve([{ id: `fresh`, category: `active`, name: `Fresh` }])
   })
-  const makeCollection = (id: string) =>
-    createCollection(
-      queryCollectionOptions<Row>({
-        id,
-        queryClient,
-        queryKey,
-        queryFn,
-        getKey: (row) => row.id,
-        syncMode: `on-demand`,
-        staleTime: Infinity,
-        startSync: true,
-      }),
-    )
-  const peer = makeCollection(`foreign-patch-peer`)
-  const a = makeCollection(`foreign-patch-acquirer`)
+  const queryOptions = queryCollectionOptions<Item>({
+    id,
+    queryClient,
+    queryKey: [id],
+    queryFn,
+    getKey: (item) => item.id,
+    syncMode: `on-demand`,
+    startSync: true,
+    retry: false,
+  })
+  const collection = createCollection(
+    persistedCollectionOptions<
+      Item,
+      string | number,
+      never,
+      QueryCollectionUtils<Item, string | number, Item, unknown>
+    >({ ...queryOptions, persistence: managed }),
+  )
   cleanups.push(async () => {
-    revalidation.resolve([{ id: `x`, name: `Server 2` }])
-    await Promise.all([a.cleanup(), peer.cleanup()])
+    releaseOldFetch.resolve()
+    releasePeer()
+    await collection.cleanup()
     queryClient.clear()
+    driver.close()
   })
-  await peer._sync.loadSubset({})
-  await peer.utils.writeUpdate({ id: `x`, name: `Peer write` })
-  const callsBeforeAcquisition = queryFn.mock.calls.length
-  holdNextRequest = true
-  const acquisition = a._sync.loadSubset({})
-  await boundary(
-    () => queryFn.mock.calls.length === callsBeforeAcquisition + 1,
+  await collection.stateWhenReady()
+  await oldFetchEntered.promise
+  let outcome: string | undefined
+  void Promise.resolve(collection._sync.loadSubset({ limit: 1 })).then(
+    () => (outcome = `loaded`),
+    (error: unknown) =>
+      (outcome = `rejected:${error instanceof Error ? error.message : ``}`),
   )
   for (let turn = 0; turn < 5; turn++)
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
-  observe('pending', { x: a.get('x')?.name, z: a.get('z')?.name })
-  holdNextRequest = false
-  revalidation.resolve([{ id: `x`, name: `Server 2` }])
-  await acquisition
-  observe('acquired', { x: a.get('x')?.name, z: a.get('z')?.name })
+  if (h.write) await collection.utils.writeInsert({ id: `old`, category: `active`, name: `Written` })
+  const rowsNow = () =>
+    collection.toArray
+      .map((row) => ({ id: row.id, name: row.name }))
+      .sort((a, b) => a.id.localeCompare(b.id))
+  observe(`pending`, { rows: rowsNow(), calls })
+  releaseOldFetch.resolve()
+  // A demand that never settles is an observation, not a hang: the bounded
+  // wait reports `pending`, and the check rejects it.
+  for (let turn = 0; turn < 200 && outcome === undefined; turn++)
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  observe(`settled`, { outcome: outcome ?? `pending`, rows: rowsNow(), calls })
 }
 
 oracleProperty({
-  id: 'query-db.ownership.foreign-patch-pending',
+  id: 'query-db.ownership.pre-start-demand',
   law: {
     statement:
       'A later physical fetch may replace and claim a direct row; an earlier fetch or foreign cache edit cannot establish newer source authority.',
     authority:
       'docs/collections/query-collection.md#direct-writes-and-query-sync',
     limits:
-      'Two on-demand Collections share one exact Query; the peer writes one row, existing or new, before the acquisition, and the acquisition is observed while its server result is pending.',
+      'One managed SQLite Query Collection and one older Query fetch in flight, with the demand joining it; the write is the same Collection\'s, made after the old fetch started, and one row is involved.',
   },
   owns: [`src/query.ts#queryCollectionOptions`],
-  histories: foreignPatchHistories,
-  model: foreignPatchModel,
+  histories: preStartDemandHistories,
+  model: preStartDemandModel,
   driver: async (h, observe) => {
     try {
-      await runForeignPatchHistory(h, observe)
+      await runPreStartDemandHistory(h, observe)
     } finally {
       await runCleanups()
     }
@@ -1362,13 +1367,21 @@ oracleProperty({
     checkCuts(trace, expected, 'direct fetch order'),
   calibrations: [
     {
-      name: `rejects a peer cache patch that reaches rows before the acquisition lands`,
+      name: `rejects a rotated demand that settles on the old fetch's row`,
+      // Rotated, successful old fetch, no write: the first history.
       history: { enumerated: 0 },
       law: 'direct fetch order',
       corrupt: (trace) =>
         trace.map((entry) =>
-          entry.checkpoint === `pending`
-            ? { ...entry, value: { x: `Peer write`, z: undefined } }
+          entry.checkpoint === `settled`
+            ? {
+                ...entry,
+                value: {
+                  outcome: `loaded`,
+                  rows: [{ id: `old`, name: `Old` }],
+                  calls: 0,
+                },
+              }
             : entry,
         ),
     },
@@ -2590,6 +2603,202 @@ oracleProperty<
         trace.map((entry) =>
           entry.checkpoint === `afterUpdate`
             ? { ...entry, value: { detailName: `Detail` } }
+            : entry,
+        ),
+    },
+  ],
+})
+oracleProperty({
+  id: 'query-db.ownership.direct-lifetime',
+  law: {
+    statement:
+      'Direct delete ends fetched ownership; reinsert/upsert starts an unowned lifetime, while update preserves existing claims.',
+    authority:
+      'docs/collections/query-collection.md#direct-writes-and-query-sync',
+    limits:
+      'One key, one/two subset claims, optional metadata, and the five documented direct lifetime operations.',
+  },
+  owns: [`src/query.ts#queryCollectionOptions`],
+  histories: lifetimeHistories,
+  model: lifetimeModel,
+  driver: async (h, observe) => {
+    try {
+      await runDirectRowLifetimeHistory(h, observe)
+    } finally {
+      await runCleanups()
+    }
+  },
+  check: (_h, trace, expected) =>
+    checkCuts(trace, expected, 'direct row lifetime'),
+})
+oracleProperty({
+  id: 'query-db.ownership.direct-order',
+  law: {
+    statement:
+      'A later physical fetch may replace and claim a direct row; an earlier fetch or foreign cache edit cannot establish newer source authority.',
+    authority:
+      'docs/collections/query-collection.md#direct-writes-and-query-sync',
+    limits:
+      'Two on-demand Collections share one exact Query; one extra same/other key write, optional cache edit and final refetch.',
+  },
+  owns: [`src/query.ts#queryCollectionOptions`],
+  histories: directOrderHistories,
+  model: directOrderModel,
+  driver: async (h, observe) => {
+    try {
+      await runDirectWriteOrderHistory(h, observe)
+    } finally {
+      await runCleanups()
+    }
+  },
+  check: (_h, trace, expected) =>
+    checkCuts(trace, expected, 'direct fetch order'),
+  calibrations: [
+    {
+      name: `rejects a cache edit that reaches rows before the revalidation lands`,
+      // The first revalidating history: write-first, no later write, cache edit.
+      history: { enumerated: 2 },
+      law: 'direct fetch order',
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `pending`
+            ? { ...entry, value: { x: `Local cache edit`, y: undefined } }
+            : entry,
+        ),
+    },
+  ],
+})
+
+/** A peer Collection's direct write patches the shared Query cache. The
+ * acquiring Collection holds no direct row of its own, so the peer's cache
+ * patch is a foreign cache edit: it cannot reach its rows before the server
+ * result of its own acquisition lands. The peer keeps its own rows. */
+// The peer writes a row that the cached result already holds (`existing`), or
+// inserts a key that the cached result lacks (`new`). An unedited cached server
+// row is a server result, so it may show before the acquisition lands; the
+// peer's patch may not.
+type ForeignPatchHistory = { peerKey: 'existing' | 'new' }
+const foreignPatchHistories: Array<ForeignPatchHistory> = [
+  { peerKey: 'existing' },
+  { peerKey: 'new' },
+]
+function foreignPatchModel(h: ForeignPatchHistory): Array<Observation> {
+  return [
+    // Until the acquisition's own server result lands, the peer's patch has
+    // no authority in this Collection.
+    {
+      checkpoint: 'pending',
+      value: {
+        x: h.peerKey === 'new' ? 'Server 1' : undefined,
+        z: undefined,
+      },
+    },
+    // An unedited cached result may or may not refetch for a new-key peer
+    // write; the adopted law states no choice, so only `z` is owed there.
+    {
+      checkpoint: 'acquired',
+      value:
+        h.peerKey === 'existing'
+          ? { x: 'Server 2', z: undefined }
+          : { z: undefined },
+    },
+  ]
+}
+async function runForeignPatchHistory(
+  { peerKey }: ForeignPatchHistory,
+  observe: RecordFact,
+): Promise<void> {
+  type Row = { id: string; name: string }
+  const queryClient = createQueryClient()
+  const queryKey = [`foreign-patch-pending`]
+  let requestNumber = 0
+  const revalidation = createDeferred<Array<Row>>()
+  let holdNextRequest = false
+  const queryFn = vi.fn(() => {
+    const name = ++requestNumber === 1 ? `Server 1` : `Server 2`
+    if (holdNextRequest) {
+      holdNextRequest = false
+      return revalidation.promise
+    }
+    return Promise.resolve([{ id: `x`, name }])
+  })
+  const makeCollection = (id: string) =>
+    createCollection(
+      queryCollectionOptions<Row>({
+        id,
+        queryClient,
+        queryKey,
+        queryFn,
+        getKey: (row) => row.id,
+        syncMode: `on-demand`,
+        staleTime: Infinity,
+        startSync: true,
+      }),
+    )
+  const peer = makeCollection(`foreign-patch-peer`)
+  const a = makeCollection(`foreign-patch-acquirer`)
+  cleanups.push(async () => {
+    revalidation.resolve([{ id: `x`, name: `Server 2` }])
+    await Promise.all([a.cleanup(), peer.cleanup()])
+    queryClient.clear()
+  })
+  await peer._sync.loadSubset({})
+  if (peerKey === `existing`) {
+    await peer.utils.writeUpdate({ id: `x`, name: `Peer write` })
+  } else {
+    await peer.utils.writeInsert({ id: `z`, name: `Peer write` })
+  }
+  const callsBeforeAcquisition = queryFn.mock.calls.length
+  holdNextRequest = true
+  const acquisition = a._sync.loadSubset({})
+  await boundary(
+    () => queryFn.mock.calls.length === callsBeforeAcquisition + 1,
+  )
+  for (let turn = 0; turn < 5; turn++)
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  observe('pending', { x: a.get('x')?.name, z: a.get('z')?.name })
+  holdNextRequest = false
+  revalidation.resolve([{ id: `x`, name: `Server 2` }])
+  await acquisition
+  observe(
+    'acquired',
+    peerKey === `existing`
+      ? { x: a.get('x')?.name, z: a.get('z')?.name }
+      : { z: a.get('z')?.name },
+  )
+}
+
+oracleProperty({
+  id: 'query-db.ownership.foreign-patch-pending',
+  law: {
+    statement:
+      'A later physical fetch may replace and claim a direct row; an earlier fetch or foreign cache edit cannot establish newer source authority.',
+    authority:
+      'docs/collections/query-collection.md#direct-writes-and-query-sync',
+    limits:
+      'Two on-demand Collections share one exact Query; the peer writes one row, existing or new, before the acquisition, and the acquisition is observed while its server result is pending. For a new key only the peer row is owed after the acquisition: the law does not say whether an unedited cached result refetches.',
+  },
+  owns: [`src/query.ts#queryCollectionOptions`],
+  histories: foreignPatchHistories,
+  model: foreignPatchModel,
+  driver: async (h, observe) => {
+    try {
+      await runForeignPatchHistory(h, observe)
+    } finally {
+      await runCleanups()
+    }
+  },
+  check: (_h, trace, expected) =>
+    checkCuts(trace, expected, 'direct fetch order'),
+  calibrations: [
+    {
+      name: `rejects a peer cache patch that reaches rows before the acquisition lands`,
+      history: { enumerated: 0 },
+      law: 'direct fetch order',
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `pending`
+            ? { ...entry, value: { x: `Peer write`, z: undefined } }
             : entry,
         ),
     },
