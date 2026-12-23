@@ -378,9 +378,13 @@ export class Index<TKey, TValue, TPrefix = any> {
    * @param other - The index to append to the current index.
    */
   append(other: Index<TKey, TValue>): void {
-    for (const key of other.keys()) {
-      for (const valueTuple of other.get(key)) {
-        this.addValue(key, valueTuple)
+    for (const [key, entry] of other.#inner) {
+      if (isSingleValue(entry)) {
+        this.addValue(key, entry)
+      } else {
+        for (const valueTuple of entry.list()) {
+          this.addValue(key, valueTuple)
+        }
       }
     }
   }

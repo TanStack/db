@@ -35,12 +35,24 @@ function assertSafeAliasSegments(segments: ReadonlyArray<string>): void {
   }
 }
 
-// A source spread copies enumerable own data, including user symbols. Defining
-// fields avoids invoking inherited setters for ordinary source property names.
+// A source spread copies enumerable own data, including user symbols. Assigning
+// directly on plain targets preserves V8 fast properties while defining fields
+// that exist on Object.prototype or on Array targets avoids invoking inherited
+// setters or clobbering array length attributes.
 function mergeSourceFields(target: object, source: object): void {
-  for (const key of Reflect.ownKeys(source)) {
+  const isArray = Array.isArray(target)
+  const record = target as Record<PropertyKey, unknown>
+  const src = source as Record<PropertyKey, unknown>
+  for (const key of Object.keys(source)) {
+    const value = unwrapValue(src[key])
+    if (isArray || key in Object.prototype) defineSelectField(target, key, value)
+    else record[key] = value
+  }
+  for (const key of Object.getOwnPropertySymbols(source)) {
     if (!Object.prototype.propertyIsEnumerable.call(source, key)) continue
-    defineSelectField(target, key, unwrapValue(Reflect.get(source, key)))
+    const value = unwrapValue(src[key])
+    if (isArray || key in Object.prototype) defineSelectField(target, key, value)
+    else record[key] = value
   }
 }
 
@@ -152,10 +164,25 @@ function compileSelectObject(
   obj: Record<string, any>,
 ): (row: NamespacedRow) => any {
   const ops: Array<SelectOp> = []
-  const needsOwned = addFromObject([], obj, ops)
+  let initialRootSpread: ((row: NamespacedRow) => unknown) | undefined
+  const needsOwned = addFromObject([], obj, ops, (source) => {
+    initialRootSpread = source
+  })
 
   return (row) => {
-    const selectResults: Record<string, unknown> = {}
+    let selectResults: Record<string, unknown>
+    if (initialRootSpread) {
+      // Object spread uses CopyDataProperties: it copies enumerable own string
+      // and symbol keys without invoking Object.prototype setters and keeps
+      // V8 fast properties via CloneObjectIC.
+      const value = initialRootSpread(row)
+      selectResults =
+        value && typeof value === `object`
+          ? { ...(value as Record<string, unknown>) }
+          : {}
+    } else {
+      selectResults = {}
+    }
     // Only children can be borrowed. Traversal always starts at our own root.
     const owned = needsOwned
       ? new WeakSet<object>()
@@ -249,8 +276,11 @@ function addFromObject(
   prefixPath: Array<string>,
   obj: any,
   ops: Array<SelectOp>,
+  onInitialRootSpread?: (source: (row: NamespacedRow) => unknown) => void,
 ): boolean {
   let needsOwned = prefixPath.length > 0
+  let canUseInitialSpread =
+    prefixPath.length === 0 && onInitialRootSpread !== undefined
   // Each destination segment is validated once, before private operations
   // capture its path. A spread uses only the already-validated parent path.
   for (const [key, value] of Object.entries(obj)) {
@@ -259,19 +289,26 @@ function addFromObject(
       const splitIndex = rest.lastIndexOf(`__`)
       const pathStr = splitIndex >= 0 ? rest.slice(0, splitIndex) : rest
       const isRefExpr = (value as { type?: unknown } | null)?.type === `ref`
-      if (pathStr.includes(`.`) || isRefExpr) {
-        // Merge into the current destination (prefixPath) from the referenced source path
-        const path = pathStr.split(`.`)
-        const expr = isRefExpr
-          ? (value as BasicExpression)
-          : (new PropRef(path, path[0]) as BasicExpression)
-        ops.push(mergeOp(prefixPath, compileExpression(expr)))
+      const source =
+        pathStr.includes(`.`) || isRefExpr
+          ? compileExpression(
+              isRefExpr
+                ? (value as BasicExpression)
+                : (new PropRef(
+                    pathStr.split(`.`),
+                    pathStr.split(`.`)[0],
+                  ) as BasicExpression),
+            )
+          : (row: NamespacedRow) => row[pathStr]
+      if (canUseInitialSpread && onInitialRootSpread) {
+        onInitialRootSpread(source)
+        canUseInitialSpread = false
       } else {
-        // Table-level: pathStr is the alias; merge from namespaced row at the current prefix
-        ops.push(mergeOp(prefixPath, (row) => row[pathStr]))
+        ops.push(mergeOp(prefixPath, source))
       }
       continue
     }
+    canUseInitialSpread = false
 
     const segments = key.split(`.`)
     assertSafeAliasSegments(segments)

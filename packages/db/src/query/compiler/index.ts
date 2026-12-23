@@ -1396,7 +1396,8 @@ function attachVirtualPropsToSelected(
 ): unknown {
   if (!isPublicContainer(selected)) return selected
   const selectedRecord = selected as Record<PropertyKey, unknown>
-  let result = selectedRecord
+  let needsCopy = false
+  let hasDeletes = false
   for (const prop of VIRTUAL_PROP_NAMES) {
     const present = metadata !== null && prop in metadata
     if (
@@ -1405,9 +1406,45 @@ function attachVirtualPropsToSelected(
         : !(prop in selectedRecord)
     )
       continue
-    if (result === selectedRecord) result = copySelectedRow(selectedRecord)
-    if (present) result[prop] = metadata[prop]
-    else delete result[prop]
+    needsCopy = true
+    if (!present) hasDeletes = true
+  }
+  if (!needsCopy) return selected
+  if (!hasDeletes || Array.isArray(selectedRecord)) {
+    const result = copySelectedRow(selectedRecord)
+    for (const prop of VIRTUAL_PROP_NAMES) {
+      if (metadata !== null && prop in metadata) result[prop] = metadata[prop]
+      else if (prop in result) delete result[prop]
+    }
+    return result
+  }
+  // Destructure out omitted virtual props instead of using `delete` so plain
+  // result objects keep V8 fast properties rather than transitioning to slow
+  // dictionary mode.
+  if (
+    metadata !== null &&
+    `$hasPendingWrites` in metadata &&
+    `$origin` in metadata &&
+    `$collectionId` in metadata &&
+    !(`$key` in metadata)
+  ) {
+    const { $key: _key, ...result } = selectedRecord
+    result.$hasPendingWrites = metadata.$hasPendingWrites
+    result.$origin = metadata.$origin
+    result.$collectionId = metadata.$collectionId
+    return result
+  }
+  const {
+    $hasPendingWrites: _hw,
+    $origin: _o,
+    $key: _k,
+    $collectionId: _c,
+    ...result
+  } = selectedRecord
+  if (metadata !== null) {
+    for (const prop of VIRTUAL_PROP_NAMES) {
+      if (prop in metadata) result[prop] = metadata[prop]
+    }
   }
   return result
 }
