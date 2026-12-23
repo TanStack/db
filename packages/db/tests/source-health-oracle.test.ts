@@ -7990,6 +7990,18 @@ describe(`lazy join demand grammar`, () => {
         { kind: `parent-update`, key: 1 },
       ],
     },
+    {
+      // A replacement that supersedes a load, which then fails, keeps its
+      // pending load through an unchanged demand: no new acquisition.
+      name: `a parent update after the replaced load failed keeps the pending replacement`,
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `parent`, key: 2 },
+        { kind: `churn`, retire: 1, key: 3 },
+        { kind: `settle-first-fail` },
+        { kind: `parent-update`, key: 2 },
+      ],
+    },
     ...([2, 3] as const).map((key): LazyFixedHistory => ({
       name: `an unchanged parent update retries failed key ${key}`,
       steps: [

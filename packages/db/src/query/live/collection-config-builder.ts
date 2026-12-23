@@ -914,11 +914,12 @@ export class CollectionConfigBuilder<
       // A query whose first load failed publishes nothing, but its graph still
       // turns source changes into lazy demand: a parent added or removed then
       // creates or releases the child demand a restart acquires. A crashed
-      // query runs no graph.
+      // query runs no graph. syncFn sets the live query before any sync state
+      // exists, so it is always defined here.
       const demandOnly = this.fatalQueryError
       if (
         demandOnly &&
-        this.liveQueryCollection?._lifecycle.status !== `error`
+        this.liveQueryCollection!._lifecycle.status !== `error`
       ) {
         return
       }

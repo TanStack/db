@@ -174,10 +174,11 @@ export class SubsetDemandController {
     const removedKeys = previous
       ? [...previous.keys.keys()].filter((key) => !nextKeys.has(key))
       : []
+    // A kept segment's keys are all previous keys, so it still intersects
+    // `nextKeys` unless it holds a removed key: that one test is enough.
     const segments = (previous?.segments ?? []).filter(
       (segment) =>
         segment.state !== `failed` &&
-        intersects(segment.keys, nextKeys) &&
         (!segment.replaces || equalKeySets(segment.keys, nextKeys)) &&
         !removedKeys.some((key) => segment.keys.has(key)),
     )
