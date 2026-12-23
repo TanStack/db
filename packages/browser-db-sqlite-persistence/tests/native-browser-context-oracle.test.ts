@@ -1,5 +1,15 @@
 // @vitest-environment node
 /**
+ * This oracle owns the receiving fixture's context teardown, checked on the
+ * SDK workers left in the browser and the product observation after each
+ * completed history. It owns
+ * `tests/adapter-chromium-host.ts#startAdapterChromium`.
+ *
+ * ```ts
+ * host.captureFreshHistory(run) // → keeps the history's product observation
+ *                               // → no SDK worker or SharedWorker of that context stays alive before the next history
+ * ```
+ *
  * Independent receiving histories own independent browser contexts. A completed
  * history leaves no SDK worker alive in its browser. Closing the SDK database
  * alone need not terminate a SharedWorker while its document remains alive.

@@ -2,6 +2,17 @@
 /**
  * # Do reserved commits survive hydrations on the real SQLite adapter?
  *
+ * This oracle owns a reserved sync transaction's promise across persisted
+ * hydrations on the real SQLite adapter, checked on row-1's value, the commit
+ * outcome, and Collection status. It owns `src/sqlite-core-adapter.ts` and
+ * `src/persisted.ts`.
+ *
+ * ```ts
+ * begin(); write(row); metadata.persistence.reserveCommitTurn(); commit() // → accepted; a hydration that would start meanwhile waits until it ends
+ * commit(abortedSignal) on a reserved transaction                          // → applies nothing; row-1 keeps its durable value
+ * a peer reset after the reservation began                                 // → the reset does not wait; the commit, and a nested one, rejects
+ * ```
+ *
  * Law: a persisted hydration that would start while a reserved sync
  * transaction is open waits until it ends; a commit is then accepted, and an
  * abandoned transaction applies nothing (`reserveCommitTurn`,

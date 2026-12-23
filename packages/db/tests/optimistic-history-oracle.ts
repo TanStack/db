@@ -129,7 +129,7 @@ import type { CollectionConfig, SyncConfig } from '../src/types.js'
  * history through a wrapping sync, adds `hold-store` and `release-store`
  * steps, and lets the wrapping sync settle before each comparison. Right after
  * each optimistic mutation call, before any await, the driver checks that the
- * row is already visible. After every step it compares rows,
+ * row is already visible. After every step it compares rows, their public size,
  * metadata, immutable handler payloads, promise outcomes, the rows visible
  * when the settlement waiter fulfills, downstream query state, and complete
  * publication cuts. A second subscriber starts without initial state, so no
@@ -1478,6 +1478,9 @@ export async function runOptimisticHistory(
           actual,
           `${label}: reads ${JSON.stringify(actual)} expected ${JSON.stringify(expected)}`,
         ).toEqual(expected)
+        expect(collection.size, `${label}: visible row count`).toBe(
+          expected.length,
+        )
         expect(sorted(replica.values()), `${label}: event replica`).toEqual(
           expected,
         )
@@ -2447,6 +2450,8 @@ export type OptimisticObservation = {
   /** Receipt status of each source transaction that returned one, by id. */
   receipts: Array<[number, `pending` | `fulfilled` | `rejected`]>
   rows: Array<ObservedRow>
+  /** The public count must be the cardinality of the model's visible rows. */
+  size: number
   replica: Array<ObservedRow>
   rawReplica: Array<ObservedRow>
   downstream: Array<HistoryRow>
@@ -2740,6 +2745,7 @@ export function optimisticHistoryDriver(
               outcome.read().status,
             ]),
             rows: sorted([...collection.values()].map(observed)),
+            size: collection.size,
             replica: sorted(replica.values()),
             rawReplica: sorted(rawReplica.values()),
             downstream: sorted([...downstream.values()].map(plain)),
@@ -2970,7 +2976,7 @@ function outcomeMatches(seen: RecordedOutcome, owed: OwedOutcome): boolean {
  * - `receipts`: a committed source transaction's receipt waits until it
  *   applies.
  * - `rows`: the Collection, both replicas, and the downstream query show the
- *   visible rows.
+ *   visible rows, and the Collection's size is their cardinality.
  * - `tracked-transactions`: the Collection tracks exactly its unsettled
  *   transactions, by identity.
  * - `quiet-settlement`: a settlement that changes no visible row publishes
@@ -3168,6 +3174,13 @@ export function checkOptimisticHistory(
           `receipts`,
           { actual: status, expected: `pending` },
         )
+    if (seen.size !== owed.visible.length)
+      return violation(
+        checkpoint,
+        `the Collection size is ${seen.size}, owed ${owed.visible.length}`,
+        `rows`,
+        { actual: seen.size, expected: owed.visible.length },
+      )
     for (const [name, rows] of [
       [`Collection`, seen.rows],
       [`event replica`, seen.replica],

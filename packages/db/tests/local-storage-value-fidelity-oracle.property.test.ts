@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the value fidelity of a LocalStorage Collection with the
+ * default JSON parser, checked on the write's result, the stored bytes, the
+ * handler calls, and a fresh restore. It owns `src/local-storage.ts`.
+ *
+ * ```ts
+ * collection.insert({ id: `a`, value: NaN })      // → throws SerializationError; nothing stored, no handler call
+ * collection.insert({ id: `a`, value: new Map() }) // → throws SerializationError; the optimistic row rolls back
+ * collection.insert({ id: `a`, at: new Date(0) })  // → accepted; a fresh restore returns at's toJSON() string
+ * collection.insert({ id: `a`, value: -0 })        // → accepted; a fresh restore returns 0
+ * ```
+ *
  * A LocalStorage Collection that uses the default JSON parser accepts a row
  * only if a fresh restore can return it. The LocalStorage guide promises that
  * a peer or freshly restored Collection sees the stored JSON form of an

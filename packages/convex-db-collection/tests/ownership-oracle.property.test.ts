@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the one-owner rule of concrete Convex options, checked on
+ * whether `createCollection` admits a second Collection and on the rows each
+ * owner's update confirms. It owns `src/index.ts#convexCollectionOptions`.
+ *
+ * ```ts
+ * createCollection(options)                              // → throws "only one Collection", when options already own a Collection, even after its cleanup
+ * createCollection({ ...options })                       // → throws "only one Collection" too
+ * createCollection(convexCollectionOptions(config))      // → an independent owner; its update confirms from its own cached rows
+ * new DbClient().collection(collectionOptions(options))  // → fresh options for each DbClient, an independent owner
+ * first.update(key, fn)                                  // → still confirms from the cached rows, after a rejected reuse or a sibling's cleanup
+ * ```
+ *
  * Concrete adapter options own one Collection, following the existing
  * LocalStorage options claim policy. Cleanup ends a sync run, not the options
  * owner's identity. A descriptor materializes fresh options for each DbClient.

@@ -1,4 +1,16 @@
 /**
+ * This oracle owns an on-demand Query Collection's refetch work after an
+ * ordered repair grew several prefixes, checked on the provider reads of the
+ * first unchanged refetch and on the public window and source prefix. It owns
+ * `src/query.ts#queryCollectionOptions`, `src/query-sync.ts` and
+ * `src/query-extensions.ts`.
+ *
+ * ```ts
+ * await collection.utils.refetch()            // → reads at most one first page, after an applied growing-prefix repair and with an unchanged backend
+ *                                             // → the window and source prefix over the current backend rows
+ * queryClient.invalidateQueries({ queryKey }) // → the same, as the first unchanged refresh
+ * ```
+ *
  * A larger applied ordered prefix retires settled smaller prefix acquisitions
  * from the same source plan (ARCHITECTURE.md, Ordered requests, continuation,
  * and recovery). A later unchanged refetch therefore reads at most one first

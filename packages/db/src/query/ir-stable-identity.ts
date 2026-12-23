@@ -1,7 +1,7 @@
 import { isPlainObject } from '../utils/type-guards.js'
 import { UnhashableQueryIRError } from '../errors.js'
 import { normalizeValue } from '../utils/comparison.js'
-import { serializedClassValue } from '../utils.js'
+import { isTemporal, serializedClassValue } from '../utils.js'
 import { isRefProxy, toExpression } from './builder/ref-proxy.js'
 import { getQueryIR } from './builder/query-ir.js'
 import {
@@ -97,7 +97,10 @@ export function getQueryIdentity(query: QueryIR): QueryIdentity {
  * not affect identity. A demand generation scopes one asynchronous attempt
  * rather than the data it requests. Code that rejects stale work compares this
  * key alongside its generation; query-db uses the key alone so equivalent data
- * demands can reuse one cache entry across generations.
+ * demands can reuse one cache entry across generations. A cursor's boundary is
+ * requested data: two cursors with one pair of predicates and different
+ * boundaries have different keys, and so do a cursor without a boundary and
+ * one whose boundary is `undefined`.
  */
 export function getLoadSubsetDemandKey(
   options: LoadSubsetOptions,
@@ -153,6 +156,15 @@ export function getLoadSubsetDemandKey(
       cursor.lastKey = canonicalizeRuntimeValue(
         options.cursor.lastKey,
         `loadSubset.cursor.lastKey`,
+        seen,
+      )
+    }
+    // An adapter can select the page by the boundary alone, so it is request
+    // data. A boundary that is present but undefined still names one.
+    if (`boundary` in options.cursor) {
+      cursor.boundary = canonicalizeBoundaryValue(
+        options.cursor.boundary,
+        `loadSubset.cursor.boundary`,
         seen,
       )
     }
@@ -1030,15 +1042,42 @@ function canonicalizeOrderingRuntimeValue(
   try {
     return canonicalizeRuntimeValue(value, path, seen)
   } catch (error) {
-    if (
-      error instanceof UnhashableQueryIRError &&
-      typeof value === `object` &&
-      value !== null
-    ) {
-      return getRuntimeReferenceIdentity(value)
-    }
+    // The values that have no stable hash, a symbol, a function and an
+    // object that is not plain, are references: the boundary names that one
+    // value by its runtime identity, as core's comparator orders a symbol or
+    // an object by it.
+    if (error instanceof UnhashableQueryIRError)
+      return getRuntimeReferenceIdentity(value as object | symbol)
     throw error
   }
+}
+
+// A boundary is keyed as core's scan comparator ties it: an array index by
+// index, a hole read as `undefined`, and an object without a content order
+// (a plain object, a binary value, a Map, a class instance without toJSON())
+// by the runtime identity that the scan orders it by, so the key never reads
+// its fields. A value class ties by its serialized value, so that names it. An
+// array that holds itself has no order and is refused.
+function canonicalizeBoundaryValue(
+  value: unknown,
+  path: string,
+  seen: WeakSet<object>,
+): StableIdentityValue {
+  if (Array.isArray(value))
+    return withCircularGuard(value, path, seen, () => [
+      `array`,
+      // By index, as the comparator reads it: an own iterator is not read.
+      Array.from({ length: value.length }, (_, index) =>
+        canonicalizeBoundaryValue(value[index], `${path}[${index}]`, seen),
+      ),
+    ])
+  return typeof value === `object` &&
+    value !== null &&
+    !(value instanceof Date) &&
+    !isTemporal(value) &&
+    serializedClassValue(value) === undefined
+    ? getRuntimeReferenceIdentity(value)
+    : canonicalizeOrderingRuntimeValue(value, path, seen)
 }
 
 function compareStableIdentityValues(

@@ -1,31 +1,15 @@
-import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
-import { createCollection } from '../src/collection/index.js'
-import { createDeferred } from '../src/deferred.js'
-import { createTransaction } from '../src/transactions.js'
-import {
-  checkGcObservation,
-  createGcModel,
-  gcDeadline,
-  stepGcModel,
-} from './collection-gc-retention-oracle.js'
-import {
-  isGeneratedOracleCampaign,
-  oracleProperty,
-  oracleReplayRequested,
-} from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import { resetCleanupQueue, withOracleCleanup } from './utils.js'
-import type { GcAction, GcModel } from './collection-gc-retention-oracle.js'
-import type { IdleCallbackFunction } from '../src/utils/browser-polyfills.js'
-import type * as BrowserPolyfills from '../src/utils/browser-polyfills'
-
 /**
+ * This oracle owns the GC retention of a Collection that a persisting
+ * transaction touched, checked on its status and rows just before and at its
+ * renewed GC deadline. It owns `src/collection/lifecycle.ts`.
+ *
+ * ```ts
+ * createCollection({ gcTime: 1000, ... })                          // → retired no earlier than 1000ms after its last release
+ * tx.mutate(() => { a.update(k, f); b.insert(r); b.delete(r.id) }) // → while tx persists, both a and b keep their sync run
+ *                                                                  // → after tx settles, each retires only gcTime after that release
+ * tx.mutate(() => a.update(k, f))                                  // → while tx is active, a's row shows the update over its source row
+ * ```
+ *
  * Every Collection touched by a persisting transaction retains its sync run,
  * including a Collection whose mutations merged away. BaseCollectionConfig's
  * gcTime promise owns retention; transaction-ownership-oracle's opening contract
@@ -60,6 +44,33 @@ import type * as BrowserPolyfills from '../src/utils/browser-polyfills'
  * transactions, restart, provider I/O and offline/paced mutations stay outside
  * this driver; their neighboring owners remain responsible for those laws.
  */
+import fc from 'fast-check'
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import { createCollection } from '../src/collection/index.js'
+import { createDeferred } from '../src/deferred.js'
+import { createTransaction } from '../src/transactions.js'
+import {
+  checkGcObservation,
+  createGcModel,
+  gcDeadline,
+  stepGcModel,
+} from './collection-gc-retention-oracle.js'
+import {
+  isGeneratedOracleCampaign,
+  oracleProperty,
+  oracleReplayRequested,
+} from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import { resetCleanupQueue, withOracleCleanup } from './utils.js'
+import type { GcAction, GcModel } from './collection-gc-retention-oracle.js'
+import type { IdleCallbackFunction } from '../src/utils/browser-polyfills.js'
+import type * as BrowserPolyfills from '../src/utils/browser-polyfills'
+
 const idleHost = vi.hoisted(() => ({
   nextId: 1,
   callbacks: new Map<number, IdleCallbackFunction>(),

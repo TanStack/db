@@ -1,17 +1,17 @@
 import {
+  DestroyRef,
   assertInInjectionContext,
   computed,
   effect,
+  inject,
   signal,
   untracked,
 } from '@angular/core'
 import {
   configPool,
   createLiveQueryObserver,
-  getLiveQueryStatusFlags,
   getPublicCollection,
   isCollection,
-  isSingleResultCollection,
   resolveLiveQueryValue,
 } from '@tanstack/db'
 import type {
@@ -22,6 +22,7 @@ import type {
   InferResultType,
   InitialQueryBuilder,
   LiveQueryHookConfig,
+  LiveQueryObserver,
   LiveQuerySnapshot,
   LiveQueryStatusFlags,
   NonSingleResult,
@@ -43,6 +44,8 @@ export * from '@tanstack/db'
 export type InjectLiveQueryFlags = {
   /** A signal containing the current status of the collection */
   status: Signal<CollectionStatus | `disabled`>
+  /** A signal that is false only while the query is disabled */
+  isEnabled: Signal<boolean>
 } & {
   [K in keyof LiveQueryStatusFlags]: Signal<LiveQueryStatusFlags[K]>
 }
@@ -54,24 +57,22 @@ export interface InjectLiveQueryResult<
   state: Signal<Map<string | number, GetResult<TContext>>>
   /** A signal containing the results as an array, or single result for findOne queries */
   data: Signal<InferResultType<TContext>>
-  /** A signal containing the underlying collection instance (null for disabled queries) */
-  collection: Signal<Collection<
-    GetResult<TContext>,
-    string | number,
-    {}
-  > | null>
+  /** A signal containing the underlying collection instance (undefined for a disabled query) */
+  collection: Signal<
+    Collection<GetResult<TContext>, string | number, {}> | undefined
+  >
 }
 
-type InferConditionalResultType<TContext extends Context> =
-  TContext extends SingleResult
-    ? InferResultType<TContext> | []
-    : InferResultType<TContext>
-
+/** A query that can be disabled has no `data` or `state` while disabled. */
 export type InjectConditionalLiveQueryResult<TContext extends Context> = Omit<
   InjectLiveQueryResult<TContext>,
-  `data`
+  `data` | `state` | `collection`
 > & {
-  data: Signal<InferConditionalResultType<TContext>>
+  state: Signal<Map<string | number, GetResult<TContext>> | undefined>
+  data: Signal<InferResultType<TContext> | undefined>
+  collection: Signal<
+    Collection<GetResult<TContext>, string | number, {}> | undefined
+  >
 }
 
 export interface InjectLiveQueryResultWithCollection<
@@ -197,96 +198,94 @@ export function injectLiveQuery(opts: any) {
 
     throw new Error(`Invalid options provided to injectLiveQuery`)
   }
-  const resolved = computed<{
+  // Once the injector is destroyed, every field shows the last snapshot a
+  // read showed, with the input and Collection it belongs to; a later input
+  // change builds no Collection, and a first read after it subscribes
+  // nothing.
+  // Set at destruction. Only the public `collection` reads the signal, which
+  // schedules no effect's work; the rest reads the flag, since an input that
+  // changed has already invalidated what it would recompute.
+  let destroyedFlag = false
+  const destroyed = signal(false)
+  type Resolved = {
     collection: ReturnType<typeof resolveLiveQueryValue>
     move: (() => void) | undefined
-  }>(() => {
+  }
+  let last: Resolved | undefined
+  let shown:
+    | { resolved: Resolved; snapshot: LiveQuerySnapshot<any, string | number> }
+    | undefined
+  const resolved = computed<Resolved>(() => {
+    if (destroyedFlag && last) return last
     pendingWindow = undefined
     const collection = resolveInput()
-    return { collection, move: pendingWindow }
+    return (last = { collection, move: pendingWindow })
   })
   const collection = computed(() => resolved().collection)
+
+  // Bumped by each publication of the attached observer.
+  const publications = signal(0)
+  const publish = () => publications.update((count) => count + 1)
+  // One observer per resolved input, attached as soon as it is built, so
+  // every read, before and after the first effect, shows the current input's
+  // status and rows. Building the next one disposes the last, and the
+  // injector's destruction disposes the current one. Reading the input also
+  // lets a compile rejection propagate.
+  let attached: LiveQueryObserver<any, string | number> | undefined
+  const observer = computed(() => {
+    attached?.dispose()
+    const current = (attached = createLiveQueryObserver<any, string | number>(
+      collection(),
+      { mode: `wholesale` },
+    ))
+    // A destroyed binding's observer stays detached: it reads its Collection
+    // without subscribing.
+    if (!destroyedFlag) untracked(() => current.subscribe(publish))
+    return current
+  })
+  inject(DestroyRef).onDestroy(() => {
+    destroyedFlag = true
+    destroyed.set(true)
+    attached?.dispose()
+  })
+  const snapshot = computed(() => {
+    publications()
+    if (destroyedFlag && shown) return shown.snapshot
+    const current = observer().getSnapshot()
+    shown = { resolved: untracked(resolved), snapshot: current }
+    return current
+  })
+  const field = (key: keyof LiveQuerySnapshot<any, string | number>) =>
+    computed(() => snapshot()[key])
+
+  // Attaches the observer at mount even when nothing reads a field, then
+  // applies a pending window move to the attached Collection.
   effect(() => {
     const { move } = resolved()
+    observer()
     untracked(() => move?.())
   })
 
-  // The shared observer already captures one coherent view per publication.
-  // Signals project that snapshot instead of copying its rows and health again.
-  const snapshot = signal<LiveQuerySnapshot<any, string | number> | null>(null)
-  const state = computed(
-    () => (snapshot()?.state ?? new Map()) as Map<string | number, any>,
-  )
-  const status = computed(() => {
-    const value = snapshot()?.status ?? `idle`
-    return value === `idle` && !collection() ? `disabled` : value
-  })
-  const health = computed(() => snapshot()?.health)
-  // Every status flag comes from the shared rule; a disabled query is ready.
-  const flags = computed(() =>
-    getLiveQueryStatusFlags(status() as CollectionStatus, health()),
-  )
-
-  // Between input resolution and observer attachment, the snapshot can belong
-  // to the previous query. Reapply the current query's projection to its rows.
-  const data = computed(() => {
-    // Read the current input even when a snapshot exists: a compile rejection
-    // must propagate instead of exposing the previous query's rows.
-    const currentCollection = collection()
-    const currentSnapshot = snapshot()
-    if (
-      currentSnapshot &&
-      currentSnapshot.collection === getPublicCollection(currentCollection)
-    )
-      return currentSnapshot.data
-    // Public pooled Collections materialize when their properties are read.
-    // The captured keyed rows let us reproject without inspecting that facade.
-    const rows = Array.from(currentSnapshot?.state?.values() ?? [])
-    return currentCollection && isSingleResultCollection(currentCollection)
-      ? rows[0]
-      : rows
-  })
-
-  // The effect owns this observer through reruns and injector destruction.
-  effect((onCleanup) => {
-    const currentCollection = collection()
-
-    // Handle null collection (disabled query)
-    if (!currentCollection) {
-      snapshot.set(null)
-      return
-    }
-
-    // Wholesale mode preserves Angular's loading policy: attaching requests no
-    // initial-state snapshot from the source.
-    const observer = createLiveQueryObserver(currentCollection, {
-      mode: `wholesale`,
-    })
-
-    const syncSnapshot = () => snapshot.set(observer.getSnapshot())
-    observer.subscribe(syncSnapshot)
-    // Wholesale attach suppresses listener calls raised by synchronous sync
-    // startup. Read once after subscribe returns to capture that final state.
-    syncSnapshot()
-    onCleanup(() => observer.dispose())
-  })
-
   return {
-    state,
-    data,
+    state: field(`state`),
+    data: field(`data`),
     // Loosely typed so the impl return stays compatible with every overload
     // (the shared `isCollection` guard narrows the computed to `Collection | null`).
-    collection: computed(() =>
-      getPublicCollection(collection()),
+    collection: computed(
+      () =>
+        getPublicCollection(
+          destroyed() && shown ? shown.resolved.collection : collection(),
+        ) ?? undefined,
     ) as Signal<any>,
-    status,
-    isLoading: computed(() => flags().isLoading),
-    isReady: computed(() => flags().isReady || status() === `disabled`),
-    isIdle: computed(() => flags().isIdle),
-    isLoadingError: computed(() => flags().isLoadingError),
-    isCrashed: computed(() => flags().isCrashed),
-    isCleanedUp: computed(() => flags().isCleanedUp),
-    isSyncError: computed(() => flags().isSyncError),
-    health,
+    status: field(`status`),
+    isEnabled: field(`isEnabled`),
+    isLoading: field(`isLoading`),
+    isReady: field(`isReady`),
+    isIdle: field(`isIdle`),
+    isLoadingError: field(`isLoadingError`),
+    isCrashed: field(`isCrashed`),
+    isCleanedUp: field(`isCleanedUp`),
+    isSyncError: field(`isSyncError`),
+    health: field(`health`),
   }
 }

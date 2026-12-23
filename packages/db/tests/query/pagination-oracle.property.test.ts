@@ -1,3 +1,64 @@
+/**
+ * # Does an ordered window equal independent recomputation?
+ *
+ * This oracle owns the ordered window of a live query, checked on its rows,
+ * readiness, errors, request options and every publication. It owns
+ * `createLiveQueryCollection`, `CollectionConfigBuilder.setWindow` and
+ * `getWindow`, `src/query/live/ordered-source-loader.ts`,
+ * `src/query/compiler/order-by.ts`, `src/indexes/btree-index.ts`,
+ * `makeComparator`, `src/utils/cursor.ts` and the ordered snapshot reads of
+ * `src/collection/subscription.ts` and `src/collection/ordered-snapshots.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).where(p).orderBy(rank).offset(o).limit(n)).toArray
+ *   // → filter the source, sort by the terms then the key, slice from o for n rows
+ * live.utils.setWindow({ offset, limit })     // → the same recomputation for the new window, published whole
+ * sync.write({ type: 'update', value: row })  // → the window equals the recomputation over the changed source
+ * orderBy(({ row }) => row.rank, 'asc')       // → NaN equals NaN and follows every finite value
+ * live.utils.setWindow(window)                // → a failed request leaves no partial window published
+ * ```
+ *
+ * A page is not whatever rows the loader happened to retain. It is the result
+ * of filtering the authoritative finite source, sorting with the declared
+ * terms and public-key tie-breaker, then slicing by offset and limit. Window
+ * changes, source inserts, updates, deletes, ties, nulls, NaN, locale order, and
+ * failed requests must all preserve that definition.
+ *
+ * Authority: `query/live/ARCHITECTURE.md`, especially Ordered loading and
+ * Atomic window publication, defines the value, acquisition, repair, and
+ * publication laws. `docs/guides/live-queries.md` gives NaN the PostgreSQL
+ * float order: NaN equals itself and follows finite values in ascending order.
+ * This oracle establishes those laws only for the bounded
+ * row/history grammar below and the in-memory on-demand adapter seam. It does
+ * not establish a backend's physical query plan, latency, complete SQL
+ * predicate semantics, or behavior outside the generated and named domains.
+ *
+ * Plain arrays and standalone comparisons form the value oracle. One
+ * reference-object fixture primes `makeComparator`'s runtime-local order; it
+ * checks local refinement after that order is fixed, not comparator semantics.
+ * Separate state nodes track requested windows, authoritative coverage,
+ * pending acquisition, and public batches. The production drivers cross scan
+ * and indexed routes, direct and joined queries, delivery timing, reentry,
+ * restart, rejection, and abort. They compare exact request options,
+ * acquisition releases, visible rows, readiness, errors, and every
+ * publication cut.
+ *
+ * Finite products cover boundary cells; fixed and random fast-check histories
+ * explore adjacent legal actions. Fault probes establish that wrong order,
+ * false coverage, duplicate work, partial publication, and bad delete payloads
+ * are observable. The model does not infer rows beyond provider evidence.
+ *
+ * The fixed C-01 through C-09 custom-collation histories declare an independent
+ * rank relation and literal public-key sequences. It crosses ascending and
+ * descending order, scan and auto-index execution, inherited and per-order
+ * configuration, bounded and unbounded queries, a later ordered source that
+ * inherits the leading source's default, an output Collection with a different
+ * downstream default, comparator-equal keys, and hostile provider order. It
+ * also requires exactly one initial filtered full-source acquisition. These
+ * histories establish local custom ordering only; it does not authorize custom
+ * cursor pagination, comparator-aware range predicates, or backend collation
+ * parity.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
@@ -86,51 +147,6 @@ import type {
   LoadSubsetOptions,
   SyncConfig,
 } from '../../src/types.js'
-
-/**
- * # Does an ordered window equal independent recomputation?
- *
- * A page is not whatever rows the loader happened to retain. It is the result
- * of filtering the authoritative finite source, sorting with the declared
- * terms and public-key tie-breaker, then slicing by offset and limit. Window
- * changes, source inserts, updates, deletes, ties, nulls, NaN, locale order, and
- * failed requests must all preserve that definition.
- *
- * Authority: `query/live/ARCHITECTURE.md`, especially Ordered loading and
- * Atomic window publication, defines the value, acquisition, repair, and
- * publication laws. `docs/guides/live-queries.md` gives NaN the PostgreSQL
- * float order: NaN equals itself and follows finite values in ascending order.
- * This oracle establishes those laws only for the bounded
- * row/history grammar below and the in-memory on-demand adapter seam. It does
- * not establish a backend's physical query plan, latency, complete SQL
- * predicate semantics, or behavior outside the generated and named domains.
- *
- * Plain arrays and standalone comparisons form the value oracle. One
- * reference-object fixture primes `makeComparator`'s runtime-local order; it
- * checks local refinement after that order is fixed, not comparator semantics.
- * Separate state nodes track requested windows, authoritative coverage,
- * pending acquisition, and public batches. The production drivers cross scan
- * and indexed routes, direct and joined queries, delivery timing, reentry,
- * restart, rejection, and abort. They compare exact request options,
- * acquisition releases, visible rows, readiness, errors, and every
- * publication cut.
- *
- * Finite products cover boundary cells; fixed and random fast-check histories
- * explore adjacent legal actions. Fault probes establish that wrong order,
- * false coverage, duplicate work, partial publication, and bad delete payloads
- * are observable. The model does not infer rows beyond provider evidence.
- *
- * The fixed C-01 through C-09 custom-collation histories declare an independent
- * rank relation and literal public-key sequences. It crosses ascending and
- * descending order, scan and auto-index execution, inherited and per-order
- * configuration, bounded and unbounded queries, a later ordered source that
- * inherits the leading source's default, an output Collection with a different
- * downstream default, comparator-equal keys, and hostile provider order. It
- * also requires exactly one initial filtered full-source acquisition. These
- * histories establish local custom ordering only; it does not authorize custom
- * cursor pagination, comparator-aware range predicates, or backend collation
- * parity.
- */
 
 type PublicPageChange = {
   type: `insert` | `update` | `delete`

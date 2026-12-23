@@ -119,14 +119,13 @@ export function deepEqualsInternal(
   // Handle null/undefined
   if (a == null || b == null) return false
 
-  // Handle different types
-  if (typeof a !== typeof b) return false
+  // Handle primitives and different types (non-objects already failed equality above)
+  if (typeof a !== `object` || typeof b !== `object`) return false
 
   // SQLite can turn an authored nested instance into an equal-keyed plain
   // record. A skipped persisted reload must not retain the old public shape.
   if (
     mode & PERSISTED &&
-    typeof a === `object` &&
     Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)
   ) {
     return false
@@ -307,64 +306,59 @@ export function deepEqualsInternal(
     return result
   }
   // Handle objects
-  if (typeof a === `object`) {
-    // Row publication preserves record prototypes. Generic equality and draft
-    // reconstruction keep their established plain-record/class bridge.
-    const prototype = Object.getPrototypeOf(a)
-    const prototypeB = Object.getPrototypeOf(b)
-    const plain = isPlainPrototype(prototype)
-    const plainB = isPlainPrototype(prototypeB)
-    if (
-      prototype !== prototypeB &&
-      ((mode & ROW && !draft) || (!plain && !plainB))
-    )
-      return false
-    if (mode & PUBLICATION && !(plain && plainB)) return false
-    // A value class's serialization can live outside its enumerable keys, and
-    // queries compare it by that serialization, so a row that changes it changed.
-    if (mode & ROW && serializedClassValue(a) !== serializedClassValue(b))
-      return false
+  // Row publication preserves record prototypes. Generic equality and draft
+  // reconstruction keep their established plain-record/class bridge.
+  const prototype = Object.getPrototypeOf(a)
+  const prototypeB = Object.getPrototypeOf(b)
+  const plain = isPlainPrototype(prototype)
+  const plainB = isPlainPrototype(prototypeB)
+  if (
+    prototype !== prototypeB &&
+    ((mode & ROW && !draft) || (!plain && !plainB))
+  )
+    return false
+  if (mode & PUBLICATION && !(plain && plainB)) return false
+  // A value class's serialization can live outside its enumerable keys, and
+  // queries compare it by that serialization, so a row that changes it changed.
+  if (mode & ROW && serializedClassValue(a) !== serializedClassValue(b))
+    return false
 
-    // Compare enumerable symbol keys as well as string keys. Query results may
-    // use user-owned symbols, and a symbol-only update is still a value change.
-    const keysA = enumerableOwnKeys(a)
-    const keysB = enumerableOwnKeys(b)
+  // Compare enumerable symbol keys as well as string keys. Query results may
+  // use user-owned symbols, and a symbol-only update is still a value change.
+  const keysA = enumerableOwnKeys(a)
+  const keysB = enumerableOwnKeys(b)
 
-    // Check if they have the same number of keys
-    if (keysA.length !== keysB.length) return false
+  // Check if they have the same number of keys
+  if (keysA.length !== keysB.length) return false
 
-    // A class instance without enumerable keys (a File, an object with
-    // private fields) keeps its state elsewhere, so it equals only itself.
-    // A draft copies a URL by its href, so URLs compare by href.
-    if (keysA.length === 0 && !Array.isArray(a) && !(plain && plainB)) {
-      return a instanceof URL && a.href === b.href
-    }
-
-    // Check if all keys exist in both objects and their values are equal.
-    // Register for cycles only before descending, so a flat object
-    // allocates no cycle map.
-    let registered = false
-    let result = true
-    for (const key of keysA) {
-      const value = a[key]
-      if (!registered && value !== null && typeof value === `object`) {
-        ;(visited ??= new Map()).set(a, b)
-        registered = true
-      }
-      if (
-        !Object.prototype.propertyIsEnumerable.call(b, key) ||
-        !deepEqualsInternal(value, b[key], mode, visited)
-      ) {
-        result = false
-        break
-      }
-    }
-    if (registered) visited!.delete(a)
-    return result
+  // A class instance without enumerable keys (a File, an object with
+  // private fields) keeps its state elsewhere, so it equals only itself.
+  // A draft copies a URL by its href, so URLs compare by href.
+  if (keysA.length === 0 && !Array.isArray(a) && !(plain && plainB)) {
+    return a instanceof URL && a.href === b.href
   }
 
-  // For primitives that aren't strictly equal
-  return false
+  // Check if all keys exist in both objects and their values are equal.
+  // Register for cycles only before descending, so a flat object
+  // allocates no cycle map.
+  let registered = false
+  let result = true
+  for (const key of keysA) {
+    const value = a[key]
+    if (!registered && value !== null && typeof value === `object`) {
+      ;(visited ??= new Map()).set(a, b)
+      registered = true
+    }
+    if (
+      !Object.prototype.propertyIsEnumerable.call(b, key) ||
+      !deepEqualsInternal(value, b[key], mode, visited)
+    ) {
+      result = false
+      break
+    }
+  }
+  if (registered) visited!.delete(a)
+  return result
 }
 
 const temporalTypes = new Set([

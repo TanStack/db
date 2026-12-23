@@ -2,11 +2,22 @@
  * Cross-adapter live-query conformance harness — shared contract.
  *
  * A framework hook is a scheduler-specific view of one live-query contract.
- * The shared suite owns the semantic laws: rows, order, keyed state, readiness,
- * errors, enablement, recompilation, and teardown. Each adapter owns only the
- * bridge from its native scheduler into the small `LiveQueryDriver` language.
- * Running one shared scenario through every bridge separates engine semantics
- * from React, Preact, Vue, Solid, Angular, and Svelte timing.
+ * The shared conformance oracles in this directory own the semantic laws:
+ * rows, order, keyed state, readiness, errors, enablement, recompilation, and
+ * teardown. Each adapter owns only the bridge from its native scheduler into
+ * the small `LiveQueryDriver` language, and each framework's conformance
+ * oracle file registers every oracle with it. Running one shared history
+ * through every bridge separates engine semantics from React, Preact, Vue,
+ * Solid, Angular, and Svelte timing.
+ *
+ * Lifecycle law (PR #2172; decision by Kyle Mathews, GitHub KyleAMathews,
+ * 2026-10-15). Ownership follows the input, not the framework. A live-query
+ * projection that an adapter creates from a callback or config is
+ * recomputable, so the adapter gives it a 1 ms retention window; once
+ * unmount, replacement, or disabling removes its last subscriber, that
+ * projection must retire. A supplied Collection, or a config with an explicit
+ * `gcTime`, remains caller-owned, and the adapter keeps its retention policy.
+ * binding-retention-oracle.ts enforces this law.
  *
  * Realm safety: the driver — not the scenarios — creates source collections and
  * supplies query operators, both imported from the *adapter's* copy of
@@ -15,7 +26,7 @@
  * `instanceof CollectionImpl` mismatch. Scenarios never import `@tanstack/db`.
  *
  * The model is observational rather than a second hook implementation. Each
- * scenario states a source history and the exact normalized result that must be
+ * oracle states a source history and the exact normalized result that must be
  * visible after the driver's documented flush cut. Result helpers read raw
  * fields and selected rows; they do not repair malformed adapter output.
  *
@@ -84,9 +95,10 @@
  * native scope that a rejected mount acquired. A reactive driver rejects
  * after mount when its new input fails to compile, as when a re-render drops
  * `groupKeys()`. Vue's computed serves its previous value after it throws
- * once, so vue-db catches the error in a computed that does not throw and
- * clears its rows before it rethrows; before that repair this check failed
- * there. React unmounts a tree whose render throws, so its driver rethrows
+ * once, so vue-db catches the error in a computed that does not throw, and
+ * its readers show no rows for a rejected input; before that repair this
+ * check failed there. A value a caller kept from an earlier read is not part
+ * of this law (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-17). React unmounts a tree whose render throws, so its driver rethrows
  * on later reads. Preact keeps a component whose render throws mounted, so
  * its driver mounts the hook under an error boundary, as an application must
  * to recover, and rethrows on later reads. A Preact component without a
@@ -163,19 +175,34 @@ export interface LaggingSourceHandle<
   settleNext: () => void
 }
 
-/**
- * A source Collection that reaches Collection readiness at once with its
- * initial rows, then lets the scenario play its sync adapter's reports.
- */
-export interface SyncSourceHandle<
+/** How a controlled source starts. */
+export interface ControlledSourceOptions<T extends { id: string } = Row> {
+  rows: ReadonlyArray<T>
+  /**
+   * `ready` and `loading` write `rows` first; `fails` calls `fail()` and
+   * `crashes` throws, both in the first sync run.
+   */
+  start: `ready` | `loading` | `fails` | `crashes`
+  syncMode: `eager` | `on-demand`
+}
+
+/** A source whose sync run a history drives (see `makeControlledSource`). */
+export interface ControlledSourceHandle<
   T extends { id: string } = Row,
 > extends SourceHandle<T> {
-  /** The sync adapter reports a problem and keeps trying: a `failureReason`. */
-  reportError: (error: unknown) => void
-  /** The sync adapter stops after readiness: the node's `error`. */
+  /** Whether `startSyncImmediate` returned, or the error it threw. */
+  startup: { returned: true } | { returned: false; error: unknown }
+  /** The value a `fails` or `crashes` start fails with. */
+  startupError: Error
+  markReady: () => void
+  /** Settle every pending on-demand subset request. */
+  settle: () => void
+  /** The sync run's `fail()`. */
   fail: (error: unknown) => void
-  /** The sync adapter reports that sync works again. */
-  reportHealthy: () => void
+  /** Reload into a run whose sync function throws `error`: a crash. */
+  crash: (error: unknown) => Promise<void>
+  reportError: (error: unknown) => void
+  reportHealthy: (...error: [] | [unknown]) => void
 }
 
 /**
@@ -229,7 +256,12 @@ export interface ConformanceResult {
 /** A query-builder callback, e.g. `(q) => q.from({ items: source.collection })`. */
 export type QueryBuild = (q: any) => any
 
-/** The status flags and health tree of a result, without its rows. */
+/**
+ * Every status field of a result, without its rows: `status`, the eight flags
+ * the guides document beside it, and the health tree. A driver reads each
+ * field from the hook as the hook gives it, and checks or repairs none, so a
+ * missing or wrong field reaches the law that owns it.
+ */
 export type ConformanceStatusSurface = Pick<
   ConformanceResult,
   | `status`
@@ -237,19 +269,36 @@ export type ConformanceStatusSurface = Pick<
   | `isLoadingError`
   | `isCrashed`
   | `isSyncError`
+  | `isEnabled`
   | `health`
->
+> & {
+  isLoading: boolean
+  isIdle: boolean
+  isCleanedUp: boolean
+}
 
 /** A mounted live query under test. */
 export interface LiveQueryHandle {
   current: () => ConformanceResult
   /**
-   * Read the status flags and health tree without reading `data`. Required
-   * when the driver's `errorSurface` is `throw`: reading `data` then throws
-   * for an error boundary, but the hook's flags stay readable, and they must
-   * still tell a loading error (`isLoadingError`) from a crash (`isCrashed`).
+   * Read the status fields without reading `data`. For a driver whose
+   * `errorSurface` is `throw`, reading `data` throws for an error boundary,
+   * but the hook's flags stay readable, and they must still tell a loading
+   * error (`isLoadingError`) from a crash (`isCrashed`).
    */
-  statusSurface?: () => ConformanceStatusSurface
+  statusSurface: () => ConformanceStatusSurface
+  /**
+   * Read `state`, `collection` and then `data` as the hook gives them, with
+   * no check. For a driver whose `errorSurface` is `throw`, reading `data`
+   * can throw for an error boundary; that driver returns the thrown value as
+   * `dataError`, beside the `state` and `collection` it read first.
+   */
+  rows: () => {
+    data: unknown
+    state: unknown
+    collection: unknown
+    dataError?: unknown
+  }
   /** Public fallback visibility for a hook that suspends before initial readiness. */
   isSuspended?: () => boolean
   /** The live-query Collection currently backing this result. */
@@ -271,8 +320,18 @@ export interface LiveQueryHandle {
  * new value and settles.
  */
 export interface ControllableHandle<P> extends LiveQueryHandle {
-  /** Rejects when the adapter rejects the reconfigured query input. */
-  setParam: (param: P, observe?: () => void) => Promise<void>
+  /**
+   * Rejects when the adapter rejects the reconfigured query input.
+   * `observeNow` runs right after the input changes, before the framework
+   * flushes anything: a synchronous read for a driver with
+   * `synchronousReads`, and the committed rerender for a render-based one.
+   * `observe` runs at the driver's `parameterObservationCut`.
+   */
+  setParam: (
+    param: P,
+    observe?: () => void,
+    observeNow?: () => void,
+  ) => Promise<void>
   /**
    * The `data` value the binding left published at the end of each
    * synchronous turn since mount, in order. Drivers record at their
@@ -284,11 +343,14 @@ export interface ControllableHandle<P> extends LiveQueryHandle {
    */
   publications: () => ReadonlyArray<unknown>
   /**
-   * The keyed `state` map's rows at the same publication points. A binding
-   * that applies row changes to its map can show rows there that `data`
-   * never holds.
+   * The keyed `state` map's `[key, row]` entries at the same publication
+   * points, or `null` for a turn whose binding had no map. A binding that
+   * applies row changes to its map can show rows there that `data` never
+   * holds.
    */
   statePublications: () => ReadonlyArray<unknown>
+  /** The `status` the binding showed beside each published value. */
+  statusPublications: () => ReadonlyArray<unknown>
 }
 
 /**
@@ -299,7 +361,9 @@ export interface ControllableHandle<P> extends LiveQueryHandle {
  *
  * Each adapter implements this driver through its real public hook. `flush`
  * defines the observation cut after framework updates and core sync settle.
- * The runtime suite observes public result data, state, and status. Framework
+ * The conformance oracles (`oracleProperty` registrations under
+ * `packages/db/tests/conformance/`, registered by each framework's
+ * `conformance-oracle` test file) observe public result data, state, and status. Framework
  * type inference and framework scheduler internals are outside this contract.
  * The result-shape oracle also reads raw data at parameterObservationCut via
  * setParam's observation callback. Shape follows the current query there;
@@ -315,6 +379,13 @@ export interface LiveQueryDriver {
    * committed synchronous rerender. These cuts are not interchangeable.
    */
   parameterObservationCut: string
+  /**
+   * Whether the hook's result can be read at any moment and shows the
+   * binding's state then (signals, computed values and getters: Vue, Solid,
+   * Svelte, Angular). A render-based hook (React, Preact) shows its last
+   * render, so only its renders are reads.
+   */
+  synchronousReads: boolean
   /** Public disabled data/state policy, not inferred from observed output. */
   disabledRepresentation: `absent` | `empty-reactive`
   /** Operators from the adapter's `@tanstack/db` realm. */
@@ -337,12 +408,15 @@ export interface LiveQueryDriver {
   wrapSnapshotValue?: <T extends object>(value: T) => T
   /** Local-only sources return actual transactions; host proxies enter initially. */
   snapshotSourceUsesDraft?: boolean
-  /** Create a source that starts `loading` and readies on demand (keyed by `id`). */
-  makeDeferredSource: <T extends { id: string }>() => DeferredSourceHandle<T>
-  /** Create a ready source whose sync adapter reports the scenario controls. */
-  makeSyncSource: <T extends { id: string }>(
-    initialData: ReadonlyArray<T>,
-  ) => SyncSourceHandle<T>
+  /**
+   * The binding publishes live data rows: a `data` row it handed out keeps
+   * following the current source row while its query stays mounted (Solid's
+   * stable store rows, accepted design S2 of 2026-10-30). Other bindings'
+   * data rows, and every binding's keyed `state` rows, keep the value they had
+   * when published. Both are judged (maintainer decision, Kyle Mathews,
+   * 2026-12-18).
+   */
+  publishesLiveRows?: boolean
   /** Create an on-demand source that lags behind its settled subset (keyed by `id`). */
   makeLaggingSource: <T extends { id: string }>() => LaggingSourceHandle<T>
   /**
@@ -354,15 +428,14 @@ export interface LiveQueryDriver {
     opts?: { startSync?: boolean; gcTime?: number },
   ) => { collection: Collection<any, any, any> }
   /**
-   * Create a source that fails during startup: `fail` calls `fail()` before
-   * the first ready (`status: 'error'`), `crash` throws from its sync function
-   * (`status: 'crashed'`).
+   * Create a source whose lifecycle a history plays step by step through the
+   * public sync contract (controlled-source.ts): it starts ready, loading,
+   * failed or crashed, eagerly or on demand, then takes writes, `markReady`,
+   * settled subset requests, `fail`, a crash, and the sync reports.
    */
-  makeErrorSource: (kind: `fail` | `crash`) => {
-    collection: Collection<any, any, any>
-    expectedError: Error
-    startup: { returned: true } | { returned: false; error: unknown }
-  }
+  makeControlledSource: <T extends { id: string }>(
+    options: ControlledSourceOptions<T>,
+  ) => ControlledSourceHandle<T>
   /** Mount a live query from a query-builder callback. */
   mount: (build: QueryBuild) => LiveQueryHandle
   /**
@@ -400,17 +473,61 @@ export interface LiveQueryDriver {
   /** Mount an explicitly-disabled query (adapter's own null/undefined form). */
   mountDisabled: () => LiveQueryHandle
   /**
+   * Run `mount`, one of the mount functions above, and call `atSetup` with a
+   * handle on the binding inside the framework's setup, right after the hook
+   * returns and before the framework runs the binding's first effects, where
+   * a component body reads it. A driver whose read after mount already
+   * precedes those effects leaves this out.
+   */
+  /**
+   * Run `update` inside one synchronous framework update, so the framework
+   * reacts once to everything it changes (Solid's `batch`). A driver whose
+   * framework has no such scope leaves this out.
+   */
+  batch?: (update: () => void) => void
+  /**
+   * The adapter's rule for a read after a reactive input's query callback
+   * throws: `last snapshot` when the status and flags keep showing the last
+   * result the binding showed (Vue, Solid). Left out when reads throw the
+   * rejection, as a render-based hook does.
+   */
+  rejectedInputReads?: `last snapshot`
+  /**
+   * The value the adapter may report a rejected input with besides the value
+   * its query callback threw: `an Error caused by it` when the framework's
+   * runtime wraps a thrown value that is not an Error in an Error whose
+   * `cause` is exactly that value, and the adapter reports that Error (Solid:
+   * solid-js 1.9 `castError` builds `new Error(typeof err === "string" ? err
+   * : "Unknown error", { cause: err })`). Left out when every report is the
+   * thrown value itself.
+   */
+  rejectionReport?: `the value or an Error caused by it`
+  /**
+   * `mountControllable` with nothing that reads the binding at mount (no
+   * publication recorder), for a history whose first read follows a rejected
+   * input. A driver whose rule keeps the last snapshot supplies it.
+   */
+  mountControllableUnread?: <P>(
+    build: (q: any, param: P) => any,
+    initial: P,
+    opts?: { pool?: PooledLiveQueries; gcTime?: number },
+  ) => ControllableHandle<P>
+  mountWithSetupRead?: <H extends LiveQueryHandle>(
+    mount: () => H,
+    atSetup: (handle: LiveQueryHandle) => void,
+  ) => H
+  /**
    * Whether the binding compares query identity to decide when to compile
    * again (see the opening query-identity law). The driver declares the
-   * adapter's documented policy for the inputs it mounts; the suite does not
-   * infer it from observed output. Svelte compares identity for client-backed queries; the driver declares
+   * adapter's documented policy for the inputs it mounts; the conformance
+   * oracles do not infer it from observed output. Svelte compares identity for client-backed queries; the driver declares
    * this per input mode rather than per framework.
    */
   comparesQueryIdentity: boolean
   /** No active waivers. Kept empty in drivers to make this boundary explicit. */
   limits?: ReadonlyArray<never>
   /**
-   * How the adapter surfaces a query error (see the `error-status` scenario):
+   * How the adapter surfaces a query error (the status oracle's rows law):
    * - `flag` (default): a readable `isLoadingError`/`status === 'error'` on the result.
    * - `throw`: reading the errored result throws, for a framework error boundary
    *   to catch (e.g. Solid's `createResource`/`<ErrorBoundary>` model).

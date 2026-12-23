@@ -37,7 +37,6 @@ import {
   INCLUDES_PUBLIC_KEY,
   INCLUDES_ROUTING,
   attachRouteMetadata,
-  getNamespacedRouteMetadata,
   getRouteMetadata,
   getSourceRouting,
   restoreInternalRouteMetadata,
@@ -196,6 +195,8 @@ function parameterizeJoinInputByParentRoutes(
         attachRouteMetadata(
           {
             ...(row as Record<string, unknown>),
+            // Only the internal contribution key includes the parent route.
+            [INCLUDES_PUBLIC_KEY]: rowKey,
           },
           correlationKey,
           parentContext,
@@ -276,25 +277,23 @@ function correlationValuesEqual(left: unknown, right: unknown): boolean {
 function filterByParentCorrelation(
   pipeline: NamespacedAndKeyedStream,
   childCorrelationField: PropRef,
-  mainSource: string,
 ): NamespacedAndKeyedStream {
   const compiledChildCorrelation = compileExpression(childCorrelationField)
   return pipeline.pipe(
     filter(([, row]) =>
       correlationValuesEqual(
         compiledChildCorrelation(row),
-        getNamespacedRouteMetadata(row, mainSource)?.correlationKey,
+        getRouteMetadata(row)?.correlationKey,
       ),
     ),
   ) as NamespacedAndKeyedStream
 }
 
 function buildIncludesGroupKeyFn(
-  mainSource: string,
   valueIdentity: ValueIdentity,
 ): (_key: unknown, row: unknown) => unknown {
   return (_key: unknown, row: unknown) => {
-    const route = getNamespacedRouteMetadata(row, mainSource)
+    const route = getRouteMetadata(row)
     const correlationKey = route?.correlationKey
     const parentContext = route?.parentContext
     if (parentContext != null) {
@@ -795,13 +794,8 @@ function compileIncludesStage(
         if (lazyTargets.length > 0) {
           for (const target of lazyTargets) {
             lazySources.add(target.sourceId)
-            const targetFieldName = target.path[0]
-            if (targetFieldName) {
-              ensureCollectionIndexForField(
-                targetFieldName,
-                target.path,
-                target.collection,
-              )
+            if (target.path[0]) {
+              ensureCollectionIndexForField(target.path, target.collection)
             }
           }
 

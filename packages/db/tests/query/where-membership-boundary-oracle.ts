@@ -1,4 +1,19 @@
 /**
+ * This module states the oracle for `inArray` membership at the WHERE
+ * boundary, checked on the keys that snapshots, subscriptions and the exported
+ * optimizer return, before and after a two-key swap. Its receiver in
+ * `where-predicate-publication-oracle.property.test.ts` owns
+ * `optimizeExpressionWithIndexes`, `optimizeIndexedComparison` and
+ * `currentStateAsChanges`.
+ *
+ * ```ts
+ * collection.currentStateAsChanges({ where: inArray(row.v, [1, 2]) })                       // → exactly the rows whose v is in the list
+ * collection.currentStateAsChanges({ where: inArray(1, row.list), optimizedOnly: true })    // → exactly the TRUE rows, or undefined
+ * collection.subscribeChanges(callback, { whereExpression: where, includeInitialState: true }) // → exactly the TRUE rows, also after a swap
+ * inArray(null, row.list)                                                                    // → UNKNOWN: the row is not kept; a non-array list is FALSE
+ * optimizeExpressionWithIndexes(where, collection)                                           // → boolean canOptimize and isExact; when canOptimize, keys holding every TRUE row, exactly them when isExact
+ * ```
+ *
  * IN keeps exactly TRUE rows whether its list is constant or row supplied.
  * A nullish needle is UNKNOWN; a non-array list is FALSE. List membership
  * uses the existing WHERE owner's independent equality, including reference

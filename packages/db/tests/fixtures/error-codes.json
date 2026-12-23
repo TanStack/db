@@ -16,6 +16,7 @@
   "LiveQueryWindowControllerDisposedError": 13,
   "UndefinedKeyError": 14,
   "InvalidKeyError": 15,
+  "CollectionChangedDuringSnapshotError": 266,
   "DuplicateKeyError": 16,
   "DuplicateKeySyncError": 17,
   "MissingUpdateArgumentError": 18,

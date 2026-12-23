@@ -879,6 +879,7 @@ Collections use `QueryObserver`, so `queryFn` receives
 `initialPageParam` labels result pages only. It does not set a remote offset
 or server cursor.
 
+Follow the [sorting law](../guides/sorting.md#ordered-on-demand-pagination) on both client and server.
 For server loading, use `syncMode: 'on-demand'` and make `queryFn` fulfill the
 requested filter, order, offset, and limit. Use a deterministic total order
 (for example, a timestamp followed by a unique ID). Each sort expression must

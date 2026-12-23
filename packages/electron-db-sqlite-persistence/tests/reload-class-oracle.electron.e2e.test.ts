@@ -1,4 +1,18 @@
 /**
+ * This receiver owns the reload promise in one real Electron app, checked on
+ * the violations the app publishes for every fixed reload history. It owns
+ * `src/main.ts#exposeElectronSQLitePersistence`,
+ * `src/renderer.ts#createElectronSQLitePersistence` and
+ * `src/electron-coordinator.ts`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ persistence })).preload() // → issues no setup statement, when an earlier session completed setup
+ *                                                                         // → ends with every setup fact present and the lawful stored rows kept, when setup was partial
+ *                                                                         // → reads each registry row once, and an eager Collection's rows once per tab
+ *                                                                         // → writes no term ahead of the startup reads queued at its leader grant, unless a leader need is live
+ * collection.insert(row)                                                 // → gets its Collection's term and settles, when issued during another startup read
+ * ```
+ *
  * Real Electron checkpoint for the reload class oracle in
  * `packages/db-sqlite-persistence-core/tests/reload-class-oracle.ts`. It
  * bundles the app driver in `tests/e2e/reload-class/`, starts one real

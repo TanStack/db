@@ -1,3 +1,60 @@
+/**
+ * # Does the installed Electric SDK deliver the adapter's assumed protocol?
+ *
+ * This oracle owns an Electric Collection's promise over the installed
+ * ShapeStream and controlled HTTP: overlapping subset snapshots, tagged-row
+ * visibility, retry outcomes, resource release and snapshot cursors, checked
+ * on the public rows after each SDK delivery. It owns
+ * `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * collection.toArray   // → the union of the overlapping subset snapshots, after each SDK delivery
+ *                      // → a tagged row exactly while its DNF of active tag conditions holds, through silent move-in cycles
+ *                      // → no old durable row after an uncertified persisted on-demand restart, also when its snapshot is empty
+ *                      // → no row from a late response of an expired provider session, after a cache rotation
+ * collection.cleanup() // → no `visibilitychange` listener on `document` from a stream of the cleaned-up run
+ * ```
+ *
+ * The Collection subset contract and the Electric adapter's tagged-row
+ * contract are owned by electric-oracle.property.test.ts. The installed SDK's
+ * reset framing is checked by electric-sdk-framing.test.ts. This driver
+ * moves the boundary outward: a finite HTTP provider sends authored Electric
+ * responses, and the installed ShapeStream owns framing, pause, snapshot,
+ * abort, and silent-move delivery. The adapter must publish the union of
+ * overlapping source snapshots and the tagged row's DNF visibility.
+ *
+ * The source Map models the union and payload replacement, while a bit set
+ * models active tag conditions. Each bit represents one tag condition; each
+ * group represents a disjunctive tag on the row. Neither model uses the
+ * adapter's tag index or the SDK's framing logic. The history grammar has
+ * three ordered subset responses or one tagged insert followed by move cycles.
+ * The production driver invokes loadSubset and receives ShapeStream callbacks
+ * through controlled HTTP.
+ * The refinement checks compare exact public Collection rows after each SDK
+ * delivery; they do not assert public order or intermediate callback cuts.
+ * For an uncertified persisted on-demand restart, the Electric guide promises
+ * scoped source snapshots: old durable rows remain cache-only, an empty
+ * snapshot cannot readmit them, and no demand causes no unrestricted local or
+ * full-shape network read. Concurrent demands share one SDK cursor, so their
+ * snapshot requests must run in order. The hand-written two-launch and
+ * concurrent cases in electric-sdk-delivery.test.ts illustrate those laws at
+ * HTTP, local-read, public-row, and settlement boundaries; the resume-checkpoint family below models cursor persistence and the
+ * next launch independently of the adapter and SDK cursor state.
+ * A coordinator notification after the scoped A snapshot changes an unrelated
+ * durable row. The source Map still predicts A for its active predicate. The
+ * post-notification public comparison must retain A; the persistence capability
+ * scan fences coordinator processing first.
+ * A real node:sqlite cold-launch witness starts with an incompatible partial
+ * cache and no reset marker. It must exclude that row before and after the
+ * installed SDK returns an empty source snapshot for the demanded predicate.
+ * A source-release grammar, documented at its property, checks that cleanup
+ * removes every listener that a run's streams registered on `document`.
+ *
+ * These finite HTTP fixtures do not prove that a live Electric service emits
+ * the authored snapshot or move frames, nor do they cover multiple row keys,
+ * arbitrary retry schedules, native persistence hosts, or arbitrary provider schedules.
+ * Dropped rows and reactivation controls prove the named comparisons are live.
+ */
 import fc from 'fast-check'
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import {
@@ -96,50 +153,6 @@ vi.mock(`@electric-sql/client`, async (importOriginal) => {
     }),
   }
 })
-
-/**
- * # Does the installed Electric SDK deliver the adapter's assumed protocol?
- *
- * The Collection subset contract and the Electric adapter's tagged-row
- * contract are owned by electric-oracle.property.test.ts. The installed SDK's
- * reset framing is checked by electric-sdk-framing.test.ts. This driver
- * moves the boundary outward: a finite HTTP provider sends authored Electric
- * responses, and the installed ShapeStream owns framing, pause, snapshot,
- * abort, and silent-move delivery. The adapter must publish the union of
- * overlapping source snapshots and the tagged row's DNF visibility.
- *
- * The source Map models the union and payload replacement, while a bit set
- * models active tag conditions. Each bit represents one tag condition; each
- * group represents a disjunctive tag on the row. Neither model uses the
- * adapter's tag index or the SDK's framing logic. The history grammar has
- * three ordered subset responses or one tagged insert followed by move cycles.
- * The production driver invokes loadSubset and receives ShapeStream callbacks
- * through controlled HTTP.
- * The refinement checks compare exact public Collection rows after each SDK
- * delivery; they do not assert public order or intermediate callback cuts.
- * For an uncertified persisted on-demand restart, the Electric guide promises
- * scoped source snapshots: old durable rows remain cache-only, an empty
- * snapshot cannot readmit them, and no demand causes no unrestricted local or
- * full-shape network read. Concurrent demands share one SDK cursor, so their
- * snapshot requests must run in order. The hand-written two-launch and
- * concurrent cases in electric-sdk-delivery.test.ts illustrate those laws at
- * HTTP, local-read, public-row, and settlement boundaries; the resume-checkpoint family below models cursor persistence and the
- * next launch independently of the adapter and SDK cursor state.
- * A coordinator notification after the scoped A snapshot changes an unrelated
- * durable row. The source Map still predicts A for its active predicate. The
- * post-notification public comparison must retain A; the persistence capability
- * scan fences coordinator processing first.
- * A real node:sqlite cold-launch witness starts with an incompatible partial
- * cache and no reset marker. It must exclude that row before and after the
- * installed SDK returns an empty source snapshot for the demanded predicate.
- * A source-release grammar, documented at its property, checks that cleanup
- * removes every listener that a run's streams registered on `document`.
- *
- * These finite HTTP fixtures do not prove that a live Electric service emits
- * the authored snapshot or move frames, nor do they cover multiple row keys,
- * arbitrary retry schedules, native persistence hosts, or arbitrary provider schedules.
- * Dropped rows and reactivation controls prove the named comparisons are live.
- */
 
 // Replay a generated law with the complete printed Replay: coordinates:
 // TANSTACK_DB_ORACLE_SEED, TANSTACK_DB_ORACLE_PATH, TANSTACK_DB_ORACLE_PROPERTY,

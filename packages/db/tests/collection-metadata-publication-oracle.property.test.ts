@@ -1,3 +1,29 @@
+/**
+ * This oracle owns the publication of a metadata-only sync transaction that
+ * retires optimistic work, checked on the Collection's rows and row
+ * metadata, a live query's rows, and each `subscribeChanges` batch with the
+ * rows and metadata visible in its callback. It owns `src/collection/sync.ts`
+ * and `src/collection/state.ts`.
+ *
+ * ```ts
+ * sync.metadata.row.set(key, value); sync.commit() // → one coherent world of rows and metadata at each publication
+ *                                                  // → one keyed change message per published row
+ *                                                  // → the last write wins when one key is written twice
+ * sync.commit(abortedSignal)                       // → the transaction's metadata writes are discarded
+ *                                                  // → only its keys are released; another pending transaction keeps its metadata
+ * ```
+ *
+ * The full law, the independent row and metadata models, the bounded grammar
+ * and the production driver live in `collection-metadata-publication-oracle.ts`.
+ * Each round confirms one optimistic row update through `createTransaction`,
+ * then commits or aborts its ordered metadata writes before acceptance. A
+ * second grammar queues two metadata owners while optimistic work persists,
+ * cancels one, and checks that the other keeps its metadata.
+ *
+ * Limits: three existing numeric row keys, one to eight rounds, and the
+ * existing structured metadata grammar; absent source rows, Collection
+ * metadata and other provider hosts are not judged here.
+ */
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import { oracleProperty } from './oracle-config.js'

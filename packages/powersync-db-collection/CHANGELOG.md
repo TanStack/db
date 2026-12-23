@@ -1,5 +1,19 @@
 # @tanstack/powersync-db-collection
 
+## 1.0.0-rc.1.10
+
+### Patch Changes
+
+- Updated dependencies [[`876fb87`](https://github.com/TanStack/db/commit/876fb877218291c0d6bacee648cde30db8971255), [`32f9278`](https://github.com/TanStack/db/commit/32f927878577ddcd33773a50c20d067611386a52), [`afa53c0`](https://github.com/TanStack/db/commit/afa53c04a56479900040b12606a0466f19483e21)]:
+  - @tanstack/db@1.0.0-rc.1.10
+
+## 1.0.0-rc.1.9
+
+### Patch Changes
+
+- Updated dependencies [[`3249a92`](https://github.com/TanStack/db/commit/3249a92ae9d3bba30891c8f1ab4a83892645e1c2), [`30ba93c`](https://github.com/TanStack/db/commit/30ba93c087e65a306d4b191ad398287947c859a4), [`0b53950`](https://github.com/TanStack/db/commit/0b539501be38762c895345d11dafe6af41b170dc)]:
+  - @tanstack/db@1.0.0-rc.1.9
+
 ## 1.0.0-rc.1.8
 
 ### Patch Changes

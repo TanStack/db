@@ -1,6 +1,18 @@
 /**
  * # Distinct field paths in indexed compound predicates
  *
+ * This oracle owns how an indexed compound predicate reads field paths,
+ * checked on the exact public keys of `currentStateAsChanges`, Collection
+ * subscriptions and live-query Collections, before and after a nested-field
+ * B-tree index is added. It owns `createCollection`, the B-tree index and
+ * `createLiveQueryCollection`.
+ *
+ * ```ts
+ * collection.currentStateAsChanges({ where: and(gt(row['a.b'], 5), lt(row.a.b, 20)) }) // → the rows whose scalar a.b is above 5 and whose nested a.b is below 20
+ * collection.createIndex((row) => row.a.b), then the same query                        // → the same public rows
+ * q.from({ row }).select(...).orderBy(({ $selected }) => add($selected['a.b'], $selected.a.b)) // → rows in the order of a direct JavaScript sort over both values
+ * ```
+ *
  * Contract: A source row matches an AND predicate according to each complete
  * property path. A scalar property named `a.b` and a nested `a.b` property are
  * distinct fields. Adding an index may change work, but not public rows.

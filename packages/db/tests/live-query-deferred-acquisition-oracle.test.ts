@@ -1,6 +1,20 @@
 /**
  * # When may a live-query Collection start provider work?
  *
+ * This oracle owns when a live-query Collection lets its source Collections
+ * start provider work, checked on its readiness, its rows, and each source's
+ * sync runs and acquisitions after every command. It owns
+ * `resumeDeferredLiveQueryCollections`, `createPooledLiveQuery`, and
+ * `CollectionImpl._deferSyncStart` and `_resumeSyncStart`.
+ *
+ * ```ts
+ * liveQuery.startSyncImmediate()             // → reads the rows its sources hold; starts no acquisition and no idle source's sync run
+ * liveQuery.subscribeChanges(listener)       // → resumes its sources' deferred acquisition, through nested live queries too
+ * liveQuery.preload()                        // → resumes it as well; ready before it returns, when it starts the sync run and every needed load completes synchronously
+ * source.subscribeChanges(peer)              // → does not resume the live query's acquisition, nor does a source truncate
+ * liveQuery.cleanup()                        // → ends the sync run; a restarted live query defers acquisition again
+ * ```
+ *
  * A live-query Collection reads local memory. It starts no provider work on
  * its own. Provider work comes from a source Collection whose sync run started
  * because of its own `startSync: true`, a subscriber, or a preload. A

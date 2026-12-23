@@ -1,10 +1,17 @@
 // @vitest-environment node
-import { vi } from 'vitest'
-import { getQueryIR } from '../../../src/query/builder/query-ir.js'
-import { differs, oracleProperty, pass } from '../../oracle-config.js'
-import type { BasicExpression, Func, PropRef } from '../../../src/query/ir.js'
-
 /**
+ * This oracle owns the promise that a built-in function expression built by
+ * hand from the public IR compiles in a fresh module, before any builder
+ * function has run, checked on the value each public compiler or receiver
+ * gives. It owns the public IR, evaluator and compiler modules and
+ * `src/collection/change-events.ts`.
+ *
+ * ```ts
+ * compileSingleRowExpression(new IR.Func('upper', [new IR.PropRef(['name'])]))(row) // → row.name.toUpperCase(), in a module where no builder function has run
+ * compileSingleRowExpression({ type: 'func', name: 'upper', args: [{ type: 'ref', path: ['name'] }] })(row) // → the same value, from the structural IR a receiver gets after transport
+ * collection.subscribeChanges(cb, { whereExpression: new IR.Func('gt', [ref, val]) }) // → the rows that the direct calculation of gt selects
+ * ```
+ *
  * Public expressions built by hand carry the same function names as the
  * expression builders. Compiling one in a fresh module context cannot depend
  * on which builder functions another query happened to call first.
@@ -20,6 +27,11 @@ import type { BasicExpression, Func, PropRef } from '../../../src/query/ir.js'
  * core compiler runs. A direct row makes the scoped ownership path reconcile
  * the WHERE; a bounded ordered request reaches ordered-page compilation.
  */
+import { vi } from 'vitest'
+import { getQueryIR } from '../../../src/query/builder/query-ir.js'
+import { differs, oracleProperty, pass } from '../../oracle-config.js'
+import type { BasicExpression, Func, PropRef } from '../../../src/query/ir.js'
+
 function rawFunctionCases(n: number, text: string) {
   const suffix = 'B'
   const offset = Date.UTC(2024, 0, n)

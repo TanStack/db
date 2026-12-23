@@ -1,5 +1,5 @@
 /**
- * Angular driver for the shared live-query conformance suite.
+ * Angular driver for the shared live-query conformance oracles.
  * This module is the production driver; it states no expected results.
  *
  * `injectLiveQuery` needs an injection context, so each mount runs inside a
@@ -105,7 +105,9 @@ function rethrowReported(result: any): void {
 
 export function makeHandle(result: any, destroy: () => void): LiveQueryHandle {
   return {
-    collection: () => result.collection(),
+    // The contract's `null` for no Collection; `rows()` keeps the hook's raw
+    // `undefined`.
+    collection: () => result.collection() ?? null,
     current(): ConformanceResult {
       rethrowReported(result)
       return expectResultSurface({
@@ -116,10 +118,30 @@ export function makeHandle(result: any, destroy: () => void): LiveQueryHandle {
         isLoadingError: result.isLoadingError(),
         isCrashed: result.isCrashed(),
         isSyncError: result.isSyncError(),
-        // angular-db exposes no `isEnabled`; derive it from status (status-derived).
-        isEnabled: result.status() !== `disabled`,
+        isEnabled: result.isEnabled(),
         health: result.health(),
       })
+    },
+    rows() {
+      return {
+        data: result.data(),
+        state: result.state(),
+        collection: result.collection(),
+      }
+    },
+    statusSurface() {
+      return {
+        status: result.status?.(),
+        isEnabled: result.isEnabled?.(),
+        isLoading: result.isLoading?.(),
+        isReady: result.isReady?.(),
+        isIdle: result.isIdle?.(),
+        isLoadingError: result.isLoadingError?.(),
+        isCrashed: result.isCrashed?.(),
+        isCleanedUp: result.isCleanedUp?.(),
+        isSyncError: result.isSyncError?.(),
+        health: result.health?.(),
+      }
     },
     async flush() {
       await settle()
@@ -189,11 +211,13 @@ function mountControllable<P>(
       params: () => ({ value: param() }),
       query: ({ params, q }: any) => build(q, params.value),
       pool: opts?.pool,
-      ...(opts?.gcTime !== undefined && { gcTime: opts.gcTime }),
+      // Forward an explicit `gcTime: undefined` too: the config's keys decide
+      // whether it pools.
+      ...(opts && `gcTime` in opts && { gcTime: opts.gcTime }),
     })
     // Angular renders the value each effect run reads.
     effect(() => {
-      published.record(query.data(), query.state())
+      published.record(query.data(), query.state(), query.status())
     })
     return query
   })
@@ -202,15 +226,22 @@ function mountControllable<P>(
     ...handle,
     publications: published.values,
     statePublications: published.stateValues,
-    async setParam(next: P, observe?: () => void) {
+    statusPublications: published.statusValues,
+    async setParam(next: P, observe?: () => void, observeNow?: () => void) {
+      const unchanged = Object.is(next, param())
       param.set(next)
       // Public Signal reads can compile the new input before effects run.
       // Do not tick or await before the shared oracle makes these reads.
+      observeNow?.()
       observe?.()
       // The first paint after the change: the framework has flushed its
       // reactive work, but no later task has run.
       TestBed.tick()
-      published.record(result.data(), result.state())
+      // Only the effect records a change's publications. An
+      // unchanged input publishes nothing new: the binding keeps showing
+      // its last value, which the log repeats for that step.
+      if (unchanged)
+        published.record(result.data(), result.state(), result.status())
       await settle()
     },
   }
@@ -219,9 +250,10 @@ function mountControllable<P>(
 export const angularDriver: LiveQueryDriver = {
   name: `angular`,
   parameterObservationCut: `synchronous Signal read before effects`,
+  synchronousReads: true,
   // Reactive reads decide when the query compiles again.
   comparesQueryIdentity: false,
-  disabledRepresentation: `empty-reactive`,
+  disabledRepresentation: `absent`,
   ops: { eq, gt, count, sum, coalesce, groupKeys, createOptimisticAction },
   indexTypes: { basic: BasicIndex, btree: BTreeIndex },
   ...sources,
