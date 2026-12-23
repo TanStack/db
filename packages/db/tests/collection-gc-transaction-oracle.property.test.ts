@@ -1,15 +1,18 @@
-import fc from 'fast-check'
-import { vi } from 'vitest'
-import { createCollection } from '../src/collection/index.js'
-import { createDeferred } from '../src/deferred.js'
-import { createTransaction } from '../src/transactions.js'
-import { differs, oracleProperty, pass, violation } from './oracle-property.js'
-import { resetCleanupQueue, withOracleCleanup } from './utils.js'
-import type { Verdict } from './oracle-property.js'
-import type { Deferred } from '../src/deferred.js'
-
 /**
  * # When may garbage collection retire a Collection?
+ *
+ * This oracle owns the hold that a persisting transaction places on each
+ * Collection it touches, checked on whether two Collections are cleaned up
+ * and on the rows they show after every action. It owns
+ * `src/collection/lifecycle.ts` and `Transaction.commit`, `.rollback` and
+ * `.touchCollection` in `src/transactions.ts`.
+ *
+ * ```ts
+ * createCollection({ gcTime: 100, ... }) // → retired only after 100ms with no subscriber and no persisting transaction
+ * tx.commit()                            // → while tx persists, every Collection it touched is held
+ *                                        // → the 100ms delay starts again when tx completes or fails
+ * a.cleanup()                            // → a is cleaned up while tx persists, and its rows are cleared
+ * ```
  *
  * Law: automatic garbage collection becomes eligible once a Collection has
  * had no subscriber and no persisting transaction for `gcTime` milliseconds.
@@ -117,6 +120,15 @@ import type { Deferred } from '../src/deferred.js'
  * exact-deadline retirement, which is allowed. A timer two milliseconds early
  * (`gcTime` - 2 ms) is rejected.
  */
+import fc from 'fast-check'
+import { vi } from 'vitest'
+import { createCollection } from '../src/collection/index.js'
+import { createDeferred } from '../src/deferred.js'
+import { createTransaction } from '../src/transactions.js'
+import { differs, oracleProperty, pass, violation } from './oracle-property.js'
+import { resetCleanupQueue, withOracleCleanup } from './utils.js'
+import type { Verdict } from './oracle-property.js'
+import type { Deferred } from '../src/deferred.js'
 
 const GC_TIME_MS = 100
 const MAX_STEPS = 24

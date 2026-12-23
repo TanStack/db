@@ -1,51 +1,18 @@
-import { describe, expect } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import {
-  add,
-  caseWhen,
-  coalesce,
-  count,
-  createLiveQueryCollection,
-  eq,
-  groupKeys,
-  gt,
-  inArray,
-  include as includeWrap,
-  materialize,
-  max,
-  sum,
-  toArray,
-  upper,
-} from '../../src/query/index.js'
-import { createCollection } from '../../src/collection/index.js'
-import { BaseQueryBuilder } from '../../src/query/builder/index.js'
-import { getQueryIR } from '../../src/query/builder/query-ir.js'
-import {
-  Aggregate,
-  ConditionalSelect,
-  Func,
-  IncludesSubquery,
-  QueryRef,
-  UnionAll,
-  UnionFrom,
-} from '../../src/query/ir.js'
-import {
-  AggregateFunctionNotInSelectError,
-  GroupingOperatorRequiredError,
-  IncludeOperatorRequiredError,
-  NonAggregateExpressionNotInGroupByError,
-} from '../../src/errors.js'
-import { mockSyncCollectionOptions, stripVirtualProps } from '../utils.js'
-import { oracleProperty } from '../oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../oracle-assertion-adapter.js'
-
 /**
  * # What does an aggregate query publish beside its aggregates?
+ *
+ * This oracle owns what an aggregate query publishes, or throws, for each
+ * select shape, at the top level and inside an include, checked on the
+ * live-query Collection's rows after each source or parent write. It owns
+ * `createCollection` and `createLiveQueryCollection`.
+ *
+ * ```ts
+ * q.from({ c }).groupBy(({ c }) => c.k).select(({ c }) => ({ k: c.k, n: count(c.v), one: 1 })) // → one row per group with a source row: its key, its count, 1
+ * q.from({ c }).select(({ c }) => ({ n: count(c.v), v: c.v }))          // → throws NonAggregateExpressionNotInGroupByError when it compiles
+ * q.from({ c }).select(({ c }) => ({ n: count(c.v) })).having(({ c }) => gt(sum(c.v), 1)) // → throws AggregateFunctionNotInSelectError
+ * q.from({ c }).groupBy(({ c }) => c.k).select(({ c }) => ({ k: c.k })) // → throws GroupingOperatorRequiredError, unless the keys are wrapped in groupKeys()
+ * q.from({ p }).select(({ p }) => ({ kids: q.from({ c }) }))            // → throws IncludeOperatorRequiredError when the select is built
+ * ```
  *
  * An aggregate query has one row per group. Without `groupBy` there is one
  * group: all source rows at the top level, or one group for each parent route
@@ -183,6 +150,51 @@ import {
  * unionAll query is rejected before compilation, so the driver checks only
  * that it throws.
  */
+import { describe, expect } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import {
+  add,
+  caseWhen,
+  coalesce,
+  count,
+  createLiveQueryCollection,
+  eq,
+  groupKeys,
+  gt,
+  inArray,
+  include as includeWrap,
+  materialize,
+  max,
+  sum,
+  toArray,
+  upper,
+} from '../../src/query/index.js'
+import { createCollection } from '../../src/collection/index.js'
+import { BaseQueryBuilder } from '../../src/query/builder/index.js'
+import { getQueryIR } from '../../src/query/builder/query-ir.js'
+import {
+  Aggregate,
+  ConditionalSelect,
+  Func,
+  IncludesSubquery,
+  QueryRef,
+  UnionAll,
+  UnionFrom,
+} from '../../src/query/ir.js'
+import {
+  AggregateFunctionNotInSelectError,
+  GroupingOperatorRequiredError,
+  IncludeOperatorRequiredError,
+  NonAggregateExpressionNotInGroupByError,
+} from '../../src/errors.js'
+import { mockSyncCollectionOptions, stripVirtualProps } from '../utils.js'
+import { oracleProperty } from '../oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../oracle-assertion-adapter.js'
 
 const PROPERTY = `aggregate.select-shapes`
 

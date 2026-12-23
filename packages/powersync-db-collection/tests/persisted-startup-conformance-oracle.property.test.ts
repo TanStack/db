@@ -1,4 +1,20 @@
-/** PowerSync's complete eager initial result receives the shared persistence
+/**
+ * This oracle owns PowerSync's promise that a complete eager source result
+ * replaces its persisted baseline, checked on the Collection's rows at the
+ * first result, after it is durable, after a refresh and after a reopen, on
+ * the controlled and the node-sqlite host. It owns
+ * `src/powersync.ts#powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ ...options, persistence })).preload() // → the source's complete result replaces the saved rows
+ *                                                                                     // → that result is durable before a later refresh, and after a reopen
+ *                                                                                     // → the saved snapshot until that result arrives, when the initial render is network-first
+ * ```
+ *
+ * The law, its model and its check live in
+ * `db-adapter-conformance/tests/persisted-startup-oracle.ts` and its suite.
+ *
+ * PowerSync's complete eager initial result receives the shared persistence
  * replacement law. The shared suite crosses old/new membership, empty results,
  * changed overlap values and both restore orders on each storage host.
  */

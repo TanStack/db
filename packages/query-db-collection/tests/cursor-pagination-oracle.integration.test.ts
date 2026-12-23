@@ -1,29 +1,18 @@
-import { QueryClient } from '@tanstack/query-core'
-import { createCollection } from '@tanstack/db'
-import { describe, expect, vi } from 'vitest'
-import fc from 'fast-check'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import {
-  differs,
-  oracleProperty,
-  pass,
-} from '../../db/tests/oracle-property.js'
-import { createLiveQueryWindowController } from '../../db/src/live-query-window-controller.js'
-import { createCursorPager, queryCollectionOptions } from '../src/index.js'
-import {
-  createFixture,
-  observeRows,
-} from './cursor-pagination-integration-fixture.js'
-import { expectedWindow } from './cursor-pagination/model-oracle.js'
-import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
-import type { Row } from './cursor-pagination/model-oracle.js'
-
 /**
  * # Does opaque pagination refine a real live-query window?
+ *
+ * This oracle owns the opaque cursor pager's promise through a real
+ * QueryCollection and live-query window, checked on the window controller's
+ * snapshots and ready publications and on the Collection's rows and row
+ * caches. It owns `src/cursor-pagination.ts#createCursorPager` and
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * controller.fetchNextPage()                 // → the window equals the full-relation window for its page count, with exact hasNextPage
+ * collection.utils.writeInsert(row)          // → rows and compatible row caches change surgically; page Query and pager rows unchanged, after eager load
+ * collection.utils.refetch()                 // → the window and hasNextPage keep their prior values, after the backend changed
+ * queryClient.invalidateQueries({ queryKey }) // → the window equals the full-relation window before it grows
+ * ```
  *
  * This is the end-to-end path: QueryClient -> QueryCollection -> query graph ->
  * shared window controller. The visible window and `hasNextPage` must match the
@@ -43,6 +32,31 @@ import type { Row } from './cursor-pagination/model-oracle.js'
  * then chooses the explicit offset for its local reader.
  * Each tie filter has its own opaque backend sequence, just like the prefix.
  */
+import { QueryClient } from '@tanstack/query-core'
+import { createCollection } from '@tanstack/db'
+import { describe, expect, vi } from 'vitest'
+import fc from 'fast-check'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import {
+  differs,
+  oracleProperty,
+  pass,
+} from '../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../db/tests/oracle-config.js'
+import { createLiveQueryWindowController } from '../../db/src/live-query-window-controller.js'
+import { createCursorPager, queryCollectionOptions } from '../src/index.js'
+import {
+  createFixture,
+  observeRows,
+} from './cursor-pagination-integration-fixture.js'
+import { expectedWindow } from './cursor-pagination/model-oracle.js'
+import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
+import type { Row } from './cursor-pagination/model-oracle.js'
+
 const matrix = [0, 1, 9, 20].flatMap((count) =>
   [2, 5].flatMap((backendSize) =>
     [3, 7].flatMap((pageSize) =>
@@ -276,8 +290,9 @@ describe(`cursor adapter through production pagination`, () => {
   // and row-cache data with the fold, then checks that the page Query retains
   // its prior state and the pager retains its original rows. Fixed seed
   // 20261012 and random campaigns use the same property and 50-run budget.
-  // Replay one shrink directly with TANSTACK_DB_ORACLE_SEED, _PATH, and
-  // _PROPERTY=cursor-pagination.manual-write.
+  // Each cache shape is its own law, with the cell id
+  // `cursor-pagination.manual-write.<wrapped|unwrapped>.<nested|flat>`; a
+  // failure prints the Replay: line that replays its shrink.
   describe.each([
     { wrapped: false, nested: false },
     { wrapped: false, nested: true },
@@ -286,7 +301,12 @@ describe(`cursor adapter through production pagination`, () => {
     `manual cache shape wrapped=$wrapped nested=$nested`,
     ({ wrapped, nested }) => {
       oracleProperty({
-        id: manualWriteProperty,
+        // One law per cache shape, each with its own cell id.
+        id: oracleCellId(
+          manualWriteProperty,
+          wrapped ? `wrapped` : `unwrapped`,
+          nested ? `nested` : `flat`,
+        ),
         law: {
           statement: `Direct writes update eager Collection rows and compatible row caches surgically while preserving page state and pager rows.`,
           authority: `queryCollectionOptions direct-write contract; cursor-pagination/README.md`,

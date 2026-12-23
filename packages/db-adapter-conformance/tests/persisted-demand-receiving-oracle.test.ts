@@ -1,4 +1,24 @@
-/** Each session opens a new file-backed SQLite connection and a fresh SDK. */
+/**
+ * This oracle owns the promise, for six sync adapters through SQLite
+ * persistence, that an exact ordered demand which settled online with durable
+ * rows can settle offline from them, checked on the live query after storage
+ * closes and reopens. It owns the Query, Electric, PowerSync, TrailBase,
+ * Convex and Supabase collection options entries and
+ * `../db-sqlite-persistence-core/src/persisted.ts`, listed in `owns` below.
+ *
+ * ```ts
+ * const window = createLiveQueryCollection((q) => q.from({ row: collection }).orderBy(({ row }) => row.rank, `asc`).limit(2))
+ * window.preload() // → settles from its saved rows after a reopen, during its own wait or upstream failure, when it settled online before
+ *                  // → does not settle from saved rows, when only an overlapping, unfinished, failed or never-requested demand came before
+ * ```
+ *
+ * Each session opens a new file-backed SQLite connection and a fresh SDK.
+ *
+ * The shared registration in `persisted-demand-receiving-oracle-suite.ts`
+ * states the law, grammar and check. This receiver runs each adapter's actual
+ * SDK over controlled provider input with `node:sqlite` storage in a fresh
+ * temporary directory; the Supabase receiver also crosses Realtime events.
+ */
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'

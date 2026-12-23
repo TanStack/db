@@ -1,4 +1,13 @@
 /**
+ * This oracle owns `hash`'s promise over value graphs that mix objects,
+ * arrays, Map keys, Map values, Sets, and symbol keys, checked on each call's
+ * digest or rejection. It owns `src/hashing/hash.ts#hash`.
+ *
+ * ```ts
+ * hash(root) // → rejects, on the first and on a repeated attempt, when a cycle through any carrier is reachable
+ * hash(root) // → the digest of the unfolded tree, when the graph is acyclic, shared nodes or not
+ * ```
+ *
  * Reachable mixed-carrier cycles reject on both serial hash attempts. An
  * acyclic shared graph agrees with its independently unfolded tree. The
  * established structural-value law covers six recursive carriers, one to six

@@ -1,4 +1,19 @@
 /**
+ * This oracle owns the complete-snapshot promise of a Convex Collection,
+ * checked on its typed entries, status and health after each delivery. It owns
+ * `src/index.ts#convexCollectionOptions`, and for `select` refusal
+ * `src/options.ts#createConvexOptions` and `src/subscription.ts#subscribeQuery`.
+ *
+ * ```ts
+ * createCollection(convexCollectionOptions({ client, query, queryArgs, getKey }))
+ *   // → exactly the latest valid result's keyed rows: missing keys deleted, missing fields gone
+ *   // → a result with duplicate keys rejected whole: the last valid rows stay, with a sync error
+ *   // → numeric key 1 and string key '1' stay distinct rows
+ * createCollection(convexCollectionOptions({ ...config, select }))
+ *   // → a select that throws publishes no prefix; before readiness the run ends, and reload recovers it
+ *   // → a select that throws after readiness reports a recoverable failure that the next valid result clears
+ * ```
+ *
  * A Collection mirrors the complete keyed rows of its latest valid Convex
  * query result, as promised by docs/collections/convex-collection.md. Missing
  * keys delete rows, missing fields disappear, and duplicate keys reject the

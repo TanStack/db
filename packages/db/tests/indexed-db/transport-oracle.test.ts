@@ -1,4 +1,16 @@
 /**
+ * This oracle owns how IndexedDB Collections on one store converge through
+ * cross-tab notifications, checked on each Collection's rows, a fresh restore,
+ * and the durable rows after every notification is delivered. It owns
+ * `createCollection`, `executeTransaction`, `createIndexedDB`, and
+ * `indexedDBCollectionOptions`.
+ *
+ * ```ts
+ * source.utils.clearObjectStore(); receiver.insert(later) // → every Collection, a restore and disk keep `later`, whatever order the notifications arrive in
+ * source.utils.importData([row]); receiver.insert(later)  // → every Collection, a restore and disk hold `row` and `later`
+ * sender.update(key, draft) or sender.delete(key)         // → after repeated delivery, every Collection shows that one edit, with or without stored versions
+ * ```
+ *
  * Controlled transport contract, complementing persistence-oracle.test.ts.
  * Disjoint accepted writes commute: after delivering every notification, both
  * Collections and a fresh restore equal their union. Duplicate notifications

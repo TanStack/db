@@ -1,4 +1,19 @@
 /**
+ * This oracle owns PowerSync's eager live-source promise over real local
+ * SQLite: readiness, rows and field values, change publications, failure
+ * identity, restart and resource release, checked on the Collection at each
+ * publication checkpoint. It owns `src/powersync.ts#powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * collection.preload()          // → status 'loading' until the first complete read applies, then 'ready' with those rows
+ *                               // → rejects with the failure value by identity, when the load fails before ready
+ * database.writeTransaction(fn) // → one change publication: the rows after that commit, string, integer, float, boolean and Date values intact
+ * collection.cleanup()          // → releases the change watcher once
+ * collection.preload()          // → after cleanup, a fresh sync run with no rows until its own first read
+ * ```
+ *
+ * The full laws live in `db-adapter-conformance/src/eager-live-source-oracle.ts`.
+ *
  * The shared eager-source model independently judges the original status,
  * health, rows, field values, event-fold and every publication checkpoint.
  * PowerSync runs over real local SQLite through @powersync/node. Its typed

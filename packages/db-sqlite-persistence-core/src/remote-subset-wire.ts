@@ -64,6 +64,7 @@ export type RemoteSubsetWireCursor = {
   whereFrom: RemoteSubsetWireExpression
   whereCurrent: RemoteSubsetWireExpression
   lastKey?: string | number
+  boundary?: RemoteSubsetWireValue
 }
 
 /** The complete data portion transported by a remote-subset request. */
@@ -544,6 +545,7 @@ function projectCursor(
     `whereFrom`,
     `whereCurrent`,
     `lastKey`,
+    `boundary`,
   ])
   const projected: RemoteSubsetWireCursor = state.validateOnly
     ? (source as RemoteSubsetWireCursor)
@@ -578,6 +580,11 @@ function projectCursor(
       )
     }
     if (!state.validateOnly) projected.lastKey = lastKey.value
+  }
+  const boundary = readDataProperty(source, `boundary`, `${path}.boundary`)
+  if (boundary.present) {
+    const result = projectWireValue(boundary.value, `${path}.boundary`, state)
+    if (!state.validateOnly) projected.boundary = result
   }
   return projected
 }
@@ -813,11 +820,18 @@ function projectWireRecord(
   return projected
 }
 
-function projectNumber(value: unknown, path: string): number {
-  if (typeof value !== `number` || !Number.isSafeInteger(value) || value < 0) {
-    throw new RemoteSubsetWireValueError(path, `non-negative safe integer`)
+/**
+ * @internal The wire's count and offset rule, which a direct read shares: any
+ * finite non-negative integer. A live query's count can pass 2^53, and its
+ * limit plus the pending optimistic rows can reach 2^63; a count past the
+ * rows reads every row. `Number.isInteger` refuses every other value, NaN
+ * and the infinities among them.
+ */
+export function projectNumber(value: unknown, path: string): number {
+  if (!Number.isInteger(value) || (value as number) < 0) {
+    throw new RemoteSubsetWireValueError(path, `non-negative integer`)
   }
-  return value
+  return value as number
 }
 
 function readRequiredDataProperty(

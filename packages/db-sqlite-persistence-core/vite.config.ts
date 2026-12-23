@@ -18,9 +18,12 @@ const config = defineConfig({
       // Vitest still type-checks them through the project's tsc run.
       exclude: [
         `**/node_modules/**`,
-        `tests/persisted-options.test.ts`,
+        `tests/persisted-options-oracle.test.ts`,
         `tests/reserved-commit-sqlite-adapter-oracle.test.ts`,
         `tests/sqlite-boolean-arity-oracle.test.ts`,
+        `tests/sqlite-mixed-kind-order-oracle.test.ts`,
+        `tests/remote-subset-wire-cursor-oracle.test.ts`,
+        `tests/sqlite-unbindable-literal-oracle.test.ts`,
 
         `tests/collection-setup-reopen-oracle.test.ts`,
         `tests/persisted-demand-coverage-campaign-oracle.test.ts`,

@@ -1,3 +1,49 @@
+/**
+ * # Does the Electron renderer carry initial-query readiness?
+ *
+ * This oracle owns initial-query readiness in an Electron renderer, checked
+ * on a live query over an on-demand persisted Collection while the main
+ * process's `loadSubset` reply is held, after it, and after the upstream load
+ * settles. It owns `src/renderer.ts#createElectronSQLitePersistence` and
+ * `src/electron-coordinator.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection(query).preload() // → not ready and no rows while the main process's loadSubset reply is held
+ *                                            // → first ready only after the upstream load settles, with the persisted and upstream rows
+ *                                            // → status 'error', never ready, when the IPC hydration or the upstream load fails
+ * query.preload()                            // → in a follower renderer, settles only once the owner's rows are visible there
+ *                                            // → in a follower renderer, rejects and crashes the follower source, when applying the owner's commit fails there
+ * ```
+ *
+ * ARCHITECTURE.md law 10 makes a settled `loadSubset` the readiness evidence
+ * for an on-demand source, and law 7 says a successful load settles only after
+ * its rows are visible. In a renderer, the persisted wrapper hydrates the
+ * subset through the Electron IPC adapter, which reads SQLite in the main
+ * process, and then awaits the upstream source's load. The upstream never
+ * calls `markReady()`, as a progressive source would not during its full
+ * sync.
+ *
+ * The independent model below predicts, for each history, what a live query
+ * over the demanded rows shows at three checkpoints: while the main process's
+ * `loadSubset` reply is held, after that reply but before the upstream load
+ * settles, and after the upstream load settles. It knows only the rows that an
+ * earlier renderer run persisted and the outcome of each step; it knows
+ * nothing about the IPC protocol or the wrapper's internals.
+ *
+ * The history grammar crosses a fresh or reopened renderer (an earlier run
+ * persisted one local row) with the IPC hydration outcome (a reply, or a
+ * failed reply) and what follows a reply: the upstream load succeeds, fails,
+ * or the query releases its demand while the IPC hydration is in flight.
+ *
+ * The driver uses the real renderer adapter and the real main-process
+ * handler over a real SQLite file. The `ipcMain` double forwards each
+ * envelope in process and lets the driver hold or fail the `loadSubset`
+ * reply, which is the only part of the IPC transport that this law depends
+ * on. With `TANSTACK_DB_ELECTRON_E2E_ALL=1`, each envelope instead crosses a
+ * real Electron main process through the runtime bridge. The histories cover
+ * a renderer without a coordinator. A second production path below runs a follower and
+ * an owner renderer with coordinators.
+ */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -34,39 +80,6 @@ import type {
   ElectronPersistenceRequestEnvelope,
   ElectronPersistenceResponseEnvelope,
 } from '../src/protocol'
-
-/**
- * # Does the Electron renderer carry initial-query readiness?
- *
- * ARCHITECTURE.md law 10 makes a settled `loadSubset` the readiness evidence
- * for an on-demand source, and law 7 says a successful load settles only after
- * its rows are visible. In a renderer, the persisted wrapper hydrates the
- * subset through the Electron IPC adapter, which reads SQLite in the main
- * process, and then awaits the upstream source's load. The upstream never
- * calls `markReady()`, as a progressive source would not during its full
- * sync.
- *
- * The independent model below predicts, for each history, what a live query
- * over the demanded rows shows at three checkpoints: while the main process's
- * `loadSubset` reply is held, after that reply but before the upstream load
- * settles, and after the upstream load settles. It knows only the rows that an
- * earlier renderer run persisted and the outcome of each step; it knows
- * nothing about the IPC protocol or the wrapper's internals.
- *
- * The history grammar crosses a fresh or reopened renderer (an earlier run
- * persisted one local row) with the IPC hydration outcome (a reply, or a
- * failed reply) and what follows a reply: the upstream load succeeds, fails,
- * or the query releases its demand while the IPC hydration is in flight.
- *
- * The driver uses the real renderer adapter and the real main-process
- * handler over a real SQLite file. The `ipcMain` double forwards each
- * envelope in process and lets the driver hold or fail the `loadSubset`
- * reply, which is the only part of the IPC transport that this law depends
- * on. With `TANSTACK_DB_ELECTRON_E2E_ALL=1`, each envelope instead crosses a
- * real Electron main process through the runtime bridge. The histories cover
- * a renderer without a coordinator. A second production path below runs a follower and
- * an owner renderer with coordinators.
- */
 
 type Row = { id: string; group: string }
 

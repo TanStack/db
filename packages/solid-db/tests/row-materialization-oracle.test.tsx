@@ -1,4 +1,20 @@
 /**
+ * This oracle owns how Solid's `useLiveQuery` materializes its rows: unchanged
+ * row and nested values keep their identity and leave their consumers quiet,
+ * while current values follow the source, checked at settled Solid host cuts.
+ * It owns `src/useLiveQuery.ts#useLiveQuery` and
+ * `src/store-materialization.ts#createRowStore`.
+ *
+ * ```ts
+ * const rows = useLiveQuery((q) => q.from({ row: source }).select(({ row }) => ({ ...row })))
+ * rows()[0].tags[0] // → the same element object, its effects quiet, after a peer row or another field changes
+ * rows()[0].tags    // → the source's current elements, after it grows, shrinks, empties or reorders them
+ * useLiveQuery((q) => q.from({ row: source }).select(({ row }) => ({ ...row, version: version() })))
+ *                   // → the new selected value, after the signal `version` changes
+ * rows()[0].live    // → an admitted live getter's current value, without rebinding the query
+ * rows()[0]         // → own fields, `__proto__` too, with their own keys and prototype
+ * ```
+ *
  * Solid's fine-grained result contract keeps consumers of unchanged values
  * quiet. The existing Fine-grained reactivity tests establish this for scalar
  * row fields; this receiving oracle crosses nested array elements and binding

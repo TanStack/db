@@ -1,5 +1,19 @@
 // @vitest-environment node
 /**
+ * This oracle owns, for the direct PowerSync adapter under the persistence
+ * wrapper in Chromium over worker/OPFS storage, the promise that a complete
+ * eager source result replaces the persisted baseline and is durable, and
+ * that network-first fallback keeps the saved rows. It owns
+ * `powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ ...powerSyncCollectionOptions({ client, table }), persistence }))
+ *   // → after the first complete source result, the public and saved rows equal it, also when it arrived before the restore
+ *   // → that result is durable before refresh: a local-only reopen restores it
+ * persistedCollectionOptions({ ...options, initialRender: { strategy: 'network-first', networkTimeoutMs } })
+ *   // → at the deadline, before any source result, ready on the saved rows, which stay intact
+ * ```
+ *
  * Whole-table replacement receives the existing startup owner's exact judgment
  * on actual Chromium worker/OPFS. Each finite history is checked at first source
  * readiness/applied receipts, before refresh, inside refresh fulfillment, after

@@ -1,4 +1,14 @@
 /**
+ * This oracle owns the fractional key that `generateKeyBetween` returns for
+ * two bounds, checked on its return value or throw. It owns
+ * `src/operators/fractional-index.ts`.
+ *
+ * ```ts
+ * generateKeyBetween(a, b)       // → the key the former fractional-indexing package returns, when a < b or a bound is open
+ * generateKeyBetween(null, null) // → the former package's key for the open interval
+ * generateKeyBetween('a1', 'a0') // → throws, as for any equal or reversed bounds
+ * ```
+ *
  * A fractional key lies strictly between its two bounds. Equal or reversed
  * bounds contradict that request and must throw before returning a key.
  * The former fractional-indexing dependency supplies the default-alphabet

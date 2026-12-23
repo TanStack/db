@@ -1,19 +1,14 @@
 // @vitest-environment node
-import { expect } from 'vitest'
-import { IR } from '@tanstack/db'
-import { oracleProperty } from '../../db/tests/oracle-config'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import {
-  toTransportedLoadSubsetOptions,
-  validateRemoteSubsetOptions,
-} from '../src/remote-subset-wire'
-import type { LoadSubsetOptions, LoadSubsetRelation } from '@tanstack/db'
-
 /**
+ * This oracle owns how the remote subset wire treats a load with a relation
+ * hint, checked on its admission and on the request it transports. It owns
+ * `src/remote-subset-wire.ts#visitLoadSubsetOptions`.
+ *
+ * ```ts
+ * validateRemoteSubsetOptions({ where, limit: 3, relations })    // → returns
+ * toTransportedLoadSubsetOptions({ where, limit: 3, relations }) // → the same request as for { where, limit: 3 }
+ * ```
+ *
  * # A relation hint does not cross the remote subset wire
  *
  * ## Contract
@@ -32,6 +27,19 @@ import type { LoadSubsetOptions, LoadSubsetRelation } from '@tanstack/db'
  *
  * The same request without its hint states the expected transported request.
  */
+import { expect } from 'vitest'
+import { IR } from '@tanstack/db'
+import { oracleProperty } from '../../db/tests/oracle-config'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import {
+  toTransportedLoadSubsetOptions,
+  validateRemoteSubsetOptions,
+} from '../src/remote-subset-wire'
+import type { LoadSubsetOptions, LoadSubsetRelation } from '@tanstack/db'
 
 const status = new IR.Func(`eq`, [
   new IR.PropRef([`status`]),

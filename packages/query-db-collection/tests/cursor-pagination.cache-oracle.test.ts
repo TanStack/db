@@ -1,27 +1,18 @@
-import { QueryClient } from '@tanstack/query-core'
-import fc from 'fast-check'
-import { describe, expect, vi } from 'vitest'
-import { createDeferred } from '../../db/src/deferred.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import {
-  differs,
-  oracleProperty,
-  pass,
-} from '../../db/tests/oracle-property.js'
-import { createCursorPager } from '../src/index.js'
-import { rejectsAs } from '../../db/tests/calibration-rejection'
-import { createBackend } from './cursor-pagination/backend.js'
-import { expectedRows } from './cursor-pagination/model-oracle.js'
-import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
-import type { CursorPager } from '../src/index.js'
-import type { Row } from './cursor-pagination/model-oracle.js'
-
 /**
  * # When may cached cursor pages answer a later read?
+ *
+ * This oracle owns the cursor pager's cache promise over a real QueryClient:
+ * when cached Query pages may answer a later read, checked on every window
+ * that `pager.read` returns. It owns
+ * `src/cursor-pagination.ts#createCursorPager`.
+ *
+ * ```ts
+ * pager.read({ limit })                       // → the reference slice of the source snapshot that the Query cache permits
+ *                                             // → reuses cached pages while they are fresh and not invalidated or removed
+ * queryClient.invalidateQueries({ queryKey }) // → the next read follows a new source sequence
+ * queryClient.cancelQueries({ queryKey })     // → held readers reject; cached rows and later reads recover
+ * createCursorPager({ queryClient, ... })     // → inherited maxPages and select defaults never truncate a window or move its offset
+ * ```
  *
  * Cached pages belong to one query key and one immutable backend sequence.
  * Fresh reads may reuse them. Invalidation, expiry, or garbage collection
@@ -39,6 +30,28 @@ import type { Row } from './cursor-pagination/model-oracle.js'
  * Window values, cache publication, browser Query fetches, and QueryCollection
  * integration have separate owners in oracle-coverage.md.
  */
+import { QueryClient } from '@tanstack/query-core'
+import fc from 'fast-check'
+import { describe, expect, vi } from 'vitest'
+import { createDeferred } from '../../db/src/deferred.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import {
+  differs,
+  oracleProperty,
+  pass,
+} from '../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../db/tests/oracle-config.js'
+import { createCursorPager } from '../src/index.js'
+import { rejectsAs } from '../../db/tests/calibration-rejection'
+import { createBackend } from './cursor-pagination/backend.js'
+import { expectedRows } from './cursor-pagination/model-oracle.js'
+import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
+import type { CursorPager } from '../src/index.js'
+import type { Row } from './cursor-pagination/model-oracle.js'
 
 const scope = { group: undefined, descending: false }
 const fixedSeed = 1_779_014
@@ -413,7 +426,8 @@ describe(`cursor cache lifecycle`, () => {
     [`key`, `both`],
   ] as const)(`defaults %s %s`, (level, mode) => {
     oracleProperty({
-      id: `cursor-pagination.defaults`,
+      // One law per level and mode, each with its own cell id.
+      id: oracleCellId(`cursor-pagination.defaults`, level, mode),
       law: {
         ...cacheLaw,
         statement: `Inherited maxPages and select defaults cannot truncate a pager's requested window or move its offset origin.`,
@@ -502,7 +516,8 @@ describe(`cursor cache lifecycle`, () => {
     `cancel %s`,
     (phase) => {
       oracleProperty({
-        id: `cursor-pagination.cancellation`,
+        // One law per phase, each with its own cell id.
+        id: oracleCellId(`cursor-pagination.cancellation`, phase),
         law: {
           ...cacheLaw,
           statement: `Cancellation rejects held readers and fences late delivery while preserving cached rows and later recovery.`,

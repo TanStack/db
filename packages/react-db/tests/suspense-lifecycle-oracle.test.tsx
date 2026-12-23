@@ -1,4 +1,17 @@
 /**
+ * This oracle owns what a `useLiveSuspenseQuery` binding shows for its
+ * current initial attempt, checked on the Suspense fallback, rows and
+ * ErrorBoundary error after each React step. It owns
+ * `src/DbProvider.tsx#DbProvider` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * useLiveSuspenseQuery(query)  // → the fallback, then the rows, of the current initial attempt
+ *                              // → throws an Error to the ErrorBoundary, when the first source load fails
+ *                              // → keeps its data, when the source fails after readiness
+ *                              // → a new attempt that no old rejection replaces, after cleanup or a replacement client request
+ * ```
+ *
  * A Suspense binding owes the current initial attempt's fallback, rows or error.
  * Its first source failure reaches the ErrorBoundary as an Error (original Error
  * identity, otherwise wrapped cause); a failure after readiness keeps the data.
@@ -44,7 +57,7 @@ import {
   expectUnorderedRows,
 } from '../../db/tests/conformance/result-laws'
 import { atOracleCheckpoint } from '../../db/tests/oracle-failure-fidelity'
-import { oracleProperty } from '../../db/tests/oracle-config'
+import { oracleCellId, oracleProperty } from '../../db/tests/oracle-config'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -930,7 +943,12 @@ describe(`Suspense lifecycle histories`, () => {
     for (const keyed of [false, true])
       describe(`${scope}/${keyed ? `keyed` : `derived`} retry`, () => {
         oracleProperty({
-          id: `react.suspense-retry-history`,
+          // One law per scope and input form, each with its own cell id.
+          id: oracleCellId(
+            `react.suspense-retry-history`,
+            scope,
+            keyed ? `keyed` : `derived`,
+          ),
           law: {
             statement: `The current initial attempt determines fallback, rows and boundary errors; cleanup and retry retire stale failures and successful peers own independent outputs.`,
             authority: `docs/guides/error-handling.md Suspense and Error Boundaries, hook JSDoc and shared conformance contract, enacted by advance and compare.`,
@@ -1112,7 +1130,8 @@ describe(`Suspense lifecycle histories`, () => {
   for (const scope of [`none`, `provider`] as const)
     describe(`${scope} preload restart`, () => {
       oracleProperty({
-        id: `react.suspense-preload-restart-history`,
+        // One law per scope, each with its own cell id.
+        id: oracleCellId(`react.suspense-preload-restart-history`, scope),
         law: {
           statement: `Cleanup and restart replace the query-only preload obligation; its retired rejection cannot replace the new pending or ready view.`,
           authority: `The existing supplied-query preload cleanup contract, enacted by advance and compare.`,
@@ -1938,7 +1957,12 @@ for (const scope of [`none`, `provider`, `explicit`] as const)
   for (const keyed of [false, true])
     describe(`co-mounted siblings/${scope}/${keyed}`, () => {
       oracleProperty({
-        id: `react.suspense-siblings`,
+        // One law per scope and input form, each with its own cell id.
+        id: oracleCellId(
+          `react.suspense-siblings`,
+          scope,
+          keyed ? `keyed` : `derived`,
+        ),
         law: {
           statement: `Co-mounted current attempts make retry progress, own exclusive outputs and retain private page and health observations independently of their peer.`,
           authority: `The shared conformance exclusive output/window laws, observer hydration failure-ending-seed law, and current-attempt model advance/compare.`,

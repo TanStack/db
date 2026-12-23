@@ -1,4 +1,18 @@
 /**
+ * This oracle owns the RC versioning functions' promise over a release
+ * sequence, checked after every action on the package versions, dependency
+ * protocols, consumed changeset IDs, and changelog attribution. It owns
+ * `scripts/version-packages.mjs#seedFirstCandidate`, `#versionDuringRc`, and
+ * `#versionOnRcExit`.
+ *
+ * ```ts
+ * await seedFirstCandidate() // → each candidate package starts at 1.0.0-rc.1, in prerelease mode
+ *                            // → the original workspace bytes, and then a successful retry, after a failed seed write, pre entry, or changelog write
+ * await versionDuringRc()    // → a patch turns 1.0.0-rc.1 into 1.0.0-rc.1.1; a minor or major turns 1.0.0-rc.1.2 into 1.0.0-rc.2
+ *                            // → each changeset consumed once, and a stable package on ordinary semver
+ * await versionOnRcExit()    // → each candidate becomes 1.0.0, and a stable package applies only its still-pending changesets
+ * ```
+ *
  * An RC release is a sequence, not an isolated version-string calculation.
  * The shared independent ledger states the authority and finite grammar.
  * This receiver runs real Changesets pre entry/exit and the production version
@@ -327,6 +341,11 @@ async function receiveFailure(history, observe) {
 // enumeration supplies stable exact-case titles, data checks, and determinism.
 oracleProperty({
   id: 'scripts.release-version',
+  owns: [
+    `scripts/version-packages.mjs#seedFirstCandidate`,
+    `scripts/version-packages.mjs#versionDuringRc`,
+    `scripts/version-packages.mjs#versionOnRcExit`,
+  ],
   law: {
     statement:
       'Release versioning and publication refine the independent ledger at every original observation cut.',
@@ -353,6 +372,7 @@ oracleProperty({
 // enumeration supplies stable exact-case titles, data checks, and determinism.
 oracleProperty({
   id: 'scripts.release-seed-failure',
+  owns: [`scripts/version-packages.mjs#seedFirstCandidate`],
   law: {
     statement:
       'Release versioning and publication refine the independent ledger at every original observation cut.',

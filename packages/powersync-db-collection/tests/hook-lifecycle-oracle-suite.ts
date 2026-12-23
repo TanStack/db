@@ -1,4 +1,20 @@
-/** Generated Node and browser receiving paths share one native hook judgment. */
+/**
+ * This oracle owns native PowerSync's promise for the work its load hooks
+ * return, checked on load settlement, rows, health and cleanup calls over
+ * real local SQLite. It owns the production entry that each receiving host
+ * passes as `owns`.
+ *
+ * ```ts
+ * collection.preload()                                 // → rejects, when onLoad throws or rejects
+ *                                                      // → admits the initial SQLite read, when onLoad succeeds
+ * subscription.requestSnapshot({ onLoadSubsetResult }) // → rejects that attempt and keeps the ready source's health, when onLoadSubset fails
+ *                                                      // → settles only after its rows' applied receipts, when onLoadSubset succeeds
+ * collection.cleanup()                                 // → waits for a pending hook and calls the cleanup it returns once
+ * subscription.unsubscribe()                           // → admits no rows and calls the returned cleanup once, when its onLoadSubset is pending
+ * ```
+ *
+ * Generated Node and browser receiving paths share one native hook judgment.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
   hookHistoryArb,

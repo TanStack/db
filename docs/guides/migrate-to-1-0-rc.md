@@ -388,6 +388,41 @@ discards its rows. For a closed IndexedDB connection, create a new connection
 and affected Collections. See
 [When a Collection crashes](./error-handling.md#when-a-collection-crashes).
 
+## Handle a disabled query's undefined result
+
+A live query whose input returns `null` or `undefined` is disabled. In every
+framework adapter, a disabled query now has `data`, `state` and `collection`
+`undefined`, and `isEnabled` is `false`. Before, the Vue, Solid, Svelte and
+Angular adapters returned `[]`, an empty `Map` and `null`, and had no
+`isEnabled` field.
+
+In React and Preact:
+
+```ts nocheck
+const { data, isEnabled } = useLiveQuery((q) =>
+  userId ? q.from({ todos }) : null,
+)
+const count = data?.length ?? 0 // data is undefined while userId is empty
+```
+
+In Vue, `data` is a computed ref, and in Solid the result is an accessor:
+
+```ts nocheck
+// Vue
+const { data } = useLiveQuery(
+  (q) => (userId.value ? q.from({ todos }) : null),
+  [userId],
+)
+const count = computed(() => data.value?.length ?? 0)
+
+// Solid
+const todosQuery = useLiveQuery((q) => (userId() ? q.from({ todos }) : null))
+const count = () => todosQuery()?.length ?? 0
+```
+
+Check `isEnabled`, or read `data` with optional chaining, wherever a query can
+be disabled.
+
 ## Prepare SSR data explicitly
 
 An ordinary server hook can render empty/loading state without preloading.
@@ -489,9 +524,9 @@ Use TanStack Query Core
   the run's first `markReady()`, use `reportError(error)` while retrying, and
   `reportHealthy()` on recovery. Both throw before the run is ready or after
   `fail()`. Use `reportHealthy(error)` to clear just one reported failure if
-  other independent failures remain. Stop the run's work after `fail()`; later
-  writes and health reports are invalid. Repeated `markReady()` and `fail()`
-  calls in the same run do nothing.
+  other independent failures remain. Stop the run's work after `fail()`: a later
+  health report throws, and a write it still makes applies. Repeated
+  `markReady()` and `fail()` calls in the same run do nothing.
 - Track readiness inside each `sync` invocation. During a reload,
   `collection.status` still describes the previous run and cannot tell you
   whether the new run has reached its first ready.

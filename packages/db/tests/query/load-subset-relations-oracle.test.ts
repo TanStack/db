@@ -1,4 +1,21 @@
 /**
+ * This oracle owns the relation hint that a joined-filter window sends to
+ * `loadSubset`, checked on the live query's rows and on the options that reach
+ * the root collection. It owns `src/query/compiler/order-by.ts#processOrderBy`,
+ * `src/query/ir-stable-identity.ts#getLoadSubsetDemandKey`,
+ * `src/query/live/collection-subscriber.ts#subscribeToOrderedChanges` and
+ * `src/query/live/ordered-source-loader.ts#loadMore`.
+ *
+ * ```ts
+ * q.from({ seek }).leftJoin({ owner }, onOwnerId).where(({ owner }) => eq(owner.active, true)).orderBy(rank).limit(4)
+ *   // → loadSubset gets relations: [{ quantifier: 'some', collectionId: owner.id, on, where }]
+ *   // → the same rows, whether loadSubset applies or ignores the hint
+ *   // → loadSubset gets no relations, when a filter on both sides cannot be a relation, or when windows with different joined filters share the source
+ *   // → loadSubset gets no relations, when the root is a subquery
+ * getLoadSubsetDemandKey({ relations }) // → a key that differs from the same load without the hint
+ * owner.update(id, (draft) => { draft.active = true }) // → the window with the new row, and no relations on any load while the write is pending
+ * ```
+ *
  * # A joined-filter window forwards its filter as a relation hint
  *
  * ## Contract

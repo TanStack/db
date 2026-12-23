@@ -1,4 +1,19 @@
 /**
+ * This suite owns an Electric Collection's promise over a shape whose WHERE
+ * clause has a subquery: it holds the posts of active users, checked on its
+ * entries and change callbacks after each authored step, in eager, on-demand
+ * and progressive sync. Its consumer passes the owned code as `owns`
+ * (`src/electric.ts#createElectricSync` and `src/tag-index.ts`).
+ *
+ * ```ts
+ * createCollection(electricCollectionOptions({ shapeOptions: { params: { where: `"userId" IN (SELECT id FROM users WHERE "isActive" = true)` } }, syncMode }))
+ * collection.entries()               // → exactly the owned posts whose user is active, each under its own key
+ * UPDATE users SET "isActive" = true  // → that user's posts move in
+ * UPDATE users SET "isActive" = false // → that user's posts move out, and a later snapshot does not re-include them
+ * DELETE FROM posts WHERE id = $1     // → the post leaves the Collection
+ * collection.subscribeChanges(cb)     // → its change callbacks reconstruct its rows
+ * ```
+ *
  * Tags Test Suite
  *
  * Tests Electric collection tag behavior with subqueries
@@ -72,19 +87,17 @@ function assertOwnedPosts(actual: Array<CapturedPost>, expected: Array<Post>) {
 // independent model; it does not read the provider's subquery parser or
 // output.
 //
-// Owns no production entry. The suite judges the collection adapter that its
-// consuming package runs it against (electric.e2e.test.ts), but that consumer
-// declares no `owns` either, so the gap report counts none of this suite's
-// kills. The coverage map records this as a follow-up under
-// "Shared e2e suites".
+// The suite judges the collection adapter that its consuming package runs it
+// against (electric-moves-oracle.e2e.test.ts). That consumer passes its own
+// production entries as `owns`, which the suite forwards unchanged.
 const movesLaw = {
   statement: `A Collection over a shape whose WHERE clause has a subquery holds exactly the history's owned posts whose owning user is active in its authored row and activity commands, each under its own key, and its change callbacks reconstruct its rows.`,
   authority: `Electric shape subqueries: a row moves into or out of \`"userId" IN (SELECT id FROM users WHERE "isActive" = true)\` when its parent's activity changes; the change-notification law of notification-laws-oracle.ts.`,
   limits: `Eight authored histories per sync mode, against real Postgres and Electric. Only the rows that a history owns are compared; Electric's tags are not observed.`,
 }
 
-// The replay manifest reads each property id from this module, so the ids
-// are written out, one per sync mode.
+// One property id per sync mode, so a failure's printed replay line names
+// the mode that failed.
 const movesPropertyIds = {
   eager: `collection-e2e.moves.eager`,
   'on-demand': `collection-e2e.moves.on-demand`,
@@ -103,7 +116,11 @@ interface MoveHistory {
   observe: (collection: MoveCollection) => () => void
 }
 
-export function createMovesTestSuite(getConfig: () => Promise<TagsTestConfig>) {
+export function createMovesTestSuite(
+  getConfig: () => Promise<TagsTestConfig>,
+  /** The consuming adapter's production entries, forwarded to oracleProperty. */
+  { owns }: { owns: ReadonlyArray<string> },
+) {
   describe(`Moves Suite`, () => {
     let usersTable: string
     let postsTable: string
@@ -1050,6 +1067,7 @@ export function createMovesTestSuite(getConfig: () => Promise<TagsTestConfig>) {
         )
         oracleProperty({
           id: movesPropertyIds[syncMode],
+          owns,
           law: movesLaw,
           histories: moveHistories.map(({ name }) => name),
           label: (name) => name,

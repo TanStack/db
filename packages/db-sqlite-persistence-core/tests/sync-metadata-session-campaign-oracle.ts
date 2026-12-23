@@ -1,3 +1,23 @@
+/**
+ * This module states four shared sync metadata session properties that the
+ * persisted and SQLite receivers register, checked on source metadata reads,
+ * consumer rows, and durable metadata at every checkpoint of every peer
+ * production path. Each receiver passes its `owns` list: `src/persisted.ts`,
+ * and `src/sqlite-core-adapter.ts` on the SQLite receiver.
+ *
+ * ```ts
+ * client.hydrate(seed); begin(); write({ type: 'insert', value }); begin(); write({ type: 'insert', value }); commit() // → the equal inner re-insert keeps the metadata in this tab without making it durable
+ * write({ type: 'update' }) and equal write({ type: 'insert' }) across keys, then a peer's named or full-reload notice // → tab-local and durable metadata stay distinct
+ * commit() while the adapter's storage read is held // → metadata kept through application, abandonment, and failed-load recovery
+ * a peer's named notice after a full-reload notice  // → newer seed metadata kept for the keys it names
+ * ```
+ *
+ * Both receiving drivers run the same generated properties. The shared
+ * oracle owns its histories, completed-state classifier and comparison;
+ * each host supplies its unchanged runHistory and the production code it
+ * owns. Each property registers its fixed-seed and random campaigns, and
+ * replays through the framework's own selection.
+ */
 import { oracleProperty, violation } from '../../db/tests/oracle-property'
 import {
   completedSeedReinsertReloadRegime,
@@ -31,13 +51,6 @@ import type {
 } from '../../db/tests/sync-metadata-session-oracle'
 import type { OwedSessionRun, SessionRun } from './sync-metadata-session-runs'
 
-/**
- * Both receiving drivers run the same generated properties. The shared
- * oracle owns its histories, completed-state classifier and comparison;
- * each host supplies its unchanged runHistory and the production code it
- * owns. Each property registers its fixed-seed and random campaigns, and
- * replays through the framework's own selection.
- */
 const productionPaths = [
   persistedPeerGrammar,
   persistedPeerFullGrammar,

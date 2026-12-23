@@ -1,4 +1,18 @@
 /**
+ * This oracle owns a paginated Convex Collection's baseline promises across
+ * reload, deferred acceptance and hydration, checked on the source rows and
+ * every publication. It owns `src/options.ts#createConvexOptions`,
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions` and
+ * `src/pagination.ts#subscribePages`.
+ *
+ * ```ts
+ * source.reload()                         // → keeps the accepted source rows until the new run supplies evidence
+ * loadSubset({ limit })                   // → establishes the requested prefix only after its rows apply, without unrelated successor work
+ * dbClient.applyCollectionChunk({ rows }) // → a later coherent exhausted result reconciles the hydrated keys
+ *                                         // → cannot replace a value a retained provider range supplies
+ * whenSyncAccepted(receipt)               // → every accepted callback revision applies in FIFO order
+ * ```
+ *
  * Reload keeps accepted source rows until the new run supplies evidence.
  * A finite lazy answer establishes its leading prefix, not the unread suffix.
  * Authority: glossary reload/source snapshot, LoadSubsetFn/SyncAppliedReceipt,

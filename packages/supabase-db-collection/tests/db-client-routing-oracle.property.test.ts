@@ -1,4 +1,19 @@
 /**
+ * This oracle owns how a Supabase Collection descriptor materializes through a
+ * DbClient and how its sync run holds and releases resources, checked on the
+ * rows, keys and QueryClient observers and mounts when ready and after
+ * cleanup. It owns `src/db.ts#supabaseCollectionOptions`.
+ *
+ * ```ts
+ * new DbClient({ queryClient }).collection(collectionOptions(supabaseCollectionOptions(config))).preload()
+ *   // → reads through the DbClient's QueryClient; with none, the configured queryClient or a server default
+ *   // → every row, converted by `parse` and keyed by `keys`, also when the provider caps its pages
+ * queryOnce((q) => q.from({ row: collection }).orderBy(({ row }) => row.title))
+ *   // → rows in the Collection's defaultStringCollation order
+ * db.cleanup()          // → releases the run's Realtime channel, cache observer and QueryClient mount
+ * collection.preload()  // → rejects with the cause and releases the run's mount and subscriptions, when synchronous startup fails
+ * ```
+ *
  * A descriptor reads through its DbClient's QueryClient dependency. With no
  * dependency the configured client or the server default can serve the run.
  * Cleaning up the DbClient releases the observers and Realtime channel that

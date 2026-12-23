@@ -1,11 +1,20 @@
 // @vitest-environment node
-import { vi } from 'vitest'
-import { differs, oracleProperty, pass } from '../oracle-config.js'
-import { withOracleCleanup } from '../oracle-cleanup.js'
-import { createDeferred } from '../../src/deferred.js'
-import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
-
 /**
+ * This oracle owns how an ordered live query and an ordered Effect start while
+ * the on-demand ordered loader module is still loading or fails to load,
+ * checked on `preload()`, the Collection's rows and status, `setWindow`, and
+ * the Effect's callbacks. It owns `src/query/live/on-demand-runtime.ts`,
+ * `src/query/live/collection-subscriber.ts`, `src/query/effect.ts`, and
+ * `CollectionConfigBuilder.setWindow`.
+ *
+ * ```ts
+ * createEffect({ query, onEnter, onSourceError }) // → onSourceError once and no onEnter, when the loader import fails
+ * createLiveQueryCollection(query).preload()       // → rejects, when the loader import fails
+ *                                                  // → resolves with its rows, for a new query after the import can load
+ * live.preload(); live.toArray                     // → its rows and 'ready' at once, only when the loader is available and the source answers with a literal
+ * live.utils.setWindow({ limit: 2 })               // → settles after its window is public; rejects on loader refusal or cleanup
+ * ```
+ *
  * A failed required runtime is an initial acquisition failure. The ordered
  * Effect reports it once and releases its source before its first publication.
  * A live query's preload rejects. Either receiver can start again after the
@@ -15,6 +24,12 @@ import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
  * then either rejects the import or retires the consumer. The model uses
  * consumer lifetime and whether the failure reached that consumer.
  */
+import { vi } from 'vitest'
+import { differs, oracleProperty, pass } from '../oracle-config.js'
+import { withOracleCleanup } from '../oracle-cleanup.js'
+import { createDeferred } from '../../src/deferred.js'
+import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
+
 const receivers = ['effect', 'live query', 'speculation alone'] as const
 const histories = receivers.flatMap((receiver) =>
   (receiver === 'speculation alone' ? [true] : [false, true]).flatMap(

@@ -1,4 +1,17 @@
 /**
+ * This oracle owns how an adapter-owned ordered list query moves its window
+ * when its outer limit or offset changes, checked at each framework driver's
+ * settled cut. It owns the hook that each framework's conformance suite passes
+ * to `registerWindowHistoryOracle` as `owns`.
+ *
+ * ```ts
+ * useLiveQuery((q) => q.from({ row }).orderBy(({ row }) => row.rank).offset(2).limit(2)) // → the rows of a full sort, filter and slice of the source
+ *                                                                                        // → the same live-query Collection, when only the outer offset or limit changed
+ *                                                                                        // → a new live-query Collection, when the plan changed
+ *                                                                                        // → its last settled page while a move is pending; only the latest requested window publishes
+ * source.insert(row)                                                                     // → the current page stays live
+ * ```
+ *
  * An outer limit/offset change moves the existing window. It does not replace
  * the live-query Collection or recompile its upstream plan (maintainer decision,
  * 2026-10-30, issue #2291). This extends the recompilation law in contract.ts.
@@ -22,7 +35,7 @@
 import fc from 'fast-check'
 import { describe, expect } from 'vitest'
 import { atOracleCheckpoint } from '../oracle-failure-fidelity'
-import { oracleProperty, oracleRuns } from '../oracle-config'
+import { oracleCellId, oracleProperty, oracleRuns } from '../oracle-config'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -627,18 +640,22 @@ function windowHistoryProperty(
 // Each registration runs the same grammar and comparison with a fixed and fresh
 // seed. Reach belongs to one driver and input form; one framework cannot supply
 // another's missing witness. Replay goes directly to the requested campaign.
-export function registerWindowHistoryOracle(driver: LiveQueryDriver) {
+export function registerWindowHistoryOracle(
+  driver: LiveQueryDriver,
+  // The framework hook this driver mounts, forwarded to every property.
+  { owns }: { owns: ReadonlyArray<string> },
+) {
   describe(`window history :: ${driver.name}`, () => {
-    registerPeerWindowOracle(driver)
-    if (driver.mountKeyedControllable) registerImmutableKeyOracle(driver)
+    registerPeerWindowOracle(driver, owns)
+    if (driver.mountKeyedControllable) registerImmutableKeyOracle(driver, owns)
     // Disabled input is legal only for ordinary bindings that accept keys.
     for (const receiver of driver.mountKeyedControllable &&
     !driver.features?.suspendsUntilReady
       ? [driver]
       : [])
-      registerKeyedAdmissionOracle(receiver)
-    registerPendingWindowOracle(driver)
-    registerPublicationWindowOracle(driver)
+      registerKeyedAdmissionOracle(receiver, owns)
+    registerPendingWindowOracle(driver, owns)
+    registerPublicationWindowOracle(driver, owns)
     for (const nested of [false, true])
       for (const keyed of driver.mountKeyedControllable
         ? [false, true]
@@ -670,7 +687,12 @@ export function registerWindowHistoryOracle(driver: LiveQueryDriver) {
             // the arbitrary cannot take these authored inputs back, so one
             // enumerated property replays each example per campaign name.
             oracleProperty({
-              id: windowHistoryProperty(driver, `window-history-fixed`),
+              owns,
+              // One law per input form, each with its own cell id.
+              id: oracleCellId(
+                windowHistoryProperty(driver, `window-history-fixed`),
+                form,
+              ),
               law: {
                 statement: `An adapter-owned outer page move retains its Collection; a changed plan replaces it, and source writes keep the current page live.`,
                 authority: `conformance/contract.ts query identity and committed-window laws; maintainer window decision 2026-10-30 and independent-output decision 2026-11-03.`,
@@ -712,7 +734,11 @@ export function registerWindowHistoryOracle(driver: LiveQueryDriver) {
               timeout: oracleRuns(30000),
             })
             oracleProperty({
-              id: windowHistoryProperty(driver, `window-history`),
+              owns,
+              id: oracleCellId(
+                windowHistoryProperty(driver, `window-history`),
+                form,
+              ),
               law: {
                 statement: `An adapter-owned outer page move retains its Collection; a changed plan replaces it, and source writes keep the current page live.`,
                 authority: `conformance/contract.ts query identity and committed-window laws; maintainer window decision 2026-10-30 and independent-output decision 2026-11-03.`,
@@ -980,8 +1006,12 @@ async function checkPendingWindowHistory(
       )
   })
 }
-function registerPendingWindowOracle(driver: LiveQueryDriver) {
+function registerPendingWindowOracle(
+  driver: LiveQueryDriver,
+  owns: ReadonlyArray<string>,
+) {
   oracleProperty({
+    owns,
     id: windowHistoryProperty(driver, `pending-window-history`),
     law: {
       statement: `A pending window keeps its last settled page and only the latest requested window may publish after held acquisitions settle.`,
@@ -1209,8 +1239,12 @@ async function checkPublicationWindowHistory(
     )
   })
 }
-function registerPublicationWindowOracle(driver: LiveQueryDriver) {
+function registerPublicationWindowOracle(
+  driver: LiveQueryDriver,
+  owns: ReadonlyArray<string>,
+) {
   oracleProperty({
+    owns,
     id: windowHistoryProperty(driver, `publication-window-history`),
     law: {
       statement: `A declarative page move requested from a source-publication callback settles on the retained Collection with the new ordered page.`,
@@ -1376,7 +1410,10 @@ async function checkPeerWindowHistory(
     reach.reach(`peer survives retirement`)
   })
 }
-function registerPeerWindowOracle(driver: LiveQueryDriver) {
+function registerPeerWindowOracle(
+  driver: LiveQueryDriver,
+  owns: ReadonlyArray<string>,
+) {
   const peerStates = [
     `independent outputs`,
     `declarative isolation`,
@@ -1385,6 +1422,7 @@ function registerPeerWindowOracle(driver: LiveQueryDriver) {
     `peer survives retirement`,
   ] as const
   oracleProperty({
+    owns,
     id: windowHistoryProperty(driver, `peer-window-history`),
     law: {
       statement: `Equal independent inputs own distinct Collections; declarative and imperative moves retain their own page and an independent peer survives retirement.`,
@@ -1528,7 +1566,10 @@ async function checkKeyedAdmission(
     reach.reach(`changed key`)
   })
 }
-function registerKeyedAdmissionOracle(driver: LiveQueryDriver) {
+function registerKeyedAdmissionOracle(
+  driver: LiveQueryDriver,
+  owns: ReadonlyArray<string>,
+) {
   // Disabled inputs remain limited to the original ordinary keyed receivers.
   const admissionStates = [
     `initial disabled`,
@@ -1537,6 +1578,7 @@ function registerKeyedAdmissionOracle(driver: LiveQueryDriver) {
     `changed key`,
   ] as const
   oracleProperty({
+    owns,
     id: windowHistoryProperty(driver, `keyed-admission`),
     law: {
       statement: `A disabled input admits no plan; enabling it admits the current plan even under the same key, and later equal or changed keys govern invalidation.`,
@@ -1775,7 +1817,10 @@ async function checkImmutableKeyHistory(
     }
   })
 }
-function registerImmutableKeyOracle(driver: LiveQueryDriver) {
+function registerImmutableKeyOracle(
+  driver: LiveQueryDriver,
+  owns: ReadonlyArray<string>,
+) {
   const keyStates = [
     `same key object`,
     `fresh outer array`,
@@ -1787,6 +1832,7 @@ function registerImmutableKeyOracle(driver: LiveQueryDriver) {
     `return to earlier key`,
   ] as const
   oracleProperty({
+    owns,
     id: windowHistoryProperty(driver, `immutable-key-history`),
     law: {
       statement: `Immutable equal key trees retain the admitted query independently of proposed predicates; changed nested values admit the changed query.`,
