@@ -362,8 +362,12 @@ class Partition {
       PartitionGroup,
       Array<ChangeMessage<Row, string | number>>
     >()
-    // Ordered groups' keys before their first deep-equal replacement.
-    const orders = new Map<PartitionGroup, Array<string | number>>()
+    // Ordered groups' keys before their first deep-equal replacement with
+    // another place in the order, and those replacements.
+    const orders = new Map<
+      PartitionGroup,
+      { keys: Array<string | number>; replaced: Set<unknown> }
+    >()
     const record = (
       group: PartitionGroup,
       change: ChangeMessage<Row, string | number>,
@@ -395,14 +399,20 @@ class Partition {
       }
       if (next !== undefined) {
         const group = this.group(next)
-        const existed = group.rows.has(change.key)
+        const held = group.rows.get(change.key)
+        const existed = held !== undefined
         if (
           existed &&
-          this.compareRows &&
           isSilentReplacement(change) &&
-          !orders.has(group)
-        )
-          orders.set(group, Array.from(group.rows.keys()))
+          this.compareRows?.(held, change.value)
+        ) {
+          let order = orders.get(group)
+          if (!order) {
+            order = { keys: Array.from(group.rows.keys()), replaced: new Set() }
+            orders.set(group, order)
+          }
+          order.replaced.add(change)
+        }
         group.rows.set(change.key, change.value)
         record(
           group,
@@ -414,18 +424,22 @@ class Partition {
         )
       }
     }
-    // Replacements that change a group's order are visible, judged once the
-    // whole batch is in.
-    for (const [group, keys] of orders) {
-      if (Array.from(group.rows.keys()).every((key, at) => key === keys[at]))
+    // Replacements that change the order of the rows a group kept are visible,
+    // judged once the whole batch is in.
+    for (const [group, { keys, replaced }] of orders) {
+      const before = new Set(keys)
+      const kept = keys.filter((key) => group.rows.has(key))
+      if (
+        Array.from(group.rows.keys())
+          .filter((key) => before.has(key))
+          .every((key, at) => key === kept[at])
+      )
         continue
       touched.set(
         group,
         touched
           .get(group)!
-          .map((change) =>
-            isSilentReplacement(change) ? { ...change } : change,
-          ),
+          .map((change) => (replaced.has(change) ? { ...change } : change)),
       )
     }
     for (const [group, groupChanges] of touched) {
