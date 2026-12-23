@@ -4,12 +4,14 @@ import { afterAll, beforeAll } from 'vitest'
 import { registerLocalMutationSchema } from '../../db-sqlite-persistence-core/tests/sync-metadata-schema-local-mutation-oracle'
 import { startAdapterChromium } from '../tests/adapter-chromium-host'
 import type {} from './sync-metadata-schema-factory.opfs'
+import { realHostBases } from '../../db/tests/real-host-budget'
 
 let host: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
 beforeAll(async () => {
   host = await startAdapterChromium({
     entry: `/packages/browser-db-sqlite-persistence/e2e/sync-metadata-schema-factory.opfs.html`,
     ready: `runLocalMutationSchemaOPFS`,
+    prebuilt: process.env.TANSTACK_DB_CHROMIUM_DEV_PAGES !== `1`,
   })
 }, 120_000)
 afterAll(async () => {
@@ -17,6 +19,7 @@ afterAll(async () => {
 }, 120_000)
 registerLocalMutationSchema({
   property: `sync-metadata-session.opfs-schema-local-mutation`,
+  bases: realHostBases(),
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts#PersistedCollectionRuntime.persistCollectionMutationsUnsafe`,
     `../db-sqlite-persistence-core/src/broadcast-coordinator.ts`,

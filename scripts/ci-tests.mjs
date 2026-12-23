@@ -291,6 +291,48 @@ const packageJobs = {
     receiver(`e2e/query-rejected-write-cutoff-oracle.browser.test.ts`), // 91
     receiver(`e2e/adapter-persisted-demand-acceptance-oracle.browser.test.ts`), // 29
   ],
+  // The follower-composition receivers, at their PR budget of one base per
+  // constructed history (packages/db/tests/real-host-budget.ts; the nightly
+  // workflow runs these groups with the full budget). Seconds are one at a
+  // time on an Arca Arclet with prebuilt pages, packed to about 1,750 each.
+  'adapter-browser-7': [
+    receiver(`e2e/sync-metadata-session-oracle.browser.test.ts`, `histories`), // 840
+    receiver(`e2e/sync-metadata-session-oracle.browser.test.ts`, `fixed`), // 449
+    receiver(
+      `e2e/sync-metadata-session-oracle.browser.test.ts`,
+      `calibrations`,
+    ), // 332
+    receiver(`e2e/sync-metadata-schema-local-mutation-oracle.browser.test.ts`), // 46
+    receiver(`e2e/opfs-request-order-oracle.browser.test.ts`), // 35
+  ],
+  'adapter-browser-8': [
+    receiver(
+      `e2e/sync-metadata-cache-lineage-oracle.browser.test.ts`,
+      `calibrations`,
+    ), // 896
+    receiver(`e2e/sync-metadata-session-oracle.browser.test.ts`, `random`), // 445
+    receiver(
+      `e2e/sync-metadata-cache-lineage-oracle.browser.test.ts`,
+      `histories`,
+    ), // 285
+    receiver(`e2e/electric-resume-authority-sdk-oracle.browser.test.ts`), // 141
+  ],
+  'adapter-browser-9': [
+    receiver(`e2e/sync-metadata-recreation-oracle.browser.test.ts`), // 781
+    receiver(`tests/follower-rotation-opfs-oracle.test.ts`), // 644
+    receiver(`e2e/sync-metadata-cache-lineage-oracle.browser.test.ts`, `fixed`), // 148
+    receiver(
+      `e2e/sync-metadata-cache-lineage-oracle.browser.test.ts`,
+      `random`,
+    ), // 147
+  ],
+  'adapter-browser-10': [
+    receiver(`e2e/reload-reconciliation-oracle.browser.test.ts`), // 631
+    receiver(`e2e/atomic-subset-reload-oracle.browser.test.ts`), // 371
+    receiver(`e2e/sync-metadata-schema-factory-oracle.browser.test.ts`), // 258
+    receiver(`e2e/electric-source-delivery-sdk-oracle.browser.test.ts`), // 249
+    receiver(`e2e/sync-metadata-cleanup-lineage-oracle.browser.test.ts`), // 247
+  ],
 }
 
 const root = fileURLToPath(new URL(`../`, import.meta.url))

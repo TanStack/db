@@ -2,6 +2,7 @@
 import { afterAll, beforeAll } from 'vitest'
 import { registerMetadataRecreation } from '../../db-sqlite-persistence-core/tests/sync-metadata-recreation-campaign-oracle'
 import { recreationVariants } from '../../db-sqlite-persistence-core/tests/sync-metadata-recreation-history-oracle'
+import { realHostBases } from '../../db/tests/real-host-budget'
 import { receiveElectronScenario } from './atomic-subset-reload-electron-driver'
 import { createMetadataElectronFixture } from './sync-metadata-electron-fixture'
 import type { MetadataRecreationResult } from '../../db-sqlite-persistence-core/tests/sync-metadata-recreation-record'
@@ -14,6 +15,7 @@ beforeAll(async () => {
 afterAll(() => fixture?.close())
 registerMetadataRecreation({
   property: `sync-metadata-session.electron-recreation`,
+  bases: realHostBases(),
   owns: [
     `src/renderer.ts`,
     `src/main.ts`,

@@ -75,17 +75,33 @@ cancellation, or a skipped matrix cannot produce a successful aggregate check.
 Other packages retain their existing coverage and typecheck configurations.
 Oracle campaigns and their run budgets are unchanged.
 
-The E2E workflow has three suite groups and six receiver groups. The suite
-groups are browser/SSR/Query (including the optional Electric suites),
-Node/Electron persistence with the OPFS fairness suite, and Cloudflare/mobile
-persistence. Each builds its dependencies once. Individual suites retain their
+The E2E workflow has three suite groups, two Electron groups and ten receiver
+groups. The suite groups are browser/SSR/Query (including the optional
+Electric suites), Node persistence with the OPFS fairness suite and the
+Electron example check, and Cloudflare/mobile persistence. The Electron
+groups run the Electron E2E files: `electron-2` names its three files in
+`.github/workflows/e2e-tests.yml`, and `electron-1` runs every other one. Each builds its dependencies once. Individual suites retain their
 serial execution where a shared database requires it. The receiver groups,
-`adapter-browser-1` to `adapter-browser-6`, run the adapter oracle Chromium
+`adapter-browser-1` to `adapter-browser-10`, run the adapter oracle Chromium
 receivers of `packages/browser-db-sqlite-persistence` as `receiver` entries of
 `scripts/ci-tests.mjs`, and the TrailBase Chromium receiver of
 `packages/trailbase-db-collection` as a config entry, one at a time, with the same remainder rule as the
 package jobs: a new receiver runs in `adapter-browser-3` without an edit. Each
-receiver group should finish in about 30 minutes, and none over 35. The final
+receiver group should finish in about 30 minutes, and none over 35.
+
+The follower-composition receivers (`adapter-browser-7` to `adapter-browser-10`
+and the Electron E2E files) are real-host runs of oracles that Node already
+runs at full budget. Decision by Kyle Mathews (GitHub KyleAMathews),
+2026-12-22: each PR runs them with a small budget, and the nightly workflow
+runs the full campaigns. A PR runs one base per constructed history
+(`realHostBases` in `packages/db/tests/real-host-budget.ts`), which still
+enters every declared state in both campaigns. Fixed histories, calibrations,
+determinism units and generated runs are unchanged. The `real-host-chromium`
+and `real-host-electron` jobs of `.github/workflows/oracle-nightly.yml` run
+the same receivers with `TANSTACK_DB_ORACLE_RUNS_MULTIPLIER=5`, which restores
+the framework's five bases and runs five times the generated budget. The
+Chromium receivers use prebuilt pages; `TANSTACK_DB_CHROMIUM_DEV_PAGES=1`
+serves the dev-server module graph instead. The final
 `Run E2E Tests` check requires all groups to succeed. Superseded runs are
 cancelled per PR. Existing Electric and mobile-runtime enablement conditions
 still apply.

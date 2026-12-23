@@ -11,6 +11,7 @@ import { registerGuardedOrderGrammar } from '../../db-sqlite-persistence-core/te
 import { registerGuardedCancellation } from '../../db-sqlite-persistence-core/tests/sync-metadata-guarded-cancellation-campaign-oracle'
 import { startAdapterChromium } from '../tests/adapter-chromium-host'
 import type {} from './sync-metadata-session.opfs'
+import { realHostBases } from '../../db/tests/real-host-budget'
 
 let host: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
 beforeAll(async () => {
@@ -25,6 +26,7 @@ afterAll(async () => {
 }, 120_000)
 registerLateJournalGrammar({
   property: `sync-metadata-session.opfs-coherent-late-journal`,
+  bases: realHostBases(),
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,
     `../db-sqlite-persistence-core/src/broadcast-coordinator.ts`,
@@ -45,6 +47,7 @@ registerLateJournalGrammar({
 })
 registerNamedDetailGrammar({
   property: `sync-metadata-session.opfs-named-detail`,
+  bases: realHostBases(),
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,
     `../db-sqlite-persistence-core/src/broadcast-coordinator.ts`,
@@ -65,6 +68,7 @@ registerNamedDetailGrammar({
 })
 registerCoherentReadGrammar({
   property: `sync-metadata-session.opfs-coherent-read`,
+  bases: realHostBases(),
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,
     `../db-sqlite-persistence-core/src/broadcast-coordinator.ts`,
@@ -85,6 +89,7 @@ registerCoherentReadGrammar({
 })
 registerGuardedOrderGrammar({
   property: `sync-metadata-session.opfs-guarded-order`,
+  bases: realHostBases(),
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,
     `../db-sqlite-persistence-core/src/broadcast-coordinator.ts`,
@@ -105,6 +110,7 @@ registerGuardedOrderGrammar({
 })
 registerGuardedCancellation({
   property: `sync-metadata-session.opfs-guarded-cancellation`,
+  bases: realHostBases(),
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts#PersistedCollectionRuntime.applyBufferedSyncTransactionUnsafe`,
     `../db-sqlite-persistence-core/src/persisted.ts#PersistedCollectionRuntime.recordDurableSourceCommit`,
@@ -127,6 +133,7 @@ registerGuardedCancellation({
 })
 registerPeerTruncateGrammar({
   property: `sync-metadata-session.opfs-peer-source-truncate`,
+  bases: realHostBases(),
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,
     `../db-sqlite-persistence-core/src/broadcast-coordinator.ts`,
@@ -147,6 +154,7 @@ registerPeerTruncateGrammar({
 })
 registerOverlapGrammar({
   property: `sync-metadata-session.opfs-overlap`,
+  bases: realHostBases(),
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,
     `src/browser-coordinator.ts`,
@@ -166,6 +174,7 @@ registerOverlapGrammar({
 })
 registerDelayedNoticeGrammar({
   property: `sync-metadata-session.opfs-delayed-notice-dropped-row`,
+  bases: realHostBases(),
   variant: `dropped-row`,
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,
@@ -187,6 +196,7 @@ registerDelayedNoticeGrammar({
 
 registerDelayedNoticeGrammar({
   property: `sync-metadata-session.opfs-delayed-notice`,
+  bases: realHostBases(),
   variant: `ordinary`,
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,
@@ -208,6 +218,7 @@ registerDelayedNoticeGrammar({
 
 registerDelayedNoticeGrammar({
   property: `sync-metadata-session.opfs-delayed-notice-informed-recovery`,
+  bases: realHostBases(),
   variant: `informed-recovery`,
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,
@@ -229,6 +240,7 @@ registerDelayedNoticeGrammar({
 
 registerDelayedNoticeGrammar({
   property: `sync-metadata-session.opfs-delayed-notice-unwritten-prefix`,
+  bases: realHostBases(),
   variant: `unwritten-prefix`,
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts`,

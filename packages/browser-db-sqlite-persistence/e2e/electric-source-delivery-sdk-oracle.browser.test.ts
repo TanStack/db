@@ -6,6 +6,7 @@ import { registerElectricResetDelivery } from '../tests/electric-reset-delivery-
 import { registerElectricGuardedAdmission } from '../../electric-db-collection/tests/electric-guarded-admission-oracle'
 import { registerElectricCausalOutage } from '../../electric-db-collection/tests/electric-causal-outage-oracle'
 import { registerElectricDelivery } from '../tests/electric-source-delivery-sdk-oracle'
+import { realHostBases } from '../../db/tests/real-host-budget'
 import type { ElectricAdmissionPlan } from '../../electric-db-collection/tests/electric-guarded-admission-oracle'
 import type {} from './electric-source-delivery-sdk.opfs'
 
@@ -14,6 +15,7 @@ beforeAll(async () => {
   browser = await startAdapterChromium({
     entry: `/packages/browser-db-sqlite-persistence/e2e/electric-source-delivery-sdk.opfs.html`,
     ready: `runElectricDelivery`,
+    prebuilt: process.env.TANSTACK_DB_CHROMIUM_DEV_PAGES !== `1`,
   })
 }, 120_000)
 afterAll(async () => {
@@ -34,6 +36,7 @@ registerElectricDelivery(
   },
   {
     id: `browser.electric-source-delivery-sdk.opfs`,
+    bases: realHostBases(),
     host: `Chromium OPFS with Browser coordination`,
     owns: [
       `src/browser-persistence.ts`,
@@ -56,6 +59,7 @@ registerElectricResetDelivery(
   },
   {
     id: `browser.electric-reset-delivery-sdk.opfs`,
+    bases: realHostBases(),
     host: `Chromium OPFS with Browser coordination`,
     owns: [
       `../electric-db-collection/src/electric.ts#electricCollectionOptions`,
@@ -70,6 +74,7 @@ registerElectricGuardedAdmission(
   },
   {
     id: `browser.electric-guarded-admission-sdk.opfs`,
+    bases: realHostBases(),
     host: `installed Electric SDK, controlled HTTP and real Chromium OPFS with two Browser coordinators`,
     owns: [
       `src/browser-persistence.ts`,
@@ -132,6 +137,7 @@ registerElectricCausalOutage(
   },
   {
     id: `browser.electric-causal-outage-sdk.opfs`,
+    bases: realHostBases(),
     host: `installed Electric SDK and real Chromium OPFS with a Browser coordinator`,
     owns: [
       `../electric-db-collection/src/electric.ts#electricCollectionOptions`,

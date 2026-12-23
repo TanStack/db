@@ -1,6 +1,7 @@
 /** Actual renderer/main/SQLite receiving for the shared lineage judgment. */
 import { afterAll, beforeAll } from 'vitest'
 import { registerMetadataCacheLineage } from '../../db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-campaign-oracle'
+import { realHostBases } from '../../db/tests/real-host-budget'
 import { createMetadataElectronFixture } from './sync-metadata-electron-fixture'
 import { receiveElectronScenario } from './atomic-subset-reload-electron-driver'
 import type { MetadataLineageResult } from '../../db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-driver'
@@ -16,6 +17,7 @@ beforeAll(async () => {
 afterAll(() => fixture?.close())
 registerMetadataCacheLineage({
   property: `sync-metadata-session.electron-cache-lineage`,
+  bases: realHostBases(),
   owns: [
     `src/renderer.ts`,
     `src/main.ts`,

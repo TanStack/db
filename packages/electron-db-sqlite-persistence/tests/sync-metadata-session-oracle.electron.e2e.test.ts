@@ -6,6 +6,7 @@ import { registerCoherentReadGrammar } from '../../db-sqlite-persistence-core/te
 import { registerLateJournalGrammar } from '../../db-sqlite-persistence-core/tests/sync-metadata-coherent-late-journal-grammar-oracle'
 import { registerDelayedNoticeGrammar } from '../../db-sqlite-persistence-core/tests/sync-metadata-delayed-notice-grammar-oracle'
 import { registerPeerTruncateGrammar } from '../../db-sqlite-persistence-core/tests/sync-metadata-peer-truncate-grammar-oracle'
+import { realHostBases } from '../../db/tests/real-host-budget'
 import { receiveElectronScenario } from './atomic-subset-reload-electron-driver'
 import { createMetadataElectronFixture } from './sync-metadata-electron-fixture'
 import type { SessionGrammarResult } from '../../db-sqlite-persistence-core/tests/sync-metadata-session-grammar-host'
@@ -23,6 +24,7 @@ beforeAll(async () => {
 afterAll(() => fixture?.close())
 registerLateJournalGrammar({
   property: `sync-metadata-session.electron-coherent-late-journal`,
+  bases: realHostBases(),
   owns: [
     `src/renderer.ts`,
     `src/main.ts`,
@@ -35,6 +37,7 @@ registerLateJournalGrammar({
 })
 registerNamedDetailGrammar({
   property: `sync-metadata-session.electron-named-detail`,
+  bases: realHostBases(),
   owns: [
     `src/renderer.ts`,
     `src/main.ts`,
@@ -47,6 +50,7 @@ registerNamedDetailGrammar({
 })
 registerCoherentReadGrammar({
   property: `sync-metadata-session.electron-coherent-read`,
+  bases: realHostBases(),
   owns: [
     `src/renderer.ts`,
     `src/main.ts`,
@@ -59,6 +63,7 @@ registerCoherentReadGrammar({
 })
 registerPeerTruncateGrammar({
   property: `sync-metadata-session.electron-peer-source-truncate`,
+  bases: realHostBases(),
   owns: [
     `src/renderer.ts`,
     `src/main.ts`,
@@ -72,6 +77,7 @@ registerPeerTruncateGrammar({
 })
 registerOverlapGrammar({
   property: `sync-metadata-session.electron-overlap`,
+  bases: realHostBases(),
   owns: [
     `src/renderer.ts`,
     `src/main.ts`,
@@ -84,6 +90,7 @@ registerOverlapGrammar({
 })
 registerDelayedNoticeGrammar({
   property: `sync-metadata-session.electron-delayed-notice-dropped-row`,
+  bases: realHostBases(),
   variant: `dropped-row`,
   owns: [
     `src/renderer.ts`,
@@ -98,6 +105,7 @@ registerDelayedNoticeGrammar({
 
 registerDelayedNoticeGrammar({
   property: `sync-metadata-session.electron-delayed-notice`,
+  bases: realHostBases(),
   variant: `ordinary`,
   owns: [
     `src/renderer.ts`,
@@ -112,6 +120,7 @@ registerDelayedNoticeGrammar({
 
 registerDelayedNoticeGrammar({
   property: `sync-metadata-session.electron-delayed-notice-informed-recovery`,
+  bases: realHostBases(),
   variant: `informed-recovery`,
   owns: [
     `src/renderer.ts`,
@@ -126,6 +135,7 @@ registerDelayedNoticeGrammar({
 
 registerDelayedNoticeGrammar({
   property: `sync-metadata-session.electron-delayed-notice-unwritten-prefix`,
+  bases: realHostBases(),
   variant: `unwritten-prefix`,
   owns: [
     `src/renderer.ts`,

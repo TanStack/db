@@ -119,6 +119,7 @@ export function registerMetadataRecreation({
   roles = [0, 1],
   realPeer = true,
   coldRestore = true,
+  bases,
   receive,
 }: {
   property: string
@@ -127,6 +128,8 @@ export function registerMetadataRecreation({
   roles?: ReadonlyArray<0 | 1 | undefined>
   realPeer?: boolean
   coldRestore?: boolean
+  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
+  bases?: number
   receive: (
     history: MetadataRecreationHistory,
     fault?: RecreationFault,
@@ -279,6 +282,7 @@ export function registerMetadataRecreation({
       limits: `Two keys, independent nested commits, bounded repeated metadata sets and updates; each registrar states its actual host and supported reset/fresh-run boundary. No response loss or recovery gap is authored here.`,
     },
     histories: {
+      bases,
       arbitrary,
       runs: 8,
       fixedSeeds: [2220042],

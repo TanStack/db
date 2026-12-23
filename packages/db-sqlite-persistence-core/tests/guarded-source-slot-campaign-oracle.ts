@@ -23,7 +23,7 @@ const sameRows = (
 
 export function registerGuardedSourceSlot(
   receive: (history: GuardCollisionHistory) => Promise<GuardCollisionResult>,
-  options: { id: string; owns: Array<string> },
+  options: { id: string; owns: Array<string>; bases?: number },
 ) {
   oracleProperty({
     id: options.id,
@@ -34,6 +34,7 @@ export function registerGuardedSourceSlot(
     },
     owns: options.owns,
     histories: {
+      bases: options.bases,
       arbitrary: guardCollisionHistory,
       fixedSeeds: [50077],
       runs: 12,

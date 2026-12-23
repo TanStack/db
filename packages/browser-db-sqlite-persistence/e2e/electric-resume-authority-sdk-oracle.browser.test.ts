@@ -8,12 +8,14 @@ import {
 import { startAdapterChromium } from '../tests/adapter-chromium-host'
 import { registerElectricPrefixAuthority } from '../tests/electric-prefix-authority-oracle'
 import type {} from './electric-resume-authority.opfs'
+import { realHostBases } from '../../db/tests/real-host-budget'
 
 let browser: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
 beforeAll(async () => {
   browser = await startAdapterChromium({
     entry: `/packages/browser-db-sqlite-persistence/e2e/electric-resume-authority.opfs.html`,
     ready: `runElectricSeedContinuation`,
+    prebuilt: process.env.TANSTACK_DB_CHROMIUM_DEV_PAGES !== `1`,
   })
 }, 120_000)
 afterAll(async () => {
@@ -22,6 +24,7 @@ afterAll(async () => {
 
 registerSeedContinuationProperty({
   id: `browser.electric-seed-continuation-sdk.opfs`,
+  bases: realHostBases(),
   owns: [
     `src/browser-persistence.ts`,
     `../db-sqlite-persistence-core/src/persisted.ts`,
@@ -68,6 +71,7 @@ registerElectricPrefixAuthority(
   },
   {
     id: `browser.electric-prefix-authority-sdk.opfs`,
+    bases: realHostBases(),
     host: `real Chromium OPFS and Browser coordinator`,
     owns: [
       `src/browser-persistence.ts`,
@@ -92,6 +96,7 @@ registerGuardedSourceSlot(
   },
   {
     id: `sqlite-resume.guarded-source-slot.opfs`,
+    bases: realHostBases(),
     owns: [
       `src/wa-sqlite-driver.ts`,
       `src/opfs-database.ts`,

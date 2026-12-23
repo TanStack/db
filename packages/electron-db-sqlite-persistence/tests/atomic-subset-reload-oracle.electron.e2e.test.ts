@@ -15,6 +15,7 @@ import {
   atomicSubsetReloadRetirementOptions,
 } from '../../db-sqlite-persistence-core/tests/atomic-subset-reload-campaign-oracle'
 import { oracleProperty } from '../../db/tests/oracle-property'
+import { realHostBases } from '../../db/tests/real-host-budget'
 import { receiveAtomicSubsetReloadElectron } from './atomic-subset-reload-electron-driver'
 import type { AtomicReloadHistory } from '../../db-sqlite-persistence-core/tests/atomic-subset-reload-oracle'
 
@@ -73,6 +74,7 @@ const retirementOptions = atomicSubsetReloadRetirementOptions(receive)
 
 oracleProperty({
   ...options,
+  histories: { ...options.histories, bases: realHostBases() },
   check: options.check,
   id: `persistence.atomic-subset-reload-electron`,
   owns: [
@@ -85,6 +87,7 @@ oracleProperty({
 
 oracleProperty({
   ...retirementOptions,
+  histories: { ...retirementOptions.histories, bases: realHostBases() },
   check: retirementOptions.check,
   id: `persistence.atomic-subset-reload-retirement-electron`,
   owns: [

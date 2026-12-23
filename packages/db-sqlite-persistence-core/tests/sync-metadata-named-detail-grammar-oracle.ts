@@ -138,11 +138,14 @@ const stateOf = (profile: NamedProfile) =>
 export function registerNamedDetailGrammar({
   property,
   owns,
+  bases,
   host,
   receive,
 }: {
   property: string
   owns: Array<string>
+  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
+  bases?: number
   /** The receiving host, for the law's limits. */
   host: string
   receive: (request: SessionGrammarRequest) => Promise<SessionGrammarResult>
@@ -156,6 +159,7 @@ export function registerNamedDetailGrammar({
     },
     owns,
     histories: {
+      bases,
       // The constructions reuse these same profile objects.
       arbitrary: fc.record({
         profile: fc.noShrink(fc.constantFrom(...profiles)),

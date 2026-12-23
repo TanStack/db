@@ -149,11 +149,14 @@ export function checkLocalMutation(
 export function registerLocalMutationSchema({
   property,
   owns,
+  bases,
   host,
   receive,
 }: {
   property: string
   owns: Array<string>
+  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
+  bases?: number
   host: string
   receive: (h: LocalMutationHistory) => Promise<LocalMutationResult>
 }) {
@@ -169,6 +172,7 @@ export function registerLocalMutationSchema({
       limits: `${host}, one local-only Collection ID, one stale insert or update, two schemas; the rejected Collection's later status and public rows are not judged.`,
     },
     histories: {
+      bases,
       // The constructions reuse these same profile objects.
       arbitrary: fc.record({
         resolution: fc.noShrink(

@@ -18,7 +18,7 @@ type Observation = Awaited<ReturnType<typeof recordElectricResetDelivery>>
 
 export function registerElectricResetDelivery(
   run: (history: ElectricResetDelivery) => Promise<Observation>,
-  setup: { id: string; host: string; owns: Array<string> },
+  setup: { id: string; host: string; owns: Array<string>; bases?: number },
 ) {
   const cuts = [`interrupt`, `complete`] as const
   oracleProperty({
@@ -30,6 +30,7 @@ export function registerElectricResetDelivery(
       limits: `Installed SDK with authored HTTP replies and real ${setup.host}; one managed on-demand Collection, no optimizer or SDK changes.`,
     },
     histories: {
+      bases: setup.bases,
       arbitrary: fc.record({
         name: fc.string({ minLength: 1, maxLength: 8 }),
         next: fc.noShrink(fc.constantFrom(...cuts)),

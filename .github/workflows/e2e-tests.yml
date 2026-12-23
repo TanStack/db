@@ -22,6 +22,8 @@ jobs:
           [
             browser,
             desktop,
+            electron-1,
+            electron-2,
             cloud-mobile,
             supabase,
             adapter-browser-1,
@@ -30,6 +32,10 @@ jobs:
             adapter-browser-4,
             adapter-browser-5,
             adapter-browser-6,
+            adapter-browser-7,
+            adapter-browser-8,
+            adapter-browser-9,
+            adapter-browser-10,
           ]
     runs-on: ubuntu-latest
     # Browser runs provider, IndexedDB, OPFS and SSR suites sequentially.
@@ -81,7 +87,7 @@ jobs:
           build
 
       - name: Build desktop dependencies
-        if: matrix.group == 'desktop'
+        if: matrix.group == 'desktop' || startsWith(matrix.group, 'electron-')
         run: >-
           pnpm
           --filter '@tanstack/node-db-sqlite-persistence...'
@@ -240,11 +246,24 @@ jobs:
           cd packages/node-db-sqlite-persistence
           pnpm exec vitest --config vitest.e2e.config.ts --run
 
+      # The Electron E2E files run in two groups of their own, at the PR budget
+      # of their real-host receivers (packages/db/tests/real-host-budget.ts).
+      # electron-2 names its files; electron-1 runs every other one, so a new
+      # Electron E2E file runs there without an edit.
       - name: Run Electron SQLite persisted collection E2E tests
-        if: matrix.group == 'desktop'
+        if: startsWith(matrix.group, 'electron-')
+        working-directory: packages/electron-db-sqlite-persistence
+        env:
+          ELECTRON_SECOND_GROUP: >-
+            tests/reload-class-oracle.electron.e2e.test.ts
+            tests/sync-metadata-recreation-oracle.electron.e2e.test.ts
+            tests/atomic-subset-reload-oracle.electron.e2e.test.ts
         run: |
-          cd packages/electron-db-sqlite-persistence
-          pnpm exec vitest --config vitest.e2e.config.ts --run
+          if [ "$TEST_GROUP" = electron-2 ]; then
+            pnpm exec vitest --config vitest.e2e.config.ts --run $ELECTRON_SECOND_GROUP
+          else
+            pnpm exec vitest --config vitest.e2e.config.ts --run $(for file in $ELECTRON_SECOND_GROUP; do printf -- '--exclude=%s ' "$file"; done)
+          fi
 
       - name: Check Electron example SQLite native module
         if: matrix.group == 'desktop'

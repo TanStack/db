@@ -25,10 +25,13 @@ import type { MetadataLineageHistory } from './sync-metadata-cache-lineage-oracl
 export function registerMetadataCacheLineage({
   property,
   owns,
+  bases,
   receive,
 }: {
   property: string
   owns: ReadonlyArray<string>
+  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
+  bases?: number
   receive: (history: MetadataLineageHistory) => Promise<MetadataLineageResult>
 }) {
   const constructed = metadataLineageProfilesForReach.map((profile) => {
@@ -186,6 +189,7 @@ export function registerMetadataCacheLineage({
       limits: `Two numeric keys, one passive peer claim/coordinator rather than a second public Collection, partial/full on-demand sources, one rotation and bounded repeated metadata writes. Held-response/read/application cleanup is a separate receiving obligation and is not claimed here.`,
     },
     histories: {
+      bases,
       arbitrary: metadataLineageArbitrary,
       runs: 8,
       fixedSeeds: [20561207],

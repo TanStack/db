@@ -49,7 +49,7 @@ export function registerElectricPrefixAuthority(
   driver: (
     history: PrefixAuthorityHistory,
   ) => Promise<ElectricPrefixAuthorityResult>,
-  options: { id: string; host: string; owns: Array<string> },
+  options: { id: string; host: string; owns: Array<string>; bases?: number },
 ) {
   oracleProperty({
     id: options.id,
@@ -60,6 +60,7 @@ export function registerElectricPrefixAuthority(
       limits: `Installed SDK and controlled HTTP on ${options.host}. Peer journal edges are applied through real SQLite; raw DELETE is an invariant witness. Source proof calls are observed separately from the direct proof. A raw corruption may fail loudly; no automatic-recovery promise is added.`,
     },
     histories: {
+      bases: options.bases,
       arbitrary: fc.record({
         loss: fc.noShrink(fc.constantFrom(...prefixLosses)),
         key: fc.string({ minLength: 1, maxLength: 8 }),

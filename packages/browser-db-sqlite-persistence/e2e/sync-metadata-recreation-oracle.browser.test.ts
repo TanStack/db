@@ -5,12 +5,14 @@ import { registerMetadataRecreation } from '../../db-sqlite-persistence-core/tes
 import { recreationVariants } from '../../db-sqlite-persistence-core/tests/sync-metadata-recreation-history-oracle'
 import { startAdapterChromium } from '../tests/adapter-chromium-host'
 import type {} from './sync-metadata-session.opfs'
+import { realHostBases } from '../../db/tests/real-host-budget'
 
 let host: Awaited<ReturnType<typeof startAdapterChromium>> | undefined
 beforeAll(async () => {
   host = await startAdapterChromium({
     entry: `/packages/browser-db-sqlite-persistence/e2e/sync-metadata-session.opfs.html`,
     ready: `runMetadataRecreationOPFS`,
+    prebuilt: process.env.TANSTACK_DB_CHROMIUM_DEV_PAGES !== `1`,
   })
 }, 120_000)
 afterAll(async () => {
@@ -18,6 +20,7 @@ afterAll(async () => {
 }, 120_000)
 registerMetadataRecreation({
   property: `sync-metadata-session.opfs-recreation`,
+  bases: realHostBases(),
   owns: [
     `../db-sqlite-persistence-core/src/persisted.ts#PersistedCollectionRuntime.applyCommittedTx`,
     `../db-sqlite-persistence-core/src/persisted.ts#PersistedCollectionRuntime.processCommittedTxUnsafe`,

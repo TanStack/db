@@ -242,10 +242,13 @@ function freshRefusalControl(result: SchemaFactoryResult) {
 export function registerSchemaFactory({
   property,
   owns,
+  bases,
   receive,
 }: {
   property: string
   owns: ReadonlyArray<string>
+  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
+  bases?: number
   receive: (
     h: SchemaFactoryHistory,
     fault?: SchemaFactoryCaptureFault,
@@ -335,6 +338,7 @@ export function registerSchemaFactory({
       limits: `Eager Collections, one same/new schema resolution, one late operation and one fresh continuation; two keys and bounded scalar/record payloads. Each registered host supplies its actual factory. No OPFS/Electron, cache rotation, expired-claim or provider claim follows from native execution alone.`,
     },
     histories: {
+      bases,
       arbitrary,
       runs: 8,
       fixedSeeds: [2220052],

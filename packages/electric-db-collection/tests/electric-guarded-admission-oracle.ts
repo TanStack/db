@@ -574,6 +574,8 @@ export function registerElectricGuardedAdmission(
     id: string
     host: string
     owns: Array<string>
+    /** Bases per constructed history (`realHostBases` for a real-host receiver). */
+    bases?: number
     // The same receiver, except that each real teardown step fails after it
     // runs. A host that can inject those failures supplies this receiver and
     // the reports it owes, one per failed step.
@@ -595,6 +597,7 @@ export function registerElectricGuardedAdmission(
     },
     owns: options.owns,
     histories: {
+      bases: options.bases,
       arbitrary: fc.record({
         // These dimensions name the constructed receiving premise. Shrinking
         // may simplify row data, but must not relabel a paged failure as one

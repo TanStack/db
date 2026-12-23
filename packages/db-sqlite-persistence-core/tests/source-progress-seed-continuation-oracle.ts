@@ -352,11 +352,14 @@ export const seedContinuationReceivingCalibrations: ReadonlyArray<SeedContinuati
 export function registerSeedContinuationProperty({
   id,
   owns,
+  bases,
   driver,
   calibrations = [],
 }: {
   id: string
   owns: ReadonlyArray<string>
+  /** Bases per constructed history (`realHostBases` for a real-host receiver). */
+  bases?: number
   driver: SeedContinuationDriver
   /** Receiver-specific checker controls, run beside the shared ones. */
   calibrations?: ReadonlyArray<SeedContinuationCalibration>
@@ -370,6 +373,7 @@ export function registerSeedContinuationProperty({
       limits: `One eager row, two integer fields and one partial successor; receiving paths are established separately by their drivers.`,
     },
     histories: {
+      bases,
       arbitrary: seedContinuationHistory,
       runs: 8,
       fixedSeeds: [2220043],

@@ -47,7 +47,7 @@ const stateFor = (plan: ElectricDelivery) =>
 
 export function registerElectricDelivery(
   receive: (plan: ElectricDelivery) => Promise<ElectricDeliveryObservation>,
-  options: { id: string; host: string; owns: Array<string> },
+  options: { id: string; host: string; owns: Array<string>; bases?: number },
 ) {
   oracleProperty({
     id: options.id,
@@ -58,6 +58,7 @@ export function registerElectricDelivery(
     },
     owns: options.owns,
     histories: {
+      bases: options.bases,
       arbitrary: fc.record({
         first: fc.string({ minLength: 1, maxLength: 8 }),
         second: fc.string({ minLength: 1, maxLength: 8 }),

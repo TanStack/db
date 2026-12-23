@@ -221,10 +221,13 @@ function progressDuringOrdinaryRead(result: CancellationResult) {
 export function registerGuardedCancellation({
   property,
   owns,
+  bases,
   receive,
 }: {
   property: string
   owns: ReadonlyArray<string>
+  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
+  bases?: number
   receive: (history: CancellationHistory) => Promise<CancellationResult>
 }) {
   const constructed = cancellationProfiles.map((profile) => {
@@ -370,6 +373,7 @@ export function registerGuardedCancellation({
       limits: `Two source keys, one guarded delivery, one optional successor, both elected roles and partial/full/on-demand receiving paths. Source inputs are authored; no actual provider, lost writer outcome, lifecycle replacement, or cache rotation is claimed.`,
     },
     histories: {
+      bases,
       arbitrary: cancellationHistoryArbitrary,
       runs: 8,
       fixedSeeds: [2220051],

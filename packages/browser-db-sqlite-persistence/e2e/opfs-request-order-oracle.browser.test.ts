@@ -21,6 +21,7 @@ beforeAll(async () => {
     entry: `/e2e/opfs-request-order.opfs.html`,
     ready: `opfsRequestOrderReady`,
     root: resolve(import.meta.dirname, `..`),
+    prebuilt: process.env.TANSTACK_DB_CHROMIUM_DEV_PAGES !== `1`,
   })
 })
 afterAll(async () => {

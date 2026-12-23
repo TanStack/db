@@ -88,10 +88,13 @@ function relabelRuns(
 export function registerMetadataCleanupLineage({
   property,
   owns,
+  bases,
   receive,
 }: {
   property: string
   owns: ReadonlyArray<string>
+  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
+  bases?: number
   receive: (
     history: MetadataCleanupLineageHistory,
   ) => Promise<MetadataCleanupLineageResult>
@@ -203,6 +206,7 @@ export function registerMetadataCleanupLineage({
       limits: `One on-demand recovery and same-storage restart, two keys, controlled peer metadata, partial/full updates and both elected roles. No expiry/rotation or cleanup scheduling deadline. Each host supplies its actual receiving route.`,
     },
     histories: {
+      bases,
       arbitrary: cleanupLineageArbitrary,
       runs: 8,
       fixedSeeds: [20561208],

@@ -8,6 +8,7 @@ import {
   recordedAssertionJudgment,
 } from '../../db/tests/oracle-assertion-adapter'
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
+import { realHostBases } from '../../db/tests/real-host-budget'
 import { startAdapterChromium } from './adapter-chromium-host'
 import {
   followerRotationReceiverOptions,
@@ -28,6 +29,7 @@ beforeAll(async () => {
     port: Number(process.env.TANSTACK_DB_FOLLOWER_OPFS_PORT ?? 0),
     ready: `followerRotationHostReady`,
     root: resolve(import.meta.dirname, `..`),
+    prebuilt: process.env.TANSTACK_DB_CHROMIUM_DEV_PAGES !== `1`,
   })
 }, 120_000)
 afterAll(async () => {
@@ -139,6 +141,7 @@ oracleProperty({
   id: `persistence.follower-rotation-opfs`,
   owns: [`src/browser-coordinator.ts`, `src/browser-persistence.ts`],
   ...options,
+  histories: { ...options.histories, bases: realHostBases() },
   check,
 })
 
@@ -174,6 +177,7 @@ oracleProperty({
   },
   owns: [`src/opfs-worker.ts#executeSqlInWorker`],
   histories: {
+    bases: realHostBases(),
     arbitrary: contentionHistory,
     fixedSeeds: [2139],
     runs: 4,

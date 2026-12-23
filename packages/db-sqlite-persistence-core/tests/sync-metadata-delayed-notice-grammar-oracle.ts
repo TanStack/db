@@ -225,12 +225,15 @@ export const delayedRunName = (history: Profile) =>
 export function registerDelayedNoticeGrammar({
   property,
   owns,
+  bases,
   host,
   variant,
   receive,
 }: {
   property: string
   owns: Array<string>
+  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
+  bases?: number
   /** The receiving host, for the law's limits. */
   host: string
   variant: DelayedVariant
@@ -248,6 +251,7 @@ export function registerDelayedNoticeGrammar({
     },
     owns,
     histories: {
+      bases,
       arbitrary: fc.record({
         // The constructions below reuse these same profile objects, so the
         // arbitrary can take each constructed history back.

@@ -137,11 +137,14 @@ const coherentStates = paths.flatMap((path) =>
 export function registerCoherentReadGrammar({
   property,
   owns,
+  bases,
   host,
   receive,
 }: {
   property: string
   owns: Array<string>
+  /** Bases per constructed history (`realHostBases` for a real-host receiver); the framework default when absent. */
+  bases?: number
   /** The receiving host, for the law's limits. */
   host: string
   receive: (request: SessionGrammarRequest) => Promise<SessionGrammarResult>
@@ -155,6 +158,7 @@ export function registerCoherentReadGrammar({
     },
     owns,
     histories: {
+      bases,
       arbitrary: fc.record({
         path: fc.noShrink(fc.constantFrom(...paths)),
         role: fc.noShrink(fc.constantFrom(...roles)),

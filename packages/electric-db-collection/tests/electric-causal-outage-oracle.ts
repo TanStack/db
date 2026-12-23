@@ -705,7 +705,7 @@ export function registerElectricCausalOutage(
     history: CausalOutageHistory,
     fault?: CausalOutageFault,
   ) => Promise<CausalOutageRecording>,
-  options: { id: string; host: string; owns: Array<string> },
+  options: { id: string; host: string; owns: Array<string>; bases?: number },
 ) {
   const execute = async (
     history: CausalOutageHistory,
@@ -731,6 +731,7 @@ export function registerElectricCausalOutage(
     },
     owns: options.owns,
     histories: {
+      bases: options.bases,
       arbitrary: fc.record({
         hold: fc.noShrink(
           fc.constantFrom(`acceptance` as const, `application` as const),

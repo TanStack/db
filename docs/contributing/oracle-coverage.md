@@ -12881,6 +12881,42 @@ Branch repairs found by the December 17 re-runs:
   unjudged; deleted Electron harness self-tests (result-file precedence,
   spawn-refusal precedence, process-tree teardown) have no oracle law.
 
+Real-host receiver budgets (decision by Kyle Mathews, GitHub KyleAMathews,
+2026-12-22: each PR runs every real-host receiver with a small budget inside
+the E2E jobs, and a nightly workflow runs the full campaigns). This is a
+lowered per-PR budget, not a narrowed comparison: laws, checks, fixed
+histories, calibrations, determinism units and generated `runs` are unchanged.
+The receivers are the Chromium OPFS and Electron runs of oracles whose Node
+owners keep their full budget in PR CI. At full budget they cost about 6.5
+runner-hours per PR (Chromium 4.7 h with dev pages, Electron 1.6 h), so they
+never fit the E2E jobs. Each real-host base is a fresh browser context or
+Electron window with its own OPFS worker and SQLite WASM, and constructed
+histories run five bases per campaign by default.
+
+| Budget | Before | Per PR | Nightly (`TANSTACK_DB_ORACLE_RUNS_MULTIPLIER=5`) |
+| --- | ---: | ---: | ---: |
+| Bases per constructed history (`realHostBases`) | 5 | 1 | 5 |
+| Generated `runs` | as declared | as declared | 5 × declared |
+| Fixed histories, calibrations, determinism | all | all | all |
+
+Every declared state is still entered by construction in both PR campaigns,
+once instead of five times; the extra four bases of each construction run
+nightly. Receivers: the Chromium `follower-rotation-opfs`,
+`electric-source-delivery-sdk`, `electric-resume-authority-sdk`,
+`sync-metadata-session`, `schema-factory`, `schema-local-mutation`,
+`cache-lineage`, `cleanup-lineage`, `recreation`, `atomic-subset-reload` and
+`reload-reconciliation` files (`opfs-request-order` and
+`persistence.follower-rotation-opfs.sib002` are enumerated and run every
+history), and the Electron `atomic-subset-reload`, `reload-class` and
+sync-metadata files. Evidence on Arca Arclets (Chromium, prebuilt pages) and
+the laptop (Electron): every PR-size file passes. A nightly-size run of
+`opfs-schema-local-mutation` reaches each constructed state five times, as the
+run before the change did; the PR-size run reaches it once. PR-size Chromium
+seconds per file and their CI groups are in `scripts/ci-tests.mjs`
+(`adapter-browser-7` to `adapter-browser-10`). Limits: a PR can miss a defect
+that only a later base of a construction exposes; the nightly campaign owns
+that, and its failure does not block a PR.
+
 Open, not migrated (each keeps its failing check; no narrowing was made):
 
 - `ordered-work.eager-joined-gap`, random seed 1287580460, path
