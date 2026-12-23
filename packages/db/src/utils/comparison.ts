@@ -6,14 +6,6 @@ import type { CompareOptions } from '../query/builder/types'
 import type { StringCollationConfig } from '../types'
 
 /**
- * Whether a value has no IEEE-754 natural order: `NaN`, or an invalid Date
- * (whose timestamp is `NaN`). The query engine follows PostgreSQL float
- * semantics for these values — they are all equal to one another and greater
- * than every other number — so the comparator and the WHERE evaluator treat
- * them explicitly instead of letting `NaN` compare unequal to everything
- * (which has no consistent order and cannot be indexed or sorted).
- */
-/**
  * Whether an order uses a custom string collation that the provider is not
  * trusted to apply, so its rows cannot come from a provider-limited window.
  */
@@ -23,6 +15,14 @@ export function isUntrustedCustomOrder(
   return options.stringSort === `custom` && !options.trustProviderOrder
 }
 
+/**
+ * Whether a value has no IEEE-754 natural order: `NaN`, or an invalid Date
+ * (whose timestamp is `NaN`). The query engine follows PostgreSQL float
+ * semantics for these values — they are all equal to one another and greater
+ * than every other number — so the comparator and the WHERE evaluator treat
+ * them explicitly instead of letting `NaN` compare unequal to everything
+ * (which has no consistent order and cannot be indexed or sorted).
+ */
 export function isUnorderable(value: any): boolean {
   return (
     Number.isNaN(value) ||
