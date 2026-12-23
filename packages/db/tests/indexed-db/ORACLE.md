@@ -425,7 +425,7 @@ non-truncating full-row comparison. Automatic writes intentionally wait for
 their predecessor; they can no longer supply that old fixture schedule.
 
 Runtime/type tests resolve workspace source with no dependency build. The
-packed-package production path tests ESM/CJS consumers after complete builds.
+packed-package production path tests ESM consumers after complete builds.
 The review evidence and guide audit are in
 [`2026-10-05-indexeddb-xhigh.md`](../../../../docs/contributing/oracle-reviews/2026-10-05-indexeddb-xhigh.md).
 
@@ -501,11 +501,21 @@ empty durable/public rows and a healthy suffix, not Blob preservation. The runne
 attaches that limitation. The added persistent WebKit project requires successful native Blob storage
 and receives those same preservation histories. Other engines receive the full corpus.
 
-`packed-consumer.test.ts` is an integration companion, not a Collection oracle.
-It installs actual `@tanstack/db` and dependency tarballs into a temporary consumer and
-executes ESM and CommonJS persist/reopen paths. Missing-export controls prove
-workspace resolution cannot rescue missing files. `e2e/indexed-db/packed-consumer.spec.ts`
-bundles that consumer with no aliases and runs it in the three native engines.
+`packed-consumer-oracle.test.ts` receives the settled persistence contract through
+actual `@tanstack/db` and dependency tarballs. Generated string/number keys and
+scalar values cross insert, update, deletion and reopen. Its model is the authored
+row at each settled cut. A damaged packed export cannot be rescued by workspace
+resolution, and a stale-write driver fails the shared comparison.
+`portable-declarations-oracle.test.ts` generates row/key types and public call or
+assignment contexts for Node16, NodeNext and Bundler ESM consumers of the same
+tarballs. Its independent scalar-domain law predicts the compiler rejections,
+including the distinction between schema input and output. Both register fixed
+and random campaigns through `oracleProperty` with 25 runs, constructed receiving
+states and missing-state controls. The package command runs them through the gap
+check. The public barrel `src/index.ts` is their packaging boundary; the existing
+persistence owners retain Collection lifecycle coverage.
+`e2e/indexed-db/packed-consumer.spec.ts` keeps the original fixed ESM consumer
+with no aliases in all three native engines; the new generators run in Node only.
 Completed builds are reused; the ordinary runtime suite does not build or pack.
 
 The [port audit](../../../../docs/contributing/oracle-reviews/2026-10-06-indexeddb-donor-port.md)

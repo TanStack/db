@@ -111,6 +111,9 @@ export function createPackedConsumer() {
           '--offline',
           '--ignore-scripts',
           '--config.auto-install-peers=false',
+          // Calibration edits must stay in this consumer, outside pnpm's
+          // hardlinked store and any other consumer running beside it.
+          '--config.package-import-method=copy',
         ],
         { cwd: root, stdio: 'pipe' },
       )

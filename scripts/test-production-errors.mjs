@@ -85,15 +85,14 @@ assert.equal(
 )
 
 // collection/config-errors.ts is development-only: ESM production bundles
-// erase validateCollectionConfig and every diagnostic it throws. A CommonJS
-// bundle cannot drop the module, so it keeps that text, as main does.
+// erase validateCollectionConfig and every diagnostic it throws.
 const developmentOnly = [
   'collection/config-errors.ts',
   'Collection requires a "getKey" function in the config.',
 ]
 
 // Developer hints, one literal per guarded region: production bundles drop
-// every region, in both formats, because the guard folds inside each function.
+// every region because the guard folds inside each function.
 const regions = JSON.parse(
   await readFile(
     path.join(tests, 'fixtures/development-only-messages.json'),
@@ -159,13 +158,10 @@ const short = checked.filter(
 )
 assert.deepEqual(short, [], 'coded errors without a distinctive literal')
 
-// `require` consumers get the CommonJS build, so check it too.
-const cjsEntry = path.join(path.dirname(builtEntry), '../cjs/index.cjs')
-
-async function bundle(nodeEnv, entry = builtEntry) {
+async function bundle(nodeEnv) {
   const result = await build({
     stdin: {
-      contents: `export * from ${JSON.stringify(entry)}`,
+      contents: `export * from ${JSON.stringify(builtEntry)}`,
       resolveDir: root,
     },
     bundle: true,
@@ -180,23 +176,13 @@ async function bundle(nodeEnv, entry = builtEntry) {
   return result.outputFiles[0].text
 }
 
-for (const [format, entry, expected] of [
-  ['ESM', builtEntry, [...checked, developmentOnly]],
-  ['CommonJS', cjsEntry, checked],
-]) {
-  const production = await bundle('production', entry)
-  const development = await bundle('development', entry)
-  const kept = expected.filter(([, literal]) => production.includes(literal))
-  const missing = expected.filter(
-    ([, literal]) => !development.includes(literal),
-  )
-  assert.deepEqual(kept, [], `${format} production build kept full error text`)
-  assert.deepEqual(
-    missing,
-    [],
-    `${format} development build lost full error text`,
-  )
-}
+const expected = [...checked, developmentOnly]
+const production = await bundle('production')
+const development = await bundle('development')
+const kept = expected.filter(([, literal]) => production.includes(literal))
+const missing = expected.filter(([, literal]) => !development.includes(literal))
+assert.deepEqual(kept, [], 'ESM production build kept full error text')
+assert.deepEqual(missing, [], 'ESM development build lost full error text')
 console.log(
-  `production error text: ${checked.length} literals (${shared.size} shared) erased in production and kept in development, in ESM and CommonJS builds`,
+  `production error text: ${checked.length} literals (${shared.size} shared) erased in production and kept in development, in ESM builds`,
 )

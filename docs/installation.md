@@ -5,6 +5,8 @@ id: installation
 
 Each supported framework comes with its own package. Each framework package re-exports everything from the core `@tanstack/db` package.
 
+All TanStack DB packages are ESM-only. Use `import` to load them. In a CommonJS application, use dynamic `import()` instead of `require()`.
+
 ## React
 
 ```sh

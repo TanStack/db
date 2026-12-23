@@ -33,6 +33,7 @@ const config = defineConfig({
 export default mergeConfig(
   config,
   tanstackViteConfig({
+    cjs: false,
     entry: [`./src/index.ts`, `./src/main.ts`, `./src/renderer.ts`],
     srcDir: `./src`,
   }),

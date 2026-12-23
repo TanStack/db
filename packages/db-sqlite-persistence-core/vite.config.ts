@@ -53,6 +53,7 @@ const config = defineConfig({
 export default mergeConfig(
   config,
   tanstackViteConfig({
+    cjs: false,
     entry: [`./src/index.ts`, `./src/broadcast-coordinator.ts`],
     srcDir: `./src`,
   }),

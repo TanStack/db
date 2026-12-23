@@ -15,6 +15,7 @@ const config = defineConfig({
 export default mergeConfig(
   config,
   tanstackViteConfig({
+    cjs: false,
     entry: [`./src/index.ts`, `./src/react-native/index.ts`],
     srcDir: `./src`,
     externalDeps: [`react-native`, `@react-native-community/netinfo`],
