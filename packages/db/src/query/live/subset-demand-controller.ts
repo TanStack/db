@@ -39,8 +39,10 @@ export type DemandUpdate = {
  * Keeps lazy subset requests aligned with the current relation of demanded
  * keys. For on-demand sources, growth loads only new keys and churn replaces
  * fragmented coverage after the replacement applies, keeping prior coverage
- * live in the meantime. For eager non-deferred sources (all rows local),
- * newly added keys are snapshotted directly without retaining segment churn.
+ * live in the meantime, except that a segment holding a removed key releases
+ * at once (ARCHITECTURE, "Demand grouping and ownership"). For eager
+ * non-deferred sources (all rows local), newly added keys are snapshotted
+ * directly without retaining segment churn.
  */
 export class SubsetDemandController {
   private readonly states = new Map<string, DemandState>()
@@ -167,11 +169,17 @@ export class SubsetDemandController {
       return { changed: false, empty: nextKeys.size === 0, ready: true }
     }
 
+    // A removed key releases its demand at once: a segment that still holds
+    // it goes now, and its other keys are requested again.
+    const removedKeys = previous
+      ? [...previous.keys.keys()].filter((key) => !nextKeys.has(key))
+      : []
     const segments = (previous?.segments ?? []).filter(
       (segment) =>
         segment.state !== `failed` &&
         intersects(segment.keys, nextKeys) &&
-        (!segment.replaces || equalKeySets(segment.keys, nextKeys)),
+        (!segment.replaces || equalKeySets(segment.keys, nextKeys)) &&
+        !removedKeys.some((key) => segment.keys.has(key)),
     )
     const retired = (previous?.segments ?? []).filter(
       (segment) => !segments.includes(segment),
@@ -215,9 +223,7 @@ export class SubsetDemandController {
     const added = new Map(nextKeys)
     for (const segment of segments)
       for (const key of segment.keys.keys()) added.delete(key)
-    const removed = previous
-      ? [...previous.keys.keys()].some((key) => !nextKeys.has(key))
-      : false
+    const removed = removedKeys.length > 0
     const replace =
       retryReplacement || (removed && (added.size > 0 || segments.length > 1))
     const requestedKeys = replace ? nextKeys : added

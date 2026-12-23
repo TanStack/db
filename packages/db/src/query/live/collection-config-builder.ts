@@ -911,8 +911,15 @@ export class CollectionConfigBuilder<
         this.currentSyncConfig === config &&
         this.currentSyncState === syncState
 
-      // Don't run if the live query is in an error state
-      if (this.fatalQueryError) {
+      // A query whose first load failed publishes nothing, but its graph still
+      // turns source changes into lazy demand: a parent added or removed then
+      // creates or releases the child demand a restart acquires. A crashed
+      // query runs no graph.
+      const demandOnly = this.fatalQueryError
+      if (
+        demandOnly &&
+        this.liveQueryCollection?._lifecycle.status !== `error`
+      ) {
         return
       }
 
@@ -941,6 +948,7 @@ export class CollectionConfigBuilder<
             }
             if (!isCurrentSyncRun()) return
           }
+          if (demandOnly) return
           // A synchronous loader can write while this graph run is active.
           // Process that input before publishing, even if this turn began empty.
           this.loadMoreFn?.()

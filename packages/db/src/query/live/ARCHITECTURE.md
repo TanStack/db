@@ -878,6 +878,14 @@ stay private until successful publication; failure preserves the last complete
 snapshot. Query filters and routes, not demand retirement, decide which retained
 source rows belong in a query result.
 
+Lazy join demand follows the query's parent keys even while the query is in
+error after its first child load failed (maintainer decision, 2026-12-23). A
+parent added then creates its child demand: the request is made, and a later
+sync-run restart acquires it. A parent removed releases the demand that holds
+its key at once, even in error, so the restart does not acquire it; a segment
+that holds other keys is requested again for them. The query publishes no rows
+while in error, and a crashed query runs no graph.
+
 ### Cleanup, restart, and detached waiters
 
 Public cleanup first checks admission. `cleanup()` rejects with

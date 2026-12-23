@@ -6275,6 +6275,11 @@ describe(`on-demand demand grammar`, () => {
 // ---------------------------------------------------------------------------
 
 /**
+ * Authority for demand while the query is in error after a failed first load:
+ * ARCHITECTURE, "Demand grouping and ownership" (maintainer decision, 2026-12-23):
+ * a parent added then creates its child demand, which a restart acquires, and a
+ * parent removed releases its demand at once.
+ *
  * A live query that left-joins an eager parent Collection to an on-demand
  * child Collection loads the children of the parents it shows: it holds one
  * demand key per parent. The shared demand model above judges every load,
