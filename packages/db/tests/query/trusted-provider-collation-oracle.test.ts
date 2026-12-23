@@ -1,4 +1,25 @@
 /**
+ * This oracle owns how a custom string collation orders a query and decides a
+ * comparison, and when a provider may see that order, checked on the rows that
+ * a live query or snapshot publishes and on the options that reach
+ * `loadSubset`. It owns `src/utils/cursor.ts`, the collation hints in
+ * `src/query/live/utils.ts`, and the code that carries a comparison's
+ * collation through the compiler, the optimizer, index selection and provider
+ * demand identity.
+ *
+ * ```ts
+ * query.orderBy(({ row }) => row.label, { ...collation, trustProviderOrder: true }).limit(3)
+ *                                   // → loadSubset gets an order and a limit; the rows are the comparator's first 3
+ * query.orderBy(({ row }) => row.label, collation).limit(3)
+ *                                   // → loadSubset gets one read with neither; the rows are the same
+ * live.utils.setWindow({ offset: 1, limit: 1 })
+ *                                   // → the next row in order, also when the comparator ties it with the row before it
+ * query.where(({ row }) => gt(row.label, `3`, collation))
+ *                                   // → the rows whose label the comparator sorts after `3`, with or without an index
+ * query.groupBy(({ row }) => gt(row.label, `3`)).select(({ row }) => ({ over: gt(row.label, `3`, collation) }))
+ *                                   // → throws, because the group key does not carry the collation
+ * ```
+ *
  * # A custom collation that the provider applies pages through the provider
  *
  * ## Contract
