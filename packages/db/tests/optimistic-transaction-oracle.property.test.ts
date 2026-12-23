@@ -3606,21 +3606,33 @@ oracleProperty<
  * must then publish as `remote`, and the last event for the key is the one
  * checked. The rule does not depend on an unrelated pending write, so the
  * driver sometimes adds one.
+ *
+ * The other half of the law is the keep side: an optimistic insert that is
+ * still pending when the truncate arrives keeps its attribution, so the same
+ * source insert publishes as `local`. The driver then leaves the insert
+ * pending in each of the same three places, and the last event is again the
+ * one checked.
  */
 type RollbackAttributionHistory = {
   site: `truncate-listener` | `same-batch` | `after-commit`
+  rolledBack: boolean
   pendingOther: boolean
   sourceValue: number
 }
 type PublishedKeyEvent = { type: string; v: number | null; origin: unknown }
 const rollbackAttributionState = `remote write after a rolled-back local insert`
+const pendingAttributionState = `local write after a pending local insert crosses a truncate`
 
-oracleProperty<RollbackAttributionHistory, Array<PublishedKeyEvent>>({
+type RollbackAttributionExpectation =
+  | { side: `rolled-back`; published: Array<PublishedKeyEvent> }
+  | { side: `pending`; visibleOrigin: `local` }
+
+oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
   id: `optimistic-transaction.rollback-attribution`,
   law: {
-    statement: `For every optimistic insert that is rolled back, whether inside a truncate listener, in the sync batch that carries the truncate, or after its sync commit, a source insert of that key that follows publishes with $origin remote; for every optimistic insert that is still pending across a truncating sync, a source insert of that key publishes with $origin local.`,
+    statement: `For every optimistic insert that is rolled back, whether inside a truncate listener, in the sync batch that carries the truncate, or after its sync commit, a source insert of that key that follows publishes with $origin remote; for every optimistic insert that is still pending across a truncating sync, after a source insert of that key the key's visible row has $origin local, and any event that insert publishes carries $origin local.`,
     authority: `Virtual row property contract in virtual-props.ts: a failed mutation gives its queued writes no local attribution, and a source write is local only while a same-key local mutation is pending. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-22: a truncate does not end a pending local insert's attribution.`,
-    limits: `One optimistic insert on one key, rolled back once, one unrelated pending insert in some histories, and one later source insert. The source update, the unrolled-back case, and multi-key transactions are covered by other owners.`,
+    limits: `One optimistic insert on one key, either rolled back once or still pending across the truncate, one unrelated pending insert in some histories, and one later source insert. The source update and multi-key transactions are covered by other owners.`,
   },
   owns: [
     `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
@@ -3630,12 +3642,13 @@ oracleProperty<RollbackAttributionHistory, Array<PublishedKeyEvent>>({
   histories: {
     arbitrary: fc.record({
       site: fc.constantFrom(`truncate-listener`, `same-batch`, `after-commit`),
+      rolledBack: fc.boolean(),
       pendingOther: fc.boolean(),
       sourceValue: fc.integer({ min: 1, max: 50 }),
     }),
     runs: 40,
     fixedSeeds: [20261222],
-    states: [rollbackAttributionState],
+    states: [rollbackAttributionState, pendingAttributionState],
     constructed: [
       {
         name: `a remote insert after a rollback inside a truncate listener`,
@@ -3643,6 +3656,7 @@ oracleProperty<RollbackAttributionHistory, Array<PublishedKeyEvent>>({
         build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
           ...base,
           site: `truncate-listener`,
+          rolledBack: true,
         }),
       },
       {
@@ -3651,6 +3665,7 @@ oracleProperty<RollbackAttributionHistory, Array<PublishedKeyEvent>>({
         build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
           ...base,
           site: `same-batch`,
+          rolledBack: true,
         }),
       },
       {
@@ -3659,14 +3674,48 @@ oracleProperty<RollbackAttributionHistory, Array<PublishedKeyEvent>>({
         build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
           ...base,
           site: `after-commit`,
+          rolledBack: true,
+        }),
+      },
+      {
+        name: `a source insert after a pending insert crosses a truncate inside a listener`,
+        enters: [pendingAttributionState],
+        build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
+          ...base,
+          site: `truncate-listener`,
+          rolledBack: false,
+        }),
+      },
+      {
+        name: `a source insert in the truncating batch after a pending insert`,
+        enters: [pendingAttributionState],
+        build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
+          ...base,
+          site: `same-batch`,
+          rolledBack: false,
+        }),
+      },
+      {
+        name: `a source insert after a pending insert after its truncating commit`,
+        enters: [pendingAttributionState],
+        build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
+          ...base,
+          site: `after-commit`,
+          rolledBack: false,
         }),
       },
     ],
   },
   resolve: (history) => history,
-  model: (history) => [
-    { type: `insert`, v: history.sourceValue, origin: `remote` },
-  ],
+  model: (history): RollbackAttributionExpectation =>
+    history.rolledBack
+      ? {
+          side: `rolled-back`,
+          published: [
+            { type: `insert`, v: history.sourceValue, origin: `remote` },
+          ],
+        }
+      : { side: `pending`, visibleOrigin: `local` },
   driver: async (history, observe) => {
     let begin!: () => void
     let write!: (message: Omit<ChangeMessage<{ id: number; v: number }, number>, `key`>) => void
@@ -3738,14 +3787,19 @@ oracleProperty<RollbackAttributionHistory, Array<PublishedKeyEvent>>({
       }
       const remoteInsert = () =>
         write({ type: `insert`, value: { id: 201, v: history.sourceValue } })
+      // A pending insert keeps its attribution across the truncate, so the
+      // rollback happens only on the rolled-back side.
+      const rollBack = () => {
+        if (history.rolledBack) local.rollback()
+      }
       if (history.site === `same-batch`) {
-        col.on(`truncate`, () => local.rollback())
+        if (history.rolledBack) col.on(`truncate`, rollBack)
         begin()
         truncate()
         remoteInsert()
         commit()
       } else if (history.site === `truncate-listener`) {
-        col.on(`truncate`, () => local.rollback())
+        if (history.rolledBack) col.on(`truncate`, rollBack)
         begin()
         truncate()
         commit()
@@ -3757,28 +3811,54 @@ oracleProperty<RollbackAttributionHistory, Array<PublishedKeyEvent>>({
         begin()
         write({ type: `update`, value: { id: 1, v: 5 } })
         commit()
-        local.rollback()
+        rollBack()
         published.length = 0
         begin()
         remoteInsert()
         commit()
       }
-      observe(`reach`, rollbackAttributionState)
+      observe(
+        `reach`,
+        history.rolledBack ? rollbackAttributionState : pendingAttributionState,
+      )
       observe(`published for key 201`, published.slice(-1))
+      observe(`visible origin for key 201`, col.get(201)?.$origin)
     } finally {
       sub.unsubscribe()
       for (const tx of [local, other]) if (tx.state === `pending`) tx.rollback()
     }
   },
-  check: (_plan, observations, expected) =>
-    differs(
-      `published for key 201`,
-      `rollback attribution`,
-      observations.find(
-        ({ checkpoint }) => checkpoint === `published for key 201`,
-      )?.value,
-      expected,
-    ) ?? pass,
+  check: (_plan, observations, expected) => {
+    const observed = (checkpoint: string) =>
+      observations.find((entry) => entry.checkpoint === checkpoint)?.value
+    if (expected.side === `rolled-back`)
+      return (
+        differs(
+          `published for key 201`,
+          `rollback attribution`,
+          observed(`published for key 201`),
+          expected.published,
+        ) ?? pass
+      )
+    // Pending: the visible row is local, and any event the source write
+    // publishes is local too. The law does not fix the event's type or value.
+    const visible = observed(`visible origin for key 201`)
+    if (visible !== expected.visibleOrigin)
+      return violation(
+        `visible origin for key 201`,
+        `expected visible $origin ${expected.visibleOrigin}, observed ${String(visible)}`,
+        `rollback attribution`,
+      )
+    const events = observed(`published for key 201`) as Array<PublishedKeyEvent>
+    const remote = events.find((event) => event.origin !== `local`)
+    if (remote)
+      return violation(
+        `published for key 201`,
+        `a published event carries $origin ${String(remote.origin)}`,
+        `rollback attribution`,
+      )
+    return pass
+  },
   calibrations: [
     {
       name: `rejects a remote insert published as local after a rollback`,
@@ -3796,6 +3876,19 @@ oracleProperty<RollbackAttributionHistory, Array<PublishedKeyEvent>>({
                   origin: `local`,
                 })),
               }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a pending insert whose visible row loses local attribution after a truncate`,
+      history: {
+        constructed: `a source insert after a pending insert after its truncating commit`,
+      },
+      law: `rollback attribution`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `visible origin for key 201`
+            ? { ...entry, value: `remote` }
             : entry,
         ),
     },
