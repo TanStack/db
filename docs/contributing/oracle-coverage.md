@@ -2649,7 +2649,7 @@ changed, never an empty batch, detached observers of the source and of a query
 over it keep their snapshots through a deep-equal replacement, and a real update beside a replacement in one batch still reaches an
 Effect, and a `distinct` query shows an instance some row still holds, with
 at least one row and at most one per source row. A Date range bound and its
-timestamp have different query identities over a record row. It does
+timestamp select the same rows and share one query identity over a record row. It does
 not cover `inArray` over a list a row holds, optimistic writes, on-demand or
 persisted sources, exact-output identity, which keeps reference semantics, or
 throwing `toJSON()` methods.
@@ -2666,13 +2666,10 @@ pair and triple of a history's array operands it checks that opposite pairs
 have opposite signs and that the order is transitive, that range predicates
 agree with `ascComparator` wherever an independent sort model says sorting
 reads no reference, and that they tie where sorting first orders two objects
-or two symbols by identity (PR #2460 review). Transitivity is not
-checked through a number and a text that spells no number, which the
-relational operators leave unordered. Only one generated text spells a number:
-the relational operators and sorting compare a number with such a text as
-numbers but two texts by code units, which is not transitive
-(`5 < '10' < '2' < 5`) for bare values on main as well. Sorting is not compared through self-referencing arrays or
-where it orders a Temporal value, an array or another object by reference.
+or two symbols by identity (PR #2460 review). The model ranks values of
+different kinds by the mixed-kind order of the sorting guide, with a value
+class before the other objects of its kind. Sorting is not compared through
+self-referencing arrays, which it would follow without end.
 Three more generated properties use small models.
 `serialized-value.truncate-replay` gives up to three rows a probe reference, a
 deep-equal copy or no row before a direct subscriber's truncate and after its

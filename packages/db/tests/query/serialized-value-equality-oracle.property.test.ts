@@ -1,5 +1,15 @@
 /**
- * # Do value classes with `toJSON()` compare by value in queries?
+ * This oracle owns how queries compare class instances that define `toJSON()`:
+ * equality, ranges, joins, indexes and query identity, read when each commit
+ * returns, and what a deep-equal replacement of a stored value publishes.
+ *
+ * ```ts
+ * where(({ row }) => eq(row.ref, new RecordId(`user`, 1)))  // → the rows whose ref serializes to the same value
+ * where(({ row }) => eq(row.ref, `user:1`))                 // → no row that holds a RecordId
+ * where(({ row }) => gt(row.ref, new RecordId(`user`, 1)))  // → the RecordIds whose serialized value follows it, whatever valueOf() returns, and every string
+ * getStableValueHash(new RecordId(`user`, 1))               // → the same hash for each instance with an equal toJSON()
+ * where(({ row }) => gt(row.list, [2]))                     // → a row whose list is [10], not one whose list is [1, 5]
+ * ```
  *
  * Law and source: a class instance that defines `toJSON()` and is not one of
  * the built-in value types (Date, Temporal, binary data) is a value. Query
@@ -16,8 +26,11 @@
  * built-in rule, which names these types.
  *
  * A range predicate uses the documented order of value classes: their
- * serialized value, never `valueOf()`. A primitive sorts before a value class
- * and any other object after it. Equal captures are one query, so a predicate
+ * serialized value, never `valueOf()`. Beside a value of another kind, a value
+ * class takes the place of a plain object in the mixed-kind order of
+ * `docs/guides/sorting.md`: after numbers, Dates and arrays, and before
+ * strings. It precedes the other objects of that place, which sorting orders by
+ * reference. Equal captures are one query, so a predicate
  * must not depend on anything outside the serialization. Plain records, arrays
  * and other excluded objects keep reference semantics without their `toJSON`
  * property being read. Arrays compare element by element in one order that
@@ -164,8 +177,8 @@ const reachStates = [
   `range-equal-record`,
   // Identity compared a record probe with an unequal record.
   `unequal-record-probe`,
-  // Identity compared a Date range bound and its timestamp over a record row.
-  `date-bound-apart`,
+  // A Date range bound and its timestamp were read over a record row.
+  `date-bound-tied`,
   // A plain record or array held a toJSON accessor that must not be read.
   `excluded-accessor-held`,
   // An array range compared captures with shared and distinct object leaves.
@@ -347,8 +360,9 @@ function modelEq(left: RefSpec, right: RefSpec): boolean {
 
 type RangeOp = `gt` | `gte` | `lt` | `lte`
 
-// A record probe's order: text before it, other objects after it, and records
-// by their table and ID text. Null is UNKNOWN, so it never matches.
+// A record probe's order, by the mixed-kind order of docs/guides/sorting.md: an
+// array before it, text and the other objects after it, and records by their
+// table and ID text. Null is UNKNOWN, so it never matches.
 function modelRangeKeys(
   rows: ReadonlyMap<string, RefSpec>,
   probe: Extract<RefSpec, { kind: `record` }>,
@@ -356,8 +370,8 @@ function modelRangeKeys(
 ) {
   const spelled = `${probe.table}:${probe.id}`
   const order = (spec: RefSpec): number => {
-    if (spec.kind === `text` || spec.kind === `json`) return -1
-    if (spec.kind === `builtin`) return 1
+    if (spec.kind === `text` || spec.kind === `json`) return 1
+    if (spec.kind === `builtin`) return spec.carrier === `Array` ? -1 : 1
     if (spec.kind === `null`) return 0
     const value = `${spec.table}:${spec.id}`
     return value < spelled ? -1 : value > spelled ? 1 : 0
@@ -1370,20 +1384,37 @@ async function runHistory(
           () => getStableValueHash(materialize(spec)),
           `instance without toJSON: value hash`,
         ).toThrow(UnhashableQueryIRError)
-    // A primitive sorts before a value class and a Date after it, so a Date
-    // bound and its timestamp split a record row differently: they are two
-    // queries.
+    // Sorting orders a Date as its timestamp among numbers, and both before a
+    // value class (docs/guides/sorting.md), so a Date bound and its timestamp
+    // keep the same record rows: they are one query.
     if ([...model.values()].some((spec) => spec.kind === `record`)) {
-      reach(`date-bound-apart`)
-      const after = (bound: unknown) =>
-        getQueryIdentity(
+      reach(`date-bound-tied`)
+      const after = (bound: unknown) => ({
+        identity: getQueryIdentity(
           getQueryIR(
             new Query()
               .from({ item: source })
               .where(({ item }) => gt(item.ref, bound as never)),
           ),
-        )
-      expect(after(new Date(1)), `Date and timestamp bounds`).not.toBe(after(1))
+        ),
+        records: source
+          .currentStateAsChanges({
+            where: new Func<boolean>(`gt`, [
+              new PropRef([`ref`]),
+              new Value(bound),
+            ]),
+          })!
+          .map((change) => String(change.key))
+          .filter((key) => model.get(key)!.kind === `record`)
+          .sort(),
+      })
+      const records = [...model]
+        .filter(([, spec]) => spec.kind === `record`)
+        .map(([key]) => key)
+        .sort()
+      const timestamp = after(1)
+      expect(timestamp.records, `records after a number`).toEqual(records)
+      expect(after(new Date(1)), `Date and timestamp bounds`).toEqual(timestamp)
     }
     if (recordProbe !== undefined) {
       reach(`unequal-record-probe`)
@@ -1462,9 +1493,9 @@ async function runHistory(
       reach(`mixed-array-range`)
 
       // Array ranges: a row that holds the capture array itself is ordered
-      // like a row that holds a copy. The row [capture] sorts after capture,
+      // like a row that holds a copy. The row [capture] sorts before capture,
       // because its first element is an array where the capture's is the
-      // nested array's record, and an array sorts after a value class.
+      // nested array's record, and an array sorts before a value class.
       const sharedArray = [[materialize(recordProbe)]]
       const nested = createCollection(
         mockSyncCollectionOptions<Row>({
@@ -1478,8 +1509,8 @@ async function runHistory(
       await nested.stateWhenReady()
       const arrayCaptures = [sharedArray, [[materialize(recordProbe)]]]
       const nestedOps = [
-        [`gt`, gt, [`n`]],
-        [`lte`, lte, []],
+        [`gt`, gt, []],
+        [`lte`, lte, [`n`]],
       ] as const
       for (const [name, op, expected] of nestedOps) {
         const nestedIdentities = arrayCaptures.map((capture) =>
@@ -1641,7 +1672,7 @@ describe(`value classes compare by their serialized value`, () => {
   oracleProperty({
     id: property,
     law: {
-      statement: `Query equality, exact index lookup, inArray against a constant list, live-query filters and joins match distinct class instances whose toJSON() values are equal, never a plain value equal to that serialization, even text spelled as it; query identity and getStableValueHash follow the same relation and separate unequal values, and a Date range bound from its timestamp. Range predicates order a value class by that serialization, never valueOf(), and order an array the row and the capture share like a copy of it. A Map, Set, ArrayBuffer or RegExp subclass with toJSON() keeps its built-in rule and never equals a value class, a plain record or array keeps reference semantics without its toJSON property being read, and a class instance without toJSON() keeps reference semantics and has no value hash. When a sync write replaces such a value with a deep-equal instance, a filter on either instance, a join, a functional filter, a filter over a projection or an ordered result and a pooled view follow the stored one by the time the commit returns, an ordered query takes the new instance's position, a distinct query shows an instance some row still holds, with at least one row and at most one per source row, a subscriber, live query or Effect that keeps the row is told nothing, not even an empty batch, a detached observer keeps its snapshot, and another row's update in the same batch still reaches an Effect.`,
+      statement: `Query equality, exact index lookup, inArray against a constant list, live-query filters and joins match distinct class instances whose toJSON() values are equal, never a plain value equal to that serialization, even text spelled as it; query identity and getStableValueHash follow the same relation and separate unequal values, and a Date range bound and its timestamp select the same rows and are one query. Range predicates order a value class by that serialization, never valueOf(), and order an array the row and the capture share like a copy of it. A Map, Set, ArrayBuffer or RegExp subclass with toJSON() keeps its built-in rule and never equals a value class, a plain record or array keeps reference semantics without its toJSON property being read, and a class instance without toJSON() keeps reference semantics and has no value hash. When a sync write replaces such a value with a deep-equal instance, a filter on either instance, a join, a functional filter, a filter over a projection or an ordered result and a pooled view follow the stored one by the time the commit returns, an ordered query takes the new instance's position, a distinct query shows an instance some row still holds, with at least one row and at most one per source row, a subscriber, live query or Effect that keeps the row is told nothing, not even an empty batch, a detached observer keeps its snapshot, and another row's update in the same batch still reaches an Effect.`,
       authority: `Issue #2459 and the "Value classes" section of docs/guides/live-queries.md.`,
       limits: `One toJSON() class over two tables and two IDs, its text and serialized-text look-alikes, empty Map, Set, ArrayBuffer and RegExp subclass look-alikes, a class without toJSON() holding the spelling, plain records and arrays with a throwing toJSON accessor (never probes), and null; up to four source rows, three join rows and three synced updates; range reads use record probes; inArray only against a constant list; no optimistic writes, on-demand or persisted sources, or exact-output identity.`,
     },
@@ -1794,7 +1825,7 @@ describe(`value classes compare by their serialized value`, () => {
         {
           name: `an indexed group keeps an equal reference after its first instance is replaced`,
           enters: [
-            `date-bound-apart`,
+            `date-bound-tied`,
             `distinct-instance-matched`,
             `indexed-equal-replacement`,
             `join-matched`,
@@ -1906,11 +1937,12 @@ describe(`value classes compare by their serialized value`, () => {
 
 // Range predicates order a value class by its serialized value. Arrays order
 // element by element, whether or not they hold a value class, in one total
-// order that agrees with sorting: a null sorts first, then primitives, value
-// classes by their serialized value, Temporal values, other objects, nested
-// arrays after any value that is not an array, and symbols last; a shorter
+// order that agrees with sorting. Elements of different kinds take the
+// mixed-kind order of docs/guides/sorting.md: a null sorts first, then numbers,
+// arrays, binary values, objects, Temporal values, text and symbols. Among the
+// objects, value classes come first, by their serialized value. A shorter
 // prefix sorts first.
-// Where sorting would order two other objects by reference, range predicates
+// Where sorting would order two values by reference, range predicates
 // treat the arrays as equal from that element on, since equal captures are one
 // query. Values that are not arrays keep the native operators, including their
 // throws, unless one holds a value class. The model recomputes these orders
@@ -1934,10 +1966,14 @@ type OrderHistory = { pairs: Array<[OrderTerm, OrderTerm]> }
 const orderStates = [
   // A value class met an object that has none.
   `class-before-object`,
-  // A value class met a primitive.
-  `primitive-before-class`,
-  // A nested array met an object.
-  `array-after-object`,
+  // A number met a value class.
+  `number-before-class`,
+  // A value class met a text.
+  `class-before-text`,
+  // An array met an object that is no array.
+  `array-before-object`,
+  // A binary value met an object of another kind.
+  `binary-before-object`,
   // An array pair came up again inside its own comparison.
   `cycle-closed`,
   // A null met a non-null element.
@@ -1960,7 +1996,7 @@ const orderStates = [
   `kinds-ranked`,
   // A number element met a text element that spells no number.
   `mixed-primitives`,
-  // A number element met a text element that spells one.
+  // A number element met a text element that spells one, which stays a text.
   `numeric-text`,
   // A symbol element met an element of another kind or another symbol.
   `symbol-last`,
@@ -2040,6 +2076,7 @@ class ModelThrows extends Error {}
 const isArrayTerm = (term: OrderTerm) => term.k === `array` || term.k === `loop`
 const isClassTerm = (term: OrderTerm) =>
   term.k === `record` || term.k === `shaped`
+// Every non-null value whose `typeof` is `object`, arrays included.
 const isObjectTerm = (term: OrderTerm) =>
   term.k !== `num` &&
   term.k !== `text` &&
@@ -2128,17 +2165,18 @@ function modelOrder(
   reach: (state: OrderState) => void,
 ): number {
   const nonNull = (a: OrderTerm, b: OrderTerm): number => {
-    if (a.k === `bytes` || b.k === `bytes`) reach(`typed-array-excluded`)
-    if (a.k === `date` && b.k === `date`) {
-      reach(`temporal-pair`)
-      return signOf(a.day - b.day)
-    }
-    if (isArrayTerm(a) || isArrayTerm(b)) {
-      if (!holdsClass(a) && !holdsClass(b)) reach(`plain-arrays-ordered`)
-      const result = arrays(a, b, new Map())
+    const holdsArray = isArrayTerm(a) || isArrayTerm(b)
+    if (holdsArray && !holdsClass(a) && !holdsClass(b))
+      reach(`plain-arrays-ordered`)
+    if (
+      holdsArray ||
+      isClassTerm(a) ||
+      isClassTerm(b) ||
+      (a.k === `date` && b.k === `date`)
+    ) {
+      const result = element(a, b)
       return result === `tie` ? 0 : result
     }
-    if (isClassTerm(a) || isClassTerm(b)) return withClass(a, b)
     reach(`native-order`)
     try {
       return nativeOrder(a, b)
@@ -2147,16 +2185,11 @@ function modelOrder(
       throw error
     }
   }
-  // At least one is an array.
   const arrays = (
     a: OrderTerm,
     b: OrderTerm,
     active: Map<OrderTerm, Set<OrderTerm>>,
   ): ModelVerdict => {
-    if (isArrayTerm(a) !== isArrayTerm(b)) {
-      if (isObjectTerm(isArrayTerm(a) ? b : a)) reach(`array-after-object`)
-      return isArrayTerm(a) ? 1 : -1
-    }
     let partners = active.get(a)
     if (partners === undefined) active.set(a, (partners = new Set()))
     if (partners.has(b)) {
@@ -2180,114 +2213,120 @@ function modelOrder(
   const element = (
     x: OrderTerm,
     y: OrderTerm,
-    active: Map<OrderTerm, Set<OrderTerm>>,
+    active = new Map<OrderTerm, Set<OrderTerm>>(),
   ): ModelVerdict => {
-    if (x.k === `null` || y.k === `null`) {
-      if (x.k !== y.k) reach(`null-element`)
-      return x.k === y.k ? 0 : x.k === `null` ? -1 : 1
-    }
-    // Sorting puts a symbol after every other value, an array included. Two
-    // symbols compare by identity, so they tie, as two plain objects do.
-    if (x.k === `symbol` || y.k === `symbol`) {
-      reach(`symbol-last`)
-      if (x.k === y.k) return `tie`
-      return x.k === `symbol` ? 1 : -1
-    }
-    if (x.k === `bytes` || y.k === `bytes`) reach(`typed-array-excluded`)
-    if (isArrayTerm(x) || isArrayTerm(y)) return arrays(x, y, active)
-    if (isClassTerm(x) || isClassTerm(y)) return withClass(x, y)
-    if (isObjectTerm(x) && isObjectTerm(y)) {
-      if (x.k === `date` && y.k === `date`) {
-        reach(`temporal-pair`)
-        return signOf(x.day - y.day)
-      }
-      if (x.k === `date` || y.k === `date`) {
-        reach(`kinds-ranked`)
-        return x.k === `date` ? -1 : 1
-      }
-      reach(`objects-tied`)
-      return `tie`
-    }
-    if (isObjectTerm(x) !== isObjectTerm(y)) return isObjectTerm(x) ? 1 : -1
-    return primitives(x, y)
-  }
-  // Neither is an array and at least one is a value class.
-  const withClass = (a: OrderTerm, b: OrderTerm): number => {
-    const aText = serializedTerm(a)
-    const bText = serializedTerm(b)
-    if (aText !== undefined && bText !== undefined) {
-      if (a.k === `shaped` && b.k === `shaped` && a.idFirst !== b.idFirst)
+    if (x.k !== y.k) for (const state of statesOfKinds(x, y)) reach(state)
+    if (isArrayTerm(x) && isArrayTerm(y)) return arrays(x, y, active)
+    const verdict = sameRankOrder(x, y)
+    if (verdict !== undefined) {
+      if (x.k === `date` && y.k === `date`) reach(`temporal-pair`)
+      if (verdict === `tie`)
+        reach(x.k === `symbol` ? `symbol-last` : `objects-tied`)
+      if (x.k === `shaped` && y.k === `shaped` && x.idFirst !== y.idFirst)
         reach(`shaped-key-order`)
-      return aText < bText ? -1 : aText > bText ? 1 : 0
+      return verdict
     }
-    const classSide = aText !== undefined ? a : b
-    const other = classSide === a ? b : a
-    const classFirst = isObjectTerm(other)
-    reach(classFirst ? `class-before-object` : `primitive-before-class`)
-    return (classSide === a) === classFirst ? -1 : 1
-  }
-  // Numbers by value and texts by code units, as the relational operators
-  // compare them: a number and a text that spells one compare as numbers,
-  // and a number and a text that does not compare equal.
-  const primitives = (x: OrderTerm, y: OrderTerm): number => {
-    if (x.k !== y.k)
-      reach(
-        spellsNumber(x.k === `text` ? x : y)
-          ? `numeric-text`
-          : `mixed-primitives`,
-      )
-    return nativeOrder(x, y)
+    return signOf(rankOf(x) - rankOf(y))
   }
   return nonNull(left, right)
 }
 
+// The place of each kind in the mixed-kind order that docs/guides/sorting.md
+// states: numbers, arrays, binary values, objects, Temporal values, text, then
+// symbols, with null first. A value class is an object that precedes the
+// others.
+const rankOf = (term: OrderTerm): number =>
+  ({
+    null: 0,
+    num: 1,
+    array: 2,
+    loop: 2,
+    bytes: 3,
+    record: 4,
+    shaped: 4,
+    leaf: 5,
+    date: 6,
+    text: 7,
+    symbol: 8,
+  })[term.k]
+
+// Two values of one place, neither an array: numbers and dates by value, value
+// classes by their serialized value, and texts by code units. Sorting reads
+// references between two binary values, two other objects or two symbols, where
+// range predicates tie. `undefined` for two places.
+function sameRankOrder(a: OrderTerm, b: OrderTerm): ModelVerdict | undefined {
+  if (rankOf(a) !== rankOf(b)) return undefined
+  if (a.k === `null`) return 0
+  if (a.k === `num` && b.k === `num`) return signOf(a.v - b.v)
+  if (a.k === `date` && b.k === `date`) return signOf(a.day - b.day)
+  const aText = a.k === `text` ? a.v : serializedTerm(a)
+  const bText = b.k === `text` ? b.v : serializedTerm(b)
+  if (aText === undefined || bText === undefined) return `tie`
+  return aText < bText ? -1 : aText > bText ? 1 : 0
+}
+
+// The states that two terms of different kinds enter.
+function statesOfKinds(a: OrderTerm, b: OrderTerm): Array<OrderState> {
+  const states: Array<OrderState> = []
+  const pair = (
+    first: (term: OrderTerm) => boolean,
+    second: (term: OrderTerm) => boolean,
+    state: OrderState,
+  ) => {
+    if ((first(a) && second(b)) || (first(b) && second(a))) states.push(state)
+  }
+  const isKind = (kind: OrderTerm[`k`]) => (term: OrderTerm) => term.k === kind
+  const any = () => true
+  pair(isKind(`null`), any, `null-element`)
+  pair(isKind(`symbol`), any, `symbol-last`)
+  pair(isKind(`bytes`), any, `typed-array-excluded`)
+  pair(isClassTerm, isKind(`num`), `number-before-class`)
+  pair(isClassTerm, isKind(`text`), `class-before-text`)
+  pair(
+    isClassTerm,
+    (term) => isObjectTerm(term) && !isClassTerm(term),
+    `class-before-object`,
+  )
+  pair(
+    isArrayTerm,
+    (term) => isObjectTerm(term) && !isArrayTerm(term),
+    `array-before-object`,
+  )
+  pair(
+    isKind(`bytes`),
+    (term) => isObjectTerm(term) && term.k !== `bytes`,
+    `binary-before-object`,
+  )
+  pair(
+    isKind(`date`),
+    (term) => term.k === `leaf` || term.k === `bytes`,
+    `kinds-ranked`,
+  )
+  pair(
+    isKind(`num`),
+    isKind(`text`),
+    spellsNumber(a) || spellsNumber(b) ? `numeric-text` : `mixed-primitives`,
+  )
+  return states
+}
+
 // How sorting (ascComparator with lexical strings and nulls first) orders two
-// arrays, or `reference` where it would read references or recurse forever.
-// `tie` marks a first reference read between two objects without a value
-// class, where range predicates must tie.
+// arrays, or `reference` where it would recurse forever. `tie` marks a first
+// reference read, where range predicates must tie.
 function modelSortOrder(
   left: OrderTerm,
   right: OrderTerm,
 ): number | `tie` | `reference` {
-  const sort = (a: OrderTerm, b: OrderTerm): number | `tie` | `reference` => {
-    if (a.k === `null` || b.k === `null`)
-      return a.k === b.k ? 0 : a.k === `null` ? -1 : 1
-    if (a.k === `symbol` || b.k === `symbol`) {
-      if (a.k === b.k) return `tie`
-      return a.k === `symbol` ? 1 : -1
-    }
-    if (a.k === `loop` || b.k === `loop`) return `reference`
-    if (a.k === `array` && b.k === `array`) {
-      for (
-        let index = 0;
-        index < Math.min(a.items.length, b.items.length);
-        index++
-      ) {
-        const result = sort(a.items[index]!, b.items[index]!)
-        if (result !== 0) return result
-      }
-      return signOf(a.items.length - b.items.length)
-    }
-    if (a.k === `date` && b.k === `date`) return signOf(a.day - b.day)
-    if (isObjectTerm(a) && isObjectTerm(b)) {
-      const aText = serializedTerm(a)
-      const bText = serializedTerm(b)
-      if (aText !== undefined || bText !== undefined) {
-        if (aText === undefined) return 1
-        if (bText === undefined) return -1
-        return aText < bText ? -1 : aText > bText ? 1 : 0
-      }
-      return isArrayTerm(a) ||
-        isArrayTerm(b) ||
-        a.k === `date` ||
-        b.k === `date`
-        ? `reference`
-        : `tie`
-    }
-    if (isObjectTerm(a) !== isObjectTerm(b)) return isObjectTerm(a) ? 1 : -1
-    return nativeOrder(a, b)
+  if (!isArrayTerm(left) || !isArrayTerm(right))
+    return sameRankOrder(left, right) ?? signOf(rankOf(left) - rankOf(right))
+  if (left.k === `loop` || right.k === `loop`) return `reference`
+  const a = elementsOf(left)
+  const b = elementsOf(right)
+  for (let index = 0; index < Math.min(a.length, b.length); index++) {
+    const result = modelSortOrder(a[index]!, b[index]!)
+    if (result !== 0) return result
   }
-  return sort(left, right)
+  return signOf(a.length - b.length)
 }
 
 // Records over primitive leaves, so a constructed history can be taken back.
@@ -2300,7 +2339,7 @@ const orderLeaf = fc.oneof(
   }),
   fc.record({
     k: fc.constant(`text` as const),
-    v: fc.constantFrom(`a`, `b`, `user:a`, `org:a`, `10`),
+    v: fc.constantFrom(`a`, `b`, `user:a`, `org:a`, `10`, `2`),
   }),
   fc.record({ k: fc.constant(`null` as const) }),
   fc.record({
@@ -2484,11 +2523,9 @@ const LEXICAL_ORDER = {
 } as const
 
 // Range predicates over the history's array operands form one total preorder:
-// opposite pairs have opposite signs and the order is transitive, except
-// through a number and a text that spells no number, which the relational
-// operators leave unordered. They agree with sorting wherever sorting reads no
-// reference, and tie where sorting first orders two objects without a value
-// class by reference.
+// opposite pairs have opposite signs and the order is transitive. They agree
+// with sorting wherever sorting reads no reference, and tie where sorting first
+// orders two values by reference.
 function checkArrayOrder(
   terms: Array<OrderTerm>,
   reach: (state: OrderState) => void,
@@ -2497,15 +2534,11 @@ function checkArrayOrder(
   for (const value of [...values].reverse()) identifyObjects(value)
   const [gtRange, , ltRange] = rangeEvaluators.map(([, evaluate]) => evaluate)
   const sign = new Map<string, number>()
-  const unordered = new Set<string>()
   for (const [i, a] of values.entries())
     for (const [j, b] of values.entries()) {
       const pair = `${i},${j}`
       const row = { a, b }
       sign.set(pair, gtRange!(row) ? 1 : ltRange!(row) ? -1 : 0)
-      const states = new Set<OrderState>()
-      modelOrder(terms[i]!, terms[j]!, (state) => states.add(state))
-      if (states.has(`mixed-primitives`)) unordered.add(pair)
       const sort = modelSortOrder(terms[i]!, terms[j]!)
       const label = `operands ${pair}`
       if (sort === `tie`) {
@@ -2529,7 +2562,6 @@ function checkArrayOrder(
       )
       for (const k of values.keys()) {
         const pairs = [`${i},${j}`, `${j},${k}`, `${i},${k}`]
-        if (pairs.some((pair) => unordered.has(pair))) continue
         const [first, second, whole] = pairs.map((pair) => sign.get(pair)!)
         if (first! < 0 || second! < 0) continue
         if (first! > 0 && second! > 0) reach(`transitive-chain`)
@@ -2555,9 +2587,9 @@ describe(`value classes order arrays by their serialized value`, () => {
   oracleProperty({
     id: orderProperty,
     law: {
-      statement: `Range predicates compare arrays element by element, whether or not they hold a value class, in one total preorder: opposite pairs have opposite signs and the order is transitive. A null sorts first, then primitives, value classes by their serialized value with record keys sorted, Temporal values, other objects, nested arrays after any value that is not an array, and symbols last; a shorter prefix sorts first, and a pair met again inside its own comparison is equal. Range predicates agree with sorting wherever sorting orders two arrays without reading a reference, and where sorting first orders two other objects or two symbols by identity they treat the arrays as equal. Values that are not arrays keep the native operators and their throws unless one is a value class, which sorts after a primitive and before any other object; a Temporal pair compares as Temporal values. The sort order keeps two distinct plain objects apart, each value class instance is serialized at most once, and comparing two values that are not arrays builds no Set.`,
-      authority: `Issue #2459, the "Value classes" section of docs/guides/live-queries.md, the compareValues contract in packages/db/src/utils/comparison.ts, the ascComparator rule that symbols sort after every other value, and the PR #2460 review (array comparison is one total order that agrees with sorting; a comparison of values that are not arrays allocates no cycle tracking).`,
-      limits: `Numbers 0..12, five texts (one spelling a number), two symbols inside arrays, records and record-shaped toJSON() classes over two tables and two IDs, one plain object shape, an empty Uint8Array subclass, three PlainDates, null elements, and arrays of up to three terms nested and self-referencing up to fast-check's small depth; one to six operand pairs plus each left operand against a copy, and every pair and triple of the history's array operands. A number and a text that spells no number are unordered, so transitivity is not checked through such a pair. Only one text spells a number: the native operators compare a number and such a text as numbers but two texts by code units, which is not transitive (5 < '10' < '2' < 5) for bare values and sorting alike; sorting is compared only where it reads no reference and holds no self-referencing array, and where it orders a Temporal value, an array or another object by reference, range predicates may order them by kind instead. Arrays shared at several depths are covered by fixed tests.`,
+      statement: `Range predicates compare arrays element by element, whether or not they hold a value class, in one total preorder: opposite pairs have opposite signs and the order is transitive. A null sorts first, then numbers, arrays, binary values, value classes by their serialized value with record keys sorted, other objects, Temporal values, text by code units, and symbols; a shorter prefix sorts first, and a pair met again inside its own comparison is equal. Range predicates agree with sorting wherever sorting orders two arrays without reading a reference, and where sorting first orders two binary values, two other objects or two symbols by identity they treat the arrays as equal. Values that are not arrays keep the native operators and their throws unless one is a value class, which takes the same place; a Temporal pair compares as Temporal values. The sort order keeps two distinct plain objects apart, each value class instance is serialized at most once, and comparing two values that are not arrays builds no Set.`,
+      authority: `Issue #2459, the "Value classes" section of docs/guides/live-queries.md, the compareValues contract in packages/db/src/utils/comparison.ts, the mixed-kind order of docs/guides/sorting.md (Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-09: a scan and an index share one order of mixed kinds), whose place for objects a value class takes, and the PR #2460 review (array comparison is one total order that agrees with sorting; a comparison of values that are not arrays allocates no cycle tracking).`,
+      limits: `Numbers 0..12, six texts (two spelling numbers), two symbols inside arrays, records and record-shaped toJSON() classes over two tables and two IDs, one plain object shape, an empty Uint8Array subclass, three PlainDates, null elements, and arrays of up to three terms nested and self-referencing up to fast-check's small depth; one to six operand pairs plus each left operand against a copy, and every pair and triple of the history's array operands. Sorting is compared only where it meets no self-referencing array. Bare NaN and invalid Date operands, which the range evaluators decide before this comparison, are not generated. Arrays shared at several depths are covered by fixed tests.`,
     },
     owns: [
       'src/utils/comparison.ts#compareValues',
@@ -2570,10 +2602,10 @@ describe(`value classes order arrays by their serialized value`, () => {
       states: orderStates,
       constructed: [
         {
-          name: `a value class sits between primitives and other objects`,
+          name: `a value class sits between numbers and other objects`,
           enters: [
             `class-before-object`,
-            `primitive-before-class`,
+            `number-before-class`,
             `typed-array-excluded`,
             `native-order`,
             `objects-sorted-apart`,
@@ -2592,12 +2624,18 @@ describe(`value classes order arrays by their serialized value`, () => {
             ),
         },
         {
-          name: `nested arrays follow objects, nulls lead and cycles close`,
-          enters: [`array-after-object`, `cycle-closed`, `null-element`],
+          name: `nested arrays precede objects, nulls lead and cycles close`,
+          enters: [
+            `array-before-object`,
+            `binary-before-object`,
+            `cycle-closed`,
+            `null-element`,
+          ],
           build: (generated): OrderHistory =>
             withPairs(
               [
                 [array(array(record(`user`, `a`))), array(leaf)],
+                [array({ k: `bytes` }), array(record(`user`, `a`))],
                 [
                   { k: `loop`, items: [record(`user`, `a`)] },
                   { k: `loop`, items: [record(`user`, `a`)] },
@@ -2637,8 +2675,8 @@ describe(`value classes order arrays by their serialized value`, () => {
             ),
         },
         {
-          name: `symbols sort last and numeric text compares as a number`,
-          enters: [`symbol-last`, `numeric-text`],
+          name: `text follows objects, symbols sort last and numeric text stays text`,
+          enters: [`symbol-last`, `numeric-text`, `class-before-text`],
           build: (generated): OrderHistory =>
             withPairs(
               [
@@ -2648,6 +2686,8 @@ describe(`value classes order arrays by their serialized value`, () => {
                   array({ k: `symbol`, n: 1 }, num(1)),
                 ],
                 [array(num(5)), array({ k: `text`, v: `10` })],
+                [array(num(12)), array({ k: `text`, v: `2` })],
+                [record(`user`, `a`), { k: `text`, v: `a` }],
               ],
               generated,
             ),

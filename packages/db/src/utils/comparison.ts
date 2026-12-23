@@ -341,57 +341,44 @@ const VALUE_CLASS_ORDER: CompareOptions = {
   stringSort: `lexical`,
 }
 
-// Sorting orders objects of different kinds by reference, so a range ranks the
-// kinds instead to stay one total order: Dates, Temporal values, then others.
-function objectKind(value: object): number {
-  return value instanceof Date ? 0 : isTemporal(value) ? 1 : 2
-}
-
 /**
  * Order two array elements as sorting does, or return `undefined` where sorting
- * would order them by reference. Query identity hashes plain objects by shape,
- * so a range ties two arrays from such an element on.
+ * would order them by reference: two symbols, or two objects of one kind that
+ * have no content order in a scan. Query identity hashes plain objects by
+ * shape, so a range ties two arrays from such an element on.
  */
 function compareElements(
   a: unknown,
   b: unknown,
   visiting: Map<unknown, Set<unknown>>,
 ): number | undefined {
-  if (a != null && b != null && !isUnorderable(a) && !isUnorderable(b)) {
-    if (Array.isArray(a) || Array.isArray(b))
-      return compareArrays(a, b, visiting)
-    if (
-      typeof a === `object` &&
-      typeof b === `object` &&
-      serializedClassValue(a) === undefined &&
-      serializedClassValue(b) === undefined
-    ) {
-      const aKind = objectKind(a)
-      const bKind = objectKind(b)
-      if (aKind !== bKind) return aKind < bKind ? -1 : 1
-      if (aKind === 2) return undefined
-    }
-    // Two symbols compare by identity, so they tie, as two plain objects do.
-    if (typeof a === `symbol` && typeof b === `symbol`) return undefined
-  }
+  if (Array.isArray(a) && Array.isArray(b)) return compareArrays(a, b, visiting)
+  if (
+    (typeof a === `symbol` && typeof b === `symbol`) ||
+    (sortsByReference(a) &&
+      sortsByReference(b) &&
+      indexObjectKind(a) === indexObjectKind(b))
+  )
+    return undefined
   return Math.sign(ascComparator(a, b, VALUE_CLASS_ORDER))
 }
 
-/**
- * Order two values when at least one is an array: element by element, with a
- * shorter prefix first and an array after any value that is not an array
- * except a symbol, which sorting puts last.
- */
+function sortsByReference(value: unknown): boolean {
+  return (
+    typeof value === `object` &&
+    value !== null &&
+    !(value instanceof Date) &&
+    !isTemporal(value) &&
+    !isValueClass(value)
+  )
+}
+
+/** Order two arrays element by element, with a shorter prefix first. */
 function compareArrays(
-  a: unknown,
-  b: unknown,
+  a: Array<unknown>,
+  b: Array<unknown>,
   visiting = new Map<unknown, Set<unknown>>(),
 ): number | undefined {
-  if (!Array.isArray(a) || !Array.isArray(b)) {
-    if (typeof a === `symbol`) return 1
-    if (typeof b === `symbol`) return -1
-    return Array.isArray(a) ? 1 : -1
-  }
   // Only this pair coming up again inside its own comparison is a cycle. An
   // array that both operands share at different depths is compared in full.
   let partners = visiting.get(a)
@@ -434,8 +421,10 @@ export function compareValues(a: unknown, b: unknown): number {
   if (isTemporal(a) && isTemporal(b)) {
     return compareTemporalValues(a, b)
   }
-  if (Array.isArray(a) || Array.isArray(b)) return compareArrays(a, b) ?? 0
-  if (isValueClass(a) || isValueClass(b)) {
+  const aArray = Array.isArray(a)
+  const bArray = Array.isArray(b)
+  if (aArray && bArray) return compareArrays(a, b) ?? 0
+  if (aArray || bArray || isValueClass(a) || isValueClass(b)) {
     return Math.sign(ascComparator(a, b, VALUE_CLASS_ORDER))
   }
   return (a as any) < (b as any) ? -1 : (a as any) > (b as any) ? 1 : 0
