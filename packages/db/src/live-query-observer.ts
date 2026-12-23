@@ -749,17 +749,32 @@ class LiveQueryObserverImpl<
             try {
               subRecord.listener(publication.changes)
             } catch (error) {
-              if (!bootstrap) reportUncaught(error)
-              else if (subRecord.deferredSeed) {
-                // The baseline failed after its setup returned: the throw
-                // reports uncaught and the record retires - a subscription
-                // whose baseline never landed receives no later deltas
-                // (decision by Kyle Mathews, GitHub KyleAMathews,
-                // 2026-12-17, #2607).
+              if (!bootstrap) {
+                reportUncaught(error)
+                continue
+              }
+              // A failed setup or baseline cuts its record off at the throw:
+              // it leaves every queued recipient list and the subscriptions,
+              // so its listener is called no more, not even for a
+              // publication already in line (decisions by Kyle Mathews,
+              // GitHub KyleAMathews, 2026-12-17 and 2026-12-22, #2607). An
+              // unsubscribe keeps the in-flight rule above.
+              for (const queued of this.publicationQueue) {
+                const at = queued.targets.indexOf(subRecord)
+                if (at !== -1) queued.targets.splice(at, 1)
+              }
+              // A baseline that failed after its setup returned, or a second
+              // setup failure in one flush, has no caller to receive it: it
+              // reports uncaught and the record retires. The first setup
+              // failure leaves only the subscriptions now; it rethrows to its
+              // subscribe(), which releases the record, once the queue drains.
+              if (subRecord.deferredSeed || seedFailure) {
                 reportUncaught(error)
                 subRecord.retire?.()
-              } else if (seedFailure) reportUncaught(error)
-              else seedFailure = { error }
+              } else {
+                this.subscriptions.delete(subRecord)
+                seedFailure = { error }
+              }
             }
           }
         }

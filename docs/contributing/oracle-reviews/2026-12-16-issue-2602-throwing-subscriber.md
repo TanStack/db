@@ -372,9 +372,101 @@ maintainer, all decided the same day.
    (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-18, #2607);
    the coverage map records it with the round-2 law it enforces.
 
-### Ledger totals (31 findings)
+### Formal-model round (PR #2607, 2026-12-22)
 
-fixed-now 25; confirmed-open 3 (the cross-adapter witnesses, recorded
+A TLA+ model of the observer's dispatch (`ObserverDispatch.tla`: records,
+the publication queue, the inline and deferred bootstrap rules, retirement,
+and the in-flight target rule) was checked by TLC, exhaustively over two
+records and up to four publications. Its invariant for the 2026-12-17 law
+("a subscription whose baseline never landed receives no later deltas")
+failed: a publication emitted before a deferred record's baseline throw,
+and delivered after it, still reaches the retired record, because a
+publication's targets are captured when it is queued.
+
+1. **A record cut off by its baseline failure received an update already
+   in line** (correctness, found by the model): a scratch probe through
+   `createLiveQueryObserver` confirmed it. Two listeners show a row; during
+   a status notice one mounts a peer whose listener throws on its first
+   rows (its deferred seed), and the other writes. The peer's seed throws,
+   reports uncaught and retires the record - and the write's update, queued
+   behind the seed, still calls the peer's listener. A write made during a
+   rows delivery does not show it: the Collection holds that write until
+   the observer's queue drains. Law adopted (decision by Kyle Mathews,
+   GitHub KyleAMathews, 2026-12-22, #2607): a subscription whose deferred
+   baseline throws is cut off at that throw and receives no further
+   delivery, including an update queued before the throw. A mid-delivery
+   `unsubscribe()` keeps the in-flight rule. The history grammar gained
+   `mountOnSeed` (a late subscriber mounts one or two peers and writes
+   during its own seed, a flush outside any Collection publication), the
+   `addPeerWrites` flag (the rows-delivery path, where the Collection holds
+   the write), and the states `command:mountOnSeed`,
+   `reaction:addPeerWrite`, and `reaction:retiredInFlight` (granular). RED
+   on unchanged production, through the gap check: 11 of 184 tests failed
+   at `assertHistory:988` (law: listener eligibility ledger), shrunk to
+   `subscribe 0 · publish v0 · mountOnSeed(listener 1 mounts peer 2, which
+   throws; writes)`, the cut-off peer receiving the update. GREEN after a
+   retired record leaves every queued publication's recipient list. The
+   fix itself is the RED's mutant; the guard mutant `at !== -1` → `true`
+   (M428), which splices the last recipient of a queued seed that does not
+   name the retired record, is killed by the two-peer history.
+2. **The bootstrap label in the history driver**: the driver labelled every
+   delivery made during a listener's own `subscribe()` call as its
+   bootstrap. Before `mountOnSeed` only the seed arrived there; now a write
+   made during the seed arrives in the same call. The label is now the
+   listener's first delivery (inline or queued), which keeps every earlier
+   history's labels.
+3. **A seeded peer's later throw** (gap M413/M415, the `seeded` marking): no
+   history had a peer whose deferred seed landed throw later on an
+   ordinary publication. The constructed history `a peer seeded behind a
+   dispatch throws later as an ordinary listener` distinguishes an
+   ordinary throw (uncaught, the peer keeps receiving) from a baseline
+   failure (cut off).
+
+4. **A listener whose setup throws received its own queued write**
+   (correctness, found while closing item 1): a probe through
+   `createLiveQueryObserver` showed a late subscriber at rest that writes
+   and then throws on its own first data (inside `subscribe()`) is called
+   again with its write's update before `subscribe()` throws, because the
+   setup failure is held until the queue drains and the record is released
+   only then. Law adopted (second decision by Kyle Mathews, GitHub
+   KyleAMathews, 2026-12-22, #2607: "core can only stop delivery once the
+   error is received"): once a subscription's listener throws during setup
+   or on its first data, the observer calls that listener no more,
+   including for updates already queued; `subscribe()` still throws a setup
+   throw to its caller, and a throw after `subscribe()` returned is
+   reported uncaught. The grammar's `mountOnSeed` gained `selfThrows` and
+   the state `reaction:setupCutOff` (granular), with a check that
+   `subscribe()` throws exactly the listener's failure. RED on the code
+   with item 1's fix: 19 of 192 tests failed at `assertHistory:988`, every
+   difference the throwing listener's extra delivery. GREEN after every
+   setup or baseline failure leaves the subscriptions and the queued
+   recipient lists at the throw; the second pre-baseline failure in one
+   flush (the 12-18 allowed branch) now shares the deferred failure's
+   branch and also retires its record, so that branch and its allowance
+   are gone. The first full gap run after the fix left two survivors on
+   the fix's own lines: removing `retire()` and removing the setup branch's
+   `subscriptions.delete`, the first because the delete duplicated the
+   removal and the second because no history emitted a publication after a
+   setup throw within the same flush. The delete moved into the setup
+   branch alone, and `mountOnSeed` gained `secondPeerVersion` (the second
+   peer writes on its own seed, after the throw) with the state
+   `reaction:writeAfterSetupCutOff`; both mutants are killed. The TLA+
+   model gained `InvNoCallAfterSetupThrow`: it holds exhaustively with the
+   fix (158,409 distinct states) and fails with the cut-off reverted.
+
+Comparison with the same seed (2607) and source
+(`src/live-query-observer.ts`) before (`ba5e139af`: 463 mutants, 294
+killed, 12 crashed, 169 gaps) and after (run `ea9d83cd7f9b`: 467
+mutants, 303 killed, 12 crashed, 164 gaps): every mutant shape killed
+before is killed after, except the two separate guards the cut-off
+merged (`subRecord.deferredSeed` and the second-failure `seedFailure`),
+whose merged condition's three mutants are all killed. The only
+`flushPublications` survivors, before and after alike, are line 706 (the
+`this.dispatching` reentry guard) and line 734 (`deliver` → `true`).
+
+### Ledger totals (33 findings)
+
+fixed-now 27; confirmed-open 3 (the cross-adapter witnesses, recorded
 as open limits in the coverage map with owners); design-decision 1
 (Opus's proposal: an internal live-query subscriber's throw now leaves
 that query silently missing its batch — presented to the maintainer,
@@ -386,7 +478,12 @@ Stale 0. The seventh round's two findings entered as design decisions
 and closed as fixed the same day: the maintainer adopted both laws. The
 gap-check round's identity-diff reconciliation entered and closed as
 fixed the same day, with one anchored gap allowed and one mutant killed
-by hang with recorded evidence.
+by hang with recorded evidence. The formal-model round's in-flight
+delivery to a cut-off record entered as a design decision and closed as
+fixed the same day, once the maintainer adopted the law; the round also
+closed the two gaps on the `seeded` marking and killed the fix's own
+guard mutant; its setup-throw counterpart, found while closing it,
+entered as a design decision and closed as fixed the same day.
 
 A follow-up sweep over the reviewed head found two regressions in the
 first review fixes, both closed in the same commit: the observer's

@@ -3134,19 +3134,25 @@ The following related oracles own distinct production paths or observation cuts:
   reports its throw uncaught and retires the record, which receives no
   later publication; the history oracle's `throwingSeed` axis (an added
   peer that throws on its deferred seed) fails when the retired record
-  receives one. An anchored gap remains in `flushPublications` (maintainer
-  allowance, decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-18,
-  #2607): the branch that reports a second pre-baseline throw within one
-  flush as uncaught - the round-2 law that the first bootstrap failure
-  rethrows to its owning `subscribe()` call while a later one, whose caller
-  cannot receive it, is reported uncaught instead of overwriting the first -
-  is reached by no generated history. Each setup publication gets its own
-  flush, and the unseeded record is the sole target of its seed flush;
-  reaching the branch needs a second bootstrap-eligible publication in one
-  flush, which only a reentrant write by another actor during a first
-  setup's dispatch produces, a corner no current grammar generates (gap run
-  `db2602-gap11`, mutant `live-query-observer.ts:M428`,
-  branch-never-taken).
+  receives one. The retired record receives no further delivery at all,
+  including an update queued before the throw (decision by Kyle Mathews,
+  GitHub KyleAMathews, 2026-12-22, #2607); so is a listener whose throw
+  during setup makes `subscribe()` throw (a second decision the same day):
+  it is cut off at the throw, though `subscribe()` throws only once the
+  queue drains. A mid-delivery `unsubscribe()` keeps the in-flight rule. The history grammar's `mountOnSeed` command
+  reaches that case: a late subscriber mounts one or two peers and writes
+  during its own seed, a flush outside any Collection publication, so the
+  write's update is queued behind the first peer's seed and names it; with
+  `selfThrows` the late subscriber itself throws after its write, so its
+  own update is the one already in line. Its
+  `addPeerWrites` flag covers a write made during a rows delivery, which
+  the Collection holds until the observer's queue drains. The 2026-12-18 allowance for the
+  branch that reported a second pre-baseline throw within one flush as
+  uncaught (gap run `db2602-gap11`, mutant `live-query-observer.ts:M428`)
+  no longer covers a separate branch: the 2026-12-22 cut-off merged it into
+  the deferred baseline failure's branch - a failure whose caller cannot
+  receive it reports uncaught and retires its record - and every mutant of
+  the merged condition is killed (gap run `ea9d83cd7f9b`).
   Bounded three-row histories now compare a subscription's selected keys with
   callback key/type batches across full, explicit, filtered, and empty snapshots,
   two later ordered selections, both initial-state modes, and callback reentry.
