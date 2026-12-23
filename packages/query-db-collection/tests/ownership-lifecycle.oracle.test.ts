@@ -2776,7 +2776,7 @@ oracleProperty({
     authority:
       'docs/collections/query-collection.md#direct-writes-and-query-sync',
     limits:
-      'Two on-demand Collections share one exact Query; the peer writes one row, existing or new, before the acquisition, and the acquisition is observed while its server result is pending. For a new key only the peer row is owed after the acquisition: the law does not say whether an unedited cached result refetches.',
+      'Two on-demand Collections share one exact Query; the peer writes one row, existing or new, before the acquisition, and the acquisition is observed while its server result is pending. For a new key only the peer row is owed after the acquisition: the law does not say whether an unedited cached result refetches. "Written" in this law means the own writes of the acquiring Collection: another Collection\'s local cache edit alone has no server-result authority for that scope (docs/collections/query-collection.md, Direct writes and Query sync), so a write by the peer leaves the server result standing here.',
   },
   owns: [`src/query.ts#queryCollectionOptions`],
   histories: foreignPatchHistories,
