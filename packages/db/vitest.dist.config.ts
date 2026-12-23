@@ -63,6 +63,8 @@ export default defineConfig({
     dir: `./tests`,
     environment: `jsdom`,
     setupFiles: [`./tests/test-setup.ts`],
+    // Keep the oracle framework in the tests' Vitest context, as in native tests.
+    server: { deps: { inline: [`@tanstack/oracles`] } },
     // Chosen for coverage of the modules with the most renamed members. They
     // do not read private members directly, which would test the rename map
     // instead of behavior. About 9 seconds in total.

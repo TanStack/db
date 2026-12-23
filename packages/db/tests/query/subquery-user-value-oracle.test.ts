@@ -1,3 +1,41 @@
+/**
+ * This oracle owns the QueryRef boundary of a live query: DISTINCT, aggregate
+ * and `findOne()` subqueries form their result before the outer join and
+ * WHERE, and user values stay data, checked on the compiler's output bag and
+ * the live-query Collection's rows after each source write. It owns
+ * `createLiveQueryCollection`, `createCollection`, `compileQuery` and
+ * `src/query/compiler/includes-compiler.ts`.
+ *
+ * ```ts
+ * q.from({ person: people }).innerJoin({ group: distinctGroups }, on).where(where) // → each distinct group once, formed before the join and WHERE
+ *                                                                                  // → recomputed from source rows after each source write
+ * q.from({ person: people }).innerJoin({ result: totals }, on)                     // → the aggregate row recomputed from source rows after each source write
+ * q.from({ anchor: anchors }).innerJoin({ first: joined.findOne() }, on)           // → one candidate row, the first in order, through source writes
+ * q.from({ parent: inner }).select(() => ({ payload: { type: 'ref' } }))           // → that record as user data, beside a real include
+ * ```
+ *
+ * A QueryRef is a relational boundary: DISTINCT and aggregate results are
+ * formed before an outer join and WHERE. Renaming a no-select QueryRef keeps
+ * its source bound. Source rows and selected objects remain user data even
+ * when their fields resemble query IR or proxy markers. Selected arrays of
+ * references evaluate to arrays of row values. The query API
+ * and the live-query architecture's public surface law authorize these rules.
+ *
+ * The finite DISTINCT model uses ordinary array filtering, equality, and a Set.
+ * The fixed public expectations do not inspect optimized IR or either value
+ * classifier. The first driver checks the compiler's complete output bag after
+ * one graph run, because a keyed public Collection can collapse duplicate
+ * contributors and hide a lost DISTINCT. The other drivers use real live-query
+ * Collections and check public rows at preload or query construction. An
+ * excluded outer row makes WHERE observable in the first history. Fixed joined
+ * filters expose pushdown across DISTINCT and nested aggregate boundaries.
+ * A second driver removes duplicate support one row at a time, restores it,
+ * then flips the outer predicate. The nested aggregate history compares the
+ * complete public snapshot when each synchronous source write returns. The
+ * joined findOne() histories check the initial, singleton, empty, restored,
+ * and default-key candidate cuts. A materialized control checks the receiving
+ * boundary. These bounded histories do not establish every join or schedule.
+ */
 import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { describe, expect } from 'vitest'
 import {
@@ -21,30 +59,6 @@ import {
 } from '../oracle-assertion-adapter.js'
 import { stripVirtualProps } from '../utils.js'
 import { createControlledCollection } from './includes-oracle-helpers.js'
-
-/**
- * A QueryRef is a relational boundary: DISTINCT and aggregate results are
- * formed before an outer join and WHERE. Renaming a no-select QueryRef keeps
- * its source bound. Source rows and selected objects remain user data even
- * when their fields resemble query IR or proxy markers. Selected arrays of
- * references evaluate to arrays of row values. The query API
- * and the live-query architecture's public surface law authorize these rules.
- *
- * The finite DISTINCT model uses ordinary array filtering, equality, and a Set.
- * The fixed public expectations do not inspect optimized IR or either value
- * classifier. The first driver checks the compiler's complete output bag after
- * one graph run, because a keyed public Collection can collapse duplicate
- * contributors and hide a lost DISTINCT. The other drivers use real live-query
- * Collections and check public rows at preload or query construction. An
- * excluded outer row makes WHERE observable in the first history. Fixed joined
- * filters expose pushdown across DISTINCT and nested aggregate boundaries.
- * A second driver removes duplicate support one row at a time, restores it,
- * then flips the outer predicate. The nested aggregate history compares the
- * complete public snapshot when each synchronous source write returns. The
- * joined findOne() histories check the initial, singleton, empty, restored,
- * and default-key candidate cuts. A materialized control checks the receiving
- * boundary. These bounded histories do not establish every join or schedule.
- */
 
 type Person = { id: number; groupId: number; enabled: boolean }
 type Tag = { id: number; groupId: number }

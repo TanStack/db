@@ -1,23 +1,17 @@
 // @vitest-environment jsdom
-import { createCollection } from '@tanstack/db'
-import fc from 'fast-check'
-import { describe, vi } from 'vitest'
-import { createDeferred } from '../../db/src/deferred.js'
-import {
-  differs,
-  oracleProperty,
-  pass,
-} from '../../db/tests/oracle-property.js'
-import { createCursorPager, queryCollectionOptions } from '../src/index.js'
-import {
-  makeClient,
-  rowsFor,
-  tick,
-} from './cursor-pagination-boundary-support.js'
-import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
-
 /**
  * # Do browser-facing readers release the right cursor work?
+ *
+ * This oracle owns the cursor pager's reader and nested-query boundaries,
+ * checked on the QueryCollection preload at its settlement and on the reader
+ * at its abort settlement. It owns `src/cursor-pagination.ts#createCursorPager`
+ * and `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.preload()     // → rejects with an AbortError, when queryClient.cancelQueries cancels the held nested page
+ *                          // → fulfills with only replacement rows, when queryClient.refetchQueries replaces it
+ * pager.read({}, signal)   // → rejects with the abort reason, when signal aborts; Query's shared transport stays active
+ * ```
  *
  * Contract authority: cursor-pagination/README.md, "Contract before
  * implementation," and the exported createCursorPager API. QueryClient
@@ -34,6 +28,23 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
  * changing HTTP endpoint. The window, cache, publication, and manual-write
  * owners check their separate boundaries.
  */
+import { createCollection } from '@tanstack/db'
+import fc from 'fast-check'
+import { describe, vi } from 'vitest'
+import { createDeferred } from '../../db/src/deferred.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+} from '../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../db/tests/oracle-config.js'
+import { createCursorPager, queryCollectionOptions } from '../src/index.js'
+import {
+  makeClient,
+  rowsFor,
+  tick,
+} from './cursor-pagination-boundary-support.js'
+import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
 
 const fixedSeed = 1_779_013
 
@@ -100,7 +111,11 @@ describe(`cursor Query fetch boundaries`, () => {
     `nested cancellation replacement=%s`,
     (replace) => {
       oracleProperty({
-        id: `cursor-pagination.nested-cancellation`,
+        // One law per replacement setting, each with its own cell id.
+        id: oracleCellId(
+          `cursor-pagination.nested-cancellation`,
+          replace ? `replacement` : `no-replacement`,
+        ),
         law: {
           statement: `Canceling nested pages rejects preload; replacing pages fulfills it with replacement rows.`,
           authority: `cursor-pagination/README.md, Contract before implementation; createCursorPager and queryCollectionOptions`,

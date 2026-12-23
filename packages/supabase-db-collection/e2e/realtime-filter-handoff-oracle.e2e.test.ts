@@ -1,6 +1,24 @@
-// This receiver supplies provider commits and WebSocket statuses to the
-// existing handoff law. Earlier commits are judged after a later matching
-// change publishes on the same subscription.
+/**
+ * This oracle owns a Supabase Collection's Realtime filter handoff on a local
+ * Supabase stack, checked on the live query rows after a later matching
+ * change publishes. It owns `src/db.ts#supabaseCollectionOptions`,
+ * `src/realtime.ts#syncTableSubscription` and
+ * `src/postgrest-filters/realtime-filters-to-search.ts#realtimeFiltersToSearch`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row: collection }).where(({ row }) => eq(row.active, true)))
+ *   // → each committed change that matches the query reaches its rows, also an unseen row that an UPDATE moves into it
+ *   // → a row that a native numeric filter excludes is not delivered
+ *   // → the filtered channel keeps delivering while a catch-all replacement joins
+ * ```
+ *
+ * The shared module `../tests/realtime-filter-handoff-oracle.ts` states the
+ * law, the model and the check.
+ *
+ * This receiver supplies provider commits and WebSocket statuses to the
+ * existing handoff law. Earlier commits are judged after a later matching
+ * change publishes on the same subscription.
+ */
 import { createLiveQueryCollection, eq, gt, lt } from '@tanstack/db'
 import { vi } from 'vitest'
 import {

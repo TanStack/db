@@ -1,4 +1,15 @@
 /**
+ * This oracle owns `hash`'s promise when a getter in the hashed value throws,
+ * checked on the error, the getter reads, and the digest of each serial call.
+ * It owns `src/hashing/hash.ts#hash`.
+ *
+ * ```ts
+ * hash(root) // → rethrows the getter's own error, having read only up to that getter, when a getter throws
+ * hash(root) // → rereads that prefix on every retry, when it failed before
+ * hash(root) // → the digest of a plain copy of root, when the retry succeeds
+ * hash(root) // → the same digest, with no getter read, after a success
+ * ```
+ *
  * A failed structural traversal publishes no reusable hash state. A serial
  * retry rereads the prefix through its rejecting getter. Only success may
  * cache the whole root, and it must match the plain structural copy's hash.

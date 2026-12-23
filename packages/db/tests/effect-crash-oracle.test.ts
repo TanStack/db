@@ -1,21 +1,18 @@
-import { describe, expect, vi } from 'vitest'
-import { createCollection, createEffect } from '../src/index.js'
-import {
-  captureMicrotaskErrors,
-  flushPromises,
-  mockSyncCollectionOptions,
-} from './utils.js'
-import { oracleProperty } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import type { Verdict } from './oracle-config.js'
-
 /**
  * # What happens to an Effect whose graph step throws?
+ *
+ * This oracle owns what an Effect does when a step of its query graph throws,
+ * checked on its error report, its `disposed` flag, its source's subscriber
+ * count, its handler calls, and the writer's own call. It owns
+ * `src/query/effect.ts`.
+ *
+ * ```ts
+ * createEffect({ query, onBatch, onEnter, onSourceError }) // → a graph step that throws is reported once, to onSourceError or else console.error
+ *                                                          // → effect.disposed is true and every source is released
+ *                                                          // → no handler runs for the failed step
+ * commit()                                                 // → does not throw and reports nothing uncaught, when the source write runs the throwing step
+ *                                                          // → runs no handler, when it follows the failure
+ * ```
  *
  * An Effect runs a D2 graph over its sources. A step of that graph can throw:
  * a `select` callback fails on one row, or a row that `hash` rejects (a
@@ -54,6 +51,23 @@ import type { Verdict } from './oracle-config.js'
  * handler is the separate `onError` contract; sources that fail on their own
  * are `onSourceError`'s existing cases.
  */
+
+import { describe, expect, vi } from 'vitest'
+import { createCollection, createEffect } from '../src/index.js'
+import {
+  captureMicrotaskErrors,
+  flushPromises,
+  mockSyncCollectionOptions,
+} from './utils.js'
+import { oracleProperty } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import type { Verdict } from './oracle-config.js'
+
 type Row = { id: number; label: string; self?: unknown }
 type Scenario = {
   cause: `select` | `cyclic`

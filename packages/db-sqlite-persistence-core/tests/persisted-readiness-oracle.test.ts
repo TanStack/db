@@ -1,24 +1,19 @@
-import { createLiveQueryCollection } from '@tanstack/db'
-import { afterAll, afterEach, beforeEach, expect, vi } from 'vitest'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import {
-  DISK_ROW,
-  REMOTE_FAILURE,
-  REMOTE_REPORT,
-  REMOTE_ROW,
-  RESTORE_FAILURE,
-  TIMEOUT,
-  networkFirst,
-} from './persisted-readiness-support.js'
-import type { Call, Restore } from './persisted-readiness-support.js'
 /**
  * # When does a persisted Collection open from restored rows?
+ *
+ * This oracle owns when a persisted Collection opens from restored rows,
+ * checked on its status, the `error` and `failureReason` of its node, its rows
+ * while `ready` and the uncaught errors, after every event. It owns
+ * `src/persisted.ts`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ initialRender: { strategy: 'network-first', networkTimeoutMs } }))
+ *                                                 // → 'ready' with the restored rows, when the deadline passes or the remote fails after a restore with rows
+ *                                                 // → 'loading' after an empty restore, until the remote answers
+ *                                                 // → crashed, when the restore fails
+ * markReady(); fail(e)                            // → 'ready' with error e and its rows kept, in one tick
+ * collection.onFirstReady(() => { throw error })  // → the Collection does not change; the error surfaces as uncaught
+ * ```
  *
  * A persisted Collection keeps one status: `status` says whether the data can
  * be shown, wherever the rows came from. Without `initialRender`, the
@@ -90,6 +85,26 @@ import type { Call, Restore } from './persisted-readiness-support.js'
  * that break the adapter contract, and the option and deadline examples, are
  * fixed examples in persisted-readiness.test.ts, not generated.
  */
+import { createLiveQueryCollection } from '@tanstack/db'
+import { afterAll, afterEach, beforeEach, expect, vi } from 'vitest'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import {
+  DISK_ROW,
+  REMOTE_FAILURE,
+  REMOTE_REPORT,
+  REMOTE_ROW,
+  RESTORE_FAILURE,
+  TIMEOUT,
+  networkFirst,
+} from './persisted-readiness-support.js'
+import type { Call, Restore } from './persisted-readiness-support.js'
+
 type Remote = `ready` | `ready-report` | `ready-fail` | `fail`
 type Effects = `quiet` | `throwing`
 type Event =

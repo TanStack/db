@@ -1,5 +1,22 @@
 // @vitest-environment node
-/** The fixed reload laws observe real Chromium Web Locks, worker SQL and OPFS. */
+/**
+ * This receiver owns the reload promise in real Chromium, checked on the SQL
+ * and row comparison the page returns after each fixed history settles. It
+ * owns `src/browser-coordinator.ts`, `src/browser-persistence.ts` and
+ * `../db-sqlite-persistence-core/src/persisted.ts`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ persistence })).preload() // → issues no setup statement, when an earlier session completed setup
+ *                                                                         // → ends with every setup fact present, when setup was partial
+ *                                                                         // → keeps the lawful stored rows, within the shared setup, snapshot, registry and election budgets
+ * ```
+ *
+ * The fixed reload laws observe real Chromium Web Locks, worker SQL and OPFS.
+ * `db-sqlite-persistence-core/tests/reload-class-oracle.ts` states the full
+ * law, its authority, model and limits. This receiver runs that module's
+ * existing fixed histories through `reload-class-oracle.opfs.html`; the page
+ * judges the complete SQL and row observation before it returns its verdict.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import {
   expectedReload,

@@ -1,3 +1,47 @@
+/**
+ * # Why ask the same relationship question five ways?
+ *
+ * This oracle owns the equivalence of a nested include with other
+ * formulations of the same parent-child relation, checked on the published
+ * parent rows and child membership after every source change. It owns
+ * `createLiveQueryCollection`, `queryOnce`, `createCollection` and
+ * `createFilterFunctionFromExpression`.
+ *
+ * ```ts
+ * createLiveQueryCollection({ query: (q) => q.from({ parent }).select(({ parent }) => ({
+ *   children: toArray(q.from({ child }).where(({ child }) => eq(child.parentGroup, parent.group))),
+ * })) })
+ *   // → the parent rows and children of a recomputation, a flat left join, fresh per-parent queries and a true/false/unknown partition, in their promised order
+ *   // → with .orderBy(...).offset(n).limit(m) on the child: the recomputed child window, through root and child moves
+ *   // → with a grouped child: the counts of the standalone grouped query, for equal and unequal Date, binary and Temporal route values
+ * ```
+ *
+ * A nested include can be wrong even when its result looks plausible. A model
+ * copied from the include pipeline can repeat the same mistake. This oracle
+ * therefore compares five independent formulations after every source change:
+ *
+ * 1. A plain Map-and-array recomputation supplies the expected rows.
+ * 2. A correlated nested include exercises materialization routes.
+ * 3. A flat left join reconstructs the same parent-child relation.
+ * 4. Fresh child queries run once for each current parent.
+ * 5. Ternary logic partitioning makes true, false, and unknown partitions. It
+ *    then unions the three results.
+ *
+ * Every formulation must produce the same parent rows and child membership.
+ * Formulations with a promised order must also preserve that exact order. Raw
+ * capture checks run before normalization so an unexpected field, symbol,
+ * placeholder, duplicate, or wrong sequence cannot disappear during cleanup.
+ *
+ * Generated histories vary parent and child writes, route sharing, route
+ * movement, null predicate values, ordering, offsets, and limits. Separate
+ * controls cover opaque reference identity, query equality,
+ * lazy demand, grouping, and user aliases that resemble compiler metadata.
+ *
+ * The architecture contract is in
+ * `packages/db/src/query/live/ARCHITECTURE.md`. This file supplies executable
+ * evidence for cross-formulation equivalence. It does not redefine the wider
+ * demand, publication, or facade lifecycle contracts.
+ */
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import { Temporal } from 'temporal-polyfill'
@@ -60,36 +104,6 @@ import type {
   ReferenceKey,
   ReferenceParent,
 } from './includes-cross-formulation-support.js'
-
-/**
- * # Why ask the same relationship question five ways?
- *
- * A nested include can be wrong even when its result looks plausible. A model
- * copied from the include pipeline can repeat the same mistake. This oracle
- * therefore compares five independent formulations after every source change:
- *
- * 1. A plain Map-and-array recomputation supplies the expected rows.
- * 2. A correlated nested include exercises materialization routes.
- * 3. A flat left join reconstructs the same parent-child relation.
- * 4. Fresh child queries run once for each current parent.
- * 5. Ternary logic partitioning makes true, false, and unknown partitions. It
- *    then unions the three results.
- *
- * Every formulation must produce the same parent rows and child membership.
- * Formulations with a promised order must also preserve that exact order. Raw
- * capture checks run before normalization so an unexpected field, symbol,
- * placeholder, duplicate, or wrong sequence cannot disappear during cleanup.
- *
- * Generated histories vary parent and child writes, route sharing, route
- * movement, null predicate values, ordering, offsets, and limits. Separate
- * controls cover opaque reference identity, query equality,
- * lazy demand, grouping, and user aliases that resemble compiler metadata.
- *
- * The architecture contract is in
- * `packages/db/src/query/live/ARCHITECTURE.md`. This file supplies executable
- * evidence for cross-formulation equivalence. It does not redefine the wider
- * demand, publication, or facade lifecycle contracts.
- */
 
 type ReferenceContextParent = {
   id: number

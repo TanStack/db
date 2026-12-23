@@ -1,4 +1,18 @@
 /**
+ * This oracle owns how `executeTransaction` settles against the native
+ * transaction it wraps, checked on the caller's promise, the durable rows, and
+ * the user's event observers at the native terminal event and after the callback
+ * settles. It owns `createCollection`, `executeTransaction`, `createIndexedDB`,
+ * and `indexedDBCollectionOptions`.
+ *
+ * ```ts
+ * executeTransaction(db, `items`, `readwrite`, callback)
+ * // → rejects on native abort, even while the callback is still pending
+ * // → fulfills on native complete only once the callback has fulfilled
+ * // → the same, whatever `oncomplete`, `onabort` or listeners the callback sets; each user observer runs once unless cleared
+ * // → after a request error, canceled or not, only the terminal complete or abort decides
+ * ```
+ *
  * Native transaction observers compose with wrapper settlement. The callback is
  * given a public IDBTransaction, so installing, replacing, or clearing its event
  * properties cannot erase executeTransaction's completion obligation. Native

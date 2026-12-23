@@ -1,3 +1,42 @@
+/**
+ * # What remains visible while a persisted Electric replica repairs itself?
+ *
+ * This oracle owns a persisted Electric Collection's promise for what stays
+ * visible while its replica repairs itself, checked at every publication cut
+ * and at the applied or post-restart up-to-date checkpoint. It owns
+ * `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * collection.preload() // → the hydrated rows until a must-refetch replacement fully applies, never a torn mix
+ *                      // → the prior rows and recorded repair debt, when the resume is invalid or the replacement fails
+ *                      // → then the replacement's rows, with omitted cached rows removed in one commit
+ *                      // → after a restart, the durable offset, handle and rows the canonical-row model gives, ready at up-to-date
+ * ```
+ *
+ * Hydrated rows and resume metadata provide the last complete public snapshot.
+ * A must-refetch starts a private replacement. Until that replacement is fully
+ * applied, readers may see an earlier permitted snapshot but never a torn mix.
+ * Failure keeps the prior public rows and records repair debt; later success
+ * may replace them atomically.
+ *
+ * Plain persisted row and metadata Maps form the reference snapshots. The
+ * driver controls hydration, SDK callbacks, applied receipts, cleanup, restart,
+ * and eager or progressive mode through the real persistence coordinator and
+ * Electric adapter. It records every exposed cut, not only the final rows.
+ *
+ * Legal histories vary sync mode, hydration and restart timing, reset cause,
+ * peer publication, stream delta, deletion, and full reload. At each recorded
+ * publication cut, the complete public rows must refine one permitted snapshot;
+ * durable rows and resume metadata are compared again after the applied or
+ * post-restart up-to-date checkpoint. Stale/missing canonical-row controls and
+ * the repaired-intermediate trace challenge the checker; generated failures
+ * retain fast-check's seed and shrink path.
+ *
+ * The fixture does not establish live HTTP delivery, native SQLite host
+ * behavior, or callback multiplicity beyond the observations named below. The
+ * external-publisher fixture routes complete committed transactions through
+ * its bound adapter; that wiring does not add native-host evidence.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { beforeEach, describe, expect, vi } from 'vitest'
 import { createCollection } from '@tanstack/db'
@@ -42,33 +81,6 @@ import type {
 const { DatabaseSync } = process.getBuiltinModule(`node:sqlite`)
 type DatabaseSync = InstanceType<typeof DatabaseSync>
 
-/**
- * # What remains visible while a persisted Electric replica repairs itself?
- *
- * Hydrated rows and resume metadata provide the last complete public snapshot.
- * A must-refetch starts a private replacement. Until that replacement is fully
- * applied, readers may see an earlier permitted snapshot but never a torn mix.
- * Failure keeps the prior public rows and records repair debt; later success
- * may replace them atomically.
- *
- * Plain persisted row and metadata Maps form the reference snapshots. The
- * driver controls hydration, SDK callbacks, applied receipts, cleanup, restart,
- * and eager or progressive mode through the real persistence coordinator and
- * Electric adapter. It records every exposed cut, not only the final rows.
- *
- * Legal histories vary sync mode, hydration and restart timing, reset cause,
- * peer publication, stream delta, deletion, and full reload. At each recorded
- * publication cut, the complete public rows must refine one permitted snapshot;
- * durable rows and resume metadata are compared again after the applied or
- * post-restart up-to-date checkpoint. Stale/missing canonical-row controls and
- * the repaired-intermediate trace challenge the checker; generated failures
- * retain fast-check's seed and shrink path.
- *
- * The fixture does not establish live HTTP delivery, native SQLite host
- * behavior, or callback multiplicity beyond the observations named below. The
- * external-publisher fixture routes complete committed transactions through
- * its bound adapter; that wiring does not add native-host evidence.
- */
 type Subscriber = (messages: Array<Message<Item>>) => void
 
 function persistedResumeKind(value: unknown): unknown {

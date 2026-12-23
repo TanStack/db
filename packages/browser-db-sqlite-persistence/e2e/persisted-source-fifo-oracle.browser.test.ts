@@ -1,5 +1,24 @@
 // @vitest-environment node
-/** Real worker/OPFS receives the primary FIFO grammar and comparison. */
+/**
+ * This oracle owns, in Chromium over real worker/OPFS SQLite, the promise
+ * that a persisted Collection applies source sync transactions in commit
+ * order, under current authority, without losing a partial update's
+ * baseline. It owns the core `persisted.ts` and `sqlite-core-adapter.ts`.
+ *
+ * ```ts
+ * begin(); write(change); const receipt = commit(signal)
+ *   // → committed source transactions apply in commit order, across persistence reads
+ *   // → a partial update keeps the durable baseline's other fields, also after a failed request-local read
+ *   // → when signal aborts before acceptance, receipt rejects and the Collection stays usable
+ *   // → receipt rejects as an abort when the sync run or its cache claim is no longer current at application
+ *   // → from an idle source without a cache claim, accepted at once and durable despite a later abort; an ordinary write waits behind optimistic work, a truncate applies beneath it
+ * ```
+ *
+ * Real worker/OPFS receives the primary FIFO grammar and comparison.
+ * `db-sqlite-persistence-core/tests/persisted-source-fifo-oracle.ts` states
+ * the three laws and their limits. This receiver adds the actual Chromium
+ * worker/OPFS path with the real SQLite adapter.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import {
   registerSourceClaimBoundaryOracle,

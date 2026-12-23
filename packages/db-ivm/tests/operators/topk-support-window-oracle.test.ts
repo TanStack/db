@@ -1,70 +1,19 @@
-import { beforeEach, describe, expect } from 'vitest'
-import fc from 'fast-check'
-import { D2 } from '../../src/d2.js'
-import { MultiSet } from '../../src/multiset.js'
-import { output } from '../../src/operators/index.js'
-import { normalizeWindowCount } from '../../src/normalize-window-count.js'
-import { rethrowOracleFailure } from '../../../db/tests/oracle-assertion-adapter.js'
-import {
-  GroupedTopKWithFractionalIndexOperator,
-  TopKWithFractionalIndexOperator,
-  topKWithFractionalIndex,
-} from '../../src/operators/topKWithFractionalIndex.js'
-import { unaryOperator } from '../../src/unary-operator.js'
-import { groupedTopKWithFractionalIndex } from '../../src/operators/groupedTopKWithFractionalIndex.js'
-import { groupedOrderByWithFractionalIndex } from '../../src/operators/groupedOrderBy.js'
-import { orderByWithFractionalIndex } from '../../src/operators/orderBy.js'
-import {
-  differs,
-  oracleProperty,
-  pass,
-} from '../../../db/tests/oracle-property.js'
-import {
-  checkTopKComparisons,
-  topKRecorder,
-  topKReferences,
-} from './topk-property-oracle.js'
-import { TopKRelation } from './topk-relation-oracle.js'
-import { createNativeSetup } from './topk-native-setup.js'
-import {
-  keys,
-  orderedKeys,
-  selectedWindowKeys,
-  specialKeyDomains,
-} from './topk-window-model-oracle.js'
-// The existing graph-result receiver is shared with ordinary checker controls.
-import {
-  checkRunResult,
-  detachState,
-  driveRunResult,
-  extractorNoPeerState,
-  extractorRequirements,
-  peerPairState,
-  runResultModel,
-  runResultRequirements,
-  runResultState,
-  selectedHookRows,
-  smallCommandRequirements,
-  smallFlushRequirements,
-} from './topk-run-result-oracle.js'
-import type {
-  ConstructedHistory,
-  Observation,
-  Verdict,
-} from '../../../db/tests/oracle-property.js'
-import type { Key, RowTopKFactory, Window } from './topk-window-model-oracle.js'
-import type { TopKWithFractionalIndexOptions } from '../../src/operators/topKWithFractionalIndex.js'
-import type {
-  HookCommand,
-  HookDelta,
-  HookHistory,
-  ResultReentry,
-  ResultRows,
-  Row,
-  RunResult,
-} from './topk-run-result-oracle.js'
-
 /**
+ * This oracle owns the top-K window's selection of signed, typed-key support,
+ * checked on the indexed rows and the selected size after each graph run,
+ * window move and native call. It owns `src/operators/topKState.ts`,
+ * `src/operators/topKWithFractionalIndex.ts`, the grouped and orderBy
+ * fractional-index operators, `createOrderedWindow` and `normalizeWindowCount`.
+ *
+ * ```ts
+ * input.pipe(topKWithFractionalIndex(comparator, { offset, limit })) // → after graph.run(), one unit [key, [row, index]] per positive-support key in the window
+ * windowFn({ offset: 1, limit: 2 })                  // → the rows of the moved window; a row supported throughout keeps its index
+ * getSize()                                          // → the number of selected rows
+ * topKWithFractionalIndex(comparator, { limit: 2.5 }) // → a window of 3 rows: counts round to bigint, ties away from zero
+ * operator.processElement(key, row, 1, result)       // → result holds its selected-row changes when it returns
+ *                                                    // → throws before changing support, rows or result, when called from its own comparator
+ * ```
+ *
  * A top-K window selects support from a signed, typed-key relation.
  *
  * The top-K operator APIs and existing window tests establish selection of
@@ -139,6 +88,72 @@ import type {
  * operator.processElement(key, row, 1, result) // applies after it returns
  * ```
  */
+import { beforeEach, describe, expect } from 'vitest'
+import fc from 'fast-check'
+import { D2 } from '../../src/d2.js'
+import { MultiSet } from '../../src/multiset.js'
+import { output } from '../../src/operators/index.js'
+import { normalizeWindowCount } from '../../src/normalize-window-count.js'
+import { rethrowOracleFailure } from '../../../db/tests/oracle-assertion-adapter.js'
+import {
+  GroupedTopKWithFractionalIndexOperator,
+  TopKWithFractionalIndexOperator,
+  topKWithFractionalIndex,
+} from '../../src/operators/topKWithFractionalIndex.js'
+import { unaryOperator } from '../../src/unary-operator.js'
+import { groupedTopKWithFractionalIndex } from '../../src/operators/groupedTopKWithFractionalIndex.js'
+import { groupedOrderByWithFractionalIndex } from '../../src/operators/groupedOrderBy.js'
+import { orderByWithFractionalIndex } from '../../src/operators/orderBy.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+} from '../../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../../db/tests/oracle-config.js'
+import {
+  checkTopKComparisons,
+  topKRecorder,
+  topKReferences,
+} from './topk-property-oracle.js'
+import { TopKRelation } from './topk-relation-oracle.js'
+import { createNativeSetup } from './topk-native-setup.js'
+import {
+  keys,
+  orderedKeys,
+  selectedWindowKeys,
+  specialKeyDomains,
+} from './topk-window-model-oracle.js'
+// The existing graph-result receiver is shared with ordinary checker controls.
+import {
+  checkRunResult,
+  detachState,
+  driveRunResult,
+  extractorNoPeerState,
+  extractorRequirements,
+  peerPairState,
+  runResultModel,
+  runResultRequirements,
+  runResultState,
+  selectedHookRows,
+  smallCommandRequirements,
+  smallFlushRequirements,
+} from './topk-run-result-oracle.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  Verdict,
+} from '../../../db/tests/oracle-property.js'
+import type { Key, RowTopKFactory, Window } from './topk-window-model-oracle.js'
+import type { TopKWithFractionalIndexOptions } from '../../src/operators/topKWithFractionalIndex.js'
+import type {
+  HookCommand,
+  HookDelta,
+  HookHistory,
+  ResultReentry,
+  ResultRows,
+  Row,
+  RunResult,
+} from './topk-run-result-oracle.js'
 
 // The key domain and the window selection model are in
 // topk-window-model-oracle.ts.
@@ -1818,7 +1833,8 @@ describe.each([
       : []),
   ])
   oracleProperty<SupportHistory, Array<unknown>>({
-    id: `ivm.topk-support-window`,
+    // One law per operator, each with its own cell id.
+    id: oracleCellId(`ivm.topk-support-window`, name),
     law: {
       statement: `Select positive typed-key support at every input and window-move cut, with unit indexed output and the reported selected size; an ordinary four-argument native hook call returns its selected-row changes immediately.`,
       authority: `The existing top-K support/window contract; SetSizeCallback's documented leading-window-prefix promise; db-ivm CHANGELOG #957 row-key tie-breaking; the established same-type Date value-order law in comparison-laws-oracle.ts; the four-argument immediate super-call promise in 2026-12-01-topk-main-integration.md; decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-07: option access schedules, exact comparator-call constants and minimal delta encoding are implementation choices.`,
@@ -3407,7 +3423,9 @@ for (const receiver of [
             ? `ivm.topk-negative-window-array`
             : receiver.name === `grouped`
               ? `ivm.topk-negative-window-grouped`
-              : `ivm.topk-negative-window-orderBy`
+              : // Both ordered receivers register this law, so each has
+                // its own cell id.
+                oracleCellId(`ivm.topk-negative-window-orderBy`, receiver.name)
         oracleProperty<PgWindowHistory, Array<unknown>>({
           ...registration,
           check: checkPgWindowComparisons,
@@ -3426,7 +3444,8 @@ for (const receiver of [
         oracleProperty<PgWindowHistory, Array<unknown>>({
           ...registration,
           check: checkPgWindowComparisons,
-          id: `ivm.topk-numeric-window`,
+          // One law per receiver and profile, each with its own cell id.
+          id: oracleCellId(`ivm.topk-numeric-window`, receiver.name, profile),
           owns: [
             `src/normalize-window-count.ts#normalizeWindowCount`,
             `src/operators/topKWithFractionalIndex.ts#topKWithFractionalIndex`,

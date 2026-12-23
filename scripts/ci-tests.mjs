@@ -62,6 +62,15 @@ const receiver = (file, part) => ({
   file,
   part,
 })
+// TrailBase's Chromium receiver is the only file in its own config, so the
+// config's entry without a file runs it.
+const trailBaseReceiver = {
+  config: `packages/trailbase-db-collection/vitest.browser-oracles.config.ts`,
+}
+// Query's Chromium receiver is likewise the only file in its own config.
+const queryReceiver = {
+  config: `packages/query-db-collection/vitest.browser-oracles.config.ts`,
+}
 const powersync = `@tanstack/powersync-db-collection`
 const direct = `@tanstack/powersync-direct-db-collection`
 const electric = `@tanstack/electric-db-collection`
@@ -95,11 +104,11 @@ const packageJobs = {
     pkg(sqliteCore, `tests/persisted-demand-coverage-campaign-oracle.test.ts`),
     pkg(sqliteCore),
     pkg(sqliteCore, `tests/sync-metadata-missing-row-oracle.test.ts`),
-    pkg(sqliteCore, `tests/persisted-options.test.ts`),
+    pkg(sqliteCore, `tests/persisted-options-oracle.test.ts`),
   ],
   'sqlite-adapters': [
     pkg(browserSqlite, `tests/multi-tab-electric-oracle.test.ts`),
-    pkg(browserSqlite, `tests/persisted-options.test.ts`),
+    pkg(browserSqlite, `tests/persisted-options-oracle.test.ts`),
     pkg(browserSqlite),
     pkg(`@tanstack/electron-db-sqlite-persistence`),
     pkg(`@tanstack/tauri-db-sqlite-persistence`),
@@ -228,7 +237,7 @@ const packageJobs = {
       `other`,
     ), // 168
     receiver(`tests/native-browser-context-oracle.test.ts`), // 136
-    receiver(`tests/trailbase-eager-live-source-oracle.test.ts`), // 106
+    trailBaseReceiver, // 106
     receiver(`e2e/powersync-direct-subsets-oracle.browser.test.ts`), // 99
     receiver(`e2e/powersync-direct-decode-oracle.browser.test.ts`), // 92
   ],
@@ -242,7 +251,7 @@ const packageJobs = {
     receiver(`e2e/powersync-direct-startup-oracle.browser.test.ts`), // 23
     receiver(`tests/opfs-fixture-cleanup.test.ts`), // 17
     receiver(`tests/trailbase-browser-fidelity.test.ts`), // 6
-    receiver(`e2e/query-immediate-cache-oracle.browser.test.ts`), // 3
+    queryReceiver, // 3
   ],
   'adapter-browser-3': [
     receiver(`e2e/persisted-source-fifo-oracle.browser.test.ts`, `random`), // 695
@@ -374,12 +383,9 @@ for (const entry of entries.filter((candidate) => candidate.file)) {
 // The DB package's type-level oracles each compile generated consumers, and
 // the framework's determinism test compiles its replayed histories again, so
 // one of them alone outlasts a shard's other files. They run in their own
-// group, db-3, and the two file shards run every other test file. With
-// db-replay, the groups run each DB test file exactly once.
-const dbTypeOracles = [
-  `tests/query/virtual-row-fields-types-oracle.test.ts`,
-  `tests/mutation-handler-types-oracle.test.ts`,
-]
+// group, db-3, and the two file shards run every other test file, so the
+// groups run each DB test file exactly once.
+const dbTypeOracles = [`tests/query/virtual-row-fields-types-oracle.test.ts`]
 
 // A listed file that no longer exists would leave db-3 short while its
 // renamed successor fell back into a file shard, so every run checks them.
@@ -494,7 +500,6 @@ const dbShards = {
   'db-1': `1/2`,
   'db-2': `2/2`,
   'db-3': undefined,
-  'db-replay': undefined,
 }
 const isDb = Object.hasOwn(dbShards, group)
 if (command === `check`) {
@@ -537,19 +542,16 @@ if (command === `check`) {
     )
 } else if (isDb) {
   const selection =
-    group === `db-replay`
-      ? [`tests/oracle-replay.test.ts`]
-      : group === `db-3`
-        ? dbTypeOracles
-        : [
-            `--exclude=**/oracle-replay.test.ts`,
-            // Vitest matches an exclusion by the file's own name; the
-            // names are unique in the package.
-            ...dbTypeOracles.map(
-              (file) => `--exclude=**/${file.split(`/`).pop()}`,
-            ),
-            `--shard=${dbShards[group]}`,
-          ]
+    group === `db-3`
+      ? dbTypeOracles
+      : [
+          // Vitest matches an exclusion by the file's own name; the names
+          // are unique in the package.
+          ...dbTypeOracles.map(
+            (file) => `--exclude=**/${file.split(`/`).pop()}`,
+          ),
+          `--shard=${dbShards[group]}`,
+        ]
   execFileSync(
     `pnpm`,
     [

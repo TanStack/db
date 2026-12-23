@@ -1,4 +1,15 @@
 /**
+ * This oracle owns an on-demand paginated Convex Collection's scoped-coverage
+ * promise across several owners, retirement and stale callbacks, checked on
+ * the source rows and the provider work after every action. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`.
+ *
+ * ```ts
+ * loadSubset({ limit })   // → the source covers the scope's rows, and successor work starts only on evidence
+ * unloadSubset({ limit }) // → revokes future work for that owner; a response already initiated may still arrive
+ *                         // → a captured callback from a retired transport cannot affect its replacement
+ * ```
+ *
  * The scientific law is in lazy-paging-model-oracle.ts: exact scoped coverage,
  * evidence-authorized successor work and applied source provenance. The same
  * source can support several logical owners. Retirement revokes future work

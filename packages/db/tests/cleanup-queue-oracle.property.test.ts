@@ -1,12 +1,17 @@
-import fc from 'fast-check'
-import { expect, vi } from 'vitest'
-import { CleanupQueue } from '../src/collection/cleanup-queue'
-import { oracleProperty, pass, violation } from './oracle-config'
-import { resetCleanupQueue } from './utils'
-import type { Observation, Verdict } from './oracle-config'
-
 /**
  * # Which cleanup callback must run?
+ *
+ * This oracle owns the cleanup queue's promise of which callback runs and
+ * when, checked on the callbacks delivered and the timers pending after each
+ * action. It owns `src/collection/cleanup-queue.ts`.
+ *
+ * ```ts
+ * queue.schedule(key, 10, callback) // → callback runs once, after 10 elapsed ms, whatever the wall clock does
+ *                                   // → at most one root timer, however many appointments
+ * queue.schedule(key, 5, other)     // → replaces key's appointment: only other runs
+ * queue.cancel(key)                 // → key's callback never runs
+ * queue.schedule(next, 0, throwing) // → every other due callback still runs
+ * ```
  *
  * A cleanup appointment binds one key to one callback and one deadline.
  * Scheduling the same key replaces its appointment. Cancellation removes its
@@ -31,6 +36,12 @@ import type { Observation, Verdict } from './oracle-config'
  * replacement while an appointment is pending. The public Collection effect
  * of this queue is checked separately in `collection-gc-clock.test.ts`.
  */
+import fc from 'fast-check'
+import { expect, vi } from 'vitest'
+import { CleanupQueue } from '../src/collection/cleanup-queue'
+import { oracleProperty, pass, violation } from './oracle-config'
+import { resetCleanupQueue } from './utils'
+import type { Observation, Verdict } from './oracle-config'
 
 type Action =
   | { kind: `schedule`; key: number; delay: number; throws: boolean }

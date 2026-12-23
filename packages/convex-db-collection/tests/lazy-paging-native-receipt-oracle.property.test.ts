@@ -1,4 +1,15 @@
 /**
+ * This oracle owns an on-demand paginated Convex Collection's receipt promise
+ * for page loads: each load settles only after the native batch that supplies
+ * its missing rows applies, checked on each caller's outcome. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`.
+ *
+ * ```ts
+ * loadSubset({ limit, signal }) // → settles after the one native batch that supplies its missing rows applies; two callers may share it
+ *                               // → owes no new receipt, when its rows are already cached
+ *                               // → may wait behind unrelated work, and completes by a quiescent drain
+ * ```
+ *
  * Native receipt refinement of LazyReceiptModel (LoadSubsetFn, signal and
  * SyncAppliedReceipt in db/src/types.ts). Each required authored row/version
  * absent at acquisition has exactly one supplying batch in these stable source

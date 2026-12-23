@@ -1,6 +1,19 @@
 /**
  * # A filter through a LEFT-joined filter subquery pages its root source
  *
+ * This oracle owns how an ordered window with a filter on a LEFT-joined
+ * subquery loads its root source, checked on the published window and on the
+ * options that reach the root collection's `loadSubset`. It owns
+ * `processOrderBy`.
+ *
+ * ```ts
+ * q.from({ seek }).leftJoin({ visible: runs.where(...).select(...) }, on).where(isUndefined(visible.k)).orderBy(...).limit(5)
+ *                                              // → finite root pages, with root rows left undelivered
+ * q.from({ seek }).leftJoin({ visible: anyOtherSubquery }, on).where(...).orderBy(...).limit(5)
+ *                                              // → one root read with no limit
+ * live.values()                                // → the same five rows from either plan
+ * ```
+ *
  * ## Contract
  *
  * `query/live/ARCHITECTURE.md`, "Ordered requests, continuation, and

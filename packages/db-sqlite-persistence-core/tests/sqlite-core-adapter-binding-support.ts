@@ -123,6 +123,11 @@ export function predicate(spec: Spec): IR.BasicExpression<boolean> {
     : new IR.Func(spec.connective, clauses)
 }
 
+// Newer @types/node declares limits, but supported Node releases can lack it.
+function nativeVariableCap(db: DatabaseSync): number | undefined {
+  return (db as { limits?: { variableNumber: number } }).limits?.variableNumber
+}
+
 export function preparedDriver(
   db: DatabaseSync,
   attempts: Array<Attempt>,
@@ -133,9 +138,7 @@ export function preparedDriver(
 ) {
   let record = false
   let nextSavepoint = 0
-  const nativeCap = (
-    db as DatabaseSync & { limits?: { variableNumber: number } }
-  ).limits?.variableNumber
+  const nativeCap = nativeVariableCap(db)
   const controlledCap = forceControlledCap || nativeCap === undefined
   function checkCapacity(bindings: number): void {
     if (controlledCap && bindings > cap)
@@ -234,9 +237,7 @@ export function limitedDatabase(cap = BINDING_CAP): DatabaseSync {
       ConstructorParameters<typeof DatabaseSync>[1]
     >,
   )
-  const nativeCap = (
-    db as DatabaseSync & { limits?: { variableNumber: number } }
-  ).limits?.variableNumber
+  const nativeCap = nativeVariableCap(db)
   if (nativeCap !== undefined)
     assert.equal(
       nativeCap,

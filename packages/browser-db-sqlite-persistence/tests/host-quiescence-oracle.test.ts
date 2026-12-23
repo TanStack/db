@@ -1,5 +1,15 @@
 // @vitest-environment node
 /**
+ * This oracle owns the test host's quiescence instrument, checked on whether
+ * its wait has finished after quiet tasks and after each release. It owns
+ * `tests/host-quiescence.ts#createHostQuiescence`.
+ *
+ * ```ts
+ * host.track(work)               // → returns the same Promise
+ * host.wait(`held operations`)   // → stays pending while a tracked call or its tracked follow-up is held
+ *                                // → resolves once every tracked call has fulfilled or rejected
+ * ```
+ *
  * Quiescence is an observation premise, not evidence of Collection readiness.
  * A host cannot be quiet while an observed operation remains unfinished.
  * Fulfillment and rejection both end work, without changing its Promise or

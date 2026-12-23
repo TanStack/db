@@ -75,6 +75,7 @@ type ManualSyncUtils<T extends object, TKey extends string | number> = {
   begin: Parameters<SyncConfig<T, TKey>[`sync`]>[0][`begin`]
   write: (message: ChangeMessageOrDeleteKeyMessage<T, TKey>) => void
   commit: Parameters<SyncConfig<T, TKey>[`sync`]>[0][`commit`]
+  markReady: Parameters<SyncConfig<T, TKey>[`sync`]>[0][`markReady`]
 }
 
 type ManualCollection<
@@ -95,6 +96,7 @@ type Fixture = {
   commentById: Map<number, Comment>
   documentById: Map<number, IssueDocument>
   visibleIssueId: number
+  visibleIssueIds: Array<number>
   selectedIssueId: number
   nextCommentId: number
 }
@@ -165,6 +167,7 @@ type QueryCase = {
   name: string
   scenario: string
   withDocuments?: boolean
+  deferInitialSync?: boolean
   createQuery: (fixture: Fixture) => BenchmarkCollection
   write: (
     fixture: Fixture,
@@ -372,6 +375,47 @@ const queryCases: Array<QueryCase> = [
       )
     },
   },
+  {
+    name: `bulk sync hydration: list + author`,
+    scenario: `25-issue batch update`,
+    deferInitialSync: true,
+    // Mounts the live query on empty collections, then times the full initial
+    // bulk sync (users + issues + comments) through collection commit, indexes,
+    // and live-query hydration, followed by 25-row steady-state batch writes.
+    createQuery: ({ issues, users }) =>
+      createLiveQueryCollection((q) =>
+        q
+          .from({ issue: issues })
+          .where(({ issue }) => eq(issue.status, `open`))
+          .join({ author: users }, ({ issue, author }) =>
+            eq(issue.authorId, author.id),
+          )
+          .orderBy(({ issue }) => issue.createdAt, `desc`)
+          .limit(50)
+          .select(({ issue, author }) => ({
+            id: issue.id,
+            title: issue.title,
+            createdAt: issue.createdAt,
+            authorName: author.name,
+          })),
+      ) as unknown as BenchmarkCollection,
+    write: updateVisibleIssueBatch,
+    verify: (fixture, query) => {
+      const expectedSize = Math.min(
+        50,
+        [...fixture.issueById.values()].filter(
+          (issue) => issue.status === `open`,
+        ).length,
+      )
+      assert.equal(query.size, expectedSize)
+      const expectedIssue = fixture.issueById.get(fixture.visibleIssueId)!
+      const expectedAuthor = fixture.userById.get(expectedIssue.authorId)!
+      const row = query.toArray.find(({ id }) => id === fixture.visibleIssueId)
+      assert.ok(row, `the newest open issue must be visible after bulk sync`)
+      assert.equal(row.title, expectedIssue.title)
+      assert.equal(row.authorName, expectedAuthor.name)
+    },
+  },
 ]
 
 const scales = resolveScales(options)
@@ -437,13 +481,29 @@ async function runCase(
   mutationMode: MutationMode,
   options: BenchmarkRunOptions,
 ): Promise<RunResult> {
-  const fixture = createFixture(options, queryCase.withDocuments ?? false)
+  const fixture = createFixture(
+    options,
+    queryCase.withDocuments ?? false,
+    queryCase.deferInitialSync ?? false,
+  )
   const query = queryCase.createQuery(fixture)
 
-  const coldStart = performance.now()
-  await query.preload()
-  await flushMicrotasks()
-  const coldHydrateMs = performance.now() - coldStart
+  let coldHydrateMs: number
+  if (queryCase.deferInitialSync) {
+    const preloadPromise = query.preload()
+    const coldStart = performance.now()
+    bulkSyncCollection(fixture.users, fixture.userById.values())
+    bulkSyncCollection(fixture.issues, fixture.issueById.values())
+    bulkSyncCollection(fixture.comments, fixture.commentById.values())
+    await preloadPromise
+    await flushMicrotasks()
+    coldHydrateMs = performance.now() - coldStart
+  } else {
+    const coldStart = performance.now()
+    await query.preload()
+    await flushMicrotasks()
+    coldHydrateMs = performance.now() - coldStart
+  }
   queryCase.verify?.(fixture, query)
 
   for (let i = 0; i < options.warmup; i++) {
@@ -488,15 +548,19 @@ function createManualCollection<T extends object, TKey extends string | number>(
   initialData: Array<T>,
   getKey: (item: T) => TKey,
   sourceIndexMode: SourceIndexMode,
+  deferInitialSync = false,
 ): ManualCollection<T, TKey> {
   let begin: Parameters<SyncConfig<T, TKey>[`sync`]>[0][`begin`] | undefined
   let write: Parameters<SyncConfig<T, TKey>[`sync`]>[0][`write`] | undefined
   let commit: Parameters<SyncConfig<T, TKey>[`sync`]>[0][`commit`] | undefined
+  let markReady:
+    Parameters<SyncConfig<T, TKey>[`sync`]>[0][`markReady`] | undefined
 
   const utils: ManualSyncUtils<T, TKey> = {
     begin: () => begin!(),
     write: (message) => write!(message),
     commit: () => commit!(),
+    markReady: () => markReady!(),
   }
 
   return createCollection<T, TKey, ManualSyncUtils<T, TKey>>({
@@ -512,21 +576,25 @@ function createManualCollection<T extends object, TKey extends string | number>(
         begin = methods.begin
         write = methods.write
         commit = methods.commit
+        markReady = methods.markReady
 
-        begin()
-        for (const value of initialData) {
-          write({
-            type: `insert`,
-            value,
-          })
+        if (!deferInitialSync) {
+          begin()
+          for (const value of initialData) {
+            write({
+              type: `insert`,
+              value,
+            })
+          }
+          commit()
+          markReady()
         }
-        commit()
-        methods.markReady()
 
         return () => {
           begin = undefined
           write = undefined
           commit = undefined
+          markReady = undefined
         }
       },
     },
@@ -536,6 +604,7 @@ function createManualCollection<T extends object, TKey extends string | number>(
 function createFixture(
   options: BenchmarkRunOptions,
   withDocuments: boolean,
+  deferInitialSync = false,
 ): Fixture {
   const random = seededRandom(options.seed)
   const usersData: Array<User> = []
@@ -561,6 +630,16 @@ function createFixture(
   }
 
   const visibleIssueId = findNewestOpenIssueId(issuesData)
+  const visibleIssueIds: Array<number> = []
+  for (
+    let i = issuesData.length - 1;
+    i >= 0 && visibleIssueIds.length < 25;
+    i--
+  ) {
+    if (issuesData[i]!.status === `open`) {
+      visibleIssueIds.push(issuesData[i]!.id)
+    }
+  }
   const selectedIssueId = visibleIssueId
   const commentsData: Array<Comment> = []
   for (let id = 1; id <= options.commentCount; id++) {
@@ -596,18 +675,21 @@ function createFixture(
       issuesData,
       (issue) => issue.id,
       options.sourceIndexMode,
+      deferInitialSync,
     ),
     users: createManualCollection(
       `bench-users`,
       usersData,
       (user) => user.id,
       options.sourceIndexMode,
+      deferInitialSync,
     ),
     comments: createManualCollection(
       `bench-comments`,
       commentsData,
       (comment) => comment.id,
       options.sourceIndexMode,
+      deferInitialSync,
     ),
     issueById: new Map(issuesData.map((issue) => [issue.id, issue])),
     userById: new Map(usersData.map((user) => [user.id, user])),
@@ -617,11 +699,13 @@ function createFixture(
       documentsData,
       (document) => document.id,
       options.sourceIndexMode,
+      deferInitialSync,
     ),
     documentById: new Map(
       documentsData.map((document) => [document.id, document]),
     ),
     visibleIssueId,
+    visibleIssueIds,
     selectedIssueId,
     nextCommentId: options.commentCount + 1,
   }
@@ -864,6 +948,71 @@ function insertCommentForIssue(
       fixture.commentById.delete(comment.id)
     },
   }
+}
+
+function updateVisibleIssueBatch(
+  fixture: Fixture,
+  iteration: number,
+  mutationMode: MutationMode,
+): WriteResult {
+  const previous: Array<Issue> = []
+  const updates: Array<Issue> = []
+  for (const id of fixture.visibleIssueIds) {
+    const issue = fixture.issueById.get(id)!
+    previous.push(issue)
+    const next = {
+      ...issue,
+      title: `Issue ${issue.id} batch tick ${iteration}`,
+      updateTick: iteration,
+    }
+    updates.push(next)
+    fixture.issueById.set(id, next)
+  }
+
+  if (mutationMode === `synced`) {
+    fixture.issues.utils.begin()
+    for (const next of updates) {
+      fixture.issues.utils.write({
+        type: `update`,
+        value: next,
+      })
+    }
+    fixture.issues.utils.commit()
+    return
+  }
+
+  const transaction = writeOptimistic(() => {
+    for (const next of updates) {
+      fixture.issues.update(next.id, (draft) => {
+        draft.title = next.title
+        draft.updateTick = next.updateTick
+      })
+    }
+  })
+
+  return {
+    cleanup: () => {
+      transaction.rollback()
+      for (const issue of previous) {
+        fixture.issueById.set(issue.id, issue)
+      }
+    },
+  }
+}
+
+function bulkSyncCollection<T extends object, TKey extends string | number>(
+  collection: ManualCollection<T, TKey>,
+  values: Iterable<T>,
+): void {
+  collection.utils.begin()
+  for (const value of values) {
+    collection.utils.write({
+      type: `insert`,
+      value,
+    })
+  }
+  collection.utils.commit()
+  collection.utils.markReady()
 }
 
 function writeSync<T extends object, TKey extends string | number>(

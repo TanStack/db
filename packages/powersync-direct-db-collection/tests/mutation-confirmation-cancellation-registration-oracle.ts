@@ -1,4 +1,18 @@
-/** Node receiving campaign for the companion cancellation projection. */
+/**
+ * This oracle owns, for the direct PowerSync adapter, the promise that an
+ * aborted confirmation wait rejects its mutation handler and confirms no
+ * backend write, checked on the handler's outcome and the Collection's rows.
+ * It owns the production entries each receiving host passes as `owns`.
+ *
+ * ```ts
+ * collection.utils.confirmWrites({ signal }) // inside onInsert, onUpdate or onDelete
+ *   // → when signal aborts, rejects the handler and confirms no backend write
+ *   // → the unconfirmed base rows remain; after collection.cleanup(), the cleared rows remain
+ * ```
+ *
+ * Node receiving campaign for the companion cancellation projection.
+ * `mutation-confirmation-cancellation-oracle.ts` states the projection.
+ */
 import { oracleProperty, violation } from '../../db/tests/oracle-property'
 import {
   cancellationArbitrary,

@@ -1,4 +1,19 @@
 /**
+ * This oracle owns which oracle files each lint form selects after an edit,
+ * and how a form answers when it cannot lint, checked on the reports, lines,
+ * and exit status of each form in the session checkout. It owns
+ * `scripts/agent-lint-feedback.mjs`, `scripts/check-new-unit-tests.mjs`,
+ * `scripts/check-oracle-run-counts.mjs`, `scripts/lint-load-failure.mjs`, and
+ * `scripts/oracle-lint-settings.mjs`.
+ *
+ * ```ts
+ * pnpm lint:changed                                                     // → lints each oracle file whose lint result the edit can change, and no other
+ *                                                                       // → lints every oracle file, after an edit to the lint settings or to the plugin's lockfile entries
+ *                                                                       // → "oracle lint skipped: dependencies are not installed in <checkout>; run pnpm install" on stderr and a nonzero exit, without an install
+ * node scripts/agent-lint-feedback.mjs --format=claude --event=edit     // → the same selection, in the checkout that the hook input's `cwd` names
+ *                                                                       // → exit 0, with any skip or failure line handed to the agent
+ * ```
+ *
  * Law L4 (lint scope): after an edit, every oracle file whose oracle lint result
  * can change is linted again, by the edit hook, by `pnpm lint:changed`, and by
  * the pre-commit hook. An oracle file's result depends on the test modules that
@@ -2304,6 +2319,13 @@ const constructedStates = [
 
 oracleProperty({
   id: PROPERTY,
+  owns: [
+    `scripts/agent-lint-feedback.mjs`,
+    `scripts/check-new-unit-tests.mjs`,
+    `scripts/check-oracle-run-counts.mjs`,
+    `scripts/lint-load-failure.mjs`,
+    `scripts/oracle-lint-settings.mjs`,
+  ],
   law: {
     statement: `Every oracle whose lint judgment can change is selected, and each report uses the session checkout's installed rule, or, for a worktree with no install of its own, the launch checkout's rule with one line that names its location. Without a full install, every form produces one line that names the checkout, or the load error, and so does each other failure: a hook exits 0 and hands it to the agent, and a command-line run writes it to stderr and exits nonzero.`,
     authority: `AGENTS.md: Lint feedback while you work and Name oracle files for discovery; maintainer issue 2280; review 2378 B1-10; maintainer decision 2026-11-10 that the hook never crashes, applied by review finding F26; maintainer decision 2026-11-11 to lint with the outer checkout's plugin and say so; the harnesses' hook output documentation.`,

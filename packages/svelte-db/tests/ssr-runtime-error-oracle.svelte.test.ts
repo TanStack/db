@@ -1,4 +1,15 @@
 /**
+ * This oracle owns Svelte's receipt of the shared SSR runtime-error law: a
+ * provider's `fail()` before readiness, on the server or in the browser, as
+ * `useLiveQuery` shows it at its first hydrated read and after effects
+ * subscribe. It owns `src/useLiveQuery.svelte.ts#useLiveQuery`.
+ *
+ * ```ts
+ * useLiveQuery({ query }).isLoadingError     // → true, with the hook still readable, when the provider fails before readiness
+ * hydrate(App, { target, props: { client } }) // → first rows and flags equal the server's, whatever the browser preload produced
+ * useLiveQuery({ query }).status              // → the browser's own outcome, after effects subscribe
+ * ```
+ *
  * Svelte receives the shared SSR runtime-error law through real server and
  * browser compilations. A handled provider failure remains a readable hook
  * result. Its first browser rows and flags reproduce the server view even if

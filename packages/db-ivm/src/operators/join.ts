@@ -92,51 +92,27 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
     // Early-out if nothing changed
     if (deltaA.size === 0 && deltaB.size === 0) return
 
-    const results = new MultiSet<any>()
+    const results = new MultiSet<[K, [V1 | null, V2 | null]]>()
+    const indexA = this.#indexA
+    const indexB = this.#indexB
 
-    // Emit inner results (all modes except anti)
-    if (this.#mode !== `anti`) {
-      // Emit the three standard delta terms: ΔA⋈B_old, A_old⋈ΔB, ΔA⋈ΔB
-      if (deltaA.size > 0) results.extend(deltaA.join(this.#indexB))
-      if (deltaB.size > 0) results.extend(this.#indexA.join(deltaB))
-      if (deltaA.size > 0 && deltaB.size > 0)
-        results.extend(deltaA.join(deltaB))
+    // All three terms and both outer sides see the pre-append indexes.
+    const mode = this.#mode
+    if (mode !== `anti`) {
+      deltaA.join(indexB, results)
+      indexA.join(deltaB, results)
+      deltaA.join(deltaB, results)
     }
+    if (mode === `left` || mode === `full` || mode === `anti`)
+      emitOuterResults(deltaA, indexA, deltaB, indexB, results, true)
+    if (mode === `right` || mode === `full`)
+      emitOuterResults(deltaB, indexB, deltaA, indexA, results, false)
 
-    // Emit left outer/anti results
-    if (
-      this.#mode === `left` ||
-      this.#mode === `full` ||
-      this.#mode === `anti`
-    ) {
-      emitOuterResults(
-        deltaA,
-        this.#indexA,
-        deltaB,
-        this.#indexB,
-        results,
-        true,
-      )
-    }
-
-    // Emit right outer results
-    if (this.#mode === `right` || this.#mode === `full`) {
-      emitOuterResults(
-        deltaB,
-        this.#indexB,
-        deltaA,
-        this.#indexA,
-        results,
-        false,
-      )
-    }
-
-    // Update state and send results
-    // IMPORTANT: All emissions use pre-append snapshots of indexA/indexB.
-    // Now append ALL deltas to indices - this happens unconditionally for every key,
-    // regardless of whether presence flipped. Consolidated multiplicity tracking is automatic.
-    this.#indexA.append(deltaA)
-    this.#indexB.append(deltaB)
+    // An empty side can keep the delta itself.
+    if (indexA.size === 0) this.#indexA = deltaA
+    else indexA.append(deltaA)
+    if (indexB.size === 0) this.#indexB = deltaB
+    else indexB.append(deltaB)
 
     // Send results
     if (results.getInner().length > 0) {

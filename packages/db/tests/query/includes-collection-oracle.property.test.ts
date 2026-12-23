@@ -1,3 +1,77 @@
+/**
+ * # What does a Collection-valued include promise?
+ *
+ * This oracle owns the public Collection facade that a Collection-valued
+ * include publishes, checked on the parent rows, the facades, and their events
+ * at startup, after each source write, and at held replay and repair cuts. It
+ * owns `createLiveQueryCollection`, `createCollection`, the B-tree index and
+ * the ordered source loader.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ parent }).select(({ parent }) => ({
+ *   children: include(q.from({ child }).where(({ child }) => eq(child.parentGroup, parent.group))),
+ * })))
+ *   // → parents routed to the same bucket share one `children` Collection
+ *   // → a child write updates that Collection without forcing a parent value change
+ *   // → a moved parent gets the destination bucket's Collection; a held one becomes empty and ready when its last route retires
+ *   // → a later active interval gets a new Collection, not the retired one
+ *   // → the facade rows equal the toArray and materialize forms of the same child query, after every source change
+ * ```
+ *
+ * Authority: `packages/db/src/query/live/ARCHITECTURE.md`, especially nested
+ * materialization and coherent publication. This oracle checks the public
+ * Collection facade and its callbacks at startup, after each source write,
+ * and at held truncate-replay and ordered-repair publication cuts.
+ *
+ * A bare child query materializes as a public Collection facade. That facade
+ * has lifecycle and identity rules that inline arrays do not have:
+ *
+ * 1. Parents routed to the same active bucket share one facade.
+ * 2. Child changes update the facade without forcing a parent value change.
+ * 3. Moving a parent route gives it the destination bucket's facade.
+ * 4. A held facade becomes empty and ready when its last route retires.
+ * 5. A later active interval gets a new facade instead of retargeting the old
+ *    facade.
+ *
+ * The main Map model recomputes parent rows and ordered children after each
+ * generated action. It compares the bare Collection form with its `toArray`
+ * and `materialize` siblings. It also derives expected parent events from the prior
+ * and current model rows. Specialized models check facade sharing, retirement,
+ * reactivation, event identity, optimistic settlement, and callback-time root
+ * snapshots.
+ *
+ * The history grammar varies parent and child writes, route movement, shared
+ * buckets, dormant buckets, ordering, parent-dependent filters, and joins. It
+ * also varies optimistic confirmation and rollback. A bounded exhaustive
+ * campaign covers every two-step history in the smallest relationship domain.
+ * Random histories add longer combinations and shrink failures.
+ *
+ * The Map model stores current source Collection rows. It combines all D2
+ * relation, route, and bucket state into the public result recomputation; it
+ * does not model acquisition ownership or publication scheduling. Callback
+ * snapshots and change messages are separate public observations.
+ *
+ * Grammar controls: the fixed route-retirement, dormant-bucket, shared-bucket,
+ * and child-order witnesses reconstruct the key relationship histories. The
+ * generated action grammar needs both parent and child writes: removing either
+ * loses route transitions or child-only facade changes. Its IDs (parents 0–3,
+ * children 10–14), groups (-3–3), values (-5–5), and 1–16 actions are bounded;
+ * the bounded exhaustive campaign includes empty initial relations and zero actions. A
+ * repeated key becomes an update, so the grammar rejects a duplicate insert.
+ * The public-key grammar crosses one-digit and two-digit IDs to expose lexical
+ * sorting; allowing equal IDs would collapse the two-row premise. The order
+ * grammar uses adjacent swaps among 2–8 rows; a one-row case cannot move. The
+ * optimistic grammar uses group/value -10–10 and disjoint IDs 10–100/101–200.
+ * Its rollback and confirmation steps distinguish temporary from retained
+ * child rows; a delete of an absent child is excluded.
+ *
+ * Known omissions: the controlled source does not prove real-provider
+ * cancellation or ordering. The ordered-repair witness runs a finite root
+ * request in a child live-query Collection and observes its parent include
+ * facade at a controlled acquisition boundary. Arbitrary nested facade histories,
+ * concurrent optimistic writes during a hold, and cross-framework callback
+ * scheduling remain outside this owner.
+ */
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import {
@@ -63,64 +137,6 @@ import type {
   FacadeRootSnapshot,
   ParentRow,
 } from './includes-collection-support.js'
-
-/**
- * # What does a Collection-valued include promise?
- *
- * Authority: `packages/db/src/query/live/ARCHITECTURE.md`, especially nested
- * materialization and coherent publication. This oracle checks the public
- * Collection facade and its callbacks at startup, after each source write,
- * and at held truncate-replay and ordered-repair publication cuts.
- *
- * A bare child query materializes as a public Collection facade. That facade
- * has lifecycle and identity rules that inline arrays do not have:
- *
- * 1. Parents routed to the same active bucket share one facade.
- * 2. Child changes update the facade without forcing a parent value change.
- * 3. Moving a parent route gives it the destination bucket's facade.
- * 4. A held facade becomes empty and ready when its last route retires.
- * 5. A later active interval gets a new facade instead of retargeting the old
- *    facade.
- *
- * The main Map model recomputes parent rows and ordered children after each
- * generated action. It compares the bare Collection form with its `toArray`
- * and `materialize` siblings. It also derives expected parent events from the prior
- * and current model rows. Specialized models check facade sharing, retirement,
- * reactivation, event identity, optimistic settlement, and callback-time root
- * snapshots.
- *
- * The history grammar varies parent and child writes, route movement, shared
- * buckets, dormant buckets, ordering, parent-dependent filters, and joins. It
- * also varies optimistic confirmation and rollback. A bounded exhaustive
- * campaign covers every two-step history in the smallest relationship domain.
- * Random histories add longer combinations and shrink failures.
- *
- * The Map model stores current source Collection rows. It combines all D2
- * relation, route, and bucket state into the public result recomputation; it
- * does not model acquisition ownership or publication scheduling. Callback
- * snapshots and change messages are separate public observations.
- *
- * Grammar controls: the fixed route-retirement, dormant-bucket, shared-bucket,
- * and child-order witnesses reconstruct the key relationship histories. The
- * generated action grammar needs both parent and child writes: removing either
- * loses route transitions or child-only facade changes. Its IDs (parents 0–3,
- * children 10–14), groups (-3–3), values (-5–5), and 1–16 actions are bounded;
- * the bounded exhaustive campaign includes empty initial relations and zero actions. A
- * repeated key becomes an update, so the grammar rejects a duplicate insert.
- * The public-key grammar crosses one-digit and two-digit IDs to expose lexical
- * sorting; allowing equal IDs would collapse the two-row premise. The order
- * grammar uses adjacent swaps among 2–8 rows; a one-row case cannot move. The
- * optimistic grammar uses group/value -10–10 and disjoint IDs 10–100/101–200.
- * Its rollback and confirmation steps distinguish temporary from retained
- * child rows; a delete of an absent child is excluded.
- *
- * Known omissions: the controlled source does not prove real-provider
- * cancellation or ordering. The ordered-repair witness runs a finite root
- * request in a child live-query Collection and observes its parent include
- * facade at a controlled acquisition boundary. Arbitrary nested facade histories,
- * concurrent optimistic writes during a hold, and cross-framework callback
- * scheduling remain outside this owner.
- */
 
 type SampleOf<T> = T extends fc.Arbitrary<infer TValue> ? TValue : never
 

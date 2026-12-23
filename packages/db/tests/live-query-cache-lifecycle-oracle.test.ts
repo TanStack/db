@@ -1,4 +1,16 @@
 /**
+ * This oracle owns how long the local `getKey` and `schema` of a hydrated
+ * DbClient live-query result keep binding later callers, checked on a later
+ * caller's admission and on what `client.dehydrate()` returns. It owns
+ * `DbClient.dehydrate` and `resolveLiveQueryValue`.
+ *
+ * ```ts
+ * server.dehydrate()                                 // → carries rows, never a function reference
+ * browser.preloadLiveQuery({ query, getKey })        // → after hydration, the first local caller claims the result's getKey and schema
+ * browser.preloadLiveQuery({ query, getKey: other }) // → throws naming getKey or schema, while that result is active or replaced by newer data
+ *                                                    // → accepted, once the result failed or a live reader consumed it
+ * ```
+ *
  * Local row-option claims live exactly as long as their reusable result.
  * Authority: the maintainer's cache-conflict decision and the source-claim
  * lifecycle documented by db-client-preload-identity.test.ts. Portable hydration

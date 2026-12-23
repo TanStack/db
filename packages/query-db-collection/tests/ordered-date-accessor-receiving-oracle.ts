@@ -1,4 +1,15 @@
 /**
+ * This oracle owns a native Query Collection's initial ordered window over a
+ * semantically constant Date, checked on the completed public rows and on
+ * the adapter's source demand when `preload()` settles. It owns
+ * `src/query.ts` and `src/query-extensions.ts`, the `owns` list that
+ * `refetch-ordered-prefix-oracle.test.ts` passes.
+ *
+ * ```ts
+ * live.preload() // → the completed public rows equal the timestamp model's initial window
+ *                // → no exact source demand repeats, when the order term is a nested getter that returns a fresh Date
+ * ```
+ *
  * Native Query Collections must settle the same constant-Date initial window
  * that the primary ordered-work oracle judges. Query static/function keys,
  * QueryObserver application and built DB loading supply this receiving path.

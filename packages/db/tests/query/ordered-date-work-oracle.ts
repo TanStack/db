@@ -1,4 +1,17 @@
 /**
+ * This oracle owns a Date-ordered window over an indexed eager source, checked
+ * on the rows it publishes and the source scans and work it causes. It owns
+ * the ordered source loader, index optimization and `currentStateAsChanges`,
+ * which `ordered-work-oracle.property.test.ts` passes as `owns` when it
+ * registers these histories.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).where(sourcePredicate).orderBy(({ row }) => row.rank, direction).limit(width))
+ *                              // → the rows, publication, scans and bounded work of the same window over numeric ranks
+ * live.utils.setWindow({ offset: 0, limit: width + 1 }) // → the same laws for the widened window
+ * write({ type: 'delete', value: visibleRow }) // → the same laws after a visible row leaves the window
+ * ```
+ *
  * A Date-valued ordered window owes the same bounded source work as the
  * ordered-work owner's numeric window. Standard finite Dates order by their
  * timestamp, so the existing eager row/window/work model remains authoritative.

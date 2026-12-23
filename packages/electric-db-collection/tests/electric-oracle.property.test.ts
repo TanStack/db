@@ -1,3 +1,40 @@
+/**
+ * # Does the Electric adapter preserve one coherent replica lifecycle?
+ *
+ * This oracle owns an Electric Collection's replica lifecycle over a
+ * controlled ShapeStream: callback publication, readiness, subset settlement,
+ * resume evidence, mutation settlement and run-scoped callbacks, checked on
+ * public and durable rows at named checkpoints. It owns
+ * `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * collection.subscribeChanges(cb)        // → one whole batch for each SDK callback cut, never part of one
+ * collection.preload()                   // → 'ready' only after the source's up-to-date is accepted
+ *                                        // → stays 'loading' while the source still tries; only a give-up fails its waits
+ * createLiveQueryCollection(q).preload() // → resolves after its subset's rows apply, on an on-demand source
+ * collection.insert(row)                 // → settles from its handler's own outcome and confirmation, whatever value it returns
+ * ```
+ *
+ * Electric delivers change messages, reset controls, offsets, handles, and
+ * snapshot availability through an SDK stream. The adapter must publish atomic
+ * callback cuts, wait for acceptance before Collection readiness and for
+ * application before subset success, persist valid resume evidence for a valid source prefix, reject unseen partial updates,
+ * and keep stale callbacks and metadata scoped to the sync run that created
+ * them.
+ *
+ * Independent Maps model rows, selected-tag membership, source commits, resume
+ * evidence, and persisted state. A controlled ShapeStream boundary supplies
+ * authored message partitions and settlement order. The production Collection,
+ * Query-backed persistence wrapper, metadata APIs, and cleanup run unchanged.
+ * Checks cover public and durable rows, exact batches, readiness, errors,
+ * metadata, waiters, stream ownership, and restart at named checkpoints.
+ *
+ * The suite retains fixed protocol histories, exhaustive contiguous
+ * partitions, fixed campaigns, random campaigns, and explicit seed/path replay
+ * for durability policies. Sensitivity checks reject missing prefix evidence.
+ * Installed-SDK HTTP delivery, PostgreSQL semantics, and live-service execution
+ * remain separate evidence.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import { afterAll, beforeEach, describe, expect, vi } from 'vitest'
@@ -2484,29 +2521,6 @@ const assertPublicationEpochHistory = async (
 
 // Each registration below says which path replays stand it aside. A path
 // replay runs only the selected property, and the sibling suites register it.
-/**
- * # Does the Electric adapter preserve one coherent replica lifecycle?
- *
- * Electric delivers change messages, reset controls, offsets, handles, and
- * snapshot availability through an SDK stream. The adapter must publish atomic
- * callback cuts, wait for acceptance before Collection readiness and for
- * application before subset success, persist valid resume evidence for a valid source prefix, reject unseen partial updates,
- * and keep stale callbacks and metadata scoped to the sync run that created
- * them.
- *
- * Independent Maps model rows, selected-tag membership, source commits, resume
- * evidence, and persisted state. A controlled ShapeStream boundary supplies
- * authored message partitions and settlement order. The production Collection,
- * Query-backed persistence wrapper, metadata APIs, and cleanup run unchanged.
- * Checks cover public and durable rows, exact batches, readiness, errors,
- * metadata, waiters, stream ownership, and restart at named checkpoints.
- *
- * The suite retains fixed protocol histories, exhaustive contiguous
- * partitions, fixed campaigns, random campaigns, and explicit seed/path replay
- * for durability policies. Sensitivity checks reject missing prefix evidence.
- * Installed-SDK HTTP delivery, PostgreSQL semantics, and live-service execution
- * remain separate evidence.
- */
 
 describe(`Electric adapter laws`, () => {
   let processGrammarRun = 0
@@ -3979,8 +3993,14 @@ describe(`Electric adapter laws`, () => {
         trace.subscriber([{ headers: { control: `must-refetch` } }])
         await turn()
       }
+      // The step that stopped the stream after its first snapshot was
+      // committed, named for the reach of a release after the stop.
+      let stoppedBy: string | undefined
+      let releasedAfterStop = false
       for (const [index, step] of history.steps.entries()) {
         const tag = `e${index}`
+        const releasesAfterStop = step.kind === `release` && model.stopped
+        const wasStopped = model.stopped
         switch (step.kind) {
           case `demand`: {
             const slot = settlements.push(`pending`) - 1
@@ -4072,10 +4092,24 @@ describe(`Electric adapter laws`, () => {
           }
         }
         applyRetryModel(model, step, history.hasOnError, tag)
+        // Name the stop by the path that ran: without `onError` every
+        // provider error is final, whatever decision the step carries.
+        if (!wasStopped && model.stopped)
+          stoppedBy =
+            step.kind === `decide`
+              ? `onError:async-give-up`
+              : step.kind !== `error`
+                ? step.kind
+                : history.hasOnError
+                  ? `onError:${step.decision}`
+                  : `error without onError`
         await turn()
         await turn()
         lateWaits = startUnmetWaits(trace.collection.utils)
-        reachLateWait(model)
+        // The late-wait census belongs to the retry-decision campaigns,
+        // which run without a reach recorder; a focused property's
+        // histories must not supply it.
+        if (recordState === undefined) reachLateWait(model)
         await turn()
         expect(
           observe(),
@@ -4088,7 +4122,19 @@ describe(`Electric adapter laws`, () => {
         ) {
           recordState?.(`renewed optimistic hold:${history.wait}`)
         }
+        // The released transaction settled and the step's observation
+        // matched the model after the stream had stopped.
+        if (releasesAfterStop && transaction?.state === `completed`) {
+          releasedAfterStop = true
+          recordState?.(`release after stop:${stoppedBy}`)
+          recordState?.(`release after stop in a ${history.wait} source`)
+        }
       }
+      // What the readiness wait shows once every step has matched the model.
+      if (releasedAfterStop)
+        recordState?.(
+          `readiness after release:${preload.startsWith(`rejected`) ? `rejected` : preload}`,
+        )
       await trace.collection.cleanup()
       persistence?.resolve()
       heldAcceptance.resolve()
@@ -4526,6 +4572,214 @@ describe(`Electric adapter laws`, () => {
         trace.filter(
           ({ checkpoint, value }) =>
             checkpoint !== `reach` || value !== retryHoldState(wait),
+        ),
+    })),
+    timeout: 60_000,
+  })
+
+  // A held optimistic transaction can outlive the stream. The first
+  // snapshot commits while its acceptance is held and the transaction still
+  // persists, then a final failure or an external abort stops the stream
+  // (the model's `stopped`: a post-ready failure once accepted, READY-9).
+  // Releasing the transaction then applies the committed rows and settles
+  // every waiting demand, including one started after the stop, and the
+  // held acceptance still decides readiness: accepted, the Collection is
+  // ready with the source's error (HEALTH-1); failed, it is in `error` with
+  // the acceptance's cause and keeps the applied rows; unanswered, it stays
+  // loading. The original campaign's filter once admitted a release with no
+  // held transaction after such a stop, which no client can produce; it drew
+  // the legal release after a stop in about 1 of 7,000 histories. This
+  // grammar names each way to stop, so each one, each source mode, and each
+  // readiness outcome is reached. The stop, source and readiness states are
+  // reached separately, not in every combination.
+  type RetryReleaseAfterStop = (typeof retryReleaseStops)[number]
+  const retryReleaseStops = [
+    `abort`,
+    `client-give-up`,
+    `onError:sync-give-up`,
+    `onError:throw`,
+    `onError:async-give-up`,
+    // Without `onError`, a provider error is final, even one the step
+    // would have retried.
+    `error without onError`,
+  ] as const
+  const retryReleaseWaits = [`full-log`, `eager`, `changes-only`] as const
+  const retryReleaseSettles = [`none`, `accept`, `accept-fails`] as const
+  type RetryReleaseHistory = {
+    // A progressive snapshot's truncate makes it ready at once, so it never
+    // commits with a held acceptance and has no stop to release after.
+    wait: (typeof retryReleaseWaits)[number]
+    stop: RetryReleaseAfterStop
+    // Only the abort and the client give-up leave `onError` free.
+    hasOnError: boolean
+    cleanupOnError: boolean
+    // A full-log demand started after the stop and before the release. An
+    // aborted stream accepts no new demand.
+    demandAfterStop: boolean
+    settle: (typeof retryReleaseSettles)[number]
+  }
+  const retryReleaseStopState = (stop: RetryReleaseAfterStop) =>
+    `release after stop:${stop}`
+  const retryReleaseWaitState = (wait: RetryReleaseHistory[`wait`]) =>
+    `release after stop in a ${wait} source`
+  // The readiness wait after the last step: still waiting, fulfilled when
+  // the acceptance resolves, rejected when it fails.
+  const retryReleaseReadinessState = (settle: RetryReleaseHistory[`settle`]) =>
+    `readiness after release:${
+      settle === `none`
+        ? `pending`
+        : settle === `accept`
+          ? `fulfilled`
+          : `rejected`
+    }`
+  const retryStopSteps = (stop: RetryReleaseAfterStop): Array<RetryStep> => {
+    switch (stop) {
+      case `abort`:
+      case `client-give-up`:
+        return [{ kind: stop }]
+      case `onError:async-give-up`:
+        return [
+          { kind: `error`, decision: `async-give-up` },
+          { kind: `decide` },
+        ]
+      case `onError:sync-give-up`:
+        return [{ kind: `error`, decision: `sync-give-up` }]
+      case `onError:throw`:
+        return [{ kind: `error`, decision: `throw` }]
+      case `error without onError`:
+        return [{ kind: `error`, decision: `sync-retry` }]
+    }
+  }
+  const retryReleaseStates = [
+    ...retryReleaseStops.map(retryReleaseStopState),
+    ...retryReleaseWaits.map(retryReleaseWaitState),
+    ...retryReleaseSettles.map(retryReleaseReadinessState),
+  ]
+  const retryReleaseRequiredStates = ({
+    stop,
+    wait,
+    settle,
+  }: Pick<RetryReleaseHistory, `stop` | `wait` | `settle`>) => [
+    retryReleaseStopState(stop),
+    retryReleaseWaitState(wait),
+    retryReleaseReadinessState(settle),
+  ]
+  oracleProperty<
+    RetryReleaseHistory,
+    ReturnType<typeof recordedAssertionJudgment>,
+    { history: RetryHistory; required: Array<string> }
+  >({
+    model: recordedAssertionJudgment,
+    id: `electric.retry-release-after-stop`,
+    law: {
+      statement: `Releasing an optimistic transaction after the stream stopped applies the committed snapshot's rows and settles its waiting demands; the held acceptance still decides readiness.`,
+      authority: `The accepted sync transaction and applied settlement contracts in docs/contributing/glossary.md, READY-9 and HEALTH-1 in this file's retry-decision model, the maintainer decision of 2026-11-02 that an aborted stream no longer syncs, and this statement as approved by Kyle Mathews (KyleAMathews) on 2026-12-22.`,
+      limits: `One held transaction released after one stop, in full-log, eager and changes-only controlled ShapeStream sources, with the acceptance left pending, accepted or failed after the release; each stop, source and readiness outcome is reached, not every combination; no real-provider or native-persistence claim.`,
+    },
+    owns: [`src/electric.ts#electricCollectionOptions`],
+    histories: {
+      arbitrary: fc.record({
+        wait: fc.constantFrom(...retryReleaseWaits),
+        stop: fc.constantFrom(...retryReleaseStops),
+        hasOnError: fc.boolean(),
+        cleanupOnError: fc.boolean(),
+        demandAfterStop: fc.boolean(),
+        settle: fc.constantFrom(...retryReleaseSettles),
+      }),
+      runs: 30,
+      fixedSeeds: [42_731],
+      states: retryReleaseStates,
+      constructed: [
+        ...retryReleaseStops.map((stop) => ({
+          name: retryReleaseStopState(stop),
+          enters: [retryReleaseStopState(stop)],
+          build: (generated: RetryReleaseHistory) => ({ ...generated, stop }),
+        })),
+        ...retryReleaseWaits.map((wait) => ({
+          name: retryReleaseWaitState(wait),
+          enters: [retryReleaseWaitState(wait)],
+          build: (generated: RetryReleaseHistory) => ({ ...generated, wait }),
+        })),
+        ...retryReleaseSettles.map((settle) => ({
+          name: retryReleaseReadinessState(settle),
+          enters: [retryReleaseReadinessState(settle)],
+          build: (generated: RetryReleaseHistory) => ({
+            ...generated,
+            settle,
+          }),
+        })),
+      ],
+    },
+    resolve: (input) => {
+      const { wait, stop, cleanupOnError, settle } = input
+      const history: RetryHistory = {
+        wait,
+        hasOnError: stop.startsWith(`onError:`)
+          ? true
+          : stop === `error without onError`
+            ? false
+            : input.hasOnError,
+        cleanupOnError,
+        steps: [
+          ...(wait === `full-log` ? [{ kind: `demand` as const }] : []),
+          { kind: `hold` },
+          { kind: `hold-acceptance` },
+          { kind: `up-to-date` },
+          ...retryStopSteps(stop),
+          ...(input.demandAfterStop && wait === `full-log` && stop !== `abort`
+            ? [{ kind: `demand` as const }]
+            : []),
+          { kind: `release` },
+          ...(settle === `none` ? [] : [{ kind: settle }]),
+        ],
+      }
+      // The grammar builds only histories the client can produce.
+      const model = createRetryModel(wait, cleanupOnError)
+      for (const [index, step] of history.steps.entries()) {
+        if (!retryStepIsLegal(model, step))
+          throw new Error(
+            `illegal retry step ${JSON.stringify(step)} at ${index}`,
+          )
+        applyRetryModel(model, step, history.hasOnError, `e${index}`)
+      }
+      return { history, required: retryReleaseRequiredStates(input) }
+    },
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `electric.retry-release-after-stop`,
+        plan,
+        observe,
+        () =>
+          oracleAssertion(`electric.retry-release-after-stop`, () =>
+            checkRetryHistory(plan.history, (state) => observe(`reach`, state)),
+          ),
+      ),
+    // Every generated input owes the reach of its stop, its source and its
+    // readiness outcome. Preserve a product mismatch before checking for a
+    // missing state.
+    check: (plan, trace, judgment) => {
+      if (judgment.kind !== `pass`) return judgment
+      const missing = plan.required.filter((required) =>
+        trace.every(
+          ({ checkpoint, value }) =>
+            checkpoint !== `reach` || value !== required,
+        ),
+      )
+      return missing.length === 0
+        ? judgment
+        : violation(
+            `constructed states`,
+            `missing ${missing.join(`, `)}`,
+            `constructed reach`,
+          )
+    },
+    calibrations: retryReleaseStates.map((state) => ({
+      name: `omits ${state}`,
+      history: { constructed: state },
+      law: `constructed reach`,
+      corrupt: (trace) =>
+        trace.filter(
+          ({ checkpoint, value }) => checkpoint !== `reach` || value !== state,
         ),
     })),
     timeout: 60_000,

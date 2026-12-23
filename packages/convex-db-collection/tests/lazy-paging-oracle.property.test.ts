@@ -1,4 +1,17 @@
 /**
+ * This oracle owns an on-demand paginated Convex Collection's page-acquisition
+ * promise: values, provider work, publication, lifecycle and receipts, checked
+ * on the source and on ordered limited live queries over it. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`.
+ *
+ * ```ts
+ * loadSubset({ offset, limit })                 // → the source covers exactly the scope's rows, for finite, offset, tie, whole and empty scopes
+ *                                               // → starts no unneeded provider range, and grows without gaps
+ *                                               // → settles only after its rows apply; rejects with no rows written, when its signal aborts before acceptance
+ * live.utils.setWindow({ offset: 3, limit: 4 }) // → publishes the complete moved window, and later repairs it completely
+ * source.cleanup()                              // → callbacks from the old sync run cannot reach a restarted one
+ * ```
+ *
  * Lazy page acquisitions refine the laws in lazy-paging-model-oracle.ts.
  * Five families use the same generated history and 60-run fixed/random budget:
  * values/scopes; successor work; publication/repair; acquisition/lifecycle;

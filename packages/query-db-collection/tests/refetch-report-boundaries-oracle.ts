@@ -1,4 +1,18 @@
 /**
+ * This oracle owns when an on-demand Query Collection may report a
+ * loaded-subset invalidation, checked on the Collection's
+ * `loadedSubsets:invalidated` events, event-time snapshots and the public
+ * window. It owns `src/query.ts#queryCollectionOptions`, `src/query-sync.ts`
+ * and `src/query-extensions.ts`.
+ *
+ * ```ts
+ * queryClient.refetchQueries({ predicate })    // → may report after its writes are accepted, while an optimistic transaction holds their application
+ *                                              // → the report establishes no visible rows, settles no subset load and exposes no partial window
+ *                                              // → one report for the qualifying replies received while one notification is queued
+ *                                              // → a report, when a served prefix is missing rows
+ * queryClient.invalidateQueries({ predicate }) // → the same
+ * ```
+ *
  * A loaded-subset invalidation reports coverage; it establishes no visible
  * rows and settles no subset load. An adapter may report after its writes
  * are accepted while an optimistic transaction still holds their application.

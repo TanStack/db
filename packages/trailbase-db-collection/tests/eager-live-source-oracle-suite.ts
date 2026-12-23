@@ -1,4 +1,22 @@
-/** TrailBase retains every shared law and checkpoint with framework campaigns. */
+/**
+ * This oracle owns TrailBase's promise under the shared eager live-source
+ * laws, checked on the Collection's status, rows, change publications and
+ * health after every step of a generated history. It owns the production
+ * entry that each receiver passes as `owns`,
+ * `src/trailbase.ts#trailBaseCollectionOptions`.
+ *
+ * ```ts
+ * collection.preload()            // → status 'loading' until the first complete list applies, then 'ready' with its rows
+ *                                 // → rejects with the failure, status 'error', when the source fails before ready
+ *                                 // → keeps 'ready' and its rows and reports the error, when the stream fails after ready
+ * collection.subscribeChanges(cb) // → one publication per committed change, each row complete with its values as delivered
+ * collection.cleanup()            // → releases the source subscription once; a restart is a fresh sync run
+ * ```
+ *
+ * TrailBase retains every shared law and checkpoint with framework campaigns.
+ * `packages/db-adapter-conformance/src/eager-live-source-oracle.ts` states the
+ * laws, the model and the check; each receiver supplies its driver.
+ */
 import { oracleProperty } from '../../db/tests/oracle-property'
 import {
   eagerLiveSourceHistoryArb,
@@ -24,7 +42,7 @@ export function registerTrailBaseEager(
     property: string
     defaultRuns: number
     /** The receiving adapter's production entry, forwarded to oracleProperty. */
-    owns?: ReadonlyArray<string>
+    owns: ReadonlyArray<string>
     receivingPath?: string
   },
   driver: EagerLiveSourceDriver,

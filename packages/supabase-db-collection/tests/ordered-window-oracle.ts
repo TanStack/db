@@ -1,4 +1,20 @@
 /**
+ * This oracle owns an on-demand Supabase Collection's promise for filtered
+ * ordered windows and cursor acquisitions, checked on the settled window rows
+ * and on the PostgREST requests the installed client sent. It owns the
+ * production entry that each receiver passes as `owns`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).where(predicate).orderBy(({ row }) => row.score).limit(n))
+ *                                                   // → once settled, the first n matching parsed rows, in the query's order
+ * createLiveQueryWindowController(live, { pageSize }).fetchNextPage()
+ *                                                   // → the window continues past the boundary tie group
+ * supabaseQueryFn(supabase, table, { meta: { loadSubsetOptions: { orderBy, cursor, limit } } }, { keys })
+ *                                                   // → the boundary ties and enough rows to continue the ordered window
+ *                                                   // → no rows, when the limit is 0 and the order is local
+ * collection.cleanup()                              // → aborts the in-flight loads; a later response publishes nothing
+ * ```
+ *
  * Filtered ordered-window oracle for on-demand Supabase Collections.
  *
  * Law: a settled on-demand ordered window contains the first matching parsed
