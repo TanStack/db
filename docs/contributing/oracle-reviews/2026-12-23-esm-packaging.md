@@ -458,3 +458,30 @@ Review-fix source revision: `5a6019f03b8cf20e079bdc9ed73314851e2a1a25`. The foll
 commit adds this identity; it changes no executable input. Captured and direct
 replay input identity: `983290181f8e`, with no reused evidence in either run.
 The replayed policy-removal mutant fails the same artifact-admission law.
+
+## Historical RED commands
+
+These commands ran the extended oracle inputs on the unchanged gate/checker,
+before the corresponding production edits. The recorded reports retain those
+historical inputs; running the commands on the fixed source now gives GREEN.
+
+```sh
+pnpm exec oracle-gaps start --env-prefix TANSTACK_DB_ORACLE --package . \
+  --config scripts/package-checks.vitest.config.mjs \
+  --source scripts/check-indexed-db-package.mjs --contexts 2 \
+  --no-mutants --seed 20261223 \
+  --out "$PWD/review-validation/receipt-red-fixed-loader"
+
+pnpm exec oracle-gaps start --env-prefix TANSTACK_DB_ORACLE --package . \
+  --config scripts/package-checks.vitest.config.mjs \
+  --source scripts/check-built-package.mjs,scripts/check-indexed-db-package.mjs,scripts/run-oracle-checks.mjs \
+  --contexts 2 --test-timeout 600000 --no-mutants --seed 20261223 \
+  --out "$PWD/review-validation/artifact-red-valid-fixtures"
+```
+
+Each start was followed by `oracle-gaps watch --log <printed-path> --pid
+<printed-pid>` until its `done` line. The first report's command-exit comparison
+rejects omitted/duplicate files, ordinary-file failures, exclusions, skips,
+nondeterminism and incomplete typechecks. The second report's artifact
+comparison rejects JavaScript require exports and CJS JavaScript, declaration
+and directory output; its clean ESM constructions pass.
